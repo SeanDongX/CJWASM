@@ -434,7 +434,10 @@ impl TypeInferenceContext {
                     // 类型转换构造函数
                     "Float32" => return Ok(Type::Float32),
                     "Float64" => return Ok(Type::Float64),
-                    "Int32" | "UInt32" => return Ok(Type::Int32),
+                    // w55a: 窄整数构造（Int8/Int16/UInt8/UInt16）按 32 位存放，
+                    // 结果类型记为 Int32，与 Expr::Call 分支约定一致；此前落入
+                    // `_ => Struct("UInt8")`，使 `UInt8(UInt32(r'f'))` 结果被当指针。
+                    "Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" => return Ok(Type::Int32),
                     "Int64" | "UInt64" => return Ok(Type::Int64),
                     "Array" => {
                         let elem_ty = type_args.as_ref()
@@ -1120,6 +1123,29 @@ mod tests {
 
         let expr = Expr::Call { name: "toString".into(), args: vec![], type_args: None, named_args: vec![] };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::String);
+    }
+
+    // w55a：窄整数构造函数调用（ConstructorCall 形态，标识符首字母大写）
+    // 结果类型应为 Int32，而非 `_ => Struct("UInt8")` 的指针类型。
+    #[test]
+    fn test_infer_ctor_narrow_int_conversion() {
+        let ctx = TypeInferenceContext::new();
+        for name in ["Int8", "Int16", "UInt8", "UInt16"] {
+            let expr = Expr::ConstructorCall {
+                name: name.into(),
+                type_args: None,
+                args: vec![Expr::Rune('f')],
+                named_args: vec![],
+            };
+            assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Int32, "{} 应为 Int32", name);
+        }
+        let expr = Expr::ConstructorCall {
+            name: "UInt32".into(),
+            type_args: None,
+            args: vec![Expr::Rune('f')],
+            named_args: vec![],
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Int32);
     }
 
     #[test]

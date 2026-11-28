@@ -7,11 +7,16 @@ use std::collections::HashMap;
 use wasm_encoder::ValType;
 
 /// 类型转换构造函数 → WASM ValType（如 Float32(x), Int64(x)）
+///
+/// w55a: 补入窄整数（Int8/Int16/UInt8/UInt16）。此前仅覆盖 32/64 位与浮点，
+/// 导致 `UInt8(UInt32(r'f'))` 落入未知函数路径返回 0。窄整数在 WASM 中以
+/// I32 存放；cjc 对越界转换抛 OverflowException（范围检查见后续收敛项，
+/// 本批先保证在界内的转换与 Rune→整数链正确）。
 fn type_cast_wasm(name: &str) -> Option<ValType> {
     match name {
         "Float32" => Some(ValType::F32),
         "Float64" => Some(ValType::F64),
-        "Int32" | "UInt32" => Some(ValType::I32),
+        "Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" => Some(ValType::I32),
         "Int64" | "UInt64" => Some(ValType::I64),
         _ => None,
     }
@@ -802,7 +807,14 @@ impl<'a> LoweringContext<'a> {
                         let from_ty = inner.wasm_ty;
                         let to_ty = to_wasm;
                         if from_ty == to_ty {
-                            return Ok(inner);
+                            // w55a：即使 WASM 类型相同（如 Rune→UInt32 都是 I32），
+                            // 也须把结果 AST 类型改写为本次转换的目标类型。原实现
+                            // 直接返回 inner，使 `UInt32(r'f')` 的结果类型仍是 Rune，
+                            // 进而 println 按字符打印 'f' 而非码点 102。
+                            let mut retagged = inner;
+                            retagged.ty = ty.clone();
+                            retagged.wasm_ty = to_ty;
+                            return Ok(retagged);
                         }
                         let ast_ty = ty.clone();
                         return Ok(CHIRExpr {
@@ -2225,7 +2237,14 @@ impl<'a> LoweringContext<'a> {
                         let from_ty = inner.wasm_ty;
                         let to_ty = to_wasm;
                         if from_ty == to_ty {
-                            return Ok(inner);
+                            // w55a：即使 WASM 类型相同（如 Rune→UInt32 都是 I32），
+                            // 也须把结果 AST 类型改写为本次转换的目标类型。原实现
+                            // 直接返回 inner，使 `UInt32(r'f')` 的结果类型仍是 Rune，
+                            // 进而 println 按字符打印 'f' 而非码点 102。
+                            let mut retagged = inner;
+                            retagged.ty = ty.clone();
+                            retagged.wasm_ty = to_ty;
+                            return Ok(retagged);
                         }
                         let ast_ty = ty.clone();
                         return Ok(CHIRExpr {
@@ -6902,6 +6921,53 @@ mod tests {
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         assert_eq!(chir.wasm_ty, ValType::I32);
+    }
+
+    // w55a：Rune→UInt32（以及链式 UInt8(UInt32(rune))）必须把结果 AST 类型
+    // 改写为数值类型，且保留码点值；否则 println 会按 Rune 字符打印。
+    #[test]
+    fn test_lower_rune_to_uint32_retag() {
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let expr = Expr::ConstructorCall {
+            name: "UInt32".into(),
+            type_args: None,
+            args: vec![Expr::Rune('f')],
+            named_args: vec![],
+        };
+        let chir = ctx.lower_expr(&expr).unwrap();
+        assert_eq!(chir.wasm_ty, ValType::I32);
+        assert!(!matches!(chir.ty, Type::Rune), "Rune→UInt32 结果不应保持 Rune 类型");
+        assert!(matches!(chir.kind, CHIRExprKind::Rune('f')), "码点值 102 应保留");
+    }
+
+    #[test]
+    fn test_lower_chained_int8_from_rune() {
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        // UInt8(UInt32(r'f'))
+        let inner = Expr::ConstructorCall {
+            name: "UInt32".into(),
+            type_args: None,
+            args: vec![Expr::Rune('f')],
+            named_args: vec![],
+        };
+        let expr = Expr::ConstructorCall {
+            name: "UInt8".into(),
+            type_args: None,
+            args: vec![inner],
+            named_args: vec![],
+        };
+        let chir = ctx.lower_expr(&expr).unwrap();
+        assert_eq!(chir.wasm_ty, ValType::I32);
+        assert!(!matches!(chir.ty, Type::Rune), "链式转换结果不应是 Rune/Struct 指针类型");
+        assert!(matches!(chir.ty, Type::Int32), "窄整数转换结果按 Int32 存放");
     }
 
     #[test]
