@@ -16060,14 +16060,10 @@ fn check_closure_capture_scope(program: &Program, errors: &mut Vec<SemanticError
         // 全函数作用域内绑定名（含嵌套闭包内的绑定）与局部函数名。
         let mut all_local_names: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
         collect_bindings_stmts(&f.body, &mut all_local_names);
+        // w58b：λ 形参不再并入「全局部名」集合。嵌套 λ 捕获外层 λ 形参
+        // （如 `{ i => { j => i*3+j } }`）是合法捕获链（cjc 接受），把它们当作
+        // 「本函数局部变量」会导致 5.6(15)「尚不可见」误报（D13）。
         let mut local_func_names: HashSet<String> = HashSet::new();
-        walk_stmts(&f.body, &mut |e| {
-            if let Expr::Lambda { params, .. } = e {
-                for (n, _) in params {
-                    all_local_names.insert(n.clone());
-                }
-            }
-        });
         fn collect_local_func_names(stmts: &[Stmt], out: &mut HashSet<String>) {
             for s in stmts {
                 match s {

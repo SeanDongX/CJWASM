@@ -103,6 +103,15 @@ pub fn mangle_name(name: &str, type_args: &[Type]) -> String {
 fn substitute_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
     match ty {
         Type::TypeParam(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
+        // w58c：部分 AST 路径把单大写字母类型参数解析成无实参的 Struct("T")，
+        // 而不是 TypeParam("T")（如结构体成员函数的返回类型）。若该名字是本实例的
+        // 类型参数，同样替换为具体类型，否则 `Pair<String>.first()` 的返回类型
+        // 仍是 Struct("T")，调用点按对象指针打印（得到 128 之类的垃圾）。
+        Type::Struct(name, args)
+            if args.is_empty() && subst.contains_key(name) =>
+        {
+            subst.get(name).cloned().unwrap_or_else(|| ty.clone())
+        }
         Type::Array(inner) => Type::Array(Box::new(substitute_type(inner, subst))),
         Type::Tuple(types) => {
             Type::Tuple(types.iter().map(|t| substitute_type(t, subst)).collect())
@@ -356,6 +365,7 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             catch_type,
             catch_types,
             catch_body,
+            catch_clauses,
             finally_body,
         } => TryBlock {
             resources: resources
@@ -375,6 +385,14 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             catch_body: catch_body
                 .into_iter()
                 .map(|s| substitute_stmt(s, subst, rewrites))
+                .collect(),
+            catch_clauses: catch_clauses
+                .into_iter()
+                .map(|c| crate::ast::CatchClause {
+                    var: c.var,
+                    types: c.types.into_iter().map(|t| substitute_type(&t, subst)).collect(),
+                    body: c.body.into_iter().map(|s| substitute_stmt(s, subst, rewrites)).collect(),
+                })
                 .collect(),
             finally_body: finally_body.map(|stmts| {
                 stmts
@@ -1328,11 +1346,20 @@ impl Pattern {
 /// 收集类型的接口实现信息，用于约束检查
 fn collect_type_implementations(program: &Program) -> HashMap<String, HashSet<String>> {
     let mut impls: HashMap<String, HashSet<String>> = HashMap::new();
+    // w58c：仓颉语法 `class Dog <: Named` 中若没有显式父类，parser 会把第一个
+    // 父类型记入 extends。若该名字实际是接口（program.interfaces），它也是
+    // 接口实现 —— 否则 `where T <: Named` 约束检查会误报不满足。
+    let iface_names: HashSet<&str> = program.interfaces.iter().map(|i| i.name.as_str()).collect();
     // 类的 implements 声明
     for c in &program.classes {
         let entry = impls.entry(c.name.clone()).or_default();
         for iface in &c.implements {
             entry.insert(iface.clone());
+        }
+        if let Some(parent) = &c.extends {
+            if iface_names.contains(parent.as_str()) {
+                entry.insert(parent.clone());
+            }
         }
     }
     // 可扩展：也可从 extension/conform 声明中收集
@@ -1581,6 +1608,79 @@ pub fn monomorphize_program(program: &mut Program) {
         });
     }
     program.structs.append(&mut new_structs);
+
+    // w58c：泛型结构体方法单态化。结构体成员函数被 lift 为顶级函数
+    // "Pair.first"（隐式 this 形参为 Pair<T>），但此前只有 struct 定义被特化，
+    // 方法仍停留在泛型形态：`Pair<Int64>.first()` 依赖字段恰好按 i64 读的巧合，
+    // `Pair<String>.first()` 返回空/垃圾。这里为每个实例化复制一份方法，
+    // 名字改为 "Pair$T.first"，替换 this/返回/体中的类型参数。
+    {
+        let method_snapshot: Vec<Function> = program.functions
+            .iter()
+            .filter(|f| f.type_params.is_empty() && f.extern_import.is_none())
+            .cloned()
+            .collect();
+        let mut specialized_struct_methods: Vec<Function> = Vec::new();
+        for (name, type_args) in &struct_insts {
+            let def = match program.structs.iter().find(|s| &s.name == name && s.type_params.len() == type_args.len()) {
+                Some(d) => d,
+                None => continue,
+            };
+            let subst: HashMap<_, _> = def
+                .type_params
+                .iter()
+                .cloned()
+                .zip(type_args.iter().cloned())
+                .collect();
+            let mangled_name = mangle_name(name, type_args);
+            let dot_prefix = format!("{}.", name);
+            for f in &method_snapshot {
+                if !f.name.starts_with(&dot_prefix) {
+                    continue;
+                }
+                let new_name = format!("{}.{}", mangled_name, &f.name[dot_prefix.len()..]);
+                // 已存在同名（例如显式特化）则跳过
+                if method_snapshot.iter().any(|g| g.name == new_name) {
+                    continue;
+                }
+                specialized_struct_methods.push(Function {
+                    is_unsafe: f.is_unsafe,
+                    is_mut: f.is_mut,
+                    is_c_func: f.is_c_func,
+                    is_const: f.is_const,
+                    visibility: f.visibility.clone(),
+                    name: new_name,
+                    type_params: vec![],
+                    constraints: vec![],
+                    params: f
+                        .params
+                        .iter()
+                        .map(|p| Param {
+                            name: p.name.clone(),
+                            ty: substitute_type(&p.ty, &subst),
+                            default: p
+                                .default
+                                .as_ref()
+                                .map(|d| substitute_expr(d.clone(), &subst, &rewrites)),
+                            variadic: p.variadic,
+                            is_named: p.is_named,
+                            is_inout: p.is_inout,
+                        })
+                        .collect(),
+                    return_type: f.return_type.as_ref().map(|t| substitute_type(t, &subst)),
+                    throws: f.throws.clone(),
+                    body: f
+                        .body
+                        .iter()
+                        .cloned()
+                        .map(|s| substitute_stmt(s, &subst, &rewrites))
+                        .collect(),
+                    extern_import: None,
+                });
+            }
+        }
+        program.functions.extend(specialized_struct_methods);
+    }
 
     // 泛型枚举单态化
     let mut new_enums = Vec::new();
@@ -2163,6 +2263,99 @@ is_c: false,
             program.structs.iter().any(|s| s.name == mangled),
             "expected monomorphized Pair$Int64$String struct"
         );
+    }
+
+    #[test]
+    fn test_w58c_specializes_generic_struct_methods() {
+        // Pair<T> 的成员函数被 lift 为顶级函数 "Pair.first"（隐式 this 形参）。
+        // 单态化后应生成 "Pair$String.first"，且返回类型中的 T（某些 AST 路径
+        // 会解析成 Struct("T")）应被替换为 String。
+        let mut program = Program {
+            attr_meta: Default::default(),
+            package_name: None,
+            imports: vec![],
+            structs: vec![StructDef {
+                visibility: Visibility::default(),
+                name: "Pair".to_string(),
+                type_params: vec!["T".to_string()],
+                constraints: vec![],
+                fields: vec![crate::ast::FieldDef {
+                    is_const: true,
+                    is_static: false,
+                    visibility: crate::ast::Visibility::Public,
+                    name: "a".to_string(),
+                    ty: Type::TypeParam("T".to_string()),
+                    default: None,
+                    is_mut: false,
+                    decl_kw: true,
+                }],
+                inits: vec![],
+                primary_ctor_params: vec![],
+                primary_ctor_member_flags: vec![],
+                has_primary_ctor: false,
+                primary_ctor_visibility: crate::ast::Visibility::Internal,
+                is_c: false,
+            }],
+            interfaces: vec![],
+            classes: vec![],
+            enums: vec![],
+            functions: vec![
+                Function {
+                    is_unsafe: false,
+                    is_mut: false,
+                    is_c_func: false,
+                    is_const: false,
+                    visibility: Visibility::default(),
+                    name: "Pair.first".to_string(),
+                    type_params: vec![],
+                    constraints: vec![],
+                    params: vec![Param {
+                        name: "this".to_string(),
+                        ty: Type::Struct(
+                            "Pair".to_string(),
+                            vec![Type::TypeParam("T".to_string())],
+                        ),
+                        default: None,
+                        variadic: false,
+                        is_named: false,
+                        is_inout: false,
+                    }],
+                    return_type: Some(Type::Struct("T".to_string(), vec![])),
+                    throws: None,
+                    body: vec![Stmt::Return(Some(Expr::Var("a".to_string())))],
+                    extern_import: None,
+                },
+                Function {
+                    is_unsafe: false,
+                    is_mut: false,
+                    is_c_func: false,
+                    is_const: false,
+                    visibility: Visibility::default(),
+                    name: "main".to_string(),
+                    type_params: vec![],
+                    constraints: vec![],
+                    params: vec![],
+                    return_type: Some(Type::Int64),
+                    throws: None,
+                    body: vec![Stmt::Expr(Expr::StructInit {
+                        name: "Pair".to_string(),
+                        type_args: Some(vec![Type::String]),
+                        fields: vec![("a".to_string(), Expr::String("x".to_string()))],
+                    })],
+                    extern_import: None,
+                },
+            ],
+            extends: vec![],
+            type_aliases: vec![],
+            constants: vec![],
+        };
+        monomorphize_program(&mut program);
+        let m = program.functions.iter()
+            .find(|f| f.name == "Pair$String.first")
+            .expect("expected specialized struct method Pair$String.first");
+        assert_eq!(m.return_type, Some(Type::String));
+        assert_eq!(m.params.len(), 1);
+        assert_eq!(m.params[0].ty, Type::Struct("Pair".to_string(), vec![Type::String]));
     }
 
     #[test]

@@ -2050,6 +2050,7 @@ impl Parser {
                         catch_type: None,
                         catch_types: vec![],
                         catch_body: vec![],
+                        catch_clauses: vec![],
                         finally_body: Some(vec![]),
                     });
                 }
@@ -2066,52 +2067,66 @@ impl Parser {
                         catch_type: None,
                         catch_types: vec![],
                         catch_body: vec![],
+                        catch_clauses: vec![],
                         finally_body: Some(finally_stmts),
                     });
                 }
                 self.expect(Token::Catch)?;
-                let (catch_var, catch_type, catch_types) = if self.check(&Token::LParen) {
-                    self.advance();
-                    let var = match self.advance() {
-                        Some(Token::Ident(v)) => Some(v),
-                        Some(Token::Underscore) => None, // catch (_: Type)
-                        _ => return self.bail(ParseError::UnexpectedEof),
-                    };
-                    // P2: catch (e: Exception) 或 catch (e: E1 | E2) 异常类型模式
-                    let mut catch_types: Vec<crate::ast::Type> = Vec::new();
-                    let catch_type = if self.check(&Token::Colon) {
+                // w58a：完整解析全部 catch 子句（此前仅保留第一个、其余丢弃，
+                // 导致多 catch 的运行期类型分派无法实现）。
+                let mut catch_clauses: Vec<crate::ast::CatchClause> = Vec::new();
+                loop {
+                    let (var, catch_types) = if self.check(&Token::LParen) {
                         self.advance();
-                        let ty = self.parse_type()?;
-                        catch_types.push(ty.clone());
-                        // 保留多异常类型的全部类型（12.1.1(20)/(22)）。
-                        while self.check(&Token::Pipe) {
+                        let var = match self.advance() {
+                            Some(Token::Ident(v)) => Some(v),
+                            Some(Token::Underscore) => None, // catch (_: Type)
+                            _ => return self.bail(ParseError::UnexpectedEof),
+                        };
+                        // P2: catch (e: Exception) 或 catch (e: E1 | E2) 异常类型模式
+                        let mut catch_types: Vec<crate::ast::Type> = Vec::new();
+                        if self.check(&Token::Colon) {
                             self.advance();
-                            let extra = self.parse_type()?;
-                            catch_types.push(extra);
+                            let ty = self.parse_type()?;
+                            catch_types.push(ty);
+                            // 保留多异常类型的全部类型（12.1.1(20)/(22)）。
+                            while self.check(&Token::Pipe) {
+                                self.advance();
+                                let extra = self.parse_type()?;
+                                catch_types.push(extra);
+                            }
                         }
-                        Some(ty)
+                        self.expect(Token::RParen)?;
+                        (var, catch_types)
                     } else {
-                        None
+                        (None, Vec::new())
                     };
-                    self.expect(Token::RParen)?;
-                    (var, catch_type, catch_types)
-                } else {
-                    (None, None, Vec::new())
-                };
-                self.expect(Token::LBrace)?;
-                let mut catch_body = self.parse_stmts()?;
-                self.expect(Token::RBrace)?;
-                // 多个 catch 子句（try { } catch (...) { } catch (...) { }）：
-                // AST 仅保留第一个 catch，其余做语法接纳后丢弃。
-                while self.check(&Token::Catch) {
-                    self.advance();
-                    if self.check(&Token::LParen) {
-                        self.skip_balanced_mixed()?;
-                    }
                     self.expect(Token::LBrace)?;
-                    let _ = self.parse_stmts()?;
+                    let catch_body = self.parse_stmts()?;
                     self.expect(Token::RBrace)?;
+                    catch_clauses.push(crate::ast::CatchClause {
+                        var,
+                        types: catch_types,
+                        body: catch_body,
+                    });
+                    // 多个 catch 子句：继续解析下一个。
+                    if self.check(&Token::Catch) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
                 }
+                // 兼容字段：取第一个 catch 子句（旧 lowering/其它遍历使用）。
+                let (catch_var, catch_type, catch_types, catch_body) =
+                    match catch_clauses.first() {
+                        Some(c) => (
+                            c.var.clone(),
+                            c.types.first().cloned(),
+                            c.types.clone(),
+                            c.body.clone(),
+                        ),
+                        None => (None, None, Vec::new(), Vec::new()),
+                    };
                 // 解析可选的 finally 块
                 let finally_body = if self.check(&Token::Finally) {
                     self.advance();
@@ -2129,6 +2144,7 @@ impl Parser {
                     catch_type,
                     catch_types,
                     catch_body,
+                    catch_clauses,
                     finally_body,
                 })
             }

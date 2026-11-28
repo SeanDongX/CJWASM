@@ -351,9 +351,14 @@ impl GcTypeMap {
         let mut group_ok: HashMap<String, bool> = HashMap::new();
         for cd in classes {
             let root = root_of(&cd.name, &by_name).to_string();
+            // 异常类整体排除：异常对象经模块级线性 i32 槽 `__exc_val` 传递
+            // （throw 写入、catch 读出），GC ref 无法存入线性槽（PLAN 红线 R2）。
+            // 故以 `Exception` 为根的整棵继承树（含合成基类及用户子类）一律
+            // 保留线性表示 —— 安全网 exclude 的一种前置强制形式。
             let ok = cd.implements.is_empty()
                 && cd.type_params.is_empty()
-                && !unsafe_names.contains(&cd.name);
+                && !unsafe_names.contains(&cd.name)
+                && root != "Exception";
             let entry = group_ok.entry(root).or_insert(true);
             *entry = *entry && ok;
         }

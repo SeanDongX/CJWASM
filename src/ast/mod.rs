@@ -45,6 +45,17 @@ pub enum InterpolatePart {
     Expr(Box<Expr>),
 }
 
+/// w58a：单个 catch 子句（catch (var: T1 | T2) { body }）。
+#[derive(Debug, Clone)]
+pub struct CatchClause {
+    /// 捕获变量名（`catch (_: T)` 为 None）。
+    pub var: Option<String>,
+    /// 该子句接受的全部异常类型（`catch (e: E1 | E2)` 按声明顺序）。
+    pub types: Vec<Type>,
+    /// 捕获处理体。
+    pub body: Vec<Stmt>,
+}
+
 /// 表达式
 #[derive(Debug, Clone)]
 pub enum Expr {
@@ -254,6 +265,10 @@ pub enum Expr {
         /// 12.1.1(20)/(22)：捕获变量的静态类型为这些类型的最小公共超类型。
         catch_types: Vec<Type>,
         catch_body: Vec<Stmt>,
+        /// w58a：全部 catch 子句（按声明顺序）。此前 parser 只保留第一个 catch，
+        /// 其余按语法接纳后丢弃，导致多 catch 的类型分派无法实现。lowering 优先
+        /// 使用此字段；为空时回退到上面的首个子句字段（兼容旧构造）。
+        catch_clauses: Vec<CatchClause>,
         /// finally 块（无论是否异常都执行）
         finally_body: Option<Vec<Stmt>>,
     },
