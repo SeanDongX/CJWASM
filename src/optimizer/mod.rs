@@ -322,6 +322,7 @@ fn fold_expr(expr: Expr) -> Expr {
             catch_type,
             catch_types,
             catch_body,
+            catch_clauses,
             finally_body,
         } => {
             let body: Vec<Stmt> = body
@@ -354,6 +355,20 @@ fn fold_expr(expr: Expr) -> Expr {
                 catch_type,
                 catch_types,
                 catch_body,
+                catch_clauses: catch_clauses
+                    .into_iter()
+                    .map(|c| crate::ast::CatchClause {
+                        var: c.var,
+                        types: c.types,
+                        body: c.body
+                            .into_iter()
+                            .map(|mut s| {
+                                fold_stmt(&mut s);
+                                s
+                            })
+                            .collect(),
+                    })
+                    .collect(),
                 finally_body,
             }
         }
@@ -685,6 +700,7 @@ mod tests {
             catch_type: None,
             catch_types: vec![],
             catch_body: vec![],
+            catch_clauses: vec![],
             finally_body: Some(vec![Stmt::Expr(Expr::Binary {
                 op: BinOp::Mul,
                 left: Box::new(Expr::Integer(3)),

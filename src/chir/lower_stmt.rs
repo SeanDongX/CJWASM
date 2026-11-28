@@ -44,6 +44,10 @@ impl<'a> LoweringContext<'a> {
                                 value_chir = self.copy_struct_value(value_chir, &sname)?;
                             }
                         }
+                        // w58b：被局部函数按引用捕获的可变变量 → 堆 cell 表示
+                        if self.boxed_vars.contains(name.as_str()) {
+                            return self.emit_boxed_binding(name, ast_ty, value_chir, local_wasm_ty);
+                        }
                         self.local_ast_types.insert(name.clone(), ast_ty);
                         let local_idx = self.alloc_local_typed(name.clone(), local_wasm_ty);
                         value_chir = self.insert_cast_if_needed(value_chir, local_wasm_ty);
@@ -111,6 +115,10 @@ impl<'a> LoweringContext<'a> {
                                 value_chir = self.copy_struct_value(value_chir, &sname)?;
                             }
                         }
+                        // w58b：被局部函数按引用捕获的可变变量 → 堆 cell 表示
+                        if self.boxed_vars.contains(name.as_str()) {
+                            return self.emit_boxed_binding(name, ast_ty, value_chir, local_wasm_ty);
+                        }
                         self.local_ast_types.insert(name.clone(), ast_ty);
                         let local_idx = self.alloc_local_typed(name.clone(), local_wasm_ty);
                         value_chir = self.insert_cast_if_needed(value_chir, local_wasm_ty);
@@ -137,6 +145,41 @@ impl<'a> LoweringContext<'a> {
 
             // 赋值语句
             Stmt::Assign { target, value } => {
+                // w58b：对「被局部函数引用捕获」的可变变量赋值 → 写入其堆 cell。
+                if let AssignTarget::Var(name) = target {
+                    if self.boxed_vars.contains(name.as_str()) {
+                        if let Some(cell) = self.get_local(name.as_str()) {
+                            let v = self.lower_expr(value)?;
+                            let val_wasm = match self.local_ast_types.get(name.as_str()) {
+                                Some(crate::ast::Type::Unit | crate::ast::Type::Nothing) => {
+                                    wasm_encoder::ValType::I32
+                                }
+                                Some(t) => t.to_wasm(),
+                                None => v.wasm_ty,
+                            };
+                            let v = self.insert_cast_if_needed(v, val_wasm);
+                            let align = if matches!(val_wasm, wasm_encoder::ValType::I64 | wasm_encoder::ValType::F64) {
+                                3u32
+                            } else {
+                                2u32
+                            };
+                            return Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                                crate::chir::CHIRExprKind::Store {
+                                    ptr: Box::new(crate::chir::CHIRExpr::new(
+                                        crate::chir::CHIRExprKind::Local(cell),
+                                        crate::ast::Type::Int32,
+                                        wasm_encoder::ValType::I32,
+                                    )),
+                                    value: Box::new(v),
+                                    offset: 0,
+                                    align,
+                                },
+                                crate::ast::Type::Unit,
+                                wasm_encoder::ValType::I32,
+                            )));
+                        }
+                    }
+                }
                 // w54a: ArrayList / HashMap 下标写 → 运行时 set/put
                 if let Some(stmt) = self.try_lower_collection_index_assign(target, value)? {
                     return Ok(stmt);
@@ -210,6 +253,10 @@ impl<'a> LoweringContext<'a> {
 
             // Continue 语句
             Stmt::Continue => Ok(CHIRStmt::Continue),
+
+            // w58b：局部函数声明 —— 在声明点构造闭包对象并绑定到同名局部变量，
+            // 后续按名调用走函数值（call_indirect）路径；作为值返回即闭包指针。
+            Stmt::LocalFunc(f) => self.lower_local_func_decl(f),
 
             // While 语句
             Stmt::While { cond, body } => {
@@ -437,6 +484,15 @@ impl<'a> LoweringContext<'a> {
                         _ => self.type_ctx.infer_expr(iterable).ok(),
                     };
                     match &iter_ty {
+                        // w58c：Range 变量迭代 —— 走 Range 值的 start/end/step/inclusive。
+                        Some(crate::ast::Type::Range) => {
+                            let stmt = self.lower_for_range_value(var, iterable, body)?;
+                            return Ok(stmt);
+                        }
+                        Some(crate::ast::Type::Struct(n, _)) if n == "Range" => {
+                            let stmt = self.lower_for_range_value(var, iterable, body)?;
+                            return Ok(stmt);
+                        }
                         Some(crate::ast::Type::Map(k, v)) => {
                             let k_ty = (**k).clone();
                             let v_ty = (**v).clone();
@@ -1180,6 +1236,144 @@ impl<'a> LoweringContext<'a> {
         Ok(CHIRBlock {
             stmts: chir_stmts,
             result,
+        })
+    }
+
+    /// w58b：以堆 cell 绑定一个被局部函数按引用捕获的变量。
+    ///
+    /// 局部槽 `name` 存 cell 指针（i32）；初始值写入 cell。之后对 `name` 的
+    /// 读/写经 `boxed_vars` 分支走 Load/Store，使局部函数对 `var` 的修改
+    /// 能回写到外层作用域（cjc：捕获可变变量仅允许直接调用）。
+    fn emit_boxed_binding(
+        &mut self,
+        name: &str,
+        ast_ty: crate::ast::Type,
+        value_chir: crate::chir::CHIRExpr,
+        value_wasm_ty: wasm_encoder::ValType,
+    ) -> Result<CHIRStmt, String> {
+        use crate::chir::{CHIRExpr, CHIRExprKind, CHIRStmt, CHIRBlock};
+        use wasm_encoder::ValType;
+        self.local_ast_types.insert(name.to_string(), ast_ty);
+        let cell = self.alloc_local_typed(format!("__cell_{}", name), ValType::I32);
+        self.rebind_local(name, cell);
+        let alloc_idx = self.rt_func_index("__alloc").unwrap_or(0);
+        let value_cast = self.insert_cast_if_needed(value_chir, value_wasm_ty);
+        let align = if matches!(value_wasm_ty, ValType::I64 | ValType::F64) { 3u32 } else { 2u32 };
+        let alloc_call = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: alloc_idx,
+                args: vec![CHIRExpr::new(CHIRExprKind::Integer(8), crate::ast::Type::Int32, ValType::I32)],
+            },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: cell, value: alloc_call },
+            CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Store {
+                    ptr: Box::new(CHIRExpr::new(CHIRExprKind::Local(cell), crate::ast::Type::Int32, ValType::I32)),
+                    value: Box::new(value_cast),
+                    offset: 0,
+                    align,
+                },
+                crate::ast::Type::Unit,
+                ValType::I32,
+            )),
+        ];
+        Ok(CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            crate::ast::Type::Unit,
+            ValType::I32,
+        )))
+    }
+
+    /// w58b：降低一处局部函数声明。闭包对象布局与 λ 一致：
+    /// `[fn_idx:i32][pad][cap0@8]...`。捕获值在声明点复制进对象；可变变量的
+    /// 「引用捕获」槽存外层 cell 指针；递归自引用槽存对象自身指针。
+    fn lower_local_func_decl(
+        &mut self,
+        f: &crate::ast::Function,
+    ) -> Result<CHIRStmt, String> {
+        use crate::chir::{CHIRExpr, CHIRExprKind, CHIRStmt, CHIRBlock};
+        use wasm_encoder::ValType;
+        let info = match self.local_funcs.get(&f.name).cloned() {
+            Some(i) => i,
+            None => {
+                return Ok(CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::Nop,
+                    crate::ast::Type::Unit,
+                    ValType::I32,
+                )))
+            }
+        };
+        let func_idx = self.rt_func_index(&info.synthetic_name).unwrap_or(0);
+        let alloc_idx = self.rt_func_index("__alloc").unwrap_or(0);
+        let obj_local = self.alloc_local_typed(format!("__closure_{}", f.name), ValType::I32);
+        let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_local), crate::ast::Type::Int32, ValType::I32);
+        let size = 8 + 8 * info.caps.len() as i64;
+        let alloc_call = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: alloc_idx,
+                args: vec![CHIRExpr::new(CHIRExprKind::Integer(size), crate::ast::Type::Int32, ValType::I32)],
+            },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
+        let mut stmts = vec![
+            CHIRStmt::Let { local_idx: obj_local, value: alloc_call },
+            CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Store {
+                    ptr: Box::new(obj_get()),
+                    value: Box::new(CHIRExpr::new(CHIRExprKind::Integer(func_idx as i64), crate::ast::Type::Int32, ValType::I32)),
+                    offset: 0,
+                    align: 2,
+                },
+                crate::ast::Type::Unit,
+                ValType::I32,
+            )),
+        ];
+        for (i, (cname, _cty)) in info.caps.iter().enumerate() {
+            let offset = 8 + 8 * i as u32;
+            let is_self = info.self_name.as_deref() == Some(cname.as_str());
+            let (val, align) = if is_self {
+                (obj_get(), 2u32)
+            } else if info.ref_caps.contains(cname) && self.boxed_vars.contains(cname.as_str()) {
+                // 引用捕获：存外层变量所在 cell 的指针（i32）。
+                let cell = self.get_local(cname.as_str()).unwrap_or(0);
+                (CHIRExpr::new(CHIRExprKind::Local(cell), crate::ast::Type::Int32, ValType::I32), 2u32)
+            } else {
+                // 值捕获：复制当前值（boxed 变量的 Var 读取已自动 Load 出值）。
+                let v = self.lower_expr(&crate::ast::Expr::Var(cname.clone()))?;
+                let align = match v.wasm_ty {
+                    ValType::I64 | ValType::F64 => 3u32,
+                    _ => 2u32,
+                };
+                (v, align)
+            };
+            stmts.push(CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Store {
+                    ptr: Box::new(obj_get()),
+                    value: Box::new(val),
+                    offset,
+                    align,
+                },
+                crate::ast::Type::Unit,
+                ValType::I32,
+            )));
+        }
+        // 绑定同名局部变量 = 闭包对象指针，并登记其函数类型（供 `f(...)` 解析）。
+        let fl = self.alloc_local_typed(f.name.clone(), ValType::I32);
+        self.local_ast_types.insert(
+            f.name.clone(),
+            crate::ast::Type::Function {
+                params: f.params.iter().map(|p| p.ty.clone()).collect(),
+                ret: Box::new(f.return_type.clone()),
+            },
+        );
+        let block = CHIRBlock { stmts, result: Some(Box::new(obj_get())) };
+        Ok(CHIRStmt::Let {
+            local_idx: fl,
+            value: CHIRExpr::new(CHIRExprKind::Block(block), crate::ast::Type::Int32, ValType::I32),
         })
     }
 

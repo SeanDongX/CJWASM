@@ -323,7 +323,9 @@ impl CHIRCodeGen {
             }
         }
         for cd in &program.classes {
-            let needs_vtable = cd.extends.is_some() || has_children.contains(&cd.name);
+            // w58a：Exception 基类强制带 RTTI 头（与 lower 端一致）。
+            let needs_vtable = cd.extends.is_some() || has_children.contains(&cd.name)
+                || cd.name == "Exception";
             self.class_has_vtable.insert(cd.name.clone(), needs_vtable);
         }
         // w56b：类型 id = program.classes 中的下标（与 lowering 端一致）
@@ -362,7 +364,12 @@ impl CHIRCodeGen {
     /// w56a：为每个 static 字段分配一个模块级 wasm 全局槽（索引从 2 起）。
     /// 槽名 `__static_<Class>_<field>` 与 lowering 端一致。
     fn build_static_globals(&mut self, program: &CHIRProgram) {
-        let mut idx: u32 = 2;
+        // w58a：异常状态槽占用 global 2（__exc_flag：0/1）与 global 3
+        // （__exc_val：异常对象指针 i32）。static 字段槽从 4 起。
+        // 全局段发射按 idx 升序，故 2、3 先于 static 槽发射，索引一致。
+        self.static_global_indices.insert("__exc_flag".to_string(), (2, ValType::I32));
+        self.static_global_indices.insert("__exc_val".to_string(), (3, ValType::I32));
+        let mut idx: u32 = 4;
         for cd in &program.classes {
             for f in &cd.fields {
                 if !f.is_static {
@@ -823,7 +830,8 @@ impl CHIRCodeGen {
             GlobalType { val_type: ValType::I32, mutable: true, shared: false },
             &ConstExpr::i32_const(0),
         );
-        // global 2..: w56a static 字段槽（初值 0，默认值由 __static_fields_init 写入）
+        // global 2..: w58a 异常状态槽（2=__exc_flag，3=__exc_val）+ w56a static 字段槽
+        //（从 4 起；初值 0，默认值由 __static_fields_init 写入）。按 idx 升序发射。
         {
             let mut st: Vec<(&String, &(u32, ValType))> = self.static_global_indices.iter().collect();
             st.sort_by_key(|(_, (i, _))| *i);
@@ -7230,6 +7238,10 @@ impl CHIRCodeGen {
                     wasm_func.instruction(&Instruction::Call(idx));
                 }
             }
+            // w58a：静态初始化（含 static init 块/静态字段初始化器）中抛出的
+            // 异常应终止程序（6.1.2.2(24)）。这些初始化以普通函数形式调用，
+            // 未捕获异常会置位 __exc_flag 并返回；此处若检测到挂起异常则 trap。
+            self.emit_pending_exc_trap(&mut wasm_func);
         }
 
         let has_result = !wasm_result_tys(&func.return_ty, func.return_wasm_ty).is_empty();
@@ -7246,8 +7258,24 @@ impl CHIRCodeGen {
             self.emit_block_void(&func.body, &mut wasm_func);
         }
 
+        // w58a：main 正常结束时若仍有未处理异常挂起（例如被调函数抛出、而
+        // 调用点未处于 try 中），按「未捕获即终止」trap（进程非零退出）。
+        // 结果值若在栈上（has_result），本检查不触碰它，End 前仍可正常返回。
+        if func.name == "main" && !is_init {
+            self.emit_pending_exc_trap(&mut wasm_func);
+        }
+
         wasm_func.instruction(&Instruction::End);
         codes.function(&wasm_func);
+    }
+
+    /// w58a：若全局异常标志非零则 trap（`if (__exc_flag != 0) unreachable`）。
+    fn emit_pending_exc_trap(&self, func: &mut wasm_encoder::Function) {
+        let exc_idx = self.static_global_indices.get("__exc_flag").map(|&(i, _)| i).unwrap_or(2);
+        func.instruction(&Instruction::GlobalGet(exc_idx));
+        func.instruction(&Instruction::If(BlockType::Empty));
+        func.instruction(&Instruction::Unreachable);
+        func.instruction(&Instruction::End);
     }
 
     fn emit_block(&self, block: &CHIRBlock, func: &mut wasm_encoder::Function) {
@@ -7262,6 +7290,14 @@ impl CHIRCodeGen {
     /// 判断 CHIRExpr 是否会在 WASM 栈上留下一个值
     /// 与 emit_expr 的实际行为保持一致，避免错误的 drop/local.set
     fn expr_produces_wasm_value_ctx(&self, expr: &CHIRExpr) -> bool {
+        // w58b：非空 match 一律以「结果块」发射（emit_match 的 has_result 对
+        // 非空分支取 Result），即使 AST 类型为 Unit 也会在栈上留下 i32；
+        // emit_expr_void 的 Match 分支亦无条件 Drop。若沿用下方 Unit→false，
+        // 嵌套 match 作为分支体时 emit_block_with_ty 会再补一个零，导致
+        // 「values remaining on stack at end of block」。
+        if matches!(&expr.kind, CHIRExprKind::Match { arms, .. } if !arms.is_empty()) {
+            return true;
+        }
         if matches!(expr.ty, Type::Unit | Type::Nothing) {
             return false;
         }
@@ -7310,6 +7346,10 @@ impl CHIRCodeGen {
 
     /// 静态版本（不需要 self 的场景，兼容旧调用）
     fn expr_produces_wasm_value(expr: &CHIRExpr) -> bool {
+        // w58b：非空 match 总是留下 i32（见 expr_produces_wasm_value_ctx 说明）。
+        if matches!(&expr.kind, CHIRExprKind::Match { arms, .. } if !arms.is_empty()) {
+            return true;
+        }
         if matches!(expr.ty, Type::Unit | Type::Nothing) {
             return false;
         }
@@ -7858,6 +7898,10 @@ impl CHIRCodeGen {
             }
 
             CHIRExprKind::Print { arg, newline, fd } => {
+                // w58a：若已有未处理异常挂起（__exc_flag != 0），跳过本次输出。
+                // 跨函数调用中抛出的异常会让表达式求值以默认值继续，但不应把该
+                // 占位值打印出来（如 `println(risky(-1))`：risky 抛出后不打印）。
+                let exc_idx = self.static_global_indices.get("__exc_flag").map(|&(i, _)| i).unwrap_or(2);
                 if let Some(arg_expr) = arg {
                     // 若参数是 Nop（如未实现的字符串插值），跳过输出（但仍输出换行）
                     let is_nop = matches!(&arg_expr.kind, CHIRExprKind::Nop);
@@ -7867,8 +7911,21 @@ impl CHIRCodeGen {
                                 func.instruction(&Instruction::Call(idx));
                             }
                         }
-                    } else {
+                    } else if self.expr_produces_wasm_value_ctx(arg_expr) {
+                        // w58a：先求值参数（跨函数调用可能置位异常标志并返回占位值），
+                        // 暂存到 scratch 内存槽；再以「无挂起异常」为条件从槽中取回并
+                        // 输出——异常挂起时整段跳过（不打印占位值）。
+                        // 注意：参数值必须在 if 块内部取回（块自包含），不能依赖跨越
+                        // if 边界的栈上值（wasm 块必须栈平衡）。
+                        let slot = self.expr_scratch_enter();
+                        func.instruction(&Instruction::I32Const(slot));
                         self.emit_expr(arg_expr, func);
+                        emit_store(arg_expr.wasm_ty, func);
+                        func.instruction(&Instruction::GlobalGet(exc_idx));
+                        func.instruction(&Instruction::I32Eqz);
+                        func.instruction(&Instruction::If(BlockType::Empty));
+                        func.instruction(&Instruction::I32Const(slot));
+                        emit_load(arg_expr.wasm_ty, func);
                         // 根据参数类型选择运行时助手函数
                         let rt_name = match (&arg_expr.ty, arg_expr.wasm_ty) {
                             (Type::Bool, _) => {
@@ -7927,6 +7984,11 @@ impl CHIRCodeGen {
                         if let Some(&idx) = self.func_indices.get(rt_name) {
                             func.instruction(&Instruction::Call(idx));
                         }
+                        func.instruction(&Instruction::End);
+                        self.expr_scratch_exit();
+                    } else {
+                        // 参数不产生栈值（Unit）：仅求值其副作用，不输出。
+                        self.emit_expr(arg_expr, func);
                     }
                 } else if *newline {
                     // 空 println：仅输出换行符

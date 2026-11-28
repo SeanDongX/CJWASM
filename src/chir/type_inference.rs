@@ -131,11 +131,13 @@ impl TypeInferenceContext {
             ctx.struct_fields.insert(struct_def.name.clone(), fields);
         }
 
-        // Range 虚拟结构体字段
+        // Range 虚拟结构体字段（w58c：新增 step / inclusive，与 lower.rs 布局一致）
         {
             let mut range_fields = HashMap::new();
             range_fields.insert("start".to_string(), Type::Int64);
             range_fields.insert("end".to_string(), Type::Int64);
+            range_fields.insert("step".to_string(), Type::Int64);
+            range_fields.insert("inclusive".to_string(), Type::Int64);
             ctx.struct_fields.insert("Range".to_string(), range_fields);
         }
 
@@ -301,6 +303,11 @@ impl TypeInferenceContext {
                 {
                     return Ok(sig.return_ty.clone());
                 }
+                // w58c：隐式泛型调用（无 type_args，原泛型定义已被单态化移除）。
+                // 按实参类型匹配 `name$Type$arity` 特化签名，取其返回类型。
+                if let Some(ret) = self.infer_specialized_call_return(name, args) {
+                    return Ok(ret);
+                }
                 // 内置函数
                 match name.as_str() {
                     "println" | "print" | "eprintln" | "eprint" => Ok(Type::Unit),
@@ -391,6 +398,14 @@ impl TypeInferenceContext {
                     Type::Tuple(types) => {
                         // 元组索引，返回第一个元素类型（简化）
                         Ok(types.first().cloned().unwrap_or(Type::Int64))
+                    }
+                    // w58c：HashMap 下标返回值类型。此前落到 `_ => Int64`，使
+                    // `m["a"][1]` 的内层下标把 ArrayList 指针当作 Int64 数组基址
+                    // （按 8 字节步长读 header，得到垃圾）。值类型为 ArrayList 时
+                    // 内层下标才能走 __arraylist_get。
+                    Type::Map(_, v) => Ok((*v).clone()),
+                    Type::Struct(n, args) if n == "HashMap" && args.len() == 2 => {
+                        Ok(args[1].clone())
                     }
                     _ => Ok(Type::Int64),
                 }
@@ -518,6 +533,11 @@ impl TypeInferenceContext {
                     for (pname, pty) in params {
                         sub.add_local(pname.clone(), pty.clone());
                     }
+                    // w58b：块体 λ 体内 let/var 入作用域，避免 `{ => let k=2; k*10 }`
+                    // 被推断为 Int32（与合成函数 i64 签名不一致 → call_indirect 失配）。
+                    if let Expr::Block(stmts, _) = body.as_ref() {
+                        sub.collect_locals_from_stmts(stmts);
+                    }
                     sub.infer_expr(body).ok()
                 }).or(Some(Type::Int64));
                 Ok(Type::Function { params: param_tys, ret: Box::new(ret) })
@@ -532,6 +552,11 @@ impl TypeInferenceContext {
                     _ => Ok(Type::Int64),
                 }
             }
+
+            // 块表达式 `{ stmts...; result }`：结果类型取 result 或末条表达式语句。
+            // 此前落入兜底 Int32，使块体 lambda（`{ x => let y = x+1; y*2 }`）
+            // 的返回类型被推断为 Int32 而实际计算为 Int64（D8）。
+            Expr::Block(..) => self.infer_block_result_ty(expr),
 
             // 其他表达式：保守推断为对象引用 (I32)
             _ => Ok(Type::Int32),
@@ -796,6 +821,44 @@ impl TypeInferenceContext {
         }
     }
 
+    /// w58c：隐式泛型调用的返回类型推断（见 Expr::Call 分支的说明）。
+    fn infer_specialized_call_return(&self, name: &str, args: &[Expr]) -> Option<Type> {
+        let prefix = format!("{}$", name);
+        let arg_tys: Vec<Type> = args.iter()
+            .map(|a| self.infer_expr(a).unwrap_or(Type::Int32))
+            .collect();
+        let mut strict: Vec<Type> = Vec::new();
+        let mut all: Vec<Type> = Vec::new();
+        for (key, sig) in self.functions.iter() {
+            if !key.starts_with(&prefix) || key.split('$').count() < 3 {
+                continue;
+            }
+            if sig.params.len() != args.len() {
+                continue;
+            }
+            all.push(sig.return_ty.clone());
+            let ok = sig.params.iter().zip(arg_tys.iter()).all(|(p, a)| match (p, a) {
+                (Type::Struct(pn, _), Type::Struct(an, _)) => pn == an,
+                (Type::Struct(_, _), _) | (_, Type::Struct(_, _)) => false,
+                (Type::TypeParam(_), _) => false,
+                _ => p == a,
+            });
+            if ok {
+                strict.push(sig.return_ty.clone());
+            }
+        }
+        strict.dedup_by(|a, b| *a == *b);
+        if strict.len() == 1 {
+            return strict.pop();
+        }
+        all.dedup_by(|a, b| *a == *b);
+        // 只有一个特化时直接采用（实参类型可能因缺少局部类型信息而推断不出）。
+        if all.len() == 1 {
+            return all.pop();
+        }
+        None
+    }
+
     fn resolve_type_names(name: &str, type_args: &[Type]) -> Vec<String> {
         let mut names = Vec::new();
         if !type_args.is_empty() {
@@ -815,6 +878,13 @@ impl TypeInferenceContext {
         // 遍历函数体收集 let/var 声明
         for stmt in &func.body {
             self.collect_locals_from_stmt(stmt);
+        }
+    }
+
+    /// 从语句序列收集局部变量类型（供 λ 块体推断其体内 let/var 类型）。
+    pub fn collect_locals_from_stmts(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            self.collect_locals_from_stmt(s);
         }
     }
 
@@ -1307,6 +1377,28 @@ mod tests {
     }
 
     #[test]
+    fn test_w58c_infer_index_map_value_type() {
+        // w58c：HashMap<K,V> 下标应返回 V（此前落到 Int64，使嵌套下标
+        // `m["a"][1]` 的 ArrayList 指针被当作 Int64 数组基址）。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.add_local(
+            "m".into(),
+            Type::Map(
+                Box::new(Type::String),
+                Box::new(Type::Struct("ArrayList".into(), vec![Type::Int64])),
+            ),
+        );
+        let expr = Expr::Index {
+            array: Box::new(Expr::Var("m".into())),
+            index: Box::new(Expr::String("a".into())),
+        };
+        assert_eq!(
+            ctx.infer_expr(&expr).unwrap(),
+            Type::Struct("ArrayList".into(), vec![Type::Int64])
+        );
+    }
+
+    #[test]
     fn test_infer_index_of_with_from_index_is_option() {
         // w51a: indexOf 的两参重载 indexOf(str, fromIndex) 同样返回 Option<Int64>。
         let ctx = TypeInferenceContext::new();
@@ -1531,6 +1623,7 @@ mod tests {
             catch_type: None,
             catch_types: vec![],
             catch_body: vec![Stmt::Expr(Expr::String("caught".into()))],
+            catch_clauses: vec![],
             finally_body: None,
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::String);
