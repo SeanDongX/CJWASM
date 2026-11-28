@@ -685,12 +685,19 @@ impl Parser {
                     None => return self.bail(ParseError::UnexpectedEof),
                 };
                 // 可选的宏属性/类型实参列表：@Assert[validator]、@AssertThrows[Exception]
-                if self.check(&Token::LBracket) {
+                let has_attr_list = self.check(&Token::LBracket);
+                if has_attr_list {
                     self.skip_balanced_mixed()?;
                 }
                 // 可选的实参列表
+                // w63b：@AssertThrows / @ExpectThrows 的 body 须为表达式或块，
+                // 解析失败时给出与 cjc 一致的宏语义诊断。
                 let args = if self.check(&Token::LParen) {
-                    self.parse_macro_args()?
+                    if name == "AssertThrows" || name == "ExpectThrows" {
+                        self.parse_throws_macro_args(&name)?
+                    } else {
+                        self.parse_macro_args(&name, has_attr_list)?
+                    }
                 } else {
                     Vec::new()
                 };

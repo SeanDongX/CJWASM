@@ -426,6 +426,8 @@ pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
     check_w28d_array_index_and_numeric(program, &mut errors);
     // w29c：浮点字面量后缀互斥（f16/f32/f64）+ 十进制 i64 溢出字面量。
     check_w29c_float_suffix_and_int_overflow(program, &mut errors);
+    // w63b：窄整数形参的整数字面量实参范围检查（构造/赋值以外的调用点）。
+    check_narrow_int_signature_args(program, &mut errors);
     // 3.2.3.2(7)：局部函数只能引用其之前声明的局部函数（互递归不支持）。
     check_w28d_local_func_forward_ref(program, &mut errors);
     // 10.1.3.1(1)：调用点早于同名局部函数声明时不解析到该局部函数，而回退到外层
@@ -33722,6 +33724,102 @@ fn check_w29c_float_suffix_and_int_overflow(program: &Program, errors: &mut Vec<
             w29c_check_int_overflow_stmts(body, errors);
         };
         w29c_scan_bodies(program, &mut scan);
+    }
+}
+
+// ─── w63b：窄整数形参的整数字面量实参范围检查 ───
+//
+// 单文件内声明可确定的自由函数（唯一签名、无默认/命名/变长/inout 形参）形参
+// 为定宽整数时，调用实参若是整数字面量且超出该类型取值范围，cjc 报
+// `error: the number '<n>' exceeds the value range of type '<T>'`
+// （构造/赋值以外的已知目标类型上下文）。重载等无法保守归一的形态不判定。
+fn narrow_int_type_range(t: &Type) -> Option<(&'static str, i128, i128)> {
+    match t {
+        Type::Int8 => Some(("Int8", -128, 127)),
+        Type::Int16 => Some(("Int16", -32768, 32767)),
+        Type::Int32 => Some(("Int32", i32::MIN as i128, i32::MAX as i128)),
+        Type::Int64 => Some(("Int64", i64::MIN as i128, i64::MAX as i128)),
+        Type::UInt8 => Some(("UInt8", 0, 255)),
+        Type::UInt16 => Some(("UInt16", 0, 65535)),
+        Type::UInt32 => Some(("UInt32", 0, u32::MAX as i128)),
+        Type::UInt64 => Some(("UInt64", 0, u64::MAX as i128)),
+        _ => None,
+    }
+}
+
+/// 整数字面量（含一元负号）的值；非字面量形态返回 None。
+fn narrow_int_literal_value(e: &Expr) -> Option<i128> {
+    match e {
+        Expr::Integer(v) => Some(*v as i128),
+        Expr::IntegerOverflow(v, None) => Some(*v as i128),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => narrow_int_literal_value(expr).map(|v| -v),
+        _ => None,
+    }
+}
+
+fn check_narrow_int_signature_args(program: &Program, errors: &mut Vec<SemanticError>) {
+    use crate::ast::Param;
+    let mut sigs: HashMap<&str, Vec<&[Param]>> = HashMap::new();
+    for f in &program.functions {
+        if f.name.contains('.') {
+            continue;
+        }
+        if f.params
+            .iter()
+            .any(|p| p.default.is_some() || p.variadic || p.is_named || p.is_inout)
+        {
+            continue;
+        }
+        sigs.entry(f.name.as_str()).or_default().push(f.params.as_slice());
+    }
+    let mut hits: Vec<String> = Vec::new();
+    {
+        let mut scan = |body: &[Stmt]| {
+            walk_stmts(body, &mut |e| {
+                if let Expr::Call {
+                    name,
+                    args,
+                    named_args,
+                    ..
+                } = e
+                {
+                    if !named_args.is_empty() {
+                        return;
+                    }
+                    let Some(list) = sigs.get(name.as_str()) else {
+                        return;
+                    };
+                    if list.len() != 1 {
+                        return;
+                    }
+                    let params = list[0];
+                    if params.len() != args.len() {
+                        return;
+                    }
+                    for (arg, p) in args.iter().zip(params.iter()) {
+                        let Some((ty, min, max)) = narrow_int_type_range(&p.ty) else {
+                            continue;
+                        };
+                        let Some(v) = narrow_int_literal_value(arg) else {
+                            continue;
+                        };
+                        if v < min || v > max {
+                            hits.push(format!(
+                                "error: the number '{}' exceeds the value range of type '{}'",
+                                v, ty
+                            ));
+                        }
+                    }
+                }
+            });
+        };
+        w29c_scan_bodies(program, &mut scan);
+    }
+    for message in hits {
+        errors.push(SemanticError { message });
     }
 }
 

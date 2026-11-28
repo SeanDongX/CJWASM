@@ -4,6 +4,189 @@ use super::{is_valid_raw_ident_text, ParseError, ParseErrorAt, Parser};
 use crate::ast::*;
 use crate::lexer::{StringOrInterpolated, Token};
 
+// ---------------------------------------------------------------------------
+// w63a：unittest 宏（@Test/@TestCase/@TestBuilder/@Configure/@Bench/@Strategy/
+// @BeforeAll 等）的声明级放置/冲突诊断。
+//
+// 这些宏由 std.unittest 宏实现，cjc 在宏展开阶段对「宏放在什么声明上」做校验。
+// 本编译器不做真实宏展开，改在解析阶段用已解析的声明形态（顶层/成员、泛型、
+// 返回类型、修饰符等）复现 cjc 的诊断，使 cjc 视为负例的用例被同样拒绝。
+// 每条规则一个函数，返回 `Some(诊断)` 表示应报错。
+// ---------------------------------------------------------------------------
+
+/// 属性名集合是否包含 `name`（属性名去掉 `[...]` 参数后按原样登记）。
+fn ut_has(attrs: &[String], name: &str) -> bool {
+    attrs.iter().any(|a| a == name)
+}
+
+/// 返回类型是否为 `Unit`（未书写返回类型视为 `Unit`）。
+fn ut_ret_is_unit(ret: &Option<Type>) -> bool {
+    match ret {
+        None => true,
+        Some(Type::Unit) => true,
+        _ => false,
+    }
+}
+
+/// 返回类型是否为 `TestSuite`（`@TestBuilder` 函数的强制返回类型）。
+fn ut_ret_is_testsuite(ret: &Option<Type>) -> bool {
+    matches!(ret, Some(Type::Struct(n, _)) if n == "TestSuite")
+}
+
+/// 显式形参数量（排除解析器注入的隐式 `this`/`self` 接收者）。
+fn ut_visible_param_count(params: &[Param]) -> usize {
+    params
+        .iter()
+        .filter(|p| p.name != "this" && p.name != "self")
+        .count()
+}
+
+/// 函数上的 unittest 宏校验。
+#[allow(clippy::too_many_arguments)]
+fn ut_check_function_attrs(
+    attrs: &[String],
+    name: &str,
+    top_level: bool,
+    in_test_class: bool,
+    is_foreign: bool,
+    is_unsafe: bool,
+    is_abstract: bool,
+    has_type_params: bool,
+    params: &[Param],
+    ret: &Option<Type>,
+) -> Option<String> {
+    // ---- @Test ----
+    if ut_has(attrs, "Test") {
+        // @Test 只能修饰顶层函数或类；修饰成员函数报「not top level」。
+        if !top_level {
+            return Some("@Test modified function is not top level".to_string());
+        }
+        // 顶层 @Test 函数的类型必须为 ()->Unit。
+        if !ut_ret_is_unit(ret) {
+            return Some("@Test modified function type is not ()->Unit".to_string());
+        }
+    }
+    // ---- @TestCase ----
+    if ut_has(attrs, "TestCase") {
+        if top_level {
+            return Some("@TestCase modified top level function".to_string());
+        }
+        if !in_test_class {
+            return Some(
+                "@TestCase must be used on a member of class annotated with @Test or @TestTemplate."
+                    .to_string(),
+            );
+        }
+        // 泛型 @TestCase 函数必须同时带 @Types 提供类型实参。
+        if has_type_params && !ut_has(attrs, "Types") {
+            let simple = name.rsplit('.').next().unwrap_or(name);
+            return Some(format!(
+                "Generic function {} requires a @Types macro to set up generic arguments",
+                simple
+            ));
+        }
+        if !ut_ret_is_unit(ret) {
+            return Some("@TestCase modified function type is not ()->Unit".to_string());
+        }
+    }
+    // ---- 生命周期钩子 ----
+    for hook in ["BeforeAll", "BeforeEach", "AfterEach", "AfterAll"] {
+        if ut_has(attrs, hook) && (top_level || !in_test_class) {
+            return Some(format!(
+                "@{} must be used on a member of class annotated with @Test or @TestTemplate.",
+                hook
+            ));
+        }
+    }
+    // ---- @Strategy ----
+    if ut_has(attrs, "Strategy") {
+        if is_unsafe {
+            return Some(
+                "Function modifier `unsafe` is not allowed on @Strategy annotated function"
+                    .to_string(),
+            );
+        }
+        if ut_has(attrs, "Bench") {
+            return Some("@Strategy macro can't be used together with @Bench".to_string());
+        }
+    }
+    // ---- @TestBuilder ----
+    if ut_has(attrs, "TestBuilder") {
+        if is_foreign {
+            return Some(
+                "@TestBuilder macro can't be used together with foreign modifier.".to_string(),
+            );
+        }
+        if is_unsafe {
+            return Some(
+                "@TestBuilder macro can't be used together with unsafe modifier.".to_string(),
+            );
+        }
+        if is_abstract {
+            return Some("@TestBuilder macro can't annotate abstract function.".to_string());
+        }
+        if ut_has(attrs, "Test") {
+            return Some("@TestBuilder macro can't be used together with @Test.".to_string());
+        }
+        // 形状检查（无参、返回 TestSuite）仅针对顶层 @TestBuilder 函数；成员上的
+        // @TestBuilder 不在此处扩展检查（避免误改既有可编译用例）。
+        if top_level {
+            if ut_visible_param_count(params) > 0 {
+                return Some(
+                    "@TestBuilder macro must be put on a function without parameters.".to_string(),
+                );
+            }
+            if !ut_ret_is_testsuite(ret) {
+                return Some("@TestBuilder function must return 'TestSuite'.".to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 类型声明（class / struct）上的 unittest 宏校验。
+fn ut_check_type_attrs(
+    attrs: &[String],
+    name: &str,
+    is_class: bool,
+    is_foreign: bool,
+    has_type_params: bool,
+) -> Option<String> {
+    if ut_has(attrs, "TestBuilder") {
+        return Some("@TestBuilder macro can only be put on function.".to_string());
+    }
+    if ut_has(attrs, "Strategy") {
+        return Some("@Strategy macro must be placed on a function".to_string());
+    }
+    if ut_has(attrs, "Test") {
+        if !is_class {
+            return Some("@Test macro can only be put on class or function.".to_string());
+        }
+        if is_foreign {
+            return Some("@Test modified foreign class".to_string());
+        }
+        if has_type_params && !ut_has(attrs, "Types") {
+            return Some(format!(
+                "Generic class {} requires a @Types macro to set up generic arguments",
+                name
+            ));
+        }
+    }
+    None
+}
+
+/// 顶层 `let`/`var`/`const` 上的 unittest 宏校验。
+fn ut_check_const_attrs(attrs: &[String]) -> Option<String> {
+    if ut_has(attrs, "TestBuilder") {
+        return Some("@TestBuilder macro can only be put on function.".to_string());
+    }
+    if ut_has(attrs, "Test") {
+        return Some("@Test macro can only be put on class or function.".to_string());
+    }
+    None
+}
+
+
 /// 成员声明修饰符集合。仓颉允许成员修饰符以任意顺序出现
 /// （如 `static public var`、`public override open func`），因此统一循环收集。
 #[derive(Default, Clone)]
@@ -513,9 +696,28 @@ impl Parser {
             if self.check(&Token::Foreign) {
                 // `@Annotation` 只能修饰类；foreign 声明不消费该标记，此处清除避免泄漏。
                 self.pending_annotation_attr = false;
+                // w63a：取走本声明的宏属性名（foreign class/foreign func 的 unittest 校验）。
+                let foreign_attrs = std::mem::take(&mut self.pending_attr_names);
+                let _ = std::mem::take(&mut self.pending_decl_attr);
                 self.advance();
-                // cjc: foreign { func ... } 块语法（多个 FFI 函数）
-                if self.check(&Token::LBrace) {
+                // cjc: foreign class Name { ... }（13.1.3.x）——为 @Test 诊断而解析。
+                if self.check(&Token::Class) {
+                    self.pending_decl_attr = !foreign_attrs.is_empty();
+                    let cls =
+                        self.parse_class_body(visibility, false, false, false, &foreign_attrs)?;
+                    self.pending_decl_attr = false;
+                    if let Some(msg) = ut_check_type_attrs(
+                        &foreign_attrs,
+                        &cls.name,
+                        true,
+                        true,
+                        !cls.type_params.is_empty(),
+                    ) {
+                        return self.bail(ParseError::Message(msg));
+                    }
+                    classes.push(cls);
+                } else if self.check(&Token::LBrace) {
+                    // cjc: foreign { func ... } 块语法（多个 FFI 函数）
                     self.advance(); // consume {
                     while !self.check(&Token::RBrace) && self.peek().is_some() {
                         // cjc: foreign 块内函数可带属性（如 @C func f(...)）
@@ -535,16 +737,43 @@ impl Parser {
                             return self.bail(ParseError::UnexpectedToken(Token::Func, msg));
                         }
                     }
+                    // w63a：@TestCase/@Test 等修饰 foreign 函数（顶层函数）。
+                    if let Some(msg) = ut_check_function_attrs(
+                        &foreign_attrs,
+                        &f.name,
+                        true,
+                        false,
+                        true,
+                        false,
+                        false,
+                        false,
+                        &f.params,
+                        &f.return_type,
+                    ) {
+                        return self.bail(ParseError::Message(msg));
+                    }
                     functions.push(f);
                 }
             } else {
                 // 本声明的属性标记（`@When`/`@Test` 等），供类声明保守豁免使用。
                 let decl_attr = std::mem::take(&mut self.pending_decl_attr);
+                // w63a：本声明的宏属性名（unittest 声明级校验用）。
+                let decl_attrs = std::mem::take(&mut self.pending_attr_names);
                 // 17.1(5)：`@Annotation` 修饰的类必须提供 const init。
                 let ann_attr = std::mem::take(&mut self.pending_annotation_attr);
                 match self.peek() {
                     Some(Token::Struct) => {
                         let sd = self.parse_struct_with_visibility(visibility, c_attr)?;
+                        // w63a：@Test 只能修饰类或函数，不能修饰结构体。
+                        if let Some(msg) = ut_check_type_attrs(
+                            &decl_attrs,
+                            &sd.name,
+                            false,
+                            false,
+                            !sd.type_params.is_empty(),
+                        ) {
+                            return self.bail(ParseError::Message(msg));
+                        }
                         if c_attr {
                             // 13.1.3.5(8)：@C 结构体不能带类型参数。
                             if !sd.type_params.is_empty() {
@@ -609,8 +838,19 @@ impl Parser {
                                 is_abstract,
                                 is_sealed,
                                 is_open,
+                                &decl_attrs,
                             )?;
                             self.pending_decl_attr = false;
+                            // w63a：类级 unittest 宏（@Test 泛型/foreign、@TestBuilder 目标）。
+                            if let Some(msg) = ut_check_type_attrs(
+                                &decl_attrs,
+                                &cls.name,
+                                true,
+                                false,
+                                !cls.type_params.is_empty(),
+                            ) {
+                                return self.bail(ParseError::Message(msg));
+                            }
                             // 17.1(5)：声明为注解类的 `@Annotation` 类必须至少提供
                             // 一个 const init 函数。
                             if ann_attr && !cls.inits.iter().any(|i| i.is_const) {
@@ -711,6 +951,21 @@ impl Parser {
                             }
                             f.is_c_func = true;
                         }
+                        // w63a：顶层函数的 unittest 宏放置/类型校验。
+                        if let Some(msg) = ut_check_function_attrs(
+                            &decl_attrs,
+                            &f.name,
+                            true,
+                            false,
+                            false,
+                            false,
+                            false,
+                            !f.type_params.is_empty(),
+                            &f.params,
+                            &f.return_type,
+                        ) {
+                            return self.bail(ParseError::Message(msg));
+                        }
                         functions.push(f)
                     }
                     // cjc: unsafe func — 忽略 unsafe 修饰符，当普通函数处理
@@ -727,6 +982,21 @@ impl Parser {
                             // 13.1.1(3)-(5)：unsafe 函数只能在 unsafe 上下文外调用，
                             // 且不得作为一等值使用。
                             f.is_unsafe = true;
+                            // w63a：`@Strategy unsafe func` 等。
+                            if let Some(msg) = ut_check_function_attrs(
+                                &decl_attrs,
+                                &f.name,
+                                true,
+                                false,
+                                false,
+                                true,
+                                false,
+                                !f.type_params.is_empty(),
+                                &f.params,
+                                &f.return_type,
+                            ) {
+                                return self.bail(ParseError::Message(msg));
+                            }
                             functions.push(f)
                         } else {
                             let tok = self.advance().unwrap_or(Token::Semicolon);
@@ -812,6 +1082,10 @@ impl Parser {
                     }
                     // cjc: 顶层常量 let/var/const name: Type = expr
                     Some(Token::Let) | Some(Token::Var) | Some(Token::Const) => {
+                        // w63a：@TestBuilder/@Test 不能修饰顶层变量。
+                        if let Some(msg) = ut_check_const_attrs(&decl_attrs) {
+                            return self.bail(ParseError::Message(msg));
+                        }
                         constants.extend(self.parse_top_level_const(visibility.clone())?);
                     }
                     // cjc: public/internal import ... — 带可见性的导入语句。
@@ -3502,20 +3776,26 @@ impl Parser {
     ) -> Result<crate::ast::ClassDef, ParseErrorAt> {
         // 解析可选修饰符: abstract / sealed / open（任意顺序，如 sealed abstract class）
         let (is_abstract, is_sealed, is_open) = self.parse_type_modifiers(&mut visibility);
-        self.parse_class_body(visibility, is_abstract, is_sealed, is_open)
+        self.parse_class_body(visibility, is_abstract, is_sealed, is_open, &[])
     }
 
     /// 解析类定义主体（修饰符已由调用方消费）。
+    ///
+    /// `class_attrs` 为类声明前的宏属性名（w63a：用于判断成员 @TestCase 等是否位于
+    /// @Test/@TestTemplate 类内）。
     fn parse_class_body(
         &mut self,
         visibility: Visibility,
         is_abstract: bool,
         is_sealed: bool,
         is_open: bool,
+        class_attrs: &[String],
     ) -> Result<crate::ast::ClassDef, ParseErrorAt> {
         // 类声明前的宏属性注解（`@Test`/`@TestTemplate` 等）在进入类体之前捕获，
         // 类体内部成员注解会改写 pending_decl_attr，故此处尽早记录。
         let has_decl_attr = self.pending_decl_attr;
+        // w63a：成员 @TestCase/@BeforeAll 等要求所在类带 @Test 或 @TestTemplate。
+        let in_test_class = class_attrs.iter().any(|a| a == "Test" || a == "TestTemplate");
         self.expect(Token::Class)?;
         let name = match self.advance_decl_name() {
             Some(n) => n,
@@ -4562,6 +4842,22 @@ impl Parser {
                 }
                 self.receiver_name = None;
                 self.current_type_params = prev_params;
+                // w63a：成员函数上的 unittest 宏（@Test/@TestCase/@TestBuilder 等）。
+                let member_attrs = std::mem::take(&mut self.pending_attr_names);
+                if let Some(msg) = ut_check_function_attrs(
+                    &member_attrs,
+                    &m_name,
+                    false,
+                    in_test_class,
+                    false,
+                    mods.is_unsafe,
+                    mods.is_abstract,
+                    !type_params.is_empty(),
+                    &params,
+                    &return_type,
+                ) {
+                    return self.bail(ParseError::Message(msg));
+                }
                 methods.push(crate::ast::ClassMethod {
                     override_,
                     has_override_kw: mods.has_override_kw,

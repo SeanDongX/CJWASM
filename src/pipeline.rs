@@ -468,6 +468,186 @@ fn separate_hex_range(source: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+// ─── w63b：窄整数实参字面量范围检查 ───
+//
+// std.random 的 `nextInt8/16/32/64`、`nextUInt8/16/32/64` 形参为定宽整数。
+// 调用实参若是整数字面量且超出对应类型取值范围，cjc 报
+// `error: the number '<n>' exceeds the value range of type '<T>'`（列号指向字面量）。
+// std 导入的签名在 CJWasm 中不可见，故按方法名查内置约定表（任务允许）。
+// 该检查在词法之前基于源码完成：超过 u64 的字面量（如 2^64）无法进入词法，
+// 在此统一给出与 cjc 一致的诊断，避免退化为「未知字符」词法错误。
+fn narrow_int_method_type(name: &str) -> Option<(&'static str, i128, i128)> {
+    match name {
+        "nextInt8" => Some(("Int8", -128, 127)),
+        "nextInt16" => Some(("Int16", -32768, 32767)),
+        "nextInt32" => Some(("Int32", i32::MIN as i128, i32::MAX as i128)),
+        "nextInt64" => Some(("Int64", i64::MIN as i128, i64::MAX as i128)),
+        "nextUInt8" => Some(("UInt8", 0, 255)),
+        "nextUInt16" => Some(("UInt16", 0, 65535)),
+        "nextUInt32" => Some(("UInt32", 0, u32::MAX as i128)),
+        "nextUInt64" => Some(("UInt64", 0, u64::MAX as i128)),
+        _ => None,
+    }
+}
+
+/// 从方法名后的 `(` 起，识别「单个整数字面量实参」。返回 `(值, 回显文本)`；
+/// 值超出 `i128` 时以 `None` 表示（必然超出所有定宽整数范围）。
+fn scan_narrow_literal_arg(src: &str, start: usize) -> Option<(Option<i128>, String)> {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = start;
+    let skip_ws = |mut i: usize| {
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        i
+    };
+    i = skip_ws(i);
+    if i >= n || b[i] != b'(' {
+        return None;
+    }
+    i = skip_ws(i + 1);
+    let mut neg = false;
+    if i < n && b[i] == b'-' {
+        neg = true;
+        i = skip_ws(i + 1);
+    }
+    let mut digits = String::new();
+    while i < n && (b[i].is_ascii_digit() || b[i] == b'_') {
+        if b[i] != b'_' {
+            digits.push(b[i] as char);
+        }
+        i += 1;
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    // 字面量之后必须紧跟 `)` 或 `,`（允许空白），否则实参不是纯整数字面量。
+    let j = skip_ws(i);
+    if !(j < n && (b[j] == b')' || b[j] == b',')) {
+        return None;
+    }
+    let magnitude = digits.parse::<i128>().ok();
+    let value = magnitude.map(|m| if neg { -m } else { m });
+    let text = if neg { format!("-{}", digits) } else { digits };
+    Some((value, text))
+}
+
+/// 扫描源码中的窄整数方法调用，返回与 cjc 文本一致的诊断列表。
+///
+/// 自行跳过行/块注释（块注释可嵌套）、字符串、Rune、反引号标识符，
+/// 避免在注释或字符串中误判。
+fn check_narrow_int_call_literals(source: &str) -> Vec<String> {
+    let b = source.as_bytes();
+    let n = b.len();
+    let mut errors = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let c = b[i];
+        // 行注释
+        if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // 块注释（Cangjie 支持嵌套）
+        if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // 字符串（含三引号）
+        if c == b'"' {
+            if i + 2 < n && b[i + 1] == b'"' && b[i + 2] == b'"' {
+                i += 3;
+                while i < n {
+                    if i + 2 < n && b[i] == b'"' && b[i + 1] == b'"' && b[i + 2] == b'"' {
+                        i += 3;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+                while i < n {
+                    if b[i] == b'\\' {
+                        i += 2;
+                    } else if b[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        // Rune 字面量
+        if c == b'\'' {
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' {
+                    i += 2;
+                } else if b[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // 反引号原始标识符
+        if c == b'`' {
+            i += 1;
+            while i < n {
+                if b[i] == b'`' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if let Some((ty, min, max)) = narrow_int_method_type(&source[start..i]) {
+                if let Some((value, text)) = scan_narrow_literal_arg(source, i) {
+                    let out_of_range = match value {
+                        Some(v) => v < min || v > max,
+                        None => true,
+                    };
+                    if out_of_range {
+                        errors.push(format!(
+                            "error: the number '{}' exceeds the value range of type '{}'",
+                            text, ty
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    errors
+}
+
 /// 解析源代码字符串为 Program AST（仅词法 + 语法，**不做语义校验**）。
 ///
 /// 供多文件编译：逐文件弦解析后再合并、对合并结果统一校验，避免把同包其它
@@ -477,6 +657,16 @@ pub fn parse_source_ast(source: &str) -> Result<Program, String> {
     check_quote_dollar_prefix(&source).map_err(|e| format!("语法错误: {}", e))?;
     check_quote_paren_balance(&source).map_err(|e| format!("语法错误: {}", e))?;
     let source = strip_quote_contents(&source);
+    // w63b：窄整数实参字面量范围检查（词法前，兼容超过 u64 的字面量）。
+    // 仅在文件导入 std.random 时生效，避免误拒用户自定义的同名方法。
+    let narrow_errors = if source.contains("std.random") {
+        check_narrow_int_call_literals(&source)
+    } else {
+        Vec::new()
+    };
+    if !narrow_errors.is_empty() {
+        return Err(format!("语义错误: {}", narrow_errors.join("\n")));
+    }
     let source = separate_hex_range(&source);
     let lexer = Lexer::new(&source);
     let tokens: Result<Vec<_>, _> = lexer.collect();
