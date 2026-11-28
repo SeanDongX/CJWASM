@@ -98,6 +98,12 @@ const RT_ARR_INDEX_OF: &str = "__arr_index_of";
 const RT_ARR_INDEX_OF_F: &str = "__arr_index_of_f";
 const RT_ARR_SLICE: &str = "__arr_slice";
 const RT_ARR_CONCAT: &str = "__arr_concat";
+/// w67d：数组切片边界守卫（越界抛 IndexOutOfBoundsException，消息对齐 cjc）。
+const RT_ARR_SLICE_GUARD: &str = "__arr_slice_guard";
+/// w67d：HashSet<struct> 元素按用户 hashCode/operator == 去重与查找。
+const RT_HASHSET_ADD_STRUCT: &str = "__hashset_add_struct";
+const RT_HASHSET_CONTAINS_STRUCT: &str = "__hashset_contains_struct";
+const RT_HASHSET_REMOVE_STRUCT: &str = "__hashset_remove_struct";
 // w54c: 无符号 i64 → 字符串（UInt64/UIntNative 打印）
 const RT_U64_TO_STR: &str = "__u64_to_str";
 // w54b: String API / 迭代 / 插值余项（追加于末尾，保持既有助手索引稳定）
@@ -234,6 +240,9 @@ const RT_NAMES: &[&str] = &[
     RT_STR_RUNE_AT,
     // w62c: std.convert parse 助手（追加于末尾；lower.rs 镜像须同步）
     RT_PARSE_I64, RT_PARSE_F64,
+    // w67d: 切片边界守卫与 HashSet<struct> 自定义哈希/相等（追加于末尾；lower.rs 镜像须同步）
+    RT_ARR_SLICE_GUARD,
+    RT_HASHSET_ADD_STRUCT, RT_HASHSET_CONTAINS_STRUCT, RT_HASHSET_REMOVE_STRUCT,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -757,6 +766,9 @@ impl CHIRCodeGen {
             "The part of value convert failed.",
             "Starting with \"+\" is illegal in Int64.",
             "The string does not comply with the floating point number syntax.",
+            // w67d：切片越界异常动态消息片段（对齐 cjc 1.0.5）。
+            ", and the range is out of bounds.",
+            "The size of Array is ", ", start is ", ", length is ",
         ] {
             self.intern_string(m);
         }
@@ -926,6 +938,18 @@ impl CHIRCodeGen {
             self.func_indices.insert(name.to_string(), idx);
             if let Some(params) = RT_PARAM_TYPES.get(i) {
                 self.func_param_types.insert(idx, params.to_vec());
+            }
+        }
+        // w67d：新增助手（追加在 RT_PARAM_TYPES 历史长度之外）按名字显式登记
+        // 形参类型，避免依赖位置数组的对齐（该数组历史上短于 RT_NAMES）。
+        for (name, params) in [
+            (RT_ARR_SLICE_GUARD, vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32]),
+            (RT_HASHSET_ADD_STRUCT, vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32]),
+            (RT_HASHSET_CONTAINS_STRUCT, vec![ValType::I32, ValType::I64, ValType::I32]),
+            (RT_HASHSET_REMOVE_STRUCT, vec![ValType::I32, ValType::I64, ValType::I32]),
+        ] {
+            if let Some(&idx) = self.func_indices.get(name) {
+                self.func_param_types.insert(idx, params);
             }
         }
 
@@ -1228,6 +1252,12 @@ impl CHIRCodeGen {
         // (i32, i32) → i32: __str_concat (str_ptr, str_ptr → str_ptr)
         let ty_i32i32_i32 = types.len();
         types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+        // w67d：登记到 CallIndirect 签名表，供 HashSet<struct> 的 operator ==
+        // call_indirect 在无同名用户函数签名时也能取到该类型索引。
+        self.func_type_by_sig
+            .borrow_mut()
+            .entry((vec![ValType::I32, ValType::I32], vec![ValType::I32]))
+            .or_insert(ty_i32i32_i32);
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
         // f64 → i32: __f64_to_str (float → string pointer)
@@ -1549,6 +1579,33 @@ impl CHIRCodeGen {
         types.ty().function(vec![ValType::I32], vec![ValType::F64]);
         functions.function(ty_i32_f64p);
         rt_type_indices.push(ty_i32_f64p);
+        // w67d: __arr_slice_guard: (i32, i64, i64, i32) → ()
+        let ty_guard = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32],
+            vec![],
+        );
+        functions.function(ty_guard);
+        rt_type_indices.push(ty_guard);
+        // w67d: __hashset_add_struct: (i32, i64, i64, i32) → i32
+        let ty_hs_add_struct = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32],
+            vec![ValType::I32],
+        );
+        functions.function(ty_hs_add_struct);
+        rt_type_indices.push(ty_hs_add_struct);
+        // w67d: __hashset_contains_struct: (i32, i64, i32) → i32
+        let ty_hs_find_struct = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::I64, ValType::I32],
+            vec![ValType::I32],
+        );
+        functions.function(ty_hs_find_struct);
+        rt_type_indices.push(ty_hs_find_struct);
+        // w67d: __hashset_remove_struct: (i32, i64, i32) → i32
+        functions.function(ty_hs_find_struct);
+        rt_type_indices.push(ty_hs_find_struct);
         rt_type_indices
     }
 
@@ -1731,6 +1788,11 @@ impl CHIRCodeGen {
         // w62c: parse 助手（顺序须与 RT_NAMES 一致）
         codes.function(&self.build_rt_parse_i64());
         codes.function(&self.build_rt_parse_f64());
+        // w67d: 切片边界守卫 / HashSet<struct> 自定义哈希（顺序须与 RT_NAMES 一致）
+        codes.function(&self.build_rt_arr_slice_guard());
+        codes.function(&self.build_rt_hashset_add_struct());
+        codes.function(&self.build_rt_hashset_find_struct(false));
+        codes.function(&self.build_rt_hashset_find_struct(true));
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -2010,6 +2072,9 @@ impl CHIRCodeGen {
             // str(len)
             f.instruction(&LocalGet(0));
             f.instruction(&I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+            // w67d：视图头最高位是视图标记，消息中的长度须屏蔽（普通数组不变）。
+            f.instruction(&I32Const(i32::MAX));
+            f.instruction(&I32And);
             f.instruction(&I64ExtendI32U);
             f.instruction(&Call(i64s));
             f.instruction(&Call(concat));
@@ -10386,13 +10451,24 @@ impl CHIRCodeGen {
                 }
                 CHIRPattern::TypeTest { binding, binding_wasm_ty, test } => {
                     // v65（D3）：subject 为 Any 盒 `[tag@0][payload@4]`。
-                    // 先无条件绑定（读盒内载荷），再按 tag/RTTI 判别并叠加守卫。
+                    // w67b（D4）：subject 亦可直接是类/接口对象指针（subject_is_box=false）。
+                    // 先无条件绑定（Any 盒读盒内载荷 / 直接类取对象指针），再按
+                    // tag/RTTI 判别并叠加守卫。
+                    let subject_is_box = match test {
+                        crate::chir::CHIRAnyTest::Tag(_) => true,
+                        crate::chir::CHIRAnyTest::Class { subject_is_box, .. } => *subject_is_box,
+                    };
                     if let Some(local_idx) = binding {
                         func.instruction(&Instruction::I32Const(MATCH_SAVE));
                         func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
-                        func.instruction(&Instruction::I32Const(4));
-                        func.instruction(&Instruction::I32Add);
-                        emit_load(*binding_wasm_ty, func);
+                        if subject_is_box {
+                            func.instruction(&Instruction::I32Const(4));
+                            func.instruction(&Instruction::I32Add);
+                            emit_load(*binding_wasm_ty, func);
+                        } else if *binding_wasm_ty != ValType::I32 {
+                            // 直接对象指针（I32）；目标局部类型不同则转换。
+                            self.emit_cast(ValType::I32, *binding_wasm_ty, func);
+                        }
                         func.instruction(&Instruction::LocalSet(*local_idx));
                     }
                     match test {
@@ -10411,40 +10487,64 @@ impl CHIRCodeGen {
                                 func.instruction(&Instruction::End);
                             }
                         }
-                        crate::chir::CHIRAnyTest::Class { accepted_ids } => {
-                            // box tag == ANY_TAG_OBJECT ?
-                            func.instruction(&Instruction::I32Const(MATCH_SAVE));
-                            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
-                            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
-                            func.instruction(&Instruction::I32Const(crate::chir::ANY_TAG_OBJECT));
-                            func.instruction(&Instruction::I32Eq);
-                            func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
-                            // 对象指针 = 盒载荷；RTTI tag 在 obj+0。
-                            // accepted_ids 的或链：rtti tag == id（每次重读 rtti，避免额外局部）
-                            if accepted_ids.is_empty() {
-                                func.instruction(&Instruction::I32Const(0));
-                            } else {
-                                for (k, id) in accepted_ids.iter().enumerate() {
-                                    func.instruction(&Instruction::I32Const(MATCH_SAVE));
-                                    func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
-                                    func.instruction(&Instruction::I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
-                                    func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
-                                    func.instruction(&Instruction::I32Const(*id));
-                                    func.instruction(&Instruction::I32Eq);
-                                    if k > 0 { func.instruction(&Instruction::I32Or); }
-                                }
-                            }
-                            // 类匹配成功再求守卫（守卫可能解引用绑定对象）
-                            if let Some(guard_expr) = &arm.guard {
+                        crate::chir::CHIRAnyTest::Class { accepted_ids, subject_is_box } => {
+                            if *subject_is_box {
+                                // box tag == ANY_TAG_OBJECT ?
+                                func.instruction(&Instruction::I32Const(MATCH_SAVE));
+                                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                func.instruction(&Instruction::I32Const(crate::chir::ANY_TAG_OBJECT));
+                                func.instruction(&Instruction::I32Eq);
                                 func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
-                                self.emit_guard_cond(guard_expr, func);
+                                // 对象指针 = 盒载荷；RTTI tag 在 obj+0。
+                                // accepted_ids 的或链：rtti tag == id（每次重读 rtti，避免额外局部）
+                                if accepted_ids.is_empty() {
+                                    func.instruction(&Instruction::I32Const(0));
+                                } else {
+                                    for (k, id) in accepted_ids.iter().enumerate() {
+                                        func.instruction(&Instruction::I32Const(MATCH_SAVE));
+                                        func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                        func.instruction(&Instruction::I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
+                                        func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                        func.instruction(&Instruction::I32Const(*id));
+                                        func.instruction(&Instruction::I32Eq);
+                                        if k > 0 { func.instruction(&Instruction::I32Or); }
+                                    }
+                                }
+                                // 类匹配成功再求守卫（守卫可能解引用绑定对象）
+                                if let Some(guard_expr) = &arm.guard {
+                                    func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                                    self.emit_guard_cond(guard_expr, func);
+                                    func.instruction(&Instruction::Else);
+                                    func.instruction(&Instruction::I32Const(0));
+                                    func.instruction(&Instruction::End);
+                                }
                                 func.instruction(&Instruction::Else);
                                 func.instruction(&Instruction::I32Const(0));
                                 func.instruction(&Instruction::End);
+                            } else {
+                                // w67b（D4）：选择子即对象指针；读 obj+0 的 type-id，
+                                // 命中 ⇔ type-id ∈ 目标类型祖先链（accepted_ids）。
+                                if accepted_ids.is_empty() {
+                                    func.instruction(&Instruction::I32Const(0));
+                                } else {
+                                    for (k, id) in accepted_ids.iter().enumerate() {
+                                        func.instruction(&Instruction::I32Const(MATCH_SAVE));
+                                        func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                        func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                        func.instruction(&Instruction::I32Const(*id));
+                                        func.instruction(&Instruction::I32Eq);
+                                        if k > 0 { func.instruction(&Instruction::I32Or); }
+                                    }
+                                }
+                                if let Some(guard_expr) = &arm.guard {
+                                    func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                                    self.emit_guard_cond(guard_expr, func);
+                                    func.instruction(&Instruction::Else);
+                                    func.instruction(&Instruction::I32Const(0));
+                                    func.instruction(&Instruction::End);
+                                }
                             }
-                            func.instruction(&Instruction::Else);
-                            func.instruction(&Instruction::I32Const(0));
-                            func.instruction(&Instruction::End);
                         }
                     }
                     func.instruction(&Instruction::If(block_ty));
@@ -11238,6 +11338,507 @@ impl CHIRCodeGen {
         f.instruction(&End);
         f
     }
+    /// w67d：用调用方已构造好的消息指针（局部 `msg_local`）抛出异常。
+    /// 与 `emit_raise_exc_full` 相同的前置守卫/状态写入，但消息来自局部而非
+    /// 静态字面量或固定的数组下标格式。
+    fn emit_raise_exc_msg_local(
+        &self,
+        f: &mut wasm_encoder::Function,
+        exc_local: u32,
+        msg_local: u32,
+        type_name: &str,
+        ret: Option<ValType>,
+    ) {
+        use wasm_encoder::Instruction::*;
+        let exc_flag = self.static_global_indices.get("__exc_flag").map(|&(i, _)| i).unwrap_or(2);
+        let exc_val = self.static_global_indices.get("__exc_val").map(|&(i, _)| i).unwrap_or(3);
+        let exc_name = self.static_global_indices.get("__exc_name").map(|&(i, _)| i).unwrap_or(5);
+        let exc_msg = self.static_global_indices.get("__exc_msg").map(|&(i, _)| i).unwrap_or(7);
+        let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
+        let tid = self
+            .class_type_ids
+            .get(type_name)
+            .or_else(|| self.class_type_ids.get("Exception"))
+            .copied()
+            .unwrap_or(0) as i32;
+        let name_addr = self.string_addresses.get(type_name).copied().unwrap_or(0) as i32;
+        f.instruction(&GlobalGet(exc_flag));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(8));
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(exc_local));
+        // mem[p+0] = type_id（RTTI 头）
+        f.instruction(&LocalGet(exc_local));
+        f.instruction(&I32Const(tid));
+        f.instruction(&I32Store(MemArg { offset: 0, align: 2, memory_index: 0 }));
+        // mem[p+4] = 消息指针
+        f.instruction(&LocalGet(exc_local));
+        f.instruction(&LocalGet(msg_local));
+        f.instruction(&I32Store(MemArg { offset: 4, align: 2, memory_index: 0 }));
+        f.instruction(&LocalGet(exc_local));
+        f.instruction(&GlobalSet(exc_val));
+        f.instruction(&I32Const(name_addr));
+        f.instruction(&GlobalSet(exc_name));
+        f.instruction(&LocalGet(exc_local));
+        f.instruction(&I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
+        f.instruction(&GlobalSet(exc_msg));
+        f.instruction(&I32Const(1));
+        f.instruction(&GlobalSet(exc_flag));
+        let exc_line = self.static_global_indices.get("__exc_line").map(|&(i, _)| i).unwrap_or(5);
+        let frame_line = self.static_global_indices.get("__exc_frame_line").map(|&(i, _)| i).unwrap_or(8);
+        f.instruction(&GlobalGet(exc_line));
+        f.instruction(&GlobalSet(frame_line));
+        let snap_idx = self.func_indices.get(RT_EXC_SNAPSHOT).copied().unwrap_or(0);
+        f.instruction(&Call(snap_idx));
+        let stdg = self.static_global_indices.get("__exc_std_frames").map(|&(i, _)| i).unwrap_or(0);
+        f.instruction(&I32Const(0));
+        f.instruction(&GlobalSet(stdg));
+        f.instruction(&End);
+        match ret {
+            Some(ValType::I64) => { f.instruction(&I64Const(0)); f.instruction(&Return); }
+            Some(ValType::F64) => { f.instruction(&F64Const(0.0)); f.instruction(&Return); }
+            Some(_) => { f.instruction(&I32Const(0)); f.instruction(&Return); }
+            None => { f.instruction(&Return); }
+        }
+    }
+
+    /// w67d：`__arr_slice_guard(arr: i32, start: i64, end_or_len: i64, mode: i32)`。
+    /// mode=0（区间切片）：`0 <= start <= end <= size`；mode=1（`slice(start,len)`）：
+    /// `start >= 0 && len >= 0 && start+len <= size`。越界时抛
+    /// IndexOutOfBoundsException，消息逐字节对齐 cjc 1.0.5：
+    /// - 区间：`The length of the array is {size}, and the range is out of bounds.`
+    /// - 方法：`The size of Array is {size}, start is {start}, length is {len}.`
+    fn build_rt_arr_slice_guard(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
+        let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
+        let prefix_range = self
+            .string_addresses
+            .get("The length of the array is ")
+            .copied()
+            .unwrap_or(0) as i32;
+        let suffix_range = self
+            .string_addresses
+            .get(", and the range is out of bounds.")
+            .copied()
+            .unwrap_or(0) as i32;
+        let prefix_slice = self.string_addresses.get("The size of Array is ").copied().unwrap_or(0) as i32;
+        let mid_start = self.string_addresses.get(", start is ").copied().unwrap_or(0) as i32;
+        let mid_len = self.string_addresses.get(", length is ").copied().unwrap_or(0) as i32;
+        let dot = self.string_addresses.get(".").copied().unwrap_or(0) as i32;
+        // params 0=arr,1=start,2=end|len,3=mode; locals 4=i64 size,5=i32 msg,6=i32 exc
+        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I64), (2, ValType::I32)]);
+        // size = (load(arr) & 0x7fffffff) as u32 → i64
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&LocalSet(4));
+        // bad = (start < 0) || (mode==0 ? (end < start || end > size)
+        //                               : (len < 0 || start+len > size))
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Const(0));
+        f.instruction(&I64LtS);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Result(ValType::I32)));
+        {
+            f.instruction(&LocalGet(2));
+            f.instruction(&LocalGet(1));
+            f.instruction(&I64LtS);
+            f.instruction(&LocalGet(2));
+            f.instruction(&LocalGet(4));
+            f.instruction(&I64GtS);
+            f.instruction(&I32Or);
+        }
+        f.instruction(&Else);
+        {
+            f.instruction(&LocalGet(2));
+            f.instruction(&I64Const(0));
+            f.instruction(&I64LtS);
+            f.instruction(&LocalGet(1));
+            f.instruction(&LocalGet(2));
+            f.instruction(&I64Add);
+            f.instruction(&LocalGet(4));
+            f.instruction(&I64GtS);
+            f.instruction(&I32Or);
+        }
+        f.instruction(&End);
+        f.instruction(&I32Or);
+        f.instruction(&If(BlockType::Empty));
+        {
+            // msg = mode==0 ? prefix_range : prefix_slice
+            f.instruction(&LocalGet(3));
+            f.instruction(&I32Eqz);
+            f.instruction(&If(BlockType::Empty));
+            f.instruction(&I32Const(prefix_range));
+            f.instruction(&LocalSet(5));
+            f.instruction(&Else);
+            f.instruction(&I32Const(prefix_slice));
+            f.instruction(&LocalSet(5));
+            f.instruction(&End);
+            // msg += str(size)
+            f.instruction(&LocalGet(5));
+            f.instruction(&LocalGet(4));
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(5));
+            // mode 特定尾部
+            f.instruction(&LocalGet(3));
+            f.instruction(&I32Eqz);
+            f.instruction(&If(BlockType::Empty));
+            {
+                f.instruction(&LocalGet(5));
+                f.instruction(&I32Const(suffix_range));
+                f.instruction(&Call(concat));
+                f.instruction(&LocalSet(5));
+            }
+            f.instruction(&Else);
+            {
+                f.instruction(&LocalGet(5));
+                f.instruction(&I32Const(mid_start));
+                f.instruction(&Call(concat));
+                f.instruction(&LocalSet(5));
+                f.instruction(&LocalGet(5));
+                f.instruction(&LocalGet(1));
+                f.instruction(&Call(i64s));
+                f.instruction(&Call(concat));
+                f.instruction(&LocalSet(5));
+                f.instruction(&LocalGet(5));
+                f.instruction(&I32Const(mid_len));
+                f.instruction(&Call(concat));
+                f.instruction(&LocalSet(5));
+                f.instruction(&LocalGet(5));
+                f.instruction(&LocalGet(2));
+                f.instruction(&Call(i64s));
+                f.instruction(&Call(concat));
+                f.instruction(&LocalSet(5));
+                f.instruction(&LocalGet(5));
+                f.instruction(&I32Const(dot));
+                f.instruction(&Call(concat));
+                f.instruction(&LocalSet(5));
+            }
+            f.instruction(&End);
+            self.emit_raise_exc_msg_local(&mut f, 6, 5, "IndexOutOfBoundsException", None);
+        }
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// w67d：`__hashset_add_struct(set: i32, val: i64, hash: i64, eq_fn: i32) -> i32`。
+    ///
+    /// HashSet 桶布局 `[val:i64 @0][occupied:i32 @8]`（stride 12），头部
+    /// `[size@0][cap@4][buckets@8][modCount@12]`。先按负载因子扩容（自己的复制式
+    /// grow，仅搬运占用项，不改哈希位置——查找用全表扫描，位置无关），再全表
+    /// 用元素 `operator ==` 判定重复，未重复则按 hash 探测插入。返回 1=已插入，
+    /// 0=已存在。
+    fn build_rt_hashset_add_struct(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
+        let eq_ty = self.find_or_create_func_type_idx(&[ValType::I32, ValType::I32], &[ValType::I32]);
+        // locals 4..13（均为 i32）：
+        // 4=cap 5=buckets 6=i 7=entry 8=idx/target 9=size 10=newcap 11=newbuckets
+        // 12=j 13=old_buckets
+        let mut f = wasm_encoder::Function::new(vec![(10, ValType::I32)]);
+        // cap / size
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalSet(9));
+        // if (size + 1) * 4 >= cap * 3 → grow
+        f.instruction(&LocalGet(9));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Mul);
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(3));
+        f.instruction(&I32Mul);
+        f.instruction(&I32GeU);
+        f.instruction(&If(BlockType::Empty));
+        {
+            // newcap = cap * 2
+            f.instruction(&LocalGet(4));
+            f.instruction(&I32Const(2));
+            f.instruction(&I32Mul);
+            f.instruction(&LocalSet(10));
+            // newbuckets = alloc(newcap * 12)
+            f.instruction(&LocalGet(10));
+            f.instruction(&I32Const(12));
+            f.instruction(&I32Mul);
+            f.instruction(&Call(alloc_idx));
+            f.instruction(&LocalSet(11));
+            // 清零 newcap*12 字节
+            f.instruction(&I32Const(0));
+            f.instruction(&LocalSet(6));
+            f.instruction(&Block(BlockType::Empty));
+            f.instruction(&Loop(BlockType::Empty));
+            f.instruction(&LocalGet(6));
+            f.instruction(&LocalGet(10));
+            f.instruction(&I32Const(12));
+            f.instruction(&I32Mul);
+            f.instruction(&I32GeU);
+            f.instruction(&BrIf(1));
+            f.instruction(&LocalGet(11));
+            f.instruction(&LocalGet(6));
+            f.instruction(&I32Add);
+            f.instruction(&I32Const(0));
+            f.instruction(&I32Store8(mem(0, 0)));
+            f.instruction(&LocalGet(6));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Add);
+            f.instruction(&LocalSet(6));
+            f.instruction(&Br(0));
+            f.instruction(&End);
+            f.instruction(&End);
+            // old_buckets
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Load(mem(8, 2)));
+            f.instruction(&LocalSet(13));
+            // j = 0
+            f.instruction(&I32Const(0));
+            f.instruction(&LocalSet(12));
+            // i = 0
+            f.instruction(&I32Const(0));
+            f.instruction(&LocalSet(6));
+            f.instruction(&Block(BlockType::Empty));
+            f.instruction(&Loop(BlockType::Empty));
+            {
+                // if i >= cap → break
+                f.instruction(&LocalGet(6));
+                f.instruction(&LocalGet(4));
+                f.instruction(&I32GeU);
+                f.instruction(&BrIf(1));
+                // entry = old + i*12
+                f.instruction(&LocalGet(13));
+                f.instruction(&LocalGet(6));
+                f.instruction(&I32Const(12));
+                f.instruction(&I32Mul);
+                f.instruction(&I32Add);
+                f.instruction(&LocalSet(7));
+                // if occupied → copy to newbuckets[j]
+                f.instruction(&LocalGet(7));
+                f.instruction(&I32Load(mem(8, 2)));
+                f.instruction(&If(BlockType::Empty));
+                {
+                    f.instruction(&LocalGet(11));
+                    f.instruction(&LocalGet(12));
+                    f.instruction(&I32Const(12));
+                    f.instruction(&I32Mul);
+                    f.instruction(&I32Add);
+                    f.instruction(&LocalSet(8));
+                    f.instruction(&LocalGet(8));
+                    f.instruction(&LocalGet(7));
+                    f.instruction(&I64Load(mem(0, 3)));
+                    f.instruction(&I64Store(mem(0, 3)));
+                    f.instruction(&LocalGet(8));
+                    f.instruction(&I32Const(1));
+                    f.instruction(&I32Store(mem(8, 2)));
+                    f.instruction(&LocalGet(12));
+                    f.instruction(&I32Const(1));
+                    f.instruction(&I32Add);
+                    f.instruction(&LocalSet(12));
+                }
+                f.instruction(&End);
+                // i++
+                f.instruction(&LocalGet(6));
+                f.instruction(&I32Const(1));
+                f.instruction(&I32Add);
+                f.instruction(&LocalSet(6));
+                f.instruction(&Br(0));
+            }
+            f.instruction(&End);
+            f.instruction(&End);
+            // 写回 cap / buckets
+            f.instruction(&LocalGet(0));
+            f.instruction(&LocalGet(10));
+            f.instruction(&I32Store(mem(4, 2)));
+            f.instruction(&LocalGet(0));
+            f.instruction(&LocalGet(11));
+            f.instruction(&I32Store(mem(8, 2)));
+        }
+        f.instruction(&End);
+        // 刷新 cap / buckets
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalSet(5));
+        // 全表扫描：eq(entry_val, val) → 已存在，返回 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(6));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        {
+            f.instruction(&LocalGet(6));
+            f.instruction(&LocalGet(4));
+            f.instruction(&I32GeU);
+            f.instruction(&BrIf(1));
+            f.instruction(&LocalGet(5));
+            f.instruction(&LocalGet(6));
+            f.instruction(&I32Const(12));
+            f.instruction(&I32Mul);
+            f.instruction(&I32Add);
+            f.instruction(&LocalSet(7));
+            f.instruction(&LocalGet(7));
+            f.instruction(&I32Load(mem(8, 2)));
+            f.instruction(&If(BlockType::Empty));
+            {
+                f.instruction(&LocalGet(7));
+                f.instruction(&I64Load(mem(0, 3)));
+                f.instruction(&I32WrapI64);
+                f.instruction(&LocalGet(1));
+                f.instruction(&I32WrapI64);
+                f.instruction(&LocalGet(3));
+                f.instruction(&CallIndirect { type_index: eq_ty, table_index: 0 });
+                f.instruction(&If(BlockType::Empty));
+                f.instruction(&I32Const(0));
+                f.instruction(&Return);
+                f.instruction(&End);
+            }
+            f.instruction(&End);
+            f.instruction(&LocalGet(6));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Add);
+            f.instruction(&LocalSet(6));
+            f.instruction(&Br(0));
+        }
+        f.instruction(&End);
+        f.instruction(&End);
+        // 插入：idx = (hash & 0x7fffffff) % cap，线性探测首个空槽
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32WrapI64);
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(8));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        {
+            f.instruction(&LocalGet(5));
+            f.instruction(&LocalGet(8));
+            f.instruction(&I32Const(12));
+            f.instruction(&I32Mul);
+            f.instruction(&I32Add);
+            f.instruction(&LocalSet(7));
+            f.instruction(&LocalGet(7));
+            f.instruction(&I32Load(mem(8, 2)));
+            f.instruction(&I32Eqz);
+            f.instruction(&If(BlockType::Empty));
+            {
+                f.instruction(&LocalGet(7));
+                f.instruction(&LocalGet(1));
+                f.instruction(&I64Store(mem(0, 3)));
+                f.instruction(&LocalGet(7));
+                f.instruction(&I32Const(1));
+                f.instruction(&I32Store(mem(8, 2)));
+                f.instruction(&LocalGet(0));
+                f.instruction(&LocalGet(0));
+                f.instruction(&I32Load(mem(0, 2)));
+                f.instruction(&I32Const(1));
+                f.instruction(&I32Add);
+                f.instruction(&I32Store(mem(0, 2)));
+                f.instruction(&I32Const(1));
+                f.instruction(&Return);
+            }
+            f.instruction(&End);
+            f.instruction(&LocalGet(8));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Add);
+            f.instruction(&LocalGet(4));
+            f.instruction(&I32RemU);
+            f.instruction(&LocalSet(8));
+            f.instruction(&Br(0));
+        }
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(0));
+        f.instruction(&End);
+        f
+    }
+
+    /// w67d：`__hashset_contains_struct(set, val, eq_fn) -> i32`（remove=false）/
+    /// `__hashset_remove_struct(set, val, eq_fn) -> i32`（remove=true）——
+    /// 全表扫描按元素 `operator ==` 匹配；remove 时清占用位并递减 size。
+    fn build_rt_hashset_find_struct(&self, remove: bool) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let eq_ty = self.find_or_create_func_type_idx(&[ValType::I32, ValType::I32], &[ValType::I32]);
+        // params 0=set,1=val,2=eq; locals 3=cap,4=buckets,5=i,6=entry
+        let mut f = wasm_encoder::Function::new(vec![(4, ValType::I32)]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalSet(4));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(5));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        {
+            f.instruction(&LocalGet(5));
+            f.instruction(&LocalGet(3));
+            f.instruction(&I32GeU);
+            f.instruction(&BrIf(1));
+            f.instruction(&LocalGet(4));
+            f.instruction(&LocalGet(5));
+            f.instruction(&I32Const(12));
+            f.instruction(&I32Mul);
+            f.instruction(&I32Add);
+            f.instruction(&LocalSet(6));
+            f.instruction(&LocalGet(6));
+            f.instruction(&I32Load(mem(8, 2)));
+            f.instruction(&If(BlockType::Empty));
+            {
+                f.instruction(&LocalGet(6));
+                f.instruction(&I64Load(mem(0, 3)));
+                f.instruction(&I32WrapI64);
+                f.instruction(&LocalGet(1));
+                f.instruction(&I32WrapI64);
+                f.instruction(&LocalGet(2));
+                f.instruction(&CallIndirect { type_index: eq_ty, table_index: 0 });
+                f.instruction(&If(BlockType::Empty));
+                {
+                    if remove {
+                        f.instruction(&LocalGet(6));
+                        f.instruction(&I32Const(0));
+                        f.instruction(&I32Store(mem(8, 2)));
+                        f.instruction(&LocalGet(0));
+                        f.instruction(&LocalGet(0));
+                        f.instruction(&I32Load(mem(0, 2)));
+                        f.instruction(&I32Const(1));
+                        f.instruction(&I32Sub);
+                        f.instruction(&I32Store(mem(0, 2)));
+                    }
+                    f.instruction(&I32Const(1));
+                    f.instruction(&Return);
+                }
+                f.instruction(&End);
+            }
+            f.instruction(&End);
+            f.instruction(&LocalGet(5));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Add);
+            f.instruction(&LocalSet(5));
+            f.instruction(&Br(0));
+        }
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(0));
+        f.instruction(&End);
+        f
+    }
+
 }
 
 impl Default for CHIRCodeGen {

@@ -70,6 +70,12 @@ pub struct TypeInferenceContext {
     /// （解析阶段丢弃类型实参后落为 `Var(Enum)` 上的 MethodCall/Field）的
     /// 结果类型，使链式调用 `Enum<T>.Variant(...).method()` 能正确解析。
     pub enum_variants: HashMap<String, std::collections::HashSet<String>>,
+
+    /// w67a：导入别名 → 真实类型名（`import std.collection.ArrayList as AL`
+    /// 记录 `AL → ArrayList`）。解析阶段把别名的使用原样保留到 AST，此处供
+    /// 类型推断/降低把别名解析回真实类型，避免容器（ArrayList/HashMap/…）
+    /// 别名实例被当作普通泛型结构体、按错误布局访问（D17）。
+    pub import_aliases: HashMap<String, String>,
 }
 
 impl TypeInferenceContext {
@@ -85,12 +91,31 @@ impl TypeInferenceContext {
             globals: HashMap::new(),
             global_consts: HashMap::new(),
             enum_variants: HashMap::new(),
+            import_aliases: HashMap::new(),
         }
+    }
+
+    /// w67a：把导入别名解析回真实类型名（无别名则原样返回）。
+    pub fn canon_name(&self, name: &str) -> String {
+        self.import_aliases.get(name).cloned().unwrap_or_else(|| name.to_string())
     }
 
     /// 从程序构建上下文
     pub fn from_program(program: &Program) -> Self {
         let mut ctx = Self::new();
+
+        // w67a：收集导入别名映射（`import a.b.Item as X` → X → Item）。
+        for imp in &program.imports {
+            if let Some(a) = &imp.alias {
+                if let Some(last) = imp.items.as_ref()
+                    .and_then(|v| v.last())
+                    .map(|s| s.rsplit('.').next().unwrap_or(s.as_str()))
+                    .or_else(|| imp.module_path.last().map(|s| s.as_str()))
+                {
+                    ctx.import_aliases.insert(a.clone(), last.to_string());
+                }
+            }
+        }
 
         // w31a：顶层变量（program.constants）——记录类型，字面量初值记入
         // global_consts，供 checked 模式求值全局引用。
@@ -519,11 +544,13 @@ impl TypeInferenceContext {
 
             // 结构体初始化
             Expr::StructInit { name, .. } => {
-                Ok(Type::Struct(name.clone(), vec![]))
+                Ok(Type::Struct(self.canon_name(name).to_string(), vec![]))
             }
 
             // 构造函数调用
             Expr::ConstructorCall { name, type_args, .. } => {
+                // w67a：导入别名解析回真实类型名（`AL<Int64>()` → ArrayList）。
+                let name = self.canon_name(name).to_string();
                 match name.as_str() {
                     // 类型转换构造函数
                     "Float32" => return Ok(Type::Float32),
@@ -2141,5 +2168,31 @@ is_c: false,
         };
         assert_eq!(ctx.infer_expr(&mk("Int64")).unwrap(), Type::Int64);
         assert_eq!(ctx.infer_expr(&mk("Float64")).unwrap(), Type::Float64);
+    }
+
+    // ─── w67a: 导入别名解析回真实类型名（D17） ───
+
+    #[test]
+    fn test_w67a_import_alias_canon_name() {
+        // `import std.collection.ArrayList as AL` → AL 解析回 ArrayList，使
+        // `AL<Int64>()` 走内置容器布局而非普通泛型结构体。
+        let mut p = empty_program();
+        p.imports.push(crate::ast::Import {
+            module_path: vec!["std".into(), "collection".into(), "ArrayList".into()],
+            items: None,
+            alias: Some("AL".into()),
+        });
+        let ctx = TypeInferenceContext::from_program(&p);
+        assert_eq!(ctx.canon_name("AL"), "ArrayList");
+        assert_eq!(ctx.canon_name("ArrayList"), "ArrayList");
+        assert_eq!(ctx.canon_name("Other"), "Other");
+        // 别名构造 `<AL<Int64>>()` 的推断类型为容器（ArrayList/LinkedList → Array）。
+        let expr = Expr::ConstructorCall {
+            name: "AL".to_string(),
+            args: vec![],
+            named_args: vec![],
+            type_args: Some(vec![Type::Int64]),
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Array(Box::new(Type::Int64)));
     }
 }

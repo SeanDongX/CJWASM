@@ -53,6 +53,10 @@ pub struct ClassDispatchInfo {
     pub type_ids: HashMap<String, u32>,
     /// 类名 → 直接父类型列表（extends 在前，implements 在后）
     pub supers: HashMap<String, Vec<String>>,
+    /// w67a：实现接口的（单态化后）结构体名 → 接口名。结构体无 RTTI 头，
+    /// 无法按运行期 type-id 派发；经接口类型调用结构体方法时，从本表收集
+    /// 候选实现并静态解析（D10 泛型 struct 实现接口）。
+    pub struct_impls: Vec<(String, String)>,
 }
 
 impl ClassDispatchInfo {
@@ -1649,12 +1653,12 @@ impl<'a> LoweringContext<'a> {
                             ));
                         }
                     }
-                    // w65b：接口默认方法体内的裸引用若为实现类属性（如 `greet()`
-                    // 内 `name`），按接口 prop getter 走 type-id 虚派发（i03 D2）。
-                    let cls_is_interface = !self.class_dispatch.type_ids.contains_key(&class_name)
-                        && self.class_dispatch.supers.values()
-                            .any(|v| v.iter().any(|s| s == &class_name));
-                    if cls_is_interface {
+                    // w65b/w67a：裸引用若为实现类/子类的 prop（接口默认方法体内
+                    // 的 `name`，或抽象类模板方法体内读取抽象 prop），按 prop
+                    // getter 走 type-id 虚派发（i03 D2、h01 D1、h03）。类与接口
+                    // 统一入口；build_virtual_dispatch 在无候选时返回 None，从而
+                    // 落到后续全局引用路径（普通字段已在上面命中）。
+                    {
                         let this_expr = CHIRExpr::new(
                             CHIRExprKind::Local(this_idx),
                             crate::ast::Type::Struct(class_name.clone(), vec![]),
@@ -2165,6 +2169,10 @@ impl<'a> LoweringContext<'a> {
 
             // 函数调用
             Expr::Call { name, args, named_args, .. } => {
+                // w67d：`Rune(Int64)` 构造 —— 校验 Unicode 标量值后取码点。
+                if let Some(e) = self.try_lower_rune_ctor(name, args, &ty)? {
+                    return Ok(e);
+                }
                 // 类型转换构造函数：Float32(x), Float64(x), Int32(x), Int64(x)
                 if let Some(to_wasm) = type_cast_wasm(name) {
                     if let Some(arg) = args.first() {
@@ -2595,6 +2603,20 @@ impl<'a> LoweringContext<'a> {
 
                 // 函数查找：优先按 "name$arity" 修饰名（支持重载），fallback 原名
                 // 对 "ClassName.method" 形式，也尝试 arity+1（含 this 参数）
+                // w67b（D6）：泛型函数隐式类型实参调用优先解析到匹配的特化函数
+                // （泛型模板名 `name` 存在但为空占位；特化名 `name$T1$T2` 才是实体）。
+                if let Some((gidx, gret_ty, gret_wasm)) =
+                    self.resolve_implicit_generic_call(name, args)
+                {
+                    let mut call_args = Vec::new();
+                    for a in args.iter() {
+                        call_args.push(self.lower_expr(a)?);
+                    }
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: gidx, args: call_args },
+                        gret_ty, gret_wasm,
+                    ));
+                }
                 let mangled = format!("{}${}", name, args.len());                let mangled_plus_this = format!("{}${}", name, args.len() + 1);
                 let (func_idx_opt, needs_this) = if let Some(&idx) = self.func_indices.get(mangled.as_str()) {
                     (Some(idx), false)
@@ -2745,6 +2767,22 @@ impl<'a> LoweringContext<'a> {
                                     ret_ty, ret_wasm,
                                 ));
                             }
+                        }
+                        // w67b（D6）：泛型函数隐式类型实参调用——单态化把特化名生成为
+                        // `name$T1$T2`，但调用处名仍为 `name`（substitute_expr 对无显式
+                        // 类型实参的调用不改名），导致落到此处。按实参类型匹配唯一特化
+                        // 函数并调用，避免泛型枚举 match 返回空。
+                        if let Some((func_idx, ret_ty, ret_wasm)) =
+                            self.resolve_implicit_generic_call(name, args)
+                        {
+                            let mut call_args = Vec::new();
+                            for a in args.iter() {
+                                call_args.push(self.lower_expr(a)?);
+                            }
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx, args: call_args },
+                                ret_ty, ret_wasm,
+                            ));
                         }
                         // 未知函数：生成与返回类型匹配的零值占位，避免误用 fd_write
                         return Ok(CHIRExpr::new(
@@ -3252,6 +3290,16 @@ impl<'a> LoweringContext<'a> {
                             return Ok(disp);
                         }
                     }
+                    // w67b（D16/p04）：无任何类实现 toString 时，ToString 值以内建
+                    // 字符串形式表示（见 lower_any_as_tostring），`toString()` 直接
+                    // 返回接收者本身。
+                    if cls == "ToString" && method == "toString"
+                        && args.is_empty() && named_args.is_empty()
+                    {
+                        let recv = self.lower_expr(object)?;
+                        let recv = self.insert_cast_if_needed(recv, ValType::I32);
+                        return Ok(CHIRExpr::new(recv.kind, Type::String, ValType::I32));
+                    }
                 }
 
                 // w65b：内建标量/字符串类型上的 extend 方法调用
@@ -3400,6 +3448,54 @@ impl<'a> LoweringContext<'a> {
                 }
                 CHIRExprKind::Nop
             }
+            // w67a：`super.prop`（父类 prop getter 或字段）读取。此前无 lowering，
+            // 落到 Nop 得空值（h03 override getter 内 `super.label` 得空串）。
+            // 语义：在子类实现体内以 `this` 为接收者、**非虚**调用父类的该 prop
+            // 实现（getter 或字段），不经过运行期类型分派。
+            Expr::SuperFieldAccess { field } => {
+                if let Some((class_name, this_idx)) = self.current_class.clone() {
+                    let this_expr = CHIRExpr::new(
+                        CHIRExprKind::Local(this_idx),
+                        crate::ast::Type::Struct(class_name.clone(), vec![]),
+                        ValType::I32,
+                    );
+                    if let Some(parent) = self.class_extends.get(&class_name).cloned() {
+                        // 1) 父类（含祖先链）上的 prop getter 实现，非虚调用。
+                        let getter = format!("__get_{}", field);
+                        if let Some((fi, key)) = self.resolve_class_method(&parent, &getter, 1) {
+                            let ret_ty = self.func_return_types.get(&key).cloned()
+                                .unwrap_or_else(|| ty.clone());
+                            let ret_wasm = match &ret_ty {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                t => t.to_wasm(),
+                            };
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx: fi, args: vec![this_expr] },
+                                ret_ty, ret_wasm,
+                            ));
+                        }
+                        // 2) 父类普通字段。
+                        let parent_ty = crate::ast::Type::Struct(parent.clone(), vec![]);
+                        if let Ok(offset) = self.get_field_offset(&parent_ty, field) {
+                            let field_ty = self.field_type_from_layout(&parent_ty, field)
+                                .unwrap_or(crate::ast::Type::Int64);
+                            let fw = match &field_ty {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                t => t.to_wasm(),
+                            };
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::FieldGet {
+                                    object: Box::new(this_expr),
+                                    field_offset: offset,
+                                    field_ty: field_ty.clone(),
+                                },
+                                field_ty, fw,
+                            ));
+                        }
+                    }
+                }
+                CHIRExprKind::Nop
+            }
             Expr::Field { object, field } => {
                 // w65c：core `Option<T>.None` 静态访问。此前落到普通字段/内建
                 // 枚举变体构造，把结果当裸整数打印（0）。parser/sema 会丢弃类型
@@ -3509,45 +3605,50 @@ impl<'a> LoweringContext<'a> {
                     return Ok(self.insert_cast_if_needed(i32_load, ValType::I64));
                 }
 
-                // 先检查是否是 property getter（ClassName.__get_propName）
+                // prop getter（`Cls.__get_propName`）读取。
                 let class_name = match &obj_ty {
                     crate::ast::Type::Struct(name, _) => Some(name.clone()),
                     _ => None,
                 };
                 if let Some(ref cls) = class_name {
-                    let getter_name = format!("{}.__get_{}", cls, field);
-                    if let Some(&func_idx) = self.func_indices.get(&getter_name) {
+                    let getter = format!("__get_{}", field);
+                    // w67a：类/接口 prop 读取统一按接收者运行期 type-id 虚派发。
+                    // 此前只对「静态类自身有 getter」直接静态调用、仅接口走虚派发，
+                    // 导致：(a) 父类引用（Base）读取被子类覆写的 prop 时永远调基类
+                    // getter（h03 `d.label`→base）；(b) 抽象类抽象 prop 在基类无
+                    // getter 实现时退化为按字段偏移读取，得到对象指针整数/NUL 串
+                    // （D1 h01）。build_virtual_dispatch 对单实现回退静态调用，故
+                    // 类与接口统一走此入口。
+                    if self.is_known_class_type(cls) {
                         let obj_chir = self.lower_expr(object)?;
                         let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
-                        let ret_ty = self.func_return_types.get(&getter_name)
-                            .cloned()
-                            .unwrap_or(crate::ast::Type::Int64);
-                        let ret_wasm = ret_ty.to_wasm();
-                        return Ok(CHIRExpr::new(
-                            CHIRExprKind::Call { func_idx, args: vec![obj_chir] },
-                            ret_ty, ret_wasm,
-                        ));
-                    }
-                }
-
-                // w65b：接口类型上的 prop 读取（`h.name`，h: HasName）—— 接口自身
-                // 无 getter 实现，按实现类的 `__get_` 走 type-id 虚派发（i03 D2）。
-                // 此前退化为按对象头整型读取，得 0/1（vtable type id）。
-                if let Some(ref cls) = class_name {
-                    let cls_is_interface = !self.class_dispatch.type_ids.contains_key(cls)
-                        && self.class_dispatch.supers.values()
-                            .any(|v| v.iter().any(|s| s == cls));
-                    if cls_is_interface {
-                        let obj_chir = self.lower_expr(object)?;
-                        let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
-                        let guess_ty = self.type_ctx.infer_field_type(&obj_ty, field)
+                        let guess_ty = self.type_ctx.infer_field_type(&obj_ty, field).ok()
+                            .or_else(|| self.resolve_class_method(cls, &getter, 1)
+                                .and_then(|(_, k)| self.func_return_types.get(&k).cloned()))
                             .unwrap_or(crate::ast::Type::String);
-                        let guess_wasm = guess_ty.to_wasm();
+                        let guess_wasm = match &guess_ty {
+                            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                            t => t.to_wasm(),
+                        };
                         if let Some(e) = self.build_virtual_dispatch(
-                            cls, &format!("__get_{}", field), vec![obj_chir],
-                            guess_ty, guess_wasm,
+                            cls, &getter, vec![obj_chir], guess_ty, guess_wasm,
                         ) {
                             return Ok(e);
+                        }
+                    } else {
+                        // 非类层次 struct（如泛型结构体实例）：直接静态 getter。
+                        let getter_name = format!("{}.__get_{}", cls, field);
+                        if let Some(&func_idx) = self.func_indices.get(&getter_name) {
+                            let obj_chir = self.lower_expr(object)?;
+                            let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
+                            let ret_ty = self.func_return_types.get(&getter_name)
+                                .cloned()
+                                .unwrap_or(crate::ast::Type::Int64);
+                            let ret_wasm = ret_ty.to_wasm();
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx, args: vec![obj_chir] },
+                                ret_ty, ret_wasm,
+                            ));
                         }
                     }
                 }
@@ -3858,6 +3959,14 @@ impl<'a> LoweringContext<'a> {
 
             // 构造函数调用
             Expr::ConstructorCall { name, args, named_args, type_args } => {
+                // w67a：导入别名解析回真实类型名（`AL<Int64>()` → ArrayList），
+                // 使容器别名实例按真实容器布局构造（D17）。无别名原样返回。
+                let name_canon = self.type_ctx.canon_name(name).to_string();
+                let name = &name_canon;
+                // w67d：`Rune(Int64)` 构造（大写名走构造函数路径）。
+                if let Some(e) = self.try_lower_rune_ctor(name, args, &ty)? {
+                    return Ok(e);
+                }
                 // 枚举变体构造（无枚举前缀、亦非用户构造函数）：如 `Just(5)` / `Nil`。
                 // 仅当 name 不对应任何函数/struct/class 构造函数时才按枚举变体处理。
                 let has_real_ctor = self.func_indices.contains_key(name.as_str())
@@ -4452,6 +4561,10 @@ impl<'a> LoweringContext<'a> {
                 // 使 `case Some(x)` 的绑定拿到 T 的静态类型。`Option<T>` 类型注解会被
                 // 解析成 Struct("Option",[T])，故两种表示都用 option_payload_type 识别。
                 let subject_ty = match &subject_chir.ty {
+                    // w67b（D16）：lowering 已产出 Any（如 `ArrayList<Any>` 下标取出的
+                    // 装箱元素）时，以 lowering 的类型为准——类型推断常把这类表达式
+                    // 退回元素的具体类型，导致类型模式按裸值而非 Any 盒判别。
+                    t if Self::is_any_type(t) => Some(subject_chir.ty.clone()),
                     t if Self::option_payload_type(t).is_some() => Some(subject_chir.ty.clone()),
                     _ => self.type_ctx.infer_expr(subject).ok()
                         .or_else(|| Some(subject_chir.ty.clone())),
@@ -4470,10 +4583,17 @@ impl<'a> LoweringContext<'a> {
                 for arm in arms {
                     // 展开 Or 模式为多个独立 arms
                     if let crate::ast::Pattern::Or(sub_patterns) = &arm.pattern {
+                        // w67b（D16）：`|` 子模式不引入绑定，守卫不依赖模式变量，
+                        // 可整体沿用到每个展开臂（此前被丢弃）。
+                        let guard = if let Some(g) = &arm.guard {
+                            Some(self.lower_expr(g)?)
+                        } else {
+                            None
+                        };
                         for sub_pat in sub_patterns {
                             let pattern = self.lower_pattern(sub_pat, subject_ty.as_ref(), enum_hint.as_deref())?;
                             let body = self.lower_expr_to_block(&arm.body)?;
-                            arms_chir.push(CHIRMatchArm { pattern, guard: None, body });
+                            arms_chir.push(CHIRMatchArm { pattern, guard: guard.clone(), body });
                         }
                     } else {
                         arms_chir.push(self.lower_match_arm(arm, subject_ty.as_ref(), enum_hint.as_deref())?);
@@ -5968,6 +6088,164 @@ impl<'a> LoweringContext<'a> {
         )))
     }
 
+    /// w67d：`Rune(num)` 构造 —— num 须为合法 Unicode 标量值（>=0、<=0x10FFFF、
+    /// 且不在代理区 0xD800..=0xDFFF），否则抛 OverflowException（消息对齐 cjc：
+    /// "in Rune(num), num is not a valid Unicode scalar value!"）。
+    /// 结果按 UInt32 码点（i32）表示，静态类型为 Rune（println 按字符输出）。
+    fn try_lower_rune_ctor(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        _ty: &Type,
+    ) -> Result<Option<CHIRExpr>, String> {
+        if name != "Rune" || args.len() != 1 {
+            return Ok(None);
+        }
+        let inner = self.lower_expr(&args[0])?;
+        let v = self.insert_cast_if_needed(inner, ValType::I64);
+        let v_l = self.alloc_local_typed("__rune_v".into(), ValType::I64);
+        let v_get = || CHIRExpr::new(CHIRExprKind::Local(v_l), Type::Int64, ValType::I64);
+        let i64c = |n: i64| CHIRExpr::new(CHIRExprKind::Integer(n), Type::Int64, ValType::I64);
+        let cmp = |op: crate::ast::BinOp, a: CHIRExpr, b: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary { op, left: Box::new(a), right: Box::new(b) },
+                Type::Bool, ValType::I32,
+            )
+        };
+        let logic = |op: crate::ast::BinOp, a: CHIRExpr, b: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary { op, left: Box::new(a), right: Box::new(b) },
+                Type::Bool, ValType::I32,
+            )
+        };
+        let neg = cmp(crate::ast::BinOp::Lt, v_get(), i64c(0));
+        let big = cmp(crate::ast::BinOp::Gt, v_get(), i64c(0x10FFFF));
+        let sur_lo = cmp(crate::ast::BinOp::GtEq, v_get(), i64c(0xD800));
+        let sur_hi = cmp(crate::ast::BinOp::LtEq, v_get(), i64c(0xDFFF));
+        let sur = logic(crate::ast::BinOp::LogicalAnd, sur_lo, sur_hi);
+        let bad = logic(
+            crate::ast::BinOp::LogicalOr,
+            logic(crate::ast::BinOp::LogicalOr, neg, big),
+            sur,
+        );
+        let raise = self.build_raise_exc_block(
+            "in Rune(num), num is not a valid Unicode scalar value!",
+            "OverflowException",
+        );
+        let guard = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(bad),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Expr(raise)],
+                    result: None,
+                },
+                else_block: None,
+            },
+            Type::Unit, ValType::I32,
+        );
+        let result = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(v_get()),
+                from_ty: ValType::I64,
+                to_ty: ValType::I32,
+            },
+            Type::Rune, ValType::I32,
+        );
+        Ok(Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    crate::chir::CHIRStmt::Let { local_idx: v_l, value: v },
+                    crate::chir::CHIRStmt::Expr(guard),
+                ],
+                result: Some(Box::new(result)),
+            }),
+            Type::Rune, ValType::I32,
+        )))
+    }
+
+    /// w67d：若 `elem` 是用户 struct 且实现了 `hashCode(): Int64` 与
+    /// `operator ==(o: Self): Bool`，返回 (hashCode 函数索引, op_eq 函数索引)。
+    /// HashSet 对这类元素必须按用户实现去重/查找，而非按对象指针。
+    fn user_struct_hash_eq(&self, elem: &Type) -> Option<(u32, u32)> {
+        let Type::Struct(name, args) = elem else {
+            return None;
+        };
+        for n in Self::resolve_type_names(name, args) {
+            if !self.struct_field_offsets.contains_key(n.as_str()) {
+                continue;
+            }
+            let h = self.func_indices.get(&format!("{}.hashCode", n)).copied();
+            let e = self.func_indices.get(&format!("{}.op_eq", n)).copied();
+            if let (Some(h), Some(e)) = (h, e) {
+                return Some((h, e));
+            }
+        }
+        None
+    }
+
+    /// w67d：`HashSet<struct>` 的 add(0) / contains(1) / remove(2)。
+    /// 先算元素用户 hashCode（add 用），再调用运行期助手；相等判定经
+    /// `call_indirect` 派发到用户 `operator ==`。
+    fn lower_hashset_struct_member(
+        &mut self,
+        object: &Expr,
+        val: &Expr,
+        elem: &Type,
+        kind: u8,
+    ) -> Result<Option<CHIRExpr>, String> {
+        let Some((hash_idx, eq_idx)) = self.user_struct_hash_eq(elem) else {
+            return Ok(None);
+        };
+        let (rt_name, with_hash) = match kind {
+            0 => ("__hashset_add_struct", true),
+            1 => ("__hashset_contains_struct", false),
+            _ => ("__hashset_remove_struct", false),
+        };
+        let Some(&func_idx) = self.func_indices.get(rt_name) else {
+            return Ok(None);
+        };
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let val = self.lower_expr(val)?;
+        let val = self.insert_cast_if_needed(val, ValType::I64);
+        let obj_l = self.alloc_local_typed("__hss_obj".into(), ValType::I32);
+        let val_l = self.alloc_local_typed("__hss_val".into(), ValType::I64);
+        let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+        let val_get = || CHIRExpr::new(CHIRExprKind::Local(val_l), Type::Int64, ValType::I64);
+        let ptr_get = || CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(val_get()),
+                from_ty: ValType::I64, to_ty: ValType::I32,
+            },
+            Type::Int32, ValType::I32,
+        );
+        let mut stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+            crate::chir::CHIRStmt::Let { local_idx: val_l, value: val },
+        ];
+        let mut args = vec![obj_get(), val_get()];
+        if with_hash {
+            let hash_l = self.alloc_local_typed("__hss_hash".into(), ValType::I64);
+            let hash = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: hash_idx, args: vec![ptr_get()] },
+                Type::Int64, ValType::I64,
+            );
+            stmts.push(crate::chir::CHIRStmt::Let { local_idx: hash_l, value: hash });
+            args.push(CHIRExpr::new(CHIRExprKind::Local(hash_l), Type::Int64, ValType::I64));
+        }
+        args.push(CHIRExpr::new(
+            CHIRExprKind::Integer(eq_idx as i64), Type::Int32, ValType::I32,
+        ));
+        let call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx, args },
+            Type::Bool, ValType::I32,
+        );
+        Ok(Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(call)) }),
+            Type::Bool, ValType::I32,
+        )))
+    }
+
     /// 内置类型（Int64, Float64, Bool, String）的方法调用
     fn try_lower_builtin_method(
         &mut self,
@@ -6388,6 +6666,10 @@ impl<'a> LoweringContext<'a> {
                 };
                 match method {
                     "add" if args.len() == 1 => {
+                        // w67d：struct 元素按用户 hashCode/operator == 去重。
+                        if let Some(e) = self.lower_hashset_struct_member(object, &args[0], &elem, 0)? {
+                            return Ok(Some(e));
+                        }
                         if let (Some(&add_idx), Some(&con_idx)) = (
                             self.func_indices.get("__hashset_add"),
                             self.func_indices.get("__hashset_contains"),
@@ -6427,6 +6709,10 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                     "contains" if args.len() == 1 => {
+                        // w67d：struct 元素按用户 operator == 查找。
+                        if let Some(e) = self.lower_hashset_struct_member(object, &args[0], &elem, 1)? {
+                            return Ok(Some(e));
+                        }
                         if let Some(&func_idx) = self.func_indices.get("__hashset_contains") {
                             let obj = self.lower_expr(object)?;
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
@@ -6438,6 +6724,10 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                     "remove" if args.len() == 1 => {
+                        // w67d：struct 元素按用户 operator == 删除。
+                        if let Some(e) = self.lower_hashset_struct_member(object, &args[0], &elem, 2)? {
+                            return Ok(Some(e));
+                        }
                         if let Some(&func_idx) = self.func_indices.get("__hashset_remove") {
                             let obj = self.lower_expr(object)?;
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
@@ -6738,7 +7028,15 @@ impl<'a> LoweringContext<'a> {
                             )));
                         }
                     }
-                    "size" if args.is_empty() => {
+                    // w67a：`size` 按 ArrayList 布局（offset 0 = 长度）读取，仅适用于
+                    // Array 与 ArrayList/ArrayStack/LinkedList（均以 ArrayList 运行时
+                    // 表示）。此前无类型 guard，会劫持任意用户 struct/类的 `size()`
+                    // 方法（D10：`Wrap.size()` 被读成字段值），使接口派发无法生效。
+                    "size" if args.is_empty()
+                        && (matches!(obj_ty, Type::Array(_))
+                            || matches!(obj_ty, Type::Struct(n, _)
+                                if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList")) =>
+                    {
                         if let Some(&func_idx) = self.func_indices.get("__arraylist_size") {
                             let obj = self.lower_expr(object)?;
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
@@ -7842,6 +8140,9 @@ impl<'a> LoweringContext<'a> {
     ) -> Result<Option<CHIRExpr>, String> {
         use crate::ast::Type;
         let src_ty = match source {
+            // w67b（D16）：数组字面量按目标元素类型构造（见下方 lower_expr_expected），
+            // 其静态元素类型须与之一致，否则会按错误的槽宽读取。
+            Expr::Array(_) => Some(Type::Array(Box::new(elem_ty.clone()))),
             Expr::Var(n) => self.var_ast_type(n),
             _ => self.type_ctx.infer_expr(source).ok(),
         };
@@ -7869,7 +8170,14 @@ impl<'a> LoweringContext<'a> {
             (Some(a), Some(b)) => (a, b),
             _ => return Ok(None),
         };
-        let src = self.lower_expr(source)?;
+        // w67b（D16）：按目标元素类型作为期望类型下放源数组字面量，使
+        // `ArrayList<Any>([42, "hi"])` 的元素在装箱为 Any 后再入容器（此前
+        // 源数组被推断为 Array<Int64>，Any 容器存入裸 i64，取出的“Any”实为
+        // 裸值/垃圾指针，类型模式全部失配）。
+        let src = self.lower_expr_expected(
+            source,
+            Some(&crate::ast::Type::Array(Box::new(elem_ty.clone()))),
+        )?;
         let src = self.insert_cast_if_needed(src, ValType::I32);
         let src_l = self.alloc_local_typed("__colsrc".into(), ValType::I32);
         let dst_l = self.alloc_local_typed("__coldst".into(), ValType::I32);
@@ -11002,16 +11310,62 @@ impl<'a> LoweringContext<'a> {
         let (_, esize) = Self::array_elem_kind(&elem);
         let func_idx = *self.func_indices.get("__arr_slice")
             .ok_or_else(|| "缺少 __arr_slice 运行时助手".to_string())?;
+        let guard_idx = if self.checked {
+            self.func_indices.get("__arr_slice_guard").copied()
+        } else {
+            None
+        };
         let obj = self.lower_expr(object)?;
         let obj = self.insert_cast_if_needed(obj, ValType::I32);
         let start = self.lower_expr(start)?;
         let start = self.insert_cast_if_needed(start, ValType::I64);
         let len = self.lower_expr(len)?;
         let len = self.insert_cast_if_needed(len, ValType::I64);
+        let esize_chir = || CHIRExpr::new(
+            CHIRExprKind::Integer(esize as i64), Type::Int32, ValType::I32,
+        );
+        // w67d：`slice(start, len)` 边界校验（start>=0 && len>=0 && start+len<=size），
+        // 越界抛 IndexOutOfBoundsException（消息对齐 cjc：The size of Array is ...）。
+        if let Some(guard_idx) = guard_idx {
+            let obj_l = self.alloc_local_typed("__aslice_arr".into(), ValType::I32);
+            let start_l = self.alloc_local_typed("__aslice_start".into(), ValType::I64);
+            let len_l = self.alloc_local_typed("__aslice_len".into(), ValType::I64);
+            let l32 = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int32, ValType::I32);
+            let l64 = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int64, ValType::I64);
+            let guard = CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: guard_idx,
+                    args: vec![
+                        l32(obj_l),
+                        l64(start_l),
+                        l64(len_l),
+                        CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32),
+                    ],
+                },
+                Type::Unit, ValType::I32,
+            );
+            let call = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx, args: vec![
+                    l32(obj_l), l64(start_l), l64(len_l), esize_chir(),
+                ] },
+                Type::Array(Box::new(elem.clone())), ValType::I32,
+            );
+            return Ok(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts: vec![
+                        crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                        crate::chir::CHIRStmt::Let { local_idx: start_l, value: start },
+                        crate::chir::CHIRStmt::Let { local_idx: len_l, value: len },
+                        crate::chir::CHIRStmt::Expr(guard),
+                    ],
+                    result: Some(Box::new(call)),
+                }),
+                Type::Array(Box::new(elem.clone())), ValType::I32,
+            ));
+        }
         Ok(CHIRExpr::new(
             CHIRExprKind::Call { func_idx, args: vec![
-                obj, start, len,
-                CHIRExpr::new(CHIRExprKind::Integer(esize as i64), Type::Int32, ValType::I32),
+                obj, start, len, esize_chir(),
             ] },
             Type::Array(Box::new(elem)), ValType::I32,
         ))
@@ -11035,6 +11389,11 @@ impl<'a> LoweringContext<'a> {
         let (_, esize) = Self::array_elem_kind(&elem);
         let func_idx = *self.func_indices.get("__arr_slice")
             .ok_or_else(|| "缺少 __arr_slice 运行时助手".to_string())?;
+        let guard_idx = if self.checked {
+            self.func_indices.get("__arr_slice_guard").copied()
+        } else {
+            None
+        };
         let obj = self.lower_expr(object)?;
         let obj = self.insert_cast_if_needed(obj, ValType::I32);
         let start_chir = self.lower_expr(start)?;
@@ -11042,6 +11401,80 @@ impl<'a> LoweringContext<'a> {
         let esize_chir = || CHIRExpr::new(
             CHIRExprKind::Integer(esize as i64), Type::Int32, ValType::I32,
         );
+        // w67d：区间切片边界一律按有符号 Int64 求值并校验（cjc 语义）：
+        // `0 <= start <= end <= size`，越界抛 IndexOutOfBoundsException。
+        // 上界表达式（如 `a.size`）按有符号数参与计算，不能回绕成无符号索引。
+        if let Some(guard_idx) = guard_idx {
+            let obj_l = self.alloc_local_typed("__rslice_arr".into(), ValType::I32);
+            let start_l = self.alloc_local_typed("__rslice_start".into(), ValType::I64);
+            let end_l = self.alloc_local_typed("__rslice_end".into(), ValType::I64);
+            let l32 = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int32, ValType::I32);
+            let l64 = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int64, ValType::I64);
+            // open 上界（`a[start..]`）：end = size（视图形视图头最高位需屏蔽）。
+            let end_val = if matches!(end, Expr::Integer(i64::MAX)) {
+                let size_load = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::BitAnd,
+                        left: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Load { ptr: Box::new(l32(obj_l)), offset: 0, align: 2 },
+                            Type::Int32, ValType::I32,
+                        )),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(i32::MAX as i64), Type::Int32, ValType::I32,
+                        )),
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(size_load),
+                        from_ty: ValType::I32, to_ty: ValType::I64,
+                    },
+                    Type::Int64, ValType::I64,
+                )
+            } else {
+                let e = self.lower_expr(end)?;
+                self.insert_cast_if_needed(e, ValType::I64)
+            };
+            let guard = CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: guard_idx,
+                    args: vec![
+                        l32(obj_l),
+                        l64(start_l),
+                        l64(end_l),
+                        CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                    ],
+                },
+                Type::Unit, ValType::I32,
+            );
+            let len_chir = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Sub,
+                    left: Box::new(l64(end_l)),
+                    right: Box::new(l64(start_l)),
+                },
+                Type::Int64, ValType::I64,
+            );
+            let call = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx, args: vec![
+                    l32(obj_l), l64(start_l), len_chir, esize_chir(),
+                ] },
+                Type::Array(Box::new(elem.clone())), ValType::I32,
+            );
+            return Ok(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts: vec![
+                        crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                        crate::chir::CHIRStmt::Let { local_idx: start_l, value: start_chir },
+                        crate::chir::CHIRStmt::Let { local_idx: end_l, value: end_val },
+                        crate::chir::CHIRStmt::Expr(guard),
+                    ],
+                    result: Some(Box::new(call)),
+                }),
+                Type::Array(Box::new(elem.clone())), ValType::I32,
+            ));
+        }
         // open 上界：len = size - start（obj 需两次使用，存临时局部避免重复求值）
         if matches!(end, Expr::Integer(i64::MAX)) {
             let obj_local = self.alloc_local_typed("__rslice_arr".into(), ValType::I32);
@@ -12190,6 +12623,23 @@ impl<'a> LoweringContext<'a> {
                             let local_idx = self.alloc_local_typed(name.clone(), wasm);
                             elements.push(crate::chir::CHIRTuplePatElem::Binding { index: i, local_idx, wasm_ty: wasm });
                         }
+                        // w67b（D5）：元组元素类型标注模式 `(a: Int64, b: String)`——
+                        // 按标注类型逐元素解包并绑定（此前落入通配，变量未绑定/读到垃圾）。
+                        crate::ast::Pattern::TypeTest { binding, ty } => {
+                            if binding == "_" {
+                                elements.push(crate::chir::CHIRTuplePatElem::Wildcard);
+                            } else {
+                                let wasm = match ty {
+                                    crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                                    t => t.to_wasm(),
+                                };
+                                self.local_ast_types.insert(binding.clone(), ty.clone());
+                                let local_idx = self.alloc_local_typed(binding.clone(), wasm);
+                                elements.push(crate::chir::CHIRTuplePatElem::Binding {
+                                    index: i, local_idx, wasm_ty: wasm,
+                                });
+                            }
+                        }
                         _ => elements.push(crate::chir::CHIRTuplePatElem::Wildcard),
                     }
                 }
@@ -12273,7 +12723,27 @@ impl<'a> LoweringContext<'a> {
                     subject_ty,
                     Some(crate::ast::Type::Struct(n, a)) if n == "Any" && a.is_empty()
                 );
-                let resolved = self.any_test_for_type(ty).filter(|_| is_any_subject);
+                // w67b（D4）：选择子本身为类/接口对象指针（非 Any 盒）时，类型模式
+                // 需按对象 RTTI type-id 精确判别（目标类型的祖先链），而非退化恒匹配。
+                let subject_is_class_like = !is_any_subject
+                    && match subject_ty {
+                        Some(crate::ast::Type::Struct(n, _)) => self.is_known_class_type(n),
+                        Some(crate::ast::Type::Qualified(parts)) => parts
+                            .last()
+                            .map(|n| self.is_known_class_type(n))
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                let resolved = self.any_test_for_type(ty).and_then(|(test, w)| match test {
+                    crate::chir::CHIRAnyTest::Class { accepted_ids, .. } if is_any_subject => {
+                        Some((crate::chir::CHIRAnyTest::Class { accepted_ids, subject_is_box: true }, w))
+                    }
+                    crate::chir::CHIRAnyTest::Class { accepted_ids, .. } if subject_is_class_like => {
+                        Some((crate::chir::CHIRAnyTest::Class { accepted_ids, subject_is_box: false }, w))
+                    }
+                    _ if is_any_subject => Some((test, w)),
+                    _ => None,
+                });
                 let (test, read_wasm) = match resolved {
                     Some(v) => v,
                     None => {
@@ -12331,7 +12801,7 @@ impl<'a> LoweringContext<'a> {
             .filter(|(_, c)| self.class_dispatch.is_subtype(c, &cls))
             .map(|(i, _)| (i as i32) + 1)
             .collect();
-        Some((CHIRAnyTest::Class { accepted_ids }, wasm_encoder::ValType::I32))
+        Some((CHIRAnyTest::Class { accepted_ids, subject_is_box: true }, wasm_encoder::ValType::I32))
     }
 
     /// v65（D3）：`Any` 的 AST 类型表示（`Any` 经类型解析为无参 Struct）。
@@ -12406,11 +12876,26 @@ impl<'a> LoweringContext<'a> {
             if sig.params.len() != args.len() {
                 continue;
             }
-            if sig.params.iter().zip(arg_tys.iter()).all(|(p, a)| Self::type_arg_compatible(p, a)) {
+            if sig.params.iter().zip(arg_tys.iter()).all(|(p, a)| self.param_accepts_arg(p, a)) {
                 cands.push((key.clone(), sig.clone()));
             }
         }
         if cands.len() == 1 { cands.pop() } else { None }
+    }
+
+    /// w67a：特化调用形参是否接受实参类型。除名字全等外，允许实参为形参接口的
+    /// 实现者（如泛型 `apply<T>(c: Container<T>, …)` 以 `Wrap<Int64>` 实参调用，
+    /// 单态化为 `apply$Int64(c: Container<Int64>)`；此前因 `Wrap ≠ Container`
+    /// 不匹配而落到未知函数 Nop，D10 apply 返回空）。
+    fn param_accepts_arg(&self, param: &Type, arg: &Option<Type>) -> bool {
+        if Self::type_arg_compatible(param, arg) {
+            return true;
+        }
+        let (Some(Type::Struct(pn, _)), Some(Type::Struct(an, _))) = (Some(param), arg.as_ref()) else {
+            return false;
+        };
+        self.class_dispatch.is_subtype(an, pn)
+            || self.class_dispatch.struct_impls.iter().any(|(s, i)| s == an && i == pn)
     }
 
     /// 特化签名形参与实参静态类型的兼容判定。
@@ -12534,6 +13019,36 @@ impl<'a> LoweringContext<'a> {
             matches!(ret_ty, crate::ast::Type::Unit | crate::ast::Type::Nothing);
         let ret_ty = if is_unit_ret { crate::ast::Type::Unit } else { ret_ty };
         let ret_wasm = if is_unit_ret { ValType::I32 } else { ret_wasm };
+        // w67a：静态类型为接口、且无类实现者时，收集实现该接口的结构体方法。
+        // 结构体实例无 RTTI 头，无法按运行期 type-id 派发；此处按确定性顺序
+        // 解析候选实现并静态调用（D10 泛型 struct 实现接口）。多实现时取首个
+        // 可解析实现（泛型接口调用的已知限制）。
+        if cands.is_empty() && !self.class_dispatch.type_ids.contains_key(static_cls) {
+            let mut sc: Vec<(u32, String)> = Vec::new();
+            for (s, iface) in &self.class_dispatch.struct_impls {
+                if iface == static_cls {
+                    if let Some((fi, key)) = self.resolve_class_method(s, method, arity) {
+                        sc.push((fi, key));
+                    }
+                }
+            }
+            sc.sort();
+            sc.dedup();
+            if let Some((fi, key)) = sc.first() {
+                // 以被调方法的真实返回类型为准（调用点推断对接口泛型可能不准，
+                // 如 `c.get()` 被推断成 Unit 会丢失 i64 返回值）。
+                let (rty, rwasm) = self.func_return_types.get(key).map(|rt| match rt {
+                    crate::ast::Type::Unit | crate::ast::Type::Nothing => {
+                        (crate::ast::Type::Unit, ValType::I32)
+                    }
+                    t => (t.clone(), t.to_wasm()),
+                }).unwrap_or((ret_ty, ret_wasm));
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: *fi, args: call_args },
+                    rty, rwasm,
+                ));
+            }
+        }
         if cands.is_empty() {
             // 非层次类型（如 struct）或静态类型自身有实现：回退静态调用
             let (fi, _) = self.resolve_class_method(static_cls, method, arity)?;
@@ -12596,6 +13111,142 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(acc)) }),
             ret_ty, ret_wasm,
         ))
+    }
+
+    /// 去掉函数索引名的尾部 arity 修饰 `$<digits>`（如 `foo$Int64$2` → `foo$Int64`）。
+    fn strip_arity_suffix(key: &str) -> &str {
+        if let Some(pos) = key.rfind('$') {
+            let tail = &key[pos + 1..];
+            if pos > 0 && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+                return &key[..pos];
+            }
+        }
+        key
+    }
+
+    /// 实参表达式的静态 AST 类型（用于泛型特化候选匹配）。
+    fn arg_ast_ty(&self, a: &Expr) -> Option<crate::ast::Type> {
+        if let Expr::Var(n) = a {
+            if let Some(t) = self.local_ast_types.get(n) {
+                return Some(t.clone());
+            }
+            if let Some(t) = self.type_ctx.locals.get(n.as_str()) {
+                return Some(t.clone());
+            }
+        }
+        self.type_ctx.infer_expr(a).ok()
+    }
+
+    /// 泛型形状兼容（忽略 `TypeParam` 的具体取值）。
+    fn types_compatible(param: &crate::ast::Type, arg: &crate::ast::Type) -> bool {
+        use crate::ast::Type::*;
+        match (param, arg) {
+            (TypeParam(_), _) => true,
+            (Struct(a, pa), Struct(b, pb)) => {
+                a == b && pa.len() == pb.len()
+                    && pa.iter().zip(pb.iter()).all(|(x, y)| Self::types_compatible(x, y))
+            }
+            (Option(a), Option(b)) => Self::types_compatible(a, b),
+            (Array(a), Array(b)) => Self::types_compatible(a, b),
+            (Tuple(a), Tuple(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| Self::types_compatible(x, y))
+            }
+            (
+                Function { params: pp, ret: pr },
+                Function { params: ap, ret: ar },
+            ) => {
+                pp.len() == ap.len()
+                    && pp.iter().zip(ap.iter()).all(|(x, y)| Self::types_compatible(x, y))
+                    && match (pr.as_ref(), ar.as_ref()) {
+                        (Some(x), Some(y)) => Self::types_compatible(x, y),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            (Map(k1, v1), Map(k2, v2)) => {
+                Self::types_compatible(k1, k2) && Self::types_compatible(v1, v2)
+            }
+            (Result(a1, b1), Result(a2, b2)) => {
+                Self::types_compatible(a1, a2) && Self::types_compatible(b1, b2)
+            }
+            _ => param == arg,
+        }
+    }
+
+    /// w67b（D6）：泛型函数「隐式类型实参」调用 → 匹配唯一的单态化特化函数。
+    ///
+    /// 单态化把特化函数生成为 `name$T1$T2`，但 `substitute_expr` 对无显式类型
+    /// 实参的调用不改名，调用点仍为 `name`，导致查找失败回落零值（泛型枚举
+    /// match 返回空）。这里按实参静态类型匹配唯一的 `name$...` 特化函数。
+    fn resolve_implicit_generic_call(
+        &self,
+        name: &str,
+        args: &[Expr],
+    ) -> Option<(u32, crate::ast::Type, ValType)> {
+        if name.contains('.') {
+            return None;
+        }
+        let prefix = format!("{}$", name);
+        let arg_tys: Vec<crate::ast::Type> = args
+            .iter()
+            .map(|a| self.arg_ast_ty(a))
+            .collect::<Option<Vec<_>>>()?;
+        // 收集特化候选并按 (base, 是否 arity 变体) 稳定排序，保证确定性
+        // （func_indices 为 HashMap，迭代顺序受随机哈希种子影响）。
+        let mut cand: Vec<(String, bool, u32)> = Vec::new();
+        for (key, &idx) in self.func_indices.iter() {
+            let base = Self::strip_arity_suffix(key);
+            if base == name || !base.starts_with(&prefix) {
+                continue;
+            }
+            cand.push((base.to_string(), base != key, idx));
+        }
+        cand.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut found: Option<(u32, crate::ast::Type, ValType)> = None;
+        let mut last_base: Option<String> = None;
+        for (base, _is_arity, idx) in cand {
+            // 同一特化的 arity 修饰变体（`name$T$2`）与基名（`name$T`）等价，只取一次。
+            if last_base.as_deref() == Some(base.as_str()) {
+                continue;
+            }
+            last_base = Some(base.clone());
+            let sig = self
+                .type_ctx
+                .functions
+                .get(&base)
+                .or_else(|| {
+                    self.type_ctx
+                        .functions
+                        .get(&format!("{}${}", base, args.len()))
+                });
+            let Some(sig) = sig else { continue };
+            if sig.params.len() != arg_tys.len() {
+                continue;
+            }
+            if !sig
+                .params
+                .iter()
+                .zip(arg_tys.iter())
+                .all(|(p, a)| Self::types_compatible(p, a))
+            {
+                continue;
+            }
+            let ret = self
+                .func_return_types
+                .get(&base)
+                .cloned()
+                .unwrap_or_else(|| sig.return_ty.clone());
+            let ret_wasm = match &ret {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                t => t.to_wasm(),
+            };
+            if found.is_some() {
+                // 多个不同特化都匹配：放弃，避免误选错误的特化。
+                return None;
+            }
+            found = Some((idx, ret, ret_wasm));
+        }
+        found
     }
 
     /// w56b：运算符重载（`+`/`==`/`<`/`[]` 等）。`opname` 为 `op_add` 等。
@@ -12768,6 +13419,95 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
+    /// w67b（D16/p04）：`Any as ToString`。ToString 对全部内建值类型恒成立，
+    /// 结果 Option<ToString> 的载荷存放该值的字符串形式（供 `s.toString()` 直接取用）。
+    /// 类实例（ANY_TAG_OBJECT）本助手不处理（返回 None，交回通用路径）。
+    fn lower_any_as_tostring(&mut self, boxed: CHIRExpr) -> Option<CHIRExpr> {
+        let alloc_idx = self.func_indices.get("__alloc").copied()?;
+        let i64_str = self.func_indices.get("__i64_to_str").copied()?;
+        let f64_str = self.func_indices.get("__f64_to_str").copied();
+        let bool_str = self.func_indices.get("__bool_to_str").copied();
+        let rune_str = self.func_indices.get("__rune_to_str").copied();
+        let boxed_val = self.insert_cast_if_needed(boxed, ValType::I32);
+        let recv = self.alloc_local_typed("__tostr_recv".into(), ValType::I32);
+        let opt = self.alloc_local_typed("__tostr_opt".into(), ValType::I32);
+        let recv_get = || CHIRExpr::new(CHIRExprKind::Local(recv), Type::Int32, ValType::I32);
+        let tag = || CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(recv_get()), offset: 0, align: 2 },
+            Type::Int32, ValType::I32);
+        let payload = |off: u32, align: u32, ty: Type, w: ValType| CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(recv_get()), offset: off, align },
+            ty, w);
+        let int_lit = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        // acc：默认空串（非内建 tag 时）。
+        let mut acc = CHIRExpr::new(CHIRExprKind::String(String::new()), Type::String, ValType::I32);
+        let mut wrap = |t: i32, then: CHIRExpr, acc: CHIRExpr| {
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(tag()), right: Box::new(int_lit(t as i64)) },
+                Type::Bool, ValType::I32);
+            CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(cond),
+                    then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then)) },
+                    else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(acc)) }),
+                },
+                Type::String, ValType::I32)
+        };
+        // String(16)：载荷本身即字符串指针。
+        acc = wrap(16, payload(4, 2, Type::String, ValType::I32), acc);
+        if let Some(bi) = bool_str {
+            let arg = payload(4, 2, Type::Bool, ValType::I32);
+            let call = CHIRExpr::new(CHIRExprKind::Call { func_idx: bi, args: vec![arg] }, Type::String, ValType::I32);
+            acc = wrap(14, call, acc);
+        }
+        if let Some(ri) = rune_str {
+            let arg = payload(4, 2, Type::Rune, ValType::I32);
+            let call = CHIRExpr::new(CHIRExprKind::Call { func_idx: ri, args: vec![arg] }, Type::String, ValType::I32);
+            acc = wrap(15, call, acc);
+        }
+        if let Some(fi) = f64_str {
+            let arg = payload(4, 3, Type::Float64, ValType::F64);
+            let call = CHIRExpr::new(CHIRExprKind::Call { func_idx: fi, args: vec![arg] }, Type::String, ValType::I32);
+            acc = wrap(13, call, acc);
+            let a32 = payload(4, 2, Type::Float32, ValType::F32);
+            let a64 = CHIRExpr::new(CHIRExprKind::Cast { expr: Box::new(a32), from_ty: ValType::F32, to_ty: ValType::F64 }, Type::Float64, ValType::F64);
+            let call32 = CHIRExpr::new(CHIRExprKind::Call { func_idx: fi, args: vec![a64] }, Type::String, ValType::I32);
+            acc = wrap(12, call32, acc);
+        }
+        // 整型：I64 载荷（4/5/9/10）与 I32 载荷（1/2/3/6/7/8）。
+        for t in [4i32, 5, 9, 10] {
+            let arg = payload(4, 3, Type::Int64, ValType::I64);
+            let call = CHIRExpr::new(CHIRExprKind::Call { func_idx: i64_str, args: vec![arg] }, Type::String, ValType::I32);
+            acc = wrap(t, call, acc);
+        }
+        for t in [1i32, 2, 3, 6, 7, 8] {
+            let a32 = payload(4, 2, Type::Int32, ValType::I32);
+            let a64 = CHIRExpr::new(CHIRExprKind::Cast { expr: Box::new(a32), from_ty: ValType::I32, to_ty: ValType::I64 }, Type::Int64, ValType::I64);
+            let call = CHIRExpr::new(CHIRExprKind::Call { func_idx: i64_str, args: vec![a64] }, Type::String, ValType::I32);
+            acc = wrap(t, call, acc);
+        }
+        // cond：tag 为内建值类型（1..=16）。
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalAnd,
+                left: Box::new(CHIRExpr::new(CHIRExprKind::Binary { op: crate::ast::BinOp::GtEq, left: Box::new(tag()), right: Box::new(int_lit(1)) }, Type::Bool, ValType::I32)),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Binary { op: crate::ast::BinOp::LtEq, left: Box::new(tag()), right: Box::new(int_lit(16)) }, Type::Bool, ValType::I32)),
+            },
+            Type::Bool, ValType::I32);
+        let alloc = CHIRExpr::new(CHIRExprKind::Call { func_idx: alloc_idx, args: vec![int_lit(8)] }, Type::Int32, ValType::I32);
+        let opt_get = || CHIRExpr::new(CHIRExprKind::Local(opt), Type::Int32, ValType::I32);
+        let store_tag = CHIRExpr::new(CHIRExprKind::Store { ptr: Box::new(opt_get()), value: Box::new(cond), offset: 0, align: 2 }, Type::Unit, ValType::I32);
+        let store_val = CHIRExpr::new(CHIRExprKind::Store { ptr: Box::new(opt_get()), value: Box::new(acc), offset: 4, align: 2 }, Type::Unit, ValType::I32);
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: recv, value: boxed_val },
+            crate::chir::CHIRStmt::Let { local_idx: opt, value: alloc },
+            crate::chir::CHIRStmt::Expr(store_tag),
+            crate::chir::CHIRStmt::Expr(store_val),
+        ];
+        Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(opt_get())) }),
+            Type::Option(Box::new(Type::Struct("ToString".to_string(), vec![]))), ValType::I32))
+    }
+
     /// w56b：`expr as Target` 的类类型转换，返回 Option<Target>。
     /// Some 分支：tag=1 + 指针；None：tag=0。非类类型返回 None。
     fn lower_as_cast(&mut self, target: &crate::ast::Type, inner_chir: CHIRExpr) -> Option<CHIRExpr> {
@@ -12776,6 +13516,13 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Qualified(parts) => parts.last()?.clone(),
             _ => return None,
         };
+        // w67b（D16/p04）：`Any as ToString` —— 内建值类型恒实现 ToString，
+        // 载荷取字符串形式（见 lower_any_as_tostring）。
+        if target_cls == "ToString" && Self::is_any_type(&inner_chir.ty) {
+            if let Some(e) = self.lower_any_as_tostring(inner_chir.clone()) {
+                return Some(e);
+            }
+        }
         if !self.is_known_class_type(&target_cls) {
             return None;
         }
@@ -13784,6 +14531,35 @@ mod tests {
 
         let chir = ctx.lower_expr(&Expr::Rune('A')).unwrap();
         assert!(matches!(chir.kind, CHIRExprKind::Rune('A')));
+    }
+
+    #[test]
+    fn test_lower_rune_ctor_from_int64() {
+        // w67d：`Rune(98)` 构造为带范围校验的 Block，结果为 Rune（i32 码点）。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let expr = Expr::ConstructorCall {
+            name: "Rune".to_string(),
+            type_args: None,
+            args: vec![Expr::Integer(98)],
+            named_args: vec![],
+        };
+        let chir = ctx.lower_expr(&expr).unwrap();
+        assert_eq!(chir.ty, Type::Rune);
+        assert_eq!(chir.wasm_ty, ValType::I32);
+        match chir.kind {
+            CHIRExprKind::Block(b) => {
+                assert_eq!(b.stmts.len(), 2, "应含局部绑定 + 范围校验");
+                match b.result.as_deref().map(|e| &e.kind) {
+                    Some(CHIRExprKind::Cast { to_ty, .. }) => assert_eq!(*to_ty, ValType::I32),
+                    other => panic!("结果应为 I64→I32 Cast，实际 {:?}", other),
+                }
+            }
+            other => panic!("Rune 构造应降低为 Block，实际 {:?}", other),
+        }
     }
 
     #[test]

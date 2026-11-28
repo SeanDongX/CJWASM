@@ -827,6 +827,10 @@ impl Parser {
                         };
                     } else {
                         let first = self.parse_expr()?;
+                        // `a[a.size-2..a.size]`：起始表达式中的整数字面量范围
+                        // （`2..a.size`）被 parse_primary 提前结合，按范围最低
+                        // 优先级还原为 `(a.size-2)..a.size`。
+                        let first = Self::lift_trailing_literal_range(first);
                         // 多参数下标（自定义 operator[]）：op[a, b, c]
                         if self.check(&Token::Comma) {
                             let mut elems = vec![first];
@@ -1630,6 +1634,58 @@ impl Parser {
             });
         }
         Ok(lit)
+    }
+
+    /// 当整数字面量起点范围被 `parse_primary` 在紧结合层提前吞掉 `..` 时
+    /// （如 `a.size - 2..a.size` 中的右操作数 `2..a.size`），本应按范围运算符
+    /// 最低优先级还原为 `(a.size - 2)..a.size`。仅对算术/位/移位运算右操作数
+    /// 提升，避免影响其它运算符的语义。
+    fn lift_trailing_literal_range(e: Expr) -> Expr {
+        match e {
+            Expr::Binary { op, left, right } => {
+                let liftable = matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::Div
+                        | BinOp::Mod
+                        | BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor
+                        | BinOp::Shl
+                        | BinOp::Shr
+                );
+                if !liftable {
+                    return Expr::Binary { op, left, right };
+                }
+                match *right {
+                    Expr::Range { start, end, inclusive, step }
+                        if step.is_none()
+                            && matches!(
+                                &*start,
+                                Expr::Integer(_)
+                                    | Expr::IntegerSuffixed(..)
+                                    | Expr::IntegerOverflow(..)
+                            ) =>
+                    {
+                        // `left op start..end` → `(left op start)..end`
+                        Expr::Range {
+                            start: Box::new(Expr::Binary { op, left, right: start }),
+                            end,
+                            inclusive,
+                            step,
+                        }
+                    }
+                    other => Expr::Binary {
+                        op,
+                        left,
+                        right: Box::new(other),
+                    },
+                }
+            }
+            other => other,
+        }
     }
 
     /// 解析基础表达式
@@ -3931,6 +3987,36 @@ mod tests {
         parser
             .parse_program()
             .unwrap_or_else(|e| panic!("期望解析成功，实际报错: {:?}", e));
+    }
+
+    #[test]
+    fn test_lift_trailing_literal_range_in_slice_start() {
+        // `a[a.size-2..a.size]`：整数字面量范围 `2..a.size` 作为 `-` 右操作数
+        // 被提前结合，提升后应还原为 `(a.size-2)..a.size`。
+        let field = |name: &str| Expr::Field {
+            object: Box::new(Expr::Var("a".to_string())),
+            field: name.to_string(),
+        };
+        let e = Expr::Binary {
+            op: BinOp::Sub,
+            left: Box::new(field("size")),
+            right: Box::new(Expr::Range {
+                start: Box::new(Expr::Integer(2)),
+                end: Box::new(field("size")),
+                inclusive: false,
+                step: None,
+            }),
+        };
+        match Parser::lift_trailing_literal_range(e) {
+            Expr::Range { start, end, .. } => {
+                assert!(
+                    matches!(*start, Expr::Binary { op: BinOp::Sub, .. }),
+                    "起点应为 (a.size-2) 二元表达式"
+                );
+                assert!(matches!(*end, Expr::Field { .. }), "上界应保持 a.size");
+            }
+            other => panic!("应提升为 Range，实际 {:?}", other),
+        }
     }
 
     #[test]

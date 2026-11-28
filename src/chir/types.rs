@@ -300,8 +300,16 @@ pub struct NestedTagCheck {
 pub enum CHIRAnyTest {
     /// 内建类型：盒 tag 直接相等比较。
     Tag(i32),
-    /// 类实例：盒 tag == [`ANY_TAG_OBJECT`]，且对象 RTTI（obj+0）在 `accepted_ids` 中。
-    Class { accepted_ids: Vec<i32> },
+    /// 类实例：对象 RTTI（obj+0）在 `accepted_ids` 中。
+    ///
+    /// `subject_is_box` 区分选择子形态：`true` = 选择子是 Any 盒
+    /// `[tag@0][payload@4]`（先校验盒 tag == [`ANY_TAG_OBJECT`]，再从盒载荷取对象
+    /// 指针）；`false` = 选择子本身就是类/接口对象指针（如 `match (a: Animal)`
+    /// 中的 `case d: Dog`），直接读 obj+0 的 type-id 判别（w67b D4）。
+    Class {
+        accepted_ids: Vec<i32>,
+        subject_is_box: bool,
+    },
 }
 
 /// Any 盒中类实例的 tag（其余内建 tag 见 lower_expr 的 `any_builtin_tag`）。
