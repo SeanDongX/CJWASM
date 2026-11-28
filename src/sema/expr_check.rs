@@ -11774,6 +11774,7 @@ impl<'a> Checker<'a> {
                 enum_name,
                 variant_name,
                 arg,
+                ..
             } => {
                 if let Some(a) = arg {
                     self.check_expr(a);
@@ -12664,6 +12665,8 @@ impl<'a> Checker<'a> {
             | Ty::String
             | Ty::Unit => true,
             Ty::Option(inner) => self.ty_eq_comparable(inner),
+            // w60b：Array<T> 内建按元素值 ==（T 可比较即可），允许出现在元组中。
+            Ty::Array(inner) => self.ty_eq_comparable(inner),
             Ty::Tuple(es) => es.iter().all(|e| self.ty_eq_comparable(e)),
             // Range<T> 提供 == / !=（std.core），视为可比较。
             Ty::Agg("range") => true,

@@ -11,6 +11,7 @@
 //! - 便于添加优化 Pass
 
 pub mod types;
+pub mod srcmap;
 pub mod builder;
 pub mod type_inference;
 pub mod lower_expr;

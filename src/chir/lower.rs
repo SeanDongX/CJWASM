@@ -256,6 +256,9 @@ pub fn lower_function(
     }
 
     // 转换函数体
+    // w60a：注入顶层语句行旁路表（parser 记录），lower_stmts_to_block 会在每条
+    // 顶层语句前写入运行期 `__exc_line`，供未捕获异常栈打印源码行号。
+    ctx.pending_body_lines = crate::chir::srcmap::function_lines(&func.name);
     let mut body = ctx.lower_stmts_to_block(&func.body)?;
     if !prologue.is_empty() {
         body.stmts.splice(0..0, prologue);
@@ -1673,12 +1676,18 @@ fn collect_lambdas_from_expr(
             collect_lambdas_from_expr(right, counter, out, caps_out, ctx);
         }
         Expr::Unary { expr, .. } => collect_lambdas_from_expr(expr, counter, out, caps_out, ctx),
-        Expr::Call { name, args, type_args, .. } => {
+        Expr::Call { name, args, type_args, named_args, .. } => {
             collect_call_args_with_ctor_hint(name, args, type_args, counter, out, caps_out, ctx);
+            // w60b：具名实参中的 λ（如 sort(a, by: {...}) 的比较器）也须发射，
+            // 发射顺序与 lowering 一致（位置实参在前，具名在后）。
+            for (_, e) in named_args {
+                collect_lambdas_from_expr(e, counter, out, caps_out, ctx);
+            }
         }
-        Expr::MethodCall { object, args, .. } => {
+        Expr::MethodCall { object, args, named_args, .. } => {
             collect_lambdas_from_expr(object, counter, out, caps_out, ctx);
             for a in args { collect_lambdas_from_expr(a, counter, out, caps_out, ctx); }
+            for (_, e) in named_args { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
         }
         Expr::If { cond, then_branch, else_branch, .. } => {
             collect_lambdas_from_expr(cond, counter, out, caps_out, ctx);
@@ -1697,8 +1706,9 @@ fn collect_lambdas_from_expr(
         Expr::Array(elems) | Expr::Tuple(elems) => {
             for e in elems { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
         }
-        Expr::ConstructorCall { name, args, type_args, .. } => {
+        Expr::ConstructorCall { name, args, type_args, named_args, .. } => {
             collect_call_args_with_ctor_hint(name, args, type_args, counter, out, caps_out, ctx);
+            for (_, e) in named_args { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
         }
         Expr::StructInit { fields, .. } => {
             for (_, e) in fields { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }

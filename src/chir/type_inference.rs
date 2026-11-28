@@ -65,6 +65,11 @@ pub struct TypeInferenceContext {
 
     /// w31a：顶层变量的字面量初值（checked 模式下用于求值全局引用）。
     pub global_consts: HashMap<String, i64>,
+
+    /// w60c：枚举名 → 变体名集合。用于推断 `Enum<T>.Variant[(args)]` 构造
+    /// （解析阶段丢弃类型实参后落为 `Var(Enum)` 上的 MethodCall/Field）的
+    /// 结果类型，使链式调用 `Enum<T>.Variant(...).method()` 能正确解析。
+    pub enum_variants: HashMap<String, std::collections::HashSet<String>>,
 }
 
 impl TypeInferenceContext {
@@ -79,6 +84,7 @@ impl TypeInferenceContext {
             current_return_ty: None,
             globals: HashMap::new(),
             global_consts: HashMap::new(),
+            enum_variants: HashMap::new(),
         }
     }
 
@@ -129,6 +135,13 @@ impl TypeInferenceContext {
                 fields.insert(field.name.clone(), field.ty.clone());
             }
             ctx.struct_fields.insert(struct_def.name.clone(), fields);
+        }
+
+        // w60c：枚举名 → 变体名集合（用于枚举变体构造的类型推断）
+        for enum_def in &program.enums {
+            let variants: std::collections::HashSet<String> =
+                enum_def.variants.iter().map(|v| v.name.clone()).collect();
+            ctx.enum_variants.insert(enum_def.name.clone(), variants);
         }
 
         // Range 虚拟结构体字段（w58c：新增 step / inclusive，与 lower.rs 布局一致）
@@ -345,6 +358,17 @@ impl TypeInferenceContext {
 
             // 方法调用
             Expr::MethodCall { object, method, args, .. } => {
+                // w60c：`Enum<T>.Variant(args)` 枚举变体构造 → 结果类型为该枚举，
+                // 使链式 `Enum<T>.Variant(...).method()` 能解析到枚举方法。
+                if let Expr::Var(en) = object.as_ref() {
+                    if self
+                        .enum_variants
+                        .get(en)
+                        .map_or(false, |vs| vs.contains(method))
+                    {
+                        return Ok(Type::Struct(en.clone(), vec![]));
+                    }
+                }
                 let obj_ty = self.infer_expr(object)?;
                 self.infer_method_return(&obj_ty, method, args)
             }
@@ -355,6 +379,16 @@ impl TypeInferenceContext {
                 if let Expr::Var(name) = object.as_ref() {
                     if let Some(ty) = Self::int_static_const_type(name, field) {
                         return Ok(ty);
+                    }
+                }
+                // w60c：`Enum<T>.Variant`（无载荷/无括号）枚举变体构造 → 枚举类型。
+                if let Expr::Var(en) = object.as_ref() {
+                    if self
+                        .enum_variants
+                        .get(en)
+                        .map_or(false, |vs| vs.contains(field))
+                    {
+                        return Ok(Type::Struct(en.clone(), vec![]));
                     }
                 }
                 let obj_ty = self.infer_expr(object)?;
@@ -637,6 +671,23 @@ impl TypeInferenceContext {
                     return Ok(Type::Option(Box::new(inner)));
                 }
                 "getOrThrow" | "getOrElse" => return Ok(inner),
+                // w60b：flatMap 返回 λ 的 Option 结果类型（λ 未标注时取推断结果）。
+                "flatMap" => {
+                    let lam_ret = match _args.first() {
+                        Some(e) => match self.infer_expr(e) {
+                            Ok(Type::Function { ret, .. }) => ret.as_ref().clone(),
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    if let Some(Type::Option(u)) = lam_ret.clone() {
+                        return Ok(Type::Option(u));
+                    }
+                    if matches!(&lam_ret, Some(Type::Struct(n, _)) if n == "Option") {
+                        return Ok(lam_ret.unwrap());
+                    }
+                    return Ok(Type::Option(Box::new(inner)));
+                }
                 _ => {}
             }
         }
@@ -794,6 +845,9 @@ impl TypeInferenceContext {
             "UInt32" => Some(Type::UInt32),
             "UInt64" => Some(Type::UInt64),
             "UIntNative" => Some(Type::UIntNative),
+            // w60b：浮点类型静态常量 Float64.Max/Min、Float32.Max/Min。
+            "Float64" => Some(Type::Float64),
+            "Float32" => Some(Type::Float32),
             _ => None,
         }
     }
@@ -1924,6 +1978,7 @@ is_c: false,
             enum_name: "Color".to_string(),
             variant_name: "Green".to_string(),
             arg: None,
+            type_args: None,
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Struct("Color".to_string(), vec![]));
     }

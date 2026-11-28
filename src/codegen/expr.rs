@@ -7288,6 +7288,7 @@ impl CodeGen {
                 enum_name,
                 variant_name,
                 arg,
+                ..
             } => {
                 let enum_def_opt = self.enums.get(enum_name);
                 if enum_def_opt.is_none() {

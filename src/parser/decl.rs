@@ -4938,8 +4938,9 @@ impl Parser {
             vec![]
         } else {
             self.expect(Token::LBrace)?;
-            let stmts = self.parse_stmts()?;
+            let (stmts, lines) = self.parse_stmts_with_lines()?;
             self.expect(Token::RBrace)?;
+            crate::chir::srcmap::record_function_lines(&name, lines);
             stmts
         };
 
@@ -4979,8 +4980,9 @@ impl Parser {
         };
 
         self.expect(Token::LBrace)?;
-        let body = self.parse_stmts()?;
+        let (body, lines) = self.parse_stmts_with_lines()?;
         self.expect(Token::RBrace)?;
+        crate::chir::srcmap::record_function_lines("main", lines);
 
         Ok(Function {
             is_unsafe: false,

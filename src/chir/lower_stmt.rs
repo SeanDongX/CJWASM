@@ -273,6 +273,41 @@ impl<'a> LoweringContext<'a> {
                         wasm_encoder::ValType::I32,
                     )));
                 }
+                // w60a：try 体内无 finally 的直接 return 会跳过 try 收尾的
+                // `__in_try -= 1`，此处按当前打开的 try 层数一次性平衡计数
+                //（return 会退出整个函数，所有打开层都被丢弃）。
+                if self.try_body_depth > 0 {
+                    let dec = self.in_try_adjust_stmt(-(self.try_body_depth as i64));
+                    return Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: vec![dec, CHIRStmt::Return(chir_opt)],
+                            result: None,
+                        }),
+                        crate::ast::Type::Unit,
+                        wasm_encoder::ValType::I32,
+                    )));
+                }
+                // w60a：main 顶层 return —— 若已有未捕获异常挂起（异常在当前语句
+                // 中抛出、随后执行到显式 return），改为打印 cjc 风格栈并退出，而
+                // 非静默返回默认值。
+                if self.is_main_fn() {
+                    let if_stmt = CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::If {
+                            cond: Box::new(self.exc_flag_get()),
+                            then_block: crate::chir::CHIRBlock {
+                                stmts: self.uncaught_exit_stmts(),
+                                result: None,
+                            },
+                            else_block: Some(crate::chir::CHIRBlock {
+                                stmts: vec![CHIRStmt::Return(chir_opt)],
+                                result: None,
+                            }),
+                        },
+                        crate::ast::Type::Unit,
+                        wasm_encoder::ValType::I32,
+                    ));
+                    return Ok(if_stmt);
+                }
                 Ok(CHIRStmt::Return(chir_opt))
             }
 
@@ -1240,8 +1275,24 @@ impl<'a> LoweringContext<'a> {
         let mut chir_stmts = Vec::new();
         let mut result = None;
 
+        // w60a：仅函数体顶层块消费行旁路表；嵌套块取到 None，不重复应用。
+        // 行数与语句数不一致（优化/单态化改动过 body）时放弃，退化为不写行号。
+        let body_lines = self
+            .pending_body_lines
+            .take()
+            .filter(|l| l.len() == stmts.len());
+
         for (i, stmt) in stmts.iter().enumerate() {
             let is_last = i == stmts.len() - 1;
+
+            // w60a：进入该语句前写入运行期源码行（异常若在本语句内抛出，未捕获
+            // 栈将打印此行）。
+            if let Some(ref lns) = body_lines {
+                if let Some(&ln) = lns.get(i) {
+                    self.current_stmt_line = ln;
+                    chir_stmts.push(self.exc_line_set_stmt(ln));
+                }
+            }
 
             // 如果是最后一个语句且是表达式，尝试作为块的结果值
             // 必须复用已 lower 的 expr_chir，避免二次调用 lower_expr 导致 local 索引翻倍

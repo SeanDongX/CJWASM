@@ -400,6 +400,16 @@ impl CHIRCodeGen {
                 idx += 1;
             }
         }
+        // w60a：未捕获异常栈槽 —— 源码行（i32）+ 类型名指针（i32）+ 消息指针（i32）。
+        // 分配在 static 字段之后，避免改变既有 static 字段索引；按 idx 升序发射。
+        self.static_global_indices.insert("__exc_line".to_string(), (idx, ValType::I32));
+        idx += 1;
+        self.static_global_indices.insert("__exc_name".to_string(), (idx, ValType::I32));
+        idx += 1;
+        self.static_global_indices.insert("__exc_msg".to_string(), (idx, ValType::I32));
+        idx += 1;
+        // w60a：抛出时刻的源码行快照（脱离与后续语句行号的覆盖竞争）。
+        self.static_global_indices.insert("__exc_frame_line".to_string(), (idx, ValType::I32));
     }
 
     /// 注册字符串到字符串池，返回内存地址（格式：[len:i32][bytes...]）
@@ -529,6 +539,13 @@ impl CHIRCodeGen {
                 CHIRStmt::Assign { value, .. } => self.collect_call_indirect_types_expr(value, types),
                 CHIRStmt::Expr(e) => self.collect_call_indirect_types_expr(e, types),
                 CHIRStmt::Return(Some(e)) => self.collect_call_indirect_types_expr(e, types),
+                // w60b：循环体中的 CallIndirect 也需预注册签名（sort(by:) 的
+                // 比较器在 while 体内调用；缺失会使 find_or_create 回退到 type 0）。
+                CHIRStmt::While { cond, body } => {
+                    self.collect_call_indirect_types_expr(cond, types);
+                    self.collect_call_indirect_types(body, types);
+                }
+                CHIRStmt::Loop { body } => self.collect_call_indirect_types(body, types),
                 _ => {}
             }
         }
@@ -607,7 +624,13 @@ impl CHIRCodeGen {
         self.collect_strings_from_program(program);
         // w59a：预置 checked 助手抛异常时使用的消息字符串，保证 emit_raise_exc
         // 能在只读发射阶段取到地址（add/sub/mul 与数组越界）。
-        for m in ["add", "sub", "mul", "div", "mod", "shift", "pow", "IndexOutOfBounds"] {
+        // w60a：追加类型名与数组越界消息片段（动态拼接）。
+        for m in [
+            "add", "sub", "mul", "div", "mod", "shift", "pow", "IndexOutOfBounds",
+            "OverflowException", "IndexOutOfBoundsException", "ArithmeticException",
+            "NegativeArraySizeException", "ConcurrentModificationException", "Exception",
+            "The length of the array is ", ", but the index is ", ".",
+        ] {
             self.intern_string(m);
         }
 
@@ -1517,25 +1540,32 @@ impl CHIRCodeGen {
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
 
-    /// w59a：在某处「已判定出错」的位置发射处理序列——
-    /// 若 `__in_try == 0`（不在任何 try 体内）→ `unreachable`（保 trap 语义）；
-    /// 否则构造 `Exception(message)` 对象（RTTI 类型 id @0、message 指针 @4），
-    /// 写入模块级 `__exc_val`/`__exc_flag`，并返回默认值（有返回值时零值）。
-    /// `exc_local` 为调用方预留的 i32 临时局部（存放分配到的对象指针）。
-    fn emit_raise_exc(&self, f: &mut wasm_encoder::Function, exc_local: u32, msg: &str, ret: Option<ValType>) {
+    /// w59a/w60a：在某处「已判定出错」的位置发射异常处理序列——
+    /// 构造异常对象（RTTI 类型 id @0、message 指针 @4），并写模块级
+    /// `__exc_val`/`__exc_name`/`__exc_msg`/`__exc_flag`，最后返回默认值。
+    /// w60a 起不再因 `__in_try == 0` 而 trap：未捕获异常统一由 main 收尾守卫
+    /// 打印 cjc 风格栈并以退出码 1 终止。
+    /// `type_name` 为异常类型名（如 OverflowException）；`oob` 为 true 时按数组
+    /// 越界动态拼接 cjc 同款消息「The length of the array is L, but the index is I.」
+    ///（msg 参数被忽略）。`exc_local` 为调用方预留的 i32 临时局部。
+    fn emit_raise_exc(
+        &self,
+        f: &mut wasm_encoder::Function,
+        exc_local: u32,
+        msg: &str,
+        type_name: &str,
+        ret: Option<ValType>,
+        oob: bool,
+    ) {
         use wasm_encoder::Instruction::*;
-        let in_try = self.static_global_indices.get("__in_try").map(|&(i, _)| i).unwrap_or(4);
         let exc_flag = self.static_global_indices.get("__exc_flag").map(|&(i, _)| i).unwrap_or(2);
         let exc_val = self.static_global_indices.get("__exc_val").map(|&(i, _)| i).unwrap_or(3);
+        let exc_name = self.static_global_indices.get("__exc_name").map(|&(i, _)| i).unwrap_or(5);
+        let exc_msg = self.static_global_indices.get("__exc_msg").map(|&(i, _)| i).unwrap_or(7);
         let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
         let tid = self.class_type_ids.get("Exception").copied().unwrap_or(0) as i32;
         let msg_addr = self.string_addresses.get(msg).copied().unwrap_or(0) as i32;
-        // 不在 try 体内 → trap（保持未捕获即终止的旧语义 / conformance 负例判定）。
-        f.instruction(&GlobalGet(in_try));
-        f.instruction(&I32Eqz);
-        f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-        f.instruction(&Unreachable);
-        f.instruction(&Instruction::End);
+        let name_addr = self.string_addresses.get(type_name).copied().unwrap_or(0) as i32;
         // p = __alloc(8)
         f.instruction(&I32Const(8));
         f.instruction(&Call(alloc_idx));
@@ -1544,15 +1574,57 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(exc_local));
         f.instruction(&I32Const(tid));
         f.instruction(&I32Store(MemArg { offset: 0, align: 2, memory_index: 0 }));
-        // mem[p+4] = message 指针（Exception 布局：offset 4 为 String 字段）
+        // mem[p+4] = message 指针
         f.instruction(&LocalGet(exc_local));
-        f.instruction(&I32Const(msg_addr));
+        if oob {
+            // 动态拼接：concat(concat(concat(prefix, str(len)), mid), str(index)) + "."
+            // 助手局部约定：local0 = 数组指针，local1 = 下标。
+            let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
+            let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
+            let prefix = self.string_addresses.get("The length of the array is ").copied().unwrap_or(0) as i32;
+            let mid = self.string_addresses.get(", but the index is ").copied().unwrap_or(0) as i32;
+            let dot = self.string_addresses.get(".").copied().unwrap_or(0) as i32;
+            // prefix
+            f.instruction(&I32Const(prefix));
+            // str(len)
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+            f.instruction(&I64ExtendI32U);
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            // mid
+            f.instruction(&I32Const(mid));
+            f.instruction(&Call(concat));
+            // str(index)
+            f.instruction(&LocalGet(1));
+            f.instruction(&I64ExtendI32U);
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            // "."
+            f.instruction(&I32Const(dot));
+            f.instruction(&Call(concat));
+        } else {
+            f.instruction(&I32Const(msg_addr));
+        }
         f.instruction(&I32Store(MemArg { offset: 4, align: 2, memory_index: 0 }));
-        // __exc_val = p；__exc_flag = 1
+        // __exc_val = p
         f.instruction(&LocalGet(exc_local));
         f.instruction(&GlobalSet(exc_val));
+        // __exc_name = 类型名字面量地址
+        f.instruction(&I32Const(name_addr));
+        f.instruction(&GlobalSet(exc_name));
+        // __exc_msg = mem[p+4]（静态或动态消息指针）
+        f.instruction(&LocalGet(exc_local));
+        f.instruction(&I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
+        f.instruction(&GlobalSet(exc_msg));
+        // __exc_flag = 1
         f.instruction(&I32Const(1));
         f.instruction(&GlobalSet(exc_flag));
+        // w60a：快照抛出时刻的源码行（__exc_line 当前值 → __exc_frame_line）。
+        let exc_line = self.static_global_indices.get("__exc_line").map(|&(i, _)| i).unwrap_or(5);
+        let frame_line = self.static_global_indices.get("__exc_frame_line").map(|&(i, _)| i).unwrap_or(8);
+        f.instruction(&GlobalGet(exc_line));
+        f.instruction(&GlobalSet(frame_line));
         // 返回默认值（零值 / 无返回值）
         match ret {
             Some(ValType::I64) => { f.instruction(&I64Const(0)); f.instruction(&Return); }
@@ -1603,7 +1675,7 @@ impl CHIRCodeGen {
                 f.instruction(&zero());
                 f.instruction(&lt_s);
                 f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                self.emit_raise_exc(&mut f, 3, msg, Some(ty));
+                self.emit_raise_exc(&mut f, 3, msg, "OverflowException", Some(ty), false);
                 f.instruction(&Instruction::End);
             }
             BinOp::Sub => {
@@ -1618,7 +1690,7 @@ impl CHIRCodeGen {
                 f.instruction(&zero());
                 f.instruction(&lt_s);
                 f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                self.emit_raise_exc(&mut f, 3, msg, Some(ty));
+                self.emit_raise_exc(&mut f, 3, msg, "OverflowException", Some(ty), false);
                 f.instruction(&Instruction::End);
             }
             _ => {
@@ -1633,7 +1705,7 @@ impl CHIRCodeGen {
                 f.instruction(&LocalGet(1));
                 f.instruction(&ne);
                 f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                self.emit_raise_exc(&mut f, 3, msg, Some(ty));
+                self.emit_raise_exc(&mut f, 3, msg, "OverflowException", Some(ty), false);
                 f.instruction(&Instruction::End);
                 f.instruction(&Instruction::End);
             }
@@ -1676,7 +1748,7 @@ impl CHIRCodeGen {
                 f.instruction(&LocalGet(0));
                 f.instruction(&lt_u);
                 f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                self.emit_raise_exc(&mut f, 3, msg, Some(ty));
+                self.emit_raise_exc(&mut f, 3, msg, "OverflowException", Some(ty), false);
                 f.instruction(&Instruction::End);
             }
             BinOp::Sub => {
@@ -1685,7 +1757,7 @@ impl CHIRCodeGen {
                 f.instruction(&LocalGet(1));
                 f.instruction(&lt_u);
                 f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                self.emit_raise_exc(&mut f, 3, msg, Some(ty));
+                self.emit_raise_exc(&mut f, 3, msg, "OverflowException", Some(ty), false);
                 f.instruction(&Instruction::End);
             }
             _ => {
@@ -1700,7 +1772,7 @@ impl CHIRCodeGen {
                 f.instruction(&LocalGet(1));
                 f.instruction(&ne);
                 f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                self.emit_raise_exc(&mut f, 3, msg, Some(ty));
+                self.emit_raise_exc(&mut f, 3, msg, "OverflowException", Some(ty), false);
                 f.instruction(&Instruction::End);
                 f.instruction(&Instruction::End);
             }
@@ -1825,7 +1897,7 @@ impl CHIRCodeGen {
         f.instruction(&I32Load(MemArg { offset: 0, align: 2, memory_index: 0 })); // len
         f.instruction(&I32GeU); // index >=u len
         f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-        self.emit_raise_exc(f, exc_local, "IndexOutOfBounds", ret);
+        self.emit_raise_exc(f, exc_local, "", "IndexOutOfBoundsException", ret, true);
         f.instruction(&Instruction::End);
     }
 
@@ -2405,7 +2477,7 @@ impl CHIRCodeGen {
             f.instruction(&Instruction::LocalGet(2));
             f.instruction(&Instruction::I64Ne);
             f.instruction(&Instruction::If(BlockType::Empty));
-            self.emit_raise_exc(&mut f, 3, "pow", Some(ValType::I64));
+            self.emit_raise_exc(&mut f, 3, "pow", "ArithmeticException", Some(ValType::I64), false);
             f.instruction(&Instruction::End);
             f.instruction(&Instruction::End);
         }

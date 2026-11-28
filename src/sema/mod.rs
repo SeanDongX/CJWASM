@@ -27781,6 +27781,7 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                     enum_name,
                     variant_name,
                     arg,
+                    ..
                 } => {
                     let rt = match vars.get(enum_name.as_str()) {
                         Some(Type::Struct(n, _)) if type_names.contains(n.as_str()) => n.clone(),
@@ -28591,6 +28592,7 @@ fn check_enum_variant_constraint_args(program: &Program, errors: &mut Vec<Semant
                     enum_name,
                     variant_name,
                     arg: Some(a),
+                    type_args: _,
                 } => (enum_name.as_str(), variant_name.as_str(), a.as_ref()),
                 Expr::MethodCall {
                     object,
@@ -32882,6 +32884,7 @@ fn check_generic_enum_ctor_inference(program: &Program, errors: &mut Vec<Semanti
         let Expr::VariantConst {
             enum_name,
             variant_name,
+            type_args,
             ..
         } = value
         else {
@@ -32896,6 +32899,12 @@ fn check_generic_enum_ctor_inference(program: &Program, errors: &mut Vec<Semanti
         let Some(e) = cand else {
             return;
         };
+        // w60c：显式给出与形参数量一致的类型实参时无需推断（`Box2<Int64>.Has(3)`）。
+        if let Some(tas) = type_args {
+            if tas.len() == e.type_params.len() {
+                return;
+            }
+        }
         let Some(v) = e.variants.iter().find(|v| v.name == vname) else {
             return;
         };

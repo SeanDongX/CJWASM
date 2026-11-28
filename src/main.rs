@@ -264,6 +264,10 @@ fn cmd_compile(args: &[String]) {
     let mut units: Vec<(String, cjwasm::ast::Program)> = Vec::new();
     let mut visited = HashSet::new();
 
+    // w60a：清空源码位置旁路表，并记录主源文件路径（未捕获异常栈打印用）。
+    cjwasm::chir::srcmap::clear();
+    cjwasm::chir::srcmap::set_source_path(&input_files[0]);
+
     for file in &input_files {
         let path = Path::new(file);
         let canonical = path.canonicalize().unwrap_or(path.to_path_buf());

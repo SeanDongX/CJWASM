@@ -68,7 +68,16 @@ impl Parser {
 
     /// 解析语句列表
     pub(crate) fn parse_stmts(&mut self) -> Result<Vec<Stmt>, ParseErrorAt> {
+        self.parse_stmts_with_lines().map(|(s, _)| s)
+    }
+
+    /// w60a：同 `parse_stmts`，但额外返回每条顶层语句的起始行号（供未捕获异常
+    /// 栈打印源码行）。行号取自语句首 token 的 line 字段。
+    pub(crate) fn parse_stmts_with_lines(
+        &mut self,
+    ) -> Result<(Vec<Stmt>, Vec<usize>), ParseErrorAt> {
         let mut stmts = Vec::new();
+        let mut lines = Vec::new();
         // 规范 4(1)：表达式由操作数+操作符组成；两个相邻表达式/语句之间
         // 必须由 `;` 或换行分隔。同一行内直接相邻的语句非法。
         let mut need_sep = false;
@@ -89,10 +98,19 @@ impl Parser {
                     "语句之间缺少分隔符（`;` 或换行）".to_string(),
                 ));
             }
+            // at() 返回 (起始字节偏移, 结束偏移)；由偏移反算 1-based 源码行号。
+            let (stmt_off, _) = self.at();
+            let stmt_line = if self.source.is_empty() {
+                0
+            } else {
+                let end = stmt_off.min(self.source.len());
+                1 + self.source[..end].matches('\n').count()
+            };
             stmts.push(self.parse_stmt()?);
+            lines.push(stmt_line);
             need_sep = true;
         }
-        Ok(stmts)
+        Ok((stmts, lines))
     }
 
     /// 解析语句直到遇到 case 或 }（用于 match 臂 body）
