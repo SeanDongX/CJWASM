@@ -3,6 +3,7 @@
 use crate::ast::{Stmt, Pattern, AssignTarget};
 use crate::chir::{CHIRStmt, CHIRLValue, CHIRBlock};
 use super::lower_expr::LoweringContext;
+use wasm_encoder::ValType;
 
 impl<'a> LoweringContext<'a> {
     /// 降低语句
@@ -564,6 +565,17 @@ impl<'a> LoweringContext<'a> {
                         wasm_encoder::ValType::I32,
                     )))
                 } else {
+                    // w62b：`for (c in s.runes())` —— String.runes() 返回逐 Rune 序列，
+                    // 按 UTF-8 解码逐字符迭代（D2）。
+                    if let crate::ast::Expr::MethodCall {
+                        object, method, args, named_args, ..
+                    } = iterable
+                    {
+                        if method == "runes" && args.is_empty() && named_args.is_empty() {
+                            let stmt = self.lower_for_runes(var, object, body)?;
+                            return Ok(stmt);
+                        }
+                    }
                     // w54b/w56d：按可迭代对象类型确定元素类型与迭代方式：
                     //   String → 逐字节 UInt8（cjc：for (ch in "abc") 得到 97,98,99）
                     //   Array<T> → 元素类型 T（修正 Array<String> 的 4 字节步长）
@@ -1175,6 +1187,9 @@ impl<'a> LoweringContext<'a> {
                 } else if let Some((gname, _fty)) = self.static_field_global(name) {
                     // w56a：静态方法/初始化块中无前缀写 static 字段 → 全局槽。
                     Ok(CHIRLValue::Global(gname))
+                } else if self.type_ctx.globals.contains_key(name.as_str()) {
+                    // w62a：顶层 var/let 绑定赋值 → 模块级全局槽（与读取端同名）。
+                    Ok(CHIRLValue::Global(format!("__global_{}", name)))
                 } else if let Some((class_name, this_idx)) = self.current_class.clone() {
                     // 隐式 this 字段赋值
                     if let Some(fields) = self.class_field_info.get(&class_name) {
@@ -1554,6 +1569,242 @@ impl<'a> LoweringContext<'a> {
             ValType::F64 => self.i64_slot_to_float_value(slot, ValType::F64, ty.clone()),
             ValType::F32 => self.i64_slot_to_float_value(slot, ValType::F32, ty.clone()),
             _ => CHIRExpr::new(slot.kind, ty.clone(), ValType::I64),
+        }
+    }
+
+    /// w62b：`for (c in s.runes())` —— 按 UTF-8 逐 Rune 迭代。
+    ///
+    /// 复用运行期助手 `__str_rune_at(str, byte_idx) -> code_point` 解码；每次步进
+    /// 量为该码点的 UTF-8 字节数（1 + [c>=0x80] + [c>=0x800] + [c>=0x10000]）。
+    /// 循环变量类型记为 Rune（I32），使 `println(c)` 走按字符打印路径。
+    fn lower_for_runes(
+        &mut self,
+        var: &str,
+        object: &crate::ast::Expr,
+        body: &[crate::ast::Stmt],
+    ) -> Result<crate::chir::CHIRStmt, String> {
+        use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRLValue, CHIRStmt};
+        let str_chir = self.lower_expr(object)?;
+        let arr_local = self.alloc_local_typed(format!("__for_rstr_{}", var), ValType::I32);
+        let idx_local = self.alloc_local_typed(format!("__for_ridx_{}", var), ValType::I64);
+        let len_local = self.alloc_local_typed(format!("__for_rlen_{}", var), ValType::I64);
+        self.local_ast_types
+            .insert(var.to_string(), crate::ast::Type::Rune);
+        let elem_local = self.alloc_local_typed(var.to_string(), ValType::I32);
+
+        let arr_get = || {
+            CHIRExpr::new(
+                CHIRExprKind::Local(arr_local),
+                crate::ast::Type::Int32,
+                ValType::I32,
+            )
+        };
+        let idx_get = || {
+            CHIRExpr::new(
+                CHIRExprKind::Local(idx_local),
+                crate::ast::Type::Int64,
+                ValType::I64,
+            )
+        };
+        let elem_get = || {
+            CHIRExpr::new(
+                CHIRExprKind::Local(elem_local),
+                crate::ast::Type::Rune,
+                ValType::I32,
+            )
+        };
+
+        let arr_init = CHIRStmt::Let {
+            local_idx: arr_local,
+            value: self.insert_cast_if_needed(str_chir, ValType::I32),
+        };
+        let idx_init = CHIRStmt::Let {
+            local_idx: idx_local,
+            value: CHIRExpr::int_const(0, crate::ast::Type::Int64),
+        };
+        // len = i64.extend(str[0])
+        let len_expr = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(CHIRExpr::new(
+                    CHIRExprKind::FieldGet {
+                        object: Box::new(arr_get()),
+                        field_offset: 0,
+                        field_ty: crate::ast::Type::Int32,
+                    },
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                )),
+                from_ty: ValType::I32,
+                to_ty: ValType::I64,
+            },
+            crate::ast::Type::Int64,
+            ValType::I64,
+        );
+        let len_init = CHIRStmt::Let {
+            local_idx: len_local,
+            value: len_expr,
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(idx_get()),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Local(len_local),
+                    crate::ast::Type::Int64,
+                    ValType::I64,
+                )),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        // c = __str_rune_at(str, idx)
+        let rune_idx = self.rt_func_index("__str_rune_at").unwrap_or(0);
+        let elem_expr = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: rune_idx,
+                args: vec![arr_get(), idx_get()],
+            },
+            crate::ast::Type::Rune,
+            ValType::I32,
+        );
+        let elem_assign = CHIRStmt::Let {
+            local_idx: elem_local,
+            value: elem_expr,
+        };
+        // rlen = 1 + [c>=0x80] + [c>=0x800] + [c>=0x10000]（I32）
+        let ge = |thr: i64| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::GtEq,
+                    left: Box::new(elem_get()),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(thr),
+                        crate::ast::Type::Int32,
+                        ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool,
+                ValType::I32,
+            )
+        };
+        let add = |a: CHIRExpr, b: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Add,
+                    left: Box::new(a),
+                    right: Box::new(b),
+                },
+                crate::ast::Type::Int32,
+                ValType::I32,
+            )
+        };
+        let rlen_i32 = add(
+            add(add(ge(0x80), ge(0x800)), ge(0x10000)),
+            CHIRExpr::new(CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32),
+        );
+        let rlen_i64 = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(rlen_i32),
+                from_ty: ValType::I32,
+                to_ty: ValType::I64,
+            },
+            crate::ast::Type::Int64,
+            ValType::I64,
+        );
+        let incr = move || -> CHIRStmt {
+            CHIRStmt::Assign {
+                target: CHIRLValue::Local(idx_local),
+                value: CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Add,
+                        left: Box::new(idx_get()),
+                        right: Box::new(rlen_i64.clone()),
+                    },
+                    crate::ast::Type::Int64,
+                    ValType::I64,
+                ),
+            }
+        };
+        let mut body_block = self.lower_stmts_to_block(body)?;
+        body_block.stmts.insert(0, elem_assign);
+        Self::replace_continue_inc(&mut body_block, &incr);
+        body_block.stmts.push(incr());
+        let while_stmt = CHIRStmt::While {
+            cond,
+            body: body_block,
+        };
+        Ok(CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![arr_init, idx_init, len_init, while_stmt],
+                result: None,
+            }),
+            crate::ast::Type::Unit,
+            ValType::I32,
+        )))
+    }
+
+    /// w62b：把块内的 `Continue` 替换为「先执行 make_inc 再 Continue」，用于
+    /// `for ... in runes()` 的按码点长度步进（continue 不能跳过步进）。
+    fn replace_continue_inc(
+        block: &mut crate::chir::CHIRBlock,
+        make_inc: &dyn Fn() -> crate::chir::CHIRStmt,
+    ) {
+        let mut new_stmts = Vec::new();
+        for stmt in block.stmts.drain(..) {
+            match stmt {
+                crate::chir::CHIRStmt::Continue => {
+                    new_stmts.push(make_inc());
+                    new_stmts.push(crate::chir::CHIRStmt::Continue);
+                }
+                crate::chir::CHIRStmt::While { cond, body } => {
+                    new_stmts.push(crate::chir::CHIRStmt::While { cond, body });
+                }
+                crate::chir::CHIRStmt::Loop { body } => {
+                    new_stmts.push(crate::chir::CHIRStmt::Loop { body });
+                }
+                crate::chir::CHIRStmt::Expr(expr) => {
+                    new_stmts.push(crate::chir::CHIRStmt::Expr(Self::replace_continue_inc_expr(
+                        expr, make_inc,
+                    )));
+                }
+                other => new_stmts.push(other),
+            }
+        }
+        block.stmts = new_stmts;
+    }
+
+    fn replace_continue_inc_expr(
+        expr: crate::chir::CHIRExpr,
+        make_inc: &dyn Fn() -> crate::chir::CHIRStmt,
+    ) -> crate::chir::CHIRExpr {
+        match expr.kind {
+            crate::chir::CHIRExprKind::If {
+                cond,
+                mut then_block,
+                else_block,
+            } => {
+                Self::replace_continue_inc(&mut then_block, make_inc);
+                let else_block = else_block.map(|mut b| {
+                    Self::replace_continue_inc(&mut b, make_inc);
+                    b
+                });
+                crate::chir::CHIRExpr {
+                    kind: crate::chir::CHIRExprKind::If {
+                        cond,
+                        then_block,
+                        else_block,
+                    },
+                    ..expr
+                }
+            }
+            crate::chir::CHIRExprKind::Block(mut b) => {
+                Self::replace_continue_inc(&mut b, make_inc);
+                crate::chir::CHIRExpr {
+                    kind: crate::chir::CHIRExprKind::Block(b),
+                    ..expr
+                }
+            }
+            _ => expr,
         }
     }
 

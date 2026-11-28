@@ -94,10 +94,35 @@ impl TypeInferenceContext {
 
         // w31a：顶层变量（program.constants）——记录类型，字面量初值记入
         // global_consts，供 checked 模式求值全局引用。
+        // w62a：仅对不可变绑定（`const`/`let`）记录字面量初值；`var` 顶层
+        // 绑定可被运行时赋值，必须走真实全局槽读取（否则内联旧值）。
+        // w62a：无类型注解时 parser 以 Int64 占位（"codegen 可依 init 推断"），
+        // 此处按初始化表达式的可推断类型修正，使 String/Float/Bool/Array 等
+        // 顶层绑定的全局槽获得正确 wasm 类型（按声明序，可引用先前绑定）。
         for c in &program.constants {
-            ctx.globals.insert(c.name.clone(), c.ty.clone());
-            if let crate::ast::Expr::Integer(n) = &c.init {
-                ctx.global_consts.insert(c.name.clone(), *n);
+            let mut ty = c.ty.clone();
+            if ty == Type::Int64 {
+                if let Ok(inferred) = ctx.infer_expr(&c.init) {
+                    if !matches!(
+                        inferred,
+                        Type::Int64 | Type::Int32 | Type::Unit | Type::Nothing
+                    ) {
+                        ty = inferred;
+                    }
+                }
+            }
+            ctx.globals.insert(c.name.clone(), ty.clone());
+            if !c.is_mut {
+                let int_like = matches!(
+                    ty,
+                    Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntNative
+                        | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::UIntNative
+                );
+                if int_like {
+                    if let crate::ast::Expr::Integer(n) = &c.init {
+                        ctx.global_consts.insert(c.name.clone(), *n);
+                    }
+                }
             }
         }
 
@@ -369,10 +394,21 @@ impl TypeInferenceContext {
                         return Ok(Type::Struct(en.clone(), vec![]));
                     }
                 }
+                // w62c：std.convert 的 `Int64.parse` / `Float64.parse` 静态调用。
+                // 接收者是类型名（被推断为对象引用），需在此特判返回类型，使
+                // `let b = Float64.parse(..)` 的局部类型为 Float64（否则按 Int64 打印）。
+                if let Expr::Var(tn) = object.as_ref() {
+                    if method == "parse" && args.len() == 1 {
+                        match tn.as_str() {
+                            "Int64" => return Ok(Type::Int64),
+                            "Float64" => return Ok(Type::Float64),
+                            _ => {}
+                        }
+                    }
+                }
                 let obj_ty = self.infer_expr(object)?;
                 self.infer_method_return(&obj_ty, method, args)
             }
-
             // 字段访问
             Expr::Field { object, field } => {
                 // w54c: 整数类型静态常量 Int64.Max/Min（cjc 编译期常量）
@@ -781,9 +817,19 @@ impl TypeInferenceContext {
 
         // 优先查找用户定义的类方法真实返回类型
         if !obj_type_name.is_empty() {
-            if let Some(methods) = self.class_method_returns.get(obj_type_name) {
-                if let Some(ret_ty) = methods.get(method) {
-                    return Ok(ret_ty.clone());
+            // w62b：泛型类 receiver（如 `Box<String>`）优先按单态化名
+            // `Box$String` 查方法返回类型；否则会命中泛型模板 `Box.get` 的
+            // TypeParam 返回，使链式 `get().get()` 第二跳退化为未知类型
+            // （打印指针/空白，D7）。
+            let names = match obj_ty {
+                Type::Struct(n, args) => Self::resolve_type_names(n, args),
+                _ => vec![obj_type_name.to_string()],
+            };
+            for n in &names {
+                if let Some(methods) = self.class_method_returns.get(n) {
+                    if let Some(ret_ty) = methods.get(method) {
+                        return Ok(ret_ty.clone());
+                    }
                 }
             }
         }
@@ -831,6 +877,14 @@ impl TypeInferenceContext {
 
     /// w54c: 整数类型静态常量 Max/Min 的类型。
     fn int_static_const_type(type_name: &str, field: &str) -> Option<Type> {
+        // w62a：Float64.NaN / Float32.NaN 常量（cjc 编译期常量，IEEE NaN）。
+        if field == "NaN" {
+            return match type_name {
+                "Float64" => Some(Type::Float64),
+                "Float32" => Some(Type::Float32),
+                _ => None,
+            };
+        }
         if field != "Max" && field != "Min" {
             return None;
         }
@@ -1328,6 +1382,28 @@ mod tests {
             args: vec![], type_args: None, named_args: vec![],
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Float64);
+    }
+
+    #[test]
+    fn test_infer_method_return_specialized_generic_w62b() {
+        // w62b：`Box<String>` 的 get() 应取 `Box$String.get` 的具体返回类型，
+        // 而非泛型模板 `Box.get` 的 TypeParam（否则链式 `get().get()` 类型退化）。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.add_local("b".into(), Type::Struct("Box".into(), vec![Type::String]));
+        let mut gen_methods = HashMap::new();
+        gen_methods.insert("get".into(), Type::TypeParam("T".into()));
+        ctx.class_method_returns.insert("Box".into(), gen_methods);
+        let mut spec_methods = HashMap::new();
+        spec_methods.insert("get".into(), Type::String);
+        ctx.class_method_returns.insert("Box$String".into(), spec_methods);
+        let expr = Expr::MethodCall {
+            object: Box::new(Expr::Var("b".into())),
+            method: "get".into(),
+            args: vec![],
+            type_args: None,
+            named_args: vec![],
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::String);
     }
 
     #[test]
@@ -1981,5 +2057,23 @@ is_c: false,
             type_args: None,
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Struct("Color".to_string(), vec![]));
+    }
+
+    // ─── w62c: std.convert parse 静态调用返回类型 ───
+
+    #[test]
+    fn test_infer_parse_static_return_types() {
+        // Int64.parse(s) → Int64；Float64.parse(s) → Float64（接收者是类型名，
+        // 不能走通用的未知变量 → Int32 推断路径）。
+        let ctx = TypeInferenceContext::new();
+        let mk = |cls: &str| Expr::MethodCall {
+            object: Box::new(Expr::Var(cls.to_string())),
+            method: "parse".to_string(),
+            args: vec![Expr::String("1".into())],
+            named_args: vec![],
+            type_args: None,
+        };
+        assert_eq!(ctx.infer_expr(&mk("Int64")).unwrap(), Type::Int64);
+        assert_eq!(ctx.infer_expr(&mk("Float64")).unwrap(), Type::Float64);
     }
 }

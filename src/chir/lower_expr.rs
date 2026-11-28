@@ -284,6 +284,73 @@ impl<'a> LoweringContext<'a> {
             .collect()
     }
 
+    /// w62b：`__funcval_<name>` thunk 的 AST 函数类型。使 `let g = f` 的 g 被
+    /// 推断为函数类型（而非 Int32 指针），后续 `g(...)` 走 call_indirect 分支。
+    fn funcval_ast_type(&self, thunk_key: &str) -> crate::ast::Type {
+        let params: Vec<crate::ast::Type> = self
+            .func_params
+            .get(thunk_key)
+            .map(|ps| ps.iter().skip(1).map(|p| p.ty.clone()).collect())
+            .unwrap_or_default();
+        let ret = match self.func_return_types.get(thunk_key).cloned() {
+            Some(crate::ast::Type::Unit) | Some(crate::ast::Type::Nothing) | None => None,
+            Some(t) => Some(t),
+        };
+        crate::ast::Type::Function { params, ret: Box::new(ret) }
+    }
+
+    /// w62b：把函数表索引装箱为闭包对象 `[fn_idx:i32][pad]`，返回对象指针。
+    /// 无捕获（仅 8 字节），与 λ 装箱布局一致；调用点按闭包 ABI
+    /// （__env=对象指针 + 声明实参）经 call_indirect 调用。
+    fn lower_funcval_box(&mut self, func_idx: u32, ty: crate::ast::Type) -> CHIRExpr {
+        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        let ptr_local = self.alloc_local_typed("__funcval".into(), ValType::I32);
+        let ptr_get = || {
+            CHIRExpr::new(
+                CHIRExprKind::Local(ptr_local),
+                crate::ast::Type::Int32,
+                ValType::I32,
+            )
+        };
+        let alloc_call = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: alloc_idx,
+                args: vec![CHIRExpr::new(
+                    CHIRExprKind::Integer(8),
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                )],
+            },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: ptr_local, value: alloc_call },
+            CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Store {
+                    ptr: Box::new(ptr_get()),
+                    value: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(func_idx as i64),
+                        crate::ast::Type::Int32,
+                        ValType::I32,
+                    )),
+                    offset: 0,
+                    align: 2,
+                },
+                crate::ast::Type::Unit,
+                ValType::I32,
+            )),
+        ];
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts,
+                result: Some(Box::new(ptr_get())),
+            }),
+            ty,
+            ValType::I32,
+        )
+    }
+
     /// 分配新的局部变量索引
     pub fn alloc_local(&mut self, name: String) -> u32 {
         let idx = self.next_local;
@@ -1234,6 +1301,16 @@ impl<'a> LoweringContext<'a> {
                         ));
                     }
                 }
+                // w62b：顶层函数名作值引用（D4）——装箱为闭包对象，指向合成
+                // thunk `__funcval_<name>`。仅当不是局部变量时（同名的局部绑定
+                // 遮蔽优先），与 `Expr::Call` 的直接调用路径互不干扰。
+                if !self.local_map.contains_key(name.as_str()) {
+                    let thunk_key = format!("__funcval_{}", name);
+                    if let Some(&func_idx) = self.func_indices.get(&thunk_key) {
+                        let fn_ty = self.funcval_ast_type(&thunk_key);
+                        return Ok(self.lower_funcval_box(func_idx, fn_ty));
+                    }
+                }
                 // 数学常量
                 let math_const = match name.as_str() {
                     "PI" => Some(std::f64::consts::PI),
@@ -1308,7 +1385,29 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                     // 不是类字段，视为全局
+                    // w62a：顶层 let/const/var 绑定 → 真实全局槽（`__global_<name>`），
+                    // 其值由程序启动序言中的 `__init_globals` 按声明序求值写入。
+                    if let Some(gty) = self.type_ctx.globals.get(name.as_str()).cloned() {
+                        let w = match &gty {
+                            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                            t => t.to_wasm(),
+                        };
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Global(format!("__global_{}", name)),
+                            gty, w,
+                        ));
+                    }
                     CHIRExprKind::Global(name.clone())
+                } else if let Some(gty) = self.type_ctx.globals.get(name.as_str()).cloned() {
+                    // w62a：顶层绑定读 → 模块级全局槽。
+                    let w = match &gty {
+                        crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                        t => t.to_wasm(),
+                    };
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::Global(format!("__global_{}", name)),
+                        gty, w,
+                    ));
                 } else {
                     // 全局变量或未定义
                     CHIRExprKind::Global(name.clone())
@@ -2261,6 +2360,33 @@ impl<'a> LoweringContext<'a> {
                                 }
                             }
                         }
+                        // w62a：静态上下文中的无前缀静态方法调用（如
+                        // `static var x = initX()` 位于 A.__static_fields_init 中）。
+                        // 方法 lift 后命名为 `Class.name`，此处按当前静态类补全前缀。
+                        if let Some(cls) = self.current_static_class.clone() {
+                            let mangled = format!("{}.{}", cls, name);
+                            let arity_mangled = format!("{}${}", mangled, args.len());
+                            let idx = self.func_indices.get(&arity_mangled)
+                                .or_else(|| self.func_indices.get(&mangled))
+                                .copied();
+                            if let Some(func_idx) = idx {
+                                let mut call_args = Vec::new();
+                                for a in args {
+                                    call_args.push(self.lower_expr(a)?);
+                                }
+                                let ret_ty = self.func_return_types.get(&mangled)
+                                    .cloned()
+                                    .unwrap_or_else(|| ty.clone());
+                                let ret_wasm = match &ret_ty {
+                                    crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                    t => t.to_wasm(),
+                                };
+                                return Ok(CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx, args: call_args },
+                                    ret_ty, ret_wasm,
+                                ));
+                            }
+                        }
                         // 未知函数：生成与返回类型匹配的零值占位，避免误用 fd_write
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Nop,
@@ -2516,6 +2642,10 @@ impl<'a> LoweringContext<'a> {
                 }
                 // ── 静态方法调用：ClassName.method(args) ──
                 if let Expr::Var(cls_name) = object.as_ref() {
+                    // w62c：std.convert 的 `Int64.parse(s)` / `Float64.parse(s)`。
+                    if let Some(e) = self.try_lower_parse_static(cls_name, method, args)? {
+                        return Ok(e);
+                    }
                     let is_class = self.class_field_info.contains_key(cls_name.as_str())
                         || self.struct_field_offsets.contains_key(cls_name.as_str())
                         // w58c：枚举 static func（enum E { static func f() {...} }）
@@ -2662,12 +2792,23 @@ impl<'a> LoweringContext<'a> {
                                 (rt.clone(), wt)
                             })
                             .unwrap_or_else(|| (ty.clone(), wasm_ty));
+                        // w62b：receiver 静态类型带具体类型实参（如 `Box<String>`）时，
+                        // 上面的 search_starts 已把方法精确解析到 `Box$String.get`。
+                        // 此时不应再走按类层次 type id 的虚派发：泛型模板自身
+                        // （`Box`）会被当作 static_cls 的候选解析回泛型方法
+                        // `Box.get`（返回 TypeParam，按指针打印垃圾，D7）。
+                        let specialized_receiver = matches!(
+                            &obj_ty,
+                            crate::ast::Type::Struct(_, ta) if !ta.is_empty()
+                        );
                         // w56b：若静态类型有多个候选实现（子类覆写/接口多实现），
                         // 改走运行期 type id 分派。
-                        if let Some(disp) = self.build_virtual_dispatch(
-                            &cls, method, call_args.clone(), ret_ty.clone(), ret_wasm,
-                        ) {
-                            return Ok(disp);
+                        if !specialized_receiver {
+                            if let Some(disp) = self.build_virtual_dispatch(
+                                &cls, method, call_args.clone(), ret_ty.clone(), ret_wasm,
+                            ) {
+                                return Ok(disp);
+                            }
                         }
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Call { func_idx, args: call_args },
@@ -5201,6 +5342,35 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// 将表达式转换为块
+    /// w62c：`Int64.parse(str)` / `Float64.parse(str)`（std.convert）静态调用
+    /// lowering —— 调用运行时严格解析助手（非法/溢出抛 IllegalArgumentException）。
+    /// 仅处理单参数 `parse`，其余返回 None 交回既有静态/方法分派。
+    fn try_lower_parse_static(
+        &mut self,
+        cls: &str,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<Option<CHIRExpr>, String> {
+        if method != "parse" || args.len() != 1 {
+            return Ok(None);
+        }
+        let (rt, ty, wasm) = match cls {
+            "Int64" => ("__parse_i64", crate::ast::Type::Int64, ValType::I64),
+            "Float64" => ("__parse_f64", crate::ast::Type::Float64, ValType::F64),
+            _ => return Ok(None),
+        };
+        let Some(&func_idx) = self.func_indices.get(rt) else {
+            return Ok(None);
+        };
+        let arg = self.lower_expr(&args[0])?;
+        let arg = self.insert_cast_if_needed(arg, ValType::I32);
+        Ok(Some(CHIRExpr::new(
+            CHIRExprKind::Call { func_idx, args: vec![arg] },
+            ty,
+            wasm,
+        )))
+    }
+
     /// 内置类型（Int64, Float64, Bool, String）的方法调用
     fn try_lower_builtin_method(
         &mut self,
@@ -8557,7 +8727,14 @@ impl<'a> LoweringContext<'a> {
         use crate::ast::Type;
         // w60b：浮点类型静态常量 Float64.Max/Min、Float32.Max/Min（cjc 编译期常量，
         // 打印按 __f64_to_str 的 6 位小数展开与 cjc 一致）。
+        // w62a：Float64.NaN / Float32.NaN。
         if type_name == "Float64" || type_name == "Float32" {
+            if field == "NaN" {
+                if type_name == "Float64" {
+                    return Some(CHIRExpr::new(CHIRExprKind::Float(f64::NAN), Type::Float64, ValType::F64));
+                }
+                return Some(CHIRExpr::new(CHIRExprKind::Float32(f32::NAN), Type::Float32, ValType::F32));
+            }
             let is_max = match field {
                 "Max" => true,
                 "Min" => false,
@@ -9824,28 +10001,56 @@ impl<'a> LoweringContext<'a> {
         // [name_ptr][caller_line]。帧序：0=最外层，depth-1=最内层（当前函数）。
         // 打印顺序为最内层→最外层；最内层行号取 __exc_frame_line，其余帧行号
         // 取下一帧槽中记录的调用点行号。
-        // ConcurrentModificationException：先补 cjc std 内部固定帧。
-        let std_flag = CHIRExpr::new(CHIRExprKind::Global("__exc_std_frames".into()), Type::Int32, ValType::I32);
-        let std_cond = CHIRExpr::new(
-            CHIRExprKind::Binary {
-                op: crate::ast::BinOp::NotEq,
-                left: Box::new(std_flag),
-                right: Box::new(int(0)),
-            },
-            Type::Bool, ValType::I32,
-        );
-        let std_block = crate::chir::CHIRBlock {
-            stmts: vec![
-                print(Some(Box::new(lit("\t at std.collection.ConcurrentModificationException::init()(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/collection/concurrent_modification_exception.cj:13)"))), true),
-                print(Some(Box::new(lit("\t at _CNac15ForwardIteratorIG_G0_E4nextHv.exception_outlined_func(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/collection/tree_map.cj:1020)"))), true),
-                print(Some(Box::new(lit("\t at std.collection.HashMapIterator<...>::next()(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/collection/hash_map.cj:1174)"))), true),
-            ],
+        // cjc std 内部固定帧：按 `__exc_std_frames` 选择（1=ConcurrentModification，
+        // 2=Int64.parse，3=Float64.parse；0=不补）。
+        let std_eq = |v: i64| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Global("__exc_std_frames".into()),
+                        Type::Int32,
+                        ValType::I32,
+                    )),
+                    right: Box::new(int(v)),
+                },
+                Type::Bool,
+                ValType::I32,
+            )
+        };
+        let mk_std_block = |frames: Vec<&str>| crate::chir::CHIRBlock {
+            stmts: frames
+                .into_iter()
+                .map(|s| print(Some(Box::new(lit(s))), true))
+                .collect(),
             result: None,
         };
-        stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
-            CHIRExprKind::If { cond: Box::new(std_cond), then_block: std_block, else_block: None },
-            Type::Unit, ValType::I32,
-        )));
+        let std_frame_sets: [(i64, Vec<&str>); 3] = [
+            (1, vec![
+                "\t at std.collection.ConcurrentModificationException::init()(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/collection/concurrent_modification_exception.cj:13)",
+                "\t at _CNac15ForwardIteratorIG_G0_E4nextHv.exception_outlined_func(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/collection/tree_map.cj:1020)",
+                "\t at std.collection.HashMapIterator<...>::next()(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/collection/hash_map.cj:1174)",
+            ]),
+            (2, vec![
+                "\t at _CNai12parseCompIntHRNat5ArrayIhEmmmb.exception_outlined_func.28(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/convert/parsable.cj:72)",
+                "\t at std.convert.parseCompInt(std.core::Array<...>, UInt64, UInt64, UInt64, Bool)(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/convert/parsable.cj:0)",
+                "\t at std.convert.Int64::parse(std.core::String)(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/convert/parsable.cj:712)",
+            ]),
+            (3, vec![
+                "\t at std.convert.Float64::parse(std.core::String)(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/convert/parsable.cj:1229)",
+            ]),
+        ];
+        for (val, frames) in std_frame_sets {
+            stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(std_eq(val)),
+                    then_block: mk_std_block(frames),
+                    else_block: None,
+                },
+                Type::Unit,
+                ValType::I32,
+            )));
+        }
 
         let n_l = self.alloc_local_typed("__stk_n".into(), ValType::I32);
         let i_l = self.alloc_local_typed("__stk_i".into(), ValType::I32);
@@ -10695,6 +10900,25 @@ mod tests {
         assert!(matches!(e.kind, CHIRExprKind::Float32(v) if v == f32::MAX));
         let e = ctx.lower_expr(&field("Float32", "Min")).unwrap();
         assert!(matches!(e.kind, CHIRExprKind::Float32(v) if v == -f32::MAX));
+    }
+
+    #[test]
+    fn test_w62a_float_nan_static_const() {
+        // w62a/D9：Float64.NaN / Float32.NaN 绑定真实 IEEE NaN（此前回落为
+        // 未知全局读，== 恒真）。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let field = |ty: &str, f: &str| Expr::Field {
+            object: Box::new(Expr::Var(ty.into())), field: f.into(),
+        };
+        let e = ctx.lower_expr(&field("Float64", "NaN")).unwrap();
+        assert_eq!(e.ty, Type::Float64);
+        assert!(matches!(e.kind, CHIRExprKind::Float(v) if v.is_nan()));
+        let e = ctx.lower_expr(&field("Float32", "NaN")).unwrap();
+        assert_eq!(e.ty, Type::Float32);
+        assert!(matches!(e.kind, CHIRExprKind::Float32(v) if v.is_nan()));
     }
 
     #[test]
@@ -12238,5 +12462,35 @@ mod tests {
         let dbg = format!("{:?}", f.body);
         assert!(dbg.contains("greater than Int8.Max."));
         assert!(dbg.contains("less than Int8.Min."));
+    }
+
+    #[test]
+    fn test_w62c_tuple_pattern_guard_preserved() {
+        // w62c(D8)：元组解构 pattern 的 where 守卫必须保留为 CHIRMatchArm.guard
+        //（此前被 codegen 忽略，导致 `(a,b) where a==b` 恒命中）。
+        let p = parse_and_lower(
+            "main(): Int64 {\n  let p = (3, 4)\n  var r = 0\n  match (p) {\n    case (a, b) where a == b => r = 1\n    case (a, b) => r = 0\n  }\n  return r\n}\n",
+        );
+        let f = p.functions.iter().find(|f| f.name == "main").unwrap();
+        let dbg = format!("{:?}", f.body);
+        assert!(dbg.contains("Tuple"), "应生成元组 pattern");
+        assert!(dbg.contains("guard: Some"), "元组 pattern 的 where 守卫应保留");
+    }
+
+    #[test]
+    fn test_w62c_parse_static_lowers() {
+        // w62c(D1)：Int64.parse → I64 局部，Float64.parse → F64 局部（调用运行时助手）。
+        let p = parse_and_lower(
+            "main(): Int64 {\n  let a = Int64.parse(\"12\")\n  let b = Float64.parse(\"2.5\")\n  return a\n}\n",
+        );
+        let f = p.functions.iter().find(|f| f.name == "main").unwrap();
+        assert!(
+            f.local_wasm_types.iter().any(|(_, t)| *t == wasm_encoder::ValType::I64),
+            "Int64.parse 应产生 I64 局部"
+        );
+        assert!(
+            f.local_wasm_types.iter().any(|(_, t)| *t == wasm_encoder::ValType::F64),
+            "Float64.parse 应产生 F64 局部"
+        );
     }
 }

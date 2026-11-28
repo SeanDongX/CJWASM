@@ -12895,7 +12895,7 @@ impl<'a> Checker<'a> {
                 self.require_same_integer(op, lt, rt);
                 merged(lt, rt)
             }
-            BinOp::Pow => self.check_pow(lt, rt),
+            BinOp::Pow => self.check_pow(lt, rt, right),
             BinOp::Eq
             | BinOp::NotEq
             | BinOp::Lt
@@ -13278,7 +13278,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `**`：底数 Int64 → 指数 UInt64；底数 Float64 → 指数 Int64/Float64。
-    fn check_pow(&mut self, lt: &Ty, rt: &Ty) -> Ty {
+    fn check_pow(&mut self, lt: &Ty, rt: &Ty, right: &Expr) -> Ty {
         // 用户类型 / Option 可能重载 `**`，保守跳过（用户类型的确定非法形态
         // 由 check_binary 在“原子操作数”层面判定，见 `atom_operand`）。
         if matches!(lt, Ty::User(_) | Ty::Option(_)) || matches!(rt, Ty::User(_) | Ty::Option(_)) {
@@ -13292,6 +13292,18 @@ impl<'a> Checker<'a> {
         };
         match base {
             Ty::Int64 => {
+                // w62c：底数 Int64 时指数只能为 UInt64。负整数字面量（如 `2 ** -1`）
+                // 无法隐式转为 UInt64，cjc 判非法（"invalid binary operator '**'
+                // on type 'Int64' and 'Int64'"）；正字面量/可适配常量维持放行。
+                if let Some((rv, _)) = self.const_int_operand(right) {
+                    if rv < 0 {
+                        self.err(format!(
+                            "运算符 '**' 的指数不能为负: {}（底数为 Int64 时指数只能为 UInt64）",
+                            rv
+                        ));
+                        return Ty::Int64;
+                    }
+                }
                 if rt.is_definite() && !(rt.is_int() && compatible(&Ty::UInt64, rt)) {
                     self.err(format!(
                         "运算符 '**' 的指数类型不合法: {}（底数为 Int64 时指数只能为 UInt64）",

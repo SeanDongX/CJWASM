@@ -386,11 +386,25 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                     value: def,
                 })
                 .collect();
-            let inits: Vec<&crate::ast::InitDef> = if c.inits.is_empty() {
-                c.init.iter().collect()
+            let mut inits: Vec<crate::ast::InitDef> = if c.inits.is_empty() {
+                c.init.iter().cloned().collect()
             } else {
-                c.inits.iter().collect()
+                c.inits.clone()
             };
+            // w62a：类未声明任何 init 时，若存在实例字段初始化器，则合成默认
+            // 无参构造（cjc：`E()` 按声明序执行字段初始化器）。此前该类落入
+            // StructNew 零初始化路径，字段初始化器整体丢失（D3/D3b）。
+            if inits.is_empty() && !field_inits.is_empty() {
+                inits.push(crate::ast::InitDef {
+                    params: vec![],
+                    body: vec![],
+                    member_param_flags: vec![],
+                    member_param_vis: vec![],
+                    member_param_mut: vec![],
+                    is_const: false,
+                    visibility: crate::ast::Visibility::Public,
+                });
+            }
             inits.into_iter().map(|init_def| {
                 let mut body = field_inits.clone();
                 body.extend(init_def.body.iter().cloned());
@@ -453,6 +467,36 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         })
         .collect();
     all_funcs.extend(static_field_init_funcs.iter());
+
+    // w62a：顶层 let/const/var 初始化器按声明序求值，写入模块级全局槽。
+    // cjc 实测执行顺序：类 static 字段初始化器 → 类 static init 块 →
+    // 顶层绑定初始化 → main 体，故 codegen 在 main 序言中最后调用本函数。
+    let globals_init_func: Option<Function> = if program.constants.is_empty() {
+        None
+    } else {
+        let body: Vec<crate::ast::Stmt> = program.constants.iter()
+            .map(|cd| crate::ast::Stmt::Assign {
+                target: crate::ast::AssignTarget::Var(cd.name.clone()),
+                value: cd.init.clone(),
+            })
+            .collect();
+        Some(Function {
+            is_unsafe: false,
+            is_mut: false,
+            is_c_func: false,
+            is_const: false,
+            visibility: crate::ast::Visibility::Public,
+            name: "__init_globals".to_string(),
+            type_params: vec![],
+            constraints: vec![],
+            params: vec![],
+            return_type: Some(Type::Unit),
+            throws: None,
+            body,
+            extern_import: None,
+        })
+    };
+    all_funcs.extend(globals_init_func.iter());
 
     // extend 方法提取为顶级函数（parser 已完成 TypeName.method 命名 + this 首参插入）
     let extend_methods_owned: Vec<Function> = program.extends.iter()
@@ -541,6 +585,95 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let empty_set: HashSet<String> = HashSet::new();
     let empty_infos: HashMap<String, LocalFuncInfo> = HashMap::new();
 
+    // w62b：一等函数值（D4）。顶层函数名出现在「值位置」（作实参、赋给变量）时，
+    // 必须与被调方期望的闭包 ABI 对齐：所有函数值统一为闭包对象指针
+    // `[fn_idx:i32][pad]`，调用点以 __env=对象指针 + 声明实参经 call_indirect。
+    // 顶层函数本身签名不含 __env，故为每个被值引用的顶层函数生成一个 thunk
+    // `__funcval_<name>`：签名 [__env:i32, 声明形参...] → ret，体内直接调用原函数
+    // 并丢弃 __env。lower_expr 的 Var 分支据此构造闭包对象（见
+    // `LoweringContext::lower_funcval_box`）。
+    let mut funcval_thunks_owned: Vec<Function> = Vec::new();
+    {
+        use crate::monomorph::AstWalk;
+        // 候选：无类型参数、非合成、非方法（名字无 '.'）的用户函数。
+        let candidates: HashMap<String, &Function> = {
+            let mut m: HashMap<String, &Function> = HashMap::new();
+            for f in &all_funcs {
+                if f.type_params.is_empty()
+                    && f.extern_import.is_none()
+                    && !f.name.contains('.')
+                    && !f.name.starts_with("__")
+                {
+                    m.entry(f.name.clone()).or_insert(f);
+                }
+            }
+            m
+        };
+        // 扫描所有函数体，收集被当作值引用的函数名（Call 的被调名不是 Var，故
+        // 直接调用不会误触发；Get 的名字在 Call.name 中）。
+        let mut used: HashSet<String> = HashSet::new();
+        for f in &all_funcs {
+            for stmt in &f.body {
+                let mut visit = |e: &crate::ast::Expr| {
+                    if let crate::ast::Expr::Var(n) = e {
+                        if candidates.contains_key(n.as_str()) {
+                            used.insert(n.clone());
+                        }
+                    }
+                };
+                stmt.walk(&mut visit);
+            }
+        }
+        let mut used_sorted: Vec<String> = used.into_iter().collect();
+        used_sorted.sort();
+        for name in used_sorted {
+            let orig = candidates[&name];
+            // 形参：[__env:i32] + 原函数全部形参（含默认值形参，thunk 只做转发）。
+            let mut params: Vec<Param> = vec![Param {
+                name: "__env".to_string(),
+                ty: Type::Int32,
+                default: None,
+                variadic: false,
+                is_named: false,
+                is_inout: false,
+            }];
+            let mut call_args: Vec<crate::ast::Expr> = Vec::new();
+            for p in &orig.params {
+                params.push(Param {
+                    name: p.name.clone(),
+                    ty: p.ty.clone(),
+                    default: None,
+                    variadic: p.variadic,
+                    is_named: p.is_named,
+                    is_inout: p.is_inout,
+                });
+                call_args.push(crate::ast::Expr::Var(p.name.clone()));
+            }
+            let body = vec![crate::ast::Stmt::Return(Some(crate::ast::Expr::Call {
+                name: orig.name.clone(),
+                type_args: None,
+                args: call_args,
+                named_args: vec![],
+            }))];
+            funcval_thunks_owned.push(Function {
+                is_unsafe: false,
+                is_mut: false,
+                is_c_func: false,
+                is_const: false,
+                visibility: crate::ast::Visibility::Public,
+                name: format!("__funcval_{}", name),
+                type_params: vec![],
+                constraints: vec![],
+                params,
+                return_type: orig.return_type.clone(),
+                throws: None,
+                body,
+                extern_import: None,
+            });
+        }
+        all_funcs.extend(funcval_thunks_owned.iter());
+    }
+
     for (i, func) in all_funcs.iter().enumerate() {
         let idx = import_offset + i as u32;
         // 修饰名（按参数数量）：精确匹配重载版本
@@ -613,6 +746,11 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__exc_snapshot",
         "__out_write",
         "__out_flush",
+        // w62b: String.runes() 逐 Rune 解码（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__str_rune_at",
+        // w62c: std.convert parse 助手（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__parse_i64",
+        "__parse_f64",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -939,8 +1077,25 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let classes = program.classes.clone();
     let enums = program.enums.clone();
 
-    // 全局变量（暂时为空）
-    let globals = Vec::new();
+    // w62a：顶层绑定 → 模块级 wasm 全局槽（codegen 分配 `__global_<name>`；
+    // 初值由 `__init_globals` 在程序启动时写入）。
+    let globals: Vec<crate::chir::CHIRGlobal> = program.constants.iter()
+        .map(|cd| {
+            // 类型以 type_ctx 为准（无注解时已按初始化表达式推断）。
+            let gty = type_ctx.globals.get(&cd.name).cloned().unwrap_or_else(|| cd.ty.clone());
+            let wt = match &gty {
+                Type::Unit | Type::Nothing => wasm_encoder::ValType::I32,
+                t => t.to_wasm(),
+            };
+            crate::chir::CHIRGlobal {
+                name: cd.name.clone(),
+                ty: gty.clone(),
+                wasm_ty: wt,
+                init: crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Nop, gty, wt),
+            }
+        })
+        .collect();
 
     Ok(CHIRProgram {
         functions: chir_functions,
@@ -1973,6 +2128,8 @@ pub(crate) const BUILTIN_EXCEPTION_SUBTYPES: &[&str] = &[
     "ArithmeticException",
     "NegativeArraySizeException",
     "ConcurrentModificationException",
+    // w62c：std.convert parse 非法/溢出抛出的异常子类
+    "IllegalArgumentException",
 ];
 
 /// w61a：合成内建异常子类。无自有字段/方法，继承 Exception 的 `message` 字段
@@ -2580,6 +2737,82 @@ mod tests {
         assert_eq!(lf.params.len(), 2, "__env + 声明形参 x");
         assert_eq!(lf.params[0].name, "__env");
         assert_eq!(lf.params[1].name, "x");
+    }
+
+    #[test]
+    fn test_w62a_default_init_runs_field_initializers() {
+        // w62a/D3：类未声明 init 时，合成默认无参构造执行字段初始化器
+        // （此前该类走 StructNew 零初始化，字段初始化器整体丢失）。
+        let p = parse_and_lower(
+            "class E {\n var x: Int64 = 42\n var s: String = \"hi\"\n}\nmain(): Int64 {\n let e = E()\n return e.x\n}",
+        );
+        let init = p.functions.iter()
+            .find(|f| f.name == "__E_init")
+            .expect("无 init 的类应合成 __E_init");
+        assert_eq!(init.body.stmts.len(), 2, "两字段各一条初始化赋值");
+        match &init.body.stmts[0] {
+            crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Field { .. }, value } => {
+                assert!(matches!(value.kind, crate::chir::CHIRExprKind::Integer(42)));
+            }
+            other => panic!("首条应为字段初始化赋值，实际 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_w62a_top_level_globals_init() {
+        // w62a/D6：顶层 let/const 非字面量初始化器 → 全局槽 + __init_globals
+        // 按声明序求值。
+        let p = parse_and_lower(
+            "const A = 7\nconst B = A + 1\nlet g4 = 5 * 2\nlet gs = \"hi\"\nmain(): Int64 {\n return B + g4\n}",
+        );
+        let names: Vec<&str> = p.globals.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["A", "B", "g4", "gs"], "顶层绑定按声明序生成全局槽");
+        // 无注解顶层绑定按初始化表达式推断槽类型（String 不再占位为 Int64）。
+        assert_eq!(p.globals[3].ty, Type::String);
+        let init = p.functions.iter()
+            .find(|f| f.name == "__init_globals")
+            .expect("应生成 __init_globals");
+        assert_eq!(init.body.stmts.len(), 4);
+        let mut seen = Vec::new();
+        for s in &init.body.stmts {
+            match s {
+                crate::chir::CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Global(n), value,
+                } => {
+                    seen.push(n.clone());
+                    if n == "__global_B" {
+                        // 非字面量初始化器必须保序求值（A + 1）
+                        assert!(matches!(value.kind, crate::chir::CHIRExprKind::Binary { .. }));
+                    }
+                }
+                other => panic!("应为全局槽赋值，实际 {:?}", other),
+            }
+        }
+        assert_eq!(seen, vec!["__global_A", "__global_B", "__global_g4", "__global_gs"]);
+    }
+
+    #[test]
+    fn test_w62a_static_field_init_calls_static_method() {
+        // w62a/D5：static 字段初始化器中的无前缀静态方法调用需按当前静态类
+        // 补全方法前缀（此前解析失败，调用被丢弃）。
+        let p = parse_and_lower(
+            "class A {\n static var x: Int64 = initX()\n static func initX(): Int64 {\n  return 5\n }\n}\nmain(): Int64 {\n return A.x\n}",
+        );
+        let f = p.functions.iter()
+            .find(|f| f.name == "A.__static_fields_init")
+            .expect("static 字段初始化函数应存在");
+        match &f.body.stmts[0] {
+            crate::chir::CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Global(g), value,
+            } => {
+                assert_eq!(g, "__static_A_x");
+                assert!(
+                    matches!(value.kind, crate::chir::CHIRExprKind::Call { .. }),
+                    "初始化器应降为 initX() 调用，实际 {:?}", value.kind
+                );
+            }
+            other => panic!("应为 static 字段赋值，实际 {:?}", other),
+        }
     }
 
     #[test]

@@ -151,7 +151,13 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             args,
             named_args,
         } => {
-            let new_name = match ta_opt.as_ref() {
+            // w62b：先对类型实参做替换（T → 具体类型）再查重写表。此前直接以
+            // 含 TypeParam 的类型实参查询，泛型函数体内的 `g<T>(...)` 永远查不到
+            // 具体实例（如 apply<T> 体内 wrap<T>），导致调用落到泛型原函数。
+            let concrete_tas: Option<Vec<Type>> = ta_opt.as_ref().map(|tas| {
+                tas.iter().map(|t| substitute_type(t, subst)).collect()
+            });
+            let new_name = match concrete_tas.as_ref() {
                 Option::Some(tas) => rewrites
                     .func_rewrites
                     .get(&(name.clone(), tas.clone()))
@@ -177,14 +183,19 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             type_args: ta_opt,
             fields,
         } => {
-            let (new_name, new_type_args) = match ta_opt.as_ref() {
+            // w62b：类型实参先代入具体类型，再查结构体/类特化名。此前泛型函数
+            // 体内的 `Box<T>(...)` 保持 TypeParam，单态化后落到错误的泛型模板。
+            let concrete_tas: Option<Vec<Type>> = ta_opt.as_ref().map(|tas| {
+                tas.iter().map(|t| substitute_type(t, subst)).collect()
+            });
+            let (new_name, new_type_args) = match concrete_tas.as_ref() {
                 Option::Some(tas) => rewrites
                     .struct_rewrites
                     .get(&(name.clone(), tas.clone()))
                     .cloned()
                     .map(|n| (n, Option::None))
-                    .unwrap_or_else(|| (name.clone(), ta_opt)),
-                Option::None => (name, ta_opt),
+                    .unwrap_or_else(|| (name.clone(), concrete_tas.clone())),
+                Option::None => (name, concrete_tas),
             };
             StructInit {
                 name: new_name,
@@ -201,14 +212,18 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             args,
             named_args,
         } => {
-            let (new_name, new_type_args) = match ta_opt.as_ref() {
+            // w62b：同 StructInit —— 类型实参先代入具体类型再查重写表。
+            let concrete_tas: Option<Vec<Type>> = ta_opt.as_ref().map(|tas| {
+                tas.iter().map(|t| substitute_type(t, subst)).collect()
+            });
+            let (new_name, new_type_args) = match concrete_tas.as_ref() {
                 Option::Some(tas) => rewrites
                     .struct_rewrites
                     .get(&(name.clone(), tas.clone()))
                     .cloned()
                     .map(|n| (n, Option::None))
-                    .unwrap_or_else(|| (name.clone(), ta_opt)),
-                Option::None => (name, ta_opt),
+                    .unwrap_or_else(|| (name.clone(), concrete_tas.clone())),
+                Option::None => (name, concrete_tas),
             };
             ConstructorCall {
                 name: new_name,
@@ -1108,6 +1123,94 @@ fn collect_instantiations(
         }
     }
 
+    // P3.4 (w62b)：泛型函数实例化本身会引出新的泛型实例化——例如 `wrap<String>`
+    // 的函数签名与函数体内出现 `Box<String>`（原 `Box<T>`）。若不补收集，
+    // `Box<String>` 特化类不会生成，泛型函数体内构造会落到错误的泛型模板布局
+    // （D7：`wrap<String>("hi").get()` 返回垃圾）。以函数实例为种子，代入类型实参
+    // 后扫描其签名与函数体，迭代到不动点。函数实例集合有限，另设迭代上限防御
+    // 病态自嵌套实例化。
+    {
+        let empty_rewrites = RewriteMap {
+            func_rewrites: HashMap::new(),
+            struct_rewrites: HashMap::new(),
+            struct_pattern_rewrites: HashMap::new(),
+        };
+        for _round in 0..64 {
+            let before = func_insts.len() + struct_insts.len()
+                + enum_insts.len() + class_insts.len();
+            let seeds: Vec<(String, Vec<Type>)> = func_insts.iter().cloned().collect();
+            for (fname, ftargs) in seeds {
+                let def = match program.functions.iter().find(|f| {
+                    f.name == fname
+                        && f.type_params.len() == ftargs.len()
+                        && f.extern_import.is_none()
+                }) {
+                    Some(d) => d,
+                    None => continue,
+                };
+                let subst: HashMap<String, Type> = def
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(ftargs.iter().cloned())
+                    .collect();
+                // 签名：参数与返回类型替换后收集其中引用的泛型结构/类/枚举。
+                for p in &def.params {
+                    let ty = substitute_type(&p.ty, &subst);
+                    collect_from_type(
+                        &ty,
+                        &generic_structs,
+                        &generic_enums,
+                        &generic_classes,
+                        &mut struct_insts,
+                        &mut enum_insts,
+                        &mut class_insts,
+                    );
+                }
+                if let Some(r) = &def.return_type {
+                    let ty = substitute_type(r, &subst);
+                    collect_from_type(
+                        &ty,
+                        &generic_structs,
+                        &generic_enums,
+                        &generic_classes,
+                        &mut struct_insts,
+                        &mut enum_insts,
+                        &mut class_insts,
+                    );
+                }
+                // 函数体：先整体代入类型实参，再收集调用/构造点携带的类型实参。
+                let body_sub: Vec<Stmt> = def
+                    .body
+                    .iter()
+                    .cloned()
+                    .map(|s| substitute_stmt(s, &subst, &empty_rewrites))
+                    .collect();
+                let mut visit = |e: &Expr| {
+                    visit_expr(
+                        e,
+                        &generic_functions,
+                        &generic_structs,
+                        &generic_enums,
+                        &generic_classes,
+                        &mut func_insts,
+                        &mut struct_insts,
+                        &mut enum_insts,
+                        &mut class_insts,
+                    )
+                };
+                for stmt in &body_sub {
+                    stmt.walk(&mut visit);
+                }
+            }
+            let after = func_insts.len() + struct_insts.len()
+                + enum_insts.len() + class_insts.len();
+            if after == before {
+                break;
+            }
+        }
+    }
+
     (func_insts, struct_insts, enum_insts, class_insts)
 }
 
@@ -1188,7 +1291,9 @@ fn contains_type_param(ty: &Type) -> bool {
 }
 
 /// 为 Expr/Stmt 提供 walk
-trait AstWalk {
+/// w62b：改为 `pub(crate)`，供 CHIR lowering 复用（一等函数值引用扫描，见
+/// `chir::lower::lower_program`），避免重复实现一份完整 AST 遍历。
+pub(crate) trait AstWalk {
     fn walk<F: FnMut(&Expr)>(&self, f: &mut F);
 }
 
@@ -2160,6 +2265,37 @@ mod tests {
             "bar$Int64$String"
         );
         assert_eq!(mangle_name("baz", &[]), "baz$_");
+    }
+
+    #[test]
+    fn test_substitute_constructor_type_args_w62b() {
+        // w62b：泛型函数体内的 `Box<T>(x)` 在 T=String 特化后应改写成
+        // 具体特化 `Box$String`（类型实参先代入再查重写表，D7）。
+        let mut struct_rewrites = HashMap::new();
+        struct_rewrites.insert(
+            ("Box".to_string(), vec![Type::String]),
+            "Box$String".to_string(),
+        );
+        let rewrites = RewriteMap {
+            func_rewrites: HashMap::new(),
+            struct_rewrites,
+            struct_pattern_rewrites: HashMap::new(),
+        };
+        let mut subst = HashMap::new();
+        subst.insert("T".to_string(), Type::String);
+        let expr = Expr::ConstructorCall {
+            name: "Box".to_string(),
+            type_args: Some(vec![Type::TypeParam("T".to_string())]),
+            args: vec![Expr::Var("x".to_string())],
+            named_args: vec![],
+        };
+        match substitute_expr(expr, &subst, &rewrites) {
+            Expr::ConstructorCall { name, type_args, .. } => {
+                assert_eq!(name, "Box$String");
+                assert!(type_args.is_none());
+            }
+            _ => panic!("应保持 ConstructorCall"),
+        }
     }
 
     #[test]
