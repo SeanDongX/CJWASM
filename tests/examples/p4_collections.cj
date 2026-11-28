@@ -16,8 +16,8 @@ func testHashMapFull(): Int64 {
     result = result + map.size  // +3
 
     // get
-    result = result + map.get(10)  // +100
-    result = result + map.get(20)  // +200
+    result = result + (map.get(10) ?? 0)  // +100
+    result = result + (map.get(20) ?? 0)  // +200
 
     // containsKey
     if (map.containsKey(30) != 0) {

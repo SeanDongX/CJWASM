@@ -10286,7 +10286,9 @@ impl CHIRCodeGen {
                         emit_zero(result_ty, func);
                     }
                 }
-                CHIRPattern::Variant { discriminant, payload_binds, enum_has_payload } => {
+                CHIRPattern::Variant { discriminant, payload_binds, enum_has_payload, nested_checks } => {
+                    // v65：外层 tag 判别 → then 分支内再做内层 tag 判别/载荷绑定/守卫，
+                    // 整条判定链产出一个 i32 条件供最终 if 使用（失败落到后续分支）。
                     if *enum_has_payload {
                         // 枚举含关联值：subject 是指针，discriminant 在 offset 0
                         func.instruction(&Instruction::I32Const(MATCH_SAVE));
@@ -10299,29 +10301,83 @@ impl CHIRCodeGen {
                     }
                     func.instruction(&Instruction::I32Const(*discriminant));
                     func.instruction(&Instruction::I32Eq);
+                    // 外层命中后才允许走指针链/读载荷，避免在错配 tag 上解引用垃圾指针。
+                    func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                    self.emit_variant_inner_cond(nested_checks, payload_binds, arm.guard.as_ref(), 0, func);
+                    func.instruction(&Instruction::Else);
+                    func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::End);
                     func.instruction(&Instruction::If(block_ty));
-                    for b in payload_binds {
-                        match b.tuple_elem {
-                            None => {
-                                // 直接读取载荷槽（ptr + 4）
-                                func.instruction(&Instruction::I32Const(MATCH_SAVE));
-                                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
-                                func.instruction(&Instruction::I32Const(4));
-                                func.instruction(&Instruction::I32Add);
-                                emit_load(b.wasm_ty, func);
-                            }
-                            Some(i) => {
-                                // 载荷槽存元组指针：先取 ptr+4 处的元组指针，再读第 i 槽
-                                func.instruction(&Instruction::I32Const(MATCH_SAVE));
-                                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
-                                func.instruction(&Instruction::I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
-                                func.instruction(&Instruction::I32Const((i * 8) as i32));
-                                func.instruction(&Instruction::I32Add);
-                                emit_load(b.wasm_ty, func);
+                    self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
+                    func.instruction(&Instruction::Else);
+                    if is_last {
+                        emit_zero(result_ty, func);
+                    }
+                }
+                CHIRPattern::TypeTest { binding, binding_wasm_ty, test } => {
+                    // v65（D3）：subject 为 Any 盒 `[tag@0][payload@4]`。
+                    // 先无条件绑定（读盒内载荷），再按 tag/RTTI 判别并叠加守卫。
+                    if let Some(local_idx) = binding {
+                        func.instruction(&Instruction::I32Const(MATCH_SAVE));
+                        func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                        func.instruction(&Instruction::I32Const(4));
+                        func.instruction(&Instruction::I32Add);
+                        emit_load(*binding_wasm_ty, func);
+                        func.instruction(&Instruction::LocalSet(*local_idx));
+                    }
+                    match test {
+                        crate::chir::CHIRAnyTest::Tag(tag) => {
+                            func.instruction(&Instruction::I32Const(MATCH_SAVE));
+                            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                            func.instruction(&Instruction::I32Const(*tag));
+                            func.instruction(&Instruction::I32Eq);
+                            if let Some(guard_expr) = &arm.guard {
+                                // 仅在 tag 命中后求守卫（守卫可能解引用绑定值）。
+                                func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                                self.emit_guard_cond(guard_expr, func);
+                                func.instruction(&Instruction::Else);
+                                func.instruction(&Instruction::I32Const(0));
+                                func.instruction(&Instruction::End);
                             }
                         }
-                        func.instruction(&Instruction::LocalSet(b.local_idx));
+                        crate::chir::CHIRAnyTest::Class { accepted_ids } => {
+                            // box tag == ANY_TAG_OBJECT ?
+                            func.instruction(&Instruction::I32Const(MATCH_SAVE));
+                            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                            func.instruction(&Instruction::I32Const(crate::chir::ANY_TAG_OBJECT));
+                            func.instruction(&Instruction::I32Eq);
+                            func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                            // 对象指针 = 盒载荷；RTTI tag 在 obj+0。
+                            // accepted_ids 的或链：rtti tag == id（每次重读 rtti，避免额外局部）
+                            if accepted_ids.is_empty() {
+                                func.instruction(&Instruction::I32Const(0));
+                            } else {
+                                for (k, id) in accepted_ids.iter().enumerate() {
+                                    func.instruction(&Instruction::I32Const(MATCH_SAVE));
+                                    func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                    func.instruction(&Instruction::I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
+                                    func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                    func.instruction(&Instruction::I32Const(*id));
+                                    func.instruction(&Instruction::I32Eq);
+                                    if k > 0 { func.instruction(&Instruction::I32Or); }
+                                }
+                            }
+                            // 类匹配成功再求守卫（守卫可能解引用绑定对象）
+                            if let Some(guard_expr) = &arm.guard {
+                                func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                                self.emit_guard_cond(guard_expr, func);
+                                func.instruction(&Instruction::Else);
+                                func.instruction(&Instruction::I32Const(0));
+                                func.instruction(&Instruction::End);
+                            }
+                            func.instruction(&Instruction::Else);
+                            func.instruction(&Instruction::I32Const(0));
+                            func.instruction(&Instruction::End);
+                        }
                     }
+                    func.instruction(&Instruction::If(block_ty));
                     self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
                     func.instruction(&Instruction::Else);
                     if is_last {
@@ -10548,6 +10604,84 @@ impl CHIRCodeGen {
             };
             if needs_end {
                 func.instruction(&Instruction::End);
+            }
+        }
+    }
+
+    /// v65：emit 守卫表达式为 i32 布尔（false 时补 0；i64 结果按 i32 截断）。
+    fn emit_guard_cond(
+        &self,
+        guard_expr: &CHIRExpr,
+        func: &mut wasm_encoder::Function,
+    ) {
+        self.emit_expr(guard_expr, func);
+        if !self.expr_produces_wasm_value_ctx(guard_expr) {
+            func.instruction(&Instruction::I32Const(0));
+        } else if guard_expr.wasm_ty == ValType::I64 {
+            func.instruction(&Instruction::I32WrapI64);
+        }
+    }
+
+    /// v65：emit 枚举载荷绑定（沿 `ptr_path` 指针链取出值并写入局部）。
+    fn emit_payload_bind(
+        &self,
+        b: &crate::chir::PayloadBind,
+        func: &mut wasm_encoder::Function,
+    ) {
+        const MATCH_SAVE: i32 = 60;
+        func.instruction(&Instruction::I32Const(MATCH_SAVE));
+        func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+        for off in &b.ptr_path {
+            func.instruction(&Instruction::I32Const(*off as i32));
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+        }
+        if b.value_off != 0 {
+            func.instruction(&Instruction::I32Const(b.value_off as i32));
+            func.instruction(&Instruction::I32Add);
+        }
+        emit_load(b.wasm_ty, func);
+        func.instruction(&Instruction::LocalSet(b.local_idx));
+    }
+
+    /// v65：emit 嵌套枚举判别链 + 最深处的载荷绑定/守卫，结果为一个 i32 条件。
+    ///
+    /// `checks` 沿 subject 指针由浅到深排列（每个指针链是前一个的延伸）；
+    /// 逐级用 `If(Result I32)` 短路，避免在 tag 错配时解引用无效指针。
+    fn emit_variant_inner_cond(
+        &self,
+        checks: &[crate::chir::NestedTagCheck],
+        binds: &[crate::chir::PayloadBind],
+        guard: Option<&CHIRExpr>,
+        idx: usize,
+        func: &mut wasm_encoder::Function,
+    ) {
+        const MATCH_SAVE: i32 = 60;
+        if idx < checks.len() {
+            let c = &checks[idx];
+            func.instruction(&Instruction::I32Const(MATCH_SAVE));
+            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+            for off in &c.ptr_path {
+                func.instruction(&Instruction::I32Const(*off as i32));
+                func.instruction(&Instruction::I32Add);
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+            }
+            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+            func.instruction(&Instruction::I32Const(c.discriminant));
+            func.instruction(&Instruction::I32Eq);
+            func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+            self.emit_variant_inner_cond(checks, binds, guard, idx + 1, func);
+            func.instruction(&Instruction::Else);
+            func.instruction(&Instruction::I32Const(0));
+            func.instruction(&Instruction::End);
+        } else {
+            for b in binds {
+                self.emit_payload_bind(b, func);
+            }
+            if let Some(g) = guard {
+                self.emit_guard_cond(g, func);
+            } else {
+                func.instruction(&Instruction::I32Const(1));
             }
         }
     }

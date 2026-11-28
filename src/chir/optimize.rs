@@ -494,17 +494,24 @@ fn subst_pattern(pattern: CHIRPattern, param_count: u32, caller_next_local: u32)
     };
     match pattern {
         CHIRPattern::Binding(idx) => CHIRPattern::Binding(remap(idx)),
-        CHIRPattern::Variant { discriminant, payload_binds, enum_has_payload } => {
+        CHIRPattern::Variant { discriminant, payload_binds, enum_has_payload, nested_checks } => {
             CHIRPattern::Variant {
                 discriminant,
                 payload_binds: payload_binds.into_iter().map(|b| crate::chir::PayloadBind {
                     local_idx: remap(b.local_idx),
                     wasm_ty: b.wasm_ty,
-                    tuple_elem: b.tuple_elem,
+                    ptr_path: b.ptr_path,
+                    value_off: b.value_off,
                 }).collect(),
                 enum_has_payload,
+                nested_checks,
             }
         }
+        CHIRPattern::TypeTest { binding, binding_wasm_ty, test } => CHIRPattern::TypeTest {
+            binding: binding.map(remap),
+            binding_wasm_ty,
+            test,
+        },
         CHIRPattern::Tuple { elements } => CHIRPattern::Tuple {
             elements: elements.into_iter().map(|e| match e {
                 crate::chir::CHIRTuplePatElem::Binding { index, local_idx, wasm_ty } =>

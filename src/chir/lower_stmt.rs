@@ -14,6 +14,10 @@ impl<'a> LoweringContext<'a> {
                 // 已知声明类型时，数组字面量按声明元素类型归一化（步长与读侧一致）
                 let mut value_chir = self.lower_expr_expected(value, ty.as_ref())?;
                 let local_wasm_ty = if let Some(decl_ty) = ty {
+                    // v65（D3）：声明为 Any 时把具体类型值装箱为 `[tag][payload]`。
+                    if Self::is_any_type(decl_ty) && !Self::is_any_type(&value_chir.ty) {
+                        value_chir = self.box_value_to_any(value_chir);
+                    }
                     let decl_wasm = match decl_ty {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
                         t => t.to_wasm(),
@@ -85,6 +89,10 @@ impl<'a> LoweringContext<'a> {
                 // 已知声明类型时，数组字面量按声明元素类型归一化（步长与读侧一致）
                 let mut value_chir = self.lower_expr_expected(value, ty.as_ref())?;
                 let local_wasm_ty = if let Some(decl_ty) = ty {
+                    // v65（D3）：声明为 Any 时把具体类型值装箱为 `[tag][payload]`。
+                    if Self::is_any_type(decl_ty) && !Self::is_any_type(&value_chir.ty) {
+                        value_chir = self.box_value_to_any(value_chir);
+                    }
                     let decl_wasm = match decl_ty {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
                         t => t.to_wasm(),

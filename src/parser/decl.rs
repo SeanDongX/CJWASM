@@ -33,6 +33,33 @@ fn ut_ret_is_testsuite(ret: &Option<Type>) -> bool {
     matches!(ret, Some(Type::Struct(n, _)) if n == "TestSuite")
 }
 
+/// w65b：扩展方法隐式 `this` 接收者的类型。
+/// 内建标量/字符串目标使用其原生值类型（`Int64`→`Type::Int64` 等，按值传递），
+/// 其余目标（类/struct/泛型类型名）以 `Struct(target, [])` 表示对象引用。
+/// 之前一律用 `Struct(target, [])`，导致 `extend Int64` 的 `this` 被当作 i32 指针，
+/// 值型 receiver 宽度错误（e01 D1）。
+fn extend_receiver_type(target_type: &str) -> Type {
+    match target_type {
+        "Int8" => Type::Int8,
+        "Int16" => Type::Int16,
+        "Int32" => Type::Int32,
+        "Int64" => Type::Int64,
+        "IntNative" => Type::IntNative,
+        "UInt8" => Type::UInt8,
+        "UInt16" => Type::UInt16,
+        "UInt32" => Type::UInt32,
+        "UInt64" => Type::UInt64,
+        "UIntNative" => Type::UIntNative,
+        "Float16" => Type::Float16,
+        "Float32" => Type::Float32,
+        "Float64" => Type::Float64,
+        "Rune" => Type::Rune,
+        "Bool" => Type::Bool,
+        "String" => Type::String,
+        _ => Type::Struct(target_type.to_string(), vec![]),
+    }
+}
+
 /// 显式形参数量（排除解析器注入的隐式 `this`/`self` 接收者）。
 fn ut_visible_param_count(params: &[Param]) -> usize {
     params
@@ -3650,7 +3677,7 @@ impl Parser {
                                 constraints: vec![],
                                 params: vec![Param {
                                     name: "this".to_string(),
-                                    ty: Type::Struct(target_type.clone(), vec![]),
+                                    ty: extend_receiver_type(&target_type),
                                     default: None,
                                     variadic: false,
                                     is_named: false,
@@ -3693,7 +3720,7 @@ impl Parser {
                                 params: vec![
                                     Param {
                                         name: "this".to_string(),
-                                        ty: Type::Struct(target_type.clone(), vec![]),
+                                        ty: extend_receiver_type(&target_type),
                                         default: None,
                                         variadic: false,
                                         is_named: false,
@@ -3767,7 +3794,7 @@ impl Parser {
                     0,
                     crate::ast::Param {
                         name: "this".to_string(),
-                        ty: Type::Struct(target_type.clone(), vec![]),
+                        ty: extend_receiver_type(&target_type),
                         default: None,
                         variadic: false,
                         is_named: false,

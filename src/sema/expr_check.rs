@@ -8385,7 +8385,7 @@ impl<'a> Checker<'a> {
     /// 枚举（要求全部变体名跨枚举唯一且同属一个枚举）；出现 wildcard/非变体
     /// 绑定（兜底）即视为穷尽；带守卫的臂不视为完整覆盖（守卫可能失败）。
     /// 参数化变体仅当实参模式不可反驳时才算完整覆盖（4.4.1.6(7)）。
-    fn check_enum_match_exhaustive(&mut self, arms: &[MatchArm]) {
+    fn check_enum_match_exhaustive(&mut self, arms: &[MatchArm], sel_ty: &Ty) {
         if !self.strict_scope {
             return;
         }
@@ -8393,6 +8393,14 @@ impl<'a> Checker<'a> {
             if pattern_is_enum_catch_all(&arm.pattern, &self.enum_variants) {
                 return;
             }
+        }
+        // v65（D20）：主体静态类型为内建 Option 时，`Some`/`None` 必须按 Option
+        // 解析。局部同名枚举（如 `enum Opt { None | Some(Int64) }`）会令下方
+        // “变体名 → 枚举”反查（variant_enum）误指向 Opt，从而对合法程序误报
+        // 未穷尽。Option 穷尽性此前未在此处判定（variant_enum 无内建 Option
+        // 条目），故此处直接跳过，恢复既有语义并消除误判。
+        if matches!(sel_ty, Ty::Option(_)) {
+            return;
         }
         let mut refs: Vec<String> = Vec::new();
         let mut covered: HashSet<String> = HashSet::new();
@@ -11998,7 +12006,7 @@ impl<'a> Checker<'a> {
                 // 4.4(21)：无选择子的 match 必须穷尽。
                 self.check_selectorless_match_exhaustive(expr, arms);
                 // 4.4(14)/4.4.1.6(7)：枚举 match 穷尽性。
-                self.check_enum_match_exhaustive(arms);
+                self.check_enum_match_exhaustive(arms, &sel_ty);
                 // 4.4(14)/4.4(22)：整型 match 穷尽性。
                 self.check_int_match_exhaustive(expr, &sel_ty, arms);
                 result

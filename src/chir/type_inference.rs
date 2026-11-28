@@ -284,6 +284,10 @@ impl TypeInferenceContext {
             Expr::IntegerSuffixed(_, _) => Ok(Type::Int64),
             Expr::Float(_) => Ok(Type::Float64),
             Expr::Float32(_) => Ok(Type::Float32),
+            // w65c：带 `f32`/`f64`/`f16` 后缀的浮点字面量此前未处理，落到
+            // `_` 兜底推断为 Int64，使 `1.0f64 / 3.0f64` 走整数除法检查
+            // （误抛 ArithmeticException）。按后缀给出真实类型。
+            Expr::FloatSuffixed(_, s) => Ok(s.ty()),
             Expr::Bool(_) => Ok(Type::Bool),
             Expr::Rune(_) => Ok(Type::Rune),
             Expr::String(_) => Ok(Type::String),
@@ -674,6 +678,17 @@ impl TypeInferenceContext {
                 // 简化：返回左操作数类型
                 Ok(left.clone())
             }
+            // w65c：`operator func **(other)` 可返回与接收者不同的类型
+            // （如 class Counter 的 `**` 返回 Int64）。按左操作数类型查已注册的
+            // op_pow 签名，取其返回类型；未重载时回退为左操作数类型。
+            BinOp::Pow => {
+                if let Type::Struct(name, _) = left {
+                    if let Some(sig) = self.functions.get(&format!("{}.op_pow$2", name)) {
+                        return Ok(sig.return_ty.clone());
+                    }
+                }
+                Ok(left.clone())
+            }
             // 位运算返回整数类型
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
                 Ok(left.clone())
@@ -775,8 +790,11 @@ impl TypeInferenceContext {
                 "reverse" | "fill" => return Ok(Type::Unit),
                 "slice" | "concat" | "clone" => return Ok(Type::Array(elem.clone())),
                 "toArray" => return Ok(Type::Array(elem.clone())),
-                "size" => return Ok(Type::Int64),
+                "size" | "count" => return Ok(Type::Int64),
                 "isEmpty" => return Ok(Type::Bool),
+                // w65d：`a.iterator()` 以数组自身为迭代器（count() 即元素数）。
+                "iterator" => return Ok(Type::Array(elem.clone())),
+                "first" | "last" => return Ok(Type::Option(elem.clone())),
                 _ => {}
             }
         }
@@ -785,6 +803,10 @@ impl TypeInferenceContext {
             match method {
                 "keys" => return Ok(Type::Array(k.clone())),
                 "values" => return Ok(Type::Array(v.clone())),
+                // w65d：cjc 的 HashMap.get 返回 Option<V>（此前按裸 V 推断，标签丢失）。
+                "get" => return Ok(Type::Option(v.clone())),
+                "clone" => return Ok(obj_ty.clone()),
+                "toArray" => return Ok(Type::Array(v.clone())),
                 _ => {}
             }
         }
@@ -794,8 +816,34 @@ impl TypeInferenceContext {
                 match method {
                     "keys" => return Ok(Type::Array(Box::new(a[0].clone()))),
                     "values" => return Ok(Type::Array(Box::new(a[1].clone()))),
+                    // w65d：get → Option<V>，clone → 同型 HashMap。
+                    "get" => return Ok(Type::Option(Box::new(a[1].clone()))),
+                    "clone" => return Ok(obj_ty.clone()),
                     _ => {}
                 }
+            }
+            // w65d：ArrayList / HashSet / StringBuilder 容器方法返回类型。
+            match n.as_str() {
+                "ArrayList" if a.len() == 1 => match method {
+                    "clone" | "slice" => return Ok(obj_ty.clone()),
+                    "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
+                    "contains" | "isEmpty" => return Ok(Type::Bool),
+                    "removeIf" | "sort" => return Ok(Type::Unit),
+                    _ => {}
+                },
+                "HashSet" if a.len() == 1 => match method {
+                    "clone" => return Ok(obj_ty.clone()),
+                    "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
+                    "subsetOf" | "isEmpty" => return Ok(Type::Bool),
+                    "removeIf" | "retain" => return Ok(Type::Unit),
+                    _ => {}
+                },
+                "StringBuilder" => match method {
+                    "append" => return Ok(Type::Unit),
+                    "toString" => return Ok(Type::String),
+                    _ => {}
+                },
+                _ => {}
             }
         }
         // w54b: Rune.toString() → String（按字符）
@@ -1163,6 +1211,24 @@ mod tests {
         assert_eq!(ctx.infer_expr(&Expr::Integer(42)).unwrap(), Type::Int64);
         assert_eq!(ctx.infer_expr(&Expr::Bool(true)).unwrap(), Type::Bool);
         assert_eq!(ctx.infer_expr(&Expr::String("hello".into())).unwrap(), Type::String);
+    }
+
+    #[test]
+    fn test_w65c_infer_float_suffixed() {
+        // 带后缀的浮点字面量按后缀推断（此前落到兜底 Int64，令浮点除法误走整数检查）。
+        let ctx = TypeInferenceContext::new();
+        assert_eq!(
+            ctx.infer_expr(&Expr::FloatSuffixed(1.0, crate::ast::FloatSuffix::F64)).unwrap(),
+            Type::Float64
+        );
+        assert_eq!(
+            ctx.infer_expr(&Expr::FloatSuffixed(1.0, crate::ast::FloatSuffix::F32)).unwrap(),
+            Type::Float32
+        );
+        assert_eq!(
+            ctx.infer_expr(&Expr::FloatSuffixed(1.0, crate::ast::FloatSuffix::F16)).unwrap(),
+            Type::Float16
+        );
     }
 
     #[test]

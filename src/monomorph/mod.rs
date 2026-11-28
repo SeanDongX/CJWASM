@@ -2120,6 +2120,78 @@ pub fn monomorphize_program(program: &mut Program) {
     }
     program.classes.append(&mut new_classes);
 
+    // w65b：泛型类上的 extend 方法单态化（`extend<T> Pair<T> { func swapped() }`）。
+    // 此前只特化 class 定义自身的方法与 struct 方法，泛型扩展方法停留在泛型形态：
+    // `Pair<Int64>.swapped()` 解析不到 `Pair$Int64.swapped`，落到泛型 `Pair.swapped`
+    // 且 this/字段按未实例化类型读，返回垃圾（e02 D1）。这里为每个泛型类实例化
+    // 复制其扩展方法，类型替换后命名为 `Pair$Int64.swapped`。
+    {
+        let mut specialized_extend_methods: Vec<Function> = Vec::new();
+        let extend_method_snapshot: Vec<Function> = program.extends.iter()
+            .flat_map(|ext| ext.methods.iter().cloned())
+            .collect();
+        for (name, type_args) in &class_insts_sorted {
+            let def = match program.classes.iter().find(|c| {
+                &c.name == name && c.type_params.len() == type_args.len() && !c.type_params.is_empty()
+            }) {
+                Some(d) => d,
+                None => continue,
+            };
+            let subst: HashMap<_, _> = def.type_params.iter().cloned()
+                .zip(type_args.iter().cloned()).collect();
+            let mangled_name = mangle_name(name, type_args);
+            let dot_prefix = format!("{}.", name);
+            for f in &extend_method_snapshot {
+                if !f.name.starts_with(&dot_prefix) {
+                    continue;
+                }
+                let new_name = format!("{}.{}", mangled_name, &f.name[dot_prefix.len()..]);
+                if program.functions.iter().any(|g| g.name == new_name)
+                    || specialized_extend_methods.iter().any(|g| g.name == new_name)
+                {
+                    continue;
+                }
+                let params: Vec<Param> = f.params.iter().map(|p| {
+                    // 隐式 this 接收者：Struct("Pair") → Struct("Pair$Int64")。
+                    let ty = if p.name == "this" {
+                        match &p.ty {
+                            Type::Struct(n, _) if n == name => Type::Struct(mangled_name.clone(), vec![]),
+                            other => substitute_type(other, &subst),
+                        }
+                    } else {
+                        substitute_type(&p.ty, &subst)
+                    };
+                    Param {
+                        name: p.name.clone(),
+                        ty,
+                        default: p.default.as_ref().map(|d| substitute_expr(d.clone(), &subst, &rewrites)),
+                        variadic: p.variadic,
+                        is_named: p.is_named,
+                        is_inout: p.is_inout,
+                    }
+                }).collect();
+                specialized_extend_methods.push(Function {
+                    is_unsafe: f.is_unsafe,
+                    is_mut: f.is_mut,
+                    is_c_func: f.is_c_func,
+                    is_const: f.is_const,
+                    visibility: f.visibility.clone(),
+                    name: new_name,
+                    type_params: vec![],
+                    constraints: vec![],
+                    params,
+                    return_type: f.return_type.as_ref().map(|t| substitute_type(t, &subst)),
+                    throws: f.throws.clone(),
+                    body: f.body.iter().cloned()
+                        .map(|s| substitute_stmt(s, &subst, &rewrites))
+                        .collect(),
+                    extern_import: None,
+                });
+            }
+        }
+        program.functions.extend(specialized_extend_methods);
+    }
+
     // 泛型函数单态化（支持特化：若已存在同名非泛型函数，则优先使用）
     let mut new_functions = Vec::new();
     for (name, type_args) in &func_insts_sorted {
@@ -2368,6 +2440,26 @@ mod tests {
         };
         monomorphize_program(&mut program);
         assert_eq!(program.functions.len(), 1);
+    }
+
+    #[test]
+    fn test_generic_extend_method_specialized() {
+        // w65b D1：`extend<T> Pair<T>` 的方法应随 Pair<Int64> 实例化，生成
+        // `Pair$Int64.swapped`（此前停留在泛型 `Pair.swapped`，返回垃圾）。
+        let mut program = crate::pipeline::parse_source(
+            "class Pair<T> {\n\
+             \x20   let a: T\n    let b: T\n    init(a: T, b: T) { this.a = a; this.b = b }\n}\n\
+             extend<T> Pair<T> {\n    func swapped(): Pair<T> { return Pair<T>(b, a) }\n}\n\
+             main(): Int64 { let p = Pair<Int64>(1, 2); let q = p.swapped(); return 0 }\n",
+        )
+        .unwrap();
+        monomorphize_program(&mut program);
+        let names: Vec<&String> = program.functions.iter().map(|f| &f.name).collect();
+        assert!(
+            names.iter().any(|n| n.as_str() == "Pair$Int64.swapped"),
+            "应生成 Pair$Int64.swapped，实际函数名={:?}",
+            names
+        );
     }
 
     #[test]

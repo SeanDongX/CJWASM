@@ -1063,6 +1063,104 @@ pub fn check_multi_file_packages(units: &[(String, Program)]) -> Vec<String> {
         }
     }
 
+    // 6) w65b：同包内跨文件 private 顶层声明（函数/全局）不可见。
+    errors.extend(check_cross_file_private_top_level(units));
+
+    errors
+}
+
+/// w65b：同包内跨文件 private 顶层声明（函数/全局）不可见 —— 文件私有。
+/// cjc 实测：`src/util.cj` 的 `private func secret` 被 `src/main.cj` 调用报
+/// `undeclared identifier 'secret'`（batch-64 D21 / b64_m01b_neg）。
+/// 检出：本文件调用了一个“本人未声明、但同包其它文件以 private 声明”的顶层名。
+/// 供 `check_multi_file_packages`（--check-packages）与 cjpm `build -p` 共用。
+pub fn check_cross_file_private_top_level(units: &[(String, Program)]) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+    fn pkg_of(p: &Program) -> Option<&str> {
+        match p.package_name.as_deref() {
+            None | Some("default") => None,
+            Some(x) => Some(x),
+        }
+    }
+    let mut errors = Vec::new();
+    // (包名, 名字) -> 声明文件下标（仅 private 顶层函数/全局）
+    let mut private_decls: HashMap<(String, String), usize> = HashMap::new();
+    // 每个文件声明过的全部顶层名字（本文件内可见，避免误报）。
+    let mut local_decls: Vec<HashSet<String>> = Vec::new();
+    for (idx, (_, prog)) in units.iter().enumerate() {
+        let pkg = pkg_of(prog).unwrap_or("").to_string();
+        let mut local = HashSet::new();
+        for f in &prog.functions {
+            local.insert(f.name.clone());
+            if matches!(f.visibility, crate::ast::Visibility::Private) {
+                private_decls
+                    .entry((pkg.clone(), f.name.clone()))
+                    .or_insert(idx);
+            }
+        }
+        for cd in &prog.constants {
+            local.insert(cd.name.clone());
+            if matches!(cd.visibility, crate::ast::Visibility::Private) {
+                private_decls
+                    .entry((pkg.clone(), cd.name.clone()))
+                    .or_insert(idx);
+            }
+        }
+        for c in &prog.classes {
+            local.insert(c.name.clone());
+        }
+        for s in &prog.structs {
+            local.insert(s.name.clone());
+        }
+        for e in &prog.enums {
+            local.insert(e.name.clone());
+        }
+        for it in &prog.interfaces {
+            local.insert(it.name.clone());
+        }
+        for (n, _) in &prog.type_aliases {
+            local.insert(n.clone());
+        }
+        local_decls.push(local);
+    }
+    for (idx, (path, prog)) in units.iter().enumerate() {
+        let pkg = pkg_of(prog).unwrap_or("").to_string();
+        let mut called: Vec<String> = Vec::new();
+        for f in &prog.functions {
+            called.extend(crate::sema::order_call_names_in_body(&f.body));
+        }
+        for c in &prog.classes {
+            for m in &c.methods {
+                called.extend(crate::sema::order_call_names_in_body(&m.func.body));
+            }
+            if let Some(init) = &c.init {
+                called.extend(crate::sema::order_call_names_in_body(&init.body));
+            }
+            for init in &c.inits {
+                called.extend(crate::sema::order_call_names_in_body(&init.body));
+            }
+        }
+        for cd in &prog.constants {
+            called.extend(crate::sema::order_call_names_in_expr(&cd.init));
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        for name in called {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if local_decls[idx].contains(&name) {
+                continue;
+            }
+            if let Some(&decl_idx) = private_decls.get(&(pkg.clone(), name.clone())) {
+                if decl_idx != idx {
+                    errors.push(format!(
+                        "跨文件访问文件私有顶层声明 '{}'（{}：private 顶层声明仅在所在文件可见，cjc: undeclared identifier '{}'）",
+                        name, path, name
+                    ));
+                }
+            }
+        }
+    }
     errors
 }
 
@@ -1686,6 +1784,41 @@ extend<T> Array<T> <: SortByExtension<T> {
         assert_eq!(program.extends.len(), 1);
         assert_eq!(program.extends[0].target_type, "Array");
         assert_eq!(program.extends[0].interface.as_deref(), Some("SortByExtension"));
+    }
+
+    #[test]
+    fn test_cross_file_private_top_level_rejected() {
+        // w65b D21：同包另一文件调用 `private func secret` 应报错。
+        let util = parse_source(
+            "package b64neg\nprivate func secret(x: Int64): Int64 { return x * 2 }\n",
+        )
+        .unwrap();
+        let main = parse_source(
+            "package b64neg\nmain(): Int64 { println(secret(5)); return 0 }\n",
+        )
+        .unwrap();
+        let units = vec![
+            ("/tmp/pkg/src/util.cj".to_string(), util),
+            ("/tmp/pkg/src/main.cj".to_string(), main),
+        ];
+        let errs = check_cross_file_private_top_level(&units);
+        assert!(
+            errs.iter().any(|e| e.contains("secret")),
+            "应检出跨文件 private 访问，errs={:?}",
+            errs
+        );
+    }
+
+    #[test]
+    fn test_cross_file_private_top_level_same_file_ok() {
+        // 同文件内使用 private 顶层函数不应报错。
+        let src = parse_source(
+            "package b64neg\nprivate func secret(x: Int64): Int64 { return x * 2 }\nmain(): Int64 { println(secret(5)); return 0 }\n",
+        )
+        .unwrap();
+        let units = vec![("/tmp/pkg/src/main.cj".to_string(), src)];
+        let errs = check_cross_file_private_top_level(&units);
+        assert!(errs.is_empty(), "不应报错，errs={:?}", errs);
     }
 
     #[test]

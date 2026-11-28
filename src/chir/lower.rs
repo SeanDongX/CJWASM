@@ -32,6 +32,7 @@ pub fn lower_function(
     class_field_offsets: &HashMap<String, HashMap<String, u32>>,
     class_field_info: &HashMap<String, HashMap<String, (u32, Type)>>,
     class_extends: &HashMap<String, String>,
+    class_init_info: &HashMap<String, (Vec<Param>, Vec<crate::ast::Stmt>)>,
     func_return_types: &HashMap<String, Type>,
     enum_defs: &[crate::ast::EnumDef],
     current_class_name: Option<&str>,
@@ -94,6 +95,7 @@ pub fn lower_function(
     ctx.return_wasm_ty = return_wasm;
     ctx.return_ast_ty = Some(return_ty.clone());
     ctx.class_extends = class_extends.clone();
+    ctx.class_init_info = class_init_info.clone();
     ctx.func_return_types = func_return_types.clone();
     ctx.enum_defs = enum_defs.to_vec();
     ctx.lambda_counter = lambda_base;
@@ -888,6 +890,29 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             }
         }
     }
+    // w65b：类/struct 上的 extend 方法同样需要类上下文 —— 扩展体内隐式 `this`
+    // 绑定与裸字段访问（`n` → `this.n`）按被扩展类型解析；否则 receiver 传入后
+    // 字段读取基址错误（e01 `extend Dog { func bark() { ... n ... } }`）。
+    // 仅当被扩展类型确实是带布局的类/struct（class_field_info 有登记）时加入；
+    // 内建标量/字符串扩展（`extend Int64`）的 `this` 是值型形参，不设类上下文。
+    for ext in &program.extends {
+        if class_field_info.contains_key(ext.target_type.as_str()) {
+            for m in &ext.methods {
+                method_class_map.entry(m.name.clone()).or_insert(ext.target_type.clone());
+            }
+        }
+    }
+    // w65b：单态化后的 extend 方法（`Pair$Int64.swapped`，由 monomorph 合成到
+    // program.functions）同样需要类上下文；按前缀（Pair$Int64，已登记字段布局）
+    // 解析裸字段访问。
+    for func in &all_funcs {
+        if let Some(dot) = func.name.find('.') {
+            let prefix = &func.name[..dot];
+            if class_field_info.contains_key(prefix) {
+                method_class_map.entry(func.name.clone()).or_insert(prefix.to_string());
+            }
+        }
+    }
 
     // 注册内建 Option / Result 枚举（若用户未自定义）
     let has_user_option = program.enums.iter().any(|e| e.name == "Option");
@@ -992,6 +1017,12 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         .filter_map(|c| c.extends.as_ref().map(|p| (c.name.clone(), p.clone())))
         .collect();
 
+    // w65b：类名 → 构造函数 AST（params + body），供 `super(args)` 沿继承链递归
+    // 展开祖先字段初始化（三级及以上构造链，a02 D3）。
+    let class_init_info: HashMap<String, (Vec<Param>, Vec<crate::ast::Stmt>)> = program.classes.iter()
+        .filter_map(|c| c.init.as_ref().map(|init| (c.name.clone(), (init.params.clone(), init.body.clone()))))
+        .collect();
+
     // w56b：类层次运行期信息（type id = program.classes 下标；supers 含 extends/implements）
     let mut class_dispatch = ClassDispatchInfo::default();
     for (i, c) in program.classes.iter().enumerate() {
@@ -1005,6 +1036,18 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             ss.push(im.clone());
         }
         class_dispatch.supers.insert(c.name.clone(), ss);
+    }
+    // w65b：`extend Foo <: I { ... }` 为目标类型实现的接口补入其 supers，
+    // 使 is_subtype(Foo, I) 成立，接口类型上的方法调用能解析到 Foo 的实现
+    // （e02 `nm.name()`，nm: Named，实现经 extend 提供）。
+    for ext in &program.extends {
+        if let Some(iface) = &ext.interface {
+            if let Some(ss) = class_dispatch.supers.get_mut(&ext.target_type) {
+                if !ss.iter().any(|s| s == iface) {
+                    ss.push(iface.clone());
+                }
+            }
+        }
     }
 
     // 预计算每个函数中的 lambda 数量，以便正确分配全局 lambda 索引
@@ -1035,6 +1078,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             &class_field_offsets,
             &class_field_info,
             &class_extends_map,
+            &class_init_info,
             &func_return_types,
             &all_enums,
             current_class_name,
@@ -2135,6 +2179,13 @@ pub(crate) const BUILTIN_EXCEPTION_SUBTYPES: &[&str] = &[
 /// w61a：合成内建异常子类。无自有字段/方法，继承 Exception 的 `message` 字段
 /// （offset 4，父类 RTTI 头占 4 字节）；仅用于运行期类型 id 与 catch 匹配。
 pub(crate) fn synthetic_exception_subclass(name: &str) -> crate::ast::ClassDef {
+    // w65c：cjc 的 OverflowException <: ArithmeticException（溢出属算术异常，
+    // `catch (e: ArithmeticException)` 能捕获溢出）。其余子类直接挂 Exception。
+    let parent = if name == "OverflowException" {
+        "ArithmeticException"
+    } else {
+        "Exception"
+    };
     crate::ast::ClassDef {
         visibility: crate::ast::Visibility::Public,
         name: name.to_string(),
@@ -2144,7 +2195,7 @@ pub(crate) fn synthetic_exception_subclass(name: &str) -> crate::ast::ClassDef {
         is_sealed: false,
         is_open: true,
         has_decl_attr: false,
-        extends: Some("Exception".to_string()),
+        extends: Some(parent.to_string()),
         implements: vec![],
         supertype_args: vec![],
         fields: vec![],
@@ -2282,6 +2333,7 @@ mod tests {
         let class_offsets = HashMap::new();
         let class_field_info = HashMap::new();
         let class_extends_map = HashMap::new();
+        let class_init_info: HashMap<String, (Vec<Param>, Vec<crate::ast::Stmt>)> = HashMap::new();
 
         let func_return_types = HashMap::new();
         let chir_func = lower_function(
@@ -2293,6 +2345,7 @@ mod tests {
             &class_offsets,
             &class_field_info,
             &class_extends_map,
+            &class_init_info,
             &func_return_types,
             &[],
             None,
@@ -2330,6 +2383,7 @@ mod tests {
         let class_offsets = HashMap::new();
         let class_field_info = HashMap::new();
         let class_extends_map = HashMap::new();
+        let class_init_info: HashMap<String, (Vec<Param>, Vec<crate::ast::Stmt>)> = HashMap::new();
 
         let func_return_types = HashMap::new();
         let chir_func = lower_function(
@@ -2341,6 +2395,7 @@ mod tests {
             &class_offsets,
             &class_field_info,
             &class_extends_map,
+            &class_init_info,
             &func_return_types,
             &[],
             None,
@@ -2404,6 +2459,7 @@ mod tests {
         class_field_info.insert("Counter".to_string(), info);
 
         let class_extends_map = HashMap::new();
+        let class_init_info: HashMap<String, (Vec<Param>, Vec<crate::ast::Stmt>)> = HashMap::new();
         let func_return_types = HashMap::new();
         let chir_func = lower_function(
             &func,
@@ -2414,6 +2470,7 @@ mod tests {
             &class_offsets,
             &class_field_info,
             &class_extends_map,
+            &class_init_info,
             &func_return_types,
             &[],
             Some("Counter"),

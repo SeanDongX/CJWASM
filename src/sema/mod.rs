@@ -17312,6 +17312,30 @@ pub(crate) fn order_refs_in_body(params: &[Param], body: &[Stmt]) -> Vec<String>
     out
 }
 
+/// w65b：收集函数体（含嵌套块/lambda）中所有以裸名调用的函数名
+/// （`Expr::Call { name }`）。供多文件 private 顶层可见性检查
+/// （跨文件调用文件私有顶层函数应报 undeclared identifier）。
+pub(crate) fn order_call_names_in_body(body: &[Stmt]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    walk_stmts(body, &mut |e| {
+        if let Expr::Call { name, .. } = e {
+            out.push(name.clone());
+        }
+    });
+    out
+}
+
+/// w65b：收集表达式中所有以裸名调用的函数名（用于顶层全局初始化式）。
+pub(crate) fn order_call_names_in_expr(e: &Expr) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    walk_expr(e, &mut |x| {
+        if let Expr::Call { name, .. } = x {
+            out.push(name.clone());
+        }
+    });
+    out
+}
+
 /// 递归收集语句中赋值目标的变量名。
 fn collect_assign_target_vars_in_stmts(stmts: &[Stmt], out: &mut Vec<String>) {
     for s in stmts {

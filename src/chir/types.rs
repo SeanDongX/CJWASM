@@ -250,6 +250,15 @@ pub enum CHIRPattern {
         /// 载荷绑定（按顺序）；空表示无可绑定的载荷变量
         payload_binds: Vec<PayloadBind>,
         enum_has_payload: bool,
+        /// v65：载荷本身是嵌套枚举/嵌套 Option 时的内层 tag 判别链
+        nested_checks: Vec<NestedTagCheck>,
+    },
+    /// v65：`case n: T` 类型模式（subject 为 Any 盒 `[tag: i32][payload @4]`）。
+    TypeTest {
+        /// 绑定的局部变量索引；None 表示匿名 `_` 类型模式，仅判别不绑定
+        binding: Option<u32>,
+        binding_wasm_ty: wasm_encoder::ValType,
+        test: CHIRAnyTest,
     },
     /// 元组模式（subject 为元组堆指针）
     Tuple {
@@ -271,9 +280,32 @@ pub enum CHIRPattern {
 pub struct PayloadBind {
     pub local_idx: u32,
     pub wasm_ty: wasm_encoder::ValType,
-    /// None → 直接读取载荷槽；Some(i) → 载荷槽是元组指针，读取第 i 个 8 字节槽
-    pub tuple_elem: Option<usize>,
+    /// v65：从 subject 指针出发的指针加载偏移序列（每步读取 i32 得到下一指针）。
+    /// 空表示直接以 subject 指针为基址。
+    pub ptr_path: Vec<u32>,
+    /// 最终值读取偏移（相对 ptr_path 末端指针）。直接载荷 = 4；元组第 i 槽 = i*8。
+    pub value_off: u32,
 }
+
+/// v65：嵌套枚举载荷的内层 tag 判别。`ptr_path` 的含义同 [`PayloadBind::ptr_path`]；
+/// 判别值为末端指针 offset 0 处的 i32 载荷 tag。
+#[derive(Debug, Clone)]
+pub struct NestedTagCheck {
+    pub ptr_path: Vec<u32>,
+    pub discriminant: i32,
+}
+
+/// v65：`case n: T` 类型模式对 Any 盒的判别方式。
+#[derive(Debug, Clone)]
+pub enum CHIRAnyTest {
+    /// 内建类型：盒 tag 直接相等比较。
+    Tag(i32),
+    /// 类实例：盒 tag == [`ANY_TAG_OBJECT`]，且对象 RTTI（obj+0）在 `accepted_ids` 中。
+    Class { accepted_ids: Vec<i32> },
+}
+
+/// Any 盒中类实例的 tag（其余内建 tag 见 lower_expr 的 `any_builtin_tag`）。
+pub const ANY_TAG_OBJECT: i32 = 200;
 
 /// 元组模式的单个元素。
 #[derive(Debug, Clone)]
