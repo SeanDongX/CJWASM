@@ -305,10 +305,11 @@ fn fold_expr(expr: Expr) -> Expr {
             inclusive,
             step: step.map(|s| Box::new(fold_expr(*s))),
         },
-        VariantConst { enum_name, variant_name, arg } => VariantConst {
+        VariantConst { enum_name, variant_name, arg, type_args } => VariantConst {
             enum_name,
             variant_name,
             arg: arg.map(|e| Box::new(fold_expr(*e))),
+            type_args,
         },
         Some(inner) => Some(Box::new(fold_expr(*inner))),
         Ok(inner) => Ok(Box::new(fold_expr(*inner))),

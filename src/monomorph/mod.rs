@@ -323,10 +323,14 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             enum_name,
             variant_name,
             arg,
+            type_args,
         } => VariantConst {
             enum_name,
             variant_name,
             arg: arg.map(|e| Box::new(substitute_expr(*e, subst, rewrites))),
+            type_args: type_args.map(|tas| {
+                tas.iter().map(|t| substitute_type(t, subst)).collect()
+            }),
         },
         Match { expr, arms } => Match {
             expr: Box::new(substitute_expr(*expr, subst, rewrites)),
@@ -1107,6 +1111,82 @@ fn collect_instantiations(
     (func_insts, struct_insts, enum_insts, class_insts)
 }
 
+/// w60c：泛型继承链实例化补全。
+///
+/// `collect_instantiations` 只收集显式出现的类型实参（构造、注解等）。当
+/// `class B<T> <: A<T>` 且仅实例化 `B<Int64>` 时，父类 `A<Int64>` 不会进入
+/// `class_insts`——父类 `A<T>` 的方法停留在泛型形态（如 `A.get` 返回 i32 默认
+/// 类型），子类特化方法体内 `get()` 解析到泛型父方法，产生错误的返回/参数类型
+/// （与闭包 ABI 不匹配时触发 indirect call type mismatch）。
+///
+/// 这里对每个泛型类实例化，按父类型实参做类型替换后递归补全父类实例化，直到
+/// 不动点。只补全「泛型类」父类型（接口不在此集合内，保持现状）。
+fn expand_class_super_insts(program: &Program, class_insts: &mut HashSet<(String, Vec<Type>)>) {
+    let generic_classes: HashMap<String, usize> = program
+        .classes
+        .iter()
+        .filter(|c| !c.type_params.is_empty())
+        .map(|c| (c.name.clone(), c.type_params.len()))
+        .collect();
+    let mut worklist: Vec<(String, Vec<Type>)> = class_insts.iter().cloned().collect();
+    while let Some((cname, cargs)) = worklist.pop() {
+        let def = match program
+            .classes
+            .iter()
+            .find(|c| c.name == cname && c.type_params.len() == cargs.len())
+        {
+            Some(d) => d,
+            None => continue,
+        };
+        let subst: HashMap<String, Type> = def
+            .type_params
+            .iter()
+            .cloned()
+            .zip(cargs.iter().cloned())
+            .collect();
+        for (pname, pargs) in &def.supertype_args {
+            // 仅补全泛型类父类型（同名非泛型类不会出现在 generic_classes）
+            let is_generic = generic_classes
+                .get(pname)
+                .map(|n| *n == pargs.len())
+                .unwrap_or(false);
+            if !is_generic {
+                continue;
+            }
+            let concrete: Vec<Type> = pargs
+                .iter()
+                .map(|t| substitute_type(t, &subst))
+                .collect();
+            // 替换后仍含未绑定类型变量（父类实参引用无关类型参数）则跳过
+            if concrete.iter().any(|t| contains_type_param(t)) {
+                continue;
+            }
+            if class_insts.insert((pname.clone(), concrete.clone())) {
+                worklist.push((pname.clone(), concrete));
+            }
+        }
+    }
+}
+
+/// 类型中是否仍含未绑定的类型变量。
+fn contains_type_param(ty: &Type) -> bool {
+    match ty {
+        Type::TypeParam(_) => true,
+        Type::Struct(_, args) => args.iter().any(contains_type_param),
+        Type::Array(inner) | Type::VArray(inner, _) | Type::Option(inner) | Type::Slice(inner) => {
+            contains_type_param(inner)
+        }
+        Type::Map(k, v) => contains_type_param(k) || contains_type_param(v),
+        Type::Result(ok, err) => contains_type_param(ok) || contains_type_param(err),
+        Type::Tuple(types) => types.iter().any(contains_type_param),
+        Type::Function { params, ret } => {
+            params.iter().any(contains_type_param)
+                || ret.as_ref().as_ref().map(contains_type_param).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
 /// 为 Expr/Stmt 提供 walk
 trait AstWalk {
     fn walk<F: FnMut(&Expr)>(&self, f: &mut F);
@@ -1455,7 +1535,11 @@ fn check_constraints(
 
 /// 对程序执行单态化
 pub fn monomorphize_program(program: &mut Program) {
-    let (func_insts, struct_insts, enum_insts, class_insts) = collect_instantiations(program);
+    let (func_insts, struct_insts, enum_insts, mut class_insts) = collect_instantiations(program);
+
+    // w60c：补全泛型继承链的父类实例化（B<Int64> 触发 A<Int64>），使父类方法得
+    // 以按具体类型实参特化，避免子类特化方法体内解析到泛型父方法导致的类型错配。
+    expand_class_super_insts(program, &mut class_insts);
 
     // 收集类型实现信息用于约束检查
     let type_impls = collect_type_implementations(program);
@@ -1847,6 +1931,41 @@ pub fn monomorphize_program(program: &mut Program) {
         // 注意：单态化后的方法通过 new_classes 的 methods 字段传递给 codegen，
         // 不需要再单独加入 program.functions（否则会导致重复导出）。
 
+        // w60c：父类若为已实例化的泛型类，将 extends 重写为特化名（A → A$Int64），
+        // 使子类特化方法体内对继承方法的解析落到特化父方法，而非泛型父方法。
+        // 仅重写 extends（类父类型）；implements 的接口保持原样，避免指向不存在的
+        // 特化接口定义。
+        let parent_idx = def
+            .extends
+            .as_ref()
+            .and_then(|p| def.supertype_args.iter().position(|(n, _)| n == p));
+        let specialized_supers: Vec<(String, Vec<Type>)> = def
+            .supertype_args
+            .iter()
+            .enumerate()
+            .map(|(i, (n, args))| {
+                let concrete: Vec<Type> = args
+                    .iter()
+                    .map(|t| substitute_type(t, &subst))
+                    .collect();
+                let parent_is_inst = Some(i) == parent_idx
+                    && program
+                        .classes
+                        .iter()
+                        .any(|c| &c.name == n && !c.type_params.is_empty())
+                    && class_insts.contains(&(n.clone(), concrete.clone()));
+                if parent_is_inst {
+                    (mangle_name(n, &concrete), concrete)
+                } else {
+                    (n.clone(), concrete)
+                }
+            })
+            .collect();
+        let new_extends = match parent_idx {
+            Some(i) => Some(specialized_supers[i].0.clone()),
+            None => def.extends.clone(),
+        };
+
         new_classes.push(ClassDef {
             visibility: def.visibility.clone(),
             name: mangled_name,
@@ -1856,20 +1975,9 @@ pub fn monomorphize_program(program: &mut Program) {
             is_sealed: def.is_sealed,
             is_open: def.is_open,
             has_decl_attr: def.has_decl_attr,
-            extends: def.extends.clone(),
+            extends: new_extends,
             implements: def.implements.clone(),
-            supertype_args: def
-                .supertype_args
-                .iter()
-                .map(|(n, args)| {
-                    (
-                        n.clone(),
-                        args.iter()
-                            .map(|t| substitute_type(t, &subst))
-                            .collect(),
-                    )
-                })
-                .collect(),
+            supertype_args: specialized_supers,
             fields,
             init,
             deinit,
@@ -2768,8 +2876,137 @@ is_c: false,
     }
 
     #[test]
-    fn test_monomorphize_array_of_pair() {
+    fn test_w60c_instantiates_generic_base_and_relinks_parent() {
+        // w60c：仅实例化子类 B<Int64> 时，须补全父类 A<Int64> 的实例化，并把
+        // B$Int64 的 extends 重写为 A$Int64，使继承方法解析到特化父方法。
+        let make_class = |name: &str, is_open: bool, extends: Option<&str>,
+                          super_args: Vec<(String, Vec<Type>)>,
+                          methods: Vec<crate::ast::ClassMethod>| ClassDef {
+            visibility: Visibility::default(),
+            name: name.to_string(),
+            type_params: vec!["T".to_string()],
+            constraints: vec![],
+            is_abstract: false,
+            is_sealed: false,
+            is_open,
+            has_decl_attr: false,
+            extends: extends.map(|s| s.to_string()),
+            implements: vec![],
+            supertype_args: super_args,
+            fields: vec![],
+            init: None,
+            deinit: None,
+            static_init: None,
+            methods,
+            inits: vec![],
+            primary_ctor_params: vec![],
+            primary_ctor_member_flags: vec![],
+        };
+        let get_method = crate::ast::ClassMethod {
+            override_: false,
+            has_override_kw: false,
+            is_static: false,
+            is_open: false,
+            is_abstract: false,
+            has_body: true,
+            is_prop_mut: false,
+            is_const: false,
+            func: Function {
+                is_unsafe: false,
+                is_mut: false,
+                is_c_func: false,
+                is_const: false,
+                visibility: Visibility::default(),
+                name: "A.get".to_string(),
+                type_params: vec![],
+                constraints: vec![],
+                params: vec![Param {
+                    name: "self".to_string(),
+                    ty: Type::Struct("A".to_string(), vec![Type::TypeParam("T".to_string())]),
+                    default: None,
+                    variadic: false,
+                    is_named: false,
+                    is_inout: false,
+                }],
+                return_type: Some(Type::TypeParam("T".to_string())),
+                throws: None,
+                body: vec![Stmt::Return(Some(Expr::Integer(0)))],
+                extern_import: None,
+            },
+        };
         let mut program = Program {
+            attr_meta: Default::default(),
+            package_name: None,
+            imports: vec![],
+            structs: vec![],
+            interfaces: vec![],
+            classes: vec![
+                make_class("A", true, None, vec![], vec![get_method]),
+                make_class(
+                    "B",
+                    false,
+                    Some("A"),
+                    vec![("A".to_string(), vec![Type::TypeParam("T".to_string())])],
+                    vec![],
+                ),
+            ],
+            enums: vec![],
+            functions: vec![Function {
+                is_unsafe: false,
+                is_mut: false,
+                is_c_func: false,
+                is_const: false,
+                visibility: Visibility::default(),
+                name: "main".to_string(),
+                type_params: vec![],
+                constraints: vec![],
+                params: vec![],
+                return_type: Some(Type::Int64),
+                throws: None,
+                body: vec![Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding("b".to_string()),
+                    ty: Some(Type::Struct("B".to_string(), vec![Type::Int64])),
+                    value: Expr::ConstructorCall {
+                        name: "B".to_string(),
+                        type_args: Some(vec![Type::Int64]),
+                        args: vec![Expr::Integer(5)],
+                        named_args: vec![],
+                    },
+                }],
+                extern_import: None,
+            }],
+            extends: vec![],
+            type_aliases: vec![],
+            constants: vec![],
+        };
+        monomorphize_program(&mut program);
+        let a_m = mangle_name("A", &[Type::Int64]);
+        let b_m = mangle_name("B", &[Type::Int64]);
+        let a_cls = program
+            .classes
+            .iter()
+            .find(|c| c.name == a_m)
+            .unwrap_or_else(|| panic!("应补全父类实例化 {}", a_m));
+        assert!(
+            a_cls.methods.iter().any(|m| m.func.name == format!("{}.get", a_m)),
+            "父类特化后应生成 {} 方法，实际: {:?}",
+            format!("{}.get", a_m),
+            a_cls.methods.iter().map(|m| m.func.name.clone()).collect::<Vec<_>>()
+        );
+        let b_cls = program
+            .classes
+            .iter()
+            .find(|c| c.name == b_m)
+            .unwrap_or_else(|| panic!("应实例化子类 {}", b_m));
+        assert_eq!(
+            b_cls.extends.as_deref(),
+            Some(a_m.as_str()),
+            "B$Int64.extends 应重写为特化父类名"
+        );
+    }
+
+    #[test]
+    fn test_monomorphize_array_of_pair() {        let mut program = Program {
             attr_meta: Default::default(),
             package_name: None,
             imports: vec![],

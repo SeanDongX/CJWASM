@@ -212,6 +212,9 @@ pub enum Expr {
         variant_name: String,
         /// 关联值，如 Ok(42) 的 42
         arg: Option<Box<Expr>>,
+        /// w60c：显式类型实参（`Box2<Int64>.Has(3)` 的 `[Int64]`）。用于语义阶段
+        /// 判定类型实参是否已显式给出（2.1.11.2(3)），以及单态化时收集枚举实例。
+        type_args: Option<Vec<Type>>,
     },
     /// match 表达式
     Match {

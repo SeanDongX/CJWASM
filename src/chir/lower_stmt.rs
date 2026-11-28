@@ -245,6 +245,69 @@ impl<'a> LoweringContext<'a> {
                 } else {
                     None
                 };
+                // w59b：处于 try-finally 的延迟返回上下文时，return 改为写入
+                // 「返回值 + 返回标志」，由 finally 执行完后再真正返回。这样嵌套块
+                // （if/while 等）内的 return 也会先执行 finally（cjc 语义）。
+                if let Some(ctx) = self.finally_ret.last().cloned() {
+                    let mut out: Vec<crate::chir::CHIRStmt> = Vec::new();
+                    if let (Some((rv, _)), Some(v)) = (ctx.val, chir_opt) {
+                        out.push(crate::chir::CHIRStmt::Assign {
+                            target: crate::chir::CHIRLValue::Local(rv),
+                            value: v,
+                        });
+                    }
+                    out.push(crate::chir::CHIRStmt::Assign {
+                        target: crate::chir::CHIRLValue::Local(ctx.flag),
+                        value: crate::chir::CHIRExpr::new(
+                            crate::chir::CHIRExprKind::Integer(1),
+                            crate::ast::Type::Int32,
+                            wasm_encoder::ValType::I32,
+                        ),
+                    });
+                    return Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: out,
+                            result: None,
+                        }),
+                        crate::ast::Type::Unit,
+                        wasm_encoder::ValType::I32,
+                    )));
+                }
+                // w60a：try 体内无 finally 的直接 return 会跳过 try 收尾的
+                // `__in_try -= 1`，此处按当前打开的 try 层数一次性平衡计数
+                //（return 会退出整个函数，所有打开层都被丢弃）。
+                if self.try_body_depth > 0 {
+                    let dec = self.in_try_adjust_stmt(-(self.try_body_depth as i64));
+                    return Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: vec![dec, CHIRStmt::Return(chir_opt)],
+                            result: None,
+                        }),
+                        crate::ast::Type::Unit,
+                        wasm_encoder::ValType::I32,
+                    )));
+                }
+                // w60a：main 顶层 return —— 若已有未捕获异常挂起（异常在当前语句
+                // 中抛出、随后执行到显式 return），改为打印 cjc 风格栈并退出，而
+                // 非静默返回默认值。
+                if self.is_main_fn() {
+                    let if_stmt = CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::If {
+                            cond: Box::new(self.exc_flag_get()),
+                            then_block: crate::chir::CHIRBlock {
+                                stmts: self.uncaught_exit_stmts(),
+                                result: None,
+                            },
+                            else_block: Some(crate::chir::CHIRBlock {
+                                stmts: vec![CHIRStmt::Return(chir_opt)],
+                                result: None,
+                            }),
+                        },
+                        crate::ast::Type::Unit,
+                        wasm_encoder::ValType::I32,
+                    ));
+                    return Ok(if_stmt);
+                }
                 Ok(CHIRStmt::Return(chir_opt))
             }
 
@@ -260,9 +323,20 @@ impl<'a> LoweringContext<'a> {
 
             // While 语句
             Stmt::While { cond, body } => {
-                let cond_chir = self.lower_expr(cond)?;
-                let body_block = self.lower_stmts_to_block(body)?;
-
+                let mut cond_chir = self.lower_expr(cond)?;
+                let mut body_block = self.lower_stmts_to_block(body)?;
+                // w59b：try-finally 内循环体发生 return（置 __ret_flag）后停止迭代。
+                if let Some(rf) = self.finally_ret.last().map(|c| c.flag) {
+                    cond_chir = crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::LogicalAnd,
+                            left: Box::new(cond_chir),
+                            right: Box::new(self.ret_not_set_cond(rf)),
+                        },
+                        crate::ast::Type::Bool,
+                        wasm_encoder::ValType::I32,
+                    );
+                }
                 Ok(CHIRStmt::While {
                     cond: cond_chir,
                     body: body_block,
@@ -271,8 +345,27 @@ impl<'a> LoweringContext<'a> {
 
             // Loop 语句
             Stmt::Loop { body } => {
-                let body_block = self.lower_stmts_to_block(body)?;
-
+                let mut body_block = self.lower_stmts_to_block(body)?;
+                // w59b：try-finally 内 return 后立即跳出无限循环。
+                if let Some(rf) = self.finally_ret.last().map(|c| c.flag) {
+                    let brk = crate::chir::CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::If {
+                            cond: Box::new(crate::chir::CHIRExpr::new(
+                                crate::chir::CHIRExprKind::Local(rf),
+                                crate::ast::Type::Int32,
+                                wasm_encoder::ValType::I32,
+                            )),
+                            then_block: crate::chir::CHIRBlock {
+                                stmts: vec![crate::chir::CHIRStmt::Break],
+                                result: None,
+                            },
+                            else_block: None,
+                        },
+                        crate::ast::Type::Unit,
+                        wasm_encoder::ValType::I32,
+                    ));
+                    body_block.stmts.insert(0, brk);
+                }
                 Ok(CHIRStmt::Loop {
                     body: body_block,
                 })
@@ -496,6 +589,15 @@ impl<'a> LoweringContext<'a> {
                         Some(crate::ast::Type::Map(k, v)) => {
                             let k_ty = (**k).clone();
                             let v_ty = (**v).clone();
+                            let map_chir = self.lower_expr(iterable)?;
+                            let stmt = self.lower_for_hashmap(var, map_chir, k_ty, v_ty, body)?;
+                            return Ok(stmt);
+                        }
+                        // w61a：Struct("HashMap",[K,V]) 形态的 for-in（类型注解/
+                        // 构造函数推断），此前落入数组迭代而扫错布局。
+                        Some(crate::ast::Type::Struct(n, a)) if n == "HashMap" && a.len() >= 2 => {
+                            let k_ty = a[0].clone();
+                            let v_ty = a[1].clone();
                             let map_chir = self.lower_expr(iterable)?;
                             let stmt = self.lower_for_hashmap(var, map_chir, k_ty, v_ty, body)?;
                             return Ok(stmt);
@@ -1004,41 +1106,61 @@ impl<'a> LoweringContext<'a> {
                 ))))
             }
             crate::ast::Type::Map(k, v) => {
-                let val_ty = (**v).clone();
-                let val_wasm = val_ty.to_wasm();
-                if !matches!(val_wasm, wasm_encoder::ValType::I32
-                    | wasm_encoder::ValType::I64
-                    | wasm_encoder::ValType::F32
-                    | wasm_encoder::ValType::F64) {
-                    return Ok(None);
-                }
-                // w55c：String 键走内容哈希版 put（键按 i32 指针传入）。
-                let key_is_str = matches!(k.as_ref(), crate::ast::Type::String);
-                let rt = if key_is_str { "__hashmap_put_str" } else { "__hashmap_put" };
-                let Some(put_idx) = self.rt_func_idx(rt) else {
-                    return Ok(None);
-                };
-                let obj = self.lower_expr(&base_expr)?;
-                let obj = self.insert_cast_if_needed(obj, wasm_encoder::ValType::I32);
-                let key = self.lower_expr(index)?;
-                let key = if key_is_str {
-                    self.insert_cast_if_needed(key, wasm_encoder::ValType::I32)
-                } else {
-                    self.insert_cast_if_needed(key, wasm_encoder::ValType::I64)
-                };
-                let val = self.lower_expr(value)?;
-                let val = if matches!(val_wasm, wasm_encoder::ValType::F32 | wasm_encoder::ValType::F64) {
-                    self.float_value_to_i64_slot(val)
-                } else {
-                    self.insert_cast_if_needed(val, wasm_encoder::ValType::I64)
-                };
-                Ok(Some(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
-                    crate::chir::CHIRExprKind::Call { func_idx: put_idx, args: vec![obj, key, val] },
-                    crate::ast::Type::Unit, wasm_encoder::ValType::I32,
-                ))))
+                let k = (**k).clone();
+                let v = (**v).clone();
+                self.lower_hashmap_index_assign(&base_expr, index, value, k, v)
+            }
+            // w61a：Struct("HashMap",[K,V]) 形态（类型注解/构造函数推断）同样走
+            // 发行期 put，避免被当作原生数组下标写入 map 头部。
+            crate::ast::Type::Struct(name, args) if name == "HashMap" && args.len() >= 2 => {
+                let k = args[0].clone();
+                let v = args[1].clone();
+                self.lower_hashmap_index_assign(&base_expr, index, value, k, v)
             }
             _ => Ok(None),
         }
+    }
+
+    /// w61a：HashMap 下标写公共实现（Map 与 Struct("HashMap") 两种表示）。
+    fn lower_hashmap_index_assign(
+        &mut self,
+        base_expr: &crate::ast::Expr,
+        index: &crate::ast::Expr,
+        value: &crate::ast::Expr,
+        k_ty: crate::ast::Type,
+        val_ty: crate::ast::Type,
+    ) -> Result<Option<CHIRStmt>, String> {
+        let val_wasm = val_ty.to_wasm();
+        if !matches!(val_wasm, wasm_encoder::ValType::I32
+            | wasm_encoder::ValType::I64
+            | wasm_encoder::ValType::F32
+            | wasm_encoder::ValType::F64) {
+            return Ok(None);
+        }
+        // w55c：String 键走内容哈希版 put（键按 i32 指针传入）。
+        let key_is_str = matches!(k_ty, crate::ast::Type::String);
+        let rt = if key_is_str { "__hashmap_put_str" } else { "__hashmap_put" };
+        let Some(put_idx) = self.rt_func_idx(rt) else {
+            return Ok(None);
+        };
+        let obj = self.lower_expr(base_expr)?;
+        let obj = self.insert_cast_if_needed(obj, wasm_encoder::ValType::I32);
+        let key = self.lower_expr(index)?;
+        let key = if key_is_str {
+            self.insert_cast_if_needed(key, wasm_encoder::ValType::I32)
+        } else {
+            self.insert_cast_if_needed(key, wasm_encoder::ValType::I64)
+        };
+        let val = self.lower_expr(value)?;
+        let val = if matches!(val_wasm, wasm_encoder::ValType::F32 | wasm_encoder::ValType::F64) {
+            self.float_value_to_i64_slot(val)
+        } else {
+            self.insert_cast_if_needed(val, wasm_encoder::ValType::I64)
+        };
+        Ok(Some(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Call { func_idx: put_idx, args: vec![obj, key, val] },
+            crate::ast::Type::Unit, wasm_encoder::ValType::I32,
+        ))))
     }
 
     /// 降低赋值目标
@@ -1180,8 +1302,24 @@ impl<'a> LoweringContext<'a> {
         let mut chir_stmts = Vec::new();
         let mut result = None;
 
+        // w60a：仅函数体顶层块消费行旁路表；嵌套块取到 None，不重复应用。
+        // 行数与语句数不一致（优化/单态化改动过 body）时放弃，退化为不写行号。
+        let body_lines = self
+            .pending_body_lines
+            .take()
+            .filter(|l| l.len() == stmts.len());
+
         for (i, stmt) in stmts.iter().enumerate() {
             let is_last = i == stmts.len() - 1;
+
+            // w60a：进入该语句前写入运行期源码行（异常若在本语句内抛出，未捕获
+            // 栈将打印此行）。
+            if let Some(ref lns) = body_lines {
+                if let Some(&ln) = lns.get(i) {
+                    self.current_stmt_line = ln;
+                    chir_stmts.push(self.exc_line_set_stmt(ln));
+                }
+            }
 
             // 如果是最后一个语句且是表达式，尝试作为块的结果值
             // 必须复用已 lower 的 expr_chir，避免二次调用 lower_expr 导致 local 索引翻倍
@@ -1228,7 +1366,24 @@ impl<'a> LoweringContext<'a> {
                 continue;
             }
             let chir_stmt = self.lower_stmt(stmt)?;
-            chir_stmts.push(chir_stmt);
+            // w59b：处于 try-finally 延迟返回上下文时，块内语句（含嵌套块的后续
+            // 语句）以 `if(!__ret_flag)` 守卫，使 return 之后不再执行剩余语句。
+            if let Some(rf) = self.finally_ret.last().map(|c| c.flag) {
+                chir_stmts.push(crate::chir::CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::If {
+                        cond: Box::new(self.guard_cond_expr(Some(rf))),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![chir_stmt],
+                            result: None,
+                        },
+                        else_block: None,
+                    },
+                    crate::ast::Type::Unit,
+                    wasm_encoder::ValType::I32,
+                )));
+            } else {
+                chir_stmts.push(chir_stmt);
+            }
         }
 
         Ok(CHIRBlock {
@@ -1416,6 +1571,8 @@ impl<'a> LoweringContext<'a> {
         let buckets_local = self.alloc_local_typed(format!("__for_buckets_{}", var), ValType::I32);
         let idx_local = self.alloc_local_typed(format!("__for_bidx_{}", var), ValType::I32);
         let tuple_local = self.alloc_local_typed(var.to_string(), ValType::I32);
+        let line_local = self.alloc_local_typed(format!("__for_line_{}", var), ValType::I32);
+        let mod_local = self.alloc_local_typed(format!("__for_mod_{}", var), ValType::I32);
         // 让循环体里的 `let k = var.0` 能从元组静态类型取到元素类型。
         self.local_ast_types.insert(
             var.to_string(),
@@ -1505,11 +1662,42 @@ impl<'a> LoweringContext<'a> {
         );
         let stmts = vec![
             CHIRStmt::Let { local_idx: map_local, value: self.insert_cast_if_needed(map_chir, ValType::I32) },
+            // w61a：记录 for 语句行号与 modCount 快照，供迭代期间并发修改检测。
+            CHIRStmt::Let {
+                local_idx: line_local,
+                value: CHIRExpr::new(CHIRExprKind::Global("__exc_line".into()), crate::ast::Type::Int32, ValType::I32),
+            },
             CHIRStmt::Let { local_idx: cap_local, value: load32(l32(map_local), 4) },
             CHIRStmt::Let { local_idx: buckets_local, value: load32(l32(map_local), 8) },
+            CHIRStmt::Let { local_idx: mod_local, value: load32(l32(map_local), 12) },
             CHIRStmt::Let { local_idx: idx_local, value: i32c(0) },
             CHIRStmt::While { cond, body: while_body },
         ];
+        // w61a：若迭代期间 map.modCount 变化 → ConcurrentModificationException。
+        let mod_changed = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::NotEq,
+                left: Box::new(load32(l32(map_local), 12)),
+                right: Box::new(l32(mod_local)),
+            },
+            crate::ast::Type::Bool, ValType::I32,
+        );
+        let raise = self.build_raise_exc_block_ex(
+            "", "ConcurrentModificationException", true, Some(line_local),
+        );
+        let mut then_stmts = vec![CHIRStmt::Expr(raise)];
+        if self.try_body_depth == 0 {
+            then_stmts.extend(self.exc_propagate_action());
+        }
+        let mut stmts = stmts;
+        stmts.push(CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(mod_changed),
+                then_block: CHIRBlock { stmts: then_stmts, result: None },
+                else_block: None,
+            },
+            crate::ast::Type::Unit, ValType::I32,
+        )));
         Ok(CHIRStmt::Expr(CHIRExpr::new(
             CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
             crate::ast::Type::Unit, ValType::I32,
@@ -2318,7 +2506,8 @@ mod tests {
 
     #[test]
     fn test_lower_for_hashmap_iteration() {
-        // w56d：Map 迭代降级为桶扫描循环（5 条语句：map/cap/buckets/idx/while）
+        // w61a：Map 迭代降级为桶扫描循环 + modCount 校验
+        // （map/line/cap/buckets/mod/idx/while/if，共 8 条语句）。
         let type_ctx = TypeInferenceContext::new();
         let fi = HashMap::new(); let fp = HashMap::new();
         let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
@@ -2335,7 +2524,34 @@ mod tests {
         let chir = ctx.lower_stmt(&stmt).unwrap();
         let CHIRStmt::Expr(block_expr) = chir else { panic!("期望 Block 语句") };
         let crate::chir::CHIRExprKind::Block(block) = block_expr.kind else { panic!("期望 Block") };
-        assert_eq!(block.stmts.len(), 5);
-        assert!(matches!(block.stmts.last(), Some(CHIRStmt::While { .. })));
+        assert_eq!(block.stmts.len(), 8);
+        assert!(block.stmts.iter().any(|s| matches!(s, CHIRStmt::While { .. })));
+        assert!(matches!(block.stmts.last(), Some(CHIRStmt::Expr(_))));
+    }
+
+    #[test]
+    fn test_w61a_for_struct_hashmap_modcount_raise() {
+        // Struct("HashMap",[K,V]) 形态的 for-in 也应走哈希表迭代并在改计数
+        // 不一致时抛 ConcurrentModificationException。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        ctx.local_ast_types.insert(
+            "m".into(),
+            Type::Struct(
+                "HashMap".into(),
+                vec![Type::Int64, Type::Int64],
+            ),
+        );
+        let stmt = Stmt::For {
+            var: "__for_tuple_destr".into(),
+            iterable: Expr::Var("m".into()),
+            body: vec![],
+        };
+        let chir = ctx.lower_stmt(&stmt).unwrap();
+        let dbg = format!("{:?}", chir);
+        assert!(dbg.contains("ConcurrentModificationException"));
+        assert!(dbg.contains("While"));
     }
 }

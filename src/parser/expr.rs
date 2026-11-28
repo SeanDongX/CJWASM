@@ -2243,6 +2243,7 @@ impl Parser {
                                 enum_name: name,
                                 variant_name: variant,
                                 arg,
+                                type_args: None,
                             });
                         }
                     }
@@ -4242,6 +4243,15 @@ main() { Test.f<Array<Int64>>(1) }
             !has_lambda_invocation("main() { let a = { => 1 } () }"),
             "普通零参 lambda 调用应内联"
         );
+    }
+
+    #[test]
+    fn test_w60c_generic_enum_variant_construction_parses() {
+        // w60c：`Enum<TypeArgs>.Variant[(args)]`（显式类型实参的泛型枚举变体构造）
+        // 须能解析；其语义（变体构造 vs 泛型静态方法）在 CHIR lowering 阶段按
+        // enum_defs 判定（避免把 `Klass<Int64>.SCheck(...)` 误判为变体）。
+        ok("enum Box2<T> { | Empty | Has(T) }\n\
+            main() { let a = Box2<Int64>.Has(3)\n let b = Box2<Int64>.Empty\n a.count() }");
     }
 
     #[test]

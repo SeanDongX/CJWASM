@@ -58,6 +58,13 @@ const RT_PRINT_STR:     &str = "__rt_print_str";
 const RT_PRINTLN_BOOL:  &str = "__rt_println_bool";
 const RT_PRINT_BOOL:    &str = "__rt_print_bool";
 const RT_PRINTLN_EMPTY: &str = "__rt_println_empty";
+// w59b：stderr（fd=2）字符串打印助手，用于未捕获异常文本与 eprintln。
+const RT_EPRINT_STR:    &str = "__rt_eprint_str";
+const RT_EPRINTLN_STR:  &str = "__rt_eprintln_str";
+// w59b：哈希容器扩容助手（负载因子 ≥ 0.75 时桶数翻倍并 rehash）。
+const RT_HASHMAP_GROW:  &str = "__hashmap_grow";
+const RT_HASHSET_GROW:  &str = "__hashset_grow";
+const RT_HASHMAP_GROW_STR: &str = "__hashmap_grow_str";
 const RT_ALLOC: &str = "__alloc";
 const RT_MATH_SIN: &str = "sin";
 const RT_MATH_COS: &str = "cos";
@@ -164,6 +171,15 @@ const RT_GC_STR_STARTS_WITH: &str = "__gc_str_starts_with";
 const RT_GC_STR_ENDS_WITH: &str = "__gc_str_ends_with";
 const RT_GC_PRINT_STR: &str = "__gc_print_str";         // (ref) -> ()
 const RT_GC_PRINTLN_STR: &str = "__gc_println_str";     // (ref) -> ()
+/// w61a：异常抛出时的调用栈快照复制（无参，读写模块级全局）。
+const RT_EXC_SNAPSHOT: &str = "__exc_snapshot";
+/// w61a：stdout 行缓冲写入/刷新（对齐 cjc 重定向输出的缓冲语义）。
+const RT_OUT_WRITE: &str = "__out_write";
+const RT_OUT_FLUSH: &str = "__out_flush";
+/// w61a：stdout 缓冲容量（字节）。
+const OUT_BUF_CAP: u32 = 16384;
+/// w61a：调用栈缓冲容量（帧数）；两缓冲合计 2*512*8 = 8KB。
+const FRAME_CAP: u32 = 512;
 /// WASI scratch area for clock_time_get / random_get
 const WASI_SCRATCH: i32 = 80;
 const RT_NAMES: &[&str] = &[
@@ -211,6 +227,15 @@ const RT_NAMES: &[&str] = &[
     RT_F64_INT_STR,
     // w56d: HashMap keys()/values() 快照（追加于末尾）
     RT_HASHMAP_KEYS,
+    // w59b: stderr 字符串打印（追加于末尾）
+    RT_EPRINT_STR, RT_EPRINTLN_STR,
+    // w59b: 哈希容器扩容（追加于末尾）
+    RT_HASHMAP_GROW, RT_HASHSET_GROW,
+    // w59b: String 键 HashMap 扩容（追加于末尾）
+    RT_HASHMAP_GROW_STR,
+    // w61a: 异常调用栈快照（追加于末尾；lower.rs 镜像须同步）
+    RT_EXC_SNAPSHOT,
+    RT_OUT_WRITE, RT_OUT_FLUSH,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -291,6 +316,18 @@ pub struct CHIRCodeGen {
     /// 各占一个类型索引。此处记录 `N-1`，后续所有函数类型索引按
     /// `types.len() + gc_type_extra` 计算（不依赖 TypeSection::len 的真实索引）。
     gc_type_extra: u32,
+    /// w61a：多帧调用栈缓冲（数据区保留，不进入字符串表）。
+    /// `frame_buf_addr` 存活动帧，`exc_frames_addr` 存异常快照。
+    frame_buf_addr: u32,
+    exc_frames_addr: u32,
+    /// 函数名 → 栈帧显示名（"default.f(Int64)"）字符串地址。
+    frame_name_addrs: HashMap<String, u32>,
+    /// 全局槽索引 → 非零初值（用于 __frame_buf/__exc_frames 的基址常量）。
+    global_init_values: HashMap<u32, i64>,
+    /// w61a：stdout 缓冲基址（数据区保留）。
+    out_buf_addr: u32,
+    /// 当前正在发射的函数是否为 main（决定返回前 flush stdout）。
+    current_is_main: std::cell::Cell<bool>,
 }
 
 impl CHIRCodeGen {
@@ -318,6 +355,12 @@ impl CHIRCodeGen {
             gc_types: crate::chir::GcTypeMap::default(),
             gc: false,
             gc_type_extra: 0,
+            frame_buf_addr: 0,
+            exc_frames_addr: 0,
+            frame_name_addrs: HashMap::new(),
+            global_init_values: HashMap::new(),
+            out_buf_addr: 0,
+            current_is_main: std::cell::Cell::new(false),
         }
     }
 
@@ -418,11 +461,14 @@ impl CHIRCodeGen {
     /// 槽名 `__static_<Class>_<field>` 与 lowering 端一致。
     fn build_static_globals(&mut self, program: &CHIRProgram) {
         // w58a：异常状态槽占用 global 2（__exc_flag：0/1）与 global 3
-        // （__exc_val：异常对象指针 i32）。static 字段槽从 4 起。
-        // 全局段发射按 idx 升序，故 2、3 先于 static 槽发射，索引一致。
+        // （__exc_val：异常对象指针 i32）。
+        // w59a：__in_try 计数据占用 global 4（运行期 try 体嵌套计数；checked
+        // 助手据此决定「抛可捕获异常」还是「unreachable trap」）。static 字段槽从 5 起。
+        // 全局段发射按 idx 升序，故 2、3、4 先于 static 槽发射，索引一致。
         self.static_global_indices.insert("__exc_flag".to_string(), (2, ValType::I32));
         self.static_global_indices.insert("__exc_val".to_string(), (3, ValType::I32));
-        let mut idx: u32 = 4;
+        self.static_global_indices.insert("__in_try".to_string(), (4, ValType::I32));
+        let mut idx: u32 = 5;
         for cd in &program.classes {
             for f in &cd.fields {
                 if !f.is_static {
@@ -436,11 +482,92 @@ impl CHIRCodeGen {
                 idx += 1;
             }
         }
+        // w60a：未捕获异常栈槽 —— 源码行（i32）+ 类型名指针（i32）+ 消息指针（i32）。
+        // 分配在 static 字段之后，避免改变既有 static 字段索引；按 idx 升序发射。
+        self.static_global_indices.insert("__exc_line".to_string(), (idx, ValType::I32));
+        idx += 1;
+        self.static_global_indices.insert("__exc_name".to_string(), (idx, ValType::I32));
+        idx += 1;
+        self.static_global_indices.insert("__exc_msg".to_string(), (idx, ValType::I32));
+        idx += 1;
+        // w60a：抛出时刻的源码行快照（脱离与后续语句行号的覆盖竞争）。
+        self.static_global_indices.insert("__exc_frame_line".to_string(), (idx, ValType::I32));
+        idx += 1;
+        // w61a：多帧调用栈 —— 深度计数、异常快照深度、ConcurrentModification
+        // 专用 std 帧标志，以及两块固定缓冲的基址（初值在 generate 中回填）。
+        self.static_global_indices.insert("__exc_std_frames".to_string(), (idx, ValType::I32));
+        idx += 1;
+        self.static_global_indices.insert("__frame_depth".to_string(), (idx, ValType::I32));
+        idx += 1;
+        self.static_global_indices.insert("__exc_depth".to_string(), (idx, ValType::I32));
+        idx += 1;
+        self.static_global_indices.insert("__frame_buf".to_string(), (idx, ValType::I32));
+        self.global_init_values.insert(idx, self.frame_buf_addr as i64);
+        idx += 1;
+        self.static_global_indices.insert("__exc_frames".to_string(), (idx, ValType::I32));
+        self.global_init_values.insert(idx, self.exc_frames_addr as i64);
+        idx += 1;
+        // w61a：stdout 缓冲长度与「异常文本直接输出」标志。
+        self.static_global_indices.insert("__out_len".to_string(), (idx, ValType::I32));
+        idx += 1;
+        self.static_global_indices.insert("__out_direct".to_string(), (idx, ValType::I32));
+    }
+
+    /// w61a：在数据区保留 size 字节（零初始化，不写入字符串表），返回起始地址。
+    fn reserve_data(&mut self, size: u32) -> u32 {
+        let addr = self.data_offset;
+        self.data_offset += (size + 7) & !7;
+        addr
+    }
+
+    /// w61a：栈帧显示用参数类型名（贴近 cjc `default.f(Int64)` 形态）。
+    fn frame_type_display(t: &Type) -> String {
+        match t {
+            Type::Int8 => "Int8".into(),
+            Type::Int16 => "Int16".into(),
+            Type::Int32 => "Int32".into(),
+            Type::Int64 => "Int64".into(),
+            Type::IntNative => "IntNative".into(),
+            Type::UInt8 => "UInt8".into(),
+            Type::UInt16 => "UInt16".into(),
+            Type::UInt32 => "UInt32".into(),
+            Type::UInt64 => "UInt64".into(),
+            Type::UIntNative => "UIntNative".into(),
+            Type::Float16 => "Float16".into(),
+            Type::Float32 => "Float32".into(),
+            Type::Float64 => "Float64".into(),
+            Type::Rune => "Rune".into(),
+            Type::Bool => "Bool".into(),
+            Type::Nothing => "Nothing".into(),
+            Type::Unit => "Unit".into(),
+            Type::String => "String".into(),
+            Type::Array(e) => format!("Array<{}>", Self::frame_type_display(e)),
+            Type::VArray(e, _) => format!("VArray<{}>", Self::frame_type_display(e)),
+            Type::Struct(n, args) => {
+                if args.is_empty() {
+                    n.clone()
+                } else {
+                    let inner: Vec<String> = args.iter().map(Self::frame_type_display).collect();
+                    format!("{}<{}>", n, inner.join(","))
+                }
+            }
+            Type::Tuple(ts) => {
+                let inner: Vec<String> = ts.iter().map(Self::frame_type_display).collect();
+                format!("({})", inner.join(","))
+            }
+            Type::Option(e) => format!("Option<{}>", Self::frame_type_display(e)),
+            Type::Map(k, v) => format!(
+                "HashMap<{},{}>",
+                Self::frame_type_display(k),
+                Self::frame_type_display(v)
+            ),
+            Type::Qualified(parts) => parts.join("."),
+            _ => "Any".into(),
+        }
     }
 
     /// 注册字符串到字符串池，返回内存地址（格式：[len:i32][bytes...]）
-    fn intern_string(&mut self, s: &str) -> u32 {
-        if let Some(&addr) = self.string_addresses.get(s) {
+    fn intern_string(&mut self, s: &str) -> u32 {        if let Some(&addr) = self.string_addresses.get(s) {
             return addr;
         }
         let addr = self.data_offset;
@@ -567,6 +694,13 @@ impl CHIRCodeGen {
                 CHIRStmt::Assign { value, .. } => self.collect_call_indirect_types_expr(value, types),
                 CHIRStmt::Expr(e) => self.collect_call_indirect_types_expr(e, types),
                 CHIRStmt::Return(Some(e)) => self.collect_call_indirect_types_expr(e, types),
+                // w60b：循环体中的 CallIndirect 也需预注册签名（sort(by:) 的
+                // 比较器在 while 体内调用；缺失会使 find_or_create 回退到 type 0）。
+                CHIRStmt::While { cond, body } => {
+                    self.collect_call_indirect_types_expr(cond, types);
+                    self.collect_call_indirect_types(body, types);
+                }
+                CHIRStmt::Loop { body } => self.collect_call_indirect_types(body, types),
                 _ => {}
             }
         }
@@ -643,6 +777,43 @@ impl CHIRCodeGen {
     pub fn generate(&mut self, program: &CHIRProgram) -> Vec<u8> {
         // ── 0. 预处理：收集字符串字面量，分配内存地址 ────────────────
         self.collect_strings_from_program(program);
+        // w59a：预置 checked 助手抛异常时使用的消息字符串，保证 emit_raise_exc
+        // 能在只读发射阶段取到地址（add/sub/mul 与数组越界）。
+        // w60a：追加类型名与数组越界消息片段（动态拼接）。
+        for m in [
+            "add", "sub", "mul", "div", "mod", "shift", "pow", "IndexOutOfBounds",
+            "OverflowException", "IndexOutOfBoundsException", "ArithmeticException",
+            "NegativeArraySizeException", "ConcurrentModificationException", "Exception",
+            "The length of the array is ", ", but the index is ", ".",
+        ] {
+            self.intern_string(m);
+        }
+        // w61a：保留多帧调用栈缓冲（数据区零初始化区，不进入字符串表），并预登记
+        // 每个函数的栈帧显示名（"default.f(Int64)"），供运行期压帧使用。
+        self.frame_buf_addr = self.reserve_data(FRAME_CAP * 8);
+        self.exc_frames_addr = self.reserve_data(FRAME_CAP * 8);
+        self.out_buf_addr = self.reserve_data(OUT_BUF_CAP);
+        for func in &program.functions {
+            let mut name = format!("default.{}(", func.name);
+            for (i, p) in func.params.iter().enumerate() {
+                if i > 0 {
+                    name.push(',');
+                }
+                name.push_str(&Self::frame_type_display(&p.ty));
+            }
+            name.push(')');
+            let addr = self.intern_string(&name);
+            self.frame_name_addrs.insert(func.name.clone(), addr);
+        }
+        // ConcurrentModificationException 在 cjc 中由 std 迭代器抛出，未捕获栈
+        // 含固定 std 内部帧；此处预置同款文本以字节级对齐 cjc 1.0.5。
+        for m in [
+            "\t at std.collection.ConcurrentModificationException::init()(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/collection/concurrent_modification_exception.cj:13)",
+            "\t at _CNac15ForwardIteratorIG_G0_E4nextHv.exception_outlined_func(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/collection/tree_map.cj:1020)",
+            "\t at std.collection.HashMapIterator<...>::next()(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/collection/hash_map.cj:1174)",
+        ] {
+            self.intern_string(m);
+        }
 
         // ── 0b. G1：WasmGC 类型表（仅 --gc；与 lowering 同序构建，索引一致）──
         // 必须先于 build_static_globals：static String 槽的 wasm 类型依赖 gc_types。
@@ -793,6 +964,10 @@ impl CHIRCodeGen {
             &[ValType::I32, ValType::I64],            // __hashset_remove (set, val)
             &[ValType::F64],                          // __f64_int_str (val) → i32
             &[ValType::I32, ValType::I32, ValType::I32], // __hashmap_keys (map, mode, esize) → i32
+            // w61a
+            &[],                                      // __exc_snapshot () → ()
+            &[ValType::I32, ValType::I32],            // __out_write (pptr, plen) → ()
+            &[],                                      // __out_flush () → ()
         ];
         for (i, name) in RT_NAMES.iter().enumerate() {
             let idx = IMPORT_COUNT + user_count + i as u32;
@@ -1017,14 +1192,14 @@ impl CHIRCodeGen {
         {
             let mut st: Vec<(&String, &(u32, ValType))> = self.static_global_indices.iter().collect();
             st.sort_by_key(|(_, (i, _))| *i);
-            for (_, (_, wt)) in st {
+            for (_, (gi, wt)) in st {
                 let init = match wt {
                     ValType::I64 => ConstExpr::i64_const(0),
                     ValType::F32 => ConstExpr::f32_const(0.0),
                     ValType::F64 => ConstExpr::f64_const(0.0),
                     // G8b：ref 槽（如 static String）初值为 ref.null。
                     ValType::Ref(rt) => ConstExpr::ref_null(rt.heap_type),
-                    _ => ConstExpr::i32_const(0),
+                    _ => ConstExpr::i32_const(*self.global_init_values.get(gi).unwrap_or(&0) as i32),
                 };
                 globals.global(
                     GlobalType { val_type: *wt, mutable: true, shared: false },
@@ -1553,8 +1728,34 @@ impl CHIRCodeGen {
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::I32], vec![ValType::I32]);
         functions.function(ty_i32i32i32_i32);
         rt_type_indices.push(ty_i32i32i32_i32);
-        // ── G8: --gc String → wasm array i8 运行时助手（顺序须与 RT_NAMES 一致）──
-        // 仅启用 GC 时注册；默认路径完全不引入。
+        // ── w59b: stderr 字符串打印（顺序须与 RT_NAMES 一致）──
+        // __rt_eprint_str / __rt_eprintln_str: (i32) → ()
+        functions.function(ty_i32_void);
+        rt_type_indices.push(ty_i32_void);
+        functions.function(ty_i32_void);
+        rt_type_indices.push(ty_i32_void);
+        // ── w59b: 哈希容器扩容（顺序须与 RT_NAMES 一致）──
+        // __hashmap_grow / __hashset_grow: (i32) → ()
+        functions.function(ty_i32_void);
+        rt_type_indices.push(ty_i32_void);
+        functions.function(ty_i32_void);
+        rt_type_indices.push(ty_i32_void);
+        // __hashmap_grow_str: (i32) → ()
+        functions.function(ty_i32_void);
+        rt_type_indices.push(ty_i32_void);
+        // w61a: __exc_snapshot: () → ()
+        functions.function(ty_void_void);
+        rt_type_indices.push(ty_void_void);
+        // w61a: __out_write: (i32, i32) → ()
+        let ty_i32i32_void2 = self.type_index(types);
+        types.ty().function(vec![ValType::I32, ValType::I32], vec![]);
+        functions.function(ty_i32i32_void2);
+        rt_type_indices.push(ty_i32i32_void2);
+        // w61a: __out_flush: () → ()
+        functions.function(ty_void_void);
+        rt_type_indices.push(ty_void_void);
+        // ── G8: --gc String → wasm array i8 运行时助手（追加在 RT_NAMES 之后；
+        // 顺序须与 lowering 镜像一致）。仅启用 GC 时注册；默认路径完全不引入。──
         if self.gc_types.gc_string() {
             let s: ValType = self.gc_types.string_val_ty();
             let pair = ValType::I32;
@@ -1670,7 +1871,7 @@ impl CHIRCodeGen {
         codes.function(&self.emit_hashset_contains());
         codes.function(&self.emit_hashset_size());
         // __pow_i64
-        codes.function(&Self::build_rt_pow_i64());
+        codes.function(&self.build_rt_pow_i64());
         // __pow_f64
         let exp_idx2 = self.func_indices[RT_MATH_EXP];
         let log_idx2 = self.func_indices[RT_MATH_LOG];
@@ -1679,30 +1880,30 @@ impl CHIRCodeGen {
         codes.function(&Self::build_rt_str_repeat(alloc_idx));
         // ── w31a: checked 模式助手（顺序须与 RT_NAMES 一致）──
         // 有符号：加/减/乘 i32
-        codes.function(&Self::build_checked_op(BinOp::Add, ValType::I32));
-        codes.function(&Self::build_checked_op(BinOp::Sub, ValType::I32));
-        codes.function(&Self::build_checked_op(BinOp::Mul, ValType::I32));
+        codes.function(&self.build_checked_op(BinOp::Add, ValType::I32));
+        codes.function(&self.build_checked_op(BinOp::Sub, ValType::I32));
+        codes.function(&self.build_checked_op(BinOp::Mul, ValType::I32));
         // 有符号：加/减/乘 i64
-        codes.function(&Self::build_checked_op(BinOp::Add, ValType::I64));
-        codes.function(&Self::build_checked_op(BinOp::Sub, ValType::I64));
-        codes.function(&Self::build_checked_op(BinOp::Mul, ValType::I64));
+        codes.function(&self.build_checked_op(BinOp::Add, ValType::I64));
+        codes.function(&self.build_checked_op(BinOp::Sub, ValType::I64));
+        codes.function(&self.build_checked_op(BinOp::Mul, ValType::I64));
         // 无符号：加/减/乘 i32
-        codes.function(&Self::build_checked_op_u(BinOp::Add, ValType::I32));
-        codes.function(&Self::build_checked_op_u(BinOp::Sub, ValType::I32));
-        codes.function(&Self::build_checked_op_u(BinOp::Mul, ValType::I32));
+        codes.function(&self.build_checked_op_u(BinOp::Add, ValType::I32));
+        codes.function(&self.build_checked_op_u(BinOp::Sub, ValType::I32));
+        codes.function(&self.build_checked_op_u(BinOp::Mul, ValType::I32));
         // 无符号：加/减/乘 i64
-        codes.function(&Self::build_checked_op_u(BinOp::Add, ValType::I64));
-        codes.function(&Self::build_checked_op_u(BinOp::Sub, ValType::I64));
-        codes.function(&Self::build_checked_op_u(BinOp::Mul, ValType::I64));
+        codes.function(&self.build_checked_op_u(BinOp::Add, ValType::I64));
+        codes.function(&self.build_checked_op_u(BinOp::Sub, ValType::I64));
+        codes.function(&self.build_checked_op_u(BinOp::Mul, ValType::I64));
         // 字符串相等
         codes.function(&Self::build_rt_str_eq());
         // 数组越界检查 + 读写
-        codes.function(&Self::build_checked_arr_get(ValType::I32));
-        codes.function(&Self::build_checked_arr_get(ValType::I64));
-        codes.function(&Self::build_checked_arr_get(ValType::F64));
-        codes.function(&Self::build_checked_arr_set(ValType::I32));
-        codes.function(&Self::build_checked_arr_set(ValType::I64));
-        codes.function(&Self::build_checked_arr_set(ValType::F64));
+        codes.function(&self.build_checked_arr_get(ValType::I32));
+        codes.function(&self.build_checked_arr_get(ValType::I64));
+        codes.function(&self.build_checked_arr_get(ValType::F64));
+        codes.function(&self.build_checked_arr_set(ValType::I32));
+        codes.function(&self.build_checked_arr_set(ValType::I64));
+        codes.function(&self.build_checked_arr_set(ValType::F64));
         // ── w52b: String API 余项（顺序须与 RT_NAMES 一致）──
         codes.function(&Self::build_rt_str_index_of_byte(alloc_idx));
         codes.function(&Self::build_rt_str_last_index_of(alloc_idx));
@@ -1731,7 +1932,9 @@ impl CHIRCodeGen {
         let str_hash_idx = self.func_indices[RT_STR_HASH];
         let str_eq_idx = self.func_indices[RT_CHK_STR_EQ];
         codes.function(&Self::build_rt_str_hash());
-        codes.function(&Self::build_rt_hashmap_put_str(str_hash_idx, str_eq_idx));
+        codes.function(&Self::build_rt_hashmap_put_str(
+            str_hash_idx, str_eq_idx, self.func_indices[RT_HASHMAP_GROW_STR],
+        ));
         codes.function(&Self::build_rt_hashmap_get_str(str_hash_idx, str_eq_idx, false));
         codes.function(&Self::build_rt_hashmap_get_str(str_hash_idx, str_eq_idx, true));
         // ── w56d: 容器方法余项（顺序须与 RT_NAMES 一致）──
@@ -1744,7 +1947,20 @@ impl CHIRCodeGen {
         codes.function(&Self::build_rt_f64_int_str(alloc_idx, i64_to_str_idx2));
         // ── w56d: HashMap keys()/values() 快照（顺序须与 RT_NAMES 一致）──
         codes.function(&Self::build_rt_hashmap_keys(alloc_idx));
-        // ── G8: --gc String → wasm array i8 运行时助手（顺序须与 RT_NAMES 一致）──
+        // ── w59b: stderr 字符串打印（顺序须与 RT_NAMES 一致）──
+        codes.function(&self.build_rt_print_str(false, 2)); // __rt_eprint_str
+        codes.function(&self.build_rt_print_str(true, 2));  // __rt_eprintln_str
+        // ── w59b: 哈希容器扩容（顺序须与 RT_NAMES 一致）──
+        codes.function(&Self::emit_hashcol_grow(self.func_indices[RT_ALLOC], 20, true, None));  // __hashmap_grow
+        codes.function(&Self::emit_hashcol_grow(self.func_indices[RT_ALLOC], 12, false, None)); // __hashset_grow
+        codes.function(&Self::emit_hashcol_grow(
+            self.func_indices[RT_ALLOC], 20, true, Some(self.func_indices[RT_STR_HASH]),
+        )); // __hashmap_grow_str
+        // ── w61a: 异常调用栈快照（顺序须与 RT_NAMES 一致）──
+        codes.function(&self.emit_exc_snapshot());
+        codes.function(&self.emit_out_write());
+        codes.function(&self.emit_out_flush());
+        // ── G8: --gc String → wasm array i8 运行时助手（追加在 RT_NAMES 之后）──
         self.emit_gc_string_helpers(codes);
     }
 
@@ -2214,7 +2430,10 @@ impl CHIRCodeGen {
             f.instruction(&I32Add);
         }
         f.instruction(&I32Store(Self::mem(4, 2)));
-        Self::emit_fd_write_call(1, &mut f);
+        // w61a 同步：stdout（fd==1）与线性打印助手一致经 __out_write 缓冲，
+        // 避免 GC 串直写与标量缓冲写交织导致输出乱序（与 --gc 合入前的直写
+        // 序列内容/顺序一致，且与默认模式逐字节对齐）。
+        self.emit_print_write(1, &mut f);
         f.instruction(&End);
         f
     }
@@ -2224,12 +2443,326 @@ impl CHIRCodeGen {
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
 
-    /// 有符号整数加/减/乘的溢出检查助手：溢出时执行 `unreachable`（trap），
-    /// 否则返回运算结果。
-    fn build_checked_op(op: BinOp, ty: ValType) -> wasm_encoder::Function {
+    /// w59a/w60a：在某处「已判定出错」的位置发射异常处理序列——
+    /// 构造异常对象（RTTI 类型 id @0、message 指针 @4），并写模块级
+    /// `__exc_val`/`__exc_name`/`__exc_msg`/`__exc_flag`，最后返回默认值。
+    /// w60a 起不再因 `__in_try == 0` 而 trap：未捕获异常统一由 main 收尾守卫
+    /// 打印 cjc 风格栈并以退出码 1 终止。
+    /// `type_name` 为异常类型名（如 OverflowException）；`oob` 为 true 时按数组
+    /// 越界动态拼接 cjc 同款消息「The length of the array is L, but the index is I.」
+    ///（msg 参数被忽略）。`exc_local` 为调用方预留的 i32 临时局部。
+    /// w61a：`__exc_snapshot()` —— 把活动帧缓冲 [0..__frame_depth) 复制到快照
+    /// 缓冲，并写 `__exc_depth`。每帧 8 字节：[name_ptr:i32][line:i32]。
+    fn emit_exc_snapshot(&self) -> wasm_encoder::Function {
         use wasm_encoder::Instruction::*;
-        // 参数 0、1；局部 2 = 结果
-        let mut f = wasm_encoder::Function::new(vec![(1, ty)]);
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let g = |n: &str| self.static_global_indices.get(n).map(|&(i, _)| i).unwrap_or(0);
+        let fd = g("__frame_depth");
+        let ed = g("__exc_depth");
+        let fb = g("__frame_buf");
+        let eb = g("__exc_frames");
+        // locals: 0 = i, 1 = d
+        let mut f = wasm_encoder::Function::new(vec![(2, ValType::I32)]);
+        // d = __frame_depth; __exc_depth = d
+        f.instruction(&GlobalGet(fd));
+        f.instruction(&LocalSet(1));
+        f.instruction(&LocalGet(1));
+        f.instruction(&GlobalSet(ed));
+        // i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(0));
+        f.instruction(&Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+        {
+            // if i >= d → break
+            f.instruction(&LocalGet(0));
+            f.instruction(&LocalGet(1));
+            f.instruction(&I32GeU);
+            f.instruction(&If(wasm_encoder::BlockType::Empty));
+            f.instruction(&Br(2));
+            f.instruction(&End);
+            // __exc_frames[i*8+0] = __frame_buf[i*8+0]  (name_ptr)
+            // addr = __exc_frames + i*8
+            f.instruction(&GlobalGet(eb));
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Const(8));
+            f.instruction(&I32Mul);
+            f.instruction(&I32Add);
+            // value = load(__frame_buf + i*8 + 0)
+            f.instruction(&GlobalGet(fb));
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Const(8));
+            f.instruction(&I32Mul);
+            f.instruction(&I32Add);
+            f.instruction(&I32Load(mem(0, 2)));
+            f.instruction(&I32Store(mem(0, 2)));
+            // addr = __exc_frames + i*8 (line 字段)
+            f.instruction(&GlobalGet(eb));
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Const(8));
+            f.instruction(&I32Mul);
+            f.instruction(&I32Add);
+            // value = load(__frame_buf + i*8 + 4)
+            f.instruction(&GlobalGet(fb));
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Const(8));
+            f.instruction(&I32Mul);
+            f.instruction(&I32Add);
+            f.instruction(&I32Load(mem(4, 2)));
+            f.instruction(&I32Store(mem(4, 2)));
+            // i++
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Add);
+            f.instruction(&LocalSet(0));
+            f.instruction(&Br(0));
+        }
+        f.instruction(&End); // loop
+        f.instruction(&End); // block
+        f.instruction(&End); // function
+        f
+    }
+
+    /// w61a：`__out_flush()` —— 把 stdout 缓冲写出到 fd 1 并清空长度。
+    fn emit_out_flush(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let olen = self.static_global_indices.get("__out_len").map(|&(i, _)| i).unwrap_or(0);
+        let base = self.out_buf_addr as i32;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&GlobalGet(olen));
+        f.instruction(&I32Const(0));
+        f.instruction(&I32GtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(IOVEC_OFFSET));
+        f.instruction(&I32Const(base));
+        f.instruction(&I32Store(mem(0, 2)));
+        f.instruction(&I32Const(IOVEC_OFFSET));
+        f.instruction(&GlobalGet(olen));
+        f.instruction(&I32Store(mem(4, 2)));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Const(IOVEC_OFFSET));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Const(NWRITTEN_OFFSET));
+        f.instruction(&Call(IDX_FD_WRITE));
+        f.instruction(&Drop);
+        f.instruction(&I32Const(0));
+        f.instruction(&GlobalSet(olen));
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// w61a：`__out_write(pptr, plen)` —— pptr/plen 指向 IOVEC [buf,len]。
+    /// 直出模式（__out_direct!=0，用于未捕获异常文本）立即写 fd 1；否则追加到
+    /// stdout 缓冲，满则先 flush。
+    fn emit_out_write(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let g = |n: &str| self.static_global_indices.get(n).map(|&(i, _)| i).unwrap_or(0);
+        let direct = g("__out_direct");
+        let olen = g("__out_len");
+        let flush_idx = self.func_indices.get(RT_OUT_FLUSH).copied().unwrap_or(0);
+        let base = self.out_buf_addr as i32;
+        // params 0=pptr,1=plen; locals 2=src,3=len,4=cur
+        let mut f = wasm_encoder::Function::new(vec![(3, ValType::I32)]);
+        // src/len
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalSet(3));
+        // if __out_direct != 0 → 直写并返回
+        f.instruction(&GlobalGet(direct));
+        f.instruction(&If(BlockType::Empty));
+        {
+            f.instruction(&I32Const(IOVEC_OFFSET));
+            f.instruction(&LocalGet(2));
+            f.instruction(&I32Store(mem(0, 2)));
+            f.instruction(&I32Const(IOVEC_OFFSET));
+            f.instruction(&LocalGet(3));
+            f.instruction(&I32Store(mem(4, 2)));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Const(IOVEC_OFFSET));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Const(NWRITTEN_OFFSET));
+            f.instruction(&Call(IDX_FD_WRITE));
+            f.instruction(&Drop);
+            f.instruction(&Return);
+        }
+        f.instruction(&End);
+        // len == 0 → 返回
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // cur = __out_len
+        f.instruction(&GlobalGet(olen));
+        f.instruction(&LocalSet(4));
+        // 若 cur + len > CAP → flush, cur = 0
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(OUT_BUF_CAP as i32));
+        f.instruction(&I32GtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Call(flush_idx));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(4));
+        f.instruction(&End);
+        // 若 len > CAP（flush 后仍装不下）→ 直写
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(OUT_BUF_CAP as i32));
+        f.instruction(&I32GtU);
+        f.instruction(&If(BlockType::Empty));
+        {
+            f.instruction(&I32Const(IOVEC_OFFSET));
+            f.instruction(&LocalGet(2));
+            f.instruction(&I32Store(mem(0, 2)));
+            f.instruction(&I32Const(IOVEC_OFFSET));
+            f.instruction(&LocalGet(3));
+            f.instruction(&I32Store(mem(4, 2)));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Const(IOVEC_OFFSET));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Const(NWRITTEN_OFFSET));
+            f.instruction(&Call(IDX_FD_WRITE));
+            f.instruction(&Drop);
+            f.instruction(&Return);
+        }
+        f.instruction(&End);
+        // memory.copy(dst = base + cur, src, len)
+        f.instruction(&I32Const(base));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&MemoryCopy { src_mem: 0, dst_mem: 0 });
+        // __out_len = cur + len
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Add);
+        f.instruction(&GlobalSet(olen));
+        f.instruction(&End);
+        f
+    }
+
+    fn emit_raise_exc(
+        &self,
+        f: &mut wasm_encoder::Function,
+        exc_local: u32,
+        msg: &str,
+        type_name: &str,
+        ret: Option<ValType>,
+        oob: bool,
+    ) {
+        use wasm_encoder::Instruction::*;
+        let exc_flag = self.static_global_indices.get("__exc_flag").map(|&(i, _)| i).unwrap_or(2);
+        let exc_val = self.static_global_indices.get("__exc_val").map(|&(i, _)| i).unwrap_or(3);
+        let exc_name = self.static_global_indices.get("__exc_name").map(|&(i, _)| i).unwrap_or(5);
+        let exc_msg = self.static_global_indices.get("__exc_msg").map(|&(i, _)| i).unwrap_or(7);
+        let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
+        // w61a：按异常种类取合成子类的独立 type-id（catch 类型匹配依赖它）；
+        // 未注册时退回基类 Exception。
+        let tid = self
+            .class_type_ids
+            .get(type_name)
+            .or_else(|| self.class_type_ids.get("Exception"))
+            .copied()
+            .unwrap_or(0) as i32;
+        let msg_addr = self.string_addresses.get(msg).copied().unwrap_or(0) as i32;
+        let name_addr = self.string_addresses.get(type_name).copied().unwrap_or(0) as i32;
+        // p = __alloc(8)
+        // w61a：若已有待处理异常（首个异常尚未被捕获/处理），不再覆盖其状态——
+        // cjc 在首个异常处立即展开调用栈，后续语句不会执行；此处以「保持首个
+        // 异常」模拟该语义（避免后续 raise 覆盖栈行号/名称/消息）。
+        f.instruction(&GlobalGet(exc_flag));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(8));
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(exc_local));
+        // mem[p+0] = type_id（RTTI 头，供 catch 类型匹配读取）
+        f.instruction(&LocalGet(exc_local));
+        f.instruction(&I32Const(tid));
+        f.instruction(&I32Store(MemArg { offset: 0, align: 2, memory_index: 0 }));
+        // mem[p+4] = message 指针
+        f.instruction(&LocalGet(exc_local));
+        if oob {
+            // 动态拼接：concat(concat(concat(prefix, str(len)), mid), str(index)) + "."
+            // 助手局部约定：local0 = 数组指针，local1 = 下标。
+            let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
+            let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
+            let prefix = self.string_addresses.get("The length of the array is ").copied().unwrap_or(0) as i32;
+            let mid = self.string_addresses.get(", but the index is ").copied().unwrap_or(0) as i32;
+            let dot = self.string_addresses.get(".").copied().unwrap_or(0) as i32;
+            // prefix
+            f.instruction(&I32Const(prefix));
+            // str(len)
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+            f.instruction(&I64ExtendI32U);
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            // mid
+            f.instruction(&I32Const(mid));
+            f.instruction(&Call(concat));
+            // str(index)
+            f.instruction(&LocalGet(1));
+            f.instruction(&I64ExtendI32U);
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            // "."
+            f.instruction(&I32Const(dot));
+            f.instruction(&Call(concat));
+        } else {
+            f.instruction(&I32Const(msg_addr));
+        }
+        f.instruction(&I32Store(MemArg { offset: 4, align: 2, memory_index: 0 }));
+        // __exc_val = p
+        f.instruction(&LocalGet(exc_local));
+        f.instruction(&GlobalSet(exc_val));
+        // __exc_name = 类型名字面量地址
+        f.instruction(&I32Const(name_addr));
+        f.instruction(&GlobalSet(exc_name));
+        // __exc_msg = mem[p+4]（静态或动态消息指针）
+        f.instruction(&LocalGet(exc_local));
+        f.instruction(&I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
+        f.instruction(&GlobalSet(exc_msg));
+        // __exc_flag = 1
+        f.instruction(&I32Const(1));
+        f.instruction(&GlobalSet(exc_flag));
+        // w60a：快照抛出时刻的源码行（__exc_line 当前值 → __exc_frame_line）。
+        let exc_line = self.static_global_indices.get("__exc_line").map(|&(i, _)| i).unwrap_or(5);
+        let frame_line = self.static_global_indices.get("__exc_frame_line").map(|&(i, _)| i).unwrap_or(8);
+        f.instruction(&GlobalGet(exc_line));
+        f.instruction(&GlobalSet(frame_line));
+        // w61a：快照活动调用栈（含当前辅助函数所属的用户帧）。
+        let snap_idx = self.func_indices.get(RT_EXC_SNAPSHOT).copied().unwrap_or(0);
+        f.instruction(&Call(snap_idx));
+        // 非 ConcurrentModification 异常：清除 std 帧标志。
+        let stdg = self.static_global_indices.get("__exc_std_frames").map(|&(i, _)| i).unwrap_or(0);
+        f.instruction(&I32Const(0));
+        f.instruction(&GlobalSet(stdg));
+        f.instruction(&End); // w61a: __exc_flag==0 守卫结束
+        // 返回默认值（零值 / 无返回值）
+        match ret {
+            Some(ValType::I64) => { f.instruction(&I64Const(0)); f.instruction(&Return); }
+            Some(ValType::F64) => { f.instruction(&F64Const(0.0)); f.instruction(&Return); }
+            Some(_) => { f.instruction(&I32Const(0)); f.instruction(&Return); }
+            None => { f.instruction(&Return); }
+        }
+    }
+
+    /// 有符号整数加/减/乘的溢出检查助手：溢出且在 try 体内时抛可捕获异常，
+    /// 否则（未在 try 内）执行 `unreachable`（trap），否则返回运算结果。
+    fn build_checked_op(&self, op: BinOp, ty: ValType) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        // 参数 0、1；局部 2 = 结果；局部 3 = 异常对象临时指针
+        let mut f = wasm_encoder::Function::new(vec![(1, ty), (1, ValType::I32)]);
+        let msg = match op { BinOp::Add => "add", BinOp::Sub => "sub", _ => "mul" };
         let (add, sub, mul, xor, and, lt_s, div_s, ne) = match ty {
             ValType::I32 => (
                 Instruction::I32Add, Instruction::I32Sub, Instruction::I32Mul,
@@ -2264,7 +2797,7 @@ impl CHIRCodeGen {
                 f.instruction(&zero());
                 f.instruction(&lt_s);
                 f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                f.instruction(&Instruction::Unreachable);
+                self.emit_raise_exc(&mut f, 3, msg, "OverflowException", Some(ty), false);
                 f.instruction(&Instruction::End);
             }
             BinOp::Sub => {
@@ -2279,7 +2812,7 @@ impl CHIRCodeGen {
                 f.instruction(&zero());
                 f.instruction(&lt_s);
                 f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                f.instruction(&Instruction::Unreachable);
+                self.emit_raise_exc(&mut f, 3, msg, "OverflowException", Some(ty), false);
                 f.instruction(&Instruction::End);
             }
             _ => {
@@ -2294,7 +2827,7 @@ impl CHIRCodeGen {
                 f.instruction(&LocalGet(1));
                 f.instruction(&ne);
                 f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                f.instruction(&Instruction::Unreachable);
+                self.emit_raise_exc(&mut f, 3, msg, "OverflowException", Some(ty), false);
                 f.instruction(&Instruction::End);
                 f.instruction(&Instruction::End);
             }
@@ -2304,10 +2837,12 @@ impl CHIRCodeGen {
         f
     }
 
-    /// 无符号整数加/减/乘的溢出检查助手。
-    fn build_checked_op_u(op: BinOp, ty: ValType) -> wasm_encoder::Function {
+    /// 无符号整数加/减/乘的溢出检查助手（w59a：溢出且在 try 体内时抛可捕获异常）。
+    fn build_checked_op_u(&self, op: BinOp, ty: ValType) -> wasm_encoder::Function {
         use wasm_encoder::Instruction::*;
-        let mut f = wasm_encoder::Function::new(vec![(1, ty)]);
+        // 参数 0、1；局部 2 = 结果；局部 3 = 异常对象临时指针
+        let mut f = wasm_encoder::Function::new(vec![(1, ty), (1, ValType::I32)]);
+        let msg = match op { BinOp::Add => "add", BinOp::Sub => "sub", _ => "mul" };
         let (add, sub, mul, lt_u, div_u, eq, ne, ge_u) = match ty {
             ValType::I32 => (
                 Instruction::I32Add, Instruction::I32Sub, Instruction::I32Mul,
@@ -2335,7 +2870,7 @@ impl CHIRCodeGen {
                 f.instruction(&LocalGet(0));
                 f.instruction(&lt_u);
                 f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                f.instruction(&Instruction::Unreachable);
+                self.emit_raise_exc(&mut f, 3, msg, "OverflowException", Some(ty), false);
                 f.instruction(&Instruction::End);
             }
             BinOp::Sub => {
@@ -2344,7 +2879,7 @@ impl CHIRCodeGen {
                 f.instruction(&LocalGet(1));
                 f.instruction(&lt_u);
                 f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                f.instruction(&Instruction::Unreachable);
+                self.emit_raise_exc(&mut f, 3, msg, "OverflowException", Some(ty), false);
                 f.instruction(&Instruction::End);
             }
             _ => {
@@ -2359,7 +2894,7 @@ impl CHIRCodeGen {
                 f.instruction(&LocalGet(1));
                 f.instruction(&ne);
                 f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-                f.instruction(&Instruction::Unreachable);
+                self.emit_raise_exc(&mut f, 3, msg, "OverflowException", Some(ty), false);
                 f.instruction(&Instruction::End);
                 f.instruction(&Instruction::End);
             }
@@ -2428,12 +2963,13 @@ impl CHIRCodeGen {
         f
     }
 
-    /// 数组读的越界检查 + 取值助手。
-    fn build_checked_arr_get(ty: ValType) -> wasm_encoder::Function {
+    /// 数组读的越界检查 + 取值助手（w59a：越界且在 try 体内时抛可捕获异常）。
+    fn build_checked_arr_get(&self, ty: ValType) -> wasm_encoder::Function {
         use wasm_encoder::Instruction::*;
         let size: i32 = match ty { ValType::I64 | ValType::F64 => 8, _ => 4 };
-        let mut f = wasm_encoder::Function::new(vec![]);
-        Self::emit_arr_bounds_check(&mut f);
+        // 局部 2 = 异常对象临时指针
+        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32)]);
+        self.emit_arr_bounds_check_raise(&mut f, 2, Some(ty));
         f.instruction(&LocalGet(0));
         f.instruction(&I32Const(4));
         f.instruction(&I32Add);
@@ -2450,12 +2986,13 @@ impl CHIRCodeGen {
         f
     }
 
-    /// 数组写的越界检查 + 存值助手。
-    fn build_checked_arr_set(ty: ValType) -> wasm_encoder::Function {
+    /// 数组写的越界检查 + 存值助手（w59a：越界且在 try 体内时抛可捕获异常）。
+    fn build_checked_arr_set(&self, ty: ValType) -> wasm_encoder::Function {
         use wasm_encoder::Instruction::*;
         let size: i32 = match ty { ValType::I64 | ValType::F64 => 8, _ => 4 };
-        let mut f = wasm_encoder::Function::new(vec![]);
-        Self::emit_arr_bounds_check(&mut f);
+        // 参数 0,1,2；局部 3 = 异常对象临时指针
+        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32)]);
+        self.emit_arr_bounds_check_raise(&mut f, 3, None);
         f.instruction(&LocalGet(0));
         f.instruction(&I32Const(4));
         f.instruction(&I32Add);
@@ -2473,15 +3010,16 @@ impl CHIRCodeGen {
         f
     }
 
-    /// 数组边界检查：index >=u len(ptr) → unreachable。
-    fn emit_arr_bounds_check(f: &mut wasm_encoder::Function) {
+    /// 数组边界检查：index >=u len(ptr) → trap 或（try 体内）抛可捕获异常。
+    /// `exc_local` 为预留的 i32 临时局部；`ret` 为助手返回类型（写助手为 None）。
+    fn emit_arr_bounds_check_raise(&self, f: &mut wasm_encoder::Function, exc_local: u32, ret: Option<ValType>) {
         use wasm_encoder::Instruction::*;
         f.instruction(&LocalGet(1)); // index
         f.instruction(&LocalGet(0)); // ptr
         f.instruction(&I32Load(MemArg { offset: 0, align: 2, memory_index: 0 })); // len
         f.instruction(&I32GeU); // index >=u len
         f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-        f.instruction(&Instruction::Unreachable);
+        self.emit_raise_exc(f, exc_local, "", "IndexOutOfBoundsException", ret, true);
         f.instruction(&Instruction::End);
     }
 
@@ -2491,6 +3029,34 @@ impl CHIRCodeGen {
     }
 
     /// 生成 fd_write 调用（iovec 已设置好，直接调用）
+    /// w61a：stdout（fd==1）经缓冲写入助手输出，stderr 保持直写（对齐 cjc 的
+    /// 重定向输出缓冲语义）。调用方须已填好 IOVEC_OFFSET 处的 [buf,len]。
+    fn emit_print_write(&self, fd: i32, f: &mut wasm_encoder::Function) {
+        if fd == 1 {
+            if let Some(&ow) = self.func_indices.get(RT_OUT_WRITE) {
+                f.instruction(&Instruction::I32Const(IOVEC_OFFSET));
+                f.instruction(&Instruction::I32Const(IOVEC_OFFSET + 4));
+                f.instruction(&Instruction::Call(ow));
+                return;
+            }
+        }
+        Self::emit_fd_write_call(fd, f);
+    }
+
+    /// w61a：换行输出（stdout 走缓冲）。
+    fn emit_print_newline(&self, fd: i32, f: &mut wasm_encoder::Function) {
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Const(10));
+        f.instruction(&Instruction::I32Store8(Self::mem(0, 0)));
+        f.instruction(&Instruction::I32Const(IOVEC_OFFSET));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Store(Self::mem(0, 2)));
+        f.instruction(&Instruction::I32Const(IOVEC_OFFSET));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Store(Self::mem(4, 2)));
+        self.emit_print_write(fd, f);
+    }
+
     fn emit_fd_write_call(fd: i32, f: &mut wasm_encoder::Function) {
         f.instruction(&Instruction::I32Const(fd));
         f.instruction(&Instruction::I32Const(IOVEC_OFFSET));
@@ -2621,7 +3187,7 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::I32Sub);
         f.instruction(&Instruction::I32Store(Self::mem(4, 2)));
-        Self::emit_fd_write_call(fd, &mut f);
+        self.emit_print_write(fd, &mut f);
 
         f.instruction(&Instruction::End);
         f
@@ -2650,10 +3216,10 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::I32Store(Self::mem(4, 2)));
 
-        Self::emit_fd_write_call(fd, &mut f);
+        self.emit_print_write(fd, &mut f);
 
         if newline {
-            Self::emit_newline(fd, &mut f);
+            self.emit_print_newline(fd, &mut f);
         }
 
         f.instruction(&Instruction::End);
@@ -2684,7 +3250,7 @@ impl CHIRCodeGen {
             f.instruction(&Instruction::I32Const(IOVEC_OFFSET));
             f.instruction(&Instruction::I32Const(len));
             f.instruction(&Instruction::I32Store(Self::mem(4, 2)));
-            Self::emit_fd_write_call(fd, &mut f);
+            self.emit_print_write(fd, &mut f);
         }
         f.instruction(&Instruction::Else);
         {
@@ -2707,7 +3273,7 @@ impl CHIRCodeGen {
             f.instruction(&Instruction::I32Const(IOVEC_OFFSET));
             f.instruction(&Instruction::I32Const(len));
             f.instruction(&Instruction::I32Store(Self::mem(4, 2)));
-            Self::emit_fd_write_call(fd, &mut f);
+            self.emit_print_write(fd, &mut f);
         }
         f.instruction(&Instruction::End);
         f.instruction(&Instruction::End);
@@ -2717,7 +3283,7 @@ impl CHIRCodeGen {
     /// 生成 __rt_println_empty() 函数体：仅输出换行符
     fn build_rt_println_empty(&self, fd: i32) -> wasm_encoder::Function {
         let mut f = wasm_encoder::Function::new(vec![]);
-        Self::emit_newline(fd, &mut f);
+        self.emit_print_newline(fd, &mut f);
         f.instruction(&Instruction::End);
         f
     }
@@ -3014,10 +3580,12 @@ impl CHIRCodeGen {
     }
 
     /// __pow_i64(base: i64, exp: i64) -> i64
-    /// Integer exponentiation: base ** exp (returns 0 for negative exp)
-    fn build_rt_pow_i64() -> wasm_encoder::Function {
-        // locals: 0=base, 1=exp, 2=result
-        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I64)]);
+    /// Integer exponentiation: base ** exp (returns 0 for negative exp)。
+    /// w59a：checked 模式下逐次乘法做有符号溢出检查，溢出且在 try 体内时抛
+    /// 可捕获异常（ArithmeticException，message "pow"），否则保持原 wrap 语义。
+    fn build_rt_pow_i64(&self) -> wasm_encoder::Function {
+        // locals: 0=base, 1=exp, 2=result, 3=excptr(i32), 4=tmp(i64)
+        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I64), (1, ValType::I32), (1, ValType::I64)]);
         // exp < 0 -> return 0
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::I64Const(0));
@@ -3038,10 +3606,35 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
+        // tmp = result * base
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I64Mul);
+        f.instruction(&Instruction::LocalSet(4));
+        if self.checked {
+            // 溢出 iff base != 0 && base != -1 && tmp / base != result
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I64Const(0));
+            f.instruction(&Instruction::I64Ne);
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I64Const(-1));
+            f.instruction(&Instruction::I64Ne);
+            f.instruction(&Instruction::I32And);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::I64DivS);
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I64Ne);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            self.emit_raise_exc(&mut f, 3, "pow", "ArithmeticException", Some(ValType::I64), false);
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+        }
+        // result = tmp
+        f.instruction(&Instruction::LocalGet(4));
         f.instruction(&Instruction::LocalSet(2));
+        // exp--
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::I64Const(1));
         f.instruction(&Instruction::I64Sub);
@@ -6379,11 +6972,141 @@ impl CHIRCodeGen {
         f
     }
 
+    /// w59b：哈希容器扩容助手。桶布局：
+    /// - HashMap（stride=20, has_value=true）：[state:i32@0][key:i64@4][value:i64@12]
+    /// - HashSet（stride=12, has_value=false）：[state:i32@0][key:i64@4]
+    /// 容器头：[size@0][capacity@4][buckets@8]。
+    ///
+    /// 当 `size*4 >= capacity*3`（负载因子 ≥ 0.75）时：新桶数 = 2*capacity，
+    /// 分配并清零新桶数组，遍历旧桶把全部有效项按 home 重新线性探测落位，
+    /// 最后写回 capacity 与 buckets 指针。get/contains/remove 直接读头字段，
+    /// 无需改动。
+    fn emit_hashcol_grow(
+        alloc_idx: u32,
+        stride: u32,
+        has_value: bool,
+        str_hash: Option<u32>,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = move |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // local 0 = map ptr；locals 1..9 = i32；local 10 = i64 key；local 11 = i64 hash
+        let mut f = wasm_encoder::Function::new(vec![
+            (9, ValType::I32),
+            (2, ValType::I64),
+        ]);
+        fn emit(f: &mut wasm_encoder::Function, xs: &[wasm_encoder::Instruction]) {
+            for x in xs {
+                f.instruction(x);
+            }
+        }
+        let sz = stride as i32;
+        // l1 = cap, l2 = size
+        emit(&mut f, &[
+            LocalGet(0), I32Load(mem(4, 2)), LocalSet(1),
+            LocalGet(0), I32Load(mem(0, 2)), LocalSet(2),
+        ]);
+        // if size*4 < cap*3 → return
+        emit(&mut f, &[
+            LocalGet(2), I32Const(4), I32Mul,
+            LocalGet(1), I32Const(3), I32Mul,
+            I32LtU,
+            If(wasm_encoder::BlockType::Empty), Return, End,
+        ]);
+        // l3 = old_buckets; l4 = new_cap = cap*2; l5 = alloc(new_cap*stride)
+        emit(&mut f, &[
+            LocalGet(0), I32Load(mem(8, 2)), LocalSet(3),
+            LocalGet(1), I32Const(2), I32Mul, LocalSet(4),
+            LocalGet(4), I32Const(sz), I32Mul, Call(alloc_idx), LocalSet(5),
+        ]);
+        // 清零新桶数组：l6 从 0 到 new_cap*stride
+        emit(&mut f, &[
+            I32Const(0), LocalSet(6),
+            Block(wasm_encoder::BlockType::Empty),
+            Loop(wasm_encoder::BlockType::Empty),
+            LocalGet(6), LocalGet(4), I32Const(sz), I32Mul, I32GeU, BrIf(1),
+            LocalGet(5), LocalGet(6), I32Add, I32Const(0), I32Store8(mem(0, 0)),
+            LocalGet(6), I32Const(1), I32Add, LocalSet(6),
+            Br(0),
+            End,
+            End,
+        ]);
+        // 重插循环：l6 = i over old buckets
+        emit(&mut f, &[
+            I32Const(0), LocalSet(6),
+            Block(wasm_encoder::BlockType::Empty), // B_out
+            Loop(wasm_encoder::BlockType::Empty),  // L_out
+            LocalGet(6), LocalGet(1), I32GeU, BrIf(1),
+            // l7 = old_buckets + i*stride
+            LocalGet(3), LocalGet(6), I32Const(sz), I32Mul, I32Add, LocalSet(7),
+            // if state(entry) != 0
+            LocalGet(7), I32Load(mem(0, 2)), I32Const(1), I32Eq,
+            If(wasm_encoder::BlockType::Empty),
+            // l10 = key = i64load(entry+4)
+            LocalGet(7), I64Load(mem(4, 3)), LocalSet(10),
+        ]);
+        // l11 = 混合哈希：i64 键直接 `key ^ (key>>32)`；String 键先 __str_hash 再混合。
+        if let Some(h) = str_hash {
+            emit(&mut f, &[
+                LocalGet(10), I32WrapI64, Call(h), LocalSet(11),
+                LocalGet(11), LocalGet(11), I64Const(32), I64ShrU, I64Xor, LocalSet(11),
+            ]);
+        } else {
+            emit(&mut f, &[
+                LocalGet(10), LocalGet(10), I64Const(32), I64ShrU, I64Xor, LocalSet(11),
+            ]);
+        }
+        // l8 = (hash & 0x7fffffff) % new_cap；开启探测插入 Block B_in { Loop L_in }
+        emit(&mut f, &[
+            LocalGet(11), I32WrapI64, I32Const(0x7fffffff), I32And,
+            LocalGet(4), I32RemU, LocalSet(8),
+            // 探测插入：Block B_in { Loop L_in { ... } }
+            Block(wasm_encoder::BlockType::Empty), // B_in
+            Loop(wasm_encoder::BlockType::Empty),  // L_in
+            // l9 = new_buckets + idx*stride
+            LocalGet(5), LocalGet(8), I32Const(sz), I32Mul, I32Add, LocalSet(9),
+            // if state(np)==0 { 写入; br 2 }  (frames: If_np=0, L_in=1, B_in=2)
+            LocalGet(9), I32Load(mem(0, 2)), I32Eqz,
+            If(wasm_encoder::BlockType::Empty),
+        ]);
+        // 写入 state=1, key, 可选 value
+        emit(&mut f, &[
+            LocalGet(9), I32Const(1), I32Store(mem(0, 2)),
+            LocalGet(9), LocalGet(10), I64Store(mem(4, 3)),
+        ]);
+        if has_value {
+            emit(&mut f, &[
+                LocalGet(9), LocalGet(7), I64Load(mem(12, 3)), I64Store(mem(12, 3)),
+            ]);
+        }
+        emit(&mut f, &[
+            Br(2),
+            End, // If_np
+            // idx = (idx+1) % new_cap
+            LocalGet(8), I32Const(1), I32Add, LocalGet(4), I32RemU, LocalSet(8),
+            Br(0),
+            End, // L_in
+            End, // B_in
+            End, // If_entry
+            // i++
+            LocalGet(6), I32Const(1), I32Add, LocalSet(6),
+            Br(0),
+            End, // L_out
+            End, // B_out
+            // 写回头字段：capacity = new_cap, buckets = new_buckets
+            LocalGet(0), LocalGet(4), I32Store(mem(4, 2)),
+            LocalGet(0), LocalGet(5), I32Store(mem(8, 2)),
+        ]);
+        // 函数体结束 END（wasm_encoder 不会自动补函数末尾的 End）。
+        f.instruction(&Instruction::End);
+        f
+    }
+
     fn emit_hashmap_new(&self) -> wasm_encoder::Function {
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let alloc_idx = self.func_indices[RT_ALLOC];
         let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32), (1, ValType::I32)]);
-        f.instruction(&Instruction::I32Const(12));
+        // w61a：头部扩展为 16 字节（0=size, 4=capacity, 8=buckets, 12=modCount）。
+        f.instruction(&Instruction::I32Const(16));
         f.instruction(&Instruction::Call(alloc_idx));
         f.instruction(&Instruction::LocalSet(0));
         f.instruction(&Instruction::I32Const(320));
@@ -6423,6 +7146,10 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::I32Store(mem(8, 2)));
+        // w61a：modCount = 0
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Store(mem(12, 2)));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::End);
         f
@@ -6434,6 +7161,16 @@ impl CHIRCodeGen {
             (1, ValType::I32), (1, ValType::I32), (1, ValType::I32),
             (1, ValType::I32), (1, ValType::I32), (1, ValType::I32),
         ]);
+        // w59b：插入前按需扩容（负载因子 ≥ 0.75 时桶数翻倍 + rehash）。
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Call(self.func_indices[RT_HASHMAP_GROW]));
+        // w61a：modCount++（供迭代期间并发修改检测）。
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Load(mem(12, 2)));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I32Store(mem(12, 2)));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Load(mem(4, 2)));
         f.instruction(&Instruction::LocalSet(3));
@@ -6724,6 +7461,9 @@ impl CHIRCodeGen {
                     LocalGet(6), I32Const(0), I32Store(mem(0, 2)),
                     LocalGet(0), LocalGet(0), I32Load(mem(0, 2)),
                     I32Const(1), I32Sub, I32Store(mem(0, 2)),
+                    // w61a：modCount++
+                    LocalGet(0), LocalGet(0), I32Load(mem(12, 2)),
+                    I32Const(1), I32Add, I32Store(mem(12, 2)),
                     // k = (idx+1) % cap
                     LocalGet(4), I32Const(1), I32Add, LocalGet(2), I32RemU, LocalSet(7),
                 ]);
@@ -6809,7 +7549,8 @@ impl CHIRCodeGen {
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let alloc_idx = self.func_indices[RT_ALLOC];
         let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32), (1, ValType::I32)]);
-        f.instruction(&Instruction::I32Const(12));
+        // w61a：头部扩展为 16 字节（0=size, 4=capacity, 8=entries, 12=modCount）。
+        f.instruction(&Instruction::I32Const(16));
         f.instruction(&Instruction::Call(alloc_idx));
         f.instruction(&Instruction::LocalSet(0));
         f.instruction(&Instruction::I32Const(192));
@@ -6849,6 +7590,10 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::I32Store(mem(8, 2)));
+        // w61a：modCount = 0
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Store(mem(12, 2)));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::End);
         f
@@ -6860,6 +7605,16 @@ impl CHIRCodeGen {
             (1, ValType::I32), (1, ValType::I32), (1, ValType::I32),
             (1, ValType::I32), (1, ValType::I32), (1, ValType::I32),
         ]);
+        // w59b：插入前按需扩容（负载因子 ≥ 0.75 时桶数翻倍 + rehash）。
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Call(self.func_indices[RT_HASHSET_GROW]));
+        // w61a：modCount++（供迭代期间并发修改检测）。
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Load(mem(12, 2)));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I32Store(mem(12, 2)));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Load(mem(4, 2)));
         f.instruction(&Instruction::LocalSet(2));
@@ -7595,6 +8350,9 @@ impl CHIRCodeGen {
                     LocalGet(6), I32Const(0), I32Store(mem(0, 2)),
                     LocalGet(0), LocalGet(0), I32Load(mem(0, 2)),
                     I32Const(1), I32Sub, I32Store(mem(0, 2)),
+                    // w61a：modCount++
+                    LocalGet(0), LocalGet(0), I32Load(mem(12, 2)),
+                    I32Const(1), I32Add, I32Store(mem(12, 2)),
                     LocalGet(4), I32Const(1), I32Add, LocalGet(2), I32RemU, LocalSet(7),
                 ]);
                 emit(&mut f, &[Block(wasm_encoder::BlockType::Empty)]); // SHIFT_OUT
@@ -7715,11 +8473,25 @@ impl CHIRCodeGen {
     }
 
     /// __hashmap_put_str(map: i32, key: i32, val: i64): 按字符串内容哈希插入/更新。
-    fn build_rt_hashmap_put_str(str_hash_idx: u32, str_eq_idx: u32) -> wasm_encoder::Function {
+    fn build_rt_hashmap_put_str(
+        str_hash_idx: u32,
+        str_eq_idx: u32,
+        grow_idx: u32,
+    ) -> wasm_encoder::Function {
         use wasm_encoder::Instruction::*;
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         // params 0=map,1=key,2=val; locals 3=cap,4=buckets,5=hash,6=idx,7=addr (i32); 8=h(i64)
         let mut f = wasm_encoder::Function::new(vec![(5, ValType::I32), (1, ValType::I64)]);
+        // w59b：插入前按需扩容（负载因子 ≥ 0.75 时桶数翻倍并按内容哈希 rehash）。
+        f.instruction(&LocalGet(0));
+        f.instruction(&Call(grow_idx));
+        // w61a：modCount++（供迭代期间并发修改检测）。
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(12, 2)));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&I32Store(mem(12, 2)));
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(4, 2)));
         f.instruction(&LocalSet(3)); // cap
@@ -7968,6 +8740,11 @@ impl CHIRCodeGen {
         let locals_for_encoder = run_length_encode_locals(&locals_map, param_count);
         let mut wasm_func = wasm_encoder::Function::new(locals_for_encoder);
 
+        // w61a：函数序言压入调用栈帧（[name_ptr][caller_line]），用于未捕获
+        // 异常的多帧栈。__exc_line 此刻仍是调用方写入的调用点行号。
+        self.current_is_main.set(func.name == "main");
+        self.emit_frame_push(func, &mut wasm_func);
+
         // init 函数 prologue：分配对象，设 this local
         if let Some(class_name) = Self::extract_init_class_name(&func.name) {
             // this local = param_count (第一个非参数 local，由 lowering 分配)
@@ -8034,6 +8811,7 @@ impl CHIRCodeGen {
             self.emit_block_void(&func.body, &mut wasm_func);
             let this_local = param_count;
             wasm_func.instruction(&Instruction::LocalGet(this_local));
+            self.emit_frame_pop(&mut wasm_func);
             wasm_func.instruction(&Instruction::Return);
         } else if has_result {
             self.emit_block_with_ty(&func.body, func.return_wasm_ty, &mut wasm_func);
@@ -8046,10 +8824,74 @@ impl CHIRCodeGen {
         // 结果值若在栈上（has_result），本检查不触碰它，End 前仍可正常返回。
         if func.name == "main" && !is_init {
             self.emit_pending_exc_trap(&mut wasm_func);
+            // w61a：正常结束前 flush stdout 缓冲。
+            self.emit_out_flush_call(&mut wasm_func);
         }
 
+        self.emit_frame_pop(&mut wasm_func);
         wasm_func.instruction(&Instruction::End);
         codes.function(&wasm_func);
+    }
+
+    /// w61a：调用 `__out_flush()`（若已注册）。
+    fn emit_out_flush_call(&self, f: &mut wasm_encoder::Function) {
+        if let Some(&fl) = self.func_indices.get(RT_OUT_FLUSH) {
+            f.instruction(&Instruction::Call(fl));
+        }
+    }
+
+    /// w61a：函数序言压帧 —— `d = __frame_depth; if d < CAP { buf[d*8]=name;
+    /// buf[d*8+4]=__exc_line; __frame_depth = d+1 }`。
+    fn emit_frame_push(&self, func: &CHIRFunction, f: &mut wasm_encoder::Function) {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let g = |n: &str| self.static_global_indices.get(n).map(|&(i, _)| i).unwrap_or(0);
+        let depth = g("__frame_depth");
+        let buf = g("__frame_buf");
+        let line = g("__exc_line");
+        let name_addr = self.frame_name_addrs.get(&func.name).copied().unwrap_or(0);
+        // if (__frame_depth < CAP)
+        f.instruction(&GlobalGet(depth));
+        f.instruction(&I32Const((FRAME_CAP - 1) as i32));
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        // buf[depth*8+0] = name_addr
+        f.instruction(&GlobalGet(buf));
+        f.instruction(&GlobalGet(depth));
+        f.instruction(&I32Const(8));
+        f.instruction(&I32Mul);
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(name_addr as i32));
+        f.instruction(&I32Store(mem(0, 2)));
+        // buf[depth*8+4] = __exc_line
+        f.instruction(&GlobalGet(buf));
+        f.instruction(&GlobalGet(depth));
+        f.instruction(&I32Const(8));
+        f.instruction(&I32Mul);
+        f.instruction(&I32Add);
+        f.instruction(&GlobalGet(line));
+        f.instruction(&I32Store(mem(4, 2)));
+        // __frame_depth = depth + 1
+        f.instruction(&GlobalGet(depth));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&GlobalSet(depth));
+        f.instruction(&End);
+    }
+
+    /// w61a：函数返回前退帧 —— `if (__frame_depth > 0) __frame_depth -= 1`。
+    fn emit_frame_pop(&self, f: &mut wasm_encoder::Function) {
+        use wasm_encoder::Instruction::*;
+        let depth = self.static_global_indices.get("__frame_depth").map(|&(i, _)| i).unwrap_or(0);
+        f.instruction(&GlobalGet(depth));
+        f.instruction(&I32Const(0));
+        f.instruction(&I32GtS);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&GlobalGet(depth));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&GlobalSet(depth));
+        f.instruction(&End);
     }
 
     /// w58a：若全局异常标志非零则 trap（`if (__exc_flag != 0) unreachable`）。
@@ -8831,7 +9673,10 @@ impl CHIRCodeGen {
                                 if *newline { RT_PRINTLN_BOOL } else { RT_PRINT_BOOL }
                             }
                             (Type::String, _) => {
-                                if *newline { RT_PRINTLN_STR } else { RT_PRINT_STR }
+                                // w59b：fd=2（eprint/eprintln）走 stderr 助手。
+                                if *fd == 2 {
+                                    if *newline { RT_EPRINTLN_STR } else { RT_EPRINT_STR }
+                                } else if *newline { RT_PRINTLN_STR } else { RT_PRINT_STR }
                             }
                             // w54c: 无符号窄整型按零扩展打印（cjc：UInt32.Max = 4294967295）
                             (Type::UInt8, _) | (Type::UInt16, _) | (Type::UInt32, _) => {
@@ -9433,6 +10278,10 @@ impl CHIRCodeGen {
                 if let Some(expr) = expr_opt {
                     self.emit_expr(expr, func);
                 }
+                if self.current_is_main.get() {
+                    self.emit_out_flush_call(func);
+                }
+                self.emit_frame_pop(func);
                 func.instruction(&Instruction::Return);
             }
 
@@ -11455,5 +12304,67 @@ mod tests {
         let mut gen = CHIRCodeGen::new();
         let bytes = gen.generate(&prog);
         assert!(validate_wasm(&bytes));
+    }
+
+    // ─── w59a: __in_try 异常计数全局槽 ───
+
+    #[test]
+    fn test_static_globals_in_try_slot() {
+        // w59a：异常状态槽 2=__exc_flag、3=__exc_val、4=__in_try；static 字段从 5 起。
+        let mut gen = CHIRCodeGen::new();
+        let prog = make_program(vec![]);
+        gen.build_static_globals(&prog);
+        assert_eq!(gen.static_global_indices.get("__exc_flag").map(|&(i, _)| i), Some(2));
+        assert_eq!(gen.static_global_indices.get("__exc_val").map(|&(i, _)| i), Some(3));
+        assert_eq!(gen.static_global_indices.get("__in_try").map(|&(i, _)| i), Some(4));
+        assert_eq!(
+            gen.static_global_indices.get("__in_try").map(|&(_, t)| t),
+            Some(ValType::I32)
+        );
+    }
+
+    #[test]
+    fn test_in_try_adjacent_static_slot() {
+        // 有 static 字段时：__in_try=4，首个 static 字段分配在 5。
+        use crate::ast::{ClassDef, FieldDef, Visibility};
+        let mut gen = CHIRCodeGen::new();
+        let cls = ClassDef {
+            visibility: Visibility::Public,
+            name: "C".into(),
+            type_params: vec![],
+            constraints: vec![],
+            is_abstract: false,
+            is_sealed: false,
+            is_open: false,
+            has_decl_attr: false,
+            extends: None,
+            implements: vec![],
+            supertype_args: vec![],
+            fields: vec![FieldDef {
+                name: "s".into(),
+                ty: Type::Int64,
+                default: None,
+                is_mut: true,
+                is_static: true,
+                decl_kw: true,
+                is_const: false,
+                visibility: Visibility::Public,
+            }],
+            init: None,
+            inits: vec![],
+            deinit: None,
+            static_init: None,
+            methods: vec![],
+            primary_ctor_params: vec![],
+            primary_ctor_member_flags: vec![],
+        };
+        let mut prog = make_program(vec![]);
+        prog.classes.push(cls);
+        gen.build_static_globals(&prog);
+        assert_eq!(gen.static_global_indices.get("__in_try").map(|&(i, _)| i), Some(4));
+        assert_eq!(
+            gen.static_global_indices.get("__static_C_s").map(|&(i, _)| i),
+            Some(5)
+        );
     }
 }
