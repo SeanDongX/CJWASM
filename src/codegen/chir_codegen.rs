@@ -11081,6 +11081,9 @@ impl CHIRCodeGen {
         // len = i32.load(arr)
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(0, 2)));
+        // w68b（项 2）：视图头 len|0x80000000，屏蔽最高位。
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
         f.instruction(&LocalSet(4));
         // i = 0
         f.instruction(&I32Const(0));
@@ -11092,10 +11095,19 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(4));
         f.instruction(&I32GeU);
         f.instruction(&BrIf(1));
-        // addr = arr + 4 + i * elem_size
+        // addr = 数据基址 + i * elem_size（w68b 项 2：视图数据基址在 *(arr+4)）
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MIN));
+        f.instruction(&I32And);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&Else);
         f.instruction(&LocalGet(0));
         f.instruction(&I32Const(4));
         f.instruction(&I32Add);
+        f.instruction(&End);
         f.instruction(&LocalGet(5));
         f.instruction(&LocalGet(2));
         f.instruction(&I32Mul);
@@ -11192,6 +11204,9 @@ impl CHIRCodeGen {
         ]);
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(0, 2)));
+        // w68b（项 2）：视图头 len|0x80000000，屏蔽最高位。
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
         f.instruction(&LocalSet(4));
         f.instruction(&I32Const(0));
         f.instruction(&LocalSet(5));
@@ -11201,9 +11216,19 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(4));
         f.instruction(&I32GeU);
         f.instruction(&BrIf(1));
+        // addr = 数据基址 + i * elem_size（w68b 项 2：视图数据基址在 *(arr+4)）
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MIN));
+        f.instruction(&I32And);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&Else);
         f.instruction(&LocalGet(0));
         f.instruction(&I32Const(4));
         f.instruction(&I32Add);
+        f.instruction(&End);
         f.instruction(&LocalGet(5));
         f.instruction(&LocalGet(2));
         f.instruction(&I32Mul);
@@ -11328,9 +11353,14 @@ impl CHIRCodeGen {
         ]);
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(0, 2)));
+        // w68b（项 2）：视图头 len|0x80000000，屏蔽最高位。
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
         f.instruction(&LocalSet(3));
         f.instruction(&LocalGet(1));
         f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
         f.instruction(&LocalSet(4));
         // dst = alloc(4 + (alen + blen) * elem_size)
         f.instruction(&I32Const(4));
@@ -11348,18 +11378,28 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(4));
         f.instruction(&I32Add);
         f.instruction(&I32Store(mem(0, 2)));
-        // copy a: dst+4 ← a+4, alen*elem_size
+        // copy a: dst+4 ← a 数据基址, alen*elem_size
         f.instruction(&LocalGet(5));
         f.instruction(&I32Const(4));
         f.instruction(&I32Add);
+        // w68b（项 2）：a 若为视图，数据基址 = *(a+4)；普通数组 = a+4。
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MIN));
+        f.instruction(&I32And);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&Else);
         f.instruction(&LocalGet(0));
         f.instruction(&I32Const(4));
         f.instruction(&I32Add);
+        f.instruction(&End);
         f.instruction(&LocalGet(3));
         f.instruction(&LocalGet(2));
         f.instruction(&I32Mul);
         f.instruction(&MemoryCopy { src_mem: 0, dst_mem: 0 });
-        // copy b: dst+4+alen*elem_size ← b+4, blen*elem_size
+        // copy b: dst+4+alen*elem_size ← b 数据基址, blen*elem_size
         f.instruction(&LocalGet(5));
         f.instruction(&I32Const(4));
         f.instruction(&I32Add);
@@ -11368,8 +11408,17 @@ impl CHIRCodeGen {
         f.instruction(&I32Mul);
         f.instruction(&I32Add);
         f.instruction(&LocalGet(1));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MIN));
+        f.instruction(&I32And);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(1));
         f.instruction(&I32Const(4));
         f.instruction(&I32Add);
+        f.instruction(&End);
         f.instruction(&LocalGet(4));
         f.instruction(&LocalGet(2));
         f.instruction(&I32Mul);
