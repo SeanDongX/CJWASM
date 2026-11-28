@@ -257,6 +257,22 @@ pub fn lower_function(
         }
     }
 
+    // w69a（D5）：λ 合成函数 —— 捕获的 this 作为隐式 receiver 上下文。
+    // 常规实例方法/构造函数已在上方设置 current_class；λ 函数首参是 __env，
+    // 其 this 来自捕获序言分配的局部，此处接为 receiver，使 λ 体内裸字段
+    //（`n`→this.n）与裸方法调用（`inc()`→this.inc()）正确解析。
+    if ctx.current_class.is_none() {
+        if let Some(class_name) = current_class_name {
+            if let Some(this_idx) = ctx.get_local("this") {
+                let cls_ty = Type::Struct(class_name.to_string(), vec![]);
+                ctx.current_class = Some((class_name.to_string(), this_idx));
+                ctx.local_ast_types.insert("this".to_string(), cls_ty.clone());
+                ctx.local_ast_types.insert("self".to_string(), cls_ty);
+                ctx.rebind_local("self", this_idx);
+            }
+        }
+    }
+
     // 转换函数体
     // w60a：注入顶层语句行旁路表（parser 记录），lower_stmts_to_block 会在每条
     // 顶层语句前写入运行期 `__exc_line`，供未捕获异常栈打印源码行号。
@@ -543,16 +559,54 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let mut lambda_funcs: Vec<Function> = Vec::new();
     let mut lambda_caps_list: Vec<(String, Vec<(String, Type)>)> = Vec::new();
     let mut caps_by_name: HashMap<String, Vec<(String, Type)>> = localfn_caps.clone();
+    // w69a（D5）：λ 名 → 所处类名。λ 合成函数降低时据此设置 current_class
+    //（裸字段/方法解析为 this.x / this.m()），并据此捕获 this。
+    let mut lambda_class_map: HashMap<String, String> = HashMap::new();
     {
+        // 实例方法/构造函数的类名查找（method_class_map 在本块之后才构建）。
+        // 仅当函数确为「实例上下文」（首参 this 或构造函数）时返回。
+        let class_of_func = |fname: &str| -> Option<String> {
+            for c in &program.classes {
+                if c.methods.iter().any(|m| m.func.name == fname && !m.is_static) {
+                    return Some(c.name.clone());
+                }
+                if fname == format!("__{}_init", c.name) {
+                    return Some(c.name.clone());
+                }
+            }
+            for it in &program.interfaces {
+                if it.methods.iter().any(|m| {
+                    m.default_body.is_some() && format!("{}.{}", it.name, m.name) == fname
+                }) {
+                    return Some(it.name.clone());
+                }
+            }
+            if let Some(dot) = fname.find('.') {
+                let prefix = &fname[..dot];
+                if program.structs.iter().any(|s| s.name == prefix)
+                    || program.extends.iter().any(|e| e.target_type == prefix)
+                {
+                    return Some(prefix.to_string());
+                }
+            }
+            None
+        };
         let mut work: Vec<Function> = all_funcs.iter().map(|f| (*f).clone()).collect();
         let mut wi = 0usize;
         let mut pushed = 0usize;
         while wi < work.len() {
             let func = work[wi].clone();
+            // λ 合成函数继承其外层方法的类上下文；实例方法按首参 this 判定。
+            let owner_class: Option<String> = lambda_class_map.get(&func.name).cloned().or_else(|| {
+                let instance_ctx = func.params.first().map(|p| p.name == "this").unwrap_or(false)
+                    || func.name.starts_with("__") && func.name.ends_with("_init");
+                if instance_ctx { class_of_func(&func.name) } else { None }
+            });
             // 每个函数用独立的外层局部类型作用域做 λ 捕获分析；λ 合成函数还需
             // 把自身捕获名纳入作用域，使嵌套 λ 能继续捕获外层 λ 的捕获（捕获链）。
             let mut fctx = type_ctx.clone();
             fctx.collect_locals_from_function(&func);
+            fctx.lambda_owner_class = owner_class.clone();
             if let Some(caps) = caps_by_name.get(&func.name) {
                 for (cn, ct) in caps {
                     fctx.add_local(cn.clone(), ct.clone());
@@ -564,6 +618,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             }
             for (name, caps) in &lambda_caps_list[before..] {
                 caps_by_name.insert(name.clone(), caps.clone());
+                if let Some(cls) = &owner_class {
+                    lambda_class_map.insert(name.clone(), cls.clone());
+                }
             }
             // 新发射的 λ 合成函数加入待扫描队列（其体内可能有嵌套 λ）。
             for lf in &lambda_funcs[pushed..] {
@@ -760,6 +817,11 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__arr_flat",
         // w67c: zip(b)(a) 配对助手（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__arr_zip",
+        // w69d: String.toRuneArray 逐 Rune 解码为数组（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__str_to_rune_array",
+        // w69d: Rune 数组/字节数组 → String（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__runes_to_str",
+        "__arr_bytes_to_str",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -1123,7 +1185,11 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let mut chir_functions = Vec::new();
     let mut global_lambda_offset = 0u32;
     for (fi, func) in all_funcs.iter().enumerate() {
-        let current_class_name = method_class_map.get(&func.name).map(|s| s.as_str());
+        // w69a（D5）：λ 合成函数继承外层方法的类上下文（裸字段/方法经 this 解析）。
+        let current_class_name = method_class_map
+            .get(&func.name)
+            .or_else(|| lambda_class_map.get(&func.name))
+            .map(|s| s.as_str());
         let lambda_base = global_lambda_offset;
         global_lambda_offset += lambda_counts[fi];
         match lower_function(
@@ -1442,6 +1508,11 @@ fn collect_lambdas_from_stmt(
         Stmt::Const { value, .. } => {
             collect_lambdas_from_expr(value, counter, out, caps_out, ctx);
         }
+        // w69a：断言表达式中的 λ（lowering 先左后右求值）。
+        Stmt::Assert { left, right, .. } | Stmt::Expect { left, right, .. } => {
+            collect_lambdas_from_expr(left, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(right, counter, out, caps_out, ctx);
+        }
         _ => {}
     }
 }
@@ -1660,7 +1731,21 @@ fn collect_used_vars_expr(expr: &crate::ast::Expr, out: &mut Vec<String>) {
             collect_used_vars_expr(left, out);
             collect_used_vars_expr(right, out);
         }
-        Expr::Call { args, named_args, .. } | Expr::Invoke { args, named_args, .. } => {
+        // w69a（D3）：`f(args)` 的 callee 名可能是函数类型的局部变量（闭包）。
+        // 此前只收集实参，使 λ 捕获“函数值”时漏掉该变量 → λ 体内 `f(...)`
+        // 无法解析为 call_indirect（D3 trap）。名字是否真正成为捕获由
+        // lambda_captures 按外层 locals 过滤（非局部名如顶层函数被忽略）。
+        Expr::Call { name, args, named_args, .. } => {
+            if !out.iter().any(|n| n == name) {
+                out.push(name.clone());
+            }
+            for a in args { collect_used_vars_expr(a, out); }
+            for (_, a) in named_args { collect_used_vars_expr(a, out); }
+        }
+        // w69a（D3）：变量调用在 parser 中是 Invoke{callee: Var(f)}，被调用者
+        // 同样是外层局部变量的引用（如 `f(g(x))` 的 f 与 g），须收集。
+        Expr::Invoke { callee, args, named_args } => {
+            collect_used_vars_expr(callee, out);
             for a in args { collect_used_vars_expr(a, out); }
             for (_, a) in named_args { collect_used_vars_expr(a, out); }
         }
@@ -1803,12 +1888,31 @@ fn emit_lambda_function(
     *counter += 1;
     let lambda_name = format!("__lambda_{}", idx);
 
-    let captures = lambda_captures(params, body, &ctx.locals);
+    let mut captures = lambda_captures(params, body, &ctx.locals);
+    // w69a（D5）：λ 位于实例方法/构造函数内 → 首位捕获 this（i32 对象指针）。
+    // λ 合成函数降低时以其为 receiver：裸字段读为 this.field、裸方法调为
+    // this.m()。创建点（lower_expr::Lambda）按相同规则写入闭包对象首槽。
+    if let Some(cls) = &ctx.lambda_owner_class {
+        captures.retain(|(n, _)| n != "this");
+        captures.insert(0, ("this".to_string(), Type::Struct(cls.clone(), vec![])));
+    }
 
     // 返回类型：显式 > 上下文 > body 推断（形参与捕获名入作用域，与调用点
     // type_inference 的 Lambda 推断完全一致，避免 call_indirect 结果类型不匹配）。
     let inferred_ret = {
         let mut sub = ctx.clone();
+        if let Some(cls) = &ctx.lambda_owner_class {
+            // λ 体内的 this / 裸字段名参与类型推断（否则 `{ => n }` 推断为 Int32，
+            // 与调用点 `() -> Int64` 的间接调用签名失配 → trap）。
+            let cls_ty = Type::Struct(cls.clone(), vec![]);
+            sub.add_local("this".to_string(), cls_ty.clone());
+            sub.add_local("self".to_string(), cls_ty);
+            if let Some(fields) = ctx.class_fields.get(cls) {
+                for (fname, fty) in fields {
+                    sub.add_local(fname.clone(), fty.clone());
+                }
+            }
+        }
         for (pname, pty) in params {
             sub.add_local(pname.clone(), pty.clone());
         }
@@ -1943,7 +2047,17 @@ fn collect_lambdas_from_expr(
             collect_lambdas_from_expr(left, counter, out, caps_out, ctx);
             collect_lambdas_from_expr(right, counter, out, caps_out, ctx);
         }
-        Expr::Unary { expr, .. } => collect_lambdas_from_expr(expr, counter, out, caps_out, ctx),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Inout(expr)
+        | Expr::Some(expr) | Expr::Ok(expr) | Expr::Err(expr) | Expr::Throw(expr)
+        | Expr::Try(expr) | Expr::IsType { expr, .. }
+        | Expr::PostfixIncr(expr) | Expr::PostfixDecr(expr)
+        | Expr::PrefixIncr(expr) | Expr::PrefixDecr(expr) => {
+            collect_lambdas_from_expr(expr, counter, out, caps_out, ctx)
+        }
+        Expr::Field { object, .. } | Expr::TupleIndex { object, .. }
+        | Expr::OptionalChain { object, .. } => {
+            collect_lambdas_from_expr(object, counter, out, caps_out, ctx)
+        }
         Expr::Call { name, args, type_args, named_args, .. } => {
             collect_call_args_with_ctor_hint(name, args, type_args, counter, out, caps_out, ctx);
             // w60b：具名实参中的 λ（如 sort(a, by: {...}) 的比较器）也须发射，
@@ -1957,8 +2071,20 @@ fn collect_lambdas_from_expr(
             for a in args { collect_lambdas_from_expr(a, counter, out, caps_out, ctx); }
             for (_, e) in named_args { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
         }
+        // w69a（D7）：`f(args)` 的任意被调用者（parser 把变量调用记为 Invoke）。
+        // 先扫描被调用者再扫描实参，与 lowering 的求值顺序一致。
+        Expr::Invoke { callee, args, named_args } => {
+            collect_lambdas_from_expr(callee, counter, out, caps_out, ctx);
+            for a in args { collect_lambdas_from_expr(a, counter, out, caps_out, ctx); }
+            for (_, e) in named_args { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+        }
         Expr::If { cond, then_branch, else_branch, .. } => {
             collect_lambdas_from_expr(cond, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(then_branch, counter, out, caps_out, ctx);
+            if let Some(e) = else_branch { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+        }
+        Expr::IfLet { expr, then_branch, else_branch, .. } => {
+            collect_lambdas_from_expr(expr, counter, out, caps_out, ctx);
             collect_lambdas_from_expr(then_branch, counter, out, caps_out, ctx);
             if let Some(e) = else_branch { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
         }
@@ -1974,12 +2100,81 @@ fn collect_lambdas_from_expr(
         Expr::Array(elems) | Expr::Tuple(elems) => {
             for e in elems { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
         }
+        Expr::Index { array, index } => {
+            collect_lambdas_from_expr(array, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(index, counter, out, caps_out, ctx);
+        }
+        Expr::SliceExpr { array, start, end } => {
+            collect_lambdas_from_expr(array, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(start, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(end, counter, out, caps_out, ctx);
+        }
+        Expr::Range { start, end, step, .. } => {
+            collect_lambdas_from_expr(start, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(end, counter, out, caps_out, ctx);
+            if let Some(s) = step { collect_lambdas_from_expr(s, counter, out, caps_out, ctx); }
+        }
         Expr::ConstructorCall { name, args, type_args, named_args, .. } => {
             collect_call_args_with_ctor_hint(name, args, type_args, counter, out, caps_out, ctx);
             for (_, e) in named_args { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
         }
+        Expr::SuperCall { args, named_args, .. } => {
+            for a in args { collect_lambdas_from_expr(a, counter, out, caps_out, ctx); }
+            for (_, e) in named_args { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+        }
         Expr::StructInit { fields, .. } => {
             for (_, e) in fields { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+        }
+        Expr::VariantConst { arg: Some(a), .. } => {
+            collect_lambdas_from_expr(a, counter, out, caps_out, ctx)
+        }
+        Expr::Match { expr, arms } => {
+            collect_lambdas_from_expr(expr, counter, out, caps_out, ctx);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_lambdas_from_expr(g, counter, out, caps_out, ctx);
+                }
+                collect_lambdas_from_expr(&arm.body, counter, out, caps_out, ctx);
+            }
+        }
+        // w69a（D7）：try 体/catch/finally 中的 λ。此前缺此分支，使
+        // `try { let f = { => throw Exception(...) }; f() } catch ...` 的 λ 从不
+        // 发射（闭包对象 fn_idx 落 0 → 间接调用表首项 → trap）。顺序对齐
+        // lowering：resources → try 体 → catch 体 → finally。
+        Expr::TryBlock { resources, body, catch_body, catch_clauses, finally_body, .. } => {
+            for (_, e) in resources {
+                collect_lambdas_from_expr(e, counter, out, caps_out, ctx);
+            }
+            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            // 与 lowering 一致：catch_clauses 非空时只用它，否则回退到首个子句字段。
+            if !catch_clauses.is_empty() {
+                for c in catch_clauses {
+                    for s in &c.body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+                }
+            } else {
+                for s in catch_body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            }
+            if let Some(fin) = finally_body {
+                for s in fin { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            }
+        }
+        Expr::TrailingClosure { args, closure, .. } => {
+            for a in args { collect_lambdas_from_expr(a, counter, out, caps_out, ctx); }
+            collect_lambdas_from_expr(closure, counter, out, caps_out, ctx);
+        }
+        Expr::Return(Some(e)) => collect_lambdas_from_expr(e, counter, out, caps_out, ctx),
+        Expr::MapLiteral { entries } => {
+            for (k, v) in entries {
+                collect_lambdas_from_expr(k, counter, out, caps_out, ctx);
+                collect_lambdas_from_expr(v, counter, out, caps_out, ctx);
+            }
+        }
+        Expr::Spawn { body } => {
+            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+        }
+        Expr::Synchronized { lock, body } => {
+            collect_lambdas_from_expr(lock, counter, out, caps_out, ctx);
+            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
         }
         _ => {}
     }
@@ -2231,6 +2426,8 @@ pub(crate) const BUILTIN_EXCEPTION_SUBTYPES: &[&str] = &[
     "ConcurrentModificationException",
     // w62c：std.convert parse 非法/溢出抛出的异常子类
     "IllegalArgumentException",
+    // w69b（D1）：Option.getOrThrow() 在 None 上抛出的异常子类
+    "NoneValueException",
 ];
 
 /// w61a：合成内建异常子类。无自有字段/方法，继承 Exception 的 `message` 字段
@@ -2812,6 +3009,143 @@ mod tests {
         let lam = p.functions.iter()
             .find(|f| f.name.starts_with("__lambda_"))
             .expect("应生成 __lambda_N 合成函数");
+        assert_eq!(lam.return_ty, Type::Int64);
+        assert_eq!(lam.return_wasm_ty, wasm_encoder::ValType::I64);
+    }
+
+    // ── w69a：闭包捕获函数值 / 循环变量 / this / throwing lambda ──────────
+
+    /// 在 CHIR 块中递归查找满足谓词的表达式节点（覆盖嵌套块/If/While/Loop）。
+    fn chir_block_has<F>(block: &crate::chir::CHIRBlock, pred: &F) -> bool
+    where
+        F: Fn(&crate::chir::CHIRExprKind) -> bool,
+    {
+        fn ex<F>(e: &crate::chir::CHIRExpr, pred: &F) -> bool
+        where
+            F: Fn(&crate::chir::CHIRExprKind) -> bool,
+        {
+            use crate::chir::CHIRExprKind;
+            if pred(&e.kind) {
+                return true;
+            }
+            match &e.kind {
+                CHIRExprKind::Block(b) => blk(b, pred),
+                CHIRExprKind::If { cond, then_block, else_block } => {
+                    ex(cond, pred) || blk(then_block, pred)
+                        || else_block.as_ref().map_or(false, |b| blk(b, pred))
+                }
+                CHIRExprKind::Binary { left, right, .. } => ex(left, pred) || ex(right, pred),
+                CHIRExprKind::Unary { expr, .. } | CHIRExprKind::Cast { expr, .. } => ex(expr, pred),
+                CHIRExprKind::Call { args, .. }
+                | CHIRExprKind::ArrayLiteral { elements: args } => args.iter().any(|a| ex(a, pred)),
+                CHIRExprKind::CallIndirect { args, callee, .. } => {
+                    ex(callee, pred) || args.iter().any(|a| ex(a, pred))
+                }
+                CHIRExprKind::FieldGet { object, .. } | CHIRExprKind::Load { ptr: object, .. } => {
+                    ex(object, pred)
+                }
+                CHIRExprKind::Store { ptr, value, .. } => ex(ptr, pred) || ex(value, pred),
+                _ => false,
+            }
+        }
+        fn blk<F>(b: &crate::chir::CHIRBlock, pred: &F) -> bool
+        where
+            F: Fn(&crate::chir::CHIRExprKind) -> bool,
+        {
+            use crate::chir::CHIRStmt;
+            b.stmts.iter().any(|s| match s {
+                CHIRStmt::Let { value, .. } => ex(value, pred),
+                CHIRStmt::Assign { target, value } => {
+                    let target_hit = match target {
+                        crate::chir::CHIRLValue::Global(n) => {
+                            pred(&crate::chir::CHIRExprKind::Global(n.clone()))
+                        }
+                        _ => false,
+                    };
+                    target_hit || ex(value, pred)
+                }
+                CHIRStmt::Expr(e) | CHIRStmt::Return(Some(e)) => ex(e, pred),
+                CHIRStmt::While { cond, body } => ex(cond, pred) || blk(body, pred),
+                CHIRStmt::Loop { body } => blk(body, pred),
+                _ => false,
+            }) || b.result.as_ref().map_or(false, |e| ex(e, pred))
+        }
+        blk(block, pred)
+    }
+
+    #[test]
+    fn test_try_body_lambda_is_emitted() {
+        // D7：try 体内的 λ 此前从不发射（闭包 fn_idx 落 0 → 间接调用表首项 trap）。
+        let p = parse_and_lower(
+            "main(): Int64 {\n try {\n  let f = { => throw Exception(\"x\") }\n  f()\n } catch (e: Exception) {\n  println(\"c\")\n }\n return 0\n}",
+        );
+        let lams: Vec<_> = p.functions.iter()
+            .filter(|f| f.name.starts_with("__lambda_"))
+            .collect();
+        assert_eq!(lams.len(), 1, "try 体内的 λ 应发射为合成函数");
+        assert!(!lams[0].body.stmts.is_empty(), "λ 体不应为空占位");
+        // λ 体内应含异常标志写入（throw 语义被保留）。
+        assert!(
+            chir_block_has(&lams[0].body, &|k| matches!(
+                k, crate::chir::CHIRExprKind::Global(n) if n == "__exc_flag")),
+            "λ 体内 throw 应写 __exc_flag"
+        );
+    }
+
+    #[test]
+    fn test_lambda_captures_function_valued_param() {
+        // D3：`{ x => f(g(x)) }` 捕获函数值 f/g；捕获后体内应为 call_indirect，
+        // 而非把 f/g 当未知全局（此前 λ 体降低失败 → 空占位 + trap）。
+        let p = parse_and_lower(
+            "func compose(f: (Int64) -> Int64, g: (Int64) -> Int64): (Int64) -> Int64 {\n return { x: Int64 => f(g(x)) }\n}\nmain(): Int64 {\n let d = { x: Int64 => x * 2 }\n let c = compose(d, d)\n return c(3)\n}",
+        );
+        let lam = p.functions.iter()
+            .filter(|f| f.name.starts_with("__lambda_"))
+            .find(|f| f.params.len() == 2)
+            .expect("compose 的 λ 合成函数（__env + x）");
+        assert!(!lam.body.stmts.is_empty(), "λ 体不应为空");
+        assert!(
+            chir_block_has(&lam.body, &|k| matches!(k, crate::chir::CHIRExprKind::CallIndirect { .. })),
+            "捕获函数值后 f(g(x)) 应降为 call_indirect"
+        );
+    }
+
+    #[test]
+    fn test_lambda_in_method_captures_this() {
+        // D5：实例方法内 λ 捕获 this；闭包对象 16 字节（this 占首槽），
+        // λ 体内裸字段 `n` 解析为 this.n（FieldGet）而非未知全局。
+        let p = parse_and_lower(
+            "class C {\n var n: Int64 = 0\n public func inc(): Int64 {\n  n = n + 1\n  return n\n }\n public func mk(): () -> Int64 {\n  return { => n }\n }\n}\nmain(): Int64 {\n return 0\n}",
+        );
+        let lam = p.functions.iter()
+            .find(|f| f.name.starts_with("__lambda_"))
+            .expect("应生成 λ 合成函数");
+        assert!(!lam.body.stmts.is_empty(), "λ 体不应为空");
+        assert!(
+            chir_block_has(&lam.body, &|k| matches!(k, crate::chir::CHIRExprKind::FieldGet { .. })),
+            "λ 体内裸字段 n 应解析为 this.n 字段访问"
+        );
+        // mk 中的闭包分配大小 16 = [fn_idx:i32][pad] + this 槽。
+        let mk = p.functions.iter().find(|f| f.name == "C.mk").expect("C.mk 存在");
+        assert!(
+            chir_block_has(&mk.body, &|k| matches!(
+                k, crate::chir::CHIRExprKind::Call { args, .. }
+                    if args.iter().any(|a| matches!(
+                        &a.kind, crate::chir::CHIRExprKind::Integer(16))))),
+            "捕获 this 的闭包对象应为 16 字节"
+        );
+    }
+
+    #[test]
+    fn test_loop_var_capture_lambda_is_i64() {
+        // D4：`for (i in 0..3) { { => i } }` —— 捕获的循环变量为 Int64，
+        // 与创建点（i64 store）一致（此前 λ 端按 Int32 → call_indirect 失配）。
+        let p = parse_and_lower(
+            "main(): Int64 {\n for (i in 0..3) {\n  let g = { => i }\n }\n return 0\n}",
+        );
+        let lam = p.functions.iter()
+            .find(|f| f.name.starts_with("__lambda_"))
+            .expect("应生成 λ 合成函数");
         assert_eq!(lam.return_ty, Type::Int64);
         assert_eq!(lam.return_wasm_ty, wasm_encoder::ValType::I64);
     }

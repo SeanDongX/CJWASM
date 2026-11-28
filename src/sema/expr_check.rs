@@ -2940,7 +2940,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         let prev_class = checker.cur_class.replace(cls.name.clone());
         // 类字段先入作用域，避免方法体内同名字段被解析成同名全局变量。
         // 字段可变性来自声明（`var` 可写，`let`/`const` 不可写）。
-        let fields: HashMap<String, VarInfo> = cls
+        let mut fields: HashMap<String, VarInfo> = cls
             .fields
             .iter()
             .map(|f| {
@@ -2958,6 +2958,20 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                 )
             })
             .collect();
+        // w69b（D20）：Exception/Error 子类的成员作用域内可见继承字段
+        // `message: String`（cjc 允许方法体内不加 `this.` 直接引用）。
+        // 本程序的类继承图不含内建基类，故在此按继承链补入该字段。
+        if checker.inherits_exception_message(&cls.name) {
+            fields.entry("message".to_string()).or_insert(VarInfo {
+                is_const: false,
+                ty: Ty::String,
+                mutable: false,
+                const_int: None,
+                explicit_bool: false,
+                uninit_let: false,
+                const_decl: false,
+            });
+        }
         // 构造函数内允许为“无默认初始化器的实例 let 字段”首次赋值（延迟初始化），
         // static 字段与已带初始化器的 let 字段仍保持不可写。
         let ctor_fields: HashMap<String, VarInfo> = cls
@@ -10030,6 +10044,28 @@ impl<'a> Checker<'a> {
                 continue;
             }
             if is_exc(&n) {
+                return true;
+            }
+            if let Some(ps) = self.user_parents.get(&n) {
+                for p in ps {
+                    stack.push(p.clone());
+                }
+            }
+        }
+        false
+    }
+
+    /// w69b（D20）：`name` 是否（直接/间接）继承自内建 `Exception` 或 `Error`。
+    /// 这些内建基类不在本程序类表中，但沿 `user_parents` 链可达其名称，故
+    /// 单独判定，用于把继承字段 `message: String` 补入成员作用域。
+    fn inherits_exception_message(&self, name: &str) -> bool {
+        let mut stack: Vec<String> = vec![name.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            if n == "Exception" || n == "Error" {
                 return true;
             }
             if let Some(ps) = self.user_parents.get(&n) {
@@ -17475,6 +17511,23 @@ mod tests {
         // 合法形态：`s?.f?()`。
         assert_ok(
             "struct F { operator func() () { return 42 } }\nstruct S { var f: ?F = F() }\nmain() { let s: ?S = S()\n let r = s?.f?() }",
+        );
+    }
+
+    // w69b（D20）：Exception 子类方法体内无条件引用继承字段 `message` 应可见。
+    #[test]
+    fn test_w69b_exception_subclass_message_visible() {
+        assert_ok(
+            "class E <: Exception {\n init(m: String) { super(m) }\n public override func toString(): String { return \"E(${message})\" }\n}\nmain() { 0 }",
+        );
+    }
+
+    // w69b（D20）：非 Exception 子类内裸 `message` 仍视为未定义标识符。
+    #[test]
+    fn test_w69b_non_exception_message_undefined() {
+        assert_err(
+            "class P {\n let q: Int64 = 1\n func f(): Int64 { return message }\n}\nmain() { 0 }",
+            "未定义的标识符",
         );
     }
 }

@@ -45,8 +45,7 @@ impl<'a> LoweringContext<'a> {
                         // w56a：值语义 struct 绑定需复制对象（class 为引用语义，保持指针）。
                         if let crate::ast::Type::Struct(sname, _) = &ast_ty {
                             if self.is_value_struct(sname) {
-                                let sname = sname.clone();
-                                value_chir = self.copy_struct_value(value_chir, &sname)?;
+                                value_chir = self.copy_struct_value_typed(value_chir, &ast_ty)?;
                             }
                         }
                         // w58b：被局部函数按引用捕获的可变变量 → 堆 cell 表示
@@ -120,8 +119,7 @@ impl<'a> LoweringContext<'a> {
                         // w56a：值语义 struct 绑定需复制对象（class 为引用语义，保持指针）。
                         if let crate::ast::Type::Struct(sname, _) = &ast_ty {
                             if self.is_value_struct(sname) {
-                                let sname = sname.clone();
-                                value_chir = self.copy_struct_value(value_chir, &sname)?;
+                                value_chir = self.copy_struct_value_typed(value_chir, &ast_ty)?;
                             }
                         }
                         // w58b：被局部函数按引用捕获的可变变量 → 堆 cell 表示
@@ -205,10 +203,11 @@ impl<'a> LoweringContext<'a> {
                 let expected_ast = self.assign_target_ast_type(target);
                 let mut value_chir = self.lower_expr_expected(value, expected_ast.as_ref())?;
                 // w56a：赋给值语义 struct 变量/字段时复制对象（class 保持引用）。
-                if let Some(crate::ast::Type::Struct(sname, _)) = &expected_ast {
-                    if self.is_value_struct(sname) {
-                        let sname = sname.clone();
-                        value_chir = self.copy_struct_value(value_chir, &sname)?;
+                if let Some(pt) = &expected_ast {
+                    if let crate::ast::Type::Struct(sname, _) = pt {
+                        if self.is_value_struct(sname) {
+                            value_chir = self.copy_struct_value_typed(value_chir, pt)?;
+                        }
                     }
                 }
                 // w66b：赋值目标为 Any 时把具体类型值装箱为 `[tag][payload]`。
@@ -253,12 +252,13 @@ impl<'a> LoweringContext<'a> {
                     }
                     // w57a：返回值为值语义 struct 时按值拷贝，使调用方拿到独立实例
                     //（cjc struct 值语义；class 为引用语义不复制）。
-                    if let Some(crate::ast::Type::Struct(sname, _)) = ret_ast.as_ref() {
-                        if self.is_value_struct(sname)
-                            && matches!(&val.ty, crate::ast::Type::Struct(n, _) if n == sname)
-                        {
-                            let sname = sname.clone();
-                            val = self.copy_struct_value(val, &sname)?;
+                    if let Some(pt) = ret_ast.as_ref() {
+                        if let crate::ast::Type::Struct(sname, _) = pt {
+                            if self.is_value_struct(sname)
+                                && matches!(&val.ty, crate::ast::Type::Struct(n, _) if n == sname)
+                            {
+                                val = self.copy_struct_value_typed(val, pt)?;
+                            }
                         }
                     }
                     Some(val)
@@ -1909,8 +1909,8 @@ impl<'a> LoweringContext<'a> {
         use crate::chir::{CHIRExpr, CHIRExprKind, CHIRStmt, CHIRLValue, CHIRBlock};
         use wasm_encoder::ValType;
         let map_local = self.alloc_local_typed(format!("__for_map_{}", var), ValType::I32);
-        let cap_local = self.alloc_local_typed(format!("__for_cap_{}", var), ValType::I32);
-        let buckets_local = self.alloc_local_typed(format!("__for_buckets_{}", var), ValType::I32);
+        let ord_local = self.alloc_local_typed(format!("__for_ord_{}", var), ValType::I32);
+        let len_local = self.alloc_local_typed(format!("__for_olen_{}", var), ValType::I32);
         let idx_local = self.alloc_local_typed(format!("__for_bidx_{}", var), ValType::I32);
         let tuple_local = self.alloc_local_typed(var.to_string(), ValType::I32);
         let line_local = self.alloc_local_typed(format!("__for_line_{}", var), ValType::I32);
@@ -1955,13 +1955,36 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Load { ptr: Box::new(p), offset: off, align: 3 },
             crate::ast::Type::Int64, ValType::I64,
         );
-        let bucket_addr = |buckets: u32, idx: u32| add32(l32(buckets), mul32(l32(idx), i32c(20)));
 
-        // 元素元组 (k, v)
-        let addr = bucket_addr(buckets_local, idx_local);
-        let k_slot = load64(addr.clone(), 4);
-        let k_val = self.collection_slot_to_value(k_slot, &k_ty);
-        let v_slot = load64(addr, 12);
+        // w69d：按「插入序键表」迭代（ord 为 i64 键槽数组，头部 16=ptr/24=len）。
+        // 键取自 ord[idx]，值经 __hashmap_get[_str] 按当前桶状态读取（更新后取新值）。
+        let key_is_str = matches!(k_ty, crate::ast::Type::String);
+        let get_name = if key_is_str { "__hashmap_get_str" } else { "__hashmap_get" };
+        let get_idx = self.func_indices.get(get_name).copied().unwrap_or(0);
+        let contains_name = if key_is_str { "__hashmap_contains_str" } else { "__hashmap_contains" };
+        let contains_idx = self.func_indices.get(contains_name).copied().unwrap_or(0);
+        let ord_addr = add32(l32(ord_local), mul32(l32(idx_local), i32c(8)));
+        let k_slot = load64(ord_addr, 0);
+        let k_val = self.collection_slot_to_value(k_slot.clone(), &k_ty);
+        let mk_key_arg = |slot: CHIRExpr| -> CHIRExpr {
+            if key_is_str {
+                CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(slot), from_ty: ValType::I64, to_ty: ValType::I32 },
+                    crate::ast::Type::Int32, ValType::I32,
+                )
+            } else {
+                slot
+            }
+        };
+        // w69d：先以 contains 校验该键仍在桶中（remove 后 ord 保留键，须跳过）。
+        let contains_call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: contains_idx, args: vec![l32(map_local), mk_key_arg(k_slot.clone())] },
+            crate::ast::Type::Bool, ValType::I32,
+        );
+        let v_slot = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: get_idx, args: vec![l32(map_local), mk_key_arg(k_slot)] },
+            crate::ast::Type::Int64, ValType::I64,
+        );
         let v_val = self.collection_slot_to_value(v_slot, &v_ty);
         let tuple_new = CHIRExpr::new(
             CHIRExprKind::TupleNew { elements: vec![k_val, v_val] },
@@ -1970,22 +1993,11 @@ impl<'a> LoweringContext<'a> {
         );
         let tuple_let = CHIRStmt::Let { local_idx: tuple_local, value: tuple_new };
 
-        // if (occupied != 0) { let var = tuple; body }
-        let flag = load32(bucket_addr(buckets_local, idx_local), 0);
-        let nonzero = CHIRExpr::new(
-            CHIRExprKind::Binary {
-                op: crate::ast::BinOp::NotEq,
-                left: Box::new(flag),
-                right: Box::new(i32c(0)),
-            },
-            crate::ast::Type::Bool, ValType::I32,
-        );
-        let mut then_block = body_block;
-        then_block.stmts.insert(0, tuple_let);
+        body_block.stmts.insert(0, tuple_let);
         let if_expr = CHIRExpr::new(
             CHIRExprKind::If {
-                cond: Box::new(nonzero),
-                then_block,
+                cond: Box::new(contains_call),
+                then_block: body_block,
                 else_block: Some(CHIRBlock { stmts: vec![], result: None }),
             },
             crate::ast::Type::Unit, ValType::I32,
@@ -1998,7 +2010,7 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Binary {
                 op: crate::ast::BinOp::Lt,
                 left: Box::new(l32(idx_local)),
-                right: Box::new(l32(cap_local)),
+                right: Box::new(l32(len_local)),
             },
             crate::ast::Type::Bool, ValType::I32,
         );
@@ -2009,8 +2021,8 @@ impl<'a> LoweringContext<'a> {
                 local_idx: line_local,
                 value: CHIRExpr::new(CHIRExprKind::Global("__exc_line".into()), crate::ast::Type::Int32, ValType::I32),
             },
-            CHIRStmt::Let { local_idx: cap_local, value: load32(l32(map_local), 4) },
-            CHIRStmt::Let { local_idx: buckets_local, value: load32(l32(map_local), 8) },
+            CHIRStmt::Let { local_idx: ord_local, value: load32(l32(map_local), 16) },
+            CHIRStmt::Let { local_idx: len_local, value: load32(l32(map_local), 24) },
             CHIRStmt::Let { local_idx: mod_local, value: load32(l32(map_local), 12) },
             CHIRStmt::Let { local_idx: idx_local, value: i32c(0) },
             CHIRStmt::While { cond, body: while_body },
