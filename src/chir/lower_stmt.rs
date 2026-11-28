@@ -749,7 +749,14 @@ impl<'a> LoweringContext<'a> {
         match &base_ty {
             crate::ast::Type::Struct(name, args) if name == "ArrayList" => {
                 let elem = args.first().cloned().unwrap_or(crate::ast::Type::Int64);
-                if !matches!(elem.to_wasm(), wasm_encoder::ValType::I32 | wasm_encoder::ValType::I64) {
+                let elem_wasm = match &elem {
+                    crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                    t => t.to_wasm(),
+                };
+                if !matches!(elem_wasm, wasm_encoder::ValType::I32
+                    | wasm_encoder::ValType::I64
+                    | wasm_encoder::ValType::F32
+                    | wasm_encoder::ValType::F64) {
                     return Ok(None);
                 }
                 let Some(set_idx) = self.rt_func_idx("__arraylist_set") else {
@@ -760,26 +767,46 @@ impl<'a> LoweringContext<'a> {
                 let idx = self.lower_expr(index)?;
                 let idx = self.insert_cast_if_needed(idx, wasm_encoder::ValType::I64);
                 let val = self.lower_expr(value)?;
-                let val = self.insert_cast_if_needed(val, wasm_encoder::ValType::I64);
+                // w55c: 浮点元素按位重解释为 i64 槽。
+                let val = if matches!(elem_wasm, wasm_encoder::ValType::F32 | wasm_encoder::ValType::F64) {
+                    self.float_value_to_i64_slot(val)
+                } else {
+                    self.insert_cast_if_needed(val, wasm_encoder::ValType::I64)
+                };
                 Ok(Some(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
                     crate::chir::CHIRExprKind::Call { func_idx: set_idx, args: vec![obj, idx, val] },
                     crate::ast::Type::Unit, wasm_encoder::ValType::I32,
                 ))))
             }
-            crate::ast::Type::Map(_, v) => {
+            crate::ast::Type::Map(k, v) => {
                 let val_ty = (**v).clone();
-                if !matches!(val_ty.to_wasm(), wasm_encoder::ValType::I32 | wasm_encoder::ValType::I64) {
+                let val_wasm = val_ty.to_wasm();
+                if !matches!(val_wasm, wasm_encoder::ValType::I32
+                    | wasm_encoder::ValType::I64
+                    | wasm_encoder::ValType::F32
+                    | wasm_encoder::ValType::F64) {
                     return Ok(None);
                 }
-                let Some(put_idx) = self.rt_func_idx("__hashmap_put") else {
+                // w55c：String 键走内容哈希版 put（键按 i32 指针传入）。
+                let key_is_str = matches!(k.as_ref(), crate::ast::Type::String);
+                let rt = if key_is_str { "__hashmap_put_str" } else { "__hashmap_put" };
+                let Some(put_idx) = self.rt_func_idx(rt) else {
                     return Ok(None);
                 };
                 let obj = self.lower_expr(&base_expr)?;
                 let obj = self.insert_cast_if_needed(obj, wasm_encoder::ValType::I32);
                 let key = self.lower_expr(index)?;
-                let key = self.insert_cast_if_needed(key, wasm_encoder::ValType::I64);
+                let key = if key_is_str {
+                    self.insert_cast_if_needed(key, wasm_encoder::ValType::I32)
+                } else {
+                    self.insert_cast_if_needed(key, wasm_encoder::ValType::I64)
+                };
                 let val = self.lower_expr(value)?;
-                let val = self.insert_cast_if_needed(val, wasm_encoder::ValType::I64);
+                let val = if matches!(val_wasm, wasm_encoder::ValType::F32 | wasm_encoder::ValType::F64) {
+                    self.float_value_to_i64_slot(val)
+                } else {
+                    self.insert_cast_if_needed(val, wasm_encoder::ValType::I64)
+                };
                 Ok(Some(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
                     crate::chir::CHIRExprKind::Call { func_idx: put_idx, args: vec![obj, key, val] },
                     crate::ast::Type::Unit, wasm_encoder::ValType::I32,

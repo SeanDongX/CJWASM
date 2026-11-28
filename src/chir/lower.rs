@@ -20,11 +20,17 @@ pub fn lower_function(
     enum_defs: &[crate::ast::EnumDef],
     current_class_name: Option<&str>,
     lambda_base: u32,
+    lambda_caps: &[(String, Type)],
 ) -> Result<CHIRFunction, String> {
     // 为每个函数创建局部类型推断上下文（包含参数和局部变量）
     let mut type_ctx = base_type_ctx.clone();
     for param in &func.params {
         type_ctx.add_local(param.name.clone(), param.ty.clone());
+    }
+    // w55c：λ 捕获名作为隐式局部入作用域（由序言从 __env 载入），
+    // 使 lambda 体中的同名 Var 能被类型推断与 lowering 解析。
+    for (cname, cty) in lambda_caps {
+        type_ctx.add_local(cname.clone(), cty.clone());
     }
     // 类方法：将类字段作为局部变量注册到类型推断上下文
     // 使 infer_expr(Expr::Var("fieldName")) 能正确推断字段类型
@@ -103,8 +109,46 @@ pub fn lower_function(
         }
     }
 
+    // w55c: λ 捕获载入序言 —— 从首参 __env（闭包对象指针）按序读取捕获值，
+    // 绑定到同名隐式局部，供 lambda 体引用。闭包对象布局：[fn_idx:i32][pad][cap0@8]...
+    // 注意：捕获局部必须在降低函数体「之前」分配，否则函数体内的同名 Var 无法解析。
+    let mut prologue: Vec<crate::chir::CHIRStmt> = Vec::new();
+    if !lambda_caps.is_empty() {
+        let env_idx = params.first().map(|p| p.local_idx)
+            .ok_or_else(|| "lambda 缺少 __env 形参".to_string())?;
+        for (i, (cname, cty)) in lambda_caps.iter().enumerate() {
+            let wasm_ty = match cty {
+                Type::Unit | Type::Nothing => wasm_encoder::ValType::I32,
+                t => t.to_wasm(),
+            };
+            let lidx = ctx.alloc_local_typed(cname.clone(), wasm_ty);
+            ctx.local_ast_types.insert(cname.clone(), cty.clone());
+            let align = match wasm_ty {
+                wasm_encoder::ValType::I64 | wasm_encoder::ValType::F64 => 3u32,
+                _ => 2u32,
+            };
+            prologue.push(crate::chir::CHIRStmt::Let {
+                local_idx: lidx,
+                value: crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Load {
+                        ptr: Box::new(crate::chir::CHIRExpr::new(
+                            crate::chir::CHIRExprKind::Local(env_idx),
+                            Type::Int32, wasm_encoder::ValType::I32,
+                        )),
+                        offset: 8 + 8 * i as u32,
+                        align,
+                    },
+                    cty.clone(), wasm_ty,
+                ),
+            });
+        }
+    }
+
     // 转换函数体
-    let body = ctx.lower_stmts_to_block(&func.body)?;
+    let mut body = ctx.lower_stmts_to_block(&func.body)?;
+    if !prologue.is_empty() {
+        body.stmts.splice(0..0, prologue);
+    }
 
     // 返回类型
     let return_ty = func.return_type.clone().unwrap_or(Type::Unit);
@@ -186,6 +230,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // Lambda 预扫描：收集所有 Lambda 表达式并生成 __lambda_N 函数
     let mut lambda_counter = 0u32;
     let mut lambda_funcs: Vec<Function> = Vec::new();
+    let mut lambda_caps_list: Vec<(String, Vec<(String, Type)>)> = Vec::new();
     {
         let funcs_snapshot: Vec<&Function> = all_funcs.clone();
         for func in &funcs_snapshot {
@@ -193,12 +238,15 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             let mut fctx = type_ctx.clone();
             fctx.collect_locals_from_function(func);
             for stmt in &func.body {
-                collect_lambdas_from_stmt(stmt, &mut lambda_counter, &mut lambda_funcs, &fctx);
+                collect_lambdas_from_stmt(stmt, &mut lambda_counter, &mut lambda_funcs, &mut lambda_caps_list, &fctx);
             }
         }
     }
     let lambda_funcs_owned = lambda_funcs;
     all_funcs.extend(lambda_funcs_owned.iter());
+    // w55c：λ 名 → 捕获列表（供 lower_function 生成捕获载入序言）。
+    let lambda_caps_map: HashMap<String, Vec<(String, Type)>> =
+        lambda_caps_list.into_iter().collect();
 
     for (i, func) in all_funcs.iter().enumerate() {
         let idx = import_offset + i as u32;
@@ -247,6 +295,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__str_split", "__str_substring", "__str_pad_start", "__str_pad_end",
         "__str_ascii_lower", "__str_ascii_upper", "__str_count", "__str_compare",
         "__str_lines", "__str_byte_at", "__rune_to_str",
+        // w55c: HashMap<String,_> 内容哈希（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__str_hash", "__hashmap_put_str", "__hashmap_get_str", "__hashmap_contains_str",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -447,8 +497,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     for func in &all_funcs {
         let mut cnt = 0u32;
         let mut dummy = Vec::new();
+        let mut dummy_caps = Vec::new();
         for stmt in &func.body {
-            collect_lambdas_from_stmt(stmt, &mut cnt, &mut dummy, &type_ctx);
+            collect_lambdas_from_stmt(stmt, &mut cnt, &mut dummy, &mut dummy_caps, &type_ctx);
         }
         lambda_counts.push(cnt);
     }
@@ -473,6 +524,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             &all_enums,
             current_class_name,
             lambda_base,
+            lambda_caps_map.get(&func.name).map(|v| v.as_slice()).unwrap_or(&[]),
         ) {
             Ok(chir_func) => {
                 chir_functions.push(chir_func);
@@ -541,38 +593,39 @@ fn collect_lambdas_from_stmt(
     stmt: &crate::ast::Stmt,
     counter: &mut u32,
     out: &mut Vec<Function>,
+    caps_out: &mut Vec<(String, Vec<(String, Type)>)>,
     ctx: &TypeInferenceContext,
 ) {
     use crate::ast::Stmt;
     match stmt {
         Stmt::Let { value, .. } | Stmt::Var { value, .. } => {
-            collect_lambdas_from_expr(value, counter, out, ctx);
+            collect_lambdas_from_expr(value, counter, out, caps_out, ctx);
         }
         Stmt::Assign { value, .. } => {
-            collect_lambdas_from_expr(value, counter, out, ctx);
+            collect_lambdas_from_expr(value, counter, out, caps_out, ctx);
         }
-        Stmt::Expr(e) => collect_lambdas_from_expr(e, counter, out, ctx),
-        Stmt::Return(Some(e)) => collect_lambdas_from_expr(e, counter, out, ctx),
+        Stmt::Expr(e) => collect_lambdas_from_expr(e, counter, out, caps_out, ctx),
+        Stmt::Return(Some(e)) => collect_lambdas_from_expr(e, counter, out, caps_out, ctx),
         Stmt::While { cond, body, .. } => {
-            collect_lambdas_from_expr(cond, counter, out, ctx);
-            for s in body { collect_lambdas_from_stmt(s, counter, out, ctx); }
+            collect_lambdas_from_expr(cond, counter, out, caps_out, ctx);
+            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
         }
         Stmt::DoWhile { body, cond } => {
-            for s in body { collect_lambdas_from_stmt(s, counter, out, ctx); }
-            collect_lambdas_from_expr(cond, counter, out, ctx);
+            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            collect_lambdas_from_expr(cond, counter, out, caps_out, ctx);
         }
         Stmt::For { iterable, body, .. } => {
-            collect_lambdas_from_expr(iterable, counter, out, ctx);
-            for s in body { collect_lambdas_from_stmt(s, counter, out, ctx); }
+            collect_lambdas_from_expr(iterable, counter, out, caps_out, ctx);
+            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
         }
         Stmt::Loop { body, .. } => {
-            for s in body { collect_lambdas_from_stmt(s, counter, out, ctx); }
+            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
         }
         Stmt::UnsafeBlock { body } => {
-            for s in body { collect_lambdas_from_stmt(s, counter, out, ctx); }
+            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
         }
         Stmt::Const { value, .. } => {
-            collect_lambdas_from_expr(value, counter, out, ctx);
+            collect_lambdas_from_expr(value, counter, out, caps_out, ctx);
         }
         _ => {}
     }
@@ -915,7 +968,11 @@ fn collect_used_vars_stmt(stmt: &crate::ast::Stmt, out: &mut Vec<String>) {
 /// 未注解形参的 `Type` 只是占位，实际类型由上下文函数类型给出（此处 Array 构造为
 /// `(Int64) -> T`，故形参保持 Int64 占位即可）。
 ///
-/// w54d：捕获的自由局部变量作为前置形参加入签名（见 `lambda_captures`）。
+/// w54d/w55c：闭包采用「环境指针」ABI。`__lambda_N` 的函数签名统一为
+/// `(__env: i32, 声明形参...) -> ret`；捕获值存放在闭包对象 `[fn_idx][pad][cap0]...`
+/// 中，lambda 体内的捕获名由函数序言从 `__env + 8 + 8*i` 载入（见 `lower_function`
+/// 的 `lambda_caps` 形参）。无捕获 λ 也装箱为闭包对象（仅含 fn_idx），从而所有
+/// 函数类型值都是闭包对象指针，可直接经形参/高阶传递后统一按闭包调用。
 fn emit_lambda_function(
     params: &[(String, Type)],
     body: &crate::ast::Expr,
@@ -923,6 +980,7 @@ fn emit_lambda_function(
     ret_override: Option<Type>,
     counter: &mut u32,
     out: &mut Vec<Function>,
+    caps_out: &mut Vec<(String, Vec<(String, Type)>)>,
     ctx: &TypeInferenceContext,
 ) {
     use crate::ast::{Param, Visibility};
@@ -950,17 +1008,16 @@ fn emit_lambda_function(
         .or_else(|| params.first().map(|(_, ty)| ty.clone()))
         .or(Some(Type::Int64));
 
+    // w55c：首参为闭包环境指针（捕获值由序言从其中载入），随后是声明形参。
     let mut func_params: Vec<Param> = Vec::new();
-    for (cname, cty) in &captures {
-        func_params.push(Param {
-            name: cname.clone(),
-            ty: cty.clone(),
-            default: None,
-            variadic: false,
-            is_named: false,
-            is_inout: false,
-        });
-    }
+    func_params.push(Param {
+        name: "__env".to_string(),
+        ty: Type::Int32,
+        default: None,
+        variadic: false,
+        is_named: false,
+        is_inout: false,
+    });
     for (name, ty) in params {
         func_params.push(Param {
             name: name.clone(),
@@ -978,7 +1035,7 @@ fn emit_lambda_function(
         is_c_func: false,
         is_const: false,
         visibility: Visibility::Public,
-        name: lambda_name,
+        name: lambda_name.clone(),
         type_params: vec![],
         constraints: vec![],
         params: func_params,
@@ -987,6 +1044,7 @@ fn emit_lambda_function(
         body: body_stmt,
         extern_import: None,
     });
+    caps_out.push((lambda_name, captures));
 }
 
 /// 收集一次调用/构造调用的实参中的 lambda。
@@ -1000,6 +1058,7 @@ fn collect_call_args_with_ctor_hint(
     type_args: &Option<Vec<Type>>,
     counter: &mut u32,
     out: &mut Vec<Function>,
+    caps_out: &mut Vec<(String, Vec<(String, Type)>)>,
     ctx: &TypeInferenceContext,
 ) {
     use crate::ast::Expr;
@@ -1013,12 +1072,12 @@ fn collect_call_args_with_ctor_hint(
             if let (Some(elem_ty), Expr::Lambda { params, return_type, body, .. }) =
                 (ctor_elem_ty.as_ref(), a)
             {
-                emit_lambda_function(params, body, return_type.clone(), Some(elem_ty.clone()), counter, out, ctx);
-                collect_lambdas_from_expr(body, counter, out, ctx);
+                emit_lambda_function(params, body, return_type.clone(), Some(elem_ty.clone()), counter, out, caps_out, ctx);
+                collect_lambdas_from_expr(body, counter, out, caps_out, ctx);
                 continue;
             }
         }
-        collect_lambdas_from_expr(a, counter, out, ctx);
+        collect_lambdas_from_expr(a, counter, out, caps_out, ctx);
     }
 }
 
@@ -1026,48 +1085,49 @@ fn collect_lambdas_from_expr(
     expr: &crate::ast::Expr,
     counter: &mut u32,
     out: &mut Vec<Function>,
+    caps_out: &mut Vec<(String, Vec<(String, Type)>)>,
     ctx: &TypeInferenceContext,
 ) {
     use crate::ast::Expr;
     match expr {
         Expr::Lambda { params, return_type, body, .. } => {
-            emit_lambda_function(params, body, return_type.clone(), None, counter, out, ctx);
-            collect_lambdas_from_expr(body, counter, out, ctx);
+            emit_lambda_function(params, body, return_type.clone(), None, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(body, counter, out, caps_out, ctx);
         }
         Expr::Binary { left, right, .. } => {
-            collect_lambdas_from_expr(left, counter, out, ctx);
-            collect_lambdas_from_expr(right, counter, out, ctx);
+            collect_lambdas_from_expr(left, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(right, counter, out, caps_out, ctx);
         }
-        Expr::Unary { expr, .. } => collect_lambdas_from_expr(expr, counter, out, ctx),
+        Expr::Unary { expr, .. } => collect_lambdas_from_expr(expr, counter, out, caps_out, ctx),
         Expr::Call { name, args, type_args, .. } => {
-            collect_call_args_with_ctor_hint(name, args, type_args, counter, out, ctx);
+            collect_call_args_with_ctor_hint(name, args, type_args, counter, out, caps_out, ctx);
         }
         Expr::MethodCall { object, args, .. } => {
-            collect_lambdas_from_expr(object, counter, out, ctx);
-            for a in args { collect_lambdas_from_expr(a, counter, out, ctx); }
+            collect_lambdas_from_expr(object, counter, out, caps_out, ctx);
+            for a in args { collect_lambdas_from_expr(a, counter, out, caps_out, ctx); }
         }
         Expr::If { cond, then_branch, else_branch, .. } => {
-            collect_lambdas_from_expr(cond, counter, out, ctx);
-            collect_lambdas_from_expr(then_branch, counter, out, ctx);
-            if let Some(e) = else_branch { collect_lambdas_from_expr(e, counter, out, ctx); }
+            collect_lambdas_from_expr(cond, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(then_branch, counter, out, caps_out, ctx);
+            if let Some(e) = else_branch { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
         }
         Expr::Block(stmts, expr) => {
-            for s in stmts { collect_lambdas_from_stmt(s, counter, out, ctx); }
-            if let Some(e) = expr { collect_lambdas_from_expr(e, counter, out, ctx); }
+            for s in stmts { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            if let Some(e) = expr { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
         }
         // w54c: `(opt.map(λ)) ?? default` 的 λ 位于 ?? 左侧，需递归收集
         Expr::NullCoalesce { option, default } => {
-            collect_lambdas_from_expr(option, counter, out, ctx);
-            collect_lambdas_from_expr(default, counter, out, ctx);
+            collect_lambdas_from_expr(option, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(default, counter, out, caps_out, ctx);
         }
         Expr::Array(elems) | Expr::Tuple(elems) => {
-            for e in elems { collect_lambdas_from_expr(e, counter, out, ctx); }
+            for e in elems { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
         }
         Expr::ConstructorCall { name, args, type_args, .. } => {
-            collect_call_args_with_ctor_hint(name, args, type_args, counter, out, ctx);
+            collect_call_args_with_ctor_hint(name, args, type_args, counter, out, caps_out, ctx);
         }
         Expr::StructInit { fields, .. } => {
-            for (_, e) in fields { collect_lambdas_from_expr(e, counter, out, ctx); }
+            for (_, e) in fields { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
         }
         _ => {}
     }
@@ -1149,6 +1209,7 @@ mod tests {
             &[],
             None,
             0,
+            &[],
         ).unwrap();
 
         assert_eq!(chir_func.name, "test");
@@ -1189,6 +1250,7 @@ mod tests {
             &[],
             None,
             0,
+            &[],
         ).unwrap();
 
         assert_eq!(chir_func.params.len(), 2);
@@ -1254,6 +1316,7 @@ mod tests {
             &[],
             Some("Counter"),
             0,
+            &[],
         ).unwrap();
 
         assert_eq!(chir_func.name, "Counter.getN");
