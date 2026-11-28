@@ -422,6 +422,11 @@ impl TypeInferenceContext {
             Expr::VariantConst { enum_name, .. } if enum_name == "Ordering" => {
                 Ok(Type::Struct("Ordering".to_string(), vec![]))
             }
+            // w56c: 用户枚举变体构造的类型记为该枚举（Struct），使 match 主体能按
+            // 枚举解析裸变体名/载荷变体模式；WASM 表示仍为 i32。
+            Expr::VariantConst { enum_name, .. } => {
+                Ok(Type::Struct(enum_name.clone(), vec![]))
+            }
 
             // 结构体初始化
             Expr::StructInit { name, .. } => {
@@ -657,9 +662,28 @@ impl TypeInferenceContext {
                 "contains" => return Ok(Type::Bool),
                 "reverse" | "fill" => return Ok(Type::Unit),
                 "slice" | "concat" | "clone" => return Ok(Type::Array(elem.clone())),
+                "toArray" => return Ok(Type::Array(elem.clone())),
                 "size" => return Ok(Type::Int64),
                 "isEmpty" => return Ok(Type::Bool),
                 _ => {}
+            }
+        }
+        // w56d: HashMap keys()/values() → 原生数组（Map 表示）
+        if let Type::Map(k, v) = obj_ty {
+            match method {
+                "keys" => return Ok(Type::Array(k.clone())),
+                "values" => return Ok(Type::Array(v.clone())),
+                _ => {}
+            }
+        }
+        // w56d: Struct("HashMap",[K,V]) 形态（type_ctx 对构造函数的默认推断）
+        if let Type::Struct(n, a) = obj_ty {
+            if n == "HashMap" && a.len() >= 2 {
+                match method {
+                    "keys" => return Ok(Type::Array(Box::new(a[0].clone()))),
+                    "values" => return Ok(Type::Array(Box::new(a[1].clone()))),
+                    _ => {}
+                }
             }
         }
         // w54b: Rune.toString() → String（按字符）
@@ -821,6 +845,14 @@ impl TypeInferenceContext {
                     Ok(Type::Array(e)) => (*e).clone(),
                     Ok(Type::String) => Type::UInt8,
                     Ok(Type::Range) => Type::Int64,
+                    // w56d：HashMap 迭代变量是 (K, V) 元组；HashSet/ArrayList 是元素类型
+                    Ok(Type::Map(k, v)) => Type::Tuple(vec![(*k).clone(), (*v).clone()]),
+                    Ok(Type::Struct(n, a)) if n == "HashMap" && a.len() >= 2 => {
+                        Type::Tuple(vec![a[0].clone(), a[1].clone()])
+                    }
+                    Ok(Type::Struct(n, a)) if n == "HashSet" || n == "ArrayList" => {
+                        a.first().cloned().unwrap_or(Type::Int64)
+                    }
                     _ => Type::Int32,
                 };
                 self.add_local(var.clone(), elem_ty);
@@ -1787,5 +1819,19 @@ is_c: false,
             right: Box::new(Expr::Integer(7)),
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Int64);
+    }
+
+    // ─── w56c: 枚举变体类型 ───
+
+    #[test]
+    fn test_infer_enum_variant_is_struct() {
+        // `Color.Green` 的类型应为枚举 Struct("Color")，使 match 主体按枚举解析。
+        let ctx = TypeInferenceContext::new();
+        let expr = Expr::VariantConst {
+            enum_name: "Color".to_string(),
+            variant_name: "Green".to_string(),
+            arg: None,
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Struct("Color".to_string(), vec![]));
     }
 }

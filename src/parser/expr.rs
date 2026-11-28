@@ -2177,19 +2177,28 @@ impl Parser {
                     .map(|c| c.is_uppercase())
                     .unwrap_or(false);
                 if looks_like_type && self.check(&Token::Dot) {
-                    if let Some(Token::Ident(ref v)) = self.peek_next() {
+                    // 变体名可为标识符或枚举关键字（None/Some/Ok/Err），后者是
+                    // 关键字 token（如 `Msg.None`），此前只接受 Ident，使关键字变体
+                    // 落入字段访问路径（被当作 `Msg` 的字段 → 静默错数据）。
+                    let variant_kw: String = match self.peek_next() {
+                        Some(Token::Ident(v)) => v.clone(),
+                        Some(Token::None) => "None".to_string(),
+                        Some(Token::Some) => "Some".to_string(),
+                        Some(Token::Ok) => "Ok".to_string(),
+                        Some(Token::Err) => "Err".to_string(),
+                        _ => String::new(),
+                    };
+                    if !variant_kw.is_empty() {
                         let variant_looks_like_type =
-                            v.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
+                            variant_kw.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
                         // `Type.Method<T>` 形式更可能是泛型方法引用而非枚举变体，
                         // 交给 postfix 的泛型方法调用路径处理。
                         let followed_by_type_args =
                             matches!(self.peek_at(2), Some(Token::Lt));
                         if variant_looks_like_type && !followed_by_type_args {
                             self.advance();
-                            let variant = match self.advance() {
-                                Some(Token::Ident(v)) => v,
-                                _ => unreachable!(),
-                            };
+                            self.advance();
+                            let variant = variant_kw;
                             let arg = if self.check(&Token::LParen) {
                                 self.advance();
                                 if self.check(&Token::RParen) {

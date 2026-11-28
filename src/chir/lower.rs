@@ -3,7 +3,7 @@
 use crate::ast::{Function, Param, Program, Type};
 use crate::chir::{CHIRFunction, CHIRProgram, CHIRParam};
 use crate::chir::type_inference::TypeInferenceContext;
-use crate::chir::lower_expr::LoweringContext;
+use crate::chir::lower_expr::{ClassDispatchInfo, LoweringContext};
 use std::collections::HashMap;
 
 /// 降低函数
@@ -19,8 +19,12 @@ pub fn lower_function(
     func_return_types: &HashMap<String, Type>,
     enum_defs: &[crate::ast::EnumDef],
     current_class_name: Option<&str>,
+    static_field_types: &HashMap<String, HashMap<String, Type>>,
+    class_names: &std::collections::HashSet<String>,
+    current_static_class: Option<&str>,
     lambda_base: u32,
     lambda_caps: &[(String, Type)],
+    class_dispatch: &ClassDispatchInfo,
 ) -> Result<CHIRFunction, String> {
     // 为每个函数创建局部类型推断上下文（包含参数和局部变量）
     let mut type_ctx = base_type_ctx.clone();
@@ -74,6 +78,10 @@ pub fn lower_function(
     ctx.func_return_types = func_return_types.clone();
     ctx.enum_defs = enum_defs.to_vec();
     ctx.lambda_counter = lambda_base;
+    ctx.static_field_types = static_field_types.clone();
+    ctx.class_names = class_names.clone();
+    ctx.current_static_class = current_static_class.map(|s| s.to_string());
+    ctx.class_dispatch = class_dispatch.clone();
 
     // 处理参数（分配局部变量索引，同时记录类型供赋值时强制类型转换）
     let mut params = Vec::new();
@@ -185,11 +193,32 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         .collect();
     all_funcs.extend(class_methods_owned.iter());
 
-    // 为有 init 的类生成 __ClassName_init 函数
+    // 为每个类的每个构造函数生成 __ClassName_init 函数（重载共存，按 arity
+    // 修饰名区分）。w56a：字段初始化器（`var x: Int64 = 7`）必须在构造时先于
+    // init 体执行（cjc 实测：字段按声明顺序初始化后进入 init 体），故为每个
+    // init 体前置 `this.field = <default>` 语句（跳过 static 字段）。
     let init_funcs_owned: Vec<Function> = program.classes.iter()
         .filter(|c| c.type_params.is_empty())
-        .filter_map(|c| {
-            c.init.as_ref().map(|init_def| {
+        .flat_map(|c| {
+            let field_inits: Vec<crate::ast::Stmt> = c.fields.iter()
+                .filter(|f| !f.is_static)
+                .filter_map(|f| f.default.as_ref().map(|def| (f.name.clone(), def.clone())))
+                .map(|(fname, def)| crate::ast::Stmt::Assign {
+                    target: crate::ast::AssignTarget::Field {
+                        object: "this".to_string(),
+                        field: fname,
+                    },
+                    value: def,
+                })
+                .collect();
+            let inits: Vec<&crate::ast::InitDef> = if c.inits.is_empty() {
+                c.init.iter().collect()
+            } else {
+                c.inits.iter().collect()
+            };
+            inits.into_iter().map(|init_def| {
+                let mut body = field_inits.clone();
+                body.extend(init_def.body.iter().cloned());
                 Function {
                     is_unsafe: false,
                     is_mut: false,
@@ -202,13 +231,53 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                     params: init_def.params.clone(),
                     return_type: Some(Type::Struct(c.name.clone(), vec![])),
                     throws: None,
-                    body: init_def.body.clone(),
+                    body,
                     extern_import: None,
                 }
-            })
+            }).collect::<Vec<Function>>()
         })
         .collect();
     all_funcs.extend(init_funcs_owned.iter());
+
+    // w56a：为含 static 字段初始化器的类生成 `Class.__static_fields_init` 函数。
+    // 该函数在 main 序言中先于用户 `.__static_init` 块调用（cjc 实测：static
+    // 字段按声明顺序初始化，然后执行 static init 块）。
+    let static_field_init_funcs: Vec<Function> = program.classes.iter()
+        .filter(|c| c.type_params.is_empty())
+        .filter_map(|c| {
+            let stmts: Vec<crate::ast::Stmt> = c.fields.iter()
+                .filter(|f| f.is_static)
+                .filter_map(|f| f.default.as_ref().map(|d| (f.name.clone(), d.clone())))
+                .map(|(fname, def)| crate::ast::Stmt::Assign {
+                    target: crate::ast::AssignTarget::Field {
+                        object: c.name.clone(),
+                        field: fname,
+                    },
+                    value: def,
+                })
+                .collect();
+            if stmts.is_empty() {
+                None
+            } else {
+                Some(Function {
+                    is_unsafe: false,
+                    is_mut: false,
+                    is_c_func: false,
+                    is_const: false,
+                    visibility: crate::ast::Visibility::Public,
+                    name: format!("{}.__static_fields_init", c.name),
+                    type_params: vec![],
+                    constraints: vec![],
+                    params: vec![],
+                    return_type: Some(Type::Unit),
+                    throws: None,
+                    body: stmts,
+                    extern_import: None,
+                })
+            }
+        })
+        .collect();
+    all_funcs.extend(static_field_init_funcs.iter());
 
     // extend 方法提取为顶级函数（parser 已完成 TypeName.method 命名 + this 首参插入）
     let extend_methods_owned: Vec<Function> = program.extends.iter()
@@ -297,6 +366,12 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__str_lines", "__str_byte_at", "__rune_to_str",
         // w55c: HashMap<String,_> 内容哈希（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__str_hash", "__hashmap_put_str", "__hashmap_get_str", "__hashmap_contains_str",
+        // w56d: 容器方法余项（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__arraylist_insert", "__hashmap_remove_str", "__hashset_remove",
+        // w56d: 大整数部分浮点格式化（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__f64_int_str",
+        // w56d: HashMap keys()/values() 快照（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__hashmap_keys",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -487,10 +562,51 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         }
     }
 
+    // w56a：类名集合（区分 class/struct 值语义）、static 字段类型表（class → field
+    // → type）、static 成员所在类映射（用于静态方法/静态初始化块中无前缀字段访问）。
+    let class_names: std::collections::HashSet<String> = program.classes.iter()
+        .map(|c| c.name.clone())
+        .collect();
+    let mut static_field_types: HashMap<String, HashMap<String, Type>> = HashMap::new();
+    let mut static_method_class: HashMap<String, String> = HashMap::new();
+    for c in &program.classes {
+        let mut sf: HashMap<String, Type> = HashMap::new();
+        for f in c.fields.iter().filter(|f| f.is_static) {
+            sf.insert(f.name.clone(), f.ty.clone());
+        }
+        if !sf.is_empty() {
+            static_field_types.insert(c.name.clone(), sf);
+            // static 字段初始化函数也以该类的静态上下文降低。
+            static_method_class.insert(format!("{}.__static_fields_init", c.name), c.name.clone());
+        }
+        for m in &c.methods {
+            if m.is_static {
+                static_method_class.insert(m.func.name.clone(), c.name.clone());
+            }
+        }
+        // `static init() { ... }` 编译为 ClassName.__static_init，同样处于静态上下文。
+        static_method_class.insert(format!("{}.__static_init", c.name), c.name.clone());
+    }
+
     // 构建类继承关系图
     let class_extends_map: HashMap<String, String> = program.classes.iter()
         .filter_map(|c| c.extends.as_ref().map(|p| (c.name.clone(), p.clone())))
         .collect();
+
+    // w56b：类层次运行期信息（type id = program.classes 下标；supers 含 extends/implements）
+    let mut class_dispatch = ClassDispatchInfo::default();
+    for (i, c) in program.classes.iter().enumerate() {
+        class_dispatch.all_classes.push(c.name.clone());
+        class_dispatch.type_ids.insert(c.name.clone(), i as u32);
+        let mut ss: Vec<String> = Vec::new();
+        if let Some(p) = &c.extends {
+            ss.push(p.clone());
+        }
+        for im in &c.implements {
+            ss.push(im.clone());
+        }
+        class_dispatch.supers.insert(c.name.clone(), ss);
+    }
 
     // 预计算每个函数中的 lambda 数量，以便正确分配全局 lambda 索引
     let mut lambda_counts: Vec<u32> = Vec::new();
@@ -523,8 +639,12 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             &func_return_types,
             &all_enums,
             current_class_name,
+            &static_field_types,
+            &class_names,
+            static_method_class.get(&func.name).map(|s| s.as_str()),
             lambda_base,
             lambda_caps_map.get(&func.name).map(|v| v.as_slice()).unwrap_or(&[]),
+            &class_dispatch,
         ) {
             Ok(chir_func) => {
                 chir_functions.push(chir_func);
@@ -1208,8 +1328,12 @@ mod tests {
             &func_return_types,
             &[],
             None,
+            &HashMap::new(),
+            &std::collections::HashSet::new(),
+            None,
             0,
             &[],
+            &ClassDispatchInfo::default(),
         ).unwrap();
 
         assert_eq!(chir_func.name, "test");
@@ -1249,8 +1373,12 @@ mod tests {
             &func_return_types,
             &[],
             None,
+            &HashMap::new(),
+            &std::collections::HashSet::new(),
+            None,
             0,
             &[],
+            &ClassDispatchInfo::default(),
         ).unwrap();
 
         assert_eq!(chir_func.params.len(), 2);
@@ -1315,8 +1443,12 @@ mod tests {
             &func_return_types,
             &[],
             Some("Counter"),
+            &HashMap::new(),
+            &std::collections::HashSet::new(),
+            None,
             0,
             &[],
+            &ClassDispatchInfo::default(),
         ).unwrap();
 
         assert_eq!(chir_func.name, "Counter.getN");
@@ -1393,6 +1525,105 @@ mod tests {
         assert_eq!(chir_program.functions.len(), 2); // main + Counter.inc
         assert!(chir_program.classes.len() == 1);
         assert_eq!(chir_program.classes[0].name, "Counter");
+    }
+
+    /// w56a：字段初始化器须前置到无参 init 体之前；static 字段读写降为全局槽。
+    #[test]
+    fn test_lower_class_field_init_and_static_global() {
+        fn contains_global(block: &crate::chir::CHIRBlock, name: &str) -> bool {
+            fn scan_expr(e: &crate::chir::CHIRExpr, name: &str) -> bool {
+                match &e.kind {
+                    crate::chir::CHIRExprKind::Global(n) => n == name,
+                    crate::chir::CHIRExprKind::Call { args, .. }
+                    | crate::chir::CHIRExprKind::ArrayLiteral { elements: args } => {
+                        args.iter().any(|a| scan_expr(a, name))
+                    }
+                    crate::chir::CHIRExprKind::FieldGet { object, .. } => scan_expr(object, name),
+                    _ => false,
+                }
+            }
+            block.stmts.iter().any(|s| match s {
+                crate::chir::CHIRStmt::Return(Some(e)) => scan_expr(e, name),
+                crate::chir::CHIRStmt::Expr(e) => scan_expr(e, name),
+                crate::chir::CHIRStmt::Let { value, .. } => scan_expr(value, name),
+                crate::chir::CHIRStmt::Assign { value, .. } => scan_expr(value, name),
+                _ => false,
+            })
+        }
+
+        let get_func = make_func(
+            "K.get",
+            vec![],
+            vec![Stmt::Return(Some(Expr::Var("cnt".to_string())))],
+        );
+        let class_def = ClassDef {
+            visibility: Visibility::default(),
+            name: "K".to_string(),
+            type_params: vec![],
+            constraints: vec![],
+            is_abstract: false,
+            is_sealed: false,
+            is_open: false,
+            has_decl_attr: false,
+            extends: None,
+            implements: vec![],
+            supertype_args: vec![],
+            fields: vec![
+                FieldDef { is_const: false, is_static: false, visibility: crate::ast::Visibility::Public,
+                    name: "n".to_string(), ty: Type::Int64, default: Some(Expr::Integer(7)),
+                    is_mut: true, decl_kw: true },
+                FieldDef { is_const: false, is_static: true, visibility: crate::ast::Visibility::Public,
+                    name: "cnt".to_string(), ty: Type::Int64, default: Some(Expr::Integer(0)),
+                    is_mut: true, decl_kw: true },
+            ],
+            init: Some(crate::ast::InitDef {
+                params: vec![], body: vec![],
+                member_param_flags: vec![], member_param_vis: vec![], member_param_mut: vec![],
+                is_const: false, visibility: Visibility::Internal,
+            }),
+            inits: vec![crate::ast::InitDef {
+                params: vec![], body: vec![],
+                member_param_flags: vec![], member_param_vis: vec![], member_param_mut: vec![],
+                is_const: false, visibility: Visibility::Internal,
+            }],
+            deinit: None,
+            static_init: None,
+            methods: vec![ClassMethod {
+                override_: false, has_override_kw: false, is_static: true, is_open: false,
+                is_abstract: false, has_body: true, is_prop_mut: false, is_const: false,
+                func: get_func,
+            }],
+            primary_ctor_params: vec![],
+            primary_ctor_member_flags: vec![],
+        };
+        let program = crate::ast::Program {
+            attr_meta: Default::default(),
+            package_name: None,
+            imports: vec![],
+            functions: vec![make_func("main", vec![], vec![Stmt::Return(Some(Expr::Integer(0)))])],
+            structs: vec![],
+            classes: vec![class_def],
+            enums: vec![],
+            interfaces: vec![],
+            extends: vec![],
+            type_aliases: vec![],
+            constants: vec![],
+        };
+        let chir_program = lower_program(&program).unwrap();
+        // 无参 init 体的首条语句应为字段初始化器 this.n = 7
+        let init_fn = chir_program.functions.iter()
+            .find(|f| f.name == "__K_init")
+            .expect("应生成 __K_init");
+        let first_is_field_init = init_fn.body.stmts.first().map_or(false, |s| {
+            matches!(s, crate::chir::CHIRStmt::Assign { value, .. }
+                if matches!(value.kind, crate::chir::CHIRExprKind::Integer(7)))
+        });
+        assert!(first_is_field_init, "字段初始化器应前置到 init 体首: {:?}", init_fn.body.stmts.first());
+        // 静态方法中无前缀读 cnt → 全局槽
+        let get_fn = chir_program.functions.iter()
+            .find(|f| f.name == "K.get")
+            .expect("应生成 K.get");
+        assert!(contains_global(&get_fn.body, "__static_K_cnt"), "static 读应降为全局槽");
     }
 
     #[test]

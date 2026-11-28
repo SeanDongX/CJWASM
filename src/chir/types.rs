@@ -220,6 +220,8 @@ pub enum CHIRLValue {
         start: Box<CHIRExpr>,
         end: Box<CHIRExpr>,
     },
+    /// 静态字段（class static var/let）赋值：name 为 `__static_<Class>_<field>`。
+    Global(String),
 }
 
 /// CHIR 基本块
@@ -245,8 +247,13 @@ pub enum CHIRPattern {
     Literal(CHIRLiteral),
     Variant {
         discriminant: i32,   // 枚举判别值
-        payload_binding: Option<u32>,
+        /// 载荷绑定（按顺序）；空表示无可绑定的载荷变量
+        payload_binds: Vec<PayloadBind>,
         enum_has_payload: bool,
+    },
+    /// 元组模式（subject 为元组堆指针）
+    Tuple {
+        elements: Vec<CHIRTuplePatElem>,
     },
     Range {
         start: i64,
@@ -258,6 +265,24 @@ pub enum CHIRPattern {
         fields: Vec<StructPatternField>,
     },
 }
+
+/// 枚举载荷绑定：描述如何从载荷槽（ptr + 4）取出并绑定到局部变量。
+#[derive(Debug, Clone)]
+pub struct PayloadBind {
+    pub local_idx: u32,
+    pub wasm_ty: wasm_encoder::ValType,
+    /// None → 直接读取载荷槽；Some(i) → 载荷槽是元组指针，读取第 i 个 8 字节槽
+    pub tuple_elem: Option<usize>,
+}
+
+/// 元组模式的单个元素。
+#[derive(Debug, Clone)]
+pub enum CHIRTuplePatElem {
+    Literal { index: usize, value: i64, wasm_ty: wasm_encoder::ValType },
+    Binding { index: usize, local_idx: u32, wasm_ty: wasm_encoder::ValType },
+    Wildcard,
+}
+
 
 /// 结构体模式匹配的字段
 #[derive(Debug, Clone)]
