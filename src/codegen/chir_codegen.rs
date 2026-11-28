@@ -8,7 +8,7 @@ use crate::ast::{BinOp, UnaryOp, Type};
 use wasm_encoder::{
     BlockType, CodeSection, EntityType, ExportKind, ExportSection, FunctionSection,
     GlobalSection, GlobalType, ImportSection, Instruction, MemArg, MemorySection,
-    MemoryType, Module, TypeSection, ValType, ConstExpr,
+    MemoryType, Module, TypeSection, ValType, ConstExpr, StartSection,
     CompositeInnerType, CompositeType, FieldType, StorageType, StructType, SubType,
     ArrayType, HeapType, RefType,
 };
@@ -247,6 +247,9 @@ pub struct CHIRCodeGen {
     string_addresses: HashMap<String, u32>,
     /// G8：字符串内容 → 数据段索引（--gc 下 `array.new_data` 用）
     string_seg_index: HashMap<String, u32>,
+    /// G9：--gc 下字符串字面量去重——内容 → 模块级 `(ref null $Str)` 全局索引，
+    /// 由 start 段一次性 `array.new_data` 填充；字面量发射改为 `global.get`。
+    gc_str_globals: HashMap<String, u32>,
     /// 数据段当前写入位置
     data_offset: u32,
     /// 结构体字段偏移表
@@ -299,6 +302,7 @@ impl CHIRCodeGen {
             string_data: Vec::new(),
             string_addresses: HashMap::new(),
             string_seg_index: HashMap::new(),
+            gc_str_globals: HashMap::new(),
             data_offset: DATA_SECTION_BASE,
             struct_field_offsets: HashMap::new(),
             class_field_offsets: HashMap::new(),
@@ -649,6 +653,21 @@ impl CHIRCodeGen {
         self.build_type_layout_info(program);
         // w56a：static 字段全局槽（跨实例/跨方法共享）。
         self.build_static_globals(program);
+        // G9：--gc 下为每个唯一字符串字面量分配一个模块级 `(ref null $Str)` 全局，
+        // 索引紧接 static 槽之后（全局段按 idx 升序发射）。start 段一次性填充，
+        // 字面量发射改为 `global.get`（省掉每轮 `array.new_data` 分配）。
+        self.gc_str_globals.clear();
+        if self.gc_types.gc_string() {
+            let next = self
+                .static_global_indices
+                .values()
+                .map(|(i, _)| *i + 1)
+                .max()
+                .unwrap_or(2);
+            for (k, (s, _)) in self.string_data.iter().enumerate() {
+                self.gc_str_globals.insert(s.clone(), next + k as u32);
+            }
+        }
         // G8：--gc String 助手 9 个仅在启用 GC 时追加到 RT 函数末尾；默认路径完全
         // 不引入这些函数/类型，保证无 --gc 输出与基线逐字节一致。
         let extra_gc_rt: u32 = if self.gc_types.gc_string() { 9 } else { 0 };
@@ -957,6 +976,21 @@ impl CHIRCodeGen {
             }
         };
 
+        // ── 3b. G9：--gc 字符串字面量全局的 start 初始化函数 ──────────
+        // 类型 ()->()，函数索引紧接 checked_start 之后（若有）；代码段按同一
+        // 顺序追加，start 段在实例化时跑一次，填充 `gc_str_globals`。
+        let gc_str_init_idx: Option<u32> = if !self.gc_str_globals.is_empty() {
+            let ty_init = self.type_index(&types);
+            types.ty().function(vec![], vec![]);
+            functions.function(ty_init);
+            Some(
+                IMPORT_COUNT + user_count + RT_NAMES.len() as u32 + extra_gc_rt
+                    + if checked_start.is_some() { 1 } else { 0 },
+            )
+        } else {
+            None
+        };
+
         // ── 4. 内存段 ─────────────────────────────────────────────────
         memories.memory(MemoryType {
             minimum: MEMORY_PAGES_MIN,
@@ -995,6 +1029,26 @@ impl CHIRCodeGen {
                 globals.global(
                     GlobalType { val_type: *wt, mutable: true, shared: false },
                     &init,
+                );
+            }
+        }
+
+        // G9：--gc 字符串字面量全局槽（`(ref null $Str)`，start 段填充）。
+        if !self.gc_str_globals.is_empty() {
+            let gty = self.gc_types.string_val_ty();
+            let heap = match gty {
+                ValType::Ref(rt) => rt.heap_type,
+                _ => HeapType::Abstract {
+                    shared: false,
+                    ty: wasm_encoder::AbstractHeapType::Any,
+                },
+            };
+            let mut lits: Vec<(&String, &u32)> = self.gc_str_globals.iter().collect();
+            lits.sort_by_key(|(_, i)| **i);
+            for _ in lits {
+                globals.global(
+                    GlobalType { val_type: gty, mutable: true, shared: false },
+                    &ConstExpr::ref_null(heap),
                 );
             }
         }
@@ -1056,6 +1110,30 @@ impl CHIRCodeGen {
             codes.function(&f);
         }
 
+        // G9：--gc 字符串字面量全局初始化（start 段调用一次）。
+        if gc_str_init_idx.is_some() {
+            let mut f = wasm_encoder::Function::new(vec![]);
+            let str_idx = self.gc_str_idx();
+            let mut lits: Vec<(&String, &u32, &u32)> = self
+                .gc_str_globals
+                .iter()
+                .map(|(s, g)| (s, g, self.string_seg_index.get(s).unwrap_or(&0)))
+                .collect();
+            lits.sort_by_key(|(_, g, _)| **g);
+            for (s, g, seg) in lits {
+                // array.new_data(offset=4, len) → global.set
+                f.instruction(&Instruction::I32Const(4));
+                f.instruction(&Instruction::I32Const(s.len() as i32));
+                f.instruction(&Instruction::ArrayNewData {
+                    array_type_index: str_idx,
+                    array_data_index: *seg,
+                });
+                f.instruction(&Instruction::GlobalSet(*g));
+            }
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+
         // ── 8. 数据段：字符串常量 ─────────────────────────────────────
         let data_section = if !self.string_data.is_empty() {
             let mut data = wasm_encoder::DataSection::new();
@@ -1082,7 +1160,8 @@ impl CHIRCodeGen {
         // ── 函数表 (Table + Element) ──────────────────────────────────
         // total WASM functions = imports + user funcs + RT funcs
         let total_funcs = (IMPORT_COUNT + user_count + RT_NAMES.len() as u32 + extra_gc_rt
-            + if checked_start.is_some() { 1 } else { 0 }) as u64;
+            + if checked_start.is_some() { 1 } else { 0 }
+            + if gc_str_init_idx.is_some() { 1 } else { 0 }) as u64;
         let table_size = if total_funcs > 0 { total_funcs } else { 1 };
         let mut tables = wasm_encoder::TableSection::new();
         tables.table(wasm_encoder::TableType {
@@ -1110,6 +1189,11 @@ impl CHIRCodeGen {
         module.section(&memories);
         module.section(&globals);
         module.section(&exports);
+        // G9：start 段（字符串字面量全局初始化）须在 Element 段之前。
+        if let Some(init_idx) = gc_str_init_idx {
+            let start = StartSection { function_index: init_idx };
+            module.section(&start);
+        }
         module.section(&elements);
         // G8：--gc 下 `array.new_data` 引用数据段索引，需在 code 段之前声明
         // DataCount 段（否则验证器认为数据段数为 0）。
@@ -8193,13 +8277,19 @@ impl CHIRCodeGen {
                 // （array.new_data 读数据段中 [len][utf8] 的 utf8 部分，offset=4）。
                 if matches!(expr.wasm_ty, ValType::Ref(_)) {
                     let str_idx = self.gc_str_idx();
-                    let seg = self.string_seg_index.get(s).copied().unwrap_or(0);
-                    func.instruction(&Instruction::I32Const(4));
-                    func.instruction(&Instruction::I32Const(s.len() as i32));
-                    func.instruction(&Instruction::ArrayNewData {
-                        array_type_index: str_idx,
-                        array_data_index: seg,
-                    });
+                    // G9：字面量已提升为模块级全局（start 段填充），直接 global.get，
+                    // 省掉每次求值的 array.new_data 分配。
+                    if let Some(&g) = self.gc_str_globals.get(s) {
+                        func.instruction(&Instruction::GlobalGet(g));
+                    } else {
+                        let seg = self.string_seg_index.get(s).copied().unwrap_or(0);
+                        func.instruction(&Instruction::I32Const(4));
+                        func.instruction(&Instruction::I32Const(s.len() as i32));
+                        func.instruction(&Instruction::ArrayNewData {
+                            array_type_index: str_idx,
+                            array_data_index: seg,
+                        });
+                    }
                 } else {
                     // 字符串字面量：返回数据段中的内存地址
                     let addr = self.string_addresses.get(s).copied().unwrap_or(0);
