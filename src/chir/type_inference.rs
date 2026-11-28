@@ -76,6 +76,10 @@ pub struct TypeInferenceContext {
     /// 类型推断/降低把别名解析回真实类型，避免容器（ArrayList/HashMap/…）
     /// 别名实例被当作普通泛型结构体、按错误布局访问（D17）。
     pub import_aliases: HashMap<String, String>,
+
+    /// w69a：扫描某个函数（尤其类方法）中的 λ 时，λ 所处的类上下文。用于
+    /// λ 合成时捕获 `this`（D5）以及按类字段/方法推断 λ 的返回类型。
+    pub lambda_owner_class: Option<String>,
 }
 
 impl TypeInferenceContext {
@@ -92,6 +96,7 @@ impl TypeInferenceContext {
             global_consts: HashMap::new(),
             enum_variants: HashMap::new(),
             import_aliases: HashMap::new(),
+            lambda_owner_class: None,
         }
     }
 
@@ -363,6 +368,12 @@ impl TypeInferenceContext {
 
             // 函数调用
             Expr::Call { name, args, .. } => {
+                // w69a（D3）：函数类型的局部变量/形参被直接调用（`f(x)` 且 f 是
+                // 闭包值）。此前只查顶层函数签名表，λ 捕获函数值后返回类型被误判
+                // 为 Int32，与合成 λ 的 i64 返回失配（call_indirect trap）。
+                if let Some(Type::Function { ret, .. }) = self.locals.get(name) {
+                    return Ok(ret.as_ref().as_ref().cloned().unwrap_or(Type::Int64));
+                }
                 // 优先按 name$arity 修饰名查找（支持重载函数精确匹配）
                 let mangled = format!("{}${}", name, args.len());
                 if let Some(sig) = self.functions.get(mangled.as_str())
@@ -388,6 +399,9 @@ impl TypeInferenceContext {
                     // 整数类型转换构造函数 → 对应整数类型
                     "Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" => Ok(Type::Int32),
                     "Int64" | "UInt64" | "IntNative" | "UIntNative" => Ok(Type::Int64),
+                    // w69c：`Rune(Int64)` 构造 → Rune（此前落入未知返回 Int32，
+                    // 使 `Rune(98).toString()` 按整数打印 98 而非字符 'b'）。
+                    "Rune" if args.len() == 1 => Ok(Type::Rune),
                     // 浮点类型转换构造函数
                     "Float16" | "Float32" => Ok(Type::Float32),
                     "Float64" => Ok(Type::Float64),
@@ -397,6 +411,17 @@ impl TypeInferenceContext {
                     "now" | "randomInt64" => Ok(Type::Int64),
                     "randomFloat64" => Ok(Type::Float64),
                     _ => {
+                        // w69a（D5）：类方法内 λ 的无前缀方法调用（`{ => inc() }`）。
+                        // λ 扫描上下文记录了所处类，按该类方法返回类型推断。
+                        if let Some(cls) = &self.lambda_owner_class {
+                            if let Some(ret) = self
+                                .class_method_returns
+                                .get(cls)
+                                .and_then(|m| m.get(name))
+                            {
+                                return Ok(ret.clone());
+                            }
+                        }
                         // 检查是否为结构体/类构造函数 → 对象引用 (I32)
                         if self.struct_fields.contains_key(name.as_str())
                             || self.class_fields.contains_key(name.as_str())
@@ -702,6 +727,12 @@ impl TypeInferenceContext {
                     self.infer_expr(r)
                 } else if let Some(Stmt::Expr(e)) = stmts.last() {
                     self.infer_expr(e)
+                } else if let Some(Stmt::Return(Some(e))) = stmts.last() {
+                    // w69a（D7）：块体 λ 以 `return e` 结尾（`{ n => ...; return n }`）
+                    // 时，结果类型取 e 的类型，而非兜底 Unit。否则 λ 被当作
+                    // `() -> Unit`，调用点按无返回值生成，函数体却 return i64 →
+                    // 非法 wasm（D7）。
+                    self.infer_expr(e)
                 } else {
                     Ok(Type::Unit)
                 }
@@ -751,6 +782,26 @@ impl TypeInferenceContext {
 
     /// 推断一元运算结果类型
     fn infer_unary_result(&self, op: &UnaryOp, expr_ty: &Type) -> Result<Type, String> {
+        // w69c：类/结构体上的一元运算符重载（`operator func !()` 等）的结果类型
+        // 应是该重载的返回类型（如 Flag），而非默认布尔/操作数类型。此前对
+        // `(!Flag(true)).get()` 的接收者推断为 Bool，方法分派失败 → 打印空。
+        // parser 把一元 `-` 与二元 `-` 都命名 op_sub，故这里只用于一元语义。
+        if let Type::Struct(n, args) = expr_ty {
+            let opname = match op {
+                UnaryOp::Neg => Some("op_sub"),
+                UnaryOp::Not => Some("op_not"),
+                UnaryOp::BitNot => Some("op_bitnot"),
+            };
+            if let Some(opname) = opname {
+                for name in Self::resolve_type_names(n, args) {
+                    if let Some(methods) = self.class_method_returns.get(&name) {
+                        if let Some(ret) = methods.get(opname) {
+                            return Ok(ret.clone());
+                        }
+                    }
+                }
+            }
+        }
         match op {
             UnaryOp::Not => Ok(Type::Bool),
             UnaryOp::Neg | UnaryOp::BitNot => Ok(expr_ty.clone()),
@@ -828,6 +879,8 @@ impl TypeInferenceContext {
                     return Ok(Type::Bool)
                 }
                 "toArray" => return Ok(Type::Array(Box::new(Type::Int64))),
+                // w69d：String.toRuneArray() → Array<Rune>
+                "toRuneArray" => return Ok(Type::Array(Box::new(Type::Rune))),
                 _ => {}
             }
         }
@@ -1145,19 +1198,26 @@ impl TypeInferenceContext {
                 // w54b：循环变量按可迭代对象元素类型推断，避免一律 Int32：
                 //   String → 逐字节 UInt8；Array<T> → T；Range → Int64。
                 // 插值依赖该类型（否则 String 元素会被当作整数指针打印）。
-                let elem_ty = match self.infer_expr(iterable) {
-                    Ok(Type::Array(e)) => (*e).clone(),
-                    Ok(Type::String) => Type::UInt8,
-                    Ok(Type::Range) => Type::Int64,
-                    // w56d：HashMap 迭代变量是 (K, V) 元组；HashSet/ArrayList 是元素类型
-                    Ok(Type::Map(k, v)) => Type::Tuple(vec![(*k).clone(), (*v).clone()]),
-                    Ok(Type::Struct(n, a)) if n == "HashMap" && a.len() >= 2 => {
-                        Type::Tuple(vec![a[0].clone(), a[1].clone()])
+                // w69a：`0..3` 字面量 Range 的 infer_expr 不可用（Expr::Range 无
+                // 类型推断分支），此前落到兜底 Int32，使捕获循环变量的 λ 与
+                // 创建点（Int64）类型不一致 → call_indirect 失配（D4）。
+                let elem_ty = if matches!(iterable, crate::ast::Expr::Range { .. }) {
+                    Type::Int64
+                } else {
+                    match self.infer_expr(iterable) {
+                        Ok(Type::Array(e)) => (*e).clone(),
+                        Ok(Type::String) => Type::UInt8,
+                        Ok(Type::Range) => Type::Int64,
+                        // w56d：HashMap 迭代变量是 (K, V) 元组；HashSet/ArrayList 是元素类型
+                        Ok(Type::Map(k, v)) => Type::Tuple(vec![(*k).clone(), (*v).clone()]),
+                        Ok(Type::Struct(n, a)) if n == "HashMap" && a.len() >= 2 => {
+                            Type::Tuple(vec![a[0].clone(), a[1].clone()])
+                        }
+                        Ok(Type::Struct(n, a)) if n == "HashSet" || n == "ArrayList" => {
+                            a.first().cloned().unwrap_or(Type::Int64)
+                        }
+                        _ => Type::Int32,
                     }
-                    Ok(Type::Struct(n, a)) if n == "HashSet" || n == "ArrayList" => {
-                        a.first().cloned().unwrap_or(Type::Int64)
-                    }
-                    _ => Type::Int32,
                 };
                 self.add_local(var.clone(), elem_ty);
                 for s in body {
@@ -2290,6 +2350,32 @@ is_c: false,
         assert_eq!(
             ctx.infer_expr(&invoke).unwrap(),
             Type::Array(Box::new(Type::Tuple(vec![Type::Int64, Type::String])))
+        );
+    }
+
+    #[test]
+    fn test_w69c_infer_unary_operator_returns_class() {
+        // w69c：类上重载的一元 `!`/`-` 结果类型取运算符方法返回类型
+        // （`(!Flag(true))` 是 Flag，而非默认 Bool），供链式方法分派。
+        let mut ctx = TypeInferenceContext::new();
+        let mut flag_methods = HashMap::new();
+        flag_methods.insert("op_not".to_string(), Type::Struct("Flag".to_string(), vec![]));
+        flag_methods.insert("op_sub".to_string(), Type::Struct("Flag".to_string(), vec![]));
+        ctx.class_method_returns.insert("Flag".to_string(), flag_methods);
+
+        let flag_ty = Type::Struct("Flag".to_string(), vec![]);
+        assert_eq!(
+            ctx.infer_unary_result(&UnaryOp::Not, &flag_ty).unwrap(),
+            flag_ty
+        );
+        assert_eq!(
+            ctx.infer_unary_result(&UnaryOp::Neg, &flag_ty).unwrap(),
+            flag_ty
+        );
+        // 无重载的普通类型保持既有语义。
+        assert_eq!(
+            ctx.infer_unary_result(&UnaryOp::Not, &Type::Bool).unwrap(),
+            Type::Bool
         );
     }
 }
