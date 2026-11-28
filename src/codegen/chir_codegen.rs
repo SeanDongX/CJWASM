@@ -424,10 +424,9 @@ impl CHIRCodeGen {
                 if !f.is_static {
                     continue;
                 }
-                let wt = match &f.ty {
-                    Type::Unit | Type::Nothing => ValType::I32,
-                    t => t.to_wasm(),
-                };
+                // G8b：--gc 下 static String 字段的全局槽声明为 `(ref null $Str)`，
+                // 其余类型沿用 gc_wasm_ty（未迁移类型回落到 to_wasm()）。
+                let wt = self.gc_types.gc_wasm_ty(&f.ty);
                 self.static_global_indices
                     .insert(format!("__static_{}_{}", cd.name, f.name), (idx, wt));
                 idx += 1;
@@ -641,14 +640,15 @@ impl CHIRCodeGen {
         // ── 0. 预处理：收集字符串字面量，分配内存地址 ────────────────
         self.collect_strings_from_program(program);
 
-        // ── 0b. 构建结构体/类字段偏移表 ────────────────────────────────
+        // ── 0b. G1：WasmGC 类型表（仅 --gc；与 lowering 同序构建，索引一致）──
+        // 必须先于 build_static_globals：static String 槽的 wasm 类型依赖 gc_types。
+        self.gc = program.gc;
+        self.gc_types = program.gc_types.clone();
+
+        // ── 0c. 构建结构体/类字段偏移表 ────────────────────────────────
         self.build_type_layout_info(program);
         // w56a：static 字段全局槽（跨实例/跨方法共享）。
         self.build_static_globals(program);
-
-        // ── 0c. G1：WasmGC 类型表（仅 --gc；与 lowering 同序构建，索引一致）──
-        self.gc = program.gc;
-        self.gc_types = program.gc_types.clone();
         // G8：--gc String 助手 9 个仅在启用 GC 时追加到 RT 函数末尾；默认路径完全
         // 不引入这些函数/类型，保证无 --gc 输出与基线逐字节一致。
         let extra_gc_rt: u32 = if self.gc_types.gc_string() { 9 } else { 0 };
@@ -988,6 +988,8 @@ impl CHIRCodeGen {
                     ValType::I64 => ConstExpr::i64_const(0),
                     ValType::F32 => ConstExpr::f32_const(0.0),
                     ValType::F64 => ConstExpr::f64_const(0.0),
+                    // G8b：ref 槽（如 static String）初值为 ref.null。
+                    ValType::Ref(rt) => ConstExpr::ref_null(rt.heap_type),
                     _ => ConstExpr::i32_const(0),
                 };
                 globals.global(

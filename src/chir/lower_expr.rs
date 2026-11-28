@@ -1778,10 +1778,8 @@ impl<'a> LoweringContext<'a> {
                     CHIRExprKind::Local(*local_idx)
                 } else if let Some((gname, fty)) = self.static_field_global(name) {
                     // w56a：无前缀引用 static 字段 → 模块级全局槽。
-                    let w = match &fty {
-                        crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                        t => t.to_wasm(),
-                    };
+                    // G8b：--gc 下 static String 读的 wasm 类型随 gc_wasm_ty（ref）。
+                    let w = self.gc_wasm_ty(&fty);
                     return Ok(CHIRExpr::new(CHIRExprKind::Global(gname), fty, w));
                 } else if let Some((class_name, this_idx)) = self.current_class.clone() {
                     // 隐式 this 字段访问：类方法内直接引用字段名（等价于 this.field）
@@ -3158,10 +3156,8 @@ impl<'a> LoweringContext<'a> {
                 // w56a: `Class.field` 静态字段访问 → 模块级全局槽。
                 if let Expr::Var(cls) = object.as_ref() {
                     if let Some((gname, fty)) = self.class_static_field_global(cls, field) {
-                        let w = match &fty {
-                            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            t => t.to_wasm(),
-                        };
+                        // G8b：--gc 下 static String 读的 wasm 类型随 gc_wasm_ty（ref）。
+                        let w = self.gc_wasm_ty(&fty);
                         return Ok(CHIRExpr::new(CHIRExprKind::Global(gname), fty, w));
                     }
                 }

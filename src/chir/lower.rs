@@ -308,7 +308,20 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // 降落后扫描 CHIR，若某已登记类出现在容器类型中（包括推断出的
     // `[C(...)]` / `Array<C>(...)`，无显式注解的场合），将其移出映射并重降。
     for _ in 0..8 {
-        let chir = lower_program_with(program, &type_ctx, &gc_types)?;
+        let chir = match lower_program_with(program, &type_ctx, &gc_types) {
+            Ok(c) => c,
+            Err(e) => {
+                // G8b：GC String 是受限子集。若 lowering 报错（典型为使用了非核心
+                // String 方法或 String 进入未预见的线性位置），整程序回退线性
+                // String 后重降一次——回退后 `gc_string()` 为 false，同样的错误
+                // 若仍出现则向上返回，不会死循环。
+                if gc_types.gc_string() {
+                    gc_types.disable_string();
+                    continue;
+                }
+                return Err(e);
+            }
+        };
         if gc_types.structs.is_empty() {
             return Ok(chir);
         }
@@ -1271,6 +1284,12 @@ fn lower_program_with(
                 chir_functions.push(chir_func);
             }
             Err(_e) => {
+                // G8b：--gc 下不允许静默吞掉 lowering 错误（例如使用了非核心
+                // String 方法）。w53a 的空函数占位会让"暂不支持 --gc"的 bail
+                // 变成静默的错误数据；GC 模式下改为向上报错，让编译期失败。
+                if gc_types.enabled {
+                    return Err(_e);
+                }
                 // 生成空函数占位，避免索引错位
                 let empty_body = crate::chir::CHIRBlock { stmts: vec![], result: None };
                 let return_ty = func.return_type.clone().unwrap_or(Type::Unit);

@@ -202,6 +202,188 @@ fn walk_stmt_types(stmts: &[crate::ast::Stmt], out: &mut HashSet<String>) {
     }
 }
 
+/// 类型是否在任意深度包含 `String`。
+pub fn type_contains_string(ty: &Type) -> bool {
+    match ty {
+        Type::String => true,
+        Type::Array(t) | Type::VArray(t, _) | Type::Slice(t) | Type::Option(t) => {
+            type_contains_string(t)
+        }
+        Type::Struct(_, args) => args.iter().any(type_contains_string),
+        Type::Result(a, b) | Type::Map(a, b) => {
+            type_contains_string(a) || type_contains_string(b)
+        }
+        Type::Tuple(ts) => ts.iter().any(type_contains_string),
+        Type::Function { params, ret } => {
+            if params.iter().any(type_contains_string) {
+                return true;
+            }
+            if let Some(r) = ret.as_ref() {
+                if type_contains_string(r) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// 裸 `String` 之外、在任意深度包含 String 的类型都属于「线性容器承载 String」
+/// （`Array<String>`/`Result<_,String>`/`Option<String>`/tuple/函数签名……）——
+/// 其线性布局存 i32，无法承载 GC String ref。裸 `String` 本身可由 ref 表示。
+fn is_linear_container_of_string(ty: &Type) -> bool {
+    !matches!(ty, Type::String)
+        && type_contains_string(ty)
+        && matches!(
+            ty,
+            Type::Array(_)
+                | Type::VArray(_, _)
+                | Type::Slice(_)
+                | Type::Option(_)
+                | Type::Struct(..)
+                | Type::Result(..)
+                | Type::Map(..)
+                | Type::Tuple(_)
+                | Type::Function { .. }
+        )
+}
+
+/// 扫描一组语句中「局部变量/参数被赋予线性容器承载 String 的类型」。
+fn stmts_have_string_container(stmts: &[crate::ast::Stmt]) -> bool {
+    use crate::ast::Stmt;
+    for st in stmts {
+        match st {
+            Stmt::Let { ty, .. } | Stmt::Var { ty, .. } | Stmt::Const { ty, .. } => {
+                if let Some(t) = ty {
+                    if is_linear_container_of_string(t) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::UnsafeBlock { body } => {
+                if stmts_have_string_container(body) {
+                    return true;
+                }
+            }
+            Stmt::WhileLet { body, .. } => {
+                if stmts_have_string_container(body) {
+                    return true;
+                }
+            }
+            Stmt::LocalFunc(f) => {
+                if f.params.iter().any(|p| is_linear_container_of_string(&p.ty)) {
+                    return true;
+                }
+                if f.return_type
+                    .as_ref()
+                    .map_or(false, is_linear_container_of_string)
+                {
+                    return true;
+                }
+                if stmts_have_string_container(&f.body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// G8b String 安全网：判定当前程序是否必须把 String 保持线性（i32）表示。
+///
+/// GC String（`(ref null $Str)`）无法进入线性内存。因此只要 String 出现在
+/// 线性布局位置——类/结构体字段（含裸 String）、枚举载荷、局部/参数/返回里的
+/// 线性容器（`Array<String>`/`Option<String>`/`Result<_,String>`/HashMap…）——
+/// 整个程序的 String 回退线性表示（与类安全网同构）。裸 String 的局部/参数/
+/// 返回仍可走 GC ref，故只在容器内触发。
+pub fn string_must_fallback(program: &Program) -> bool {
+    // 类/结构体字段：类含 String 字段即回退为线性布局，故裸 String 也算不安全。
+    for c in &program.classes {
+        if c.fields.iter().any(|f| type_contains_string(&f.ty)) {
+            return true;
+        }
+        for init in &c.inits {
+            if init.params.iter().any(|p| is_linear_container_of_string(&p.ty))
+                || stmts_have_string_container(&init.body)
+            {
+                return true;
+            }
+        }
+        if let Some(init) = &c.init {
+            if init.params.iter().any(|p| is_linear_container_of_string(&p.ty))
+                || stmts_have_string_container(&init.body)
+            {
+                return true;
+            }
+        }
+        for m in &c.methods {
+            if m.func.params.iter().any(|p| is_linear_container_of_string(&p.ty)) {
+                return true;
+            }
+            if m.func.return_type.as_ref().map_or(false, is_linear_container_of_string)
+                || stmts_have_string_container(&m.func.body)
+            {
+                return true;
+            }
+        }
+    }
+    for sd in &program.structs {
+        if sd.fields.iter().any(|f| type_contains_string(&f.ty)) {
+            return true;
+        }
+        for init in &sd.inits {
+            if init.params.iter().any(|p| is_linear_container_of_string(&p.ty))
+                || stmts_have_string_container(&init.body)
+            {
+                return true;
+            }
+        }
+    }
+    for e in &program.enums {
+        for v in &e.variants {
+            if let Some(p) = &v.payload {
+                if type_contains_string(p) {
+                    return true;
+                }
+            }
+        }
+    }
+    for f in &program.functions {
+        if f.params.iter().any(|p| is_linear_container_of_string(&p.ty)) {
+            return true;
+        }
+        if f.return_type.as_ref().map_or(false, is_linear_container_of_string)
+            || stmts_have_string_container(&f.body)
+        {
+            return true;
+        }
+    }
+    for ext in &program.extends {
+        for m in &ext.methods {
+            if m.params.iter().any(|p| is_linear_container_of_string(&p.ty)) {
+                return true;
+            }
+            if m.return_type.as_ref().map_or(false, is_linear_container_of_string)
+                || stmts_have_string_container(&m.body)
+            {
+                return true;
+            }
+        }
+    }
+    for c in &program.constants {
+        // 顶层常量若承载 String（尤其 Array<String>/HashMap<String,…>），线性存储不安全。
+        if type_contains_string(&c.ty) {
+            return true;
+        }
+    }
+    false
+}
 /// 与 `monomorph::type_mangle_suffix` 对齐的类型后缀（用于把泛型实参类型
 /// 还原为单态化后的类名，如 `Stack<Int64>` → `Stack$Int64`）。
 fn type_mangle_suffix(ty: &Type) -> String {
@@ -284,7 +466,12 @@ impl GcTypeMap {
             }
         }
         Self::debug_sets(&program.classes, &unsafe_names);
-        Self::build_from_classes_with(&program.classes, enabled, &unsafe_names)
+        // G8b：String 安全网——String 落入线性布局时整程序回退线性 String。
+        let string_gc = !string_must_fallback(program);
+        if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+            eprintln!("[gc] string_gc={}", string_gc);
+        }
+        Self::build_from_classes_with(&program.classes, enabled, &unsafe_names, string_gc)
     }
 
     /// 调试：打印候选/不安全集合（`CJWASM_GC_DEBUG=1`）。
@@ -305,13 +492,14 @@ impl GcTypeMap {
 
     /// 从类定义构建映射（不做容器分析；仅供测试/无 unsafe 信息时使用）。
     pub fn build_from_classes(classes: &[ClassDef], enabled: bool) -> Self {
-        Self::build_from_classes_with(classes, enabled, &HashSet::new())
+        Self::build_from_classes_with(classes, enabled, &HashSet::new(), true)
     }
 
     fn build_from_classes_with(
         classes: &[ClassDef],
         enabled: bool,
         unsafe_names: &HashSet<String>,
+        string_gc: bool,
     ) -> Self {
         let mut map = GcTypeMap {
             enabled,
@@ -545,8 +733,11 @@ impl GcTypeMap {
             }
         }
         // G8：String 的 GC array 类型排在全部 struct/array 之后。
-        map.string_type_index = Some(next_index);
-        next_index += 1;
+        // G8b：String 安全网触发时保持线性（不登记 string 类型）。
+        if string_gc {
+            map.string_type_index = Some(next_index);
+            next_index += 1;
+        }
         map.gc_type_count = next_index - GC_TYPE_BASE;
         let _ = struct_count;
         map
@@ -745,6 +936,16 @@ impl GcTypeMap {
     /// G8：`--gc` 下 String 是否为 GC array 表示。
     pub fn gc_string(&self) -> bool {
         self.string_type_index.is_some()
+    }
+
+    /// G8b：String 安全网二级回退——遇到非核心 String 方法等 lowering 错误时，
+    /// 关闭 GC String（回退线性 i32 表示）。string 类型是 rec group 末项，移除它
+    /// 不影响 struct/array 索引，仅令类型计数减一。
+    pub fn disable_string(&mut self) {
+        if self.string_type_index.is_some() {
+            self.string_type_index = None;
+            self.gc_type_count = self.gc_type_count.saturating_sub(1);
+        }
     }
 
     /// G8：String 值的 wasm 类型（GC=可空 str array ref，否则线性 i32）。
