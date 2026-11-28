@@ -148,6 +148,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             eprintln!("[gc] safety scan bad={:?}", bad);
         }
         if bad.is_empty() {
+            if std::env::var("CJWASM_DUMP_CHIR").is_ok() {
+                eprintln!("{:#?}", chir);
+            }
             return Ok(chir);
         }
         for n in bad {
@@ -167,8 +170,18 @@ fn collect_chir_unsafe(
                          out: &mut std::collections::HashSet<String>| {
         fn inner_ty(ty: &Type, map: &GcTypeMap, out: &mut std::collections::HashSet<String>) {
             match ty {
-                Type::Array(t) | Type::VArray(t, _) | Type::Option(t) | Type::Slice(t) => {
-                    mark_inner(t, map, out)
+                Type::Array(t) | Type::VArray(t, _) => {
+                    // G3：Array 仍是线性容器 → 其中类必须回退；G4 起 Array<类> 迁移。
+                    if !crate::chir::gc::GC4_ARRAYS {
+                        mark_inner(t, map, out)
+                    }
+                }
+                Type::Slice(t) => mark_inner(t, map, out),
+                Type::Option(t) => {
+                    // G3：Option<类> 是可空 ref；但 Option<线性容器> 仍要检查其内部。
+                    if !matches!(t.as_ref(), Type::Struct(_, _)) {
+                        inner_ty(t, map, out)
+                    }
                 }
                 Type::Result(a, b) | Type::Map(a, b) => {
                     mark_inner(a, map, out);
@@ -257,8 +270,16 @@ fn collect_chir_expr(
                             out.insert(name.clone());
                         }
                     }
-                    Type::Array(t) | Type::VArray(t, _) | Type::Option(t) | Type::Slice(t) => {
-                        walk(t, map, out)
+                    Type::Array(t) | Type::VArray(t, _) => {
+                        if !crate::chir::gc::GC4_ARRAYS {
+                            walk(t, map, out)
+                        }
+                    }
+                    Type::Slice(t) => walk(t, map, out),
+                    Type::Option(t) => {
+                        if !matches!(t.as_ref(), Type::Struct(_, _)) {
+                            walk(t, map, out)
+                        }
                     }
                     Type::Result(a, b) | Type::Map(a, b) => {
                         walk(a, map, out);

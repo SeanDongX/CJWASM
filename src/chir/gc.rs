@@ -40,11 +40,35 @@ pub struct GcStructLayout {
     pub super_type: Option<String>,
 }
 
+/// 单个 GC array 类型的布局（G4：`Array<Class>` → wasm array）。
+#[derive(Debug, Clone)]
+pub struct GcArrayLayout {
+    pub type_index: u32,
+    /// 元素类名（`structs` 的键）
+    pub elem_name: String,
+    /// 元素 struct 类型索引
+    pub elem_index: u32,
+}
+
 /// 叶子类 → GC struct 类型表。
 #[derive(Debug, Clone, Default)]
 pub struct GcTypeMap {
     pub enabled: bool,
     pub structs: HashMap<String, GcStructLayout>,
+    /// G4：元素类名 → `Array<类>` 的 wasm array 类型。
+    pub arrays: HashMap<String, GcArrayLayout>,
+    /// 全部 GC 子类型数量（struct + array），用于类型段 rec group 计数。
+    pub gc_type_count: u32,
+}
+
+/// 取 `Option<T>` 的内层类型（兼容 `Type::Option(T)` 与类型注解解析出的
+/// `Type::Struct("Option", [T])` 两种形态）。
+pub fn option_inner(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Option(t) => Some(t),
+        Type::Struct(n, args) if n == "Option" && args.len() == 1 => Some(&args[0]),
+        _ => None,
+    }
 }
 
 /// 字段类型是否为可作 GC struct 字段的值类型（G1 只迁移值字段）。
@@ -69,16 +93,34 @@ fn is_value_field_ty(ty: &Type) -> bool {
     )
 }
 
-/// 收集「出现在非值容器类型内」的类名（Array/Option/Result/Tuple/...）。
-/// G1 只迁移纯值字段叶子类；这些容器仍为线性表示，其中若承载类引用会违反
-/// 「ref 不得进线性内存」，故对应类必须回退线性路径。
+/// G4 开关：`Array<注册类>` → wasm array。G3 阶段保持 false（Array 仍走线性
+/// 路径，安全网会把出现在 Array 中的类整体回退）。
+pub const GC4_ARRAYS: bool = true;
+
+/// 收集「出现在非值容器类型内」的类名（Array/Result/Tuple/...）。
+/// Option<类> 自 G3 起是可空 typed ref（不再回退）；Array<类> 自 G4 起是
+/// wasm array。其余容器（Result/Tuple/Map/Slice/Function）仍为线性表示，
+/// 其中若承载类引用会违反「ref 不得进线性内存」，故对应类必须回退。
 fn collect_container_structs(ty: &Type, out: &mut HashSet<String>) {
     match ty {
         Type::Struct(name, _) => {
             out.insert(name.clone());
         }
-        Type::Array(t) | Type::VArray(t, _) | Type::Option(t) | Type::Slice(t) => {
-            collect_container_structs(t, out)
+        Type::Array(t) | Type::VArray(t, _) => {
+            if GC4_ARRAYS {
+                // G4：Array<类> 整体迁移，元素类不必回退
+                let _ = t;
+            } else {
+                collect_container_structs(t, out)
+            }
+        }
+        Type::Slice(t) => collect_container_structs(t, out),
+        Type::Option(t) => {
+            // G3：Option<类> 是可空 ref，不回退；但嵌套容器要检查
+            match t.as_ref() {
+                Type::Struct(..) => {}
+                _ => collect_container_structs(t, out),
+            }
         }
         Type::Result(a, b) | Type::Map(a, b) => {
             collect_container_structs(a, out);
@@ -104,10 +146,15 @@ fn collect_container_structs(ty: &Type, out: &mut HashSet<String>) {
 /// 顶层类型注解：裸 `Struct(name)` 安全；容器内的类引用标记为 unsafe。
 fn mark_unsafe_ty(ty: &Type, out: &mut HashSet<String>) {
     match ty {
-        Type::Struct(_, args) if !args.is_empty() => {
-            // 泛型实参中的类同样视为容器内引用
-            for a in args {
-                collect_container_structs(a, out);
+        Type::Struct(name, args) if !args.is_empty() => {
+            // `Option<T>` 自 G3 起是可空 ref（T 为类时合法）；`Array<T>` 自 G4 起
+            // 是 wasm array。二者不再把实参类标记为 unsafe。
+            let exempt = name == "Option" || (GC4_ARRAYS && name == "Array");
+            if !exempt {
+                // 泛型实参中的类同样视为容器内引用
+                for a in args {
+                    collect_container_structs(a, out);
+                }
             }
         }
         Type::Struct(..) => {}
@@ -225,7 +272,24 @@ impl GcTypeMap {
                 walk_stmt_types(&init.body, &mut unsafe_names);
             }
         }
+        Self::debug_sets(&program.classes, &unsafe_names);
         Self::build_from_classes_with(&program.classes, enabled, &unsafe_names)
+    }
+
+    /// 调试：打印候选/不安全集合（`CJWASM_GC_DEBUG=1`）。
+    pub fn debug_sets(classes: &[ClassDef], unsafe_names: &HashSet<String>) {
+        if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+            eprintln!(
+                "[gc] unsafe={:?} classes={:?}",
+                unsafe_names,
+                classes.iter().map(|c| &c.name).collect::<Vec<_>>()
+            );
+            for c in classes {
+                for f in &c.fields {
+                    eprintln!("[gc]   {}.{}: {:?}", c.name, f.name, f.ty);
+                }
+            }
+        }
     }
 
     /// 从类定义构建映射（不做容器分析；仅供测试/无 unsafe 信息时使用）。
@@ -241,6 +305,8 @@ impl GcTypeMap {
         let mut map = GcTypeMap {
             enabled,
             structs: HashMap::new(),
+            arrays: HashMap::new(),
+            gc_type_count: 0,
         };
         if !enabled {
             return map;
@@ -252,10 +318,10 @@ impl GcTypeMap {
                 has_children.insert(parent.clone());
             }
         }
-        let mut next_index = GC_TYPE_BASE;
+        // 1) 候选集：叶子类（无 extends / 无子类 / 无接口）、非泛型、非抽象，
+        //    且未出现在线性容器中。
+        let mut candidates: HashSet<String> = HashSet::new();
         for cd in classes {
-            // G1 迁移条件：叶子类（无 extends / 无子类 / 无接口）、非泛型、非抽象、
-            // 且字段均为值类型。
             if cd.extends.is_some()
                 || has_children.contains(&cd.name)
                 || !cd.implements.is_empty()
@@ -265,7 +331,48 @@ impl GcTypeMap {
             {
                 continue;
             }
-            if !cd.fields.iter().all(|f| is_value_field_ty(&f.ty)) {
+            candidates.insert(cd.name.clone());
+        }
+        // 2) 定点：字段全部可 GC 表示的类才保留。自引用/互引用（Option<Self>、
+        //    Self 字段）因候选取自名字集合而天然支持。
+        fn field_ok(ty: &Type, candidates: &HashSet<String>) -> bool {
+            if is_value_field_ty(ty) {
+                return true;
+            }
+            // 先判 Option（类型注解解析出的 `Struct("Option",[T])` 也走这里）
+            if let Some(inner) = option_inner(ty) {
+                return field_ok(inner, candidates);
+            }
+            match ty {
+                Type::Struct(name, _) => candidates.contains(name),
+                Type::Array(inner) | Type::VArray(inner, _) if GC4_ARRAYS => {
+                    matches!(inner.as_ref(), Type::Struct(_, _)) && field_ok(inner, candidates)
+                }
+                _ => false,
+            }
+        }
+        loop {
+            let mut removed = Vec::new();
+            for cd in classes {
+                if !candidates.contains(&cd.name) {
+                    continue;
+                }
+                if !cd.fields.iter().all(|f| field_ok(&f.ty, &candidates)) {
+                    removed.push(cd.name.clone());
+                }
+            }
+            if removed.is_empty() {
+                break;
+            }
+            for n in removed {
+                candidates.remove(&n);
+            }
+        }
+        // 3) 分配类型索引：struct 按声明顺序从 GC_TYPE_BASE 起；array 紧随其后，
+        //    也为每个已登记类各分配一个 `Array<类>` 类型（默认元素，多余类型无害）。
+        let mut next_index = GC_TYPE_BASE;
+        for cd in classes {
+            if !candidates.contains(&cd.name) {
                 continue;
             }
             // 声明顺序累加字节偏移（叶子类无 vtable，与 lower.rs 的类布局一致）
@@ -292,6 +399,24 @@ impl GcTypeMap {
             );
             next_index += 1;
         }
+        let struct_count = next_index - GC_TYPE_BASE;
+        if GC4_ARRAYS {
+            for cd in classes {
+                let Some(layout) = map.structs.get(&cd.name) else { continue };
+                let elem_index = layout.type_index;
+                map.arrays.insert(
+                    cd.name.clone(),
+                    GcArrayLayout {
+                        type_index: next_index,
+                        elem_name: cd.name.clone(),
+                        elem_index,
+                    },
+                );
+                next_index += 1;
+            }
+        }
+        map.gc_type_count = next_index - GC_TYPE_BASE;
+        let _ = struct_count;
         map
     }
 
@@ -303,6 +428,28 @@ impl GcTypeMap {
         self.resolve_struct_name(ty)
             .and_then(|n| self.structs.get(n))
             .map(|l| l.type_index)
+    }
+
+    /// `Array<T>`/`VArray<T, N>` 且 T 为已登记类 → 该 array 类型索引（G4）。
+    pub fn array_index_of(&self, ty: &Type) -> Option<u32> {
+        if !self.enabled || !GC4_ARRAYS {
+            return None;
+        }
+        let elem = match ty {
+            Type::Array(t) | Type::VArray(t, _) => t.as_ref(),
+            _ => return None,
+        };
+        let name = self.resolve_struct_name(elem)?;
+        self.arrays.get(name).map(|a| a.type_index)
+    }
+
+    /// `Option<T>` 且 T 为已登记类 → 该 struct 类型索引（可空 ref 的目标）。
+    pub fn option_heap_index(&self, ty: &Type) -> Option<u32> {
+        if !self.enabled {
+            return None;
+        }
+        let inner = option_inner(ty)?;
+        self.type_of(inner)
     }
 
     /// 解析 AST 类型到映射表中的类名：先按原名，再按单态化名（`Name$T1$T2`）。
@@ -324,10 +471,34 @@ impl GcTypeMap {
         None
     }
 
-    /// 类型映射：登记类型 → 非空 typed ref；其余沿用 `to_wasm()`。
+    /// 类型映射：登记类型 → 非空 typed ref；`Option<登记类>` → 可空 typed ref；
+    /// `Array<登记类>` → 非空 array ref（G4）；其余沿用 `to_wasm()`。
     pub fn gc_wasm_ty(&self, ty: &Type) -> ValType {
         match ty {
             Type::Unit | Type::Nothing => ValType::I32,
+            Type::Option(_) => match self.option_heap_index(ty) {
+                Some(idx) => ValType::Ref(RefType {
+                    nullable: true,
+                    heap_type: HeapType::Concrete(idx),
+                }),
+                None => ty.to_wasm(),
+            },
+            Type::Array(_) | Type::VArray(_, _) => match self.array_index_of(ty) {
+                Some(idx) => ValType::Ref(RefType {
+                    nullable: false,
+                    heap_type: HeapType::Concrete(idx),
+                }),
+                None => ty.to_wasm(),
+            },
+            Type::Struct(name, args) if name == "Option" && args.len() == 1 => {
+                match self.option_heap_index(ty) {
+                    Some(idx) => ValType::Ref(RefType {
+                        nullable: true,
+                        heap_type: HeapType::Concrete(idx),
+                    }),
+                    None => ty.to_wasm(),
+                }
+            }
             _ => match self.type_of(ty) {
                 Some(idx) => ValType::Ref(RefType {
                     nullable: false,

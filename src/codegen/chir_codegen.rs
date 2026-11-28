@@ -10,6 +10,7 @@ use wasm_encoder::{
     GlobalSection, GlobalType, ImportSection, Instruction, MemArg, MemorySection,
     MemoryType, Module, TypeSection, ValType, ConstExpr,
     CompositeInnerType, CompositeType, FieldType, StorageType, StructType, SubType,
+    ArrayType, HeapType, RefType,
 };
 use std::collections::HashMap;
 
@@ -202,6 +203,10 @@ pub struct CHIRCodeGen {
     gc_types: crate::chir::GcTypeMap,
     /// G1：WasmGC 模式总开关（CHIRProgram.gc）。
     gc: bool,
+    /// G3：`TypeSection::rec()` 只把 rec group 计为 1 个类型项，但组内 N 个子类型
+    /// 各占一个类型索引。此处记录 `N-1`，后续所有函数类型索引按
+    /// `types.len() + gc_type_extra` 计算（不依赖 TypeSection::len 的真实索引）。
+    gc_type_extra: u32,
 }
 
 impl CHIRCodeGen {
@@ -224,7 +229,13 @@ impl CHIRCodeGen {
             expr_scratch_depth: std::cell::Cell::new(0),
             gc_types: crate::chir::GcTypeMap::default(),
             gc: false,
+            gc_type_extra: 0,
         }
+    }
+
+    /// 类型索引：`TypeSection::len()` 加上 rec group 的内部子类型补偿。
+    fn type_index(&self, types: &TypeSection) -> u32 {
+        types.len() + self.gc_type_extra
     }
 
     /// 取得一个 4 字节临时内存槽（供复合字面量在求值子表达式期间暂存指针）。
@@ -456,7 +467,7 @@ impl CHIRCodeGen {
                 let key = (params.clone(), results.clone());
                 let mut map = self.func_type_by_sig.borrow_mut();
                 if !map.contains_key(&key) {
-                    let idx = types.len();
+                    let idx = self.type_index(types);
                     types.ty().function(params, results);
                     map.insert(key, idx);
                 }
@@ -628,19 +639,24 @@ impl CHIRCodeGen {
         // ty 1: proc_exit
         types.ty().function(WASI_PROC_EXIT_PARAMS.to_vec(), WASI_PROC_EXIT_RESULTS.to_vec());
         // ty 2: clock_time_get (i32, i64, i32) -> i32
-        let ty_clock = types.len();
+        let ty_clock = self.type_index(&types);
         types.ty().function(vec![ValType::I32, ValType::I64, ValType::I32], vec![ValType::I32]);
         // ty 3: random_get (i32, i32) -> i32
-        let ty_random = types.len();
+        let ty_random = self.type_index(&types);
         types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
-        // G1：GC rec group 紧随 4 个 WASI 类型之后，索引 GC_TYPE_BASE (4) 起，
-        // 与 lowering 侧 GcTypeMap 的 type_index 分配保持一致。
+        // G1/G3：GC rec group 紧随 4 个 WASI 类型之后，索引 GC_TYPE_BASE (4) 起。
+        // 整个组放进一个 rec group，使自引用/互引用（Option<Self>/Self 字段、
+        // Array<Self>）合法。`rec()` 只把组计为 1 个类型项，组内 N 个子类型各占
+        // 一个索引 → 记录 gc_type_extra=N-1，后续索引统一用 type_index()。
+        self.gc_type_extra = 0;
         if self.gc && !self.gc_types.structs.is_empty() {
             let mut layouts: Vec<&crate::chir::GcStructLayout> =
                 self.gc_types.structs.values().collect();
             layouts.sort_by_key(|l| l.type_index);
-            let mut subtypes: Vec<SubType> = Vec::with_capacity(layouts.len());
-            for layout in layouts {
+            let mut subtypes: Vec<SubType> = Vec::with_capacity(
+                self.gc_types.structs.len() + self.gc_types.arrays.len(),
+            );
+            for layout in &layouts {
                 let fields: Vec<FieldType> = layout
                     .fields
                     .iter()
@@ -660,12 +676,30 @@ impl CHIRCodeGen {
                     },
                 });
             }
-            // 注意：wasm-encoder 的 TypeSection::rec() 不增加内部 len 计数，
-            // 而 rec group 内 N 个子类型各占一个类型索引。G1 的叶子类字段均为
-            // 值类型（无自引用/互引用），逐个 `subtype` 发射既保持索引精确可算
-            // （GC_TYPE_BASE=4 起），也避免 len 计数与真实索引错位（R10）。
-            for st in &subtypes {
-                types.ty().subtype(st);
+            let mut arrays: Vec<&crate::chir::GcArrayLayout> =
+                self.gc_types.arrays.values().collect();
+            arrays.sort_by_key(|a| a.type_index);
+            for arr in arrays {
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            // 元素一律可空 ref，使 array.new_default 合法（R7）。
+                            element_type: StorageType::Val(ValType::Ref(RefType {
+                                nullable: true,
+                                heap_type: HeapType::Concrete(arr.elem_index),
+                            })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
+            if !subtypes.is_empty() {
+                let n = subtypes.len() as u32;
+                types.ty().rec(subtypes);
+                self.gc_type_extra = n - 1;
             }
         }
         // ty 4+: 用户函数
@@ -673,7 +707,7 @@ impl CHIRCodeGen {
         for func in &program.functions {
             let param_tys: Vec<ValType> = func.params.iter().map(|p| p.wasm_ty).collect();
             let result_tys = wasm_result_tys(&func.return_ty, func.return_wasm_ty);
-            let type_idx = types.len();
+            let type_idx = self.type_index(&types);
             types.ty().function(param_tys.clone(), result_tys.clone());
             user_type_indices.push(type_idx);
             self.func_type_by_sig.borrow_mut().entry((param_tys, result_tys)).or_insert(type_idx);
@@ -720,7 +754,7 @@ impl CHIRCodeGen {
             let has_user_start = program.functions.iter().any(|f| f.name == "_start");
             if self.checked && !has_user_start {
                 program.functions.iter().find(|f| f.name == "main").map(|main_func| {
-                    let ty_start = types.len();
+                    let ty_start = self.type_index(&types);
                     types.ty().function(vec![], vec![]);
                     functions.function(ty_start);
                     let start_idx = IMPORT_COUNT + user_count + RT_NAMES.len() as u32;
@@ -875,14 +909,14 @@ impl CHIRCodeGen {
     ) -> Vec<u32> {
         let mut rt_type_indices = Vec::new();
         // i64 → void: __rt_println_i64, __rt_print_i64
-        let ty_i64_void = types.len();
+        let ty_i64_void = self.type_index(types);
         types.ty().function(vec![ValType::I64], vec![]);
         functions.function(ty_i64_void);
         rt_type_indices.push(ty_i64_void); // println_i64
         functions.function(ty_i64_void);
         rt_type_indices.push(ty_i64_void); // print_i64
         // i32 → void: __rt_println_str, __rt_print_str, __rt_println_bool, __rt_print_bool
-        let ty_i32_void = types.len();
+        let ty_i32_void = self.type_index(types);
         types.ty().function(vec![ValType::I32], vec![]);
         functions.function(ty_i32_void);
         rt_type_indices.push(ty_i32_void); // println_str
@@ -893,29 +927,29 @@ impl CHIRCodeGen {
         functions.function(ty_i32_void);
         rt_type_indices.push(ty_i32_void); // print_bool
         // () → void: __rt_println_empty
-        let ty_void_void = types.len();
+        let ty_void_void = self.type_index(types);
         types.ty().function(vec![], vec![]);
         functions.function(ty_void_void);
         rt_type_indices.push(ty_void_void); // println_empty
         // i32 → i32: __alloc
-        let ty_i32_i32 = types.len();
+        let ty_i32_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32], vec![ValType::I32]);
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32); // __alloc
         // f64 → f64: sin, cos, tan, exp, log
-        let ty_f64_f64 = types.len();
+        let ty_f64_f64 = self.type_index(types);
         types.ty().function(vec![ValType::F64], vec![ValType::F64]);
         for _ in 0..5 {
             functions.function(ty_f64_f64);
             rt_type_indices.push(ty_f64_f64);
         }
         // (f64, f64) → f64: pow
-        let ty_f64f64_f64 = types.len();
+        let ty_f64f64_f64 = self.type_index(types);
         types.ty().function(vec![ValType::F64, ValType::F64], vec![ValType::F64]);
         functions.function(ty_f64f64_f64);
         rt_type_indices.push(ty_f64f64_f64);
         // i64 → i32: __i64_to_str (returns string pointer)
-        let ty_i64_i32 = types.len();
+        let ty_i64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I64], vec![ValType::I32]);
         functions.function(ty_i64_i32);
         rt_type_indices.push(ty_i64_i32);
@@ -923,22 +957,22 @@ impl CHIRCodeGen {
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32);
         // i32 → i64: __str_to_i64 (string pointer → i64)
-        let ty_i32_i64 = types.len();
+        let ty_i32_i64 = self.type_index(types);
         types.ty().function(vec![ValType::I32], vec![ValType::I64]);
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
         // (i32, i32) → i32: __str_concat (str_ptr, str_ptr → str_ptr)
-        let ty_i32i32_i32 = types.len();
+        let ty_i32i32_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
         // f64 → i32: __f64_to_str (float → string pointer)
-        let ty_f64_i32 = types.len();
+        let ty_f64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::F64], vec![ValType::I32]);
         functions.function(ty_f64_i32);
         rt_type_indices.push(ty_f64_i32);
         // () → i64: now (returns nanosecond timestamp)
-        let ty_void_i64 = types.len();
+        let ty_void_i64 = self.type_index(types);
         types.ty().function(vec![], vec![ValType::I64]);
         functions.function(ty_void_i64);
         rt_type_indices.push(ty_void_i64);
@@ -946,7 +980,7 @@ impl CHIRCodeGen {
         functions.function(ty_void_i64);
         rt_type_indices.push(ty_void_i64);
         // () → f64: randomFloat64
-        let ty_void_f64 = types.len();
+        let ty_void_f64 = self.type_index(types);
         types.ty().function(vec![], vec![ValType::F64]);
         functions.function(ty_void_f64);
         rt_type_indices.push(ty_void_f64);
@@ -964,33 +998,33 @@ impl CHIRCodeGen {
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32);
         // (i32, i32, i64) → i32: __str_index_of (haystack, needle, fromIndex → Option 盒指针)
-        let ty_i32i32i64_i32 = types.len();
+        let ty_i32i32i64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::I64], vec![ValType::I32]);
         functions.function(ty_i32i32i64_i32);
         rt_type_indices.push(ty_i32i32i64_i32);
         // (i32, i32, i32) → i32: __str_replace (str, old, new → new_str)
-        let ty_i32i32i32_i32 = types.len();
+        let ty_i32i32i32_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::I32], vec![ValType::I32]);
         functions.function(ty_i32i32i32_i32 as u32);
         rt_type_indices.push(ty_i32i32i32_i32 as u32);
         // Collections (order must match RT_NAMES)
         // () → i32: __arraylist_new
-        let ty_void_i32 = types.len();
+        let ty_void_i32 = self.type_index(types);
         types.ty().function(vec![], vec![ValType::I32]);
         functions.function(ty_void_i32);
         rt_type_indices.push(ty_void_i32);
         // (i32, i64) → void: __arraylist_append
-        let ty_i32i64_void = types.len();
+        let ty_i32i64_void = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64], vec![]);
         functions.function(ty_i32i64_void);
         rt_type_indices.push(ty_i32i64_void);
         // (i32, i64) → i64: __arraylist_get
-        let ty_i32i64_i64 = types.len();
+        let ty_i32i64_i64 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64], vec![ValType::I64]);
         functions.function(ty_i32i64_i64);
         rt_type_indices.push(ty_i32i64_i64);
         // (i32, i64, i64) → void: __arraylist_set
-        let ty_i32i64i64_void = types.len();
+        let ty_i32i64i64_void = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64, ValType::I64], vec![]);
         functions.function(ty_i32i64i64_void);
         rt_type_indices.push(ty_i32i64i64_void);
@@ -998,7 +1032,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32i64_i64);
         rt_type_indices.push(ty_i32i64_i64);
         // (i32) → i64: __arraylist_size
-        let ty_i32_i64 = types.len();
+        let ty_i32_i64 = self.type_index(types);
         types.ty().function(vec![ValType::I32], vec![ValType::I64]);
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
@@ -1012,7 +1046,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32i64_i64);
         rt_type_indices.push(ty_i32i64_i64);
         // (i32, i64) → i32: __hashmap_contains
-        let ty_i32i64_i32 = types.len();
+        let ty_i32i64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64], vec![ValType::I32]);
         functions.function(ty_i32i64_i32);
         rt_type_indices.push(ty_i32i64_i32);
@@ -1035,12 +1069,12 @@ impl CHIRCodeGen {
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
         // (i64, i64) → i64: __pow_i64
-        let ty_i64i64_i64 = types.len();
+        let ty_i64i64_i64 = self.type_index(types);
         types.ty().function(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
         functions.function(ty_i64i64_i64);
         rt_type_indices.push(ty_i64i64_i64);
         // (f64, f64) → f64: __pow_f64
-        let ty_f64f64_f64 = types.len();
+        let ty_f64f64_f64 = self.type_index(types);
         types.ty().function(vec![ValType::F64, ValType::F64], vec![ValType::F64]);
         functions.function(ty_f64f64_f64);
         rt_type_indices.push(ty_f64f64_f64);
@@ -1075,27 +1109,27 @@ impl CHIRCodeGen {
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
         // __arr_get_i64: (i32, i32) → i64
-        let ty_i32i32_i64 = types.len();
+        let ty_i32i32_i64 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::I64]);
         functions.function(ty_i32i32_i64);
         rt_type_indices.push(ty_i32i32_i64);
         // __arr_get_f64: (i32, i32) → f64
-        let ty_i32i32_f64 = types.len();
+        let ty_i32i32_f64 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::F64]);
         functions.function(ty_i32i32_f64);
         rt_type_indices.push(ty_i32i32_f64);
         // __arr_set_i32: (i32, i32, i32) → ()
-        let ty_i32i32i32_void = types.len();
+        let ty_i32i32i32_void = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::I32], vec![]);
         functions.function(ty_i32i32i32_void);
         rt_type_indices.push(ty_i32i32i32_void);
         // __arr_set_i64: (i32, i32, i64) → ()
-        let ty_i32i32i64_void = types.len();
+        let ty_i32i32i64_void = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::I64], vec![]);
         functions.function(ty_i32i32i64_void);
         rt_type_indices.push(ty_i32i32i64_void);
         // __arr_set_f64: (i32, i32, f64) → ()
-        let ty_i32i32f64_void = types.len();
+        let ty_i32i32f64_void = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::F64], vec![]);
         functions.function(ty_i32i32f64_void);
         rt_type_indices.push(ty_i32i32f64_void);
@@ -5338,6 +5372,38 @@ impl CHIRCodeGen {
                 }
             }
 
+            // G3：可空 typed ref 基础操作
+            CHIRExprKind::RefNull(heap_idx) => {
+                func.instruction(&Instruction::RefNull(HeapType::Concrete(*heap_idx)));
+            }
+            CHIRExprKind::RefIsNull(inner) => {
+                self.emit_expr(inner, func);
+                func.instruction(&Instruction::RefIsNull);
+            }
+            CHIRExprKind::RefAsNonNull(inner) => {
+                self.emit_expr(inner, func);
+                func.instruction(&Instruction::RefAsNonNull);
+            }
+
+            // G4：wasm array 基础操作
+            CHIRExprKind::ArrayNewDefault(len) => {
+                let type_idx = self.gc_types.array_index_of(&expr.ty).unwrap_or(u32::MAX);
+                self.emit_expr(len, func);
+                if !self.expr_produces_wasm_value_ctx(len) {
+                    func.instruction(&Instruction::I32Const(0));
+                } else if len.wasm_ty == ValType::I64 {
+                    func.instruction(&Instruction::I32WrapI64);
+                }
+                func.instruction(&Instruction::ArrayNewDefault(type_idx));
+            }
+            CHIRExprKind::ArrayLen(array) => {
+                self.emit_expr(array, func);
+                func.instruction(&Instruction::ArrayLen);
+                if expr.wasm_ty == ValType::I64 {
+                    func.instruction(&Instruction::I64ExtendI32U);
+                }
+            }
+
             CHIRExprKind::If { cond, then_block, else_block } => {
                 self.emit_expr(cond, func);
                 if !self.expr_produces_wasm_value_ctx(cond) {
@@ -5414,6 +5480,26 @@ impl CHIRCodeGen {
             }
 
             CHIRExprKind::ArrayGet { array, index } => {
+                // G4：GC array 读 → array.get（元素存储为可空 ref）
+                if matches!(array.wasm_ty, ValType::Ref(_)) {
+                    if let Some(aidx) = self.gc_types.array_index_of(&array.ty) {
+                        self.emit_expr(array, func);
+                        self.emit_expr(index, func);
+                        if !self.expr_produces_wasm_value_ctx(index) {
+                            func.instruction(&Instruction::I32Const(0));
+                        } else if index.wasm_ty == ValType::I64 {
+                            func.instruction(&Instruction::I32WrapI64);
+                        }
+                        func.instruction(&Instruction::ArrayGet(aidx));
+                        // 存储元素为 (ref null $T)，读出后按表达式非空性收紧。
+                        if let ValType::Ref(rt) = expr.wasm_ty {
+                            if !rt.nullable {
+                                func.instruction(&Instruction::RefAsNonNull);
+                            }
+                        }
+                        return;
+                    }
+                }
                 // w31a：检查模式下数组读经越界检查助手（越界 → trap）。
                 let chk_name = match expr.wasm_ty {
                     ValType::I32 => Some(RT_CHK_ARR_GET_I32),
@@ -5776,6 +5862,20 @@ impl CHIRCodeGen {
             }
 
             CHIRExprKind::ArrayLiteral { elements } => {
+                // G4：元素为 GC ref 的字面量 → array.new_fixed（元素按序压栈）。
+                if let Some(aidx) = self.gc_types.array_index_of(&expr.ty) {
+                    for elem in elements {
+                        self.emit_expr(elem, func);
+                        if !self.expr_produces_wasm_value_ctx(elem) {
+                            emit_zero(elem.wasm_ty, func);
+                        }
+                    }
+                    func.instruction(&Instruction::ArrayNewFixed {
+                        array_type_index: aidx,
+                        array_size: elements.len() as u32,
+                    });
+                    return;
+                }
                 let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
                 let elem_count = elements.len();
                 // 元素槽宽必须与 ArrayGet/ArraySet 的读写步长一致：二者均以
@@ -5861,6 +5961,24 @@ impl CHIRCodeGen {
             }
 
             CHIRExprKind::ArraySet { array, index, value } => {
+                // G4：GC array 写 → array.set
+                if matches!(array.wasm_ty, ValType::Ref(_)) {
+                    if let Some(aidx) = self.gc_types.array_index_of(&array.ty) {
+                        self.emit_expr(array, func);
+                        self.emit_expr(index, func);
+                        if !self.expr_produces_wasm_value_ctx(index) {
+                            func.instruction(&Instruction::I32Const(0));
+                        } else if index.wasm_ty == ValType::I64 {
+                            func.instruction(&Instruction::I32WrapI64);
+                        }
+                        self.emit_expr(value, func);
+                        if !self.expr_produces_wasm_value_ctx(value) {
+                            emit_zero(value.wasm_ty, func);
+                        }
+                        func.instruction(&Instruction::ArraySet(aidx));
+                        return;
+                    }
+                }
                 // w31a：检查模式下数组写经越界检查助手（越界 → trap）。
                 let chk_name = match value.wasm_ty {
                     ValType::I32 => Some(RT_CHK_ARR_SET_I32),
@@ -6152,6 +6270,24 @@ impl CHIRCodeGen {
                 emit_store(value.wasm_ty, func);
             }
             CHIRLValue::Index { array, index } => {
+                // G4：GC array 下标赋值 → array.set
+                if matches!(array.wasm_ty, ValType::Ref(_)) {
+                    if let Some(aidx) = self.gc_types.array_index_of(&array.ty) {
+                        self.emit_expr(array, func);
+                        self.emit_expr(index, func);
+                        if !self.expr_produces_wasm_value_ctx(index) {
+                            func.instruction(&Instruction::I32Const(0));
+                        } else if index.wasm_ty == ValType::I64 {
+                            func.instruction(&Instruction::I32WrapI64);
+                        }
+                        self.emit_expr(value, func);
+                        if !self.expr_produces_wasm_value_ctx(value) {
+                            emit_zero(value.wasm_ty, func);
+                        }
+                        func.instruction(&Instruction::ArraySet(aidx));
+                        return;
+                    }
+                }
                 self.emit_expr(array, func);
                 if !self.expr_produces_wasm_value_ctx(array) {
                     emit_zero(ValType::I32, func);
@@ -6251,6 +6387,85 @@ impl CHIRCodeGen {
         self.loop_break_depth.set(prev);
     }
 
+    /// G3：GC ref subject 的 match —— 用 `ref.is_null` 判定 Option 的 Some/None
+    /// （subject 已由 lowering 落到 ref 局部，重读用 local.get，不写线性内存）。
+    fn emit_match_gc(
+        &self,
+        subject: &CHIRExpr,
+        arms: &[crate::chir::CHIRMatchArm],
+        result_ty: ValType,
+        func: &mut wasm_encoder::Function,
+    ) {
+        use crate::chir::CHIRPattern;
+        let match_base_depth = self.loop_break_depth.get();
+        let block_ty = BlockType::Result(result_ty);
+        let arm_count = arms.len();
+        let mut opened: u32 = 0;
+        for (i, arm) in arms.iter().enumerate() {
+            let is_last = i == arm_count - 1;
+            match &arm.pattern {
+                CHIRPattern::Wildcard | CHIRPattern::Binding(_) => {
+                    if let CHIRPattern::Binding(local_idx) = &arm.pattern {
+                        self.emit_expr(subject, func);
+                        func.instruction(&Instruction::LocalSet(*local_idx));
+                    }
+                    if let Some(guard_expr) = &arm.guard {
+                        self.emit_expr(guard_expr, func);
+                        if !self.expr_produces_wasm_value_ctx(guard_expr) {
+                            func.instruction(&Instruction::I32Const(0));
+                        } else if guard_expr.wasm_ty == ValType::I64 {
+                            func.instruction(&Instruction::I32WrapI64);
+                        }
+                        func.instruction(&Instruction::If(block_ty));
+                        self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
+                        func.instruction(&Instruction::Else);
+                        if is_last {
+                            emit_zero(result_ty, func);
+                        }
+                        opened += 1;
+                    } else {
+                        self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, false, func);
+                        for _ in 0..opened {
+                            func.instruction(&Instruction::End);
+                        }
+                        return;
+                    }
+                }
+                CHIRPattern::Variant { discriminant, payload_binding, .. } => {
+                    // Option 的 GC 表示：discriminant 1=Some（非 null），0=None（null）。
+                    self.emit_expr(subject, func);
+                    func.instruction(&Instruction::RefIsNull);
+                    if *discriminant == 1 {
+                        func.instruction(&Instruction::I32Eqz);
+                    }
+                    func.instruction(&Instruction::If(block_ty));
+                    if let Some(bind_idx) = payload_binding {
+                        self.emit_expr(subject, func);
+                        func.instruction(&Instruction::RefAsNonNull);
+                        func.instruction(&Instruction::LocalSet(*bind_idx));
+                    }
+                    self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
+                    func.instruction(&Instruction::Else);
+                    if is_last {
+                        emit_zero(result_ty, func);
+                    }
+                    opened += 1;
+                }
+                _ => {
+                    // 其它模式不适用于 GC Option；按通配处理。
+                    self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, false, func);
+                    for _ in 0..opened {
+                        func.instruction(&Instruction::End);
+                    }
+                    return;
+                }
+            }
+        }
+        for _ in 0..opened {
+            func.instruction(&Instruction::End);
+        }
+    }
+
     fn emit_match(
         &self,
         subject: &CHIRExpr,
@@ -6260,6 +6475,11 @@ impl CHIRCodeGen {
     ) {
         use crate::chir::{CHIRPattern, CHIRLiteral};
 
+        // G3：ref subject 走 null 判定路径（不得存线性内存）
+        if matches!(subject.wasm_ty, ValType::Ref(_)) {
+            self.emit_match_gc(subject, arms, result_ty, func);
+            return;
+        }
         // 暂存 subject 到 mem[60] (IO buffer 保留区)
         const MATCH_SAVE: i32 = 60;
         func.instruction(&Instruction::I32Const(MATCH_SAVE));

@@ -89,6 +89,20 @@ pub enum CHIRExprKind {
         to_ty: ValType,
     },
 
+    // WasmGC typed ref 基础操作（G3）
+    /// 可空 ref 的 null，参数为具体 heap type 索引（`ref.null $T`）。
+    RefNull(u32),
+    /// `ref.is_null`（结果 i32）。
+    RefIsNull(Box<CHIRExpr>),
+    /// `ref.as_non_null`（可空 ref → 非空 ref）。
+    RefAsNonNull(Box<CHIRExpr>),
+
+    // WasmGC array（G4）
+    /// `array.new_default $A`（长度取自参数，元素为默认值/空 ref）。
+    ArrayNewDefault(Box<CHIRExpr>),
+    /// `array.len $A`。
+    ArrayLen(Box<CHIRExpr>),
+
     // 数组/元组
     ArrayNew {
         len: Box<CHIRExpr>,

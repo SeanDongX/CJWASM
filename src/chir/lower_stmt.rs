@@ -17,9 +17,15 @@ impl<'a> LoweringContext<'a> {
                     value_chir = self.insert_cast_if_needed(value_chir, decl_wasm);
                     decl_wasm
                 } else if let Pattern::Binding(name) = pattern {
-                    self.type_ctx.locals.get(name.as_str())
-                        .map(|t| self.gc_wasm_ty(t))
-                        .unwrap_or(value_chir.wasm_ty)
+                    // G3/G4：值本身是 GC typed ref 时以实际值为准（type_ctx 的推断
+                    // 对 Option/Array 等引用常退化为标量，不能据此声明局部类型）。
+                    if matches!(value_chir.wasm_ty, wasm_encoder::ValType::Ref(_)) {
+                        value_chir.wasm_ty
+                    } else {
+                        self.type_ctx.locals.get(name.as_str())
+                            .map(|t| self.gc_wasm_ty(t))
+                            .unwrap_or(value_chir.wasm_ty)
+                    }
                 } else {
                     value_chir.wasm_ty
                 };
@@ -61,9 +67,15 @@ impl<'a> LoweringContext<'a> {
                     value_chir = self.insert_cast_if_needed(value_chir, decl_wasm);
                     decl_wasm
                 } else if let Pattern::Binding(name) = pattern {
-                    self.type_ctx.locals.get(name.as_str())
-                        .map(|t| self.gc_wasm_ty(t))
-                        .unwrap_or(value_chir.wasm_ty)
+                    // G3/G4：值本身是 GC typed ref 时以实际值为准（type_ctx 的推断
+                    // 对 Option/Array 等引用常退化为标量，不能据此声明局部类型）。
+                    if matches!(value_chir.wasm_ty, wasm_encoder::ValType::Ref(_)) {
+                        value_chir.wasm_ty
+                    } else {
+                        self.type_ctx.locals.get(name.as_str())
+                            .map(|t| self.gc_wasm_ty(t))
+                            .unwrap_or(value_chir.wasm_ty)
+                    }
                 } else {
                     value_chir.wasm_ty
                 };

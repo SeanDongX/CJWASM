@@ -21,6 +21,6 @@ pub mod optimize;
 
 pub use types::*;
 pub use builder::CHIRBuilder;
-pub use gc::{GcTypeMap, GcStructLayout, GcField};
+pub use gc::{GcTypeMap, GcStructLayout, GcField, GcArrayLayout};
 pub use type_inference::TypeInferenceContext;
 pub use lower::{lower_program, lower_function};
