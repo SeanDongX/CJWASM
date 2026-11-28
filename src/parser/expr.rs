@@ -803,7 +803,21 @@ impl Parser {
                             }
                             Expr::Integer(i64::MAX)
                         } else {
-                            self.parse_expr()?
+                            let e = self.parse_expr()?;
+                            // w54b：SliceExpr 不含 inclusive 字段，含端上界改写为 end+1。
+                            // 非 Int64 后缀字面量 / 嵌套 Range（`..=2..=3` 非结合）
+                            // 保持原样，交由 sema 报错。
+                            let leave_as_is = matches!(&e, Expr::IntegerSuffixed(_, s) if *s != IntSuffix::I64)
+                                || matches!(&e, Expr::Range { .. });
+                            if is_inclusive && !leave_as_is {
+                                Expr::Binary {
+                                    op: BinOp::Add,
+                                    left: Box::new(e),
+                                    right: Box::new(Expr::Integer(1)),
+                                }
+                            } else {
+                                e
+                            }
                         };
                         self.expect(Token::RBracket)?;
                         expr = Expr::SliceExpr {
@@ -851,6 +865,19 @@ impl Parser {
                                     }),
                                 };
                             } else {
+                                // w54b：SliceExpr 不含 inclusive 字段，含端上界改写为 end+1。
+                                // 非 Int64 后缀字面量 / 嵌套 Range 保持原样，交由 sema 报错。
+                                let leave_as_is = matches!(end.as_ref(), Expr::IntegerSuffixed(_, s) if *s != IntSuffix::I64)
+                                    || matches!(end.as_ref(), Expr::Range { .. });
+                                let end = if inclusive && !leave_as_is {
+                                    Box::new(Expr::Binary {
+                                        op: BinOp::Add,
+                                        left: end,
+                                        right: Box::new(Expr::Integer(1)),
+                                    })
+                                } else {
+                                    end
+                                };
                                 expr = Expr::SliceExpr {
                                     array: Box::new(expr),
                                     start,

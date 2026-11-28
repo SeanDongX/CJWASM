@@ -364,11 +364,30 @@ impl TypeInferenceContext {
                 }
             }
 
+            // w54b: 切片表达式 `s[start..end]` → String（String 接收者）
+            Expr::SliceExpr { array, .. } => {
+                let arr_ty = self.infer_expr(array)?;
+                match arr_ty {
+                    Type::String => Ok(Type::String),
+                    Type::Array(elem) => Ok(Type::Array(elem)),
+                    _ => Ok(Type::Int32),
+                }
+            }
+
             // 数组索引
-            Expr::Index { array, .. } => {
+            Expr::Index { array, index } => {
                 let arr_ty = self.infer_expr(array)?;
                 match arr_ty {
                     Type::Array(elem_ty) => Ok(*elem_ty),
+                    // w54b: String 下标 —— 区间切片返回新 String（UTF-8 字节切片），
+                    // 单下标返回 UInt8（cjc 语义：`"abc"[0]` → 97）。
+                    Type::String => {
+                        if matches!(index.as_ref(), Expr::Range { .. }) {
+                            Ok(Type::String)
+                        } else {
+                            Ok(Type::UInt8)
+                        }
+                    }
                     Type::Tuple(types) => {
                         // 元组索引，返回第一个元素类型（简化）
                         Ok(types.first().cloned().unwrap_or(Type::Int64))
@@ -397,6 +416,12 @@ impl TypeInferenceContext {
             // Option：Some(v) → Option<Tv>；None 无载荷类型信息（Option<Nothing>）
             Expr::Some(inner) => Ok(Type::Option(Box::new(self.infer_expr(inner)?))),
             Expr::None => Ok(Type::Option(Box::new(Type::Nothing))),
+
+            // w54b: Ordering 变体（Ordering.LT 等）→ Ordering 类型，使插值/toString
+            // 走枚举字符串转换；其余枚举保持旧行为（I32 判别值）。
+            Expr::VariantConst { enum_name, .. } if enum_name == "Ordering" => {
+                Ok(Type::Struct("Ordering".to_string(), vec![]))
+            }
 
             // 结构体初始化
             Expr::StructInit { name, .. } => {
@@ -582,6 +607,17 @@ impl TypeInferenceContext {
                 _ => {}
             }
         }
+        // w54b: 数值/Bool 接收者的 toString 返回 String（含 for-in 的 UInt8 字节变量）
+        if matches!(
+            obj_ty,
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+                | Type::IntNative | Type::UInt8 | Type::UInt16 | Type::UInt32
+                | Type::UInt64 | Type::UIntNative
+                | Type::Float32 | Type::Float64 | Type::Bool
+        ) && matches!(method, "toString" | "format")
+        {
+            return Ok(Type::String);
+        }
         // String 接收者：镜像 lower_expr::try_lower_builtin_method 的返回类型。
         // 否则会落入通用 fallback 返回 Int64，导致 `let s = x.trim()` /
         // `let r = x.replace(..)` 等局部变量被错误推断为 Int64（wasm_ty=I64），
@@ -589,6 +625,13 @@ impl TypeInferenceContext {
         if matches!(obj_ty, Type::String) {
             match method {
                 "trim" | "replace" | "toString" => return Ok(Type::String),
+                // w54b: String API 余项
+                "trimAscii" | "toAsciiLower" | "toAsciiUpper"
+                | "padStart" | "padEnd" => return Ok(Type::String),
+                "split" | "lines" => return Ok(Type::Array(Box::new(Type::String))),
+                "count" => return Ok(Type::Int64),
+                // compare 返回 Ordering 枚举（LT/EQ/GT），与 cjc 一致
+                "compare" => return Ok(Type::Struct("Ordering".to_string(), vec![])),
                 "toInt64" => return Ok(Type::Int64),
                 // w51a: cjc 的 String.indexOf 返回 Option<Int64>（命中 Some(字节偏移)，未命中 None），
                 // 与 cjc 对齐，不再用 i64 -1 哨兵。
@@ -615,6 +658,15 @@ impl TypeInferenceContext {
                 "isEmpty" => return Ok(Type::Bool),
                 _ => {}
             }
+        }
+        // w54b: Rune.toString() → String（按字符）
+        if matches!(obj_ty, Type::Rune) && method == "toString" {
+            return Ok(Type::String);
+        }
+
+        // w54b: Ordering 枚举的 toString → "Ordering.LT"/"Ordering.EQ"/"Ordering.GT"
+        if matches!(obj_ty, Type::Struct(n, _) if n == "Ordering") && method == "toString" {
+            return Ok(Type::String);
         }
 
         // 优先按对象类型分派
@@ -647,6 +699,7 @@ impl TypeInferenceContext {
             ("HashSet", "size") => return Ok(Type::Int64),
             ("HashSet", "contains") => return Ok(Type::Int64),
             // Array
+            ("Array", "toString") => return Ok(Type::String),
             ("Array", "push" | "append" | "set" | "clear") => return Ok(Type::Unit),
             ("Array", "get" | "size" | "length") => return Ok(Type::Int64),
             ("Array", "isEmpty") => return Ok(Type::Bool),
@@ -757,9 +810,17 @@ impl TypeInferenceContext {
                     self.collect_locals_from_stmt(s);
                 }
             }
-            Stmt::For { var, body, .. } => {
-                // For 循环变量：类型保守推断为 I32（迭代器元素常为对象或整数）
-                self.add_local(var.clone(), Type::Int32);
+            Stmt::For { var, iterable, body } => {
+                // w54b：循环变量按可迭代对象元素类型推断，避免一律 Int32：
+                //   String → 逐字节 UInt8；Array<T> → T；Range → Int64。
+                // 插值依赖该类型（否则 String 元素会被当作整数指针打印）。
+                let elem_ty = match self.infer_expr(iterable) {
+                    Ok(Type::Array(e)) => (*e).clone(),
+                    Ok(Type::String) => Type::UInt8,
+                    Ok(Type::Range) => Type::Int64,
+                    _ => Type::Int32,
+                };
+                self.add_local(var.clone(), elem_ty);
                 for s in body {
                     self.collect_locals_from_stmt(s);
                 }
@@ -1132,6 +1193,59 @@ mod tests {
         );
         assert_eq!(ctx.infer_expr(&mk("isEmpty")).unwrap(), Type::Bool);
         assert_eq!(ctx.infer_expr(&mk("contains")).unwrap(), Type::Bool);
+    }
+
+    #[test]
+    fn test_infer_w54b_string_slice_split_compare() {
+        // w54b: String API 余项的返回类型推断
+        let ctx = TypeInferenceContext::new();
+        let m = |method: &str, args: Vec<Expr>, named: Vec<(String, Expr)>| Expr::MethodCall {
+            object: Box::new(Expr::String("a,b".into())),
+            method: method.into(),
+            args,
+            type_args: None,
+            named_args: named,
+        };
+        assert_eq!(
+            ctx.infer_expr(&m("split", vec![Expr::String(",".into())], vec![])).unwrap(),
+            Type::Array(Box::new(Type::String))
+        );
+        assert_eq!(
+            ctx.infer_expr(&m("lines", vec![], vec![])).unwrap(),
+            Type::Array(Box::new(Type::String))
+        );
+        assert_eq!(ctx.infer_expr(&m("trimAscii", vec![], vec![])).unwrap(), Type::String);
+        assert_eq!(ctx.infer_expr(&m("toAsciiLower", vec![], vec![])).unwrap(), Type::String);
+        assert_eq!(
+            ctx.infer_expr(&m("count", vec![Expr::String("a".into())], vec![])).unwrap(),
+            Type::Int64
+        );
+        assert_eq!(
+            ctx.infer_expr(&m("compare", vec![Expr::String("b".into())], vec![])).unwrap(),
+            Type::Struct("Ordering".into(), vec![])
+        );
+        // padStart 的 padding 是命名参数
+        assert_eq!(
+            ctx.infer_expr(&m(
+                "padStart",
+                vec![Expr::Integer(5)],
+                vec![("padding".into(), Expr::String("0".into()))]
+            ))
+            .unwrap(),
+            Type::String
+        );
+        // 区间切片 s[0..2] → String；单下标 s[0] → UInt8
+        let slice = Expr::SliceExpr {
+            array: Box::new(Expr::String("abc".into())),
+            start: Box::new(Expr::Integer(0)),
+            end: Box::new(Expr::Integer(2)),
+        };
+        assert_eq!(ctx.infer_expr(&slice).unwrap(), Type::String);
+        let idx = Expr::Index {
+            array: Box::new(Expr::String("abc".into())),
+            index: Box::new(Expr::Integer(0)),
+        };
+        assert_eq!(ctx.infer_expr(&idx).unwrap(), Type::UInt8);
     }
 
     #[test]

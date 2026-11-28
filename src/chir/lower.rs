@@ -241,6 +241,12 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__str_index_of_byte", "__str_last_index_of", "__str_last_index_of_byte",
         // w54a: Array API 余项（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__arr_index_of", "__arr_index_of_f", "__arr_slice", "__arr_concat",
+        // w54c: __u64_to_str 位于 RT_NAMES 中 w54a 与 w54b 之间，镜像表必须同步以保持索引对齐
+        "__u64_to_str",
+        // w54b: String API / 迭代 / 插值余项（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__str_split", "__str_substring", "__str_pad_start", "__str_pad_end",
+        "__str_ascii_lower", "__str_ascii_upper", "__str_count", "__str_compare",
+        "__str_lines", "__str_byte_at", "__rune_to_str",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -391,6 +397,23 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             variants: vec![
                 crate::ast::EnumVariant { name: "Ok".to_string(), payload: Some(Type::Int64) },
                 crate::ast::EnumVariant { name: "Err".to_string(), payload: Some(Type::String) },
+            ],
+            props: vec![],
+            derives_equatable: false,
+        });
+    }
+    // w54b: 内建 Ordering 枚举（String.compare 的返回值）。
+    // 判别值 LT=0 / EQ=1 / GT=2，与 __str_compare / 插值/toString 的映射一致。
+    if !program.enums.iter().any(|e| e.name == "Ordering") {
+        all_enums.push(crate::ast::EnumDef {
+            visibility: crate::ast::Visibility::Public,
+            name: "Ordering".to_string(),
+            type_params: vec![],
+            constraints: vec![],
+            variants: vec![
+                crate::ast::EnumVariant { name: "LT".to_string(), payload: None },
+                crate::ast::EnumVariant { name: "EQ".to_string(), payload: None },
+                crate::ast::EnumVariant { name: "GT".to_string(), payload: None },
             ],
             props: vec![],
             derives_equatable: false,

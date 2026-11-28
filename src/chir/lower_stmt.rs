@@ -348,7 +348,27 @@ impl<'a> LoweringContext<'a> {
                     let arr_local = self.alloc_local_typed(format!("__for_arr_{}", var), wasm_encoder::ValType::I32);
                     let idx_local = self.alloc_local_typed(format!("__for_idx_{}", var), wasm_encoder::ValType::I64);
                     let len_local = self.alloc_local_typed(format!("__for_len_{}", var), wasm_encoder::ValType::I64);
-                    let elem_local = self.alloc_local_typed(var.clone(), wasm_encoder::ValType::I64);
+                    // w54b：按可迭代对象类型确定元素类型：
+                    //   String → 逐字节 UInt8（cjc：for (ch in "abc") 得到 97,98,99）
+                    //   Array<T> → 元素类型 T（修正 Array<String> 的 4 字节步长）
+                    //   其它 → 保持旧行为（I64，8 字节步长）
+                    let iter_ty = self.type_ctx.infer_expr(iterable).ok();
+                    let is_str_iter = matches!(iter_ty, Some(crate::ast::Type::String));
+                    let (elem_ast_ty, elem_wasm_ty) = match &iter_ty {
+                        Some(crate::ast::Type::String) => {
+                            (crate::ast::Type::UInt8, wasm_encoder::ValType::I32)
+                        }
+                        Some(crate::ast::Type::Array(e)) => {
+                            let w = match &**e {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                                t => t.to_wasm(),
+                            };
+                            ((**e).clone(), w)
+                        }
+                        _ => (crate::ast::Type::Int64, wasm_encoder::ValType::I64),
+                    };
+                    self.local_ast_types.insert(var.clone(), elem_ast_ty.clone());
+                    let elem_local = self.alloc_local_typed(var.clone(), elem_wasm_ty);
                     
                     let arr_init = CHIRStmt::Let {
                         local_idx: arr_local,
@@ -393,20 +413,40 @@ impl<'a> LoweringContext<'a> {
                         },
                         crate::ast::Type::Bool, wasm_encoder::ValType::I32,
                     );
-                    // elem = arr[__idx]
-                    let elem_expr = crate::chir::CHIRExpr::new(
-                        crate::chir::CHIRExprKind::ArrayGet {
-                            array: Box::new(crate::chir::CHIRExpr::new(
-                                crate::chir::CHIRExprKind::Local(arr_local),
-                                crate::ast::Type::Int32, wasm_encoder::ValType::I32,
-                            )),
-                            index: Box::new(crate::chir::CHIRExpr::new(
-                                crate::chir::CHIRExprKind::Local(idx_local),
-                                crate::ast::Type::Int64, wasm_encoder::ValType::I64,
-                            )),
-                        },
-                        crate::ast::Type::Int64, wasm_encoder::ValType::I64,
-                    );
+                    // elem = arr[__idx]（String 用 __str_byte_at 逐字节读取）
+                    let elem_expr = if is_str_iter {
+                        let func_idx = self.rt_func_index("__str_byte_at").unwrap_or(0);
+                        crate::chir::CHIRExpr::new(
+                            crate::chir::CHIRExprKind::Call {
+                                func_idx,
+                                args: vec![
+                                    crate::chir::CHIRExpr::new(
+                                        crate::chir::CHIRExprKind::Local(arr_local),
+                                        crate::ast::Type::Int32, wasm_encoder::ValType::I32,
+                                    ),
+                                    crate::chir::CHIRExpr::new(
+                                        crate::chir::CHIRExprKind::Local(idx_local),
+                                        crate::ast::Type::Int64, wasm_encoder::ValType::I64,
+                                    ),
+                                ],
+                            },
+                            crate::ast::Type::UInt8, wasm_encoder::ValType::I32,
+                        )
+                    } else {
+                        crate::chir::CHIRExpr::new(
+                            crate::chir::CHIRExprKind::ArrayGet {
+                                array: Box::new(crate::chir::CHIRExpr::new(
+                                    crate::chir::CHIRExprKind::Local(arr_local),
+                                    crate::ast::Type::Int32, wasm_encoder::ValType::I32,
+                                )),
+                                index: Box::new(crate::chir::CHIRExpr::new(
+                                    crate::chir::CHIRExprKind::Local(idx_local),
+                                    crate::ast::Type::Int64, wasm_encoder::ValType::I64,
+                                )),
+                            },
+                            elem_ast_ty.clone(), elem_wasm_ty,
+                        )
+                    };
                     let elem_assign = CHIRStmt::Let { local_idx: elem_local, value: elem_expr };
                     // lower body
                     let mut body_block = self.lower_stmts_to_block(body)?;
