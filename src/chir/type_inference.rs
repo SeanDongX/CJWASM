@@ -286,6 +286,12 @@ impl TypeInferenceContext {
                 self.infer_unary_result(op, &expr_ty)
             }
 
+            // w53a：自增/自减。cjc 中后缀 `x++`/`x--` 的结果类型为 Unit，
+            // 前缀形式返回操作数类型（前缀在 sema 已被拒绝）。此处与 sema 对齐，
+            // 使 `let u = x++` 的 u 推断为 Unit（打印为 "()"）。
+            Expr::PostfixIncr(_) | Expr::PostfixDecr(_) => Ok(Type::Unit),
+            Expr::PrefixIncr(inner) | Expr::PrefixDecr(inner) => self.infer_expr(inner),
+
             // 函数调用
             Expr::Call { name, args, .. } => {
                 // 优先按 name$arity 修饰名查找（支持重载函数精确匹配）
@@ -303,7 +309,7 @@ impl TypeInferenceContext {
                     "abs" | "min" | "max" if !args.is_empty() => {
                         self.infer_expr(&args[0])
                     }
-                    "sqrt" | "floor" | "ceil" | "trunc" | "nearest"
+                    "sqrt" | "floor" | "ceil" | "trunc" | "nearest" | "round"
                     | "sin" | "cos" | "exp" | "log" | "pow" => Ok(Type::Float64),
                     // 整数类型转换构造函数 → 对应整数类型
                     "Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" => Ok(Type::Int32),
@@ -338,6 +344,12 @@ impl TypeInferenceContext {
 
             // 字段访问
             Expr::Field { object, field } => {
+                // w54c: 整数类型静态常量 Int64.Max/Min（cjc 编译期常量）
+                if let Expr::Var(name) = object.as_ref() {
+                    if let Some(ty) = Self::int_static_const_type(name, field) {
+                        return Ok(ty);
+                    }
+                }
                 let obj_ty = self.infer_expr(object)?;
                 self.infer_field_type(&obj_ty, field)
             }
@@ -352,11 +364,30 @@ impl TypeInferenceContext {
                 }
             }
 
+            // w54b: 切片表达式 `s[start..end]` → String（String 接收者）
+            Expr::SliceExpr { array, .. } => {
+                let arr_ty = self.infer_expr(array)?;
+                match arr_ty {
+                    Type::String => Ok(Type::String),
+                    Type::Array(elem) => Ok(Type::Array(elem)),
+                    _ => Ok(Type::Int32),
+                }
+            }
+
             // 数组索引
-            Expr::Index { array, .. } => {
+            Expr::Index { array, index } => {
                 let arr_ty = self.infer_expr(array)?;
                 match arr_ty {
                     Type::Array(elem_ty) => Ok(*elem_ty),
+                    // w54b: String 下标 —— 区间切片返回新 String（UTF-8 字节切片），
+                    // 单下标返回 UInt8（cjc 语义：`"abc"[0]` → 97）。
+                    Type::String => {
+                        if matches!(index.as_ref(), Expr::Range { .. }) {
+                            Ok(Type::String)
+                        } else {
+                            Ok(Type::UInt8)
+                        }
+                    }
                     Type::Tuple(types) => {
                         // 元组索引，返回第一个元素类型（简化）
                         Ok(types.first().cloned().unwrap_or(Type::Int64))
@@ -386,6 +417,17 @@ impl TypeInferenceContext {
             Expr::Some(inner) => Ok(Type::Option(Box::new(self.infer_expr(inner)?))),
             Expr::None => Ok(Type::Option(Box::new(Type::Nothing))),
 
+            // w54b: Ordering 变体（Ordering.LT 等）→ Ordering 类型，使插值/toString
+            // 走枚举字符串转换；其余枚举保持旧行为（I32 判别值）。
+            Expr::VariantConst { enum_name, .. } if enum_name == "Ordering" => {
+                Ok(Type::Struct("Ordering".to_string(), vec![]))
+            }
+            // w56c: 用户枚举变体构造的类型记为该枚举（Struct），使 match 主体能按
+            // 枚举解析裸变体名/载荷变体模式；WASM 表示仍为 i32。
+            Expr::VariantConst { enum_name, .. } => {
+                Ok(Type::Struct(enum_name.clone(), vec![]))
+            }
+
             // 结构体初始化
             Expr::StructInit { name, .. } => {
                 Ok(Type::Struct(name.clone(), vec![]))
@@ -397,7 +439,10 @@ impl TypeInferenceContext {
                     // 类型转换构造函数
                     "Float32" => return Ok(Type::Float32),
                     "Float64" => return Ok(Type::Float64),
-                    "Int32" | "UInt32" => return Ok(Type::Int32),
+                    // w55a: 窄整数构造（Int8/Int16/UInt8/UInt16）按 32 位存放，
+                    // 结果类型记为 Int32，与 Expr::Call 分支约定一致；此前落入
+                    // `_ => Struct("UInt8")`，使 `UInt8(UInt32(r'f'))` 结果被当指针。
+                    "Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" => return Ok(Type::Int32),
                     "Int64" | "UInt64" => return Ok(Type::Int64),
                     "Array" => {
                         let elem_ty = type_args.as_ref()
@@ -417,23 +462,65 @@ impl TypeInferenceContext {
 
             // If 表达式
             Expr::If { then_branch, else_branch, .. } => {
-                let then_ty = self.infer_expr(then_branch)?;
                 if let Some(else_expr) = else_branch {
                     let _else_ty = self.infer_expr(else_expr)?;
-                    // 简化：返回 then 分支类型
-                    Ok(then_ty)
+                    // 简化：返回 then 分支类型（多语句分支需剥开 Block 取结果类型）
+                    self.infer_block_result_ty(then_branch)
                 } else {
                     Ok(Type::Unit)
                 }
             }
 
             // Match 表达式
+            //
+            // w54d：分支体在 parser 中总是被包装成 `Expr::Block(stmts, result)`
+            // （见 parse_match_arms），即使单表达式分支也是 `Block([], Some(e))`。
+            // 原先直接 `infer_expr(&arms[0].body)` 会命中 Block 的兜底分支得到
+            // Int32，使 `let y = match (...) { case _ => "big" }` 的 y 被当作
+            // i32 指针打印（S9：输出 136 而非 "big"）。此处剥开块取结果表达式
+            // 的类型；守卫（where）不影响类型，只是运行期分支选择。
             Expr::Match { arms, .. } => {
                 if arms.is_empty() {
                     Ok(Type::Unit)
                 } else {
-                    self.infer_expr(&arms[0].body)
+                    self.infer_block_result_ty(&arms[0].body)
                 }
+            }
+
+            // try 块表达式：值 = catch 块末表达式（捕获后）或 try 块末表达式，
+            // 取第一个非 Unit/Nothing 的类型；否则 Unit。
+            // （w54d：此前落入兜底 Int32，`let t = try{…}catch{ "caught" }` 被当整数打印指针。）
+            Expr::TryBlock { body, catch_body, .. } => {
+                let block_tail_ty = |stmts: &[Stmt]| -> Option<Type> {
+                    if let Some(Stmt::Expr(e)) = stmts.last() {
+                        if let Ok(t) = self.infer_expr(e) {
+                            if !matches!(t, Type::Unit | Type::Nothing) {
+                                return Some(t);
+                            }
+                        }
+                    }
+                    None
+                };
+                Ok(block_tail_ty(catch_body)
+                    .or_else(|| block_tail_ty(body))
+                    .unwrap_or(Type::Unit))
+            }
+
+            // Lambda 表达式：按 (params) -> ret 推断函数类型，
+            // 使 `let f = { v: Int64 => ... }` 得到 Type::Function，
+            // 后续 `f(x)` 能走 call_indirect 而非退化为未知函数零值。
+            // 推断 body 时必须把形参加入作用域，否则 `v * 3` 会把 v 当未知
+            // 变量推断为 Int32，导致返回类型与 lambda 函数实际签名不一致。
+            Expr::Lambda { params, return_type, body, .. } => {
+                let param_tys: Vec<Type> = params.iter().map(|(_, t)| t.clone()).collect();
+                let ret = return_type.clone().or_else(|| {
+                    let mut sub = self.clone();
+                    for (pname, pty) in params {
+                        sub.add_local(pname.clone(), pty.clone());
+                    }
+                    sub.infer_expr(body).ok()
+                }).or(Some(Type::Int64));
+                Ok(Type::Function { params: param_tys, ret: Box::new(ret) })
             }
 
             // 函数值调用：返回被调用者函数类型的返回值类型
@@ -448,6 +535,27 @@ impl TypeInferenceContext {
 
             // 其他表达式：保守推断为对象引用 (I32)
             _ => Ok(Type::Int32),
+        }
+    }
+
+    /// 推断“块式表达式”的结果类型。
+    ///
+    /// parser 对 match/if 多语句分支统一产出 `Expr::Block(stmts, result)`；
+    /// 单语句分支是 `Block([], Some(e))`。直接对 Block 调用 infer_expr 会落
+    /// 兜底分支得到 Int32（错误地按指针处理字符串等结果）。剥开块取 result
+    /// （或最后一条 `Stmt::Expr`）的类型；无结果则为 Unit。
+    fn infer_block_result_ty(&self, expr: &Expr) -> Result<Type, String> {
+        match expr {
+            Expr::Block(stmts, result) => {
+                if let Some(r) = result {
+                    self.infer_expr(r)
+                } else if let Some(Stmt::Expr(e)) = stmts.last() {
+                    self.infer_expr(e)
+                } else {
+                    Ok(Type::Unit)
+                }
+            }
+            _ => self.infer_expr(expr),
         }
     }
 
@@ -489,6 +597,35 @@ impl TypeInferenceContext {
 
     /// 推断方法返回类型
     fn infer_method_return(&self, obj_ty: &Type, method: &str, _args: &[Expr]) -> Result<Type, String> {
+        // w54c: Option<T> 内建方法（兼容 Type::Option 与 Struct("Option",[T])）
+        if let Some(inner) = Self::option_payload_type(obj_ty) {
+            match method {
+                "isSome" | "isNone" => return Ok(Type::Bool),
+                "map" => {
+                    if let Some(Expr::Lambda { params, return_type, .. }) = _args.first() {
+                        let r = return_type
+                            .clone()
+                            .or_else(|| params.first().map(|(_, t)| t.clone()))
+                            .unwrap_or(Type::Int64);
+                        return Ok(Type::Option(Box::new(r)));
+                    }
+                    return Ok(Type::Option(Box::new(inner)));
+                }
+                "getOrThrow" | "getOrElse" => return Ok(inner),
+                _ => {}
+            }
+        }
+        // w54b: 数值/Bool 接收者的 toString 返回 String（含 for-in 的 UInt8 字节变量）
+        if matches!(
+            obj_ty,
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+                | Type::IntNative | Type::UInt8 | Type::UInt16 | Type::UInt32
+                | Type::UInt64 | Type::UIntNative
+                | Type::Float32 | Type::Float64 | Type::Bool
+        ) && matches!(method, "toString" | "format")
+        {
+            return Ok(Type::String);
+        }
         // String 接收者：镜像 lower_expr::try_lower_builtin_method 的返回类型。
         // 否则会落入通用 fallback 返回 Int64，导致 `let s = x.trim()` /
         // `let r = x.replace(..)` 等局部变量被错误推断为 Int64（wasm_ty=I64），
@@ -496,6 +633,13 @@ impl TypeInferenceContext {
         if matches!(obj_ty, Type::String) {
             match method {
                 "trim" | "replace" | "toString" => return Ok(Type::String),
+                // w54b: String API 余项
+                "trimAscii" | "toAsciiLower" | "toAsciiUpper"
+                | "padStart" | "padEnd" => return Ok(Type::String),
+                "split" | "lines" => return Ok(Type::Array(Box::new(Type::String))),
+                "count" => return Ok(Type::Int64),
+                // compare 返回 Ordering 枚举（LT/EQ/GT），与 cjc 一致
+                "compare" => return Ok(Type::Struct("Ordering".to_string(), vec![])),
                 "toInt64" => return Ok(Type::Int64),
                 // w51a: cjc 的 String.indexOf 返回 Option<Int64>（命中 Some(字节偏移)，未命中 None），
                 // 与 cjc 对齐，不再用 i64 -1 哨兵。
@@ -507,6 +651,49 @@ impl TypeInferenceContext {
                 "toArray" => return Ok(Type::Array(Box::new(Type::Int64))),
                 _ => {}
             }
+        }
+
+        // w54a: Array<T> 内建方法的返回类型（镜像 lower_expr 的 Array 分支）。
+        // 否则 `a.indexOf(x).isSome()` 的接收者会被推断为 Int64，无法分派 Option 谓词；
+        // slice/concat 后的局部变量元素类型也会丢失，导致下标读取步长错误。
+        if let Type::Array(elem) = obj_ty {
+            match method {
+                "indexOf" | "lastIndexOf" => return Ok(Type::Option(Box::new(Type::Int64))),
+                "contains" => return Ok(Type::Bool),
+                "reverse" | "fill" => return Ok(Type::Unit),
+                "slice" | "concat" | "clone" => return Ok(Type::Array(elem.clone())),
+                "toArray" => return Ok(Type::Array(elem.clone())),
+                "size" => return Ok(Type::Int64),
+                "isEmpty" => return Ok(Type::Bool),
+                _ => {}
+            }
+        }
+        // w56d: HashMap keys()/values() → 原生数组（Map 表示）
+        if let Type::Map(k, v) = obj_ty {
+            match method {
+                "keys" => return Ok(Type::Array(k.clone())),
+                "values" => return Ok(Type::Array(v.clone())),
+                _ => {}
+            }
+        }
+        // w56d: Struct("HashMap",[K,V]) 形态（type_ctx 对构造函数的默认推断）
+        if let Type::Struct(n, a) = obj_ty {
+            if n == "HashMap" && a.len() >= 2 {
+                match method {
+                    "keys" => return Ok(Type::Array(Box::new(a[0].clone()))),
+                    "values" => return Ok(Type::Array(Box::new(a[1].clone()))),
+                    _ => {}
+                }
+            }
+        }
+        // w54b: Rune.toString() → String（按字符）
+        if matches!(obj_ty, Type::Rune) && method == "toString" {
+            return Ok(Type::String);
+        }
+
+        // w54b: Ordering 枚举的 toString → "Ordering.LT"/"Ordering.EQ"/"Ordering.GT"
+        if matches!(obj_ty, Type::Struct(n, _) if n == "Ordering") && method == "toString" {
+            return Ok(Type::String);
         }
 
         // 优先按对象类型分派
@@ -527,7 +714,7 @@ impl TypeInferenceContext {
 
         match (obj_type_name, method) {
             // ArrayList
-            ("ArrayList", "append" | "set" | "clear") => return Ok(Type::Unit),
+            ("ArrayList", "append" | "add" | "set" | "clear") => return Ok(Type::Unit),
             ("ArrayList", "get" | "remove" | "size") => return Ok(Type::Int64),
             ("ArrayList", "isEmpty") => return Ok(Type::Bool),
             // HashMap
@@ -539,6 +726,7 @@ impl TypeInferenceContext {
             ("HashSet", "size") => return Ok(Type::Int64),
             ("HashSet", "contains") => return Ok(Type::Int64),
             // Array
+            ("Array", "toString") => return Ok(Type::String),
             ("Array", "push" | "append" | "set" | "clear") => return Ok(Type::Unit),
             ("Array", "get" | "size" | "length") => return Ok(Type::Int64),
             ("Array", "isEmpty") => return Ok(Type::Bool),
@@ -551,6 +739,37 @@ impl TypeInferenceContext {
             "toString" => Ok(Type::String),
             // 默认返回 Int64（保守推断，避免 empty-stack 错误）
             _ => Ok(Type::Int64),
+        }
+    }
+
+    /// w54c: Option 载荷类型（兼容 Type::Option 与 Struct("Option",[T])）。
+    fn option_payload_type(ty: &Type) -> Option<Type> {
+        match ty {
+            Type::Option(inner) => Some((**inner).clone()),
+            Type::Struct(name, args) if name == "Option" && args.len() == 1 => {
+                Some(args[0].clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// w54c: 整数类型静态常量 Max/Min 的类型。
+    fn int_static_const_type(type_name: &str, field: &str) -> Option<Type> {
+        if field != "Max" && field != "Min" {
+            return None;
+        }
+        match type_name {
+            "Int8" => Some(Type::Int8),
+            "Int16" => Some(Type::Int16),
+            "Int32" => Some(Type::Int32),
+            "Int64" => Some(Type::Int64),
+            "IntNative" => Some(Type::IntNative),
+            "UInt8" => Some(Type::UInt8),
+            "UInt16" => Some(Type::UInt16),
+            "UInt32" => Some(Type::UInt32),
+            "UInt64" => Some(Type::UInt64),
+            "UIntNative" => Some(Type::UIntNative),
+            _ => None,
         }
     }
 
@@ -618,9 +837,25 @@ impl TypeInferenceContext {
                     self.collect_locals_from_stmt(s);
                 }
             }
-            Stmt::For { var, body, .. } => {
-                // For 循环变量：类型保守推断为 I32（迭代器元素常为对象或整数）
-                self.add_local(var.clone(), Type::Int32);
+            Stmt::For { var, iterable, body } => {
+                // w54b：循环变量按可迭代对象元素类型推断，避免一律 Int32：
+                //   String → 逐字节 UInt8；Array<T> → T；Range → Int64。
+                // 插值依赖该类型（否则 String 元素会被当作整数指针打印）。
+                let elem_ty = match self.infer_expr(iterable) {
+                    Ok(Type::Array(e)) => (*e).clone(),
+                    Ok(Type::String) => Type::UInt8,
+                    Ok(Type::Range) => Type::Int64,
+                    // w56d：HashMap 迭代变量是 (K, V) 元组；HashSet/ArrayList 是元素类型
+                    Ok(Type::Map(k, v)) => Type::Tuple(vec![(*k).clone(), (*v).clone()]),
+                    Ok(Type::Struct(n, a)) if n == "HashMap" && a.len() >= 2 => {
+                        Type::Tuple(vec![a[0].clone(), a[1].clone()])
+                    }
+                    Ok(Type::Struct(n, a)) if n == "HashSet" || n == "ArrayList" => {
+                        a.first().cloned().unwrap_or(Type::Int64)
+                    }
+                    _ => Type::Int32,
+                };
+                self.add_local(var.clone(), elem_ty);
                 for s in body {
                     self.collect_locals_from_stmt(s);
                 }
@@ -922,6 +1157,29 @@ mod tests {
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::String);
     }
 
+    // w55a：窄整数构造函数调用（ConstructorCall 形态，标识符首字母大写）
+    // 结果类型应为 Int32，而非 `_ => Struct("UInt8")` 的指针类型。
+    #[test]
+    fn test_infer_ctor_narrow_int_conversion() {
+        let ctx = TypeInferenceContext::new();
+        for name in ["Int8", "Int16", "UInt8", "UInt16"] {
+            let expr = Expr::ConstructorCall {
+                name: name.into(),
+                type_args: None,
+                args: vec![Expr::Rune('f')],
+                named_args: vec![],
+            };
+            assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Int32, "{} 应为 Int32", name);
+        }
+        let expr = Expr::ConstructorCall {
+            name: "UInt32".into(),
+            type_args: None,
+            args: vec![Expr::Rune('f')],
+            named_args: vec![],
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Int32);
+    }
+
     #[test]
     fn test_infer_call_constructor() {
         let mut ctx = TypeInferenceContext::new();
@@ -993,6 +1251,59 @@ mod tests {
         );
         assert_eq!(ctx.infer_expr(&mk("isEmpty")).unwrap(), Type::Bool);
         assert_eq!(ctx.infer_expr(&mk("contains")).unwrap(), Type::Bool);
+    }
+
+    #[test]
+    fn test_infer_w54b_string_slice_split_compare() {
+        // w54b: String API 余项的返回类型推断
+        let ctx = TypeInferenceContext::new();
+        let m = |method: &str, args: Vec<Expr>, named: Vec<(String, Expr)>| Expr::MethodCall {
+            object: Box::new(Expr::String("a,b".into())),
+            method: method.into(),
+            args,
+            type_args: None,
+            named_args: named,
+        };
+        assert_eq!(
+            ctx.infer_expr(&m("split", vec![Expr::String(",".into())], vec![])).unwrap(),
+            Type::Array(Box::new(Type::String))
+        );
+        assert_eq!(
+            ctx.infer_expr(&m("lines", vec![], vec![])).unwrap(),
+            Type::Array(Box::new(Type::String))
+        );
+        assert_eq!(ctx.infer_expr(&m("trimAscii", vec![], vec![])).unwrap(), Type::String);
+        assert_eq!(ctx.infer_expr(&m("toAsciiLower", vec![], vec![])).unwrap(), Type::String);
+        assert_eq!(
+            ctx.infer_expr(&m("count", vec![Expr::String("a".into())], vec![])).unwrap(),
+            Type::Int64
+        );
+        assert_eq!(
+            ctx.infer_expr(&m("compare", vec![Expr::String("b".into())], vec![])).unwrap(),
+            Type::Struct("Ordering".into(), vec![])
+        );
+        // padStart 的 padding 是命名参数
+        assert_eq!(
+            ctx.infer_expr(&m(
+                "padStart",
+                vec![Expr::Integer(5)],
+                vec![("padding".into(), Expr::String("0".into()))]
+            ))
+            .unwrap(),
+            Type::String
+        );
+        // 区间切片 s[0..2] → String；单下标 s[0] → UInt8
+        let slice = Expr::SliceExpr {
+            array: Box::new(Expr::String("abc".into())),
+            start: Box::new(Expr::Integer(0)),
+            end: Box::new(Expr::Integer(2)),
+        };
+        assert_eq!(ctx.infer_expr(&slice).unwrap(), Type::String);
+        let idx = Expr::Index {
+            array: Box::new(Expr::String("abc".into())),
+            index: Box::new(Expr::Integer(0)),
+        };
+        assert_eq!(ctx.infer_expr(&idx).unwrap(), Type::UInt8);
     }
 
     #[test]
@@ -1173,6 +1484,79 @@ mod tests {
             arms: vec![],
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Unit);
+    }
+
+    // w54d：parser 把 match/if 分支体包装为 Expr::Block(stmts, result)，
+    // 守卫绑定分支和字符串结果都必须按块结果推断（此前落兜底 Int32 → 按指针打印）。
+    #[test]
+    fn test_w54d_infer_match_guarded_block_body_string() {
+        let ctx = TypeInferenceContext::new();
+        let expr = Expr::Match {
+            expr: Box::new(Expr::Integer(3)),
+            arms: vec![AstMatchArm {
+                pattern: Pattern::Binding("n".into()),
+                guard: Some(Box::new(Expr::Bool(true))),
+                body: Box::new(Expr::Block(vec![], Some(Box::new(Expr::String("big".into()))))),
+            }],
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::String);
+    }
+
+    #[test]
+    fn test_w54d_infer_if_multi_stmt_block_result() {
+        let ctx = TypeInferenceContext::new();
+        let then_branch = Expr::Block(
+            vec![Stmt::Let {
+                pattern: Pattern::Binding("a".into()),
+                ty: None,
+                value: Expr::Integer(1),
+            }],
+            Some(Box::new(Expr::String("x".into()))),
+        );
+        let expr = Expr::If {
+            cond: Box::new(Expr::Bool(true)),
+            then_branch: Box::new(then_branch),
+            else_branch: Some(Box::new(Expr::String("y".into()))),
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::String);
+    }
+
+    #[test]
+    fn test_w54d_infer_try_block_value_from_catch() {
+        let ctx = TypeInferenceContext::new();
+        let expr = Expr::TryBlock {
+            resources: vec![],
+            body: vec![Stmt::Expr(Expr::Throw(Box::new(Expr::String("bad".into()))))],
+            catch_var: Some("e".into()),
+            catch_type: None,
+            catch_types: vec![],
+            catch_body: vec![Stmt::Expr(Expr::String("caught".into()))],
+            finally_body: None,
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::String);
+    }
+
+    #[test]
+    fn test_w54d_infer_lambda_with_capture_ret() {
+        let mut ctx = TypeInferenceContext::new();
+        ctx.add_local("base".into(), Type::Int64);
+        let expr = Expr::Lambda {
+            params: vec![("v".into(), Type::Int64)],
+            param_annotated: vec![true],
+            return_type: None,
+            body: Box::new(Expr::Binary {
+                op: BinOp::Add,
+                left: Box::new(Expr::Var("v".into())),
+                right: Box::new(Expr::Var("base".into())),
+            }),
+        };
+        match ctx.infer_expr(&expr).unwrap() {
+            Type::Function { params, ret } => {
+                assert_eq!(params, vec![Type::Int64]);
+                assert_eq!(*ret, Some(Type::Int64));
+            }
+            other => panic!("expected Function, got {:?}", other),
+        }
     }
 
     // ─── add_local / get_local ───
@@ -1435,5 +1819,19 @@ is_c: false,
             right: Box::new(Expr::Integer(7)),
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Int64);
+    }
+
+    // ─── w56c: 枚举变体类型 ───
+
+    #[test]
+    fn test_infer_enum_variant_is_struct() {
+        // `Color.Green` 的类型应为枚举 Struct("Color")，使 match 主体按枚举解析。
+        let ctx = TypeInferenceContext::new();
+        let expr = Expr::VariantConst {
+            enum_name: "Color".to_string(),
+            variant_name: "Green".to_string(),
+            arg: None,
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Struct("Color".to_string(), vec![]));
     }
 }

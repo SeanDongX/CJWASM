@@ -484,6 +484,7 @@ fn subst_lvalue(
             start: Box::new(subst_expr(*start, params, args, caller_next_local, param_count)),
             end: Box::new(subst_expr(*end, params, args, caller_next_local, param_count)),
         },
+        CHIRLValue::Global(name) => CHIRLValue::Global(name),
     }
 }
 
@@ -493,13 +494,24 @@ fn subst_pattern(pattern: CHIRPattern, param_count: u32, caller_next_local: u32)
     };
     match pattern {
         CHIRPattern::Binding(idx) => CHIRPattern::Binding(remap(idx)),
-        CHIRPattern::Variant { discriminant, payload_binding, enum_has_payload } => {
+        CHIRPattern::Variant { discriminant, payload_binds, enum_has_payload } => {
             CHIRPattern::Variant {
                 discriminant,
-                payload_binding: payload_binding.map(remap),
+                payload_binds: payload_binds.into_iter().map(|b| crate::chir::PayloadBind {
+                    local_idx: remap(b.local_idx),
+                    wasm_ty: b.wasm_ty,
+                    tuple_elem: b.tuple_elem,
+                }).collect(),
                 enum_has_payload,
             }
         }
+        CHIRPattern::Tuple { elements } => CHIRPattern::Tuple {
+            elements: elements.into_iter().map(|e| match e {
+                crate::chir::CHIRTuplePatElem::Binding { index, local_idx, wasm_ty } =>
+                    crate::chir::CHIRTuplePatElem::Binding { index, local_idx: remap(local_idx), wasm_ty },
+                other => other,
+            }).collect(),
+        },
         CHIRPattern::Struct { fields } => CHIRPattern::Struct {
             fields: fields.into_iter().map(|field| match field {
                 StructPatternField::Binding { offset, local_idx, wasm_ty } =>
@@ -765,6 +777,7 @@ fn count_local_reads_in_stmt(stmt: &CHIRStmt, idx: u32) -> u32 {
                             + count_local_reads_in_expr(start, idx)
                             + count_local_reads_in_expr(end, idx)
                     }
+                    CHIRLValue::Global(_) => 0,
                 }
         }
         CHIRStmt::Expr(e) => count_local_reads_in_expr(e, idx),
@@ -811,6 +824,10 @@ fn count_usage_in_stmt(stmt: &CHIRStmt, usage: &mut HashMap<u32, (u32, u32)>) {
             if let CHIRLValue::Local(idx) = target {
                 usage.entry(*idx).or_default().0 += 1;
             }
+            // 赋值目标的成员/下标表达式同样会读取局部变量（如 `c2.x = 99` 中的
+            // object `c2`）。此前遗漏，导致 usage 的读计数偏低，让
+            // eliminate_redundant_locals 误判局部“只读一次”而删除 `let c2 = c1`。
+            count_lvalue_reads(target, usage);
             let reads = count_all_local_reads_in_expr(value);
             for (idx, cnt) in reads {
                 usage.entry(idx).or_default().1 += cnt;
@@ -847,6 +864,30 @@ fn count_usage_in_stmt(stmt: &CHIRStmt, usage: &mut HashMap<u32, (u32, u32)>) {
             count_usage_in_block(body, usage);
         }
         _ => {}
+    }
+}
+
+/// 统计赋值目标中读取的局部变量（成员对象 / 下标 / 切片端点）。
+fn count_lvalue_reads(target: &CHIRLValue, usage: &mut HashMap<u32, (u32, u32)>) {
+    let mut add = |e: &CHIRExpr| {
+        let reads = count_all_local_reads_in_expr(e);
+        for (idx, cnt) in reads {
+            usage.entry(idx).or_default().1 += cnt;
+        }
+    };
+    match target {
+        CHIRLValue::Local(_) => {}
+        CHIRLValue::Field { object, .. } => add(object),
+        CHIRLValue::Index { array, index } => {
+            add(array);
+            add(index);
+        }
+        CHIRLValue::Slice { array, start, end } => {
+            add(array);
+            add(start);
+            add(end);
+        }
+        CHIRLValue::Global(_) => {}
     }
 }
 
@@ -1202,12 +1243,45 @@ fn substitute_local_stmt(stmt: CHIRStmt, idx: u32, replacement: &CHIRExpr) -> CH
     let sl_block = |b: CHIRBlock| substitute_local_block(b, idx, replacement);
     match stmt {
         CHIRStmt::Let { local_idx, value } => CHIRStmt::Let { local_idx, value: sl(value) },
-        CHIRStmt::Assign { target, value } => CHIRStmt::Assign { target, value: sl(value) },
+        CHIRStmt::Assign { target, value } => CHIRStmt::Assign {
+            target: substitute_local_lvalue(target, idx, replacement),
+            value: sl(value),
+        },
         CHIRStmt::Expr(e) => CHIRStmt::Expr(sl(e)),
         CHIRStmt::Return(Some(e)) => CHIRStmt::Return(Some(sl(e))),
         CHIRStmt::While { cond, body } => CHIRStmt::While { cond: sl(cond), body: sl_block(body) },
         CHIRStmt::Loop { body } => CHIRStmt::Loop { body: sl_block(body) },
         other => other,
+    }
+}
+
+/// 在赋值目标内部替换局部变量引用（成员对象 / 下标 / 切片端点）。
+///
+/// 与 `substitute_local_stmt` 配套：eliminate 判定“下一条语句读一次”时，该读
+/// 可能正位于赋值目标（如 `let c2 = c1; c2.x = 99` → 目标对象 `c2`）。若只在
+/// value 侧替换，会留下引用已删除局部的目标，造成静默错数据。
+fn substitute_local_lvalue(
+    target: CHIRLValue,
+    idx: u32,
+    replacement: &CHIRExpr,
+) -> CHIRLValue {
+    let sl = |e: CHIRExpr| substitute_local(e, idx, replacement);
+    match target {
+        CHIRLValue::Local(i) => CHIRLValue::Local(i),
+        CHIRLValue::Field { object, offset } => CHIRLValue::Field {
+            object: Box::new(sl(*object)),
+            offset,
+        },
+        CHIRLValue::Index { array, index } => CHIRLValue::Index {
+            array: Box::new(sl(*array)),
+            index: Box::new(sl(*index)),
+        },
+        CHIRLValue::Slice { array, start, end } => CHIRLValue::Slice {
+            array: Box::new(sl(*array)),
+            start: Box::new(sl(*start)),
+            end: Box::new(sl(*end)),
+        },
+        CHIRLValue::Global(name) => CHIRLValue::Global(name),
     }
 }
 
@@ -1389,5 +1463,117 @@ fn inline_small_functions(program: &mut CHIRProgram) {
             });
             func.local_wasm_types.insert(idx, wasm_ty);
         }
+    }
+}
+
+#[cfg(test)]
+mod w56a_tests {
+    use super::*;
+    use crate::ast::Type;
+
+    fn i32_local(idx: u32) -> CHIRExpr {
+        CHIRExpr::new(CHIRExprKind::Local(idx), Type::Int32, ValType::I32)
+    }
+
+    fn make_func(stmts: Vec<CHIRStmt>) -> CHIRFunction {
+        CHIRFunction {
+            name: "t".to_string(),
+            params: vec![],
+            return_ty: Type::Unit,
+            return_wasm_ty: ValType::I32,
+            locals: vec![],
+            body: CHIRBlock { stmts, result: None },
+            local_wasm_types: HashMap::new(),
+        }
+    }
+
+    fn make_program(func: CHIRFunction) -> CHIRProgram {
+        CHIRProgram {
+            functions: vec![func],
+            structs: vec![],
+            classes: vec![],
+            enums: vec![],
+            globals: vec![],
+            gc: false,
+            gc_types: crate::chir::gc::GcTypeMap::default(),
+        }
+    }
+
+    /// `let c2 = c1; c2.x = 99; println(c2.x)` 中 c2 的读在赋值目标里。
+    /// 旧实现漏计目标读 + 不在目标侧替换，会误删 Let 并留下未初始化局部。
+    #[test]
+    fn eliminate_keeps_alias_let_used_in_assign_target() {
+        let stmts = vec![
+            CHIRStmt::Let {
+                local_idx: 0,
+                value: CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: 4, args: vec![] },
+                    Type::Int32,
+                    ValType::I32,
+                ),
+            },
+            CHIRStmt::Let { local_idx: 1, value: i32_local(0) },
+            CHIRStmt::Assign {
+                target: CHIRLValue::Field {
+                    object: Box::new(i32_local(1)),
+                    offset: 0,
+                },
+                value: CHIRExpr::new(CHIRExprKind::Integer(99), Type::Int64, ValType::I64),
+            },
+            CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::FieldGet {
+                    object: Box::new(i32_local(1)),
+                    field_offset: 0,
+                    field_ty: Type::Int64,
+                },
+                Type::Int64,
+                ValType::I64,
+            )),
+        ];
+        let mut program = make_program(make_func(stmts));
+        eliminate_redundant_locals(&mut program);
+        let stmts = &program.functions[0].body.stmts;
+        assert!(
+            stmts.iter().any(|s| matches!(s, CHIRStmt::Let { local_idx: 1, .. })),
+            "c2 的 Let 不能被删除（目标与打印两处都读它）"
+        );
+    }
+
+    /// 单次读恰好位于赋值目标时，删除 Let 必须把替换写入目标。
+    #[test]
+    fn eliminate_substitutes_into_assign_target() {
+        let stmts = vec![
+            CHIRStmt::Let {
+                local_idx: 0,
+                value: CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: 4, args: vec![] },
+                    Type::Int32,
+                    ValType::I32,
+                ),
+            },
+            CHIRStmt::Let { local_idx: 1, value: i32_local(0) },
+            CHIRStmt::Assign {
+                target: CHIRLValue::Field {
+                    object: Box::new(i32_local(1)),
+                    offset: 0,
+                },
+                value: CHIRExpr::new(CHIRExprKind::Integer(7), Type::Int64, ValType::I64),
+            },
+        ];
+        let mut program = make_program(make_func(stmts));
+        eliminate_redundant_locals(&mut program);
+        let stmts = &program.functions[0].body.stmts;
+        assert!(
+            !stmts.iter().any(|s| matches!(s, CHIRStmt::Let { local_idx: 1, .. })),
+            "单次读的 Let 应被消除"
+        );
+        let assign = stmts.iter().find_map(|s| match s {
+            CHIRStmt::Assign { target: CHIRLValue::Field { object, .. }, .. } => Some(object),
+            _ => None,
+        }).expect("赋值语句应仍在");
+        assert!(
+            matches!(assign.kind, CHIRExprKind::Local(0)),
+            "目标的 object 必须替换为 c1 的局部，而不是遗留已删除的局部"
+        );
     }
 }

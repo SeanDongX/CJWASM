@@ -10,28 +10,81 @@ pub enum StringPart {
     Interpolation(String),
 }
 
-/// 将字符串字面量内部的反斜杠转义还原（支持 \n \t \" \\）。
+/// 将字符串字面量内部的反斜杠转义还原（支持 \n \t \" \\ 以及 \u{HEX}）。
 pub fn unescape_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c == '\\' {
-            match it.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
+    // w56d: `\u{HEX}` 解码为 UTF-8 字符（此前按原样保留，打印出字面的 `\u{...}`）。
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '\\' || i + 1 >= chars.len() {
             out.push(c);
+            i += 1;
+            continue;
+        }
+        match chars[i + 1] {
+            'n' => { out.push('\n'); i += 2; }
+            't' => { out.push('\t'); i += 2; }
+            '"' => { out.push('"'); i += 2; }
+            '\\' => { out.push('\\'); i += 2; }
+            'u' if i + 2 < chars.len() && chars[i + 2] == '{' => {
+                let mut j = i + 3;
+                while j < chars.len() && chars[j] != '}' {
+                    j += 1;
+                }
+                if j < chars.len() {
+                    let hex: String = chars[i + 3..j].iter().collect();
+                    if !hex.is_empty() && hex.len() <= 8
+                        && hex.chars().all(|h| h.is_ascii_hexdigit())
+                    {
+                        if let Some(ch) =
+                            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                        {
+                            out.push(ch);
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+                // 非法/超范围：保持原样
+                out.push('\\');
+                out.push('u');
+                i += 2;
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+                i += 2;
+            }
         }
     }
     out
+}
+
+/// 解码 `\u{HEX...}`：`pos` 指向反斜杠，返回 (字符, 从 pos 起消耗的字节数)。
+/// 与 `validate_unicode_escape` 的合法形态一致，但额外要求能构成 Unicode 标量值。
+fn decode_unicode_escape(remainder: &str, bytes: &[u8], pos: usize) -> Option<(char, usize)> {
+    if bytes.get(pos + 1) != Some(&b'u') || bytes.get(pos + 2) != Some(&b'{') {
+        return None;
+    }
+    let mut j = pos + 3;
+    while j < bytes.len() && bytes[j] != b'}' {
+        if !bytes[j].is_ascii_hexdigit() {
+            return None;
+        }
+        j += 1;
+    }
+    if j >= bytes.len() {
+        return None;
+    }
+    let hex = &remainder[pos + 3..j];
+    if hex.is_empty() || hex.len() > 8 {
+        return None;
+    }
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    let ch = char::from_u32(v)?;
+    Some((ch, j + 1 - pos))
 }
 
 /// 处理多行字符串的字面量内容。
@@ -245,6 +298,8 @@ fn decode_simple_escape(next: u8) -> Option<char> {
 
 /// 校验 `\u{HEX...}` 转义（`pos` 指向反斜杠，`bytes[pos+1] == 'u'`）。
 /// 合法形态：`\u{` + 1..=8 个十六进制数字 + `}`，且码点在 Unicode 标量范围内。
+/// w56d: 解码路径改用 `decode_unicode_escape`（同时校验并产出字符）。
+#[allow(dead_code)]
 fn validate_unicode_escape(remainder: &str, bytes: &[u8], pos: usize) -> bool {
     // 必须紧跟 `u{`
     if bytes.get(pos + 1) != Some(&b'u') || bytes.get(pos + 2) != Some(&b'{') {
@@ -318,13 +373,14 @@ fn lex_multiline_string(lex: &mut logos::Lexer<Token>) -> Option<Result<String, 
         if c == b'\\' && pos + 1 < bytes.len() {
             let next = bytes[pos + 1];
             if next == b'u' {
-                // \u{...} 结构校验；通过后按原样保留（与既有行为一致）
-                if !validate_unicode_escape(remainder, bytes, pos) {
-                    return None;
+                // w56d: 解码 \u{HEX} 为 UTF-8 字符；结构非法时仍拒绝。
+                match decode_unicode_escape(remainder, bytes, pos) {
+                    Some((ch, adv)) => {
+                        current.push(ch);
+                        pos += adv;
+                    }
+                    None => return None,
                 }
-                current.push('\\');
-                current.push('u');
-                pos += 2;
             } else if let Some(ch) = decode_simple_escape(next) {
                 current.push(ch);
                 pos += 2;
@@ -416,13 +472,14 @@ fn lex_string(lex: &mut logos::Lexer<Token>) -> Option<Result<String, Vec<String
             // 转义字符（规范 1.3.6 合法集）
             let next = bytes[pos + 1];
             if next == b'u' {
-                // \u{...} 结构校验；通过后按原样保留（与既有行为一致）
-                if !validate_unicode_escape(remainder, bytes, pos) {
-                    return None;
+                // w56d: 解码 \u{HEX} 为 UTF-8 字符；结构非法时仍拒绝。
+                match decode_unicode_escape(remainder, bytes, pos) {
+                    Some((ch, adv)) => {
+                        current_literal.push(ch);
+                        pos += adv;
+                    }
+                    None => return None,
                 }
-                current_literal.push('\\');
-                current_literal.push('u');
-                pos += 2;
             } else if let Some(ch) = decode_simple_escape(next) {
                 current_literal.push(ch);
                 pos += 2;
@@ -527,6 +584,17 @@ fn lex_backtick_string(lex: &mut logos::Lexer<Token>) -> Option<Result<String, V
                 b'`' => current_literal.push('`'),
                 b'\\' => current_literal.push('\\'),
                 b'$' => current_literal.push('$'),
+                // w56d: 反引号字符串同样解码 \u{HEX}
+                b'u' => {
+                    if let Some((ch, adv)) = decode_unicode_escape(remainder, bytes, pos) {
+                        current_literal.push(ch);
+                        pos += adv;
+                        continue;
+                    }
+                    // 非法结构：保持原样（历史行为）
+                    current_literal.push('\\');
+                    current_literal.push('u');
+                }
                 _ => {
                     // next 可能是多字节字符的首字节：按字符解码，
                     // 保持 pos 落在 UTF-8 字符边界，避免后续切片 panic。
@@ -1634,6 +1702,29 @@ mod tests {
         assert_eq!(super::unescape_string("quote\\\"inside"), "quote\"inside");
         assert_eq!(super::unescape_string("back\\\\slash"), "back\\slash");
     }
+
+    #[test]
+    fn test_unescape_unicode_escape() {
+        // w56d: \u{HEX} 解码为 UTF-8 字符
+        assert_eq!(super::unescape_string("\\u{4e2d}"), "中");
+        assert_eq!(super::unescape_string("a\\u{1F600}b"), "a😀b");
+        assert_eq!(super::unescape_string("\\u{263A}"), "☺");
+        // 非法码点 / 非十六进制 -> 原样保留
+        assert_eq!(super::unescape_string("\\u{XYZ}"), "\\u{XYZ}");
+        assert_eq!(super::unescape_string("\\u{110000}"), "\\u{110000}");
+    }
+
+    #[test]
+    fn test_string_literal_unicode_escape() {
+        // 普通双引号字符串在 lexer 阶段即解码 \u{...}（插值与多行路径同源）
+        let lexer = Lexer::new(r#""\u{4e2d}\u{6587}""#);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).map(|(_, t, _)| t).collect();
+        assert_eq!(
+            tokens[0],
+            Token::StringLit(StringOrInterpolated::Plain("中文".to_string()))
+        );
+    }
+
 
     #[test]
     fn test_unescape_unknown_sequence() {
