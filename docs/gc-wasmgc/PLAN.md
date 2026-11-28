@@ -364,3 +364,37 @@ CJWASM_GC=1 python3 .compat-run/gc-bench/run_v5.py --only churn --repeats 7
 ```
 
 **预估**：~600-900 行；风险 R1/R5/R8 为主。
+
+---
+
+## 9. G6 实施偏差说明（继承 / 接口决策）
+
+**继承（已实现，方案 b）**：`class B <: A` 的整棵继承树在 `--gc` 下迁移为 wasm
+struct subtyping——父类字段展平在前（`GcStructLayout.fields` 首项为 offset 0 的
+`$vtable: i32` 伪字段，与线性布局 4 字节头对齐），子类 `SubType.supertype_idx`
+指向父类索引；被继承的类型不声明 `is_final`，叶子类型仍 `final`（性能）。
+构造时（`__X_init` prologue）`struct.new_default $X` 后在字段 0 写入本类 vtable
+索引；类型索引按父先子后的拓扑序分配，子类 ref 可直接作为父类 ref 传递/存入
+`Array<A>`（wasm verifier 校验 subtyping，无需 `ref.cast` 上转型）。
+
+**虚方法派发**：默认线性路径与 `--gc` 路径均沿用 lowering 的**静态解析**（按
+receiver 静态类型沿继承链就近解析方法，`MethodCall.vtable_offset` 从未被
+codegen 使用，线性路径也没有 vtable 表）。本阶段刻意不引入运行期 vtable
+派发：tasks/验收要求 `--gc` 输出与默认路径逐字节一致，若仅 GC 侧改为动态
+派发会在“基类静态类型 + 子类实例 + 覆盖方法”的用例上与默认路径分叉；而
+tests/examples 的继承/接口示例（inheritance/interface/phase5_interface/
+gc_inherit）均为静态可解析调用，`--gc` 与默认路径输出一致。真正的
+`call_indirect` 派发还受 wasm 函数子类型逆变限制（`(ref Dog)->i64` 不是
+`(ref Animal)->i64` 的 subtype），需为每个 (类, 方法) 生成 `ref.cast` 包装
+thunk，成本另立阶段（建议 G7 与 `is/as` 一起做）。
+
+**接口（决策 b，暂留）**：`implements` 非空的类**整体排除**在 GC 候选集外，
+其整棵继承树也一并回退（否则子类 supertype 悬空 / 父类 ref 与子类 i32 指针
+混用）。理由：wasm GC 无接口类型；接口值若用 `anyref`/`eqref` 表示，则
+对象 struct 无法同时作为 typed ref 传递，方法派发仍需 `ref.cast` 到具体类
++ 静态分派兜底，收益低而语义面大。现网 examples 的接口示例都是 struct
+（interface.cj 的 Rect 是 struct），class 侧无 `implements`，故方案 b 已
+覆盖全部示例。后续若要做 (a) `anyref` 方案，建议与 vtable thunk 同批实现。
+
+**安全网**：CHIR 线性容器扫描命中某类时，`GcTypeMap::exclude` 会连带移除其
+全部子类并**紧凑重排** struct/array 类型索引，避免 rec group 索引空洞。

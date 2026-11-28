@@ -666,8 +666,11 @@ impl CHIRCodeGen {
                     })
                     .collect();
                 subtypes.push(SubType {
-                    is_final: true,
-                    supertype_idx: None,
+                    // 被继承的 supertype 不能声明 final；叶子类型保持 final（性能）。
+                    is_final: !layout.has_subtype,
+                    supertype_idx: layout.super_type.as_ref().and_then(|p| {
+                        self.gc_types.layout(p).map(|pl| pl.type_index)
+                    }),
                     composite_type: CompositeType {
                         inner: CompositeInnerType::Struct(StructType {
                             fields: fields.into(),
@@ -4883,9 +4886,20 @@ impl CHIRCodeGen {
             // this local = param_count (第一个非参数 local，由 lowering 分配)
             let this_local = param_count;
             if let Some(layout) = self.gc_types.layout(&class_name) {
-                // G1：GC struct 分配（叶子类无 vtable，置于声明顺序字段默认值）
+                // G1：GC struct 分配（字段默认零值）。
+                // G6：有继承的类在 offset 0 的 i32 字段写入本类 vtable 索引
+                // （与线性路径的“vtable base”占位对应；虚调用派发沿用静态解析，
+                // 见 docs/gc-wasmgc/PLAN.md 偏差说明）。
                 wasm_func.instruction(&Instruction::StructNewDefault(layout.type_index));
                 wasm_func.instruction(&Instruction::LocalSet(this_local));
+                if layout.has_vtable {
+                    wasm_func.instruction(&Instruction::LocalGet(this_local));
+                    wasm_func.instruction(&Instruction::I32Const(layout.type_index as i32));
+                    wasm_func.instruction(&Instruction::StructSet {
+                        struct_type_index: layout.type_index,
+                        field_index: 0,
+                    });
+                }
             } else {
                 let obj_size = self.class_object_sizes.get(&class_name).copied().unwrap_or(16);
                 let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);

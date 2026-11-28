@@ -31,13 +31,21 @@ pub struct GcField {
     pub ty: Type,
 }
 
-/// 单个叶子类/结构体的 GC 布局。
+/// 单个类/结构体的 GC 布局。
 #[derive(Debug, Clone)]
 pub struct GcStructLayout {
     pub type_index: u32,
-    /// 按字节偏移升序（= 声明顺序）排列
+    /// 按字节偏移升序（= 声明顺序）排列；有 vtable 时首项为 offset 0 的
+    /// `$vtable: i32` 伪字段（与线性布局的 4 字节头对齐）。
     pub fields: Vec<GcField>,
+    /// 父类名（wasm struct subtyping 的 supertype）
     pub super_type: Option<String>,
+    /// 类是否需要 vtable 头字段（有 extends 或有子类，与 `lower.rs` 一致）
+    pub has_vtable: bool,
+    /// 是否有已登记的 GC 子类（有子类则不能声明 final）
+    pub has_subtype: bool,
+    /// 展平后的总字节大小（含 vtable 头），与线性 `class_object_sizes` 一致
+    pub size: u32,
 }
 
 /// 单个 GC array 类型的布局（G4：`Array<Class>` → wasm array）。
@@ -318,23 +326,39 @@ impl GcTypeMap {
                 has_children.insert(parent.clone());
             }
         }
-        // 1) 候选集：叶子类（无 extends / 无子类 / 无接口）、非泛型、非抽象，
-        //    且未出现在线性容器中。
-        let mut candidates: HashSet<String> = HashSet::new();
+        // G6（继承）：以继承树为单位判定可迁移性。一个类只有在其整条继承链
+        // 都可 GC 表示时才迁移——否则子类 struct 无法声明 supertype，或父类
+        // ref 与子类 i32 指针混用。接口（implements 非空）仍整体排除（决策 b）。
+        let mut by_name: HashMap<&str, &ClassDef> = HashMap::new();
         for cd in classes {
-            if cd.extends.is_some()
-                || has_children.contains(&cd.name)
-                || !cd.implements.is_empty()
-                || !cd.type_params.is_empty()
-                || cd.is_abstract
-                || unsafe_names.contains(&cd.name)
-            {
-                continue;
-            }
-            candidates.insert(cd.name.clone());
+            by_name.insert(cd.name.as_str(), cd);
         }
-        // 2) 定点：字段全部可 GC 表示的类才保留。自引用/互引用（Option<Self>、
-        //    Self 字段）因候选取自名字集合而天然支持。
+        fn root_of<'a>(name: &'a str, by_name: &HashMap<&str, &'a ClassDef>) -> &'a str {
+            let mut cur = name;
+            let mut guard = 0;
+            while let Some(cd) = by_name.get(cur) {
+                match cd.extends.as_deref() {
+                    Some(p) if by_name.contains_key(p) && guard < 64 => {
+                        cur = p;
+                        guard += 1;
+                    }
+                    _ => break,
+                }
+            }
+            cur
+        }
+        // 每棵树的基础资格：全部成员非泛型、非接口实现、未出现在线性容器中。
+        let mut group_ok: HashMap<String, bool> = HashMap::new();
+        for cd in classes {
+            let root = root_of(&cd.name, &by_name).to_string();
+            let ok = cd.implements.is_empty()
+                && cd.type_params.is_empty()
+                && !unsafe_names.contains(&cd.name);
+            let entry = group_ok.entry(root).or_insert(true);
+            *entry = *entry && ok;
+        }
+        // 定点：字段全部可 GC 表示的树才保留。自引用/互引用（Option<Self>、
+        // Self 字段）因候选取自名字集合而天然支持。
         fn field_ok(ty: &Type, candidates: &HashSet<String>) -> bool {
             if is_value_field_ty(ty) {
                 return true;
@@ -352,33 +376,99 @@ impl GcTypeMap {
             }
         }
         loop {
-            let mut removed = Vec::new();
+            let mut candidates: HashSet<String> = HashSet::new();
             for cd in classes {
-                if !candidates.contains(&cd.name) {
+                let root = root_of(&cd.name, &by_name).to_string();
+                if group_ok.get(&root).copied().unwrap_or(false) {
+                    candidates.insert(cd.name.clone());
+                }
+            }
+            let mut bad_groups: Vec<String> = Vec::new();
+            for cd in classes {
+                let root = root_of(&cd.name, &by_name).to_string();
+                if !group_ok.get(&root).copied().unwrap_or(false) {
                     continue;
                 }
                 if !cd.fields.iter().all(|f| field_ok(&f.ty, &candidates)) {
-                    removed.push(cd.name.clone());
+                    bad_groups.push(root);
                 }
             }
-            if removed.is_empty() {
+            if bad_groups.is_empty() {
                 break;
             }
-            for n in removed {
-                candidates.remove(&n);
+            for g in bad_groups {
+                group_ok.insert(g, false);
             }
         }
-        // 3) 分配类型索引：struct 按声明顺序从 GC_TYPE_BASE 起；array 紧随其后，
-        //    也为每个已登记类各分配一个 `Array<类>` 类型（默认元素，多余类型无害）。
-        let mut next_index = GC_TYPE_BASE;
+        let mut candidates: HashSet<String> = HashSet::new();
         for cd in classes {
-            if !candidates.contains(&cd.name) {
-                continue;
+            let root = root_of(&cd.name, &by_name).to_string();
+            if group_ok.get(&root).copied().unwrap_or(false) {
+                candidates.insert(cd.name.clone());
             }
-            // 声明顺序累加字节偏移（叶子类无 vtable，与 lower.rs 的类布局一致）
+        }
+        // 类型索引：父类必须先于子类（subtype 引用父索引）。按声明序多趟
+        // 拓扑排序，保证确定性。
+        let mut order: Vec<String> = Vec::new();
+        let mut assigned: HashSet<String> = HashSet::new();
+        for _ in 0..classes.len() {
+            for cd in classes {
+                if !candidates.contains(&cd.name) || assigned.contains(&cd.name) {
+                    continue;
+                }
+                match cd.extends.as_deref() {
+                    Some(p) if candidates.contains(p) && !assigned.contains(p) => {}
+                    _ => {
+                        order.push(cd.name.clone());
+                        assigned.insert(cd.name.clone());
+                    }
+                }
+            }
+            if order.len() == candidates.len() {
+                break;
+            }
+        }
+        // 不可达（继承环）：放弃整批，保持线性路径。
+        if order.len() != candidates.len() {
+            return map;
+        }
+        // 递归构建展平布局（父类字段在前，首项为 vtable 伪字段）。
+        fn build_layout_rec(
+            name: &str,
+            by_name: &HashMap<&str, &ClassDef>,
+            has_children: &HashSet<String>,
+            cache: &mut HashMap<String, (Vec<GcField>, u32)>,
+        ) -> Option<(Vec<GcField>, u32)> {
+            if let Some(v) = cache.get(name) {
+                return Some(v.clone());
+            }
+            let cd = by_name.get(name)?;
+            let has_vtable = cd.extends.is_some() || has_children.contains(name);
+            let mut fields: Vec<GcField> = Vec::new();
             let mut offset = 0u32;
-            let mut fields: Vec<GcField> = Vec::with_capacity(cd.fields.len());
+            if has_vtable {
+                fields.push(GcField {
+                    name: "$vtable".to_string(),
+                    offset: 0,
+                    ty: Type::Int32,
+                });
+                offset = 4;
+            }
+            if let Some(parent) = cd.extends.as_deref() {
+                let (pf, pend) = build_layout_rec(parent, by_name, has_children, cache)?;
+                for f in pf {
+                    if f.offset == 0 && f.name == "$vtable" {
+                        continue; // 子类头已在上面加入
+                    }
+                    fields.push(f);
+                }
+                // 与 lower.rs 的 build_class_fields 一致：父布局末尾即父字段结束
+                offset = pend.max(offset);
+            }
             for f in &cd.fields {
+                if fields.iter().any(|x| x.name == f.name) {
+                    continue;
+                }
                 fields.push(GcField {
                     name: f.name.clone(),
                     offset,
@@ -386,29 +476,59 @@ impl GcTypeMap {
                 });
                 offset += f.ty.size();
             }
+            let out = (fields, offset);
+            cache.insert(name.to_string(), out.clone());
+            Some(out)
+        }
+        let mut layout_cache: HashMap<String, (Vec<GcField>, u32)> = HashMap::new();
+        let mut next_index = GC_TYPE_BASE;
+        for name in &order {
+            let cd = match by_name.get(name.as_str()) {
+                Some(cd) => *cd,
+                None => continue,
+            };
+            let (fields, size) = match build_layout_rec(
+                name,
+                &by_name,
+                &has_children,
+                &mut layout_cache,
+            ) {
+                Some(v) => v,
+                None => continue,
+            };
             if std::env::var("CJWASM_GC_DEBUG").is_ok() {
-                eprintln!("[gc] register {} idx={} fields={}", cd.name, next_index, fields.len());
+                eprintln!(
+                    "[gc] register {} idx={} fields={} super={:?}",
+                    cd.name, next_index, fields.len(), cd.extends
+                );
             }
+            let has_vtable = cd.extends.is_some() || has_children.contains(&cd.name);
+            let has_subtype = classes.iter().any(|c| {
+                c.extends.as_deref() == Some(cd.name.as_str()) && candidates.contains(&c.name)
+            });
             map.structs.insert(
                 cd.name.clone(),
                 GcStructLayout {
                     type_index: next_index,
                     fields,
-                    super_type: None,
+                    super_type: cd.extends.clone(),
+                    has_vtable,
+                    has_subtype,
+                    size,
                 },
             );
             next_index += 1;
         }
         let struct_count = next_index - GC_TYPE_BASE;
         if GC4_ARRAYS {
-            for cd in classes {
-                let Some(layout) = map.structs.get(&cd.name) else { continue };
+            for name in &order {
+                let Some(layout) = map.structs.get(name) else { continue };
                 let elem_index = layout.type_index;
                 map.arrays.insert(
-                    cd.name.clone(),
+                    name.clone(),
                     GcArrayLayout {
                         type_index: next_index,
-                        elem_name: cd.name.clone(),
+                        elem_name: name.clone(),
                         elem_index,
                     },
                 );
@@ -418,6 +538,76 @@ impl GcTypeMap {
         map.gc_type_count = next_index - GC_TYPE_BASE;
         let _ = struct_count;
         map
+    }
+
+    /// G6：安全网回退——把类移出映射，并连带移除其全部子类（否则子类的
+    /// struct supertype 悬空）。移除后重新紧凑分配类型索引（struct 在前、
+    /// array 在后），保证 lowering 与 codegen 两端索引一致。
+    pub fn exclude(&mut self, bad: &HashSet<String>) {
+        if bad.is_empty() || self.structs.is_empty() {
+            return;
+        }
+        let mut remove = bad.clone();
+        loop {
+            let mut changed = false;
+            for (name, l) in &self.structs {
+                if remove.contains(name) {
+                    continue;
+                }
+                if let Some(p) = &l.super_type {
+                    if remove.contains(p) {
+                        remove.insert(name.clone());
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut remaining: Vec<(u32, String)> = self
+            .structs
+            .iter()
+            .filter(|(n, _)| !remove.contains(*n))
+            .map(|(n, l)| (l.type_index, n.clone()))
+            .collect();
+        remaining.sort();
+        let mut next = GC_TYPE_BASE;
+        let mut structs = HashMap::new();
+        for (_, n) in &remaining {
+            let mut l = self.structs[n].clone();
+            l.type_index = next;
+            next += 1;
+            structs.insert(n.clone(), l);
+        }
+        // 子类可能已被移除：重算子类标记（决定是否可声明 final）。
+        let subtype_names: HashSet<String> = structs
+            .values()
+            .filter_map(|l| l.super_type.clone())
+            .collect();
+        for (n, l) in structs.iter_mut() {
+            l.has_subtype = subtype_names.contains(n);
+        }
+        let mut remaining_arrays: Vec<(u32, String)> = self
+            .arrays
+            .iter()
+            .filter(|(n, _)| structs.contains_key(*n))
+            .map(|(n, a)| (a.type_index, n.clone()))
+            .collect();
+        remaining_arrays.sort();
+        let mut arrays = HashMap::new();
+        for (_, n) in &remaining_arrays {
+            let mut a = self.arrays[n].clone();
+            a.type_index = next;
+            if let Some(l) = structs.get(&a.elem_name) {
+                a.elem_index = l.type_index;
+            }
+            next += 1;
+            arrays.insert(n.clone(), a);
+        }
+        self.structs = structs;
+        self.arrays = arrays;
+        self.gc_type_count = next - GC_TYPE_BASE;
     }
 
     /// 该 AST 类型是否映射为 GC typed ref；是则返回其 struct 类型索引。
@@ -595,16 +785,45 @@ mod tests {
     }
 
     #[test]
-    fn skips_non_value_and_inherited_classes() {
+    fn registers_inheritance_hierarchy_with_flattening() {
         let mut base = leaf("Base", vec![field("x", 0, Type::Int64)]);
         let mut child = leaf("Child", vec![field("y", 0, Type::Int64)]);
         child.extends = Some("Base".into());
-        let stringy = leaf("S", vec![field("s", 0, Type::String)]);
         base.is_open = true;
-        let classes = vec![base, child, stringy];
+        let classes = vec![base, child];
+        let map = GcTypeMap::build_from_classes(&classes, true);
+        let b = map.structs.get("Base").expect("Base registered");
+        let c = map.structs.get("Child").expect("Child registered");
+        // vtable 头（offset 0）+ 展平父字段 + 自身字段
+        assert_eq!(b.type_index, 4);
+        assert_eq!(c.type_index, 5);
+        assert_eq!(c.super_type.as_deref(), Some("Base"));
+        assert_eq!(b.fields.iter().map(|f| f.offset).collect::<Vec<_>>(), vec![0, 4]);
+        assert_eq!(
+            c.fields.iter().map(|f| (f.name.as_str(), f.offset)).collect::<Vec<_>>(),
+            vec![("$vtable", 0), ("x", 4), ("y", 12)]
+        );
+        assert_eq!(c.size, 20);
+        assert_eq!(map.field_index("Child", 12), Some(2));
+        // 子类 ref 是父类 ref 的 subtype：两者都是 GC ref
+        assert!(matches!(
+            map.gc_wasm_ty(&Type::Struct("Child".into(), vec![])),
+            ValType::Ref(_)
+        ));
+    }
+
+    #[test]
+    fn skips_non_value_and_interface_classes() {
+        let stringy = leaf("S", vec![field("s", 0, Type::String)]);
+        let mut iface = leaf("I", vec![field("a", 0, Type::Int64)]);
+        iface.implements = vec!["Drawable".to_string()];
+        // 接口实现类的子类同样整体回退
+        let mut sub = leaf("Sub", vec![field("b", 0, Type::Int64)]);
+        sub.extends = Some("I".into());
+        let classes = vec![stringy, iface, sub];
         let map = GcTypeMap::build_from_classes(&classes, true);
         assert!(map.structs.is_empty());
-        assert_eq!(map.gc_wasm_ty(&Type::Struct("Child".into(), vec![])), ValType::I32);
+        assert_eq!(map.gc_wasm_ty(&Type::Struct("Sub".into(), vec![])), ValType::I32);
     }
 
     #[test]

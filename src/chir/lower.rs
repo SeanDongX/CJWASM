@@ -153,9 +153,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             }
             return Ok(chir);
         }
-        for n in bad {
-            gc_types.structs.remove(&n);
-        }
+        // G6：整体回退该类及其子类，并紧凑重排剩余类型索引。
+        gc_types.exclude(&bad);
     }
     lower_program_with(program, &type_ctx, &gc_types)
 }

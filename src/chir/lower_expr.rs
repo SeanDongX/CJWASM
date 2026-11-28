@@ -1994,10 +1994,13 @@ impl<'a> LoweringContext<'a> {
                         if let Some(fields) = self.class_field_info.get(&parent) {
                             let mut sorted_fields: Vec<_> = fields.iter().collect();
                             sorted_fields.sort_by_key(|(_, (off, _))| *off);
+                            let this_wasm = self.gc_wasm_ty(
+                                &crate::ast::Type::Struct(class_name.clone(), vec![]),
+                            );
                             let this_expr = CHIRExpr::new(
                                 CHIRExprKind::Local(this_idx),
                                 crate::ast::Type::Struct(class_name.clone(), vec![]),
-                                ValType::I32,
+                                this_wasm,
                             );
                             let mut stmts = Vec::new();
                             for (i, arg) in args.iter().enumerate() {
