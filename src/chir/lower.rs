@@ -385,6 +385,8 @@ fn collect_chir_expr(
         K::BuiltinCompareTo { left, right } => { scan(left, out); scan(right, out); }
         K::BuiltinStringIsEmpty { val } => scan(val, out),
         K::CallIndirect { args, callee, .. } => { for a in args { scan(a, out); } scan(callee, out); }
+        // G7：is/as 的 GC 路径节点——递归扫描其主体。
+        K::RefTest { expr, .. } | K::RefCast { expr, .. } => scan(expr, out),
         _ => {}
     }
 }

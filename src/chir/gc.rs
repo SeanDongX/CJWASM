@@ -699,6 +699,20 @@ impl GcTypeMap {
         }
     }
 
+    /// G7：GC struct 字段的**存储类型**。ref 字段一律可空存储
+    /// `(ref null $T)`，因为 `struct.new_default`（init 序言的无参分配）要求
+    /// 每个字段可默认化，而非空 typed ref 不可默认化。读字段时按语义非空性
+    /// 补 `ref.as_non_null`（见 codegen FieldGet）。值字段沿用 `gc_wasm_ty`。
+    pub fn gc_field_ty(&self, ty: &Type) -> ValType {
+        match self.gc_wasm_ty(ty) {
+            ValType::Ref(rt) => ValType::Ref(RefType {
+                nullable: true,
+                heap_type: rt.heap_type,
+            }),
+            v => v,
+        }
+    }
+
     pub fn layout(&self, name: &str) -> Option<&GcStructLayout> {
         self.structs.get(name)
     }

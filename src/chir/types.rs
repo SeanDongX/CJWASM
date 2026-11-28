@@ -98,6 +98,11 @@ pub enum CHIRExprKind {
     RefAsNonNull(Box<CHIRExpr>),
     /// `ref.eq`（引用相等，结果 i32）。G5b：Array<类> 的 contains/indexOf 用。
     RefEq(Box<CHIRExpr>, Box<CHIRExpr>),
+    /// G7：`ref.test (ref null $T)`（结果 i32）。参数为具体 heap type 索引。
+    /// `is` 的 GC 路径：运行期子类型判定（wasm struct subtyping 天然表达继承链）。
+    RefTest { expr: Box<CHIRExpr>, heap_idx: u32 },
+    /// G7：`ref.cast (ref $T)`。`as` 的 GC 路径成功分支，向下转型到目标类。
+    RefCast { expr: Box<CHIRExpr>, heap_idx: u32 },
 
     // WasmGC array（G4）
     /// `array.new_default $A`（长度取自参数，元素为默认值/空 ref）。

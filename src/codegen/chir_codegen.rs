@@ -777,7 +777,7 @@ impl CHIRCodeGen {
                     .fields
                     .iter()
                     .map(|f| FieldType {
-                        element_type: StorageType::Val(self.gc_types.gc_wasm_ty(&f.ty)),
+                        element_type: StorageType::Val(self.gc_types.gc_field_ty(&f.ty)),
                         mutable: true,
                     })
                     .collect();
@@ -7760,6 +7760,15 @@ impl CHIRCodeGen {
                 self.emit_expr(right, func);
                 func.instruction(&Instruction::RefEq);
             }
+            // G7：ref.test / ref.cast（is/as 的 GC 路径）。
+            CHIRExprKind::RefTest { expr: inner, heap_idx } => {
+                self.emit_expr(inner, func);
+                func.instruction(&Instruction::RefTestNullable(HeapType::Concrete(*heap_idx)));
+            }
+            CHIRExprKind::RefCast { expr: inner, heap_idx } => {
+                self.emit_expr(inner, func);
+                func.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(*heap_idx)));
+            }
 
             // G4：wasm array 基础操作
             CHIRExprKind::ArrayNewDefault(len) => {
@@ -7838,9 +7847,16 @@ impl CHIRCodeGen {
                         struct_type_index: type_idx,
                         field_index: field_idx,
                     });
-                    let target = self.gc_types.gc_wasm_ty(field_ty);
-                    if expr.wasm_ty != target {
-                        self.emit_cast(expr.wasm_ty, target, func);
+                    // G7：字段存储为可空 ref (ref null $T)；按表达式语义非空性收紧。
+                    let storage = self.gc_types.gc_field_ty(field_ty);
+                    match (storage, expr.wasm_ty) {
+                        (ValType::Ref(s), ValType::Ref(e))
+                            if s.nullable && !e.nullable && s.heap_type == e.heap_type =>
+                        {
+                            func.instruction(&Instruction::RefAsNonNull);
+                        }
+                        (s, e) if s != e => self.emit_cast(s, e, func),
+                        _ => {}
                     }
                     return;
                 }
@@ -8190,12 +8206,12 @@ impl CHIRCodeGen {
                                     fields.iter().find(|(n, _)| n == &fld.name)
                                 {
                                     self.emit_expr(fexpr, func);
-                                    let target = self.gc_types.gc_wasm_ty(&fld.ty);
+                                    let target = self.gc_types.gc_field_ty(&fld.ty);
                                     if fexpr.wasm_ty != target {
                                         self.emit_cast(fexpr.wasm_ty, target, func);
                                     }
                                 } else {
-                                    emit_zero(self.gc_types.gc_wasm_ty(&fld.ty), func);
+                                    emit_zero(self.gc_types.gc_field_ty(&fld.ty), func);
                                 }
                             }
                             func.instruction(&Instruction::StructNew(layout.type_index));
@@ -8337,7 +8353,7 @@ impl CHIRCodeGen {
                     let field_ty = self.gc_types.layout(name).unwrap().fields[field_idx as usize].ty.clone();
                     self.emit_expr(object, func);
                     self.emit_expr(value, func);
-                    let target = self.gc_types.gc_wasm_ty(&field_ty);
+                    let target = self.gc_types.gc_field_ty(&field_ty);
                     if value.wasm_ty != target {
                         self.emit_cast(value.wasm_ty, target, func);
                     }
@@ -8672,7 +8688,7 @@ impl CHIRCodeGen {
                     let field_ty = self.gc_types.layout(name).unwrap().fields[field_idx as usize].ty.clone();
                     self.emit_expr(object, func);
                     self.emit_expr(value, func);
-                    let target = self.gc_types.gc_wasm_ty(&field_ty);
+                    let target = self.gc_types.gc_field_ty(&field_ty);
                     if value.wasm_ty != target {
                         self.emit_cast(value.wasm_ty, target, func);
                     }
