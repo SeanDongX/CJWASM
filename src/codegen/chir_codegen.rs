@@ -5030,6 +5030,7 @@ impl CHIRCodeGen {
             | CHIRExprKind::StructNew { .. } | CHIRExprKind::ArrayLiteral { .. }
             | CHIRExprKind::ArrayNew { .. }
             | CHIRExprKind::Match { .. }
+            | CHIRExprKind::RefEq(..)
             | CHIRExprKind::Load { .. }
             | CHIRExprKind::BuiltinAbs { .. } | CHIRExprKind::BuiltinCompareTo { .. }
             | CHIRExprKind::BuiltinStringIsEmpty { .. }
@@ -5383,6 +5384,11 @@ impl CHIRCodeGen {
             CHIRExprKind::RefAsNonNull(inner) => {
                 self.emit_expr(inner, func);
                 func.instruction(&Instruction::RefAsNonNull);
+            }
+            CHIRExprKind::RefEq(left, right) => {
+                self.emit_expr(left, func);
+                self.emit_expr(right, func);
+                func.instruction(&Instruction::RefEq);
             }
 
             // G4：wasm array 基础操作

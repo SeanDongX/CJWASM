@@ -96,6 +96,8 @@ pub enum CHIRExprKind {
     RefIsNull(Box<CHIRExpr>),
     /// `ref.as_non_null`（可空 ref → 非空 ref）。
     RefAsNonNull(Box<CHIRExpr>),
+    /// `ref.eq`（引用相等，结果 i32）。G5b：Array<类> 的 contains/indexOf 用。
+    RefEq(Box<CHIRExpr>, Box<CHIRExpr>),
 
     // WasmGC array（G4）
     /// `array.new_default $A`（长度取自参数，元素为默认值/空 ref）。
