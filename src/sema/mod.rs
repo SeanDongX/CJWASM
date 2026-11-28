@@ -24739,11 +24739,83 @@ fn check_function_name_lvalue(program: &Program, errors: &mut Vec<SemanticError>
     }
 }
 
+/// w59b：收集某一类型（类/结构体/接口/枚举，含继承/实现/父接口链）的成员名
+/// （字段、成员变量构造参数、方法名、枚举变体名）。用于 5.4(4) 检查时排除
+/// “隐式 this 成员调用”被误判为越界调用局部函数。
+fn collect_type_member_names(
+    program: &Program,
+    type_name: &str,
+    out: &mut HashSet<String>,
+) {
+    if let Some(c) = program.classes.iter().find(|c| c.name == type_name) {
+        for f in &c.fields {
+            out.insert(f.name.clone());
+        }
+        for (p, is_member) in c
+            .primary_ctor_params
+            .iter()
+            .zip(c.primary_ctor_member_flags.iter())
+        {
+            if *is_member {
+                out.insert(p.name.clone());
+            }
+        }
+        for init in &c.inits {
+            for (p, is_member) in init.params.iter().zip(init.member_param_flags.iter()) {
+                if *is_member {
+                    out.insert(p.name.clone());
+                }
+            }
+        }
+        for m in &c.methods {
+            let base = m.func.name.rsplit('.').next().unwrap_or(&m.func.name);
+            out.insert(base.to_string());
+        }
+        if let Some(parent) = &c.extends {
+            collect_type_member_names(program, parent, out);
+        }
+        for i in &c.implements {
+            collect_type_member_names(program, i, out);
+        }
+        return;
+    }
+    if let Some(s) = program.structs.iter().find(|s| s.name == type_name) {
+        for f in &s.fields {
+            out.insert(f.name.clone());
+        }
+        for (p, is_member) in s
+            .primary_ctor_params
+            .iter()
+            .zip(s.primary_ctor_member_flags.iter())
+        {
+            if *is_member {
+                out.insert(p.name.clone());
+            }
+        }
+        return;
+    }
+    if let Some(i) = program.interfaces.iter().find(|i| i.name == type_name) {
+        for m in &i.methods {
+            out.insert(m.name.clone());
+        }
+        for p in &i.parents {
+            collect_type_member_names(program, p, out);
+        }
+        return;
+    }
+    if let Some(e) = program.enums.iter().find(|e| e.name == type_name) {
+        for v in &e.variants {
+            out.insert(v.name.clone());
+        }
+    }
+}
+
 /// 5.4(4)：嵌套函数只能在其所在的外层函数作用域内可见。
 ///
 /// 若某函数的函数体调用了“仅在另一个函数内部声明的局部函数”，则属于越界访问。
 /// 为避免误判，仅当该名字不是任何顶层/全局函数、不是当前函数内的局部变量/形参
-/// （变量遮蔽）、且它作为局部函数名只出现在其它外层函数单元内时报错。
+/// （变量遮蔽）、也不是当前所在类型（类/结构体/接口/枚举）的成员名（隐式 this
+/// 字段/方法调用），且它作为局部函数名只出现在其它外层函数单元内时报错。
 fn check_nested_function_scope(program: &Program, errors: &mut Vec<SemanticError>) {
     // 顶层 / 全局函数名（含方法），用于排除合法调用。
     let mut global_funcs: HashSet<String> = HashSet::new();
@@ -24787,13 +24859,25 @@ fn check_nested_function_scope(program: &Program, errors: &mut Vec<SemanticError
             }
         });
     }
-    // units: (显示名, 局部函数名, 调用名, 局部变量/形参名)
-    let mut units: Vec<(String, HashSet<String>, HashSet<String>, HashSet<String>)> = Vec::new();
+    // units: (显示名, 局部函数名, 调用名, 局部变量/形参名, 所属类型成员名)
+    let mut units: Vec<(
+        String,
+        HashSet<String>,
+        HashSet<String>,
+        HashSet<String>,
+        HashSet<String>,
+    )> = Vec::new();
     let mut owner_of: HashMap<String, HashSet<usize>> = HashMap::new();
     let mut push_unit = |display: String,
                          body: &[Stmt],
                          params: &[Param],
-                         units: &mut Vec<(String, HashSet<String>, HashSet<String>, HashSet<String>)>,
+                         units: &mut Vec<(
+                             String,
+                             HashSet<String>,
+                             HashSet<String>,
+                             HashSet<String>,
+                             HashSet<String>,
+                         )>,
                          owner_of: &mut HashMap<String, HashSet<usize>>| {
         let mut lf = HashSet::new();
         deep_stmts(body, &mut lf);
@@ -24801,11 +24885,17 @@ fn check_nested_function_scope(program: &Program, errors: &mut Vec<SemanticError
         collect_calls(body, &mut calls);
         let mut locals: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
         collect_block_local_names(body, &mut locals);
+        // w59b：本单元所属类型（`Class.method` 形式）的成员名，用于排除隐式 this
+        // 字段/方法调用被误判为越界调用其它函数的局部函数。
+        let mut members: HashSet<String> = HashSet::new();
+        if let Some((owner, _)) = display.rsplit_once('.') {
+            collect_type_member_names(program, owner, &mut members);
+        }
         let idx = units.len();
         for n in &lf {
             owner_of.entry(n.clone()).or_default().insert(idx);
         }
-        units.push((display, lf, calls, locals));
+        units.push((display, lf, calls, locals, members));
     };
     for f in &program.functions {
         if f.body.is_empty() {
@@ -24852,9 +24942,9 @@ fn check_nested_function_scope(program: &Program, errors: &mut Vec<SemanticError
             }
         }
     }
-    for (idx, (display, _lf, calls, locals)) in units.iter().enumerate() {
+    for (idx, (display, _lf, calls, locals, members)) in units.iter().enumerate() {
         for call in calls {
-            if locals.contains(call) || global_funcs.contains(call) {
+            if locals.contains(call) || global_funcs.contains(call) || members.contains(call) {
                 continue;
             }
             if let Some(owners) = owner_of.get(call) {
@@ -35639,6 +35729,39 @@ mod tests {
              \x20   func f(x: Int64) {}\n\
              \x20   func f(x: Int64, y: Bool) {}\n\
              \x20   func f(x: String) {}\n\
+             }\n\
+             main() {}\n",
+        );
+    }
+
+    // w59b：同名「函数类型字段」的隐式 this 调用不应被误判为越界调用其它函数
+    // 中声明的局部函数（局部函数作用域只在其外层函数内）。
+    #[test]
+    fn test_w59b_local_func_scope_member_call_not_flagged() {
+        assert_valid(
+            "class Holder {\n\
+             \x20   var cb: (Int64) -> Int64\n\
+             \x20   init(cb: (Int64) -> Int64) { this.cb = cb }\n\
+             \x20   func apply(v: Int64): Int64 { return cb(v) }\n\
+             }\n\
+             func outer(n: Int64): Int64 {\n\
+             \x20   func cb(x: Int64): Int64 { return x }\n\
+             \x20   return cb(n)\n\
+             }\n\
+             main() {}\n",
+        );
+    }
+
+    // w59b：真正的跨函数越界调用局部函数仍应被拒绝。
+    #[test]
+    fn test_w59b_true_cross_function_local_call_rejected() {
+        assert_invalid(
+            "func a() {\n\
+             \x20   func g() {}\n\
+             \x20   g()\n\
+             }\n\
+             func b() {\n\
+             \x20   g()\n\
              }\n\
              main() {}\n",
         );

@@ -17,7 +17,8 @@ fn print_usage() {
     eprintln!("选项:");
     eprintln!("  -o <文件>        指定输出文件名");
     eprintln!("  --use-chir       使用 CHIR 中间表示编译（实验性）");
-    eprintln!("  --checked        开启运行时检查（整数溢出/数组越界/断言 trap）");
+    eprintln!("  --checked        开启运行时检查（默认开启；对齐 cjc 溢出/越界语义）");
+    eprintln!("  --unchecked      关闭运行时检查（依赖 wrap 语义时使用）");
     eprintln!("  --check-packages 多文件编译时校验包结构（同目录单包/路径包名/循环 import/入口唯一）");
     eprintln!("  --require-main   按可执行模块编译：要求顶层存在 main（缺失即报错，11.1.5.1(7)）");
     eprintln!();
@@ -96,8 +97,13 @@ fn cmd_build(args: &[String]) {
                 i += 1;
             }
             "--checked" => {
-                // w31a：运行时检查模式（溢出/越界/断言 trap），默认关闭
-                unsafe { env::set_var("CJWASM_CHECKED", "1") };
+                // w59a：运行时检查模式（默认开启）。显式 --checked 亦清除 --unchecked。
+                unsafe { env::remove_var("CJWASM_UNCHECKED"); env::set_var("CJWASM_CHECKED", "1") };
+                i += 1;
+            }
+            "--unchecked" => {
+                // w59a：关闭运行时检查（依赖 wrap 语义时使用）。
+                unsafe { env::set_var("CJWASM_UNCHECKED", "1") };
                 i += 1;
             }
             "-h" | "--help" => {
@@ -110,7 +116,8 @@ fn cmd_build(args: &[String]) {
                 eprintln!("  -p, --path <目录>      指定项目目录（默认当前目录）");
                 eprintln!("  -v, --verbose          显示详细编译信息");
                 eprintln!("  --no-chir              使用旧版代码生成（不经过 CHIR）");
-                eprintln!("  --checked              开启运行时检查（整数溢出/数组越界/断言 trap）");
+                eprintln!("  --checked              开启运行时检查（默认开启；对齐 cjc 溢出/越界语义）");
+                eprintln!("  --unchecked            关闭运行时检查（依赖 wrap 语义时使用）");
                 eprintln!("  -h, --help             显示帮助");
                 std::process::exit(0);
             }
@@ -216,8 +223,12 @@ fn cmd_compile(args: &[String]) {
             use_chir = true;
             i += 1;
         } else if args[i] == "--checked" {
-            // w31a：运行时检查模式（溢出/越界/断言 trap），默认关闭
-            unsafe { env::set_var("CJWASM_CHECKED", "1") };
+            // w59a：运行时检查模式（默认开启）。显式 --checked 亦清除 --unchecked。
+            unsafe { env::remove_var("CJWASM_UNCHECKED"); env::set_var("CJWASM_CHECKED", "1") };
+            i += 1;
+        } else if args[i] == "--unchecked" {
+            // w59a：关闭运行时检查。
+            unsafe { env::set_var("CJWASM_UNCHECKED", "1") };
             i += 1;
         } else if args[i].ends_with(".wasm") && input_files.len() == 1 && output_path.is_none() {
             output_path = Some(args[i].clone());

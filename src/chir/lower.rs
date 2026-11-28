@@ -260,6 +260,11 @@ pub fn lower_function(
     if !prologue.is_empty() {
         body.stmts.splice(0..0, prologue);
     }
+    // w59b：main 末尾补未捕获异常检查（跨函数传播到 main 的异常以 stderr + 退出码 1
+    // 终止，而非静默返回）。
+    if func.name == "main" {
+        body.stmts.push(ctx.main_uncaught_guard());
+    }
 
     // 返回类型
     let return_ty = func.return_type.clone().unwrap_or(Type::Unit);
@@ -586,6 +591,13 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__f64_int_str",
         // w56d: HashMap keys()/values() 快照（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__hashmap_keys",
+        // w59b: stderr 字符串打印（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__rt_eprint_str",
+        "__rt_eprintln_str",
+        // w59b: 哈希容器扩容（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__hashmap_grow",
+        "__hashset_grow",
+        "__hashmap_grow_str",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);

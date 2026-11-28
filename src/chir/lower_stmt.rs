@@ -245,6 +245,34 @@ impl<'a> LoweringContext<'a> {
                 } else {
                     None
                 };
+                // w59b：处于 try-finally 的延迟返回上下文时，return 改为写入
+                // 「返回值 + 返回标志」，由 finally 执行完后再真正返回。这样嵌套块
+                // （if/while 等）内的 return 也会先执行 finally（cjc 语义）。
+                if let Some(ctx) = self.finally_ret.last().cloned() {
+                    let mut out: Vec<crate::chir::CHIRStmt> = Vec::new();
+                    if let (Some((rv, _)), Some(v)) = (ctx.val, chir_opt) {
+                        out.push(crate::chir::CHIRStmt::Assign {
+                            target: crate::chir::CHIRLValue::Local(rv),
+                            value: v,
+                        });
+                    }
+                    out.push(crate::chir::CHIRStmt::Assign {
+                        target: crate::chir::CHIRLValue::Local(ctx.flag),
+                        value: crate::chir::CHIRExpr::new(
+                            crate::chir::CHIRExprKind::Integer(1),
+                            crate::ast::Type::Int32,
+                            wasm_encoder::ValType::I32,
+                        ),
+                    });
+                    return Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: out,
+                            result: None,
+                        }),
+                        crate::ast::Type::Unit,
+                        wasm_encoder::ValType::I32,
+                    )));
+                }
                 Ok(CHIRStmt::Return(chir_opt))
             }
 
@@ -260,9 +288,20 @@ impl<'a> LoweringContext<'a> {
 
             // While 语句
             Stmt::While { cond, body } => {
-                let cond_chir = self.lower_expr(cond)?;
-                let body_block = self.lower_stmts_to_block(body)?;
-
+                let mut cond_chir = self.lower_expr(cond)?;
+                let mut body_block = self.lower_stmts_to_block(body)?;
+                // w59b：try-finally 内循环体发生 return（置 __ret_flag）后停止迭代。
+                if let Some(rf) = self.finally_ret.last().map(|c| c.flag) {
+                    cond_chir = crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::LogicalAnd,
+                            left: Box::new(cond_chir),
+                            right: Box::new(self.ret_not_set_cond(rf)),
+                        },
+                        crate::ast::Type::Bool,
+                        wasm_encoder::ValType::I32,
+                    );
+                }
                 Ok(CHIRStmt::While {
                     cond: cond_chir,
                     body: body_block,
@@ -271,8 +310,27 @@ impl<'a> LoweringContext<'a> {
 
             // Loop 语句
             Stmt::Loop { body } => {
-                let body_block = self.lower_stmts_to_block(body)?;
-
+                let mut body_block = self.lower_stmts_to_block(body)?;
+                // w59b：try-finally 内 return 后立即跳出无限循环。
+                if let Some(rf) = self.finally_ret.last().map(|c| c.flag) {
+                    let brk = crate::chir::CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::If {
+                            cond: Box::new(crate::chir::CHIRExpr::new(
+                                crate::chir::CHIRExprKind::Local(rf),
+                                crate::ast::Type::Int32,
+                                wasm_encoder::ValType::I32,
+                            )),
+                            then_block: crate::chir::CHIRBlock {
+                                stmts: vec![crate::chir::CHIRStmt::Break],
+                                result: None,
+                            },
+                            else_block: None,
+                        },
+                        crate::ast::Type::Unit,
+                        wasm_encoder::ValType::I32,
+                    ));
+                    body_block.stmts.insert(0, brk);
+                }
                 Ok(CHIRStmt::Loop {
                     body: body_block,
                 })
@@ -1230,7 +1288,24 @@ impl<'a> LoweringContext<'a> {
                 continue;
             }
             let chir_stmt = self.lower_stmt(stmt)?;
-            chir_stmts.push(chir_stmt);
+            // w59b：处于 try-finally 延迟返回上下文时，块内语句（含嵌套块的后续
+            // 语句）以 `if(!__ret_flag)` 守卫，使 return 之后不再执行剩余语句。
+            if let Some(rf) = self.finally_ret.last().map(|c| c.flag) {
+                chir_stmts.push(crate::chir::CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::If {
+                        cond: Box::new(self.guard_cond_expr(Some(rf))),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![chir_stmt],
+                            result: None,
+                        },
+                        else_block: None,
+                    },
+                    crate::ast::Type::Unit,
+                    wasm_encoder::ValType::I32,
+                )));
+            } else {
+                chir_stmts.push(chir_stmt);
+            }
         }
 
         Ok(CHIRBlock {
