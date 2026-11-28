@@ -3124,6 +3124,8 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             checker.check_const_initializer(None, &c.init, &c.name);
         }
     }
+    // w70b（项 5）：Array<T>.indexOf/contains 的 Equatable 约束（AST 级补充）。
+    check_array_equatable_members(program, errors);
 }
 
 /// 收集字段默认值表达式中引用到的裸标识符与调用名（2.1.10.1(3)）。
@@ -4999,6 +5001,175 @@ fn is_same_or_subtype_name(
         }
     }
     false
+}
+
+/// w70b（项 5）：`T` 是否满足 `T <: Equatable<T>`（cjc 1.0.5 的
+/// `Array<T>` 上 indexOf/contains/lastIndexOf 的存在性条件）。
+/// 内建标量/String 均派生 Equatable；Option/Array 递归；用户类型需沿
+/// `user_parents` 传递闭包命中 Equatable。未知类型保守放行（不误拒）。
+fn ty_is_equatable(t: &Ty, parents: &HashMap<String, Vec<String>>) -> bool {
+    match t {
+        Ty::Int8 | Ty::Int16 | Ty::Int32 | Ty::Int64 | Ty::IntNative
+        | Ty::UInt8 | Ty::UInt16 | Ty::UInt32 | Ty::UInt64 | Ty::UIntNative
+        | Ty::Float16 | Ty::Float32 | Ty::Float64 | Ty::Bool | Ty::Rune | Ty::String
+        | Ty::IntLit | Ty::FloatLit | Ty::Unknown => true,
+        Ty::User(n) => is_same_or_subtype_name(n, "Equatable", parents),
+        Ty::Option(i) | Ty::Array(i) => ty_is_equatable(i, parents),
+        _ => false,
+    }
+}
+
+/// w70b（项 5）：类型在 cjc 诊断文本中的展示形态（用于 `Array<T>` 报错）。
+fn ty_display_name(t: &Ty) -> String {
+    match t {
+        Ty::User(n) => n.clone(),
+        Ty::Tuple(ts) => format!(
+            "Tuple<{}>",
+            ts.iter().map(ty_display_name).collect::<Vec<_>>().join(", ")
+        ),
+        Ty::Array(e) => format!("Array<{}>", ty_display_name(e)),
+        Ty::Option(e) => format!("Option<{}>", ty_display_name(e)),
+        _ => t.name().to_string(),
+    }
+}
+
+/// w70b（项 5）：`Array<T>.indexOf/contains/lastIndexOf` 仅当 T <: Equatable<T>
+/// 时存在（cjc 1.0.5）。`check_expr` 对用户类型构造调用返回 Unknown，无法直接
+/// 由 Ty 判定，故此处以 AST 级轻量传播补足：记录「变量 → 数组元素类型」，再
+/// 对方法调用点判定。仅在可确定元素为非 Equatable 用户类型时拒绝（保守）。
+fn check_array_equatable_members(program: &Program, errors: &mut Vec<SemanticError>) {
+    let (parents, ctor_types) = collect_user_graph(program);
+    let mut type_names: HashSet<String> = HashSet::new();
+    for s in &program.structs {
+        type_names.insert(s.name.clone());
+    }
+    for c in &program.classes {
+        type_names.insert(c.name.clone());
+    }
+    for e in &program.enums {
+        type_names.insert(e.name.clone());
+    }
+    for i in &program.interfaces {
+        type_names.insert(i.name.clone());
+    }
+    for f in &program.functions {
+        let mut env: HashMap<String, Ty> = HashMap::new();
+        for p in &f.params {
+            let elem = match &p.ty {
+                Type::Array(e) | Type::VArray(e, _) => Some(resolve_ann_ty(e, &type_names)),
+                _ => None,
+            };
+            if let Some(e) = elem {
+                env.insert(p.name.clone(), e);
+            }
+        }
+        collect_array_bindings(&f.body, &mut env, &ctor_types, &type_names);
+        super::walk_stmts(&f.body, &mut |e| {
+            let Expr::MethodCall { object, method, .. } = e else {
+                return;
+            };
+            if !matches!(method.as_str(), "indexOf" | "lastIndexOf" | "contains") {
+                return;
+            }
+            let elem = match object.as_ref() {
+                Expr::Var(n) => env.get(n).cloned(),
+                Expr::Array(es) => es
+                    .iter()
+                    .map(|x| array_elem_expr_ty(x, &env, &ctor_types))
+                    .find(|t| *t != Ty::Unknown),
+                _ => None,
+            };
+            if let Some(t) = elem {
+                if !ty_is_equatable(&t, &parents) {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "'{}' is not a member of struct 'Array<{}>'",
+                            method,
+                            ty_display_name(&t)
+                        ),
+                    });
+                }
+            }
+        });
+    }
+}
+
+/// w70b（项 5）：递归收集 `let/var/const x = [..]`/`let x: Array<T>` 的元素类型，
+/// 以及 for/while/块体中同名绑定的元素类型（作用域按同名覆盖的近似处理）。
+fn collect_array_bindings(
+    stmts: &[Stmt],
+    env: &mut HashMap<String, Ty>,
+    ctor_types: &HashSet<String>,
+    type_names: &HashSet<String>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Let { pattern, ty, value } | Stmt::Var { pattern, ty, value } => {
+                if let Pattern::Binding(n) = pattern {
+                    if let Some(e) = array_binding_elem(ty.as_ref(), value, env, ctor_types, type_names) {
+                        env.insert(n.clone(), e);
+                    }
+                }
+                if let Expr::Block(bs, _) = value {
+                    collect_array_bindings(bs, env, ctor_types, type_names);
+                }
+            }
+            Stmt::Const { name, ty, value } => {
+                if let Some(e) = array_binding_elem(ty.as_ref(), value, env, ctor_types, type_names) {
+                    env.insert(name.clone(), e);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::UnsafeBlock { body } => collect_array_bindings(body, env, ctor_types, type_names),
+            Stmt::WhileLet { body, .. } => collect_array_bindings(body, env, ctor_types, type_names),
+            Stmt::For { body, .. } => collect_array_bindings(body, env, ctor_types, type_names),
+            _ => {}
+        }
+    }
+}
+
+/// w70b（项 5）：绑定声明给出的数组元素类型（注解优先，其次数组字面量/别名变量）。
+fn array_binding_elem(
+    ty: Option<&Type>,
+    value: &Expr,
+    env: &HashMap<String, Ty>,
+    ctor_types: &HashSet<String>,
+    type_names: &HashSet<String>,
+) -> Option<Ty> {
+    match ty {
+        Some(Type::Array(e)) | Some(Type::VArray(e, _)) => {
+            return Some(resolve_ann_ty(e, type_names))
+        }
+        _ => {}
+    }
+    match value {
+        Expr::Array(es) => es
+            .iter()
+            .map(|x| array_elem_expr_ty(x, env, ctor_types))
+            .find(|t| *t != Ty::Unknown),
+        Expr::Var(n) => env.get(n).cloned(),
+        _ => None,
+    }
+}
+
+/// w70b（项 5）：单个数组字面量元素的静态类型（保守：构造名→User，字面量→内建）。
+fn array_elem_expr_ty(
+    e: &Expr,
+    _env: &HashMap<String, Ty>,
+    ctor_types: &HashSet<String>,
+) -> Ty {
+    match e {
+        Expr::ConstructorCall { name, .. } if ctor_types.contains(name) => Ty::User(name.clone()),
+        Expr::Call { name, .. } if ctor_types.contains(name) => Ty::User(name.clone()),
+        Expr::Integer(_) => Ty::IntLit,
+        Expr::Float(_) | Expr::Float32(_) => Ty::FloatLit,
+        Expr::Bool(_) => Ty::Bool,
+        Expr::Rune(_) => Ty::Rune,
+        Expr::String(_) => Ty::String,
+        _ => Ty::Unknown,
+    }
 }
 
 /// 实参类型 `name` 的祖先闭包是否完全由本地已声明类型构成。
@@ -10853,6 +11024,9 @@ impl<'a> Checker<'a> {
                         "cannot convert a character literal to type 'UInt8'".to_string(),
                     );
                 }
+                // w70b（项 5）：cjc 1.0.5 中 `Array<T>.indexOf/contains/lastIndexOf`
+                // 仅当 T <: Equatable<T> 时存在；否则报 `'m' is not a member of
+                // struct 'Array<T>'`（struct/class/enum/tuple 未派生 Equatable 时）。
                 for a in args {
                     self.check_expr(a);
                 }
@@ -17529,5 +17703,27 @@ mod tests {
             "class P {\n let q: Int64 = 1\n func f(): Int64 { return message }\n}\nmain() { 0 }",
             "未定义的标识符",
         );
+    }
+
+    // w70b（项 5）：Array<非 Equatable struct>.indexOf/contains 被拒绝。
+    #[test]
+    fn test_w70b_array_member_requires_equatable_struct() {
+        assert_err(
+            "struct Pt {\n var x: Int64\n init(x: Int64) { this.x = x }\n}\nmain() { let p = [Pt(1), Pt(2)]\n println(p.indexOf(Pt(2))) }",
+            "is not a member of struct 'Array<Pt>'",
+        );
+        assert_err(
+            "struct Pt {\n var x: Int64\n init(x: Int64) { this.x = x }\n}\nmain() { let p = [Pt(1)]\n println(p.contains(Pt(1))) }",
+            "is not a member of struct 'Array<Pt>'",
+        );
+    }
+
+    // w70b（项 5）：Array<Equatable struct> / 内建元素类型的 indexOf 放行。
+    #[test]
+    fn test_w70b_array_member_allows_equatable() {
+        assert_ok(
+            "struct Pt <: Equatable<Pt> {\n var x: Int64\n init(x: Int64) { this.x = x }\n public operator func ==(o: Pt): Bool { return x == o.x }\n public operator func !=(o: Pt): Bool { return x != o.x }\n}\nmain() { let p = [Pt(1)]\n println(p.contains(Pt(1))) }",
+        );
+        assert_ok("main() { let a = [1, 2]\n println(a.indexOf(2).isSome()) }");
     }
 }

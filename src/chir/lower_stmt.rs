@@ -65,6 +65,14 @@ impl<'a> LoweringContext<'a> {
                                 self.closure_captures.insert(local_idx, caps);
                             }
                         }
+                        // w70b（项 1）：`let z: (...) -> ... = zip(b)` 记录的局部，
+                        // 其运行期值是 __zip_curried 闭包对象；调用 `z(a)` 的静态
+                        // 返回类型需修正为 Array<(T,R)>（见 Call 降低分支）。
+                        if let crate::ast::Expr::Call { name, args: za, named_args: zn, .. } = value {
+                            if name.as_str() == "zip" && za.len() == 1 && zn.is_empty() {
+                                self.zip_partial_locals.insert(local_idx);
+                            }
+                        }
                         Ok(CHIRStmt::Let {
                             local_idx,
                             value: value_chir,
@@ -137,6 +145,14 @@ impl<'a> LoweringContext<'a> {
                                     .into_iter().map(|(_, t)| t).collect();
                             if !caps.is_empty() {
                                 self.closure_captures.insert(local_idx, caps);
+                            }
+                        }
+                        // w70b（项 1）：`let z: (...) -> ... = zip(b)` 记录的局部，
+                        // 其运行期值是 __zip_curried 闭包对象；调用 `z(a)` 的静态
+                        // 返回类型需修正为 Array<(T,R)>（见 Call 降低分支）。
+                        if let crate::ast::Expr::Call { name, args: za, named_args: zn, .. } = value {
+                            if name.as_str() == "zip" && za.len() == 1 && zn.is_empty() {
+                                self.zip_partial_locals.insert(local_idx);
                             }
                         }
                         Ok(CHIRStmt::Let {
@@ -651,22 +667,37 @@ impl<'a> LoweringContext<'a> {
                     // let __arr = arr; let __idx = 0; let __len = arr.length;
                     // while (__idx < __len) { let elem = arr[__idx]; body; __idx++ }
                     let arr_chir = self.lower_expr(iterable)?;
+                    // w70b（项 1）：优先采用「实际降低结果」的类型判定数组元素宽度
+                    //（zip(b) 部分应用闭包的调用运行期返回 Array<(T,R)>，但注解静态
+                    // 类型为 Iterator<(T,R)>；降低结果的 ty 已在 Call 分支修正）。
+                    let elem_ty_hint: Option<crate::ast::Type> = match &arr_chir.ty {
+                        crate::ast::Type::Array(e) => Some((**e).clone()),
+                        _ => None,
+                    };
                     let arr_local = self.alloc_local_typed(format!("__for_arr_{}", var), wasm_encoder::ValType::I32);
                     let idx_local = self.alloc_local_typed(format!("__for_idx_{}", var), wasm_encoder::ValType::I64);
                     let len_local = self.alloc_local_typed(format!("__for_len_{}", var), wasm_encoder::ValType::I64);
                     let is_str_iter = matches!(iter_ty, Some(crate::ast::Type::String));
-                    let (elem_ast_ty, elem_wasm_ty) = match &iter_ty {
-                        Some(crate::ast::Type::String) => {
-                            (crate::ast::Type::UInt8, wasm_encoder::ValType::I32)
+                    let (elem_ast_ty, elem_wasm_ty) = if let Some(e) = &elem_ty_hint {
+                        let w = match e {
+                            crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                            t => t.to_wasm(),
+                        };
+                        (e.clone(), w)
+                    } else {
+                        match &iter_ty {
+                            Some(crate::ast::Type::String) => {
+                                (crate::ast::Type::UInt8, wasm_encoder::ValType::I32)
+                            }
+                            Some(crate::ast::Type::Array(e)) => {
+                                let w = match &**e {
+                                    crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                                    t => t.to_wasm(),
+                                };
+                                ((**e).clone(), w)
+                            }
+                            _ => (crate::ast::Type::Int64, wasm_encoder::ValType::I64),
                         }
-                        Some(crate::ast::Type::Array(e)) => {
-                            let w = match &**e {
-                                crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                                t => t.to_wasm(),
-                            };
-                            ((**e).clone(), w)
-                        }
-                        _ => (crate::ast::Type::Int64, wasm_encoder::ValType::I64),
                     };
                     self.local_ast_types.insert(var.clone(), elem_ast_ty.clone());
                     let elem_local = self.alloc_local_typed(var.clone(), elem_wasm_ty);

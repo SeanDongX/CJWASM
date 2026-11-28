@@ -163,6 +163,12 @@ pub struct LoweringContext<'a> {
     /// 由 `let f = {…捕获…}` 记录；直接调用 `f(...)` 时据此从闭包对象取捕获值。
     pub closure_captures: HashMap<u32, Vec<Type>>,
 
+    /// w70b（项 1）：`let z: (…)->… = zip(b)` 绑定的局部变量 idx 集合 ——
+    /// 这类局部值是由 __zip_curried 生成的闭包对象（携带 b）。调用它们时
+    /// 结果在运行期是 `Array<(T,R)>`（而非注解声明的 Iterator），需据此
+    /// 修正调用的静态返回类型。
+    pub zip_partial_locals: std::collections::HashSet<u32>,
+
     /// w31a：运行时检查模式（`--checked`）。开启后对整数算术、数组下标、
     /// Assert 断言插入 trap 检查；默认关闭，生产路径不变。
     pub checked: bool,
@@ -264,6 +270,7 @@ impl<'a> LoweringContext<'a> {
             err_val_stack: Vec::new(),
             lambda_counter: 0,
             closure_captures: HashMap::new(),
+            zip_partial_locals: std::collections::HashSet::new(),
             checked: crate::checked_mode(),
             class_dispatch: ClassDispatchInfo::default(),
             match_payload_hint: None,
@@ -830,7 +837,155 @@ impl<'a> LoweringContext<'a> {
                 ValType::I32,
             ));
         }
+        // w70b（项 1）：`let z: (Iterable<T>) -> Iterator<(T,R)> = zip(b)` ——
+        // 部分应用 zip(b) 作为一等函数值：构造携带 b 的真实闭包对象
+        // [fn_idx@0][b@8][esize_a@16][esize_b@24]，fn_idx 指向 __zip_curried。
+        if let Some(z) = self.try_lower_zip_curried(expr, expected)? {
+            return Ok(z);
+        }
         self.lower_expr(expr)
+    }
+
+    /// w70b（项 1）：把 `zip(b)` 的部分应用降低为闭包对象。
+    ///
+    /// 仅当上下文给出期望的函数类型（`(Iterable<T>) -> Iterator<(T,R)>` 或
+    /// `(Array<T>) -> ...`）时才可确定 T 的元素宽度；`a` 的元素宽度写入闭包环境，
+    /// 供 __zip_curried 调用 __arr_zip(a, b, esize_a, esize_b) 配对为元组数组。
+    fn try_lower_zip_curried(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+    ) -> Result<Option<CHIRExpr>, String> {
+        let expected = match expected {
+            Some(t @ Type::Function { .. }) => t,
+            _ => return Ok(None),
+        };
+        let params = match expected {
+            Type::Function { params, .. } => params,
+            _ => return Ok(None),
+        };
+        let (name, bargs, named) = match expr {
+            Expr::Call { name, args, named_args, .. } => (name, args, named_args),
+            _ => return Ok(None),
+        };
+        if name != "zip" || bargs.len() != 1 || !named.is_empty() {
+            return Ok(None);
+        }
+        let b_ty = match self.type_ctx.infer_expr(&bargs[0]).ok() {
+            Some(Type::Array(be)) => (*be).clone(),
+            _ => return Ok(None),
+        };
+        // 被返回的闭包形参 `a` 的元素类型：Iterable<T>/Array<T>/VArray<T> 的 T。
+        let a_elem = match params.first() {
+            Some(Type::Array(e)) => (**e).clone(),
+            Some(Type::VArray(e, _)) => (**e).clone(),
+            Some(Type::Struct(_, args)) if args.len() == 1 => args[0].clone(),
+            _ => Type::Int64,
+        };
+        let esz = |t: &Type| -> i64 {
+            match t {
+                Type::Unit | Type::Nothing => 4,
+                t => match t.to_wasm() {
+                    ValType::I64 | ValType::F64 => 8,
+                    _ => 4,
+                },
+            }
+        };
+        let esa = esz(&a_elem);
+        let esb = esz(&b_ty);
+        let zip_idx = match self.func_indices.get("__zip_curried").copied() {
+            Some(i) => i,
+            None => return Ok(None),
+        };
+        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        let ptr_local = self.alloc_local_typed("__zip_partial".into(), ValType::I32);
+        let b_local = self.alloc_local_typed("__zip_partial_b".into(), ValType::I32);
+        let ptr_get = || CHIRExpr::new(CHIRExprKind::Local(ptr_local), Type::Int32, ValType::I32);
+        let b_val = self.lower_expr(&bargs[0])?;
+        let b_val = self.insert_cast_if_needed(b_val, ValType::I32);
+        let stmt_let = |l: u32, v: CHIRExpr| crate::chir::CHIRStmt::Let { local_idx: l, value: v };
+        let store_i32 = |off: u32, v: CHIRExpr| crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::Store { ptr: Box::new(ptr_get()), value: Box::new(v), offset: off, align: 2 },
+            Type::Unit, ValType::I32,
+        ));
+        let stmts = vec![
+            stmt_let(ptr_local, CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: alloc_idx,
+                    args: vec![CHIRExpr::new(CHIRExprKind::Integer(32), Type::Int32, ValType::I32)],
+                },
+                Type::Int32, ValType::I32,
+            )),
+            stmt_let(b_local, b_val),
+            store_i32(0, CHIRExpr::new(CHIRExprKind::Integer(zip_idx as i64), Type::Int32, ValType::I32)),
+            store_i32(8, CHIRExpr::new(CHIRExprKind::Local(b_local), Type::Int32, ValType::I32)),
+            store_i32(16, CHIRExpr::new(CHIRExprKind::Integer(esa), Type::Int32, ValType::I32)),
+            store_i32(24, CHIRExpr::new(CHIRExprKind::Integer(esb), Type::Int32, ValType::I32)),
+        ];
+        Ok(Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(ptr_get())) }),
+            expected.clone(), ValType::I32,
+        )))
+    }
+
+    /// w70b（项 5）：AST 类型是否满足 `T <: Equatable<T>`（cjc 1.0.5 的
+    /// `Array<T>.indexOf/contains` 存在性条件）。内建标量与 String 恒真；
+    /// Option/Array/VArray 递归；用户类型沿类/接口/结构体实现表判定；
+    /// 泛型形参等未知类型保守放行，避免误拒。
+    fn ty_is_equatable_ast(&self, ty: &crate::ast::Type) -> bool {
+        use crate::ast::Type as T;
+        match ty {
+            T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::IntNative
+            | T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 | T::UIntNative
+            | T::Float16 | T::Float32 | T::Float64 | T::Bool | T::Rune | T::String => true,
+            T::Option(e) | T::Array(e) | T::VArray(e, _) => self.ty_is_equatable_ast(e),
+            T::Struct(n, _) => {
+                let base = n.split('$').next().unwrap_or(n.as_str());
+                self.class_dispatch.is_subtype(n, "Equatable")
+                    || self.class_dispatch.is_subtype(base, "Equatable")
+                    || self.class_dispatch.struct_impls.iter().any(|(s, i)| {
+                        (s == n || s.as_str() == base) && i == "Equatable"
+                    })
+                    || self.enum_defs.iter().any(|e| {
+                        e.derives_equatable && (e.name == *n || e.name == base)
+                    })
+            }
+            T::TypeParam(_) | T::Qualified(_) | T::This | T::Nothing | T::Unit => true,
+            _ => false,
+        }
+    }
+
+    /// w70b（项 5）：`Array<T>.{indexOf,contains,lastIndexOf}` 在 T 不满足
+    /// Equatable 时报 cjc 同款「不是 Array 成员」错误（编译期拒绝）。
+    fn reject_non_equatable_array_member(
+        &self,
+        method: &str,
+        elem: &crate::ast::Type,
+    ) -> Result<(), String> {
+        if self.ty_is_equatable_ast(elem) {
+            return Ok(());
+        }
+        Err(format!(
+            "语义错误: '{}' is not a member of struct 'Array<{}>'",
+            method,
+            Self::ast_ty_display(elem)
+        ))
+    }
+
+    /// w70b（项 5）：类型在诊断文本中的展示形态。
+    fn ast_ty_display(ty: &crate::ast::Type) -> String {
+        use crate::ast::Type as T;
+        match ty {
+            T::Struct(n, _) => n.clone(),
+            T::Tuple(ts) => format!(
+                "Tuple<{}>",
+                ts.iter().map(Self::ast_ty_display).collect::<Vec<_>>().join(", ")
+            ),
+            T::Array(e) => format!("Array<{}>", Self::ast_ty_display(e)),
+            T::Option(e) => format!("Option<{}>", Self::ast_ty_display(e)),
+            T::String => "String".to_string(),
+            other => format!("{:?}", other.to_wasm()),
+        }
     }
 
     /// 将值包装为 `Some(value)` 的 Option 盒（`[tag=1][value]`）。用于 `??` 的 default
@@ -2843,8 +2998,20 @@ impl<'a> LoweringContext<'a> {
                                 CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 },
                                 crate::ast::Type::Int32, ValType::I32,
                             );
-                            let ret_wasm = ret.as_ref().as_ref().map(|t| t.to_wasm()).unwrap_or(ValType::I64);
-                            let ret_ty = ret.as_ref().as_ref().cloned().unwrap_or(crate::ast::Type::Int64);
+                            let mut ret_wasm = ret.as_ref().as_ref().map(|t| t.to_wasm()).unwrap_or(ValType::I64);
+                            let mut ret_ty = ret.as_ref().as_ref().cloned().unwrap_or(crate::ast::Type::Int64);
+                            // w70b（项 1）：zip(b) 部分应用闭包的调用结果运行期是
+                            // `Array<(T,R)>`（__zip_curried → __arr_zip），而注解返回
+                            // 类型写作 `Iterator<(T,R)>`；据此修正静态类型，使 for-in
+                            // 解构按元组元素处理（而非把数组指针当迭代器）。
+                            if self.zip_partial_locals.contains(&callee_local) {
+                                if let crate::ast::Type::Struct(n, tas) = &ret_ty {
+                                    if n == "Iterator" && tas.len() == 1 {
+                                        ret_ty = crate::ast::Type::Array(Box::new(tas[0].clone()));
+                                        ret_wasm = ValType::I32;
+                                    }
+                                }
+                            }
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::CallIndirect {
                                     type_idx: 0, // placeholder, resolved by chir_codegen
@@ -7350,6 +7517,9 @@ impl<'a> LoweringContext<'a> {
                     }
                     // ── w54a: Array API（仅 Type::Array 接收者，guard 避免劫持用户 Struct）──
                     "contains" if args.len() == 1 && matches!(obj_ty, Type::Array(_)) => {
+                        if let Type::Array(elem) = obj_ty {
+                            self.reject_non_equatable_array_member("contains", &**elem)?;
+                        }
                         let idx_expr = self.lower_array_index_of_expr(object, obj_ty, &args[0])?;
                         let tag = CHIRExpr::new(
                             CHIRExprKind::Load { ptr: Box::new(idx_expr), offset: 0, align: 2 },
@@ -7365,6 +7535,9 @@ impl<'a> LoweringContext<'a> {
                         )));
                     }
                     "indexOf" if args.len() == 1 && matches!(obj_ty, Type::Array(_)) => {
+                        if let Type::Array(elem) = obj_ty {
+                            self.reject_non_equatable_array_member("indexOf", &**elem)?;
+                        }
                         return Ok(Some(self.lower_array_index_of_expr(object, obj_ty, &args[0])?));
                     }
                     "reverse" if args.is_empty() && matches!(obj_ty, Type::Array(_)) => {
@@ -8331,26 +8504,23 @@ impl<'a> LoweringContext<'a> {
                             )));
                         }
                     }
-                    // w69d：HashMap.toArray() —— 原生数组快照（按值列，长度 = 元素数）。
+                    // w70b（项 3）：HashMap.toArray() 对齐 cjc 1.0.5 —— 返回
+                    // `Array<(K, V)>`（每个元素为 16 字节元组 [key@0][val@8]），
+                    // 按 w69d 插入序键表遍历（与 for-in 一致）。
                     "toArray" if args.is_empty() => {
-                        let elem_ty = (**v).clone();
-                        if let Some(&func_idx) = self.func_indices.get("__hashmap_keys") {
+                        let k_ty = (**k).clone();
+                        let v_ty = (**v).clone();
+                        if let Some(&fi) = self.func_indices.get("__hashmap_to_array") {
                             let obj = self.lower_expr(object)?;
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
-                            let esize = match &elem_ty {
-                                Type::Unit | Type::Nothing => 4i64,
-                                t => match t.to_wasm() {
-                                    ValType::I64 | ValType::F64 => 8,
-                                    _ => 4,
-                                },
-                            };
+                            let is_str = if matches!(&k_ty, Type::String) { 1i64 } else { 0 };
+                            let out_ty = Type::Array(Box::new(Type::Tuple(vec![k_ty, v_ty])));
                             return Ok(Some(CHIRExpr::new(
-                                CHIRExprKind::Call { func_idx, args: vec![
+                                CHIRExprKind::Call { func_idx: fi, args: vec![
                                     obj,
-                                    CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32),
-                                    CHIRExpr::new(CHIRExprKind::Integer(esize), Type::Int32, ValType::I32),
+                                    CHIRExpr::new(CHIRExprKind::Integer(is_str), Type::Int32, ValType::I32),
                                 ] },
-                                Type::Array(Box::new(elem_ty)), ValType::I32,
+                                out_ty, ValType::I32,
                             )));
                         }
                     }

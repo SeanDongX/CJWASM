@@ -822,6 +822,10 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // w69d: Rune 数组/字节数组 → String（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__runes_to_str",
         "__arr_bytes_to_str",
+        // w70b（项 1）: zip(b) 部分应用闭包调用目标（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__zip_curried",
+        // w70b（项 3）: HashMap.toArray() 插入序元组数组（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__hashmap_to_array",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
