@@ -1226,6 +1226,110 @@ fn collect_instantiations(
     (func_insts, struct_insts, enum_insts, class_insts)
 }
 
+/// w67c（D9）：收集程序中出现的 `Array<T>`/`VArray<T>` 的元素类型 `T`。
+///
+/// 内建泛型容器不是 `ClassDef`，其泛型 extend 方法（`extend<T> Array<T> { … }`）
+/// 不会被 `class_insts` 驱动特化；需要以出现过的具体元素类型为实例化集合，
+/// 生成 `Array$<T>.method` 版本供调用点解析。
+fn collect_array_elem_types(program: &Program) -> HashSet<Type> {
+    fn from_type(ty: &Type, out: &mut HashSet<Type>) {
+        match ty {
+            Type::Array(inner) | Type::VArray(inner, _) => {
+                out.insert((**inner).clone());
+                from_type(inner, out);
+            }
+            Type::Option(inner) | Type::Slice(inner) => from_type(inner, out),
+            Type::Result(a, b) => {
+                from_type(a, out);
+                from_type(b, out);
+            }
+            Type::Map(k, v) => {
+                from_type(k, out);
+                from_type(v, out);
+            }
+            Type::Tuple(ts) => {
+                for t in ts {
+                    from_type(t, out);
+                }
+            }
+            Type::Function { params, ret } => {
+                for p in params {
+                    from_type(p, out);
+                }
+                if let Some(r) = ret.as_ref() {
+                    from_type(r, out);
+                }
+            }
+            Type::Struct(_, args) => {
+                for a in args {
+                    from_type(a, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn from_stmts(stmts: &[crate::ast::Stmt], out: &mut HashSet<Type>) {
+        use crate::ast::Stmt;
+        for st in stmts {
+            match st {
+                Stmt::Let { ty, .. } | Stmt::Var { ty, .. } | Stmt::Const { ty, .. } => {
+                    if let Some(t) = ty {
+                        from_type(t, out);
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::WhileLet { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body } => from_stmts(body, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for f in &program.functions {
+        for p in &f.params {
+            from_type(&p.ty, &mut out);
+        }
+        if let Some(r) = &f.return_type {
+            from_type(r, &mut out);
+        }
+        from_stmts(&f.body, &mut out);
+    }
+    for s in &program.structs {
+        for f in &s.fields {
+            from_type(&f.ty, &mut out);
+        }
+    }
+    for c in &program.classes {
+        for f in &c.fields {
+            from_type(&f.ty, &mut out);
+        }
+        for m in &c.methods {
+            for p in &m.func.params {
+                from_type(&p.ty, &mut out);
+            }
+            if let Some(r) = &m.func.return_type {
+                from_type(r, &mut out);
+            }
+            from_stmts(&m.func.body, &mut out);
+        }
+    }
+    for e in &program.extends {
+        for m in &e.methods {
+            for p in &m.params {
+                from_type(&p.ty, &mut out);
+            }
+            if let Some(r) = &m.return_type {
+                from_type(r, &mut out);
+            }
+            from_stmts(&m.body, &mut out);
+        }
+    }
+    out
+}
+
 /// w60c：泛型继承链实例化补全。
 ///
 /// `collect_instantiations` 只收集显式出现的类型实参（构造、注解等）。当
@@ -2192,6 +2296,98 @@ pub fn monomorphize_program(program: &mut Program) {
         program.functions.extend(specialized_extend_methods);
     }
 
+    // w67c（D9）：内建泛型容器 `Array<T>` 上的 extend 方法特化。
+    //
+    // `extend<T> Array<T> { func sumWhere(): T { … this[i] … } }` 的 `this` 在
+    // 泛型形态下没有元素类型信息，调用点（receiver 为 `Array<X>`）解析不到具体
+    // 实现而落到 Nop（读 0）。这里按程序中出现的 `Array<X>` 元素类型 X 复制
+    // 扩展方法为 `Array$X.method`，`this` 具体化为 `Type::Array(X)`，使体内
+    // 下标/运算符按 X 派发。
+    {
+        let mut elems: Vec<Type> = collect_array_elem_types(program)
+            .into_iter()
+            .collect();
+        elems.sort_by_cached_key(|t| mangle_name("Array", std::slice::from_ref(t)));
+        let ext_snapshot: Vec<(String, Vec<Type>, Function)> = program
+            .extends
+            .iter()
+            .filter(|e| e.target_type == "Array" && !e.type_args.is_empty())
+            .flat_map(|e| {
+                e.methods
+                    .iter()
+                    .cloned()
+                    .map(|f| (e.target_type.clone(), e.type_args.clone(), f))
+            })
+            .collect();
+        let mut specialized_builtin: Vec<Function> = Vec::new();
+        for elem in &elems {
+            for (target, targs, f) in &ext_snapshot {
+                // 扩展形参名（parser 记录为 Struct("T") 或 TypeParam("T")）。
+                let pname = match targs.first() {
+                    Some(Type::Struct(n, a)) if a.is_empty() => n.clone(),
+                    Some(Type::TypeParam(n)) => n.clone(),
+                    _ => continue,
+                };
+                let dot_prefix = format!("{}.", target);
+                if !f.name.starts_with(&dot_prefix) {
+                    continue;
+                }
+                let mangled_name = mangle_name(target, std::slice::from_ref(elem));
+                let new_name = format!("{}.{}", mangled_name, &f.name[dot_prefix.len()..]);
+                if program.functions.iter().any(|g| g.name == new_name)
+                    || specialized_builtin.iter().any(|g| g.name == new_name)
+                {
+                    continue;
+                }
+                let mut subst: HashMap<String, Type> = HashMap::new();
+                subst.insert(pname, elem.clone());
+                let params: Vec<Param> = f
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let ty = if p.name == "this" {
+                            Type::Array(Box::new(elem.clone()))
+                        } else {
+                            substitute_type(&p.ty, &subst)
+                        };
+                        Param {
+                            name: p.name.clone(),
+                            ty,
+                            default: p
+                                .default
+                                .as_ref()
+                                .map(|d| substitute_expr(d.clone(), &subst, &rewrites)),
+                            variadic: p.variadic,
+                            is_named: p.is_named,
+                            is_inout: p.is_inout,
+                        }
+                    })
+                    .collect();
+                specialized_builtin.push(Function {
+                    is_unsafe: f.is_unsafe,
+                    is_mut: f.is_mut,
+                    is_c_func: f.is_c_func,
+                    is_const: f.is_const,
+                    visibility: f.visibility.clone(),
+                    name: new_name,
+                    type_params: vec![],
+                    constraints: vec![],
+                    params,
+                    return_type: f.return_type.as_ref().map(|t| substitute_type(t, &subst)),
+                    throws: f.throws.clone(),
+                    body: f
+                        .body
+                        .iter()
+                        .cloned()
+                        .map(|s| substitute_stmt(s, &subst, &rewrites))
+                        .collect(),
+                    extern_import: None,
+                });
+            }
+        }
+        program.functions.extend(specialized_builtin);
+    }
+
     // 泛型函数单态化（支持特化：若已存在同名非泛型函数，则优先使用）
     let mut new_functions = Vec::new();
     for (name, type_args) in &func_insts_sorted {
@@ -2460,6 +2656,31 @@ mod tests {
             "应生成 Pair$Int64.swapped，实际函数名={:?}",
             names
         );
+    }
+
+    #[test]
+    fn test_generic_array_extend_specialized() {
+        // w67c（D9）：`extend<T> Array<T>` 的方法应按元素类型生成
+        // `Array$Acc.sumWhere`，`this` 具体化为 `Array(Acc)`（供下标按元素布局读取）。
+        let mut program = crate::pipeline::parse_source(
+            "interface Addable<T> { operator func +(o: T): T }\n\
+             class Acc <: Addable<Acc> {\n    var v: Int64\n    init(v: Int64) { this.v = v }\n    public operator func +(o: Acc): Acc { return Acc(v + o.v) }\n}\n\
+             extend<T> Array<T> where T <: Addable<T> {\n    func sumWhere(): T {\n        var acc = this[0]\n        for (i in 1..this.size) { acc = acc + this[i] }\n        return acc\n    }\n}\n\
+             main(): Int64 { let xs: Array<Acc> = [Acc(1)]; return xs.sumWhere().v }\n",
+        )
+        .unwrap();
+        monomorphize_program(&mut program);
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.name == "Array$Acc.sumWhere")
+            .unwrap_or_else(|| panic!("应生成 Array$Acc.sumWhere，实际={:?}",
+                program.functions.iter().map(|f| f.name.clone()).collect::<Vec<_>>()));
+        assert_eq!(
+            f.params.first().map(|p| p.ty.clone()),
+            Some(Type::Array(Box::new(Type::Struct("Acc".to_string(), vec![]))))
+        );
+        assert_eq!(f.return_type, Some(Type::Struct("Acc".to_string(), vec![])));
     }
 
     #[test]

@@ -70,6 +70,12 @@ pub struct TypeInferenceContext {
     /// （解析阶段丢弃类型实参后落为 `Var(Enum)` 上的 MethodCall/Field）的
     /// 结果类型，使链式调用 `Enum<T>.Variant(...).method()` 能正确解析。
     pub enum_variants: HashMap<String, std::collections::HashSet<String>>,
+
+    /// w67a：导入别名 → 真实类型名（`import std.collection.ArrayList as AL`
+    /// 记录 `AL → ArrayList`）。解析阶段把别名的使用原样保留到 AST，此处供
+    /// 类型推断/降低把别名解析回真实类型，避免容器（ArrayList/HashMap/…）
+    /// 别名实例被当作普通泛型结构体、按错误布局访问（D17）。
+    pub import_aliases: HashMap<String, String>,
 }
 
 impl TypeInferenceContext {
@@ -85,12 +91,31 @@ impl TypeInferenceContext {
             globals: HashMap::new(),
             global_consts: HashMap::new(),
             enum_variants: HashMap::new(),
+            import_aliases: HashMap::new(),
         }
+    }
+
+    /// w67a：把导入别名解析回真实类型名（无别名则原样返回）。
+    pub fn canon_name(&self, name: &str) -> String {
+        self.import_aliases.get(name).cloned().unwrap_or_else(|| name.to_string())
     }
 
     /// 从程序构建上下文
     pub fn from_program(program: &Program) -> Self {
         let mut ctx = Self::new();
+
+        // w67a：收集导入别名映射（`import a.b.Item as X` → X → Item）。
+        for imp in &program.imports {
+            if let Some(a) = &imp.alias {
+                if let Some(last) = imp.items.as_ref()
+                    .and_then(|v| v.last())
+                    .map(|s| s.rsplit('.').next().unwrap_or(s.as_str()))
+                    .or_else(|| imp.module_path.last().map(|s| s.as_str()))
+                {
+                    ctx.import_aliases.insert(a.clone(), last.to_string());
+                }
+            }
+        }
 
         // w31a：顶层变量（program.constants）——记录类型，字面量初值记入
         // global_consts，供 checked 模式求值全局引用。
@@ -481,6 +506,16 @@ impl TypeInferenceContext {
                     Type::Struct(n, args) if n == "HashMap" && args.len() == 2 => {
                         Ok(args[1].clone())
                     }
+                    // w67c（D8）：ArrayList/LinkedList/ArrayStack 下标返回元素类型。
+                    // 此前落到 `_ => Int64`，使 `xs[j] < xs[j-1]` 的接收者被判为
+                    // Int64 而走整数比较（比较对象指针），不派发 `operator <`，
+                    // 插入排序等按泛型元素比较的场景得到错误的布尔结果。
+                    Type::Struct(n, args)
+                        if matches!(n.as_str(), "ArrayList" | "LinkedList" | "ArrayStack")
+                            && args.len() == 1 =>
+                    {
+                        Ok(args[0].clone())
+                    }
                     _ => Ok(Type::Int64),
                 }
             }
@@ -519,11 +554,13 @@ impl TypeInferenceContext {
 
             // 结构体初始化
             Expr::StructInit { name, .. } => {
-                Ok(Type::Struct(name.clone(), vec![]))
+                Ok(Type::Struct(self.canon_name(name).to_string(), vec![]))
             }
 
             // 构造函数调用
             Expr::ConstructorCall { name, type_args, .. } => {
+                // w67a：导入别名解析回真实类型名（`AL<Int64>()` → ArrayList）。
+                let name = self.canon_name(name).to_string();
                 match name.as_str() {
                     // 类型转换构造函数
                     "Float32" => return Ok(Type::Float32),
@@ -618,7 +655,22 @@ impl TypeInferenceContext {
             }
 
             // 函数值调用：返回被调用者函数类型的返回值类型
-            Expr::Invoke { callee, .. } => {
+            Expr::Invoke { callee, args, named_args } => {
+                // w67c（D14）：柯里化 `zip(b)(a)`（a,b 均为原生 Array）→
+                // `Array<(T, R)>`，供 for-in 解构/长度等按元组元素类型处理。
+                if named_args.is_empty() && args.len() == 1 {
+                    if let Expr::Call { name, args: bargs, named_args: bn, .. } = callee.as_ref() {
+                        if name == "zip" && bargs.len() == 1 && bn.is_empty() {
+                            let ta = self.infer_expr(&args[0])?;
+                            let tb = self.infer_expr(&bargs[0])?;
+                            if let (Type::Array(ae), Type::Array(be)) = (&ta, &tb) {
+                                return Ok(Type::Array(Box::new(Type::Tuple(vec![
+                                    (**ae).clone(), (**be).clone(),
+                                ]))));
+                            }
+                        }
+                    }
+                }
                 match self.infer_expr(callee) {
                     Ok(Type::Function { ret, .. }) => {
                         Ok(ret.as_ref().as_ref().cloned().unwrap_or(Type::Int64))
@@ -862,6 +914,32 @@ impl TypeInferenceContext {
             Type::Array(_) => "Array",
             _ => "",
         };
+
+        // w67c（D15）：`Array<Array<T>>.flatten()` → `Array<T>`。
+        if method == "flatten" {
+            if let Type::Array(elem) = &obj_ty {
+                if let Type::Array(inner) = elem.as_ref() {
+                    return Ok(Type::Array(inner.clone()));
+                }
+            }
+        }
+
+        // w67c（D9）：Array<T>/VArray<T> 上的泛型 extend 方法返回类型——优先按
+        // 单态化名 `Array$T.method` 查（monomorph 已生成），回退 `Array.method`。
+        // 必须先于 class_method_returns 的泛型模板查询：否则 `xs.sumWhere()`
+        // 会命中泛型 `Array.sumWhere` 的返回 `Struct("T")`，使链式 `.v` 按
+        // offset 0 读取（得到对象头 type-id）。
+        if let Type::Array(elem) | Type::VArray(elem, _) = &obj_ty {
+            let mangled = crate::monomorph::mangle_name(
+                "Array",
+                std::slice::from_ref(elem.as_ref()),
+            );
+            for key in [format!("{}.{}", mangled, method), format!("Array.{}", method)] {
+                if let Some(sig) = self.functions.get(&key) {
+                    return Ok(sig.return_ty.clone());
+                }
+            }
+        }
 
         // 优先查找用户定义的类方法真实返回类型
         if !obj_type_name.is_empty() {
@@ -2141,5 +2219,77 @@ is_c: false,
         };
         assert_eq!(ctx.infer_expr(&mk("Int64")).unwrap(), Type::Int64);
         assert_eq!(ctx.infer_expr(&mk("Float64")).unwrap(), Type::Float64);
+    }
+
+    // ─── w67a: 导入别名解析回真实类型名（D17） ───
+
+    #[test]
+    fn test_w67a_import_alias_canon_name() {
+        // `import std.collection.ArrayList as AL` → AL 解析回 ArrayList，使
+        // `AL<Int64>()` 走内置容器布局而非普通泛型结构体。
+        let mut p = empty_program();
+        p.imports.push(crate::ast::Import {
+            module_path: vec!["std".into(), "collection".into(), "ArrayList".into()],
+            items: None,
+            alias: Some("AL".into()),
+        });
+        let ctx = TypeInferenceContext::from_program(&p);
+        assert_eq!(ctx.canon_name("AL"), "ArrayList");
+        assert_eq!(ctx.canon_name("ArrayList"), "ArrayList");
+        assert_eq!(ctx.canon_name("Other"), "Other");
+        // 别名构造 `<AL<Int64>>()` 的推断类型为容器（ArrayList/LinkedList → Array）。
+        let expr = Expr::ConstructorCall {
+            name: "AL".to_string(),
+            args: vec![],
+            named_args: vec![],
+            type_args: Some(vec![Type::Int64]),
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Array(Box::new(Type::Int64)));
+    }
+
+    #[test]
+    fn test_infer_flatten_returns_inner_array() {
+        // w67c（D15）：Array<Array<T>>.flatten() → Array<T>。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.locals.insert(
+            "xs".to_string(),
+            Type::Array(Box::new(Type::Array(Box::new(Type::Int64)))),
+        );
+        let call = Expr::MethodCall {
+            object: Box::new(Expr::Var("xs".to_string())),
+            method: "flatten".to_string(),
+            args: vec![],
+            named_args: vec![],
+            type_args: None,
+        };
+        assert_eq!(
+            ctx.infer_expr(&call).unwrap(),
+            Type::Array(Box::new(Type::Int64))
+        );
+    }
+
+    #[test]
+    fn test_infer_curried_zip_returns_tuple_array() {
+        // w67c（D14）：zip(b)(a)（a: Array<Int64>，b: Array<String>）
+        // → Array<(Int64, String)>。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.locals
+            .insert("a".to_string(), Type::Array(Box::new(Type::Int64)));
+        ctx.locals
+            .insert("b".to_string(), Type::Array(Box::new(Type::String)));
+        let invoke = Expr::Invoke {
+            callee: Box::new(Expr::Call {
+                name: "zip".to_string(),
+                type_args: None,
+                args: vec![Expr::Var("b".to_string())],
+                named_args: vec![],
+            }),
+            args: vec![Expr::Var("a".to_string())],
+            named_args: vec![],
+        };
+        assert_eq!(
+            ctx.infer_expr(&invoke).unwrap(),
+            Type::Array(Box::new(Type::Tuple(vec![Type::Int64, Type::String])))
+        );
     }
 }

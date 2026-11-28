@@ -833,7 +833,12 @@ impl GcTypeMap {
                 return Some(v.clone());
             }
             let cd = by_name.get(name)?;
-            let has_vtable = cd.extends.is_some() || has_children.contains(name);
+            // w66b：线性路径已对「所有」类实例统一在对象头 offset 0 存放 RTTI
+            // （needs_vtable=true）。GC struct 的布局偏移须与线性路径同序——
+            // 否则叶子类（无 extends/子类）线性字段偏移为 4+，而 GC struct 无
+            // vtable 头、字段偏移为 0，gc_field_ops 按 offset 匹配失败会回退到
+            // 线性 i32 指针路径（对 ref 接收者产生非法 wasm）。故无条件加头。
+            let has_vtable = true;
             let mut fields: Vec<GcField> = Vec::new();
             let mut offset = 0u32;
             if has_vtable {
@@ -892,7 +897,8 @@ impl GcTypeMap {
                     cd.name, next_index, fields.len(), cd.extends
                 );
             }
-            let has_vtable = cd.extends.is_some() || has_children.contains(&cd.name);
+            // w66b：与 build_layout_rec 及线性 needs_vtable=true 保持一致：无条件加头。
+            let has_vtable = true;
             let has_subtype = classes.iter().any(|c| {
                 c.extends.as_deref() == Some(cd.name.as_str()) && candidates.contains(&c.name)
             });
@@ -1230,7 +1236,13 @@ mod tests {
                 heap_type: HeapType::Concrete(4)
             })
         );
-        assert_eq!(map.field_index("Cell", 8), Some(1));
+        // w66b：叶子类也带 vtable 头（offset 0），字段随之后移：a@4、b@12。
+        let cell = map.structs.get("Cell").expect("Cell registered");
+        assert_eq!(
+            cell.fields.iter().map(|f| (f.name.as_str(), f.offset)).collect::<Vec<_>>(),
+            vec![("$vtable", 0), ("a", 4), ("b", 12)]
+        );
+        assert_eq!(map.field_index("Cell", 12), Some(2));
     }
 
     #[test]

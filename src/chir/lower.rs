@@ -1138,6 +1138,13 @@ fn lower_program_with(
         // w62c: std.convert parse 助手（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__parse_i64",
         "__parse_f64",
+        // w67d: 切片边界守卫与 HashSet<struct> 自定义哈希（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__arr_slice_guard",
+        "__hashset_add_struct", "__hashset_contains_struct", "__hashset_remove_struct",
+        // w67c: Array<Array<T>>.flatten 助手（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__arr_flat",
+        // w67c: zip(b)(a) 配对助手（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__arr_zip",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -1192,13 +1199,6 @@ fn lower_program_with(
         class_field_offsets.insert(struct_def.name.clone(), offsets);
         class_field_info.insert(struct_def.name.clone(), info);
     }
-    // 预计算 has_vtable：有继承关系的类需要 vtable
-    let mut has_children: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for cd in &program.classes {
-        if let Some(ref parent) = cd.extends {
-            has_children.insert(parent.clone());
-        }
-    }
     // 构建每个类的完整字段布局（父类字段在前，子类字段在后）
     // 先构建类定义映射
     let class_defs: HashMap<String, &crate::ast::ClassDef> = program.classes.iter()
@@ -1208,7 +1208,6 @@ fn lower_program_with(
     fn build_class_fields(
         class_name: &str,
         class_defs: &HashMap<String, &crate::ast::ClassDef>,
-        has_children: &std::collections::HashSet<String>,
         cache: &mut HashMap<String, (HashMap<String, u32>, HashMap<String, (u32, Type)>)>,
     ) {
         if cache.contains_key(class_name) { return; }
@@ -1218,14 +1217,16 @@ fn lower_program_with(
         };
         // w58a：Exception 基类强制带 RTTI 头（type id @0，message 字段随之后移），
         // 使裸 `Exception(...)` 抛出的对象也能参与运行期类型匹配。
-        let needs_vtable = cd.extends.is_some() || has_children.contains(class_name)
-            || class_name == "Exception";
+        // w66b：所有类实例统一在对象头 offset 0 存放运行期类型 id。运行时判型
+        // （接口/类类型模式、is/as、虚派发）依赖该头；若部分类无头，其 obj+0 读到
+        // 首字段值，可能与真实类 id 碰撞，导致 `case p: I` 对非实现类误判。
+        let needs_vtable = true;
         let mut offsets = HashMap::new();
         let mut info = HashMap::new();
         let mut offset = if needs_vtable { 4u32 } else { 0u32 };
         // 先添加父类字段
         if let Some(ref parent) = cd.extends {
-            build_class_fields(parent, class_defs, has_children, cache);
+            build_class_fields(parent, class_defs, cache);
             if let Some((p_offsets, p_info)) = cache.get(parent) {
                 for (name, &off) in p_offsets {
                     offsets.insert(name.clone(), off);
@@ -1251,7 +1252,7 @@ fn lower_program_with(
     }
     let mut field_cache: HashMap<String, (HashMap<String, u32>, HashMap<String, (u32, Type)>)> = HashMap::new();
     for cd in &program.classes {
-        build_class_fields(&cd.name, &class_defs, &has_children, &mut field_cache);
+        build_class_fields(&cd.name, &class_defs, &mut field_cache);
     }
     for (name, (offsets, info)) in field_cache {
         class_field_offsets.insert(name.clone(), offsets);
@@ -1423,7 +1424,10 @@ fn lower_program_with(
     let mut class_dispatch = ClassDispatchInfo::default();
     for (i, c) in program.classes.iter().enumerate() {
         class_dispatch.all_classes.push(c.name.clone());
-        class_dispatch.type_ids.insert(c.name.clone(), i as u32);
+        // w66b：type id 从 1 起（0 作为「无 RTTI 头」哨兵）。无头的类实例（如仅作为
+        // 普通数据、未实现任何接口且无子类）obj+0 读到 0 时不会与任何真实类 id
+        // 碰撞，避免 `case p: I` 对非实现类误判（接口模式 D2）。
+        class_dispatch.type_ids.insert(c.name.clone(), (i + 1) as u32);
         let mut ss: Vec<String> = Vec::new();
         if let Some(p) = &c.extends {
             ss.push(p.clone());
@@ -1444,6 +1448,59 @@ fn lower_program_with(
                 }
             }
         }
+    }
+    // w67a：接口继承链（I3 <: I2 <: I1）纳入类层次图。此前 supers 只记录类/结构
+    // 体的 extends/implements，接口之间的 parents 关系缺失，导致
+    // `is_subtype(实现类, 祖先接口)` 为假：接口默认方法经父接口类型引用时
+    // 无法虚派发到最派生默认实现（静态解析到该接口自身默认体，D2）。
+    // 以接口名为 key 插入其父接口，供 is_subtype/resolve_class_method 沿链上溯。
+    for it in &program.interfaces {
+        let e = class_dispatch.supers.entry(it.name.clone()).or_insert_with(Vec::new);
+        for p in &it.parents {
+            if !e.iter().any(|s| s == p) {
+                e.push(p.clone());
+            }
+        }
+    }
+    // w67a：结构体实现的接口（`struct Wrap<T> <: Container<T>`）。解析器把结构体的
+    // `<: I1 & I2` 记入 constraints（param = 结构体名，bounds = 接口名）。结构体实例
+    // 无 RTTI 头，无法按运行期 type-id 派发；经接口类型引用调用时改用本表静态解析
+    // 候选实现（D10）。仅登记「可实例化」的结构体（type_params 为空的模板/非泛型；
+    // 单态化实例名如 `Wrap$Int64` 从其基模板 `Wrap` 的 constraints 继承接口）。
+    {
+        let mut struct_ifaces: HashMap<String, Vec<String>> = HashMap::new();
+        for s in &program.structs {
+            for c in &s.constraints {
+                if c.param == s.name {
+                    let v = struct_ifaces.entry(s.name.clone()).or_default();
+                    for b in &c.bounds {
+                        if !v.iter().any(|x| x == b) {
+                            v.push(b.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let mut struct_impls: Vec<(String, String)> = Vec::new();
+        for s in &program.structs {
+            if !s.type_params.is_empty() {
+                continue; // 泛型模板本身不可实例化
+            }
+            let ifaces: Vec<String> = if let Some(v) = struct_ifaces.get(&s.name) {
+                v.clone()
+            } else if let Some(base) = s.name.split('$').next() {
+                struct_ifaces.get(base).cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            for i in ifaces {
+                struct_impls.push((s.name.clone(), i));
+            }
+        }
+        // 确定性：按 (结构体名, 接口名) 排序，避免 HashMap 迭代序影响派发选择。
+        struct_impls.sort();
+        struct_impls.dedup();
+        class_dispatch.struct_impls = struct_impls;
     }
 
     // 预计算每个函数中的 lambda 数量，以便正确分配全局 lambda 索引
@@ -3296,5 +3353,29 @@ mod tests {
                 && f.body.stmts.first().map(|s| matches!(s, crate::chir::CHIRStmt::Let { .. })).unwrap_or(false)
         });
         assert!(inner_has_prologue, "内层 λ 应从 __env 载入捕获 i");
+    }
+
+    #[test]
+    fn test_w67a_generic_struct_iface_instantiation() {
+        // D10：泛型 struct 实现接口 → 单态化 `Wrap$Int64.get/size`，且以
+        // `Wrap<Int64>` 实参调用的泛型 `apply<T>(c: Container<T>, …)` 推断特化为
+        // `apply$Int64`（此前因 `Wrap ≠ Container` 未特化，接口调用退化 Nop）。
+        // 与本测试同源的结构体/接口在 lowering 中登记到 struct_impls，供接口
+        // 方法调用静态解析（结构体无 RTTI 头，无法运行期 type-id 派发）。
+        let src = "interface Container<T> {\n func get(): T\n func size(): Int64\n}\n\
+             struct Wrap<T> <: Container<T> {\n var v: T\n init(v: T) { this.v = v }\n public func get(): T { return v }\n public func size(): Int64 { return 1 }\n}\n\
+             func apply<T>(c: Container<T>, f: (T) -> Int64): Int64 { return f(c.get()) }\n\
+             main(): Int64 {\n let w = Wrap<Int64>(7)\n println(apply(w, { x: Int64 => x * 2 }))\n return 0\n}";
+        let tokens: Vec<_> = crate::lexer::Lexer::new(src)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("词法应成功");
+        let mut parser = crate::parser::Parser::new(tokens);
+        let mut program = parser.parse_program().expect("语法应成功");
+        crate::monomorph::monomorphize_program(&mut program);
+        let p = lower_program(&program).expect("降低应成功");
+        let names: Vec<&str> = p.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"Wrap$Int64.get"), "泛型 struct 方法应单态化: {names:?}");
+        assert!(names.contains(&"Wrap$Int64.size"), "泛型 struct 方法应单态化: {names:?}");
+        assert!(names.contains(&"apply$Int64"), "泛型 apply 应推断特化为 apply$Int64: {names:?}");
     }
 }

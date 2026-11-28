@@ -13734,7 +13734,8 @@ fn or_pattern_has_binding(pattern: &Pattern, variants: &HashSet<String>) -> bool
     fn binds_any(p: &Pattern, variants: &HashSet<String>) -> bool {
         match p {
             Pattern::Binding(n) => !variants.contains(n),
-            Pattern::TypeTest { .. } => true,
+            // w67b（D16）：`_: T` 是匿名/通配类型模式，不引入绑定（cjc 允许）。
+            Pattern::TypeTest { binding, .. } => binding != "_",
             Pattern::Or(ps) | Pattern::Tuple(ps) => {
                 ps.iter().any(|q| binds_any(q, variants))
             }
@@ -16121,6 +16122,21 @@ mod tests {
         assert_ok("main() { let v = 1; match (v) { case foo => let x = foo } }");
         // 正例：无绑定变量的 | 模式。
         assert_ok("main() { let v = 1; match (v) { case 1 | 2 => 0 case _ => 1 } }");
+    }
+
+
+    // ─── w67b（D16）：`|` 中通配类型模式 `_: T` 不是绑定 ─────────────────────
+    #[test]
+    fn test_w67b_or_wildcard_type_pattern_allowed() {
+        // 正例：`_: Int64 | _: Float64` 为通配类型模式，不引入绑定（cjc 允许）。
+        assert_ok(
+            "main() { let v: Any = 1; match (v) { case _: Int64 | _: Float64 => 0 case _ => 1 } }",
+        );
+        // 反例：带名字的类型模式（绑定）仍不得出现在 `|` 中。
+        assert_err(
+            "main() { let v: Any = 1; match (v) { case n: Int64 | n: Float64 => 0 case _ => 1 } }",
+            "绑定模式不能出现在",
+        );
     }
 
 
