@@ -1970,6 +1970,20 @@ impl<'a> LoweringContext<'a> {
                 if let crate::ast::Type::Struct(cls, _) = &left_chir.ty {
                     if let Some(opname) = Self::binop_operator_name(op) {
                         let cls = cls.clone();
+                        // w67c（D8）：泛型类 receiver（如 `Ver<IntCmp>`）优先解析到
+                        // 单态化后的运算符实现 `Ver$IntCmp.op_lt`。此前只按裸类名
+                        // `Ver` 解析，命中泛型模板 `Ver.op_lt`，其体内 `T` 的操作数
+                        // 未按类型实参派发运算符，退化为对象指针的整数比较。
+                        if let crate::ast::Type::Struct(_, targs) = &left_chir.ty {
+                            if !targs.is_empty() {
+                                let mangled = crate::monomorph::mangle_name(&cls, targs);
+                                if let Some(expr) = self.lower_operator_method(
+                                    &mangled, opname, left_chir.clone(), right_chir.clone(), ty.clone(), wasm_ty,
+                                ) {
+                                    return Ok(expr);
+                                }
+                            }
+                        }
                         if let Some(expr) = self.lower_operator_method(
                             &cls, opname, left_chir.clone(), right_chir.clone(), ty.clone(), wasm_ty,
                         ) {
@@ -3299,6 +3313,70 @@ impl<'a> LoweringContext<'a> {
                         let recv = self.lower_expr(object)?;
                         let recv = self.insert_cast_if_needed(recv, ValType::I32);
                         return Ok(CHIRExpr::new(recv.kind, Type::String, ValType::I32));
+                    }
+                }
+
+                // w67c（D9）：内建 Array<T>/VArray<T> 上的泛型 extend 方法调用
+                // （`extend<T> Array<T> { func sumWhere() }`）。monomorph 已按元素
+                // 类型生成 `Array$T.method`，此处优先解析单态化名，receiver 作为
+                // this（i32 指针）传入；否则回退到 `Array.method` 泛型形态。
+                if let Type::Array(elem) | Type::VArray(elem, _) = &obj_ty {
+                    let arity = 1 + args.len() + named_args.len();
+                    let mangled_cls = crate::monomorph::mangle_name("Array", std::slice::from_ref(elem.as_ref()));
+                    let cands = [
+                        format!("{}.{}", mangled_cls, method),
+                        format!("Array.{}", method),
+                    ];
+                    let resolved = cands.iter().find_map(|k| {
+                        let keya = format!("{}${}", k, arity);
+                        self.func_indices.get(&keya).or_else(|| self.func_indices.get(k)).map(|&fi| (fi, k.clone()))
+                    });
+                    if let Some((func_idx, key)) = resolved {
+                        let param_tys: Vec<ValType> = {
+                            let keya = format!("{}${}", key, arity);
+                            self.type_ctx.functions
+                                .get(keya.as_str())
+                                .or_else(|| self.type_ctx.functions.get(key.as_str()))
+                                .map(|sig| sig.params.iter().map(|p| match p {
+                                    crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                    t => t.to_wasm(),
+                                }).collect())
+                                .unwrap_or_default()
+                        };
+                        let mut call_args = Vec::new();
+                        let mut recv = self.lower_expr(object)?;
+                        if let Some(&tw) = param_tys.first() {
+                            recv = self.insert_cast_if_needed(recv, tw);
+                        }
+                        call_args.push(recv);
+                        for (i, arg) in args.iter().enumerate() {
+                            let mut a = self.lower_expr(arg)?;
+                            if let Some(&tw) = param_tys.get(i + 1) {
+                                a = self.insert_cast_if_needed(a, tw);
+                            }
+                            call_args.push(a);
+                        }
+                        for (j, (_, val)) in named_args.iter().enumerate() {
+                            let mut v = self.lower_expr(val)?;
+                            let pi = 1 + args.len() + j;
+                            if let Some(&tw) = param_tys.get(pi) {
+                                v = self.insert_cast_if_needed(v, tw);
+                            }
+                            call_args.push(v);
+                        }
+                        let (ret_ty, ret_wasm) = self.func_return_types.get(&key)
+                            .map(|rt| {
+                                let wt = match rt {
+                                    crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                    t => t.to_wasm(),
+                                };
+                                (rt.clone(), wt)
+                            })
+                            .unwrap_or_else(|| (ty.clone(), wasm_ty));
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx, args: call_args },
+                            ret_ty, ret_wasm,
+                        ));
                     }
                 }
 
@@ -5263,6 +5341,39 @@ impl<'a> LoweringContext<'a> {
 
             // 函数值调用：callee(args) → call_indirect（w55c：闭包对象 ABI）
             Expr::Invoke { callee, args, named_args } => {
+                // w67c（D14）：柯里化 `zip(b)(a)`（a、b 均为原生 Array）→
+                // 直接构造 `Array<(T, R)>`（__arr_zip 运行时助手）。此前 `zip(b)`
+                // 落到未知函数 Nop，Invoke 对其做 call_indirect 触发
+                // indirect call type mismatch trap。
+                if named_args.is_empty() && args.len() == 1 {
+                    if let Expr::Call { name, args: bargs, named_args: bn, .. } = callee.as_ref() {
+                        if name == "zip" && bargs.len() == 1 && bn.is_empty() {
+                            let ta = self.type_ctx.infer_expr(&args[0]).unwrap_or(Type::Int64);
+                            let tb = self.type_ctx.infer_expr(&bargs[0]).unwrap_or(Type::Int64);
+                            if let (Type::Array(ae), Type::Array(be)) = (&ta, &tb) {
+                                if let Some(&fi) = self.func_indices.get("__arr_zip") {
+                                    let (_, esa) = Self::array_elem_kind(ae);
+                                    let (_, esb) = Self::array_elem_kind(be);
+                                    let a = self.lower_expr(&args[0])?;
+                                    let a = self.insert_cast_if_needed(a, ValType::I32);
+                                    let b = self.lower_expr(&bargs[0])?;
+                                    let b = self.insert_cast_if_needed(b, ValType::I32);
+                                    return Ok(CHIRExpr::new(
+                                        CHIRExprKind::Call { func_idx: fi, args: vec![
+                                            a, b,
+                                            CHIRExpr::new(CHIRExprKind::Integer(esa as i64), Type::Int32, ValType::I32),
+                                            CHIRExpr::new(CHIRExprKind::Integer(esb as i64), Type::Int32, ValType::I32),
+                                        ] },
+                                        Type::Array(Box::new(Type::Tuple(vec![
+                                            (**ae).clone(), (**be).clone(),
+                                        ]))),
+                                        ValType::I32,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 // w65c：`operator func ()` 调用运算符（非 Var 形态的调用点，
                 // 如 `(a)(3)` 或后缀路径产出的 Invoke）。若 callee 静态类型是
                 // 定义了 op_call 的类/struct，则降级为方法调用而非闭包调用。
@@ -6820,6 +6931,14 @@ impl<'a> LoweringContext<'a> {
                     }
                     "concat" if args.len() == 1 && matches!(obj_ty, Type::Array(_)) => {
                         return Ok(Some(self.lower_array_concat(object, obj_ty, &args[0])?));
+                    }
+                    // w67c（D15）：`Array<Array<T>>.flatten()` → 拼接所有内层数组。
+                    "flatten" if args.is_empty() && matches!(obj_ty, Type::Array(_)) => {
+                        if let Type::Array(inner) = obj_ty {
+                            if let Type::Array(elem) = inner.as_ref() {
+                                return Ok(Some(self.lower_array_flatten(object, elem)?));
+                            }
+                        }
                     }
                     // w65d: 切片上的 fill 直接作用于原数组区间（cjc 切片是视图）。
                     "fill" if args.len() == 1 && matches!(object, Expr::SliceExpr { .. })
@@ -10408,11 +10527,23 @@ impl<'a> LoweringContext<'a> {
             Type::Unit | Type::Nothing => ValType::I32,
             t => t.to_wasm(),
         };
-        let elem_size: i64 = match elem_wasm {
-            ValType::I64 | ValType::F64 => 8,
-            _ => 4,
+        // w67c（D14 probe c05）：ArrayList 的元素槽恒为 8 字节（__arraylist_append
+        // 把值统一存入 i64 槽）。此前按元素 wasm 宽度取步长（String/类指针得 4），
+        // 排序时地址错位并破坏相邻槽，导致结果缺失/打印 NUL 串。
+        let elem_size: i64 = if is_arraylist {
+            8
+        } else {
+            match elem_wasm {
+                ValType::I64 | ValType::F64 => 8,
+                _ => 4,
+            }
         };
-        let elem_align: u32 = if elem_size == 8 { 3 } else { 2 };
+        // 访问宽度对齐按元素 wasm 类型（String/类指针 4 字节 → align 2），
+        // 与槽步长 elem_size 解耦（ArrayList 槽恒 8 字节）。
+        let elem_align: u32 = match elem_wasm {
+            ValType::I64 | ValType::F64 => 3,
+            _ => 2,
+        };
 
         let data_chir = self.lower_expr(data)?;
         let data_chir = self.insert_cast_if_needed(data_chir, ValType::I32);
@@ -10504,6 +10635,50 @@ impl<'a> LoweringContext<'a> {
                 },
                 Type::Bool, ValType::I32,
             )
+        } else if matches!(elem_ty, Type::String)
+            && self.func_indices.contains_key("__str_compare")
+        {
+            // w67c（D14 probe c05）：String 元素按内容比较（__str_compare 返回
+            // Ordering 编码 0=LT/1=EQ/2=GT），而非比较堆指针。
+            let cmp_idx = self.func_indices["__str_compare"];
+            let cmp = || CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: cmp_idx,
+                    args: vec![load_elem(j_l), load_elem(j1_l)],
+                },
+                Type::Int32, ValType::I32,
+            );
+            let swap_when = |code: i64| {
+                CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(cmp()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(code), Type::Int32, ValType::I32)),
+                    },
+                    Type::Bool, ValType::I32,
+                )
+            };
+            match desc_local {
+                Some(dl) => {
+                    let is_desc = CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::NotEq,
+                            left: Box::new(i32_get(dl)),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                        },
+                        Type::Bool, ValType::I32,
+                    );
+                    CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(is_desc),
+                            then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(swap_when(0))) },
+                            else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(swap_when(2))) }),
+                        },
+                        Type::Bool, ValType::I32,
+                    )
+                }
+                None => swap_when(2),
+            }
         } else {
             let lt = || CHIRExpr::new(
                 CHIRExprKind::Binary {
@@ -11564,6 +11739,26 @@ impl<'a> LoweringContext<'a> {
                 CHIRExpr::new(CHIRExprKind::Integer(esize as i64), Type::Int32, ValType::I32),
             ] },
             Type::Array(Box::new(elem)), ValType::I32,
+        ))
+    }
+
+    /// w67c（D15）：`Array<Array<T>>.flatten()` → 新原生数组（所有内层元素依序拼接）。
+    fn lower_array_flatten(
+        &mut self,
+        object: &Expr,
+        elem: &Type,
+    ) -> Result<CHIRExpr, String> {
+        let (_, esize) = Self::array_elem_kind(elem);
+        let func_idx = *self.func_indices.get("__arr_flat")
+            .ok_or_else(|| "缺少 __arr_flat 运行时助手".to_string())?;
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Call { func_idx, args: vec![
+                obj,
+                CHIRExpr::new(CHIRExprKind::Integer(esize as i64), Type::Int32, ValType::I32),
+            ] },
+            Type::Array(Box::new(elem.clone())), ValType::I32,
         ))
     }
 
@@ -14332,10 +14527,15 @@ impl<'a> LoweringContext<'a> {
     /// w58a：从类字段布局表（含继承合并）取字段类型。仅处理类（Struct 命名的类），
     /// 找不到时返回 None 交由 type_inference 兜底。
     fn field_type_from_layout(&self, obj_ty: &Type, field: &str) -> Option<Type> {
-        if let Type::Struct(name, _) = obj_ty {
-            if let Some(fields) = self.class_field_info.get(name.as_str()) {
-                if let Some((_, ty)) = fields.get(field) {
-                    return Some(ty.clone());
+        if let Type::Struct(name, type_args) = obj_ty {
+            // w67c（D8）：泛型类静态类型（如 `Ver<IntCmp>`）的字段类型须按
+            // 单态化名 `Ver$IntCmp` 查布局表；否则命中泛型模板 `Ver`，字段类型
+            // 仍是 `TypeParam(T)`，运算符/方法派发退化为整数比较或错误槽。
+            for n in Self::resolve_type_names(name, type_args) {
+                if let Some(fields) = self.class_field_info.get(n.as_str()) {
+                    if let Some((_, ty)) = fields.get(field) {
+                        return Some(ty.clone());
+                    }
                 }
             }
         }

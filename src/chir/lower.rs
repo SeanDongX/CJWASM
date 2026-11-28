@@ -756,6 +756,10 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // w67d: 切片边界守卫与 HashSet<struct> 自定义哈希（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__arr_slice_guard",
         "__hashset_add_struct", "__hashset_contains_struct", "__hashset_remove_struct",
+        // w67c: Array<Array<T>>.flatten 助手（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__arr_flat",
+        // w67c: zip(b)(a) 配对助手（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__arr_zip",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
