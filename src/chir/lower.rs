@@ -6,6 +6,22 @@ use crate::chir::type_inference::TypeInferenceContext;
 use crate::chir::lower_expr::{ClassDispatchInfo, LoweringContext};
 use std::collections::HashMap;
 
+/// w57a：构造函数重载的完整修饰名。仅凭 arity 无法区分同 arity 不同形参类型的
+/// 重载（如 `init(a: Int64, b: String)` 与 `init(x: String, y: Int64)` 都是 2 参），
+/// 故在修饰名中编码每个形参的名字与类型。生成端（函数索引/参数表）与调用端
+/// （构造函数调用 lowering）必须用同一函数生成，保证两边键一致。
+pub(crate) fn init_mangled_name(init_name: &str, params: &[Param]) -> String {
+    let mut s = format!("{}$", init_name);
+    s.push_str(&params.len().to_string());
+    for p in params {
+        s.push('$');
+        s.push_str(&p.name);
+        s.push(':');
+        s.push_str(&format!("{:?}", p.ty));
+    }
+    s
+}
+
 /// 降低函数
 pub fn lower_function(
     func: &Function,
@@ -193,6 +209,46 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         .collect();
     all_funcs.extend(class_methods_owned.iter());
 
+    // w57b：接口默认方法（`interface I { func f(): Int64 { ... } }`）降低为顶级
+    // 函数 `I.f`，首参为 `this`（与类方法一致）。实现类未覆写时
+    // resolve_class_method 会沿接口链解析到 `I.f`；覆写时类自身方法优先。
+    // 仅处理非泛型接口/方法的实例默认实现（泛型单态化另行处理）。
+    let interface_default_funcs: Vec<Function> = program.interfaces.iter()
+        .filter(|it| it.type_params.is_empty())
+        .flat_map(|it| {
+            it.methods.iter()
+                .filter(|m| !m.is_static && m.default_body.is_some() && m.type_params.is_empty())
+                .map(|m| {
+                    let mut params = Vec::with_capacity(m.params.len() + 1);
+                    params.push(Param {
+                        name: "this".to_string(),
+                        ty: Type::Struct(it.name.clone(), vec![]),
+                        default: None,
+                        variadic: false,
+                        is_named: false,
+                        is_inout: false,
+                    });
+                    params.extend(m.params.iter().cloned());
+                    Function {
+                        is_unsafe: false,
+                        is_mut: false,
+                        is_c_func: false,
+                        is_const: false,
+                        visibility: crate::ast::Visibility::Public,
+                        name: format!("{}.{}", it.name, m.name),
+                        type_params: vec![],
+                        constraints: vec![],
+                        params,
+                        return_type: m.return_type.clone(),
+                        throws: None,
+                        body: m.default_body.clone().unwrap_or_default(),
+                        extern_import: None,
+                    }
+                })
+        })
+        .collect();
+    all_funcs.extend(interface_default_funcs.iter());
+
     // 为每个类的每个构造函数生成 __ClassName_init 函数（重载共存，按 arity
     // 修饰名区分）。w56a：字段初始化器（`var x: Int64 = 7`）必须在构造时先于
     // init 体执行（cjc 实测：字段按声明顺序初始化后进入 init 体），故为每个
@@ -320,8 +376,14 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     for (i, func) in all_funcs.iter().enumerate() {
         let idx = import_offset + i as u32;
         // 修饰名（按参数数量）：精确匹配重载版本
-        let mangled = format!("{}${}", func.name, func.params.len());
-        func_indices.insert(mangled, idx);
+        if func.name.starts_with("__") && func.name.ends_with("_init") {
+            // w57a：构造函数用「名字 + 类型」完整修饰名，避免同 arity 不同类型
+            // 的重载互相覆盖；同时保留 arity 修饰名作为回退（首个定义优先）。
+            func_indices.insert(init_mangled_name(&func.name, &func.params), idx);
+            func_indices.entry(format!("{}${}", func.name, func.params.len())).or_insert(idx);
+        } else {
+            func_indices.insert(format!("{}${}", func.name, func.params.len()), idx);
+        }
         // 原名：仅当尚未注册时插入（保留首个定义的覆盖规则；重载场景应走修饰名路径）
         func_indices.entry(func.name.clone()).or_insert(idx);
     }
@@ -484,6 +546,15 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         let init_name = format!("__{}_init", class_def.name);
         method_class_map.insert(init_name, class_def.name.clone());
     }
+    // w57b：接口默认方法 `I.f` 与其类方法同样需要类/接口上下文（this 解析、
+    // 默认体内对其它接口方法的隐式 this 调用）。
+    for it in &program.interfaces {
+        for m in &it.methods {
+            if m.default_body.is_some() {
+                method_class_map.insert(format!("{}.{}", it.name, m.name), it.name.clone());
+            }
+        }
+    }
     // struct 方法（parser 已转为 "StructName.method" 顶级函数）也加入映射
     let struct_names: std::collections::HashSet<String> = program.structs.iter().map(|s| s.name.clone()).collect();
     for func in &all_funcs {
@@ -549,8 +620,13 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let mut func_params: HashMap<String, Vec<Param>> = HashMap::new();
     for func in &all_funcs {
         let params = func.params.clone();
-        let mangled = format!("{}${}", func.name, func.params.len());
-        func_params.insert(mangled, params.clone());
+        if func.name.starts_with("__") && func.name.ends_with("_init") {
+            // w57a：构造函数参数表同样用完整修饰名注册，并保留 arity 回退键。
+            func_params.insert(init_mangled_name(&func.name, &params), params.clone());
+            func_params.entry(format!("{}${}", func.name, func.params.len())).or_insert(params.clone());
+        } else {
+            func_params.insert(format!("{}${}", func.name, func.params.len()), params.clone());
+        }
         func_params.entry(func.name.clone()).or_insert(params);
     }
 
@@ -1525,6 +1601,59 @@ mod tests {
         assert_eq!(chir_program.functions.len(), 2); // main + Counter.inc
         assert!(chir_program.classes.len() == 1);
         assert_eq!(chir_program.classes[0].name, "Counter");
+    }
+
+    /// w57b：接口默认方法（有方法体）须降低为顶级函数 `I.f`（首参 this），
+    /// 使实现类未覆写时 resolve_class_method 能解析到接口默认实现；仅声明无
+    /// 方法体的接口方法不生成函数。
+    #[test]
+    fn test_lower_interface_default_method() {
+        let mk_method = |name: &str, body: Option<Vec<Stmt>>| crate::ast::InterfaceMethod {
+            name: name.to_string(),
+            params: vec![],
+            return_type: Some(Type::Int64),
+            default_body: body,
+            visibility: Visibility::Public,
+            is_static: false,
+            type_params: vec![],
+            constraints: vec![],
+            is_const: false,
+            is_prop_mut: false,
+            is_mut: false,
+        };
+        let iface = crate::ast::InterfaceDef {
+            visibility: Visibility::Public,
+            name: "I".to_string(),
+            type_params: vec![],
+            constraints: vec![],
+            parents: vec![],
+            parent_types: vec![],
+            methods: vec![
+                mk_method("f", Some(vec![Stmt::Return(Some(Expr::Integer(1)))])),
+                mk_method("g", None),
+            ],
+            assoc_types: vec![],
+        };
+        let program = crate::ast::Program {
+            attr_meta: Default::default(),
+            package_name: None,
+            imports: vec![],
+            functions: vec![make_func("main", vec![], vec![Stmt::Return(Some(Expr::Integer(0)))])],
+            structs: vec![],
+            classes: vec![],
+            enums: vec![],
+            interfaces: vec![iface],
+            extends: vec![],
+            type_aliases: vec![],
+            constants: vec![],
+        };
+        let chir = lower_program(&program).unwrap();
+        let names: Vec<&str> = chir.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"I.f"), "接口默认方法应降低为 I.f, got {:?}", names);
+        assert!(!names.contains(&"I.g"), "无方法体的接口方法不应生成函数, got {:?}", names);
+        // 默认方法首参为 this
+        let f = chir.functions.iter().find(|f| f.name == "I.f").unwrap();
+        assert_eq!(f.params.first().map(|p| p.name.as_str()), Some("this"));
     }
 
     /// w56a：字段初始化器须前置到无参 init 体之前；static 字段读写降为全局槽。

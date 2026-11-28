@@ -188,6 +188,16 @@ impl<'a> LoweringContext<'a> {
                     if let Some(ret_ty) = self.return_wasm_ty {
                         val = self.insert_cast_if_needed(val, ret_ty);
                     }
+                    // w57a：返回值为值语义 struct 时按值拷贝，使调用方拿到独立实例
+                    //（cjc struct 值语义；class 为引用语义不复制）。
+                    if let Some(crate::ast::Type::Struct(sname, _)) = ret_ast.as_ref() {
+                        if self.is_value_struct(sname)
+                            && matches!(&val.ty, crate::ast::Type::Struct(n, _) if n == sname)
+                        {
+                            let sname = sname.clone();
+                            val = self.copy_struct_value(val, &sname)?;
+                        }
+                    }
                     Some(val)
                 } else {
                     None

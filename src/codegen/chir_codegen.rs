@@ -5901,89 +5901,135 @@ impl CHIRCodeGen {
     }
 
     fn emit_hashmap_remove(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
-        let mut f = wasm_encoder::Function::new(vec![
-            (1, ValType::I32), (1, ValType::I32), (1, ValType::I32),
-            (1, ValType::I32), (1, ValType::I32), (1, ValType::I32),
-        ]);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Load(mem(4, 2)));
-        f.instruction(&Instruction::LocalSet(2));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Load(mem(8, 2)));
-        f.instruction(&Instruction::LocalSet(3));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::I64Const(32));
-        f.instruction(&Instruction::I64ShrU);
-        f.instruction(&Instruction::I64Xor);
-        f.instruction(&Instruction::I32WrapI64);
-        f.instruction(&Instruction::I32Const(0x7fffffff));
-        f.instruction(&Instruction::I32And);
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::I32RemU);
-        f.instruction(&Instruction::LocalSet(4));
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalSet(5));
-        f.instruction(&Instruction::Block(wasm_encoder::BlockType::Result(ValType::I64)));
-        f.instruction(&Instruction::Loop(wasm_encoder::BlockType::Empty));
-        {
-            f.instruction(&Instruction::LocalGet(5));
-            f.instruction(&Instruction::LocalGet(2));
-            f.instruction(&Instruction::I32GeU);
-            f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-            f.instruction(&Instruction::I64Const(0));
-            f.instruction(&Instruction::Br(2));
-            f.instruction(&Instruction::End);
-            f.instruction(&Instruction::LocalGet(3));
-            f.instruction(&Instruction::LocalGet(4));
-            f.instruction(&Instruction::I32Const(20));
-            f.instruction(&Instruction::I32Mul);
-            f.instruction(&Instruction::I32Add);
-            f.instruction(&Instruction::LocalSet(6));
-            f.instruction(&Instruction::LocalGet(6));
-            f.instruction(&Instruction::I32Load(mem(0, 2)));
-            f.instruction(&Instruction::I32Eqz);
-            f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-            f.instruction(&Instruction::I64Const(0));
-            f.instruction(&Instruction::Br(2));
-            f.instruction(&Instruction::End);
-            f.instruction(&Instruction::LocalGet(6));
-            f.instruction(&Instruction::I64Load(mem(4, 3)));
-            f.instruction(&Instruction::LocalGet(1));
-            f.instruction(&Instruction::I64Eq);
-            f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
-            {
-                f.instruction(&Instruction::LocalGet(6));
-                f.instruction(&Instruction::I64Load(mem(12, 3)));
-                f.instruction(&Instruction::LocalGet(6));
-                f.instruction(&Instruction::I32Const(0));
-                f.instruction(&Instruction::I32Store(mem(0, 2)));
-                f.instruction(&Instruction::LocalGet(0));
-                f.instruction(&Instruction::LocalGet(0));
-                f.instruction(&Instruction::I32Load(mem(0, 2)));
-                f.instruction(&Instruction::I32Const(1));
-                f.instruction(&Instruction::I32Sub);
-                f.instruction(&Instruction::I32Store(mem(0, 2)));
-                f.instruction(&Instruction::Br(2));
-            }
-            f.instruction(&Instruction::End);
-            f.instruction(&Instruction::LocalGet(4));
-            f.instruction(&Instruction::I32Const(1));
-            f.instruction(&Instruction::I32Add);
-            f.instruction(&Instruction::LocalGet(2));
-            f.instruction(&Instruction::I32RemU);
-            f.instruction(&Instruction::LocalSet(4));
-            f.instruction(&Instruction::LocalGet(5));
-            f.instruction(&Instruction::I32Const(1));
-            f.instruction(&Instruction::I32Add);
-            f.instruction(&Instruction::LocalSet(5));
-            f.instruction(&Instruction::Br(0));
+        fn emit(f: &mut wasm_encoder::Function, xs: &[Instruction]) {
+            for x in xs { f.instruction(x); }
         }
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::Unreachable);
-        f.instruction(&Instruction::End);
-        f.instruction(&Instruction::End);
+        // w57b：删除后回填（backward-shift）——固定 16 桶线性探测下，直接清空
+        // 被删桶会在探测链中留下空洞，使后续键的 contains/get 提前判定“不存在”。
+        // 删除后沿链扫描，把之后每个元素按“从 home 探测到首个空桶”重新落位，
+        // 直到遇到原本就空的桶为止，从而闭合探测链。put/get/contains 无需改动。
+        // params 0=map(i32),1=key(i64)；locals:
+        //   2=cap 3=buckets 4=idx 5=probes 6=addr/kaddr 7=k 8=p 9=tmpidx (i32)
+        //   10=res 11=key2 12=val2 (i64)
+        let mut f = wasm_encoder::Function::new(vec![
+            (8, ValType::I32), (3, ValType::I64),
+        ]);
+        // cap / buckets
+        emit(&mut f, &[
+            LocalGet(0), I32Load(mem(4, 2)), LocalSet(2),
+            LocalGet(0), I32Load(mem(8, 2)), LocalSet(3),
+        ]);
+        // res = 0
+        emit(&mut f, &[I64Const(0), LocalSet(10)]);
+        // idx = ((key ^ (key>>32)) & 0x7fffffff) % cap
+        emit(&mut f, &[
+            LocalGet(1), LocalGet(1), I64Const(32), I64ShrU, I64Xor,
+            I32WrapI64, I32Const(0x7fffffff), I32And,
+            LocalGet(2), I32RemU, LocalSet(4),
+        ]);
+        // probes = 0
+        emit(&mut f, &[I32Const(0), LocalSet(5)]);
+        emit(&mut f, &[Block(wasm_encoder::BlockType::Empty)]); // OUT
+        emit(&mut f, &[Loop(wasm_encoder::BlockType::Empty)]);  // LOOP
+        {
+            // if probes >= cap → OUT
+            emit(&mut f, &[
+                LocalGet(5), LocalGet(2), I32GeU,
+                If(wasm_encoder::BlockType::Empty), Br(2), End,
+            ]);
+            // addr = buckets + idx*20
+            emit(&mut f, &[
+                LocalGet(3), LocalGet(4), I32Const(20), I32Mul, I32Add, LocalSet(6),
+            ]);
+            // if status(addr)==0 → OUT
+            emit(&mut f, &[
+                LocalGet(6), I32Load(mem(0, 2)), I32Eqz,
+                If(wasm_encoder::BlockType::Empty), Br(2), End,
+            ]);
+            // if status==1 && key match → 命中
+            emit(&mut f, &[
+                LocalGet(6), I32Load(mem(0, 2)), I32Const(1), I32Eq,
+                If(wasm_encoder::BlockType::Empty),          // IF1
+                LocalGet(6), I64Load(mem(4, 3)), LocalGet(1), I64Eq,
+                If(wasm_encoder::BlockType::Empty),          // IF2
+            ]);
+            {
+                // res = val; status(addr)=0; size--
+                emit(&mut f, &[
+                    LocalGet(6), I64Load(mem(12, 3)), LocalSet(10),
+                    LocalGet(6), I32Const(0), I32Store(mem(0, 2)),
+                    LocalGet(0), LocalGet(0), I32Load(mem(0, 2)),
+                    I32Const(1), I32Sub, I32Store(mem(0, 2)),
+                    // k = (idx+1) % cap
+                    LocalGet(4), I32Const(1), I32Add, LocalGet(2), I32RemU, LocalSet(7),
+                ]);
+                // 回填扫描
+                emit(&mut f, &[Block(wasm_encoder::BlockType::Empty)]); // SHIFT_OUT
+                emit(&mut f, &[Loop(wasm_encoder::BlockType::Empty)]);  // SHIFT_LOOP
+                {
+                    // if status(k)==0 → SHIFT_OUT (链尾)
+                    emit(&mut f, &[
+                        LocalGet(3), LocalGet(7), I32Const(20), I32Mul, I32Add,
+                        I32Load(mem(0, 2)), I32Eqz,
+                        If(wasm_encoder::BlockType::Empty), Br(2), End,
+                    ]);
+                    // kaddr = buckets + k*20; key2=load(kaddr+4); val2=load(kaddr+12)
+                    emit(&mut f, &[
+                        LocalGet(3), LocalGet(7), I32Const(20), I32Mul, I32Add, LocalSet(6),
+                        LocalGet(6), I64Load(mem(4, 3)), LocalSet(11),
+                        LocalGet(6), I64Load(mem(12, 3)), LocalSet(12),
+                        // 清空 k
+                        LocalGet(6), I32Const(0), I32Store(mem(0, 2)),
+                        // tmpidx = home(key2) = ((key2 ^ (key2>>32)) & 0x7fffffff) % cap
+                        LocalGet(11), LocalGet(11), I64Const(32), I64ShrU, I64Xor,
+                        I32WrapI64, I32Const(0x7fffffff), I32And,
+                        LocalGet(2), I32RemU, LocalSet(9),
+                    ]);
+                    // 从 home 探测首个空桶并落位
+                    emit(&mut f, &[Block(wasm_encoder::BlockType::Empty)]); // REINSERT_OUT
+                    emit(&mut f, &[Loop(wasm_encoder::BlockType::Empty)]);  // REINSERT_LOOP
+                    {
+                        emit(&mut f, &[
+                            LocalGet(3), LocalGet(9), I32Const(20), I32Mul, I32Add, LocalSet(8),
+                        ]);
+                        emit(&mut f, &[
+                            LocalGet(8), I32Load(mem(0, 2)), I32Eqz,
+                            If(wasm_encoder::BlockType::Empty),
+                            LocalGet(8), I32Const(1), I32Store(mem(0, 2)),
+                            LocalGet(8), LocalGet(11), I64Store(mem(4, 3)),
+                            LocalGet(8), LocalGet(12), I64Store(mem(12, 3)),
+                            Br(2),
+                            End,
+                        ]);
+                        emit(&mut f, &[
+                            LocalGet(9), I32Const(1), I32Add, LocalGet(2), I32RemU, LocalSet(9),
+                            Br(0),
+                        ]);
+                    }
+                    emit(&mut f, &[End, End]); // REINSERT_LOOP, REINSERT_OUT
+                    // k = (k+1)%cap; 继续 SHIFT_LOOP
+                    emit(&mut f, &[
+                        LocalGet(7), I32Const(1), I32Add, LocalGet(2), I32RemU, LocalSet(7),
+                        Br(0),
+                    ]);
+                }
+                emit(&mut f, &[End, End]); // SHIFT_LOOP, SHIFT_OUT
+                // 退出 OUT：depth 0=IF2,1=IF1,2=LOOP,3=OUT
+                emit(&mut f, &[Br(3)]);
+            }
+            emit(&mut f, &[End, End]); // IF2, IF1
+            // idx=(idx+1)%cap; probes++; continue
+            emit(&mut f, &[
+                LocalGet(4), I32Const(1), I32Add, LocalGet(2), I32RemU, LocalSet(4),
+                LocalGet(5), I32Const(1), I32Add, LocalSet(5),
+                Br(0),
+            ]);
+        }
+        emit(&mut f, &[End, End]); // LOOP, OUT
+        emit(&mut f, &[LocalGet(10)]);
+        emit(&mut f, &[End]); // 函数体终止
         f
     }
 
@@ -6738,92 +6784,111 @@ impl CHIRCodeGen {
     fn build_rt_hashmap_remove_str(str_hash_idx: u32, str_eq_idx: u32) -> wasm_encoder::Function {
         use wasm_encoder::Instruction::*;
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
-        // params 0=map,1=key; locals 2=cap,3=buckets,4=idx,5=probes,6=addr(i32); 7=h(i64)
-        let mut f = wasm_encoder::Function::new(vec![(5, ValType::I32), (1, ValType::I64)]);
-        f.instruction(&LocalGet(0));
-        f.instruction(&I32Load(mem(4, 2)));
-        f.instruction(&LocalSet(2));
-        f.instruction(&LocalGet(0));
-        f.instruction(&I32Load(mem(8, 2)));
-        f.instruction(&LocalSet(3));
-        // h = __str_hash(key); idx = ((h ^ (h>>32)) & 0x7fffffff) % cap
-        f.instruction(&LocalGet(1));
-        f.instruction(&Call(str_hash_idx));
-        f.instruction(&LocalSet(7));
-        f.instruction(&LocalGet(7));
-        f.instruction(&LocalGet(7));
-        f.instruction(&I64Const(32));
-        f.instruction(&I64ShrU);
-        f.instruction(&I64Xor);
-        f.instruction(&I32WrapI64);
-        f.instruction(&I32Const(0x7fffffff));
-        f.instruction(&I32And);
-        f.instruction(&LocalGet(2));
-        f.instruction(&I32RemU);
-        f.instruction(&LocalSet(4));
-        f.instruction(&I32Const(0));
-        f.instruction(&LocalSet(5));
-        f.instruction(&Block(wasm_encoder::BlockType::Result(ValType::I64)));
-        f.instruction(&Loop(wasm_encoder::BlockType::Empty));
-        {
-            f.instruction(&LocalGet(5));
-            f.instruction(&LocalGet(2));
-            f.instruction(&I32GeU);
-            f.instruction(&If(wasm_encoder::BlockType::Empty));
-            f.instruction(&I64Const(0));
-            f.instruction(&Br(2));
-            f.instruction(&End);
-            f.instruction(&LocalGet(3));
-            f.instruction(&LocalGet(4));
-            f.instruction(&I32Const(20));
-            f.instruction(&I32Mul);
-            f.instruction(&I32Add);
-            f.instruction(&LocalSet(6));
-            f.instruction(&LocalGet(6));
-            f.instruction(&I32Load(mem(0, 2)));
-            f.instruction(&I32Eqz);
-            f.instruction(&If(wasm_encoder::BlockType::Empty));
-            f.instruction(&I64Const(0));
-            f.instruction(&Br(2));
-            f.instruction(&End);
-            // __checked_str_eq(stored_key_ptr, key)
-            f.instruction(&LocalGet(6));
-            f.instruction(&I64Load(mem(4, 3)));
-            f.instruction(&I32WrapI64);
-            f.instruction(&LocalGet(1));
-            f.instruction(&Call(str_eq_idx));
-            f.instruction(&If(wasm_encoder::BlockType::Empty));
-            {
-                f.instruction(&LocalGet(6));
-                f.instruction(&I64Load(mem(12, 3)));
-                f.instruction(&LocalGet(6));
-                f.instruction(&I32Const(0));
-                f.instruction(&I32Store(mem(0, 2)));
-                f.instruction(&LocalGet(0));
-                f.instruction(&LocalGet(0));
-                f.instruction(&I32Load(mem(0, 2)));
-                f.instruction(&I32Const(1));
-                f.instruction(&I32Sub);
-                f.instruction(&I32Store(mem(0, 2)));
-                f.instruction(&Br(2));
-            }
-            f.instruction(&End);
-            f.instruction(&LocalGet(4));
-            f.instruction(&I32Const(1));
-            f.instruction(&I32Add);
-            f.instruction(&LocalGet(2));
-            f.instruction(&I32RemU);
-            f.instruction(&LocalSet(4));
-            f.instruction(&LocalGet(5));
-            f.instruction(&I32Const(1));
-            f.instruction(&I32Add);
-            f.instruction(&LocalSet(5));
-            f.instruction(&Br(0));
+        fn emit(f: &mut wasm_encoder::Function, xs: &[Instruction]) {
+            for x in xs { f.instruction(x); }
         }
-        f.instruction(&End);
-        f.instruction(&Instruction::Unreachable);
-        f.instruction(&End);
-        f.instruction(&End);
+        // w57b：与 emit_hashmap_remove 同构的回填（backward-shift）删除，避免
+        // String 键探测链被留洞截断。删除后把后续桶按 home 重新落位直到链尾空桶。
+        // params 0=map(i32),1=key(i32)；locals:
+        //   2=cap 3=buckets 4=idx 5=probes 6=addr/kaddr 7=k 8=p 9=tmpidx (i32)
+        //   10=res 11=key2 12=val2 13=h (i64)
+        let mut f = wasm_encoder::Function::new(vec![
+            (8, ValType::I32), (4, ValType::I64),
+        ]);
+        emit(&mut f, &[
+            LocalGet(0), I32Load(mem(4, 2)), LocalSet(2),
+            LocalGet(0), I32Load(mem(8, 2)), LocalSet(3),
+            I64Const(0), LocalSet(10),
+            // h = __str_hash(key)
+            LocalGet(1), Call(str_hash_idx), LocalSet(13),
+            // idx = ((h ^ (h>>32)) & 0x7fffffff) % cap
+            LocalGet(13), LocalGet(13), I64Const(32), I64ShrU, I64Xor,
+            I32WrapI64, I32Const(0x7fffffff), I32And,
+            LocalGet(2), I32RemU, LocalSet(4),
+            I32Const(0), LocalSet(5),
+        ]);
+        emit(&mut f, &[Block(wasm_encoder::BlockType::Empty)]); // OUT
+        emit(&mut f, &[Loop(wasm_encoder::BlockType::Empty)]);  // LOOP
+        {
+            emit(&mut f, &[
+                LocalGet(5), LocalGet(2), I32GeU,
+                If(wasm_encoder::BlockType::Empty), Br(2), End,
+            ]);
+            emit(&mut f, &[
+                LocalGet(3), LocalGet(4), I32Const(20), I32Mul, I32Add, LocalSet(6),
+                LocalGet(6), I32Load(mem(0, 2)), I32Eqz,
+                If(wasm_encoder::BlockType::Empty), Br(2), End,
+            ]);
+            // status==1 && __checked_str_eq(stored_ptr, key) → 命中
+            emit(&mut f, &[
+                LocalGet(6), I32Load(mem(0, 2)), I32Const(1), I32Eq,
+                If(wasm_encoder::BlockType::Empty),          // IF1
+                LocalGet(6), I64Load(mem(4, 3)), I32WrapI64, LocalGet(1),
+                Call(str_eq_idx),
+                If(wasm_encoder::BlockType::Empty),          // IF2
+            ]);
+            {
+                emit(&mut f, &[
+                    LocalGet(6), I64Load(mem(12, 3)), LocalSet(10),
+                    LocalGet(6), I32Const(0), I32Store(mem(0, 2)),
+                    LocalGet(0), LocalGet(0), I32Load(mem(0, 2)),
+                    I32Const(1), I32Sub, I32Store(mem(0, 2)),
+                    LocalGet(4), I32Const(1), I32Add, LocalGet(2), I32RemU, LocalSet(7),
+                ]);
+                emit(&mut f, &[Block(wasm_encoder::BlockType::Empty)]); // SHIFT_OUT
+                emit(&mut f, &[Loop(wasm_encoder::BlockType::Empty)]);  // SHIFT_LOOP
+                {
+                    emit(&mut f, &[
+                        LocalGet(3), LocalGet(7), I32Const(20), I32Mul, I32Add,
+                        I32Load(mem(0, 2)), I32Eqz,
+                        If(wasm_encoder::BlockType::Empty), Br(2), End,
+                    ]);
+                    emit(&mut f, &[
+                        LocalGet(3), LocalGet(7), I32Const(20), I32Mul, I32Add, LocalSet(6),
+                        LocalGet(6), I64Load(mem(4, 3)), LocalSet(11),
+                        LocalGet(6), I64Load(mem(12, 3)), LocalSet(12),
+                        LocalGet(6), I32Const(0), I32Store(mem(0, 2)),
+                        // home(key2)
+                        LocalGet(11), I32WrapI64, Call(str_hash_idx), LocalSet(13),
+                        LocalGet(13), LocalGet(13), I64Const(32), I64ShrU, I64Xor,
+                        I32WrapI64, I32Const(0x7fffffff), I32And,
+                        LocalGet(2), I32RemU, LocalSet(9),
+                    ]);
+                    emit(&mut f, &[Block(wasm_encoder::BlockType::Empty)]); // REINSERT_OUT
+                    emit(&mut f, &[Loop(wasm_encoder::BlockType::Empty)]);  // REINSERT_LOOP
+                    {
+                        emit(&mut f, &[
+                            LocalGet(3), LocalGet(9), I32Const(20), I32Mul, I32Add, LocalSet(8),
+                            LocalGet(8), I32Load(mem(0, 2)), I32Eqz,
+                            If(wasm_encoder::BlockType::Empty),
+                            LocalGet(8), I32Const(1), I32Store(mem(0, 2)),
+                            LocalGet(8), LocalGet(11), I64Store(mem(4, 3)),
+                            LocalGet(8), LocalGet(12), I64Store(mem(12, 3)),
+                            Br(2),
+                            End,
+                            LocalGet(9), I32Const(1), I32Add, LocalGet(2), I32RemU, LocalSet(9),
+                            Br(0),
+                        ]);
+                    }
+                    emit(&mut f, &[End, End]); // REINSERT_LOOP, REINSERT_OUT
+                    emit(&mut f, &[
+                        LocalGet(7), I32Const(1), I32Add, LocalGet(2), I32RemU, LocalSet(7),
+                        Br(0),
+                    ]);
+                }
+                emit(&mut f, &[End, End]); // SHIFT_LOOP, SHIFT_OUT
+                emit(&mut f, &[Br(3)]);
+            }
+            emit(&mut f, &[End, End]); // IF2, IF1
+            emit(&mut f, &[
+                LocalGet(4), I32Const(1), I32Add, LocalGet(2), I32RemU, LocalSet(4),
+                LocalGet(5), I32Const(1), I32Add, LocalSet(5),
+                Br(0),
+            ]);
+        }
+        emit(&mut f, &[End, End]); // LOOP, OUT
+        emit(&mut f, &[LocalGet(10)]);
+        emit(&mut f, &[End]); // 函数体终止
         f
     }
 
