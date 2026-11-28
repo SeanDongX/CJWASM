@@ -22,8 +22,12 @@ pub fn l1_std_top_modules() -> &'static [&'static str] {
     L1_STD_TOP
 }
 
-/// 将 quote(...) 宏调用内容替换为空（quote()），避免词法错误（如 \( \) 和关键字）
-/// quote 内部是原始 token 模板，cjwasm 不执行宏展开，只需保留调用外壳
+/// 将 quote(...) 宏调用内容替换为插值表达式占位形式，避免词法错误（如 \( \) 和关键字）。
+///
+/// quote 内部是原始 token 模板，cjwasm 不执行宏展开，只需保留调用外壳。w64a：
+/// 为检查 `ToTokens` 约束（14.1.1(6)）与“Tokens 只能与 Tokens 相加”
+/// （14.1.2(4)），把 `$ident` / `$(expr)` 代码插值抽取为 `quote(__Q__(e...))`，
+/// 由解析器保留为 `Expr::Quote` 的插值表达式；无插值时退化为 `quote()`。
 fn strip_quote_contents(source: &str) -> String {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -32,32 +36,139 @@ fn strip_quote_contents(source: &str) -> String {
     while i < len {
         // 检查是否以 "quote(" 开始（quote 后紧跟括号）
         if i + 6 <= len && &bytes[i..i + 6] == b"quote(" {
-            out.push_str("quote()");
-            i += 6; // skip "quote("
-            // 消费直到匹配的 ')'，跟踪嵌套深度
+            i += 6; // 跳过 "quote("
             let mut depth = 1usize;
+            let mut interps: Vec<String> = Vec::new();
+            // 消费直到匹配的 ')'，跟踪嵌套深度，同时抽取代码插值。
             while i < len && depth > 0 {
-                let ch = bytes[i];
-                if ch == b'(' {
-                    depth += 1;
-                } else if ch == b')' {
-                    depth -= 1;
-                } else if ch == b'"' {
-                    // 跳过字符串字面量
-                    i += 1;
-                    while i < len {
-                        let sc = bytes[i];
-                        if sc == b'\\' {
-                            i += 2;
-                            continue;
+                match bytes[i] {
+                    // 转义序列（如 \$、\(、\)）：跳过下一字节，不参与计数/插值。
+                    b'\\' => {
+                        i += 2;
+                    }
+                    b'"' => {
+                        // 跳过字符串字面量（其中的 '(' ')' '$' 均非结构字符）。
+                        i += 1;
+                        while i < len {
+                            let sc = bytes[i];
+                            if sc == b'\\' {
+                                i += 2;
+                                continue;
+                            }
+                            if sc == b'"' {
+                                break;
+                            }
+                            i += 1;
                         }
-                        if sc == b'"' {
+                        if i < len {
+                            i += 1;
+                        }
+                    }
+                    b'$' => {
+                        let mut j = i + 1;
+                        if j < len && bytes[j] == b'(' {
+                            // $(expr)：定位与之匹配的 ')'（跳过字符串与转义）。
+                            j += 1;
+                            let inner_start = j;
+                            let mut d = 1i32;
+                            while j < len && d > 0 {
+                                match bytes[j] {
+                                    b'\\' => {
+                                        j += 2;
+                                        continue;
+                                    }
+                                    b'"' => {
+                                        j += 1;
+                                        while j < len {
+                                            let sc = bytes[j];
+                                            if sc == b'\\' {
+                                                j += 2;
+                                                continue;
+                                            }
+                                            if sc == b'"' {
+                                                break;
+                                            }
+                                            j += 1;
+                                        }
+                                        if j < len {
+                                            j += 1;
+                                        }
+                                        continue;
+                                    }
+                                    b'(' => d += 1,
+                                    b')' => d -= 1,
+                                    _ => {}
+                                }
+                                if d > 0 {
+                                    j += 1;
+                                }
+                            }
+                            if d == 0 && j < len {
+                                let text = &source[inner_start..j];
+                                if !text.trim().is_empty() {
+                                    interps.push(text.to_string());
+                                }
+                                i = j + 1;
+                            } else {
+                                i = j;
+                            }
+                        } else if j < len && bytes[j] == b'`' {
+                            // $`raw ident`：反引号原始标识符插值。
+                            j += 1;
+                            while j < len && bytes[j] != b'`' {
+                                j += 1;
+                            }
+                            if j < len {
+                                interps.push(source[i + 1..=j].to_string());
+                                i = j + 1;
+                            } else {
+                                i = j;
+                            }
+                        } else if j < len
+                            && (bytes[j].is_ascii_alphabetic()
+                                || bytes[j] == b'_'
+                                || bytes[j] >= 0x80)
+                        {
+                            // $ident：简单标识符插值（按字节推进到非标识符字符）。
+                            while j < len
+                                && (bytes[j].is_ascii_alphanumeric()
+                                    || bytes[j] == b'_'
+                                    || bytes[j] >= 0x80)
+                            {
+                                j += 1;
+                            }
+                            let text = &source[i + 1..j];
+                            if !text.is_empty() {
+                                interps.push(text.to_string());
+                            }
+                            i = j;
+                        } else {
+                            // 孤立 '$'（无操作数）：保持原有词法/校验行为。
+                            i += 1;
+                        }
+                    }
+                    b'(' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
                             break;
                         }
+                    }
+                    _ => {
                         i += 1;
                     }
                 }
-                i += 1;
+            }
+            if interps.is_empty() {
+                out.push_str("quote()");
+            } else {
+                out.push_str("quote(__Q__(");
+                out.push_str(&interps.join(", "));
+                out.push_str("))");
             }
             continue;
         }
@@ -468,6 +579,186 @@ fn separate_hex_range(source: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+// ─── w63b：窄整数实参字面量范围检查 ───
+//
+// std.random 的 `nextInt8/16/32/64`、`nextUInt8/16/32/64` 形参为定宽整数。
+// 调用实参若是整数字面量且超出对应类型取值范围，cjc 报
+// `error: the number '<n>' exceeds the value range of type '<T>'`（列号指向字面量）。
+// std 导入的签名在 CJWasm 中不可见，故按方法名查内置约定表（任务允许）。
+// 该检查在词法之前基于源码完成：超过 u64 的字面量（如 2^64）无法进入词法，
+// 在此统一给出与 cjc 一致的诊断，避免退化为「未知字符」词法错误。
+fn narrow_int_method_type(name: &str) -> Option<(&'static str, i128, i128)> {
+    match name {
+        "nextInt8" => Some(("Int8", -128, 127)),
+        "nextInt16" => Some(("Int16", -32768, 32767)),
+        "nextInt32" => Some(("Int32", i32::MIN as i128, i32::MAX as i128)),
+        "nextInt64" => Some(("Int64", i64::MIN as i128, i64::MAX as i128)),
+        "nextUInt8" => Some(("UInt8", 0, 255)),
+        "nextUInt16" => Some(("UInt16", 0, 65535)),
+        "nextUInt32" => Some(("UInt32", 0, u32::MAX as i128)),
+        "nextUInt64" => Some(("UInt64", 0, u64::MAX as i128)),
+        _ => None,
+    }
+}
+
+/// 从方法名后的 `(` 起，识别「单个整数字面量实参」。返回 `(值, 回显文本)`；
+/// 值超出 `i128` 时以 `None` 表示（必然超出所有定宽整数范围）。
+fn scan_narrow_literal_arg(src: &str, start: usize) -> Option<(Option<i128>, String)> {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut i = start;
+    let skip_ws = |mut i: usize| {
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        i
+    };
+    i = skip_ws(i);
+    if i >= n || b[i] != b'(' {
+        return None;
+    }
+    i = skip_ws(i + 1);
+    let mut neg = false;
+    if i < n && b[i] == b'-' {
+        neg = true;
+        i = skip_ws(i + 1);
+    }
+    let mut digits = String::new();
+    while i < n && (b[i].is_ascii_digit() || b[i] == b'_') {
+        if b[i] != b'_' {
+            digits.push(b[i] as char);
+        }
+        i += 1;
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    // 字面量之后必须紧跟 `)` 或 `,`（允许空白），否则实参不是纯整数字面量。
+    let j = skip_ws(i);
+    if !(j < n && (b[j] == b')' || b[j] == b',')) {
+        return None;
+    }
+    let magnitude = digits.parse::<i128>().ok();
+    let value = magnitude.map(|m| if neg { -m } else { m });
+    let text = if neg { format!("-{}", digits) } else { digits };
+    Some((value, text))
+}
+
+/// 扫描源码中的窄整数方法调用，返回与 cjc 文本一致的诊断列表。
+///
+/// 自行跳过行/块注释（块注释可嵌套）、字符串、Rune、反引号标识符，
+/// 避免在注释或字符串中误判。
+fn check_narrow_int_call_literals(source: &str) -> Vec<String> {
+    let b = source.as_bytes();
+    let n = b.len();
+    let mut errors = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let c = b[i];
+        // 行注释
+        if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // 块注释（Cangjie 支持嵌套）
+        if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // 字符串（含三引号）
+        if c == b'"' {
+            if i + 2 < n && b[i + 1] == b'"' && b[i + 2] == b'"' {
+                i += 3;
+                while i < n {
+                    if i + 2 < n && b[i] == b'"' && b[i + 1] == b'"' && b[i + 2] == b'"' {
+                        i += 3;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+                while i < n {
+                    if b[i] == b'\\' {
+                        i += 2;
+                    } else if b[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        // Rune 字面量
+        if c == b'\'' {
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' {
+                    i += 2;
+                } else if b[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // 反引号原始标识符
+        if c == b'`' {
+            i += 1;
+            while i < n {
+                if b[i] == b'`' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if let Some((ty, min, max)) = narrow_int_method_type(&source[start..i]) {
+                if let Some((value, text)) = scan_narrow_literal_arg(source, i) {
+                    let out_of_range = match value {
+                        Some(v) => v < min || v > max,
+                        None => true,
+                    };
+                    if out_of_range {
+                        errors.push(format!(
+                            "error: the number '{}' exceeds the value range of type '{}'",
+                            text, ty
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    errors
+}
+
 /// 解析源代码字符串为 Program AST（仅词法 + 语法，**不做语义校验**）。
 ///
 /// 供多文件编译：逐文件弦解析后再合并、对合并结果统一校验，避免把同包其它
@@ -477,6 +768,16 @@ pub fn parse_source_ast(source: &str) -> Result<Program, String> {
     check_quote_dollar_prefix(&source).map_err(|e| format!("语法错误: {}", e))?;
     check_quote_paren_balance(&source).map_err(|e| format!("语法错误: {}", e))?;
     let source = strip_quote_contents(&source);
+    // w63b：窄整数实参字面量范围检查（词法前，兼容超过 u64 的字面量）。
+    // 仅在文件导入 std.random 时生效，避免误拒用户自定义的同名方法。
+    let narrow_errors = if source.contains("std.random") {
+        check_narrow_int_call_literals(&source)
+    } else {
+        Vec::new()
+    };
+    if !narrow_errors.is_empty() {
+        return Err(format!("语义错误: {}", narrow_errors.join("\n")));
+    }
     let source = separate_hex_range(&source);
     let lexer = Lexer::new(&source);
     let tokens: Result<Vec<_>, _> = lexer.collect();
@@ -762,6 +1063,104 @@ pub fn check_multi_file_packages(units: &[(String, Program)]) -> Vec<String> {
         }
     }
 
+    // 6) w65b：同包内跨文件 private 顶层声明（函数/全局）不可见。
+    errors.extend(check_cross_file_private_top_level(units));
+
+    errors
+}
+
+/// w65b：同包内跨文件 private 顶层声明（函数/全局）不可见 —— 文件私有。
+/// cjc 实测：`src/util.cj` 的 `private func secret` 被 `src/main.cj` 调用报
+/// `undeclared identifier 'secret'`（batch-64 D21 / b64_m01b_neg）。
+/// 检出：本文件调用了一个“本人未声明、但同包其它文件以 private 声明”的顶层名。
+/// 供 `check_multi_file_packages`（--check-packages）与 cjpm `build -p` 共用。
+pub fn check_cross_file_private_top_level(units: &[(String, Program)]) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+    fn pkg_of(p: &Program) -> Option<&str> {
+        match p.package_name.as_deref() {
+            None | Some("default") => None,
+            Some(x) => Some(x),
+        }
+    }
+    let mut errors = Vec::new();
+    // (包名, 名字) -> 声明文件下标（仅 private 顶层函数/全局）
+    let mut private_decls: HashMap<(String, String), usize> = HashMap::new();
+    // 每个文件声明过的全部顶层名字（本文件内可见，避免误报）。
+    let mut local_decls: Vec<HashSet<String>> = Vec::new();
+    for (idx, (_, prog)) in units.iter().enumerate() {
+        let pkg = pkg_of(prog).unwrap_or("").to_string();
+        let mut local = HashSet::new();
+        for f in &prog.functions {
+            local.insert(f.name.clone());
+            if matches!(f.visibility, crate::ast::Visibility::Private) {
+                private_decls
+                    .entry((pkg.clone(), f.name.clone()))
+                    .or_insert(idx);
+            }
+        }
+        for cd in &prog.constants {
+            local.insert(cd.name.clone());
+            if matches!(cd.visibility, crate::ast::Visibility::Private) {
+                private_decls
+                    .entry((pkg.clone(), cd.name.clone()))
+                    .or_insert(idx);
+            }
+        }
+        for c in &prog.classes {
+            local.insert(c.name.clone());
+        }
+        for s in &prog.structs {
+            local.insert(s.name.clone());
+        }
+        for e in &prog.enums {
+            local.insert(e.name.clone());
+        }
+        for it in &prog.interfaces {
+            local.insert(it.name.clone());
+        }
+        for (n, _) in &prog.type_aliases {
+            local.insert(n.clone());
+        }
+        local_decls.push(local);
+    }
+    for (idx, (path, prog)) in units.iter().enumerate() {
+        let pkg = pkg_of(prog).unwrap_or("").to_string();
+        let mut called: Vec<String> = Vec::new();
+        for f in &prog.functions {
+            called.extend(crate::sema::order_call_names_in_body(&f.body));
+        }
+        for c in &prog.classes {
+            for m in &c.methods {
+                called.extend(crate::sema::order_call_names_in_body(&m.func.body));
+            }
+            if let Some(init) = &c.init {
+                called.extend(crate::sema::order_call_names_in_body(&init.body));
+            }
+            for init in &c.inits {
+                called.extend(crate::sema::order_call_names_in_body(&init.body));
+            }
+        }
+        for cd in &prog.constants {
+            called.extend(crate::sema::order_call_names_in_expr(&cd.init));
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        for name in called {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if local_decls[idx].contains(&name) {
+                continue;
+            }
+            if let Some(&decl_idx) = private_decls.get(&(pkg.clone(), name.clone())) {
+                if decl_idx != idx {
+                    errors.push(format!(
+                        "跨文件访问文件私有顶层声明 '{}'（{}：private 顶层声明仅在所在文件可见，cjc: undeclared identifier '{}'）",
+                        name, path, name
+                    ));
+                }
+            }
+        }
+    }
     errors
 }
 
@@ -1388,6 +1787,41 @@ extend<T> Array<T> <: SortByExtension<T> {
     }
 
     #[test]
+    fn test_cross_file_private_top_level_rejected() {
+        // w65b D21：同包另一文件调用 `private func secret` 应报错。
+        let util = parse_source(
+            "package b64neg\nprivate func secret(x: Int64): Int64 { return x * 2 }\n",
+        )
+        .unwrap();
+        let main = parse_source(
+            "package b64neg\nmain(): Int64 { println(secret(5)); return 0 }\n",
+        )
+        .unwrap();
+        let units = vec![
+            ("/tmp/pkg/src/util.cj".to_string(), util),
+            ("/tmp/pkg/src/main.cj".to_string(), main),
+        ];
+        let errs = check_cross_file_private_top_level(&units);
+        assert!(
+            errs.iter().any(|e| e.contains("secret")),
+            "应检出跨文件 private 访问，errs={:?}",
+            errs
+        );
+    }
+
+    #[test]
+    fn test_cross_file_private_top_level_same_file_ok() {
+        // 同文件内使用 private 顶层函数不应报错。
+        let src = parse_source(
+            "package b64neg\nprivate func secret(x: Int64): Int64 { return x * 2 }\nmain(): Int64 { println(secret(5)); return 0 }\n",
+        )
+        .unwrap();
+        let units = vec![("/tmp/pkg/src/main.cj".to_string(), src)];
+        let errs = check_cross_file_private_top_level(&units);
+        assert!(errs.is_empty(), "不应报错，errs={:?}", errs);
+    }
+
+    #[test]
     #[ignore] // 仅需时手动运行：cargo test --release test_parse_sort_cj -- --ignored
     fn test_parse_sort_cj() {
         let path = "third_party/cangjie_runtime/std/libs/std/sort/sort.cj";
@@ -1817,6 +2251,30 @@ extend<T> Array<T> <: SortByExtension<T> {
         let out = strip_quote_contents(source);
         assert!(out.contains("中文"));
         assert!(out.contains("r'严'"));
+    }
+
+    #[test]
+    fn test_strip_quote_contents_extracts_interpolations() {
+        // w64a：无插值 → quote()；$ident / $(expr) 抽取为 __Q__(...)。
+        assert_eq!(strip_quote_contents("let t = quote(a + b)"), "let t = quote()");
+        assert_eq!(
+            strip_quote_contents("let t = quote(a + $x)"),
+            "let t = quote(__Q__(x))"
+        );
+        assert_eq!(
+            strip_quote_contents("let t = quote(2 + $(v + 1))"),
+            "let t = quote(__Q__(v + 1))"
+        );
+        // 字符串内的 `$` 与 `quote(` 不参与抽取。
+        assert_eq!(
+            strip_quote_contents("let t = quote(\"$x\" + $y)"),
+            "let t = quote(__Q__(y))"
+        );
+        // 转义 `\$` 不是插值。
+        assert_eq!(
+            strip_quote_contents("let t = quote(\\$x)"),
+            "let t = quote()"
+        );
     }
 
     #[test]

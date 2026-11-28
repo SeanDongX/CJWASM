@@ -4740,6 +4740,11 @@ impl CodeGen {
         match expr {
             // C 互操作实参 `inout x`：按值传递（语义等价于内部表达式）。
             Expr::Inout(inner) => self.compile_expr(inner, locals, func, loop_ctx),
+            // 14.1：quote(...) 为 Tokens 模板；不执行宏展开，按旧占位语义发出 0
+            //（插值表达式仅用于语义检查，不参与求值）。
+            Expr::Quote { .. } => {
+                func.instruction(&Instruction::I64Const(0));
+            }
             Expr::Integer(n) => {
                 func.instruction(&Instruction::I64Const(*n));
             }

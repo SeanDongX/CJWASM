@@ -99,6 +99,18 @@ pub fn mangle_name(name: &str, type_args: &[Type]) -> String {
     }
 }
 
+/// w64c：把实例集合转成按单态化名稳定排序的 Vec。
+///
+/// `HashSet` 的迭代顺序取决于进程随机哈希种子；若直接用其迭代顺序生成结构体/
+/// 枚举/类/函数节点，会改变程序节点顺序，进而改变函数 index、字符串数据段
+/// 地址、type 段编号，使同一源码两次编译的 wasm 字节不同。所有影响发射顺序
+/// 的遍历都走这里，按 `mangle_name` 排序（该名对每个实例唯一且稳定）。
+fn sorted_insts(insts: &HashSet<(String, Vec<Type>)>) -> Vec<(String, Vec<Type>)> {
+    let mut v: Vec<(String, Vec<Type>)> = insts.iter().cloned().collect();
+    v.sort_by_cached_key(|(name, args)| mangle_name(name, args));
+    v
+}
+
 /// 在类型中替换 TypeParam
 fn substitute_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
     match ty {
@@ -151,7 +163,13 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             args,
             named_args,
         } => {
-            let new_name = match ta_opt.as_ref() {
+            // w62b：先对类型实参做替换（T → 具体类型）再查重写表。此前直接以
+            // 含 TypeParam 的类型实参查询，泛型函数体内的 `g<T>(...)` 永远查不到
+            // 具体实例（如 apply<T> 体内 wrap<T>），导致调用落到泛型原函数。
+            let concrete_tas: Option<Vec<Type>> = ta_opt.as_ref().map(|tas| {
+                tas.iter().map(|t| substitute_type(t, subst)).collect()
+            });
+            let new_name = match concrete_tas.as_ref() {
                 Option::Some(tas) => rewrites
                     .func_rewrites
                     .get(&(name.clone(), tas.clone()))
@@ -177,14 +195,19 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             type_args: ta_opt,
             fields,
         } => {
-            let (new_name, new_type_args) = match ta_opt.as_ref() {
+            // w62b：类型实参先代入具体类型，再查结构体/类特化名。此前泛型函数
+            // 体内的 `Box<T>(...)` 保持 TypeParam，单态化后落到错误的泛型模板。
+            let concrete_tas: Option<Vec<Type>> = ta_opt.as_ref().map(|tas| {
+                tas.iter().map(|t| substitute_type(t, subst)).collect()
+            });
+            let (new_name, new_type_args) = match concrete_tas.as_ref() {
                 Option::Some(tas) => rewrites
                     .struct_rewrites
                     .get(&(name.clone(), tas.clone()))
                     .cloned()
                     .map(|n| (n, Option::None))
-                    .unwrap_or_else(|| (name.clone(), ta_opt)),
-                Option::None => (name, ta_opt),
+                    .unwrap_or_else(|| (name.clone(), concrete_tas.clone())),
+                Option::None => (name, concrete_tas),
             };
             StructInit {
                 name: new_name,
@@ -201,14 +224,18 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             args,
             named_args,
         } => {
-            let (new_name, new_type_args) = match ta_opt.as_ref() {
+            // w62b：同 StructInit —— 类型实参先代入具体类型再查重写表。
+            let concrete_tas: Option<Vec<Type>> = ta_opt.as_ref().map(|tas| {
+                tas.iter().map(|t| substitute_type(t, subst)).collect()
+            });
+            let (new_name, new_type_args) = match concrete_tas.as_ref() {
                 Option::Some(tas) => rewrites
                     .struct_rewrites
                     .get(&(name.clone(), tas.clone()))
                     .cloned()
                     .map(|n| (n, Option::None))
-                    .unwrap_or_else(|| (name.clone(), ta_opt)),
-                Option::None => (name, ta_opt),
+                    .unwrap_or_else(|| (name.clone(), concrete_tas.clone())),
+                Option::None => (name, concrete_tas),
             };
             ConstructorCall {
                 name: new_name,
@@ -1108,6 +1135,94 @@ fn collect_instantiations(
         }
     }
 
+    // P3.4 (w62b)：泛型函数实例化本身会引出新的泛型实例化——例如 `wrap<String>`
+    // 的函数签名与函数体内出现 `Box<String>`（原 `Box<T>`）。若不补收集，
+    // `Box<String>` 特化类不会生成，泛型函数体内构造会落到错误的泛型模板布局
+    // （D7：`wrap<String>("hi").get()` 返回垃圾）。以函数实例为种子，代入类型实参
+    // 后扫描其签名与函数体，迭代到不动点。函数实例集合有限，另设迭代上限防御
+    // 病态自嵌套实例化。
+    {
+        let empty_rewrites = RewriteMap {
+            func_rewrites: HashMap::new(),
+            struct_rewrites: HashMap::new(),
+            struct_pattern_rewrites: HashMap::new(),
+        };
+        for _round in 0..64 {
+            let before = func_insts.len() + struct_insts.len()
+                + enum_insts.len() + class_insts.len();
+            let seeds: Vec<(String, Vec<Type>)> = func_insts.iter().cloned().collect();
+            for (fname, ftargs) in seeds {
+                let def = match program.functions.iter().find(|f| {
+                    f.name == fname
+                        && f.type_params.len() == ftargs.len()
+                        && f.extern_import.is_none()
+                }) {
+                    Some(d) => d,
+                    None => continue,
+                };
+                let subst: HashMap<String, Type> = def
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(ftargs.iter().cloned())
+                    .collect();
+                // 签名：参数与返回类型替换后收集其中引用的泛型结构/类/枚举。
+                for p in &def.params {
+                    let ty = substitute_type(&p.ty, &subst);
+                    collect_from_type(
+                        &ty,
+                        &generic_structs,
+                        &generic_enums,
+                        &generic_classes,
+                        &mut struct_insts,
+                        &mut enum_insts,
+                        &mut class_insts,
+                    );
+                }
+                if let Some(r) = &def.return_type {
+                    let ty = substitute_type(r, &subst);
+                    collect_from_type(
+                        &ty,
+                        &generic_structs,
+                        &generic_enums,
+                        &generic_classes,
+                        &mut struct_insts,
+                        &mut enum_insts,
+                        &mut class_insts,
+                    );
+                }
+                // 函数体：先整体代入类型实参，再收集调用/构造点携带的类型实参。
+                let body_sub: Vec<Stmt> = def
+                    .body
+                    .iter()
+                    .cloned()
+                    .map(|s| substitute_stmt(s, &subst, &empty_rewrites))
+                    .collect();
+                let mut visit = |e: &Expr| {
+                    visit_expr(
+                        e,
+                        &generic_functions,
+                        &generic_structs,
+                        &generic_enums,
+                        &generic_classes,
+                        &mut func_insts,
+                        &mut struct_insts,
+                        &mut enum_insts,
+                        &mut class_insts,
+                    )
+                };
+                for stmt in &body_sub {
+                    stmt.walk(&mut visit);
+                }
+            }
+            let after = func_insts.len() + struct_insts.len()
+                + enum_insts.len() + class_insts.len();
+            if after == before {
+                break;
+            }
+        }
+    }
+
     (func_insts, struct_insts, enum_insts, class_insts)
 }
 
@@ -1188,7 +1303,9 @@ fn contains_type_param(ty: &Type) -> bool {
 }
 
 /// 为 Expr/Stmt 提供 walk
-trait AstWalk {
+/// w62b：改为 `pub(crate)`，供 CHIR lowering 复用（一等函数值引用扫描，见
+/// `chir::lower::lower_program`），避免重复实现一份完整 AST 遍历。
+pub(crate) trait AstWalk {
     fn walk<F: FnMut(&Expr)>(&self, f: &mut F);
 }
 
@@ -1541,11 +1658,19 @@ pub fn monomorphize_program(program: &mut Program) {
     // 以按具体类型实参特化，避免子类特化方法体内解析到泛型父方法导致的类型错配。
     expand_class_super_insts(program, &mut class_insts);
 
+    // w64c：实例集合的迭代顺序受随机哈希种子影响。所有会生成程序节点
+    // （结构体/枚举/类/函数）或影响其发射顺序的遍历都改用按单态化名稳定排序的
+    // 视图，保证同一源码两次编译产出逐字节相同的 wasm。
+    let func_insts_sorted = sorted_insts(&func_insts);
+    let struct_insts_sorted = sorted_insts(&struct_insts);
+    let enum_insts_sorted = sorted_insts(&enum_insts);
+    let class_insts_sorted = sorted_insts(&class_insts);
+
     // 收集类型实现信息用于约束检查
     let type_impls = collect_type_implementations(program);
 
     // 约束检查：泛型函数
-    for (name, type_args) in &func_insts {
+    for (name, type_args) in &func_insts_sorted {
         if let Some(def) = program
             .functions
             .iter()
@@ -1562,7 +1687,7 @@ pub fn monomorphize_program(program: &mut Program) {
     }
 
     // 约束检查：泛型结构体
-    for (name, type_args) in &struct_insts {
+    for (name, type_args) in &struct_insts_sorted {
         if let Some(def) = program
             .structs
             .iter()
@@ -1579,7 +1704,7 @@ pub fn monomorphize_program(program: &mut Program) {
     }
 
     // 约束检查：泛型枚举
-    for (name, type_args) in &enum_insts {
+    for (name, type_args) in &enum_insts_sorted {
         if let Some(def) = program
             .enums
             .iter()
@@ -1596,7 +1721,7 @@ pub fn monomorphize_program(program: &mut Program) {
     }
 
     // 约束检查：泛型类
-    for (name, type_args) in &class_insts {
+    for (name, type_args) in &class_insts_sorted {
         if let Some(def) = program
             .classes
             .iter()
@@ -1616,27 +1741,27 @@ pub fn monomorphize_program(program: &mut Program) {
     let mut struct_rewrites: HashMap<(String, Vec<Type>), String> = HashMap::new();
     let mut struct_pattern_rewrites: HashMap<String, String> = HashMap::new();
 
-    for (name, type_args) in &struct_insts {
+    for (name, type_args) in &struct_insts_sorted {
         let mangled = mangle_name(name, type_args);
         struct_rewrites.insert((name.clone(), type_args.clone()), mangled.clone());
         struct_pattern_rewrites.insert(mangled.clone(), mangled.clone());
     }
 
     // 泛型枚举也加入 struct_rewrites（枚举实例化名也需要重写）
-    for (name, type_args) in &enum_insts {
+    for (name, type_args) in &enum_insts_sorted {
         let mangled = mangle_name(name, type_args);
         struct_rewrites.insert((name.clone(), type_args.clone()), mangled.clone());
         struct_pattern_rewrites.insert(mangled.clone(), mangled.clone());
     }
 
     // 泛型类也加入 struct_rewrites
-    for (name, type_args) in &class_insts {
+    for (name, type_args) in &class_insts_sorted {
         let mangled = mangle_name(name, type_args);
         struct_rewrites.insert((name.clone(), type_args.clone()), mangled.clone());
         struct_pattern_rewrites.insert(mangled.clone(), mangled.clone());
     }
 
-    for (name, type_args) in &func_insts {
+    for (name, type_args) in &func_insts_sorted {
         let mangled = mangle_name(name, type_args);
         func_rewrites.insert((name.clone(), type_args.clone()), mangled);
     }
@@ -1648,7 +1773,7 @@ pub fn monomorphize_program(program: &mut Program) {
     };
 
     let mut new_structs = Vec::new();
-    for (name, type_args) in &struct_insts {
+    for (name, type_args) in &struct_insts_sorted {
         let def = program
             .structs
             .iter()
@@ -1705,7 +1830,7 @@ pub fn monomorphize_program(program: &mut Program) {
             .cloned()
             .collect();
         let mut specialized_struct_methods: Vec<Function> = Vec::new();
-        for (name, type_args) in &struct_insts {
+        for (name, type_args) in &struct_insts_sorted {
             let def = match program.structs.iter().find(|s| &s.name == name && s.type_params.len() == type_args.len()) {
                 Some(d) => d,
                 None => continue,
@@ -1768,7 +1893,7 @@ pub fn monomorphize_program(program: &mut Program) {
 
     // 泛型枚举单态化
     let mut new_enums = Vec::new();
-    for (name, type_args) in &enum_insts {
+    for (name, type_args) in &enum_insts_sorted {
         let def = program
             .enums
             .iter()
@@ -1803,7 +1928,7 @@ pub fn monomorphize_program(program: &mut Program) {
 
     // 泛型类单态化
     let mut new_classes = Vec::new();
-    for (name, type_args) in &class_insts {
+    for (name, type_args) in &class_insts_sorted {
         let def = program
             .classes
             .iter()
@@ -1995,9 +2120,81 @@ pub fn monomorphize_program(program: &mut Program) {
     }
     program.classes.append(&mut new_classes);
 
+    // w65b：泛型类上的 extend 方法单态化（`extend<T> Pair<T> { func swapped() }`）。
+    // 此前只特化 class 定义自身的方法与 struct 方法，泛型扩展方法停留在泛型形态：
+    // `Pair<Int64>.swapped()` 解析不到 `Pair$Int64.swapped`，落到泛型 `Pair.swapped`
+    // 且 this/字段按未实例化类型读，返回垃圾（e02 D1）。这里为每个泛型类实例化
+    // 复制其扩展方法，类型替换后命名为 `Pair$Int64.swapped`。
+    {
+        let mut specialized_extend_methods: Vec<Function> = Vec::new();
+        let extend_method_snapshot: Vec<Function> = program.extends.iter()
+            .flat_map(|ext| ext.methods.iter().cloned())
+            .collect();
+        for (name, type_args) in &class_insts_sorted {
+            let def = match program.classes.iter().find(|c| {
+                &c.name == name && c.type_params.len() == type_args.len() && !c.type_params.is_empty()
+            }) {
+                Some(d) => d,
+                None => continue,
+            };
+            let subst: HashMap<_, _> = def.type_params.iter().cloned()
+                .zip(type_args.iter().cloned()).collect();
+            let mangled_name = mangle_name(name, type_args);
+            let dot_prefix = format!("{}.", name);
+            for f in &extend_method_snapshot {
+                if !f.name.starts_with(&dot_prefix) {
+                    continue;
+                }
+                let new_name = format!("{}.{}", mangled_name, &f.name[dot_prefix.len()..]);
+                if program.functions.iter().any(|g| g.name == new_name)
+                    || specialized_extend_methods.iter().any(|g| g.name == new_name)
+                {
+                    continue;
+                }
+                let params: Vec<Param> = f.params.iter().map(|p| {
+                    // 隐式 this 接收者：Struct("Pair") → Struct("Pair$Int64")。
+                    let ty = if p.name == "this" {
+                        match &p.ty {
+                            Type::Struct(n, _) if n == name => Type::Struct(mangled_name.clone(), vec![]),
+                            other => substitute_type(other, &subst),
+                        }
+                    } else {
+                        substitute_type(&p.ty, &subst)
+                    };
+                    Param {
+                        name: p.name.clone(),
+                        ty,
+                        default: p.default.as_ref().map(|d| substitute_expr(d.clone(), &subst, &rewrites)),
+                        variadic: p.variadic,
+                        is_named: p.is_named,
+                        is_inout: p.is_inout,
+                    }
+                }).collect();
+                specialized_extend_methods.push(Function {
+                    is_unsafe: f.is_unsafe,
+                    is_mut: f.is_mut,
+                    is_c_func: f.is_c_func,
+                    is_const: f.is_const,
+                    visibility: f.visibility.clone(),
+                    name: new_name,
+                    type_params: vec![],
+                    constraints: vec![],
+                    params,
+                    return_type: f.return_type.as_ref().map(|t| substitute_type(t, &subst)),
+                    throws: f.throws.clone(),
+                    body: f.body.iter().cloned()
+                        .map(|s| substitute_stmt(s, &subst, &rewrites))
+                        .collect(),
+                    extern_import: None,
+                });
+            }
+        }
+        program.functions.extend(specialized_extend_methods);
+    }
+
     // 泛型函数单态化（支持特化：若已存在同名非泛型函数，则优先使用）
     let mut new_functions = Vec::new();
-    for (name, type_args) in &func_insts {
+    for (name, type_args) in &func_insts_sorted {
         let mangled_name = mangle_name(name, type_args);
 
         // 泛型特化检查：若程序中已存在名为 mangled_name 的非泛型函数，跳过生成
@@ -2163,6 +2360,37 @@ mod tests {
     }
 
     #[test]
+    fn test_substitute_constructor_type_args_w62b() {
+        // w62b：泛型函数体内的 `Box<T>(x)` 在 T=String 特化后应改写成
+        // 具体特化 `Box$String`（类型实参先代入再查重写表，D7）。
+        let mut struct_rewrites = HashMap::new();
+        struct_rewrites.insert(
+            ("Box".to_string(), vec![Type::String]),
+            "Box$String".to_string(),
+        );
+        let rewrites = RewriteMap {
+            func_rewrites: HashMap::new(),
+            struct_rewrites,
+            struct_pattern_rewrites: HashMap::new(),
+        };
+        let mut subst = HashMap::new();
+        subst.insert("T".to_string(), Type::String);
+        let expr = Expr::ConstructorCall {
+            name: "Box".to_string(),
+            type_args: Some(vec![Type::TypeParam("T".to_string())]),
+            args: vec![Expr::Var("x".to_string())],
+            named_args: vec![],
+        };
+        match substitute_expr(expr, &subst, &rewrites) {
+            Expr::ConstructorCall { name, type_args, .. } => {
+                assert_eq!(name, "Box$String");
+                assert!(type_args.is_none());
+            }
+            _ => panic!("应保持 ConstructorCall"),
+        }
+    }
+
+    #[test]
     fn test_monomorphize_empty_program() {
         let mut program = Program {
             attr_meta: Default::default(),
@@ -2212,6 +2440,26 @@ mod tests {
         };
         monomorphize_program(&mut program);
         assert_eq!(program.functions.len(), 1);
+    }
+
+    #[test]
+    fn test_generic_extend_method_specialized() {
+        // w65b D1：`extend<T> Pair<T>` 的方法应随 Pair<Int64> 实例化，生成
+        // `Pair$Int64.swapped`（此前停留在泛型 `Pair.swapped`，返回垃圾）。
+        let mut program = crate::pipeline::parse_source(
+            "class Pair<T> {\n\
+             \x20   let a: T\n    let b: T\n    init(a: T, b: T) { this.a = a; this.b = b }\n}\n\
+             extend<T> Pair<T> {\n    func swapped(): Pair<T> { return Pair<T>(b, a) }\n}\n\
+             main(): Int64 { let p = Pair<Int64>(1, 2); let q = p.swapped(); return 0 }\n",
+        )
+        .unwrap();
+        monomorphize_program(&mut program);
+        let names: Vec<&String> = program.functions.iter().map(|f| &f.name).collect();
+        assert!(
+            names.iter().any(|n| n.as_str() == "Pair$Int64.swapped"),
+            "应生成 Pair$Int64.swapped，实际函数名={:?}",
+            names
+        );
     }
 
     #[test]

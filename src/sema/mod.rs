@@ -426,6 +426,8 @@ pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
     check_w28d_array_index_and_numeric(program, &mut errors);
     // w29c：浮点字面量后缀互斥（f16/f32/f64）+ 十进制 i64 溢出字面量。
     check_w29c_float_suffix_and_int_overflow(program, &mut errors);
+    // w63b：窄整数形参的整数字面量实参范围检查（构造/赋值以外的调用点）。
+    check_narrow_int_signature_args(program, &mut errors);
     // 3.2.3.2(7)：局部函数只能引用其之前声明的局部函数（互递归不支持）。
     check_w28d_local_func_forward_ref(program, &mut errors);
     // 10.1.3.1(1)：调用点早于同名局部函数声明时不解析到该局部函数，而回退到外层
@@ -9476,6 +9478,9 @@ impl<'a, 'i> InstantiationScan<'a, 'i> {
         match expr {
             // `inout x` 实参包装：内部表达式照常参与实例化扫描。
             Expr::Inout(inner) => self.scan_expr(inner),
+            // 14.1：quote 的插值表达式仅用于只读类型探测，不参与本扫描
+            //（避免其内部构造实参等检查误伤官方正例）。
+            Expr::Quote { .. } => {}
             Expr::Call { name, args, named_args, .. }
             | Expr::ConstructorCall { name, args, named_args, .. } => {
                 self.check_ctor_name(name);
@@ -17276,6 +17281,22 @@ pub(crate) fn order_refs_in_expr(e: &Expr) -> Vec<String> {
     v
 }
 
+/// 3.3.2.2(9)（w64a）：收集表达式中的 `Type.member` 限定引用（类型名, 成员名）。
+///
+/// 供解析器判定“顶层变量初始化式引用了其后声明的类型的 static 变量”；
+/// 仅识别对象为裸类型名（`Var`）的字段访问，局部变量同名遮蔽由调用方保守跳过。
+pub(crate) fn order_static_refs_in_expr(e: &Expr) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    walk_expr(e, &mut |x| {
+        if let Expr::Field { object, field } = x {
+            if let Expr::Var(ty) = &**object {
+                v.push((ty.clone(), field.clone()));
+            }
+        }
+    });
+    v
+}
+
 /// 3.2.3.1(4)（w27c）：收集函数体中对外层名字的引用，排除形参与体内任意
 /// 绑定名（含嵌套块/lambda 引入的同名局部，保守排除以避免误报遮蔽）。
 pub(crate) fn order_refs_in_body(params: &[Param], body: &[Stmt]) -> Vec<String> {
@@ -17286,6 +17307,30 @@ pub(crate) fn order_refs_in_body(params: &[Param], body: &[Stmt]) -> Vec<String>
             if !bound.contains(n) {
                 out.push(n.clone());
             }
+        }
+    });
+    out
+}
+
+/// w65b：收集函数体（含嵌套块/lambda）中所有以裸名调用的函数名
+/// （`Expr::Call { name }`）。供多文件 private 顶层可见性检查
+/// （跨文件调用文件私有顶层函数应报 undeclared identifier）。
+pub(crate) fn order_call_names_in_body(body: &[Stmt]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    walk_stmts(body, &mut |e| {
+        if let Expr::Call { name, .. } = e {
+            out.push(name.clone());
+        }
+    });
+    out
+}
+
+/// w65b：收集表达式中所有以裸名调用的函数名（用于顶层全局初始化式）。
+pub(crate) fn order_call_names_in_expr(e: &Expr) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    walk_expr(e, &mut |x| {
+        if let Expr::Call { name, .. } = x {
+            out.push(name.clone());
         }
     });
     out
@@ -22257,6 +22302,8 @@ fn scan_ct_expr(
     match expr {
         // `inout x` 实参包装：内部表达式照常参与 break/continue/return 合法性检查。
         Expr::Inout(inner) => scan_ct_expr(inner, loop_depth, in_func, errors),
+        // 14.1：quote 的插值表达式仅用于只读类型探测，不参与控制转移扫描。
+        Expr::Quote { .. } => {}
         Expr::Break => {
             if loop_depth == 0 {
                 errors.push(SemanticError {
@@ -33725,6 +33772,102 @@ fn check_w29c_float_suffix_and_int_overflow(program: &Program, errors: &mut Vec<
     }
 }
 
+// ─── w63b：窄整数形参的整数字面量实参范围检查 ───
+//
+// 单文件内声明可确定的自由函数（唯一签名、无默认/命名/变长/inout 形参）形参
+// 为定宽整数时，调用实参若是整数字面量且超出该类型取值范围，cjc 报
+// `error: the number '<n>' exceeds the value range of type '<T>'`
+// （构造/赋值以外的已知目标类型上下文）。重载等无法保守归一的形态不判定。
+fn narrow_int_type_range(t: &Type) -> Option<(&'static str, i128, i128)> {
+    match t {
+        Type::Int8 => Some(("Int8", -128, 127)),
+        Type::Int16 => Some(("Int16", -32768, 32767)),
+        Type::Int32 => Some(("Int32", i32::MIN as i128, i32::MAX as i128)),
+        Type::Int64 => Some(("Int64", i64::MIN as i128, i64::MAX as i128)),
+        Type::UInt8 => Some(("UInt8", 0, 255)),
+        Type::UInt16 => Some(("UInt16", 0, 65535)),
+        Type::UInt32 => Some(("UInt32", 0, u32::MAX as i128)),
+        Type::UInt64 => Some(("UInt64", 0, u64::MAX as i128)),
+        _ => None,
+    }
+}
+
+/// 整数字面量（含一元负号）的值；非字面量形态返回 None。
+fn narrow_int_literal_value(e: &Expr) -> Option<i128> {
+    match e {
+        Expr::Integer(v) => Some(*v as i128),
+        Expr::IntegerOverflow(v, None) => Some(*v as i128),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => narrow_int_literal_value(expr).map(|v| -v),
+        _ => None,
+    }
+}
+
+fn check_narrow_int_signature_args(program: &Program, errors: &mut Vec<SemanticError>) {
+    use crate::ast::Param;
+    let mut sigs: HashMap<&str, Vec<&[Param]>> = HashMap::new();
+    for f in &program.functions {
+        if f.name.contains('.') {
+            continue;
+        }
+        if f.params
+            .iter()
+            .any(|p| p.default.is_some() || p.variadic || p.is_named || p.is_inout)
+        {
+            continue;
+        }
+        sigs.entry(f.name.as_str()).or_default().push(f.params.as_slice());
+    }
+    let mut hits: Vec<String> = Vec::new();
+    {
+        let mut scan = |body: &[Stmt]| {
+            walk_stmts(body, &mut |e| {
+                if let Expr::Call {
+                    name,
+                    args,
+                    named_args,
+                    ..
+                } = e
+                {
+                    if !named_args.is_empty() {
+                        return;
+                    }
+                    let Some(list) = sigs.get(name.as_str()) else {
+                        return;
+                    };
+                    if list.len() != 1 {
+                        return;
+                    }
+                    let params = list[0];
+                    if params.len() != args.len() {
+                        return;
+                    }
+                    for (arg, p) in args.iter().zip(params.iter()) {
+                        let Some((ty, min, max)) = narrow_int_type_range(&p.ty) else {
+                            continue;
+                        };
+                        let Some(v) = narrow_int_literal_value(arg) else {
+                            continue;
+                        };
+                        if v < min || v > max {
+                            hits.push(format!(
+                                "error: the number '{}' exceeds the value range of type '{}'",
+                                v, ty
+                            ));
+                        }
+                    }
+                }
+            });
+        };
+        w29c_scan_bodies(program, &mut scan);
+    }
+    for message in hits {
+        errors.push(SemanticError { message });
+    }
+}
+
 fn check_w28d_array_index_and_numeric(program: &Program, errors: &mut Vec<SemanticError>) {
     let retmap = w28_return_map(program);
     // 是否存在 `operator func[]` 重载（扩展或类型成员），存在则不判定下标维度。
@@ -41164,6 +41307,74 @@ main() {}"#,
              class Ab <: Aa {}\n\
              func fg<X>(a: Aa) {}\n\
              func fh<X>(a: Ab) { fg<X>(a) }\n\
+             main() {}\n",
+        );
+    }
+
+    #[test]
+    fn test_w64a_quote_tokens_arithmetic() {
+        // 14.1.2(4)：quote 结果为 Tokens，只能与 Tokens 相加。
+        // 直接给出流水线转换后的 __Q__ 形态（Parser 亦接受该形态）。
+        let errs = assert_invalid(
+            "import std.ast.*\n\
+             main() {\n\
+             \x20   let t = quote(__Q__(x))\n\
+             \x20   let y = t + 1\n\
+             }\n",
+        );
+        assert!(errs.iter().any(|e| e.message.contains("Tokens")), "{:?}", errs);
+        // Tokens + Tokens 合法。
+        assert_valid(
+            "import std.ast.*\n\
+             main() {\n\
+             \x20   let t = quote(__Q__(1)) + quote(__Q__(2))\n\
+             }\n",
+        );
+    }
+
+    #[test]
+    fn test_w64a_quote_interpolation_requires_to_tokens() {
+        // 14.1.1(6)：插值表达式须实现 ToTokens；未实现的自定义 class 非法。
+        let errs = assert_invalid(
+            "import std.ast.*\n\
+             class C {}\n\
+             main() {\n\
+             \x20   let c = C()\n\
+             \x20   let t = quote(__Q__(c))\n\
+             }\n",
+        );
+        assert!(errs.iter().any(|e| e.message.contains("ToTokens")), "{:?}", errs);
+        // 显式实现 ToTokens 的用户类型合法。
+        assert_valid(
+            "import std.ast.*\n\
+             interface ToTokens {}\n\
+             class C <: ToTokens {}\n\
+             main() {\n\
+             \x20   let c = C()\n\
+             \x20   let t = quote(__Q__(c))\n\
+             }\n",
+        );
+    }
+
+    #[test]
+    fn test_w64a_global_init_static_declared_later() {
+        // 3.3.2.2(9)：全局初始化式引用其后声明的 struct static 变量非法。
+        assert_invalid(
+            "class C1 {\n\
+             \x20   static var sVar: Int32 = 0\n\
+             }\n\
+             var gInt1: Int32 = S1.sVar\n\
+             struct S1 {\n\
+             \x20   static var sVar: Int32 = C1.sVar\n\
+             }\n\
+             main() {}\n",
+        );
+        // 先声明后引用合法。
+        assert_valid(
+            "class C1 {\n\
+             \x20   static var sVar: Int32 = 0\n\
+             }\n\
+             var gInt1: Int32 = C1.sVar\n\
              main() {}\n",
         );
     }

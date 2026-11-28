@@ -47,6 +47,8 @@ enum Ty {
     Rune,
     String,
     Unit,
+    /// quote 表达式的结果类型 `std.ast.Tokens`（14.1）。只与 Tokens 相加。
+    Tokens,
     /// 整数字面量（可适配任意整数类型，也可适配 `**` 的 UInt64 指数）
     IntLit,
     /// 浮点字面量（可适配任意浮点类型）
@@ -89,6 +91,7 @@ impl Ty {
             Ty::Rune => "Rune",
             Ty::String => "String",
             Ty::Unit => "Unit",
+            Ty::Tokens => "Tokens",
             Ty::IntLit => "整数字面量",
             Ty::FloatLit => "浮点字面量",
             Ty::User(n) => n,
@@ -147,6 +150,7 @@ impl Ty {
                 | Ty::Rune
                 | Ty::String
                 | Ty::Unit
+                | Ty::Tokens
                 | Ty::User(_)
                 | Ty::Agg(_)
                 | Ty::Tuple(_)
@@ -407,6 +411,8 @@ fn ty_of(ty: &Type) -> Ty {
             "Rune" => Ty::Rune,
             "String" => Ty::String,
             "Unit" => Ty::Unit,
+            // 14.1：std.ast.Tokens 是 quote 表达式的结果类型。
+            "Tokens" => Ty::Tokens,
             "Array" => Ty::Agg("array"),
             "Range" => Ty::Agg("range"),
             _ => Ty::Unknown,
@@ -497,6 +503,8 @@ fn static_expr_ty(e: &Expr) -> Ty {
         Expr::Bool(_) => Ty::Bool,
         Expr::Rune(_) => Ty::Rune,
         Expr::String(_) | Expr::Interpolate(_) => Ty::String,
+        // 14.1：quote(...) 的结果为 Tokens。
+        Expr::Quote { .. } => Ty::Tokens,
         // `Some(x)`：Option<x 的类型>（顶层 `let c1 = Some(c)` 的可选链来源）。
         Expr::Some(inner) => match &**inner {
             Expr::ConstructorCall { name, .. } => {
@@ -892,7 +900,8 @@ fn simple_operand(e: &Expr) -> bool {
         | Expr::Bool(_)
         | Expr::Rune(_)
         | Expr::String(_)
-        | Expr::Var(_) => true,
+        | Expr::Var(_)
+        | Expr::Quote { .. } => true,
         Expr::Unary { expr, .. } => simple_operand(expr),
         // `as` 转换所在的表达式可能被解析器跨行合并，类型检查不可靠，跳过。
         Expr::Cast { .. } => false,
@@ -4041,6 +4050,8 @@ fn infer_default_ty(e: &Expr, type_names: &HashSet<String>) -> Ty {
         Expr::Float(_) | Expr::Float32(_) | Expr::FloatSuffixed(..) => Ty::Float64,
         Expr::Bool(_) => Ty::Bool,
         Expr::String(_) | Expr::Interpolate(_) => Ty::String,
+        // 14.1：quote(...) 的结果为 Tokens。
+        Expr::Quote { .. } => Ty::Tokens,
         Expr::Rune(_) => Ty::Rune,
         Expr::Unary {
             op: UnaryOp::Neg,
@@ -4476,6 +4487,8 @@ fn static_expr_to_ty(e: &Expr, type_names: &HashSet<String>) -> Ty {
         Expr::IntegerSuffixed(_, s) => suffix_ty(*s),
         Expr::Bool(_) => Ty::Bool,
         Expr::String(_) | Expr::Interpolate(_) => Ty::String,
+        // 14.1：quote(...) 的结果为 Tokens。
+        Expr::Quote { .. } => Ty::Tokens,
         Expr::Rune(_) => Ty::Rune,
         Expr::Float32(_) => Ty::Float32,
         Expr::Float(_) => Ty::Float64,
@@ -6876,6 +6889,8 @@ impl<'a> Checker<'a> {
             Expr::Bool(_) => Ty::Bool,
             Expr::Rune(_) => Ty::Rune,
             Expr::String(_) | Expr::Interpolate(_) => Ty::String,
+            // 14.1：quote(...) 的结果为 Tokens。
+            Expr::Quote { .. } => Ty::Tokens,
             Expr::Cast { target_ty, .. } => ty_of(target_ty),
             Expr::Var(name) => self.lookup(name).map(|v| v.ty.clone()).unwrap_or(Ty::Unknown),
             // 用户类型构造调用：结果即该类型（供 if 分支上下文可赋值性检查）。
@@ -7194,6 +7209,8 @@ impl<'a> Checker<'a> {
             | Expr::None => true,
             // 16.2(3)：插值字符串不是常量表达式。
             Expr::Interpolate(_) => false,
+            // quote 表达式涉及宏/编译期模板，保守视为非常量。
+            Expr::Quote { .. } => false,
             Expr::Var(name) => {
                 if name == "this" || name == "super" {
                     return self.in_const_ctx;
@@ -8368,7 +8385,7 @@ impl<'a> Checker<'a> {
     /// 枚举（要求全部变体名跨枚举唯一且同属一个枚举）；出现 wildcard/非变体
     /// 绑定（兜底）即视为穷尽；带守卫的臂不视为完整覆盖（守卫可能失败）。
     /// 参数化变体仅当实参模式不可反驳时才算完整覆盖（4.4.1.6(7)）。
-    fn check_enum_match_exhaustive(&mut self, arms: &[MatchArm]) {
+    fn check_enum_match_exhaustive(&mut self, arms: &[MatchArm], sel_ty: &Ty) {
         if !self.strict_scope {
             return;
         }
@@ -8376,6 +8393,14 @@ impl<'a> Checker<'a> {
             if pattern_is_enum_catch_all(&arm.pattern, &self.enum_variants) {
                 return;
             }
+        }
+        // v65（D20）：主体静态类型为内建 Option 时，`Some`/`None` 必须按 Option
+        // 解析。局部同名枚举（如 `enum Opt { None | Some(Int64) }`）会令下方
+        // “变体名 → 枚举”反查（variant_enum）误指向 Opt，从而对合法程序误报
+        // 未穷尽。Option 穷尽性此前未在此处判定（variant_enum 无内建 Option
+        // 条目），故此处直接跳过，恢复既有语义并消除误判。
+        if matches!(sel_ty, Ty::Option(_)) {
+            return;
         }
         let mut refs: Vec<String> = Vec::new();
         let mut covered: HashSet<String> = HashSet::new();
@@ -10209,6 +10234,51 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// 14.1.1(6)：代码插值（`$e` / `$(e)`）要求 e 的静态类型实现 `ToTokens`。
+    ///
+    /// 保守约束与 `check_interp_to_string` 一致：仅对程序内自定义
+    /// class/struct 判定；内建类型（含 Tokens 自身）、枚举、容器、Option、
+    /// 函数类型及未知类型一律放行。
+    fn check_interp_to_tokens(&mut self, t: &Ty) {
+        let Ty::User(name) = t else {
+            return;
+        };
+        if !self.type_names.contains(name) {
+            return;
+        }
+        let kind = match self.type_kinds.get(name) {
+            Some(TypeKind::Class) => "Class",
+            Some(TypeKind::Struct) => "Struct",
+            _ => return,
+        };
+        if !self.implements_to_tokens(name) {
+            self.err(format!(
+                "the type '{}-{}' should implement interface 'ToTokens' in the 'ast' package（14.1.1(6)）",
+                kind, name
+            ));
+        }
+    }
+
+    /// 类型（含继承链/扩展实现）是否实现 `std.ast.ToTokens` 接口。
+    fn implements_to_tokens(&self, name: &str) -> bool {
+        let mut stack: Vec<&str> = vec![name];
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            if t == "ToTokens" {
+                return true;
+            }
+            if let Some(ps) = self.user_parents.get(t) {
+                for p in ps {
+                    stack.push(p.as_str());
+                }
+            }
+        }
+        false
+    }
+
     /// 4.4.1.6(3)：枚举模式提供的实参个数须与构造器声明的关联值个数一致。
     ///
     /// 仅在构造器名唯一可确定时判定；单个元组实参（`V(t)` 绑定整个元组）
@@ -10335,6 +10405,33 @@ impl<'a> Checker<'a> {
                 Ty::String
             }
             Expr::String(_) => Ty::String,
+            // 14.1：quote(...) 的结果为 Tokens；插值表达式须实现 ToTokens（14.1.1(6)）。
+            // 仅做**只读**类型探测：插值表达式不在常规表达式中求值，避免触发
+            // 其内部（lambda 返回类型、构造实参等）检查而误伤官方正例。
+            Expr::Quote { interpolations } => {
+                for e in interpolations {
+                    // 14.1.2(4)：插值内 `Tokens` 与整数等类别直接运算（`$(t+1)`）非法。
+                    if let Expr::Binary { op, left, right } = e {
+                        let lt = self.check_expr_ty_peek(left);
+                        let rt = self.check_expr_ty_peek(right);
+                        if lt == Ty::Tokens || rt == Ty::Tokens {
+                            let other = if lt == Ty::Tokens { &rt } else { &lt };
+                            let both_tokens = lt == Ty::Tokens && rt == Ty::Tokens;
+                            let add = matches!(op, BinOp::Add);
+                            if !(add && both_tokens) && other.is_definite() {
+                                self.err(format!(
+                                    "invalid binary operator '{}' on type 'Tokens' and '{}'（14.1.2(4)）",
+                                    bin_symbol(op),
+                                    other.name()
+                                ));
+                            }
+                        }
+                    }
+                    let t = self.check_expr_ty_peek(e);
+                    self.check_interp_to_tokens(&t);
+                }
+                Ty::Tokens
+            }
 
             Expr::Var(name) => {
                 // 6.2.2.2(4)：静态接口成员体内不能使用 this。
@@ -11909,7 +12006,7 @@ impl<'a> Checker<'a> {
                 // 4.4(21)：无选择子的 match 必须穷尽。
                 self.check_selectorless_match_exhaustive(expr, arms);
                 // 4.4(14)/4.4.1.6(7)：枚举 match 穷尽性。
-                self.check_enum_match_exhaustive(arms);
+                self.check_enum_match_exhaustive(arms, &sel_ty);
                 // 4.4(14)/4.4(22)：整型 match 穷尽性。
                 self.check_int_match_exhaustive(expr, &sel_ty, arms);
                 result
@@ -12870,6 +12967,23 @@ impl<'a> Checker<'a> {
 
         match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                // 14.1.2(4)：Tokens 类型只能与 Tokens 相加（拼接），其余类别运算
+                // 均不支持（`quote(x) + 1`、`t = Tokens; t + 1` 非法）。
+                // 另一侧类型无法确定时（如 `t += Token(..)`）保守放行。
+                if *lt == Ty::Tokens || *rt == Ty::Tokens {
+                    if *op == BinOp::Add && *lt == Ty::Tokens && *rt == Ty::Tokens {
+                        return Ty::Tokens;
+                    }
+                    let other = if *lt == Ty::Tokens { rt } else { lt };
+                    if other.is_definite() {
+                        self.err(format!(
+                            "invalid binary operator '{}' on type 'Tokens' and '{}'（14.1.2(4)）",
+                            bin_symbol(op),
+                            other.name()
+                        ));
+                    }
+                    return Ty::Tokens;
+                }
                 // 只要任一侧为 String 即按字符串拼接处理（仓颉允许
                 // String 与其它可显示类型的拼接），不再限制另一侧类型。
                 if *op == BinOp::Add && (*lt == Ty::String || *rt == Ty::String) {
@@ -12895,7 +13009,7 @@ impl<'a> Checker<'a> {
                 self.require_same_integer(op, lt, rt);
                 merged(lt, rt)
             }
-            BinOp::Pow => self.check_pow(lt, rt),
+            BinOp::Pow => self.check_pow(lt, rt, right),
             BinOp::Eq
             | BinOp::NotEq
             | BinOp::Lt
@@ -13278,7 +13392,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `**`：底数 Int64 → 指数 UInt64；底数 Float64 → 指数 Int64/Float64。
-    fn check_pow(&mut self, lt: &Ty, rt: &Ty) -> Ty {
+    fn check_pow(&mut self, lt: &Ty, rt: &Ty, right: &Expr) -> Ty {
         // 用户类型 / Option 可能重载 `**`，保守跳过（用户类型的确定非法形态
         // 由 check_binary 在“原子操作数”层面判定，见 `atom_operand`）。
         if matches!(lt, Ty::User(_) | Ty::Option(_)) || matches!(rt, Ty::User(_) | Ty::Option(_)) {
@@ -13292,6 +13406,18 @@ impl<'a> Checker<'a> {
         };
         match base {
             Ty::Int64 => {
+                // w62c：底数 Int64 时指数只能为 UInt64。负整数字面量（如 `2 ** -1`）
+                // 无法隐式转为 UInt64，cjc 判非法（"invalid binary operator '**'
+                // on type 'Int64' and 'Int64'"）；正字面量/可适配常量维持放行。
+                if let Some((rv, _)) = self.const_int_operand(right) {
+                    if rv < 0 {
+                        self.err(format!(
+                            "运算符 '**' 的指数不能为负: {}（底数为 Int64 时指数只能为 UInt64）",
+                            rv
+                        ));
+                        return Ty::Int64;
+                    }
+                }
                 if rt.is_definite() && !(rt.is_int() && compatible(&Ty::UInt64, rt)) {
                     self.err(format!(
                         "运算符 '**' 的指数类型不合法: {}（底数为 Int64 时指数只能为 UInt64）",

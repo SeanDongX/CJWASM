@@ -40,6 +40,10 @@ pub struct Parser {
     pending_c_decl: bool,
     /// 是否刚跳过了 `@attribute`（供类声明保守豁免 ctor 签名重复等检查）。
     pending_decl_attr: bool,
+    /// 当前待消费声明的宏属性名（由 `skip_optional_attributes` 收集，声明分派处
+    /// 消费；w63a 用于 unittest 宏（@Test/@TestCase/@TestBuilder 等）的声明级
+    /// 放置/冲突诊断）。
+    pending_attr_names: Vec<String>,
     /// 上一次 `skip_optional_attributes` 是否跳过了 `@Annotation`（17.1(5)）。
     last_attr_annotation: bool,
     /// 上一次 `skip_optional_attributes` 是否跳过了含 `Equatable` 的 `@Derive[...]`
@@ -93,6 +97,7 @@ impl Parser {
             last_attr_c: false,
             pending_c_decl: false,
             pending_decl_attr: false,
+            pending_attr_names: Vec::new(),
             last_attr_annotation: false,
             last_attr_derive_equatable: false,
             pending_annotation_attr: false,
@@ -568,6 +573,8 @@ impl Parser {
         self.last_attr_derive_equatable = false;
         if self.check(&Token::At) {
             self.pending_decl_attr = true;
+            // w63a：开始收集本声明的属性名（供 unittest 宏放置校验）。
+            self.pending_attr_names.clear();
         }
         while self.check(&Token::At) {
             self.advance(); // @
@@ -575,6 +582,9 @@ impl Parser {
                 Some(n) => n,
                 None => return self.bail_at(ParseError::UnexpectedEof, self.at_prev()),
             };
+            // w63a：登记本声明的宏属性名（含带 `[...]` 参数的宏），供声明分派处
+            // 做 unittest 宏的放置/冲突校验。
+            self.pending_attr_names.push(attr_name.clone());
             // 记录 `@C`：其合法目标有限（13.1.2.1(3)），由各声明上下文校验。
             if attr_name == "C" || attr_name == "c" {
                 self.last_attr_c = true;
@@ -621,6 +631,22 @@ impl Parser {
                         }
                         None => return self.bail_at(ParseError::UnexpectedEof, self.at_prev()),
                         Some(tok) => collected.push(tok),
+                    }
+                }
+                // w63a：unittest 宏的 DSL 参数校验（极窄判定）。合法形态为纯数字
+                // （如 @Bench[10]）或含 `in` 的数据表达式（如 @Bench[a in [1,2]]）；
+                // 单个裸标识符（如 @Bench[a]）是非法参数，cjc 报
+                // 「Illegal parameters for @Test: a」。仅对已知 unittest 宏生效，
+                // 避免误伤其它带 `[...]` 参数的宏。
+                if matches!(
+                    attr_name.as_str(),
+                    "Bench" | "Test" | "TestCase" | "TestTemplate" | "TestBuilder"
+                ) {
+                    if let [Token::Ident(name)] = collected.as_slice() {
+                        return self.bail(ParseError::Message(format!(
+                            "Illegal parameters for @Test: {}",
+                            name
+                        )));
                     }
                 }
                 // Check for @When[os == "Windows"] — skip following decl on non-Windows

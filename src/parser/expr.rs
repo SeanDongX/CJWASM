@@ -2152,8 +2152,56 @@ impl Parser {
             // quote(...) 内容是原始 token 序列，不能用表达式解析器处理（内部可能含关键字如 extend）
             Some(Token::Quote) => {
                 if self.check(&Token::LParen) {
-                    // 跳过 quote(...) 的完整内容，平衡括号计数
                     self.advance(); // 消费 '('
+                    // w64a：流水线已把 quote 内容替换为 `__Q__(interp, ...)`，
+                    // 保留代码插值表达式用于类型检查（14.1.1(6)/14.1.2(4)）。
+                    if matches!(self.peek(), Some(Token::Ident(n)) if n == "__Q__")
+                        && matches!(self.peek_next(), Some(Token::LParen))
+                    {
+                        self.advance(); // __Q__
+                        self.advance(); // '('
+                        let args_start = self.pos;
+                        let mut interps: Vec<Expr> = Vec::new();
+                        let mut parse_failed = false;
+                        if !self.check(&Token::RParen) {
+                            loop {
+                                match self.parse_expr() {
+                                    Ok(e) => interps.push(e),
+                                    Err(_) => {
+                                        parse_failed = true;
+                                        break;
+                                    }
+                                }
+                                if self.check(&Token::Comma) {
+                                    self.advance();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if parse_failed {
+                            // 插值无法按表达式解析：放弃检查，跳过 __Q__(...) 的剩余内容。
+                            self.pos = args_start;
+                            self.pushback = None;
+                            let mut depth = 1i32;
+                            while depth > 0 {
+                                match self.advance() {
+                                    Some(Token::LParen) => depth += 1,
+                                    Some(Token::RParen) => depth -= 1,
+                                    Some(_) => {}
+                                    None => return self.bail(ParseError::UnexpectedEof),
+                                }
+                            }
+                            self.expect(Token::RParen)?; // quote 的 ')'
+                            return Ok(Expr::Quote {
+                                interpolations: Vec::new(),
+                            });
+                        }
+                        self.expect(Token::RParen)?; // __Q__ 的 ')'
+                        self.expect(Token::RParen)?; // quote 的 ')'
+                        return Ok(Expr::Quote { interpolations: interps });
+                    }
+                    // 未经流水线转换的源码（单元测试等）：跳过完整内容，平衡括号计数。
                     let mut depth = 1usize;
                     while depth > 0 {
                         match self.advance() {
@@ -2173,8 +2221,9 @@ impl Parser {
                             _ => {}
                         }
                     }
-                    // 返回占位符表达式
-                    return Ok(Expr::Integer(0));
+                    return Ok(Expr::Quote {
+                        interpolations: Vec::new(),
+                    });
                 }
                 // 不跟 ( 时，当作普通标识符
                 // 14(3)：quote 表达式必须以 `quote(...)` 形式书写——`quote`、

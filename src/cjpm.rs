@@ -187,6 +187,9 @@ pub fn build(opts: &BuildOptions) -> Result<BuildResult, String> {
     // 解析所有源文件
     let mut programs = Vec::new();
     let mut visited = HashSet::new();
+    // w65b：保留项目自身文件的 (路径, AST)，用于跨文件 private 顶层可见性检查
+    // （只在项目文件间进行，避免误伤 std/vendor 包内部的跨文件 private）。
+    let mut project_units: Vec<(String, crate::ast::Program)> = Vec::new();
 
     for file in &cj_files {
         let canonical = file.canonicalize().unwrap_or(file.clone());
@@ -197,7 +200,17 @@ pub fn build(opts: &BuildOptions) -> Result<BuildResult, String> {
 
         let path_str = file.to_string_lossy().to_string();
         let (prog, _source) = crate::pipeline::parse_file_ast(&path_str)?;
+        project_units.push((path_str, prog.clone()));
         programs.push(prog);
+    }
+
+    // w65b：同包多文件跨文件访问文件私有顶层声明（`private func`）应拒绝
+    // （cjc: undeclared identifier）。batch-64 D21 / b64_m01b_neg。
+    if project_units.len() > 1 {
+        let errs = crate::pipeline::check_cross_file_private_top_level(&project_units);
+        if !errs.is_empty() {
+            return Err(format!("语义错误: {}", errs.join("; ")));
+        }
     }
 
     // 自动解析 import 依赖（src/、项目根、L1 std vendor）

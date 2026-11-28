@@ -94,10 +94,35 @@ impl TypeInferenceContext {
 
         // w31a：顶层变量（program.constants）——记录类型，字面量初值记入
         // global_consts，供 checked 模式求值全局引用。
+        // w62a：仅对不可变绑定（`const`/`let`）记录字面量初值；`var` 顶层
+        // 绑定可被运行时赋值，必须走真实全局槽读取（否则内联旧值）。
+        // w62a：无类型注解时 parser 以 Int64 占位（"codegen 可依 init 推断"），
+        // 此处按初始化表达式的可推断类型修正，使 String/Float/Bool/Array 等
+        // 顶层绑定的全局槽获得正确 wasm 类型（按声明序，可引用先前绑定）。
         for c in &program.constants {
-            ctx.globals.insert(c.name.clone(), c.ty.clone());
-            if let crate::ast::Expr::Integer(n) = &c.init {
-                ctx.global_consts.insert(c.name.clone(), *n);
+            let mut ty = c.ty.clone();
+            if ty == Type::Int64 {
+                if let Ok(inferred) = ctx.infer_expr(&c.init) {
+                    if !matches!(
+                        inferred,
+                        Type::Int64 | Type::Int32 | Type::Unit | Type::Nothing
+                    ) {
+                        ty = inferred;
+                    }
+                }
+            }
+            ctx.globals.insert(c.name.clone(), ty.clone());
+            if !c.is_mut {
+                let int_like = matches!(
+                    ty,
+                    Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntNative
+                        | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::UIntNative
+                );
+                if int_like {
+                    if let crate::ast::Expr::Integer(n) = &c.init {
+                        ctx.global_consts.insert(c.name.clone(), *n);
+                    }
+                }
             }
         }
 
@@ -259,6 +284,10 @@ impl TypeInferenceContext {
             Expr::IntegerSuffixed(_, _) => Ok(Type::Int64),
             Expr::Float(_) => Ok(Type::Float64),
             Expr::Float32(_) => Ok(Type::Float32),
+            // w65c：带 `f32`/`f64`/`f16` 后缀的浮点字面量此前未处理，落到
+            // `_` 兜底推断为 Int64，使 `1.0f64 / 3.0f64` 走整数除法检查
+            // （误抛 ArithmeticException）。按后缀给出真实类型。
+            Expr::FloatSuffixed(_, s) => Ok(s.ty()),
             Expr::Bool(_) => Ok(Type::Bool),
             Expr::Rune(_) => Ok(Type::Rune),
             Expr::String(_) => Ok(Type::String),
@@ -369,10 +398,21 @@ impl TypeInferenceContext {
                         return Ok(Type::Struct(en.clone(), vec![]));
                     }
                 }
+                // w62c：std.convert 的 `Int64.parse` / `Float64.parse` 静态调用。
+                // 接收者是类型名（被推断为对象引用），需在此特判返回类型，使
+                // `let b = Float64.parse(..)` 的局部类型为 Float64（否则按 Int64 打印）。
+                if let Expr::Var(tn) = object.as_ref() {
+                    if method == "parse" && args.len() == 1 {
+                        match tn.as_str() {
+                            "Int64" => return Ok(Type::Int64),
+                            "Float64" => return Ok(Type::Float64),
+                            _ => {}
+                        }
+                    }
+                }
                 let obj_ty = self.infer_expr(object)?;
                 self.infer_method_return(&obj_ty, method, args)
             }
-
             // 字段访问
             Expr::Field { object, field } => {
                 // w54c: 整数类型静态常量 Int64.Max/Min（cjc 编译期常量）
@@ -638,6 +678,17 @@ impl TypeInferenceContext {
                 // 简化：返回左操作数类型
                 Ok(left.clone())
             }
+            // w65c：`operator func **(other)` 可返回与接收者不同的类型
+            // （如 class Counter 的 `**` 返回 Int64）。按左操作数类型查已注册的
+            // op_pow 签名，取其返回类型；未重载时回退为左操作数类型。
+            BinOp::Pow => {
+                if let Type::Struct(name, _) = left {
+                    if let Some(sig) = self.functions.get(&format!("{}.op_pow$2", name)) {
+                        return Ok(sig.return_ty.clone());
+                    }
+                }
+                Ok(left.clone())
+            }
             // 位运算返回整数类型
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
                 Ok(left.clone())
@@ -739,8 +790,11 @@ impl TypeInferenceContext {
                 "reverse" | "fill" => return Ok(Type::Unit),
                 "slice" | "concat" | "clone" => return Ok(Type::Array(elem.clone())),
                 "toArray" => return Ok(Type::Array(elem.clone())),
-                "size" => return Ok(Type::Int64),
+                "size" | "count" => return Ok(Type::Int64),
                 "isEmpty" => return Ok(Type::Bool),
+                // w65d：`a.iterator()` 以数组自身为迭代器（count() 即元素数）。
+                "iterator" => return Ok(Type::Array(elem.clone())),
+                "first" | "last" => return Ok(Type::Option(elem.clone())),
                 _ => {}
             }
         }
@@ -749,6 +803,10 @@ impl TypeInferenceContext {
             match method {
                 "keys" => return Ok(Type::Array(k.clone())),
                 "values" => return Ok(Type::Array(v.clone())),
+                // w65d：cjc 的 HashMap.get 返回 Option<V>（此前按裸 V 推断，标签丢失）。
+                "get" => return Ok(Type::Option(v.clone())),
+                "clone" => return Ok(obj_ty.clone()),
+                "toArray" => return Ok(Type::Array(v.clone())),
                 _ => {}
             }
         }
@@ -758,8 +816,34 @@ impl TypeInferenceContext {
                 match method {
                     "keys" => return Ok(Type::Array(Box::new(a[0].clone()))),
                     "values" => return Ok(Type::Array(Box::new(a[1].clone()))),
+                    // w65d：get → Option<V>，clone → 同型 HashMap。
+                    "get" => return Ok(Type::Option(Box::new(a[1].clone()))),
+                    "clone" => return Ok(obj_ty.clone()),
                     _ => {}
                 }
+            }
+            // w65d：ArrayList / HashSet / StringBuilder 容器方法返回类型。
+            match n.as_str() {
+                "ArrayList" if a.len() == 1 => match method {
+                    "clone" | "slice" => return Ok(obj_ty.clone()),
+                    "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
+                    "contains" | "isEmpty" => return Ok(Type::Bool),
+                    "removeIf" | "sort" => return Ok(Type::Unit),
+                    _ => {}
+                },
+                "HashSet" if a.len() == 1 => match method {
+                    "clone" => return Ok(obj_ty.clone()),
+                    "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
+                    "subsetOf" | "isEmpty" => return Ok(Type::Bool),
+                    "removeIf" | "retain" => return Ok(Type::Unit),
+                    _ => {}
+                },
+                "StringBuilder" => match method {
+                    "append" => return Ok(Type::Unit),
+                    "toString" => return Ok(Type::String),
+                    _ => {}
+                },
+                _ => {}
             }
         }
         // w54b: Rune.toString() → String（按字符）
@@ -781,9 +865,19 @@ impl TypeInferenceContext {
 
         // 优先查找用户定义的类方法真实返回类型
         if !obj_type_name.is_empty() {
-            if let Some(methods) = self.class_method_returns.get(obj_type_name) {
-                if let Some(ret_ty) = methods.get(method) {
-                    return Ok(ret_ty.clone());
+            // w62b：泛型类 receiver（如 `Box<String>`）优先按单态化名
+            // `Box$String` 查方法返回类型；否则会命中泛型模板 `Box.get` 的
+            // TypeParam 返回，使链式 `get().get()` 第二跳退化为未知类型
+            // （打印指针/空白，D7）。
+            let names = match obj_ty {
+                Type::Struct(n, args) => Self::resolve_type_names(n, args),
+                _ => vec![obj_type_name.to_string()],
+            };
+            for n in &names {
+                if let Some(methods) = self.class_method_returns.get(n) {
+                    if let Some(ret_ty) = methods.get(method) {
+                        return Ok(ret_ty.clone());
+                    }
                 }
             }
         }
@@ -831,6 +925,14 @@ impl TypeInferenceContext {
 
     /// w54c: 整数类型静态常量 Max/Min 的类型。
     fn int_static_const_type(type_name: &str, field: &str) -> Option<Type> {
+        // w62a：Float64.NaN / Float32.NaN 常量（cjc 编译期常量，IEEE NaN）。
+        if field == "NaN" {
+            return match type_name {
+                "Float64" => Some(Type::Float64),
+                "Float32" => Some(Type::Float32),
+                _ => None,
+            };
+        }
         if field != "Max" && field != "Min" {
             return None;
         }
@@ -1112,6 +1214,24 @@ mod tests {
     }
 
     #[test]
+    fn test_w65c_infer_float_suffixed() {
+        // 带后缀的浮点字面量按后缀推断（此前落到兜底 Int64，令浮点除法误走整数检查）。
+        let ctx = TypeInferenceContext::new();
+        assert_eq!(
+            ctx.infer_expr(&Expr::FloatSuffixed(1.0, crate::ast::FloatSuffix::F64)).unwrap(),
+            Type::Float64
+        );
+        assert_eq!(
+            ctx.infer_expr(&Expr::FloatSuffixed(1.0, crate::ast::FloatSuffix::F32)).unwrap(),
+            Type::Float32
+        );
+        assert_eq!(
+            ctx.infer_expr(&Expr::FloatSuffixed(1.0, crate::ast::FloatSuffix::F16)).unwrap(),
+            Type::Float16
+        );
+    }
+
+    #[test]
     fn test_infer_float_literals() {
         let ctx = TypeInferenceContext::new();
         assert_eq!(ctx.infer_expr(&Expr::Float(3.14)).unwrap(), Type::Float64);
@@ -1328,6 +1448,28 @@ mod tests {
             args: vec![], type_args: None, named_args: vec![],
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Float64);
+    }
+
+    #[test]
+    fn test_infer_method_return_specialized_generic_w62b() {
+        // w62b：`Box<String>` 的 get() 应取 `Box$String.get` 的具体返回类型，
+        // 而非泛型模板 `Box.get` 的 TypeParam（否则链式 `get().get()` 类型退化）。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.add_local("b".into(), Type::Struct("Box".into(), vec![Type::String]));
+        let mut gen_methods = HashMap::new();
+        gen_methods.insert("get".into(), Type::TypeParam("T".into()));
+        ctx.class_method_returns.insert("Box".into(), gen_methods);
+        let mut spec_methods = HashMap::new();
+        spec_methods.insert("get".into(), Type::String);
+        ctx.class_method_returns.insert("Box$String".into(), spec_methods);
+        let expr = Expr::MethodCall {
+            object: Box::new(Expr::Var("b".into())),
+            method: "get".into(),
+            args: vec![],
+            type_args: None,
+            named_args: vec![],
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::String);
     }
 
     #[test]
@@ -1981,5 +2123,23 @@ is_c: false,
             type_args: None,
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Struct("Color".to_string(), vec![]));
+    }
+
+    // ─── w62c: std.convert parse 静态调用返回类型 ───
+
+    #[test]
+    fn test_infer_parse_static_return_types() {
+        // Int64.parse(s) → Int64；Float64.parse(s) → Float64（接收者是类型名，
+        // 不能走通用的未知变量 → Int32 推断路径）。
+        let ctx = TypeInferenceContext::new();
+        let mk = |cls: &str| Expr::MethodCall {
+            object: Box::new(Expr::Var(cls.to_string())),
+            method: "parse".to_string(),
+            args: vec![Expr::String("1".into())],
+            named_args: vec![],
+            type_args: None,
+        };
+        assert_eq!(ctx.infer_expr(&mk("Int64")).unwrap(), Type::Int64);
+        assert_eq!(ctx.infer_expr(&mk("Float64")).unwrap(), Type::Float64);
     }
 }
