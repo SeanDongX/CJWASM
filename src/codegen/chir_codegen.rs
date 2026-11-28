@@ -154,6 +154,16 @@ const RT_CHK_ARR_GET_F64: &str = "__arr_get_f64";
 const RT_CHK_ARR_SET_I32: &str = "__arr_set_i32";
 const RT_CHK_ARR_SET_I64: &str = "__arr_set_i64";
 const RT_CHK_ARR_SET_F64: &str = "__arr_set_f64";
+// G8: --gc String → wasm array i8 运行时助手（追加于末尾，保持既有助手索引稳定）
+const RT_GC_LINEAR_TO_STR: &str = "__gc_linear_to_str"; // (linear str i32) -> ref str
+const RT_GC_STR_CONCAT: &str = "__gc_str_concat";       // (ref, ref) -> ref
+const RT_GC_STR_EQ: &str = "__gc_str_eq";               // (ref, ref) -> i32
+const RT_GC_STR_COMPARE: &str = "__gc_str_compare";     // (ref, ref) -> i32
+const RT_GC_STR_CONTAINS: &str = "__gc_str_contains";   // (ref, ref) -> i32
+const RT_GC_STR_STARTS_WITH: &str = "__gc_str_starts_with";
+const RT_GC_STR_ENDS_WITH: &str = "__gc_str_ends_with";
+const RT_GC_PRINT_STR: &str = "__gc_print_str";         // (ref) -> ()
+const RT_GC_PRINTLN_STR: &str = "__gc_println_str";     // (ref) -> ()
 /// WASI scratch area for clock_time_get / random_get
 const WASI_SCRATCH: i32 = 80;
 const RT_NAMES: &[&str] = &[
@@ -205,6 +215,23 @@ const RT_NAMES: &[&str] = &[
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
 
+/// G8：返回 i32 0 的占位函数体（gc 关闭时用于 GC 字符串助手签名对齐）。
+fn dummy_i32_ret() -> wasm_encoder::Function {
+    use wasm_encoder::Instruction::*;
+    let mut f = wasm_encoder::Function::new(vec![]);
+    f.instruction(&I32Const(0));
+    f.instruction(&End);
+    f
+}
+
+/// G8：空占位函数体。
+fn dummy_void() -> wasm_encoder::Function {
+    use wasm_encoder::Instruction::*;
+    let mut f = wasm_encoder::Function::new(vec![]);
+    f.instruction(&End);
+    f
+}
+
 /// CHIR 代码生成器
 pub struct CHIRCodeGen {
     /// 用户函数名 → WASM 函数索引（已加 IMPORT_COUNT 偏移）
@@ -218,6 +245,8 @@ pub struct CHIRCodeGen {
     string_data: Vec<(String, u32)>,
     /// 字符串内容 → 内存地址快速查找
     string_addresses: HashMap<String, u32>,
+    /// G8：字符串内容 → 数据段索引（--gc 下 `array.new_data` 用）
+    string_seg_index: HashMap<String, u32>,
     /// 数据段当前写入位置
     data_offset: u32,
     /// 结构体字段偏移表
@@ -269,6 +298,7 @@ impl CHIRCodeGen {
             loop_break_depth: std::cell::Cell::new(0),
             string_data: Vec::new(),
             string_addresses: HashMap::new(),
+            string_seg_index: HashMap::new(),
             data_offset: DATA_SECTION_BASE,
             struct_field_offsets: HashMap::new(),
             class_field_offsets: HashMap::new(),
@@ -412,6 +442,8 @@ impl CHIRCodeGen {
         }
         let addr = self.data_offset;
         self.string_addresses.insert(s.to_string(), addr);
+        let seg_idx = self.string_data.len() as u32;
+        self.string_seg_index.insert(s.to_string(), seg_idx);
         self.string_data.push((s.to_string(), addr));
         // 格式：[length: 4 bytes][utf8 bytes]，8字节对齐
         let total = 4 + s.len() as u32;
@@ -617,6 +649,9 @@ impl CHIRCodeGen {
         // ── 0c. G1：WasmGC 类型表（仅 --gc；与 lowering 同序构建，索引一致）──
         self.gc = program.gc;
         self.gc_types = program.gc_types.clone();
+        // G8：--gc String 助手 9 个仅在启用 GC 时追加到 RT 函数末尾；默认路径完全
+        // 不引入这些函数/类型，保证无 --gc 输出与基线逐字节一致。
+        let extra_gc_rt: u32 = if self.gc_types.gc_string() { 9 } else { 0 };
 
         // ── 用户函数索引 = 导入数量 + 用户序号 ─────────────────────────
         // 支持重载：用 "name$arity" 修饰名精确匹配；原名作为 fallback
@@ -747,6 +782,17 @@ impl CHIRCodeGen {
                 self.func_param_types.insert(idx, params.to_vec());
             }
         }
+        // G8：--gc String 助手（追加在 RT_NAMES 之后，索引与 lowering 镜像一致）。
+        if self.gc_types.gc_string() {
+            let base = IMPORT_COUNT + user_count + RT_NAMES.len() as u32;
+            for (k, name) in [
+                RT_GC_LINEAR_TO_STR, RT_GC_STR_CONCAT, RT_GC_STR_EQ, RT_GC_STR_COMPARE,
+                RT_GC_STR_CONTAINS, RT_GC_STR_STARTS_WITH, RT_GC_STR_ENDS_WITH,
+                RT_GC_PRINT_STR, RT_GC_PRINTLN_STR,
+            ].iter().enumerate() {
+                self.func_indices.insert(name.to_string(), base + k as u32);
+            }
+        }
 
         let mut types = TypeSection::new();
         let mut imports = ImportSection::new();
@@ -772,7 +818,9 @@ impl CHIRCodeGen {
         // Array<Self>）合法。`rec()` 只把组计为 1 个类型项，组内 N 个子类型各占
         // 一个索引 → 记录 gc_type_extra=N-1，后续索引统一用 type_index()。
         self.gc_type_extra = 0;
-        if self.gc && !self.gc_types.structs.is_empty() {
+        if self.gc
+            && (!self.gc_types.structs.is_empty() || self.gc_types.string_type_index.is_some())
+        {
             let mut layouts: Vec<&crate::chir::GcStructLayout> =
                 self.gc_types.structs.values().collect();
             layouts.sort_by_key(|l| l.type_index);
@@ -816,6 +864,22 @@ impl CHIRCodeGen {
                                 nullable: true,
                                 heap_type: HeapType::Concrete(arr.elem_index),
                             })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
+            // G8：String 的 `(array (mut i8))`，排在全部 struct/array 之后。
+            // 元素可变以支持 concat（array.new_default + array.copy）；语义上 String
+            // 仍不可变（构造后不再 array.set）。
+            if self.gc_types.string_type_index.is_some() {
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            element_type: StorageType::I8,
                             mutable: true,
                         })),
                         shared: false,
@@ -883,7 +947,7 @@ impl CHIRCodeGen {
                     let ty_start = self.type_index(&types);
                     types.ty().function(vec![], vec![]);
                     functions.function(ty_start);
-                    let start_idx = IMPORT_COUNT + user_count + RT_NAMES.len() as u32;
+                    let start_idx = IMPORT_COUNT + user_count + RT_NAMES.len() as u32 + extra_gc_rt;
                     let main_idx = self.func_indices["main"];
                     let is_void = matches!(main_func.return_ty, Type::Unit | Type::Nothing);
                     (main_idx, start_idx, main_func.return_wasm_ty, is_void)
@@ -997,7 +1061,14 @@ impl CHIRCodeGen {
                 let mut bytes = Vec::new();
                 bytes.extend_from_slice(&(s.len() as i32).to_le_bytes());
                 bytes.extend_from_slice(s.as_bytes());
-                data.active(0, &ConstExpr::i32_const(*addr as i32), bytes);
+                if self.gc {
+                    // G8：--gc 下字符串字面量仅由 `array.new_data` 读取。活动
+                    // 数据段在实例化后即被丢弃，无法再用作 array.new_data 的源，
+                    // 故必须发为被动段（passive）。
+                    data.passive(bytes);
+                } else {
+                    data.active(0, &ConstExpr::i32_const(*addr as i32), bytes);
+                }
             }
             Some(data)
         } else {
@@ -1006,7 +1077,7 @@ impl CHIRCodeGen {
 
         // ── 函数表 (Table + Element) ──────────────────────────────────
         // total WASM functions = imports + user funcs + RT funcs
-        let total_funcs = (IMPORT_COUNT + user_count + RT_NAMES.len() as u32
+        let total_funcs = (IMPORT_COUNT + user_count + RT_NAMES.len() as u32 + extra_gc_rt
             + if checked_start.is_some() { 1 } else { 0 }) as u64;
         let table_size = if total_funcs > 0 { total_funcs } else { 1 };
         let mut tables = wasm_encoder::TableSection::new();
@@ -1036,6 +1107,12 @@ impl CHIRCodeGen {
         module.section(&globals);
         module.section(&exports);
         module.section(&elements);
+        // G8：--gc 下 `array.new_data` 引用数据段索引，需在 code 段之前声明
+        // DataCount 段（否则验证器认为数据段数为 0）。
+        if self.gc && !self.string_data.is_empty() {
+            let mut dc = wasm_encoder::DataCountSection { count: self.string_data.len() as u32 };
+            module.section(&dc);
+        }
         module.section(&codes);
         if let Some(ds) = &data_section {
             module.section(ds);
@@ -1388,6 +1465,35 @@ impl CHIRCodeGen {
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::I32], vec![ValType::I32]);
         functions.function(ty_i32i32i32_i32);
         rt_type_indices.push(ty_i32i32i32_i32);
+        // ── G8: --gc String → wasm array i8 运行时助手（顺序须与 RT_NAMES 一致）──
+        // 仅启用 GC 时注册；默认路径完全不引入。
+        if self.gc_types.gc_string() {
+            let s: ValType = self.gc_types.string_val_ty();
+            let pair = ValType::I32;
+            let ty_i32_s = self.type_index(types);
+            types.ty().function(vec![ValType::I32], vec![s.clone()]);
+            functions.function(ty_i32_s);
+            rt_type_indices.push(ty_i32_s);
+            // concat: [s, s] -> s
+            let ty_ss_s = self.type_index(types);
+            types.ty().function(vec![s.clone(), s.clone()], vec![s.clone()]);
+            functions.function(ty_ss_s);
+            rt_type_indices.push(ty_ss_s);
+            // eq / compare / contains / starts / ends: [s, s] -> i32
+            let ty_ss_i32 = self.type_index(types);
+            types.ty().function(vec![s.clone(), s.clone()], vec![pair]);
+            for _ in 0..5 {
+                functions.function(ty_ss_i32);
+                rt_type_indices.push(ty_ss_i32);
+            }
+            // print / println: [s] -> ()
+            let ty_s_void = self.type_index(types);
+            types.ty().function(vec![s], vec![]);
+            for _ in 0..2 {
+                functions.function(ty_s_void);
+                rt_type_indices.push(ty_s_void);
+            }
+        }
         rt_type_indices
     }
 
@@ -1550,7 +1656,483 @@ impl CHIRCodeGen {
         codes.function(&Self::build_rt_f64_int_str(alloc_idx, i64_to_str_idx2));
         // ── w56d: HashMap keys()/values() 快照（顺序须与 RT_NAMES 一致）──
         codes.function(&Self::build_rt_hashmap_keys(alloc_idx));
+        // ── G8: --gc String → wasm array i8 运行时助手（顺序须与 RT_NAMES 一致）──
+        self.emit_gc_string_helpers(codes);
     }
+
+    /// G8：生成 `--gc` String（wasm array i8）运行时助手（9 个）。默认路径（gc 关）
+    /// 不发射任何函数，保证无 --gc 输出与基线逐字节一致。
+    fn emit_gc_string_helpers(&self, codes: &mut CodeSection) {
+        if !self.gc_types.gc_string() {
+            return;
+        }
+        let alloc_idx = self.func_indices[RT_ALLOC];
+        codes.function(&self.build_gc_linear_to_str());
+        codes.function(&self.build_gc_str_concat());
+        codes.function(&self.build_gc_str_eq());
+        codes.function(&self.build_gc_str_compare());
+        codes.function(&self.build_gc_str_affix(false)); // starts_with
+        codes.function(&self.build_gc_str_affix(true));  // ends_with
+        codes.function(&self.build_gc_str_contains());
+        codes.function(&self.build_gc_print_str(false, alloc_idx));
+        codes.function(&self.build_gc_print_str(true, alloc_idx));
+    }
+
+    fn gc_str_idx(&self) -> u32 {
+        self.gc_types.string_type_index.unwrap_or(u32::MAX)
+    }
+
+    /// (linear str) -> ref str：把线性 `[len][utf8]` 拷成 GC array i8。
+    fn build_gc_linear_to_str(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // params: 0=ptr(i32); locals: 1=len(i32), 2=i(i32), 3=arr(ref)
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, self.gc_types.string_val_ty()),
+        ]);
+        // len = load(ptr)
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(Self::mem(0, 2)));
+        f.instruction(&LocalSet(1));
+        // arr = array.new_default str(len)
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayNewDefault(str_idx));
+        f.instruction(&LocalSet(3));
+        // i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(2));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // arr[i] = load8u(ptr+4+i)
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Add);
+        f.instruction(&I32Load8U(Self::mem(0, 0)));
+        f.instruction(&ArraySet(str_idx));
+        // i++
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(2));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&End);
+        f
+    }
+
+    /// (a: ref, b: ref) -> ref：拼接。
+    fn build_gc_str_concat(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // params 0,1; locals 2=lenA,3=lenB,4=res
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, self.gc_types.string_val_ty()),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(3));
+        // res = new(lenA+lenB)
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Add);
+        f.instruction(&ArrayNewDefault(str_idx));
+        f.instruction(&LocalSet(4));
+        // copy a
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(2));
+        f.instruction(&ArrayCopy { array_type_index_dst: str_idx, array_type_index_src: str_idx });
+        // copy b
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayCopy { array_type_index_dst: str_idx, array_type_index_src: str_idx });
+        f.instruction(&LocalGet(4));
+        f.instruction(&End);
+        f
+    }
+
+    /// (a,b) -> i32：按字节比较，相等 1 否则 0。
+    fn build_gc_str_eq(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32), (1, ValType::I32)]);
+        // len = lenA; if lenA != lenB return 0
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Ne);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(3));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32Ne);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(1));
+        f.instruction(&End);
+        f
+    }
+
+    /// (a,b) -> i32：字典序比较，返回 -1/0/1。
+    fn build_gc_str_compare(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32), (1, ValType::I32)]);
+        // minLen = lenA
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(2));
+        // if lenB < minLen: minLen = lenB
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(2));
+        f.instruction(&End);
+        // i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(3));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // if a[i] < b[i] return -1
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(-1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // if a[i] > b[i] return 1
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32GtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // equal prefix: compare lengths
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(-1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&I32GtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&I32Const(0));
+        f.instruction(&End);
+        f
+    }
+
+    /// (a,b)->i32：starts_with / ends_with（affix_from_end 选后者）。
+    fn build_gc_str_affix(&self, affix_from_end: bool) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // params 0(a),1(b); locals 2=lb,3=off,4=i
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+        ]);
+        // lb = lenB
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(2));
+        // if lenA < lb return 0
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // off = affix_from_end ? lenA-lb : 0
+        if affix_from_end {
+            f.instruction(&LocalGet(0));
+            f.instruction(&ArrayLen);
+            f.instruction(&LocalGet(2));
+            f.instruction(&I32Sub);
+            f.instruction(&LocalSet(3));
+        } else {
+            f.instruction(&I32Const(0));
+            f.instruction(&LocalSet(3));
+        }
+        // i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(4));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // if a[off+i] != b[i] return 0
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Add);
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(4));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32Ne);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(4));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(1));
+        f.instruction(&End);
+        f
+    }
+
+    /// (a,b)->i32：contains（朴素 O(n*m)）。
+    fn build_gc_str_contains(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // params 0(a),1(b); locals 2=la,3=lb,4=start,5=j
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(3));
+        // if lb == 0 return 1
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // if la < lb return 0
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // start = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(4));
+        f.instruction(&Block(BlockType::Empty)); // outer break
+        f.instruction(&Loop(BlockType::Empty)); // scan loop
+        // if start > la-lb break
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Sub);
+        f.instruction(&I32GtU);
+        f.instruction(&BrIf(1));
+        // j = 0; match inner
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(5));
+        f.instruction(&Block(BlockType::Empty)); // inner break when mismatch
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32GeU);
+        f.instruction(&If(BlockType::Empty));
+        // full match → return 1
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // if a[start+j] != b[j] break inner
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Add);
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(5));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32Ne);
+        f.instruction(&BrIf(1)); // break inner block
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(5));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // start++
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(4));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(0));
+        f.instruction(&End);
+        f
+    }
+
+    /// (ref) -> ()：把 GC 串逐字节拷到线性 scratch 后 fd_write（stdout）。
+    fn build_gc_print_str(&self, newline: bool, alloc_idx: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // param 0 = ref; locals 1=len,2=ptr,3=i
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+        ]);
+        // len
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(1));
+        // ptr = __alloc(len+1)
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(2));
+        // i=0; copy loop
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(3));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // store8(ptr+i) = a[i]
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32Store8(Self::mem(0, 0)));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // newline byte
+        if newline {
+            f.instruction(&LocalGet(2));
+            f.instruction(&LocalGet(1));
+            f.instruction(&I32Add);
+            f.instruction(&I32Const(10));
+            f.instruction(&I32Store8(Self::mem(0, 0)));
+        }
+        // iovec.buf = ptr
+        f.instruction(&I32Const(IOVEC_OFFSET));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Store(Self::mem(0, 2)));
+        // iovec.len = len (+1 newline)
+        f.instruction(&I32Const(IOVEC_OFFSET));
+        f.instruction(&LocalGet(1));
+        if newline {
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Add);
+        }
+        f.instruction(&I32Store(Self::mem(4, 2)));
+        Self::emit_fd_write_call(1, &mut f);
+        f.instruction(&End);
+        f
+    }
+
+    /// 占位：返回 i32 0（gc 关闭时用于 GC 助手签名对齐）。
+    fn dummy_i32_ret_fn() -> wasm_encoder::Function { dummy_i32_ret() }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
 
@@ -7603,9 +8185,22 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::I32Const(*c as i32));
             }
             CHIRExprKind::String(s) => {
-                // 字符串字面量：返回数据段中的内存地址
-                let addr = self.string_addresses.get(s).copied().unwrap_or(0);
-                func.instruction(&Instruction::I32Const(addr as i32));
+                // G8：--gc 下 String 字面量 → 从数据段拷贝的 GC array i8
+                // （array.new_data 读数据段中 [len][utf8] 的 utf8 部分，offset=4）。
+                if matches!(expr.wasm_ty, ValType::Ref(_)) {
+                    let str_idx = self.gc_str_idx();
+                    let seg = self.string_seg_index.get(s).copied().unwrap_or(0);
+                    func.instruction(&Instruction::I32Const(4));
+                    func.instruction(&Instruction::I32Const(s.len() as i32));
+                    func.instruction(&Instruction::ArrayNewData {
+                        array_type_index: str_idx,
+                        array_data_index: seg,
+                    });
+                } else {
+                    // 字符串字面量：返回数据段中的内存地址
+                    let addr = self.string_addresses.get(s).copied().unwrap_or(0);
+                    func.instruction(&Instruction::I32Const(addr as i32));
+                }
             }
 
             CHIRExprKind::Local(idx) => {
@@ -8102,6 +8697,17 @@ impl CHIRCodeGen {
                 // 占位值打印出来（如 `println(risky(-1))`：risky 抛出后不打印）。
                 let exc_idx = self.static_global_indices.get("__exc_flag").map(|&(i, _)| i).unwrap_or(2);
                 if let Some(arg_expr) = arg {
+                    // G8：--gc 下 String 为 ref，直接经 GC 打印助手（先拷到线性
+                    // scratch 再 fd_write），不走线性标量 scratch 槽。
+                    if !matches!(&arg_expr.kind, CHIRExprKind::Nop)
+                        && matches!(arg_expr.wasm_ty, ValType::Ref(_))
+                    {
+                        self.emit_expr(arg_expr, func);
+                        let rt = if *newline { RT_GC_PRINTLN_STR } else { RT_GC_PRINT_STR };
+                        if let Some(&idx) = self.func_indices.get(rt) {
+                            func.instruction(&Instruction::Call(idx));
+                        }
+                    } else {
                     // 若参数是 Nop（如未实现的字符串插值），跳过输出（但仍输出换行）
                     let is_nop = matches!(&arg_expr.kind, CHIRExprKind::Nop);
                     if is_nop {
@@ -8189,6 +8795,7 @@ impl CHIRCodeGen {
                         // 参数不产生栈值（Unit）：仅求值其副作用，不输出。
                         self.emit_expr(arg_expr, func);
                     }
+                    } // end non-ref Print else
                 } else if *newline {
                     // 空 println：仅输出换行符
                     if let Some(&idx) = self.func_indices.get(RT_PRINTLN_EMPTY) {

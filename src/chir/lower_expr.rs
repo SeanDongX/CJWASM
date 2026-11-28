@@ -249,6 +249,21 @@ impl<'a> LoweringContext<'a> {
         self.gc_types.gc_wasm_ty(ty)
     }
 
+    /// G8：`--gc` 下 String 为 GC array i8 表示。
+    pub fn gc_string(&self) -> bool {
+        self.gc_types.gc_string()
+    }
+
+    /// G8：String 值的 wasm 类型（GC=可空 str array ref；否则线性 i32）。
+    pub fn str_val_ty(&self) -> ValType {
+        self.gc_types.string_val_ty()
+    }
+
+    /// G8：求一个运行期助手的函数索引，取不到时返回 None。
+    fn gc_helper_idx(&self, name: &str) -> Option<u32> {
+        self.func_indices.get(name).copied()
+    }
+
     /// w54d：本函数可见的闭包捕获（只取当前作用域内的真实局部变量）。
     ///
     /// 隐式类字段等名字虽然在 `type_ctx.locals` 中可见，但不在 `local_map`，
@@ -720,8 +735,9 @@ impl<'a> LoweringContext<'a> {
                 ValType::I32,
             )
         };
+        let svt = self.str_val_ty();
         let str_lit = |s: &str| {
-            CHIRExpr::new(CHIRExprKind::String(s.to_string()), crate::ast::Type::String, ValType::I32)
+            CHIRExpr::new(CHIRExprKind::String(s.to_string()), crate::ast::Type::String, svt)
         };
         // 嵌套 Option：内层仍是 Option 时递归按 Option 格式输出，
         // 使 `Some(Some(7))` 打印为 `Some(Some(7))` 而非把内层指针当整数。
@@ -774,8 +790,8 @@ impl<'a> LoweringContext<'a> {
     }
 
     // ── G5b：插值/打印的 ToString 归一（Option<Int64>、class、标量）──
-    fn str_lit_s(s: &str) -> CHIRExpr {
-        CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, ValType::I32)
+    fn str_lit_s(s: &str, wasm: ValType) -> CHIRExpr {
+        CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, wasm)
     }
 
     /// __str_concat(a, b) 调用；无助手时退化为 a（保底）。
@@ -783,7 +799,7 @@ impl<'a> LoweringContext<'a> {
         match self.func_indices.get("__str_concat").copied() {
             Some(idx) => CHIRExpr::new(
                 CHIRExprKind::Call { func_idx: idx, args: vec![a, b] },
-                Type::String, ValType::I32,
+                Type::String, self.str_val_ty(),
             ),
             None => a,
         }
@@ -791,22 +807,31 @@ impl<'a> LoweringContext<'a> {
 
     /// 标量/字符串 → String 表达式。
     fn lower_scalar_to_str(&self, inner: CHIRExpr) -> CHIRExpr {
+        let gc = self.gc_string();
         let i64_to_str = self.func_indices.get("__i64_to_str").copied();
         let f64_to_str = self.func_indices.get("__f64_to_str").copied();
         let bool_to_str = self.func_indices.get("__bool_to_str").copied();
+        // 线性助手返回 i32 串；--gc 下再包成 GC array（保留线性→GC 边界拷贝）。
+        let mk = |idx: u32, args: Vec<CHIRExpr>| -> CHIRExpr {
+            let lin = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: idx, args },
+                Type::String, ValType::I32,
+            );
+            if gc { self.gc_wrap_str(lin) } else { lin }
+        };
         match inner.wasm_ty {
             ValType::I64 => match i64_to_str {
-                Some(idx) => CHIRExpr::new(CHIRExprKind::Call { func_idx: idx, args: vec![inner] }, Type::String, ValType::I32),
+                Some(idx) => mk(idx, vec![inner]),
                 None => inner,
             },
             ValType::F64 => match f64_to_str {
-                Some(idx) => CHIRExpr::new(CHIRExprKind::Call { func_idx: idx, args: vec![inner] }, Type::String, ValType::I32),
+                Some(idx) => mk(idx, vec![inner]),
                 None => inner,
             },
             _ => {
                 if matches!(inner.ty, Type::Bool) {
                     match bool_to_str {
-                        Some(idx) => CHIRExpr::new(CHIRExprKind::Call { func_idx: idx, args: vec![inner] }, Type::String, ValType::I32),
+                        Some(idx) => mk(idx, vec![inner]),
                         None => inner,
                     }
                 } else if matches!(inner.ty, Type::String) {
@@ -818,7 +843,7 @@ impl<'a> LoweringContext<'a> {
                                 CHIRExprKind::Cast { expr: Box::new(inner), from_ty: ValType::I32, to_ty: ValType::I64 },
                                 Type::Int64, ValType::I64,
                             );
-                            CHIRExpr::new(CHIRExprKind::Call { func_idx: idx, args: vec![cast] }, Type::String, ValType::I32)
+                            mk(idx, vec![cast])
                         }
                         None => inner,
                     }
@@ -827,20 +852,87 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// G8：把线性 i32 串包成 GC array i8（`__gc_linear_to_str`）。
+    fn gc_wrap_str(&self, lin: CHIRExpr) -> CHIRExpr {
+        match self.func_indices.get("__gc_linear_to_str").copied() {
+            Some(idx) => CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: idx, args: vec![lin] },
+                Type::String, self.str_val_ty(),
+            ),
+            None => lin,
+        }
+    }
+
+    /// G8：`--gc` 下的字符串插值（字面量/标量/引用都转为 GC 串后 __gc_str_concat）。
+    fn lower_interpolate_gc(
+        &mut self,
+        parts: &[crate::ast::InterpolatePart],
+    ) -> Result<CHIRExpr, String> {
+        let concat_idx = self.func_indices.get("__gc_str_concat").copied();
+        let mut result: Option<CHIRExpr> = None;
+        for part in parts {
+            let part_expr = match part {
+                crate::ast::InterpolatePart::Literal(s) => CHIRExpr::new(
+                    CHIRExprKind::String(s.clone()),
+                    Type::String, self.str_val_ty(),
+                ),
+                crate::ast::InterpolatePart::Expr(e) => {
+                    let inner = self.lower_expr(e)?;
+                    if matches!(inner.ty, Type::String) {
+                        inner
+                    } else if matches!(inner.wasm_ty, ValType::Ref(_)) {
+                        // class/Option<类> 等 ref：经 toString/占位转 GC 串
+                        self.lower_to_str(inner)
+                    } else if matches!(inner.ty, Type::Unit | Type::Nothing) {
+                        // 保留副作用，结果打印 "()"
+                        let lit = CHIRExpr::new(
+                            CHIRExprKind::String("()".to_string()),
+                            Type::String, self.str_val_ty(),
+                        );
+                        CHIRExpr::new(
+                            CHIRExprKind::Block(CHIRBlock {
+                                stmts: vec![crate::chir::CHIRStmt::Expr(inner)],
+                                result: Some(Box::new(lit)),
+                            }),
+                            Type::String, self.str_val_ty(),
+                        )
+                    } else {
+                        let t = inner.ty.clone();
+                        self.lower_to_string(inner, &t)
+                    }
+                }
+            };
+            result = Some(match result {
+                None => part_expr,
+                Some(prev) => match concat_idx {
+                    Some(idx) => CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: idx, args: vec![prev, part_expr] },
+                        Type::String, self.str_val_ty(),
+                    ),
+                    None => part_expr,
+                },
+            });
+        }
+        Ok(result.unwrap_or_else(|| CHIRExpr::new(
+            CHIRExprKind::String(String::new()),
+            Type::String, self.str_val_ty(),
+        )))
+    }
+
     /// class/struct 实例 → String：若有 `toString` 方法则调用，否则返回稳定的
     /// 占位 `<Name>`（cjc 对无 ToString 的类插值是编译错误，故占位为可接受差异）。
     fn lower_class_to_str(&self, el: CHIRExpr, name: &str) -> CHIRExpr {
         let key1 = format!("{}.toString$1", name);
         let key2 = format!("{}.toString", name);
         if let Some(idx) = self.func_indices.get(&key1).or_else(|| self.func_indices.get(&key2)).copied() {
-            return CHIRExpr::new(CHIRExprKind::Call { func_idx: idx, args: vec![el] }, Type::String, ValType::I32);
+            return CHIRExpr::new(CHIRExprKind::Call { func_idx: idx, args: vec![el] }, Type::String, self.str_val_ty());
         }
-        Self::str_lit_s(&format!("<{}>", name))
+        Self::str_lit_s(&format!("<{}>", name), self.str_val_ty())
     }
 
     /// Option<T> → String（线性盒 `[tag][value]` 或 GC 可空 ref）。
     fn lower_option_to_str(&mut self, opt: CHIRExpr, inner_ty: Type) -> CHIRExpr {
-        let none_str = Self::str_lit_s("None");
+        let none_str = Self::str_lit_s("None", self.str_val_ty());
         if matches!(opt.wasm_ty, ValType::Ref(_)) {
             let opt_ty = opt.ty.clone();
             let opt_wasm = opt.wasm_ty;
@@ -865,8 +957,8 @@ impl<'a> LoweringContext<'a> {
             );
             let payload_str = self.lower_class_to_str(payload, &payload_name);
             let some_str = self.gen_str_concat(
-                Self::str_lit_s("Some("),
-                self.gen_str_concat(payload_str, Self::str_lit_s(")")),
+                Self::str_lit_s("Some(", self.str_val_ty()),
+                self.gen_str_concat(payload_str, Self::str_lit_s(")", self.str_val_ty())),
             );
             let if_expr = CHIRExpr::new(
                 CHIRExprKind::If {
@@ -874,14 +966,14 @@ impl<'a> LoweringContext<'a> {
                     then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(none_str)) },
                     else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(some_str)) }),
                 },
-                Type::String, ValType::I32,
+                Type::String, self.str_val_ty(),
             );
             return CHIRExpr::new(
                 CHIRExprKind::Block(CHIRBlock {
                     stmts: vec![crate::chir::CHIRStmt::Let { local_idx: local, value: opt }],
                     result: Some(Box::new(if_expr)),
                 }),
-                Type::String, ValType::I32,
+                Type::String, self.str_val_ty(),
             );
         }
         // 线性盒
@@ -903,8 +995,8 @@ impl<'a> LoweringContext<'a> {
             _ => self.lower_scalar_to_str(value),
         };
         let some_str = self.gen_str_concat(
-            Self::str_lit_s("Some("),
-            self.gen_str_concat(value_str, Self::str_lit_s(")")),
+            Self::str_lit_s("Some(", self.str_val_ty()),
+            self.gen_str_concat(value_str, Self::str_lit_s(")", self.str_val_ty())),
         );
         let if_expr = CHIRExpr::new(
             CHIRExprKind::If {
@@ -912,19 +1004,23 @@ impl<'a> LoweringContext<'a> {
                 then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(some_str)) },
                 else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(none_str)) }),
             },
-            Type::String, ValType::I32,
+            Type::String, self.str_val_ty(),
         );
         CHIRExpr::new(
             CHIRExprKind::Block(CHIRBlock {
                 stmts: vec![crate::chir::CHIRStmt::Let { local_idx: ptr, value: opt }],
                 result: Some(Box::new(if_expr)),
             }),
-            Type::String, ValType::I32,
+            Type::String, self.str_val_ty(),
         )
     }
 
     /// 任意可插值的值 → String。
     fn lower_to_str(&mut self, inner: CHIRExpr) -> CHIRExpr {
+        // G8：String 已是字符串，直接返回（--gc 下为 ref String，println 直接输出）。
+        if matches!(inner.ty, crate::ast::Type::String) {
+            return inner;
+        }
         // Option<T>（含类型注解解析出的 Struct("Option",[T])）
         if let Some(ity) = crate::chir::gc::option_inner(&inner.ty).cloned() {
             return self.lower_option_to_str(inner, ity);
@@ -1855,14 +1951,21 @@ impl<'a> LoweringContext<'a> {
                     && matches!(left_chir.ty, crate::ast::Type::String)
                     && matches!(right_chir.ty, crate::ast::Type::String)
                 {
-                    if let Some(eq_idx) = self.func_indices.get("__checked_str_eq").copied() {
+                    let gcstr = self.gc_string();
+                    let helper = if gcstr { "__gc_str_eq" } else { "__checked_str_eq" };
+                    if let Some(eq_idx) = self.func_indices.get(helper).copied() {
+                        let (l, r) = if gcstr {
+                            (left_chir, right_chir)
+                        } else {
+                            (
+                                self.insert_cast_if_needed(left_chir, ValType::I32),
+                                self.insert_cast_if_needed(right_chir, ValType::I32),
+                            )
+                        };
                         let eq = CHIRExpr::new(
                             CHIRExprKind::Call {
                                 func_idx: eq_idx,
-                                args: vec![
-                                    self.insert_cast_if_needed(left_chir, ValType::I32),
-                                    self.insert_cast_if_needed(right_chir, ValType::I32),
-                                ],
+                                args: vec![l, r],
                             },
                             crate::ast::Type::Bool,
                             ValType::I32,
@@ -1887,6 +1990,9 @@ impl<'a> LoweringContext<'a> {
                 // String * 整数：字符串重复重载 → 调用运行时 __str_repeat(str, n)
                 // （`"f" * 16` 这类写法在 std 用例中常见）
                 if matches!(op, crate::ast::BinOp::Mul) && matches!(ty, Type::String) {
+                    if self.gc_string() {
+                        return Err("String 重复 `*` 暂不支持 --gc".to_string());
+                    }
                     let (str_operand, count_operand) =
                         if matches!(left_chir.ty, Type::String) {
                             (left_chir, right_chir)
@@ -1918,14 +2024,16 @@ impl<'a> LoweringContext<'a> {
                     && matches!(left_chir.ty, Type::String)
                     && matches!(right_chir.ty, Type::String)
                 {
-                    return Ok(match self.func_indices.get("__str_concat").copied() {
+                    // G8：--gc 下走 GC 串拼接助手（ref,ref -> ref）；否则线性 __str_concat。
+                    let helper = if self.gc_string() { "__gc_str_concat" } else { "__str_concat" };
+                    return Ok(match self.func_indices.get(helper).copied() {
                         Some(idx) => CHIRExpr::new(
                             CHIRExprKind::Call {
                                 func_idx: idx,
                                 args: vec![left_chir, right_chir],
                             },
                             Type::String,
-                            ValType::I32,
+                            self.str_val_ty(),
                         ),
                         // 运行时助手不可用时退化为左操作数，保证编译不中断
                         None => left_chir,
@@ -3067,6 +3175,13 @@ impl<'a> LoweringContext<'a> {
                 // String.size → load i32 length at offset 0, then extend to i64
                 if matches!(obj_ty, crate::ast::Type::String) && field == "size" {
                     let obj_chir = self.lower_expr(object)?;
+                    // G8：--gc 下 String 是 GC array，size = array.len（→ i64）。
+                    if self.gc_string() {
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::ArrayLen(Box::new(obj_chir)),
+                            crate::ast::Type::Int64, ValType::I64,
+                        ));
+                    }
                     let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
                     let i32_load = CHIRExpr::new(
                         CHIRExprKind::FieldGet {
@@ -3199,7 +3314,7 @@ impl<'a> LoweringContext<'a> {
                                 func_idx,
                                 args: vec![str_chir, start_chir, end_chir],
                             },
-                            crate::ast::Type::String, ValType::I32,
+                            crate::ast::Type::String, self.str_val_ty(),
                         ));
                     }
                 }
@@ -3281,7 +3396,7 @@ impl<'a> LoweringContext<'a> {
                                     func_idx,
                                     args: vec![str_chir, start_chir, end_chir],
                                 },
-                                crate::ast::Type::String, ValType::I32,
+                                crate::ast::Type::String, self.str_val_ty(),
                             ));
                         }
                     }
@@ -5140,6 +5255,10 @@ impl<'a> LoweringContext<'a> {
             }
 
             Expr::Interpolate(parts) => {
+                // G8：--gc 下 String 是 GC array，插值走 GC 串拼接助手 + 标量 wrap。
+                if self.gc_string() {
+                    return self.lower_interpolate_gc(parts);
+                }
                 let concat_idx = self.func_indices.get("__str_concat").copied();
                 let i64_to_str = self.func_indices.get("__i64_to_str").copied();
                 let f64_to_str = self.func_indices.get("__f64_to_str").copied();
@@ -5149,7 +5268,7 @@ impl<'a> LoweringContext<'a> {
                 for part in parts {
                     let part_expr = match part {
                         crate::ast::InterpolatePart::Literal(s) => {
-                            CHIRExpr::new(CHIRExprKind::String(s.clone()), Type::String, ValType::I32)
+                            CHIRExpr::new(CHIRExprKind::String(s.clone()), Type::String, self.str_val_ty())
                         }
                         crate::ast::InterpolatePart::Expr(e) => {
                             let inner = self.lower_expr(e)?;
@@ -5194,7 +5313,7 @@ impl<'a> LoweringContext<'a> {
                                         if let Some(idx) = i64_to_str {
                                             CHIRExpr::new(
                                                 CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                                                Type::String, ValType::I32,
+                                                Type::String, self.str_val_ty(),
                                             )
                                         } else { inner }
                                     }
@@ -5202,7 +5321,7 @@ impl<'a> LoweringContext<'a> {
                                         if let Some(idx) = f64_to_str {
                                             CHIRExpr::new(
                                                 CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                                                Type::String, ValType::I32,
+                                                Type::String, self.str_val_ty(),
                                             )
                                         } else { inner }
                                     }
@@ -5211,7 +5330,7 @@ impl<'a> LoweringContext<'a> {
                                             if let Some(idx) = bool_to_str {
                                                 CHIRExpr::new(
                                                     CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                                                    Type::String, ValType::I32,
+                                                    Type::String, self.str_val_ty(),
                                                 )
                                             } else { inner }
                                         } else if matches!(inner.ty, Type::String) {
@@ -5220,7 +5339,7 @@ impl<'a> LoweringContext<'a> {
                                             let cast = self.insert_cast_if_needed(inner, ValType::I64);
                                             CHIRExpr::new(
                                                 CHIRExprKind::Call { func_idx: idx, args: vec![cast] },
-                                                Type::String, ValType::I32,
+                                                Type::String, self.str_val_ty(),
                                             )
                                         } else {
                                             inner
@@ -5237,7 +5356,7 @@ impl<'a> LoweringContext<'a> {
                             if let Some(idx) = concat_idx {
                                 CHIRExpr::new(
                                     CHIRExprKind::Call { func_idx: idx, args: vec![prev, part_expr] },
-                                    Type::String, ValType::I32,
+                                    Type::String, self.str_val_ty(),
                                 )
                             } else {
                                 part_expr
@@ -5245,7 +5364,7 @@ impl<'a> LoweringContext<'a> {
                         }
                     });
                 }
-                return Ok(result.unwrap_or_else(|| CHIRExpr::new(CHIRExprKind::String(String::new()), Type::String, ValType::I32)));
+                return Ok(result.unwrap_or_else(|| CHIRExpr::new(CHIRExprKind::String(String::new()), Type::String, self.str_val_ty())));
             }
 
             // w56b：`expr is Type` —— 类/接口运行期判型（type id 比对）
@@ -5711,7 +5830,7 @@ impl<'a> LoweringContext<'a> {
                             let inner = self.insert_cast_if_needed(inner, ValType::I64);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![inner] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             )));
                         }
                     }
@@ -5748,7 +5867,7 @@ impl<'a> LoweringContext<'a> {
                         if let Some(&func_idx) = self.func_indices.get("__i64_to_str") {
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![inner] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             )));
                         }
                     }
@@ -5763,7 +5882,7 @@ impl<'a> LoweringContext<'a> {
                     if let Some(&func_idx) = self.func_indices.get("__rune_to_str") {
                         return Ok(Some(CHIRExpr::new(
                             CHIRExprKind::Call { func_idx, args: vec![inner] },
-                            Type::String, ValType::I32,
+                            Type::String, self.str_val_ty(),
                         )));
                     }
                 }
@@ -5776,7 +5895,7 @@ impl<'a> LoweringContext<'a> {
                             let inner = self.insert_cast_if_needed(inner, ValType::F64);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![inner] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             )));
                         }
                     }
@@ -5794,7 +5913,7 @@ impl<'a> LoweringContext<'a> {
                         if let Some(&func_idx) = self.func_indices.get("__f64_to_str") {
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![inner] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             )));
                         }
                     }
@@ -5807,12 +5926,54 @@ impl<'a> LoweringContext<'a> {
                     if let Some(&func_idx) = self.func_indices.get("__bool_to_str") {
                         return Ok(Some(CHIRExpr::new(
                             CHIRExprKind::Call { func_idx, args: vec![inner] },
-                            Type::String, ValType::I32,
+                            Type::String, self.str_val_ty(),
                         )));
                     }
                 }
             }
             Type::String => {
+                // G8：--gc 下 String 是 wasm array i8，只有核心子集方法可用；
+                // 其余方法显式报错「暂不支持 --gc」，避免静默产生错误数据。
+                if self.gc_string() {
+                    match method {
+                        // String.toString() 恒等
+                        "toString" => return Ok(Some(self.lower_expr(object)?)),
+                        "isEmpty" => {
+                            let obj = self.lower_expr(object)?;
+                            let len = CHIRExpr::new(
+                                CHIRExprKind::ArrayLen(Box::new(obj)),
+                                Type::Int64, ValType::I64,
+                            );
+                            let zero = CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64);
+                            return Ok(Some(CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::Eq,
+                                    left: Box::new(len),
+                                    right: Box::new(zero),
+                                },
+                                Type::Bool, ValType::I32,
+                            )));
+                        }
+                        "contains" | "startsWith" | "endsWith" if args.len() == 1 => {
+                            let helper = match method {
+                                "contains" => "__gc_str_contains",
+                                "startsWith" => "__gc_str_starts_with",
+                                _ => "__gc_str_ends_with",
+                            };
+                            if let Some(idx) = self.gc_helper_idx(helper) {
+                                let obj = self.lower_expr(object)?;
+                                let arg = self.lower_expr(&args[0])?;
+                                return Ok(Some(CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx: idx, args: vec![obj, arg] },
+                                    Type::Bool, ValType::I32,
+                                )));
+                            }
+                        }
+                        _ => {
+                            return Err(format!("String.{} 暂不支持 --gc", method));
+                        }
+                    }
+                }
                 match method {
                     "toInt64" => {
                         let inner = self.lower_expr(object)?;
@@ -5874,7 +6035,7 @@ impl<'a> LoweringContext<'a> {
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             )));
                         }
                     }
@@ -5968,7 +6129,7 @@ impl<'a> LoweringContext<'a> {
                             let new = self.insert_cast_if_needed(new, ValType::I32);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj, old, new] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             )));
                         }
                     }
@@ -5982,7 +6143,7 @@ impl<'a> LoweringContext<'a> {
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             let trimmed = CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx: trim_idx, args: vec![obj] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             );
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::BuiltinStringIsEmpty { val: Box::new(trimmed) },
@@ -6009,7 +6170,7 @@ impl<'a> LoweringContext<'a> {
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             )));
                         }
                     }
@@ -6019,7 +6180,7 @@ impl<'a> LoweringContext<'a> {
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             )));
                         }
                     }
@@ -6029,7 +6190,7 @@ impl<'a> LoweringContext<'a> {
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             )));
                         }
                     }
@@ -7382,7 +7543,7 @@ impl<'a> LoweringContext<'a> {
                 let pad = self.insert_cast_if_needed(pad, ValType::I32);
                 return Ok(Some(CHIRExpr::new(
                     CHIRExprKind::Call { func_idx, args: vec![obj, n, pad] },
-                    Type::String, ValType::I32,
+                    Type::String, self.str_val_ty(),
                 )));
             }
         }
@@ -7395,7 +7556,7 @@ impl<'a> LoweringContext<'a> {
         use crate::ast::Type;
         let tmp = self.alloc_local_typed("__ordering_tmp".into(), ValType::I32);
         let tmp_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), Type::Int32, ValType::I32);
-        let lit = |s: &str| CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, ValType::I32);
+        let lit = |s: &str| CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, self.str_val_ty());
         let eq = |c: i64| {
             CHIRExpr::new(
                 CHIRExprKind::Binary {
@@ -7416,7 +7577,7 @@ impl<'a> LoweringContext<'a> {
                 then_block: mk_block(lit("Ordering.EQ")),
                 else_block: Some(mk_block(lit("Ordering.GT"))),
             },
-            Type::String, ValType::I32,
+            Type::String, self.str_val_ty(),
         );
         let outer_if = CHIRExpr::new(
             CHIRExprKind::If {
@@ -7424,7 +7585,7 @@ impl<'a> LoweringContext<'a> {
                 then_block: mk_block(lit("Ordering.LT")),
                 else_block: Some(mk_block(inner_if)),
             },
-            Type::String, ValType::I32,
+            Type::String, self.str_val_ty(),
         );
         let value = self.insert_cast_if_needed(val, ValType::I32);
         CHIRExpr::new(
@@ -7432,7 +7593,7 @@ impl<'a> LoweringContext<'a> {
                 stmts: vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value }],
                 result: Some(Box::new(outer_if)),
             }),
-            Type::String, ValType::I32,
+            Type::String, self.str_val_ty(),
         )
     }
 
@@ -7440,6 +7601,25 @@ impl<'a> LoweringContext<'a> {
     /// 覆盖 Int/UInt、Float、Bool、Rune（按字符）、String、Array（"[a, b]"）、Ordering。
     fn lower_to_string(&mut self, val: CHIRExpr, ty: &crate::ast::Type) -> CHIRExpr {
         use crate::ast::Type;
+        // G8：--gc 下先把标量转成线性串再包成 GC array；String 恒等。
+        if self.gc_string() {
+            if matches!(ty, Type::String) {
+                return val;
+            }
+            if matches!(ty, Type::Rune) {
+                let inner = self.insert_cast_if_needed(val, ValType::I32);
+                if let Some(idx) = self.func_indices.get("__rune_to_str").copied() {
+                    let lin = CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
+                        Type::String, ValType::I32,
+                    );
+                    return self.gc_wrap_str(lin);
+                }
+                return inner;
+            }
+            // Int64/Bool/Float64 等标量：lower_scalar_to_str 在 gc 下自带 wrap。
+            return self.lower_scalar_to_str(val);
+        }
         match ty {
             Type::String => val,
             Type::Bool => {
@@ -7447,7 +7627,7 @@ impl<'a> LoweringContext<'a> {
                 if let Some(&idx) = self.func_indices.get("__bool_to_str") {
                     return CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     );
                 }
                 inner
@@ -7457,7 +7637,7 @@ impl<'a> LoweringContext<'a> {
                 if let Some(&idx) = self.func_indices.get("__rune_to_str") {
                     return CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     );
                 }
                 inner
@@ -7472,7 +7652,7 @@ impl<'a> LoweringContext<'a> {
                 if let Some(&idx) = self.func_indices.get("__f64_to_str") {
                     return CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     );
                 }
                 inner
@@ -7485,7 +7665,7 @@ impl<'a> LoweringContext<'a> {
                 if let Some(&idx) = self.func_indices.get("__f64_to_str") {
                     return CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![as_f64] },
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     );
                 }
                 val
@@ -7495,7 +7675,7 @@ impl<'a> LoweringContext<'a> {
                 if let Some(&idx) = self.func_indices.get("__i64_to_str") {
                     return CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     );
                 }
                 inner
@@ -7523,7 +7703,10 @@ impl<'a> LoweringContext<'a> {
         };
         let i32_get = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int32, ValType::I32);
         let i64_get = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int64, ValType::I64);
-        let str_get = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::String, ValType::I32);
+        let str_get = {
+            let svt = self.str_val_ty();
+            move |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::String, svt)
+        };
 
         // len = (i64)(*(i32*)arr) —— 数组头 offset 0 存元素个数
         let len_expr = CHIRExpr::new(
@@ -7553,7 +7736,7 @@ impl<'a> LoweringContext<'a> {
             },
             crate::chir::CHIRStmt::Let {
                 local_idx: res_local,
-                value: CHIRExpr::new(CHIRExprKind::String("[".to_string()), Type::String, ValType::I32),
+                value: CHIRExpr::new(CHIRExprKind::String("[".to_string()), Type::String, self.str_val_ty()),
             },
         ];
         // cond: idx < len
@@ -7565,10 +7748,11 @@ impl<'a> LoweringContext<'a> {
             },
             Type::Bool, ValType::I32,
         );
+        let conv_ty = self.str_val_ty();
         let concat = |a: CHIRExpr, b: CHIRExpr| {
             CHIRExpr::new(
                 CHIRExprKind::Call { func_idx: concat_idx, args: vec![a, b] },
-                Type::String, ValType::I32,
+                Type::String, conv_ty,
             )
         };
         // if (idx > 0) { res = res + ", " }
@@ -7576,7 +7760,7 @@ impl<'a> LoweringContext<'a> {
             target: crate::chir::CHIRLValue::Local(res_local),
             value: concat(
                 str_get(res_local),
-                CHIRExpr::new(CHIRExprKind::String(", ".to_string()), Type::String, ValType::I32),
+                CHIRExpr::new(CHIRExprKind::String(", ".to_string()), Type::String, self.str_val_ty()),
             ),
         };
         let sep_if = CHIRExpr::new(
@@ -7633,7 +7817,7 @@ impl<'a> LoweringContext<'a> {
             target: crate::chir::CHIRLValue::Local(res_local),
             value: concat(
                 str_get(res_local),
-                CHIRExpr::new(CHIRExprKind::String("]".to_string()), Type::String, ValType::I32),
+                CHIRExpr::new(CHIRExprKind::String("]".to_string()), Type::String, self.str_val_ty()),
             ),
         };
         let mut stmts = init_stmts;
@@ -7644,7 +7828,7 @@ impl<'a> LoweringContext<'a> {
                 stmts,
                 result: Some(Box::new(str_get(res_local))),
             }),
-            Type::String, ValType::I32,
+            Type::String, self.str_val_ty(),
         )
     }
 

@@ -65,7 +65,10 @@ pub struct GcTypeMap {
     pub structs: HashMap<String, GcStructLayout>,
     /// G4：元素类名 → `Array<类>` 的 wasm array 类型。
     pub arrays: HashMap<String, GcArrayLayout>,
-    /// 全部 GC 子类型数量（struct + array），用于类型段 rec group 计数。
+    /// G8：String 的 GC array 类型索引 `(array (mut i8))`。`--gc` 下 String 值
+    /// 表示为 `(ref null $Str)`；None 表示回退线性（未启用 GC）。
+    pub string_type_index: Option<u32>,
+    /// 全部 GC 子类型数量（struct + array + string），用于类型段 rec group 计数。
     pub gc_type_count: u32,
 }
 
@@ -314,6 +317,7 @@ impl GcTypeMap {
             enabled,
             structs: HashMap::new(),
             arrays: HashMap::new(),
+            string_type_index: None,
             gc_type_count: 0,
         };
         if !enabled {
@@ -540,6 +544,9 @@ impl GcTypeMap {
                 next_index += 1;
             }
         }
+        // G8：String 的 GC array 类型排在全部 struct/array 之后。
+        map.string_type_index = Some(next_index);
+        next_index += 1;
         map.gc_type_count = next_index - GC_TYPE_BASE;
         let _ = struct_count;
         map
@@ -612,6 +619,11 @@ impl GcTypeMap {
         }
         self.structs = structs;
         self.arrays = arrays;
+        // G8：String array 排在全部 struct/array 之后重新紧凑分配。
+        if self.string_type_index.is_some() {
+            self.string_type_index = Some(next);
+            next += 1;
+        }
         self.gc_type_count = next - GC_TYPE_BASE;
     }
 
@@ -671,6 +683,14 @@ impl GcTypeMap {
     pub fn gc_wasm_ty(&self, ty: &Type) -> ValType {
         match ty {
             Type::Unit | Type::Nothing => ValType::I32,
+            // G8：String → `(ref null $Str)`（str 为 `(array (mut i8))`）。
+            Type::String => match self.string_type_index {
+                Some(idx) => ValType::Ref(RefType {
+                    nullable: true,
+                    heap_type: HeapType::Concrete(idx),
+                }),
+                None => ty.to_wasm(),
+            },
             Type::Option(_) => match self.option_heap_index(ty) {
                 Some(idx) => ValType::Ref(RefType {
                     nullable: true,
@@ -720,6 +740,22 @@ impl GcTypeMap {
 
     pub fn layout(&self, name: &str) -> Option<&GcStructLayout> {
         self.structs.get(name)
+    }
+
+    /// G8：`--gc` 下 String 是否为 GC array 表示。
+    pub fn gc_string(&self) -> bool {
+        self.string_type_index.is_some()
+    }
+
+    /// G8：String 值的 wasm 类型（GC=可空 str array ref，否则线性 i32）。
+    pub fn string_val_ty(&self) -> ValType {
+        match self.string_type_index {
+            Some(idx) => ValType::Ref(RefType {
+                nullable: true,
+                heap_type: HeapType::Concrete(idx),
+            }),
+            None => ValType::I32,
+        }
     }
 
     /// 按字节偏移反查字段下标。

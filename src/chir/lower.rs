@@ -962,6 +962,17 @@ fn lower_program_with(
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
     }
+    // G8: --gc String 助手（仅在启用 GC 时追加，索引与 codegen 一致）。
+    if gc_types.gc_string() {
+        let gc_base = rt_base + rt_names.len() as u32;
+        for (k, name) in [
+            "__gc_linear_to_str", "__gc_str_concat", "__gc_str_eq", "__gc_str_compare",
+            "__gc_str_contains", "__gc_str_starts_with", "__gc_str_ends_with",
+            "__gc_print_str", "__gc_println_str",
+        ].iter().enumerate() {
+            func_indices.insert(name.to_string(), gc_base + k as u32);
+        }
+    }
 
     // 构建结构体字段偏移表
     let mut struct_field_offsets = HashMap::new();
