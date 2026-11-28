@@ -796,13 +796,6 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         class_field_offsets.insert(struct_def.name.clone(), offsets);
         class_field_info.insert(struct_def.name.clone(), info);
     }
-    // 预计算 has_vtable：有继承关系的类需要 vtable
-    let mut has_children: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for cd in &program.classes {
-        if let Some(ref parent) = cd.extends {
-            has_children.insert(parent.clone());
-        }
-    }
     // 构建每个类的完整字段布局（父类字段在前，子类字段在后）
     // 先构建类定义映射
     let class_defs: HashMap<String, &crate::ast::ClassDef> = program.classes.iter()
@@ -812,7 +805,6 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     fn build_class_fields(
         class_name: &str,
         class_defs: &HashMap<String, &crate::ast::ClassDef>,
-        has_children: &std::collections::HashSet<String>,
         cache: &mut HashMap<String, (HashMap<String, u32>, HashMap<String, (u32, Type)>)>,
     ) {
         if cache.contains_key(class_name) { return; }
@@ -822,14 +814,16 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         };
         // w58a：Exception 基类强制带 RTTI 头（type id @0，message 字段随之后移），
         // 使裸 `Exception(...)` 抛出的对象也能参与运行期类型匹配。
-        let needs_vtable = cd.extends.is_some() || has_children.contains(class_name)
-            || class_name == "Exception";
+        // w66b：所有类实例统一在对象头 offset 0 存放运行期类型 id。运行时判型
+        // （接口/类类型模式、is/as、虚派发）依赖该头；若部分类无头，其 obj+0 读到
+        // 首字段值，可能与真实类 id 碰撞，导致 `case p: I` 对非实现类误判。
+        let needs_vtable = true;
         let mut offsets = HashMap::new();
         let mut info = HashMap::new();
         let mut offset = if needs_vtable { 4u32 } else { 0u32 };
         // 先添加父类字段
         if let Some(ref parent) = cd.extends {
-            build_class_fields(parent, class_defs, has_children, cache);
+            build_class_fields(parent, class_defs, cache);
             if let Some((p_offsets, p_info)) = cache.get(parent) {
                 for (name, &off) in p_offsets {
                     offsets.insert(name.clone(), off);
@@ -855,7 +849,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     }
     let mut field_cache: HashMap<String, (HashMap<String, u32>, HashMap<String, (u32, Type)>)> = HashMap::new();
     for cd in &program.classes {
-        build_class_fields(&cd.name, &class_defs, &has_children, &mut field_cache);
+        build_class_fields(&cd.name, &class_defs, &mut field_cache);
     }
     for (name, (offsets, info)) in field_cache {
         class_field_offsets.insert(name.clone(), offsets);
@@ -1027,7 +1021,10 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let mut class_dispatch = ClassDispatchInfo::default();
     for (i, c) in program.classes.iter().enumerate() {
         class_dispatch.all_classes.push(c.name.clone());
-        class_dispatch.type_ids.insert(c.name.clone(), i as u32);
+        // w66b：type id 从 1 起（0 作为「无 RTTI 头」哨兵）。无头的类实例（如仅作为
+        // 普通数据、未实现任何接口且无子类）obj+0 读到 0 时不会与任何真实类 id
+        // 碰撞，避免 `case p: I` 对非实现类误判（接口模式 D2）。
+        class_dispatch.type_ids.insert(c.name.clone(), (i + 1) as u32);
         let mut ss: Vec<String> = Vec::new();
         if let Some(p) = &c.extends {
             ss.push(p.clone());

@@ -373,22 +373,15 @@ impl CHIRCodeGen {
             self.class_object_sizes.insert(sd.name.clone(), offset.max(8));
             self.class_field_offsets.insert(sd.name.clone(), fields);
         }
-        // 预计算哪些类需要 vtable（有继承关系）
-        let mut has_children: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // w66b：所有类实例统一带 RTTI 头（与 lowering 端一致）。运行时判型/虚派发
+        // 依赖对象头 type id，全局统一可避免无头类的首字段值与真实 id 碰撞。
         for cd in &program.classes {
-            if let Some(ref parent) = cd.extends {
-                has_children.insert(parent.clone());
-            }
-        }
-        for cd in &program.classes {
-            // w58a：Exception 基类强制带 RTTI 头（与 lower 端一致）。
-            let needs_vtable = cd.extends.is_some() || has_children.contains(&cd.name)
-                || cd.name == "Exception";
-            self.class_has_vtable.insert(cd.name.clone(), needs_vtable);
+            self.class_has_vtable.insert(cd.name.clone(), true);
         }
         // w56b：类型 id = program.classes 中的下标（与 lowering 端一致）
+        // w66b：id 从 1 起（0 作为「无 RTTI 头」哨兵，与 lowering 端一致）。
         for (id, cd) in program.classes.iter().enumerate() {
-            self.class_type_ids.insert(cd.name.clone(), id as u32);
+            self.class_type_ids.insert(cd.name.clone(), (id + 1) as u32);
         }
         // 类字段偏移（父类字段在前）
         let class_extends: HashMap<String, Option<String>> = program.classes.iter()
@@ -2766,9 +2759,19 @@ impl CHIRCodeGen {
         // 局部 2 = 异常对象临时指针
         let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32)]);
         self.emit_arr_bounds_check_raise(&mut f, 2, Some(ty));
+        // w66b：数据基址——视图头（len 最高位=1）的 +4 是指针，否则 +4 是内联数据。
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+        f.instruction(&I32Const(i32::MIN));
+        f.instruction(&I32And);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
+        f.instruction(&Else);
         f.instruction(&LocalGet(0));
         f.instruction(&I32Const(4));
         f.instruction(&I32Add);
+        f.instruction(&End);
         f.instruction(&LocalGet(1));
         f.instruction(&I32Const(size));
         f.instruction(&I32Mul);
@@ -2789,9 +2792,19 @@ impl CHIRCodeGen {
         // 参数 0,1,2；局部 3 = 异常对象临时指针
         let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32)]);
         self.emit_arr_bounds_check_raise(&mut f, 3, None);
+        // w66b：数据基址（普通数组 +4；视图 +4 存共享数据指针）。
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+        f.instruction(&I32Const(i32::MIN));
+        f.instruction(&I32And);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
+        f.instruction(&Else);
         f.instruction(&LocalGet(0));
         f.instruction(&I32Const(4));
         f.instruction(&I32Add);
+        f.instruction(&End);
         f.instruction(&LocalGet(1));
         f.instruction(&I32Const(size));
         f.instruction(&I32Mul);
@@ -2813,6 +2826,9 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(1)); // index
         f.instruction(&LocalGet(0)); // ptr
         f.instruction(&I32Load(MemArg { offset: 0, align: 2, memory_index: 0 })); // len
+        // w66b：屏蔽视图头最高位（视图 len 存储为 len|0x80000000）。
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
         f.instruction(&I32GeU); // index >=u len
         f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
         self.emit_raise_exc(f, exc_local, "", "IndexOutOfBoundsException", ret, true);
@@ -9341,14 +9357,31 @@ impl CHIRCodeGen {
                         }
                     }
                 }
+                let arr_save = self.expr_scratch_enter();
+                func.instruction(&Instruction::I32Const(arr_save));
                 self.emit_expr(array, func);
                 if !self.expr_produces_wasm_value_ctx(array) {
                     emit_zero(ValType::I32, func);
                 } else if array.wasm_ty == ValType::I64 {
                     func.instruction(&Instruction::I32WrapI64);
                 }
+                func.instruction(&Instruction::I32Store(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                // w66b：数据基址（普通数组 +4；视图 +4 存共享数据指针）。
+                func.instruction(&Instruction::I32Const(arr_save));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::I32Const(i32::MIN));
+                func.instruction(&Instruction::I32And);
+                func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                func.instruction(&Instruction::I32Const(arr_save));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::Else);
+                func.instruction(&Instruction::I32Const(arr_save));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
                 func.instruction(&Instruction::I32Const(4));
                 func.instruction(&Instruction::I32Add);
+                func.instruction(&Instruction::End);
                 self.emit_expr(index, func);
                 if !self.expr_produces_wasm_value_ctx(index) {
                     emit_zero(ValType::I32, func);
@@ -9360,6 +9393,7 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::I32Mul);
                 func.instruction(&Instruction::I32Add);
                 emit_load(expr.wasm_ty, func);
+                self.expr_scratch_exit();
             }
 
             CHIRExprKind::TupleNew { elements } => {
@@ -9806,12 +9840,29 @@ impl CHIRCodeGen {
                         }
                     }
                 }
+                let arr_save = self.expr_scratch_enter();
+                func.instruction(&Instruction::I32Const(arr_save));
                 self.emit_expr(array, func);
                 if array.wasm_ty == ValType::I64 {
                     func.instruction(&Instruction::I32WrapI64);
                 }
+                func.instruction(&Instruction::I32Store(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                // w66b：数据基址（普通数组 +4；视图 +4 存共享数据指针）。
+                func.instruction(&Instruction::I32Const(arr_save));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::I32Const(i32::MIN));
+                func.instruction(&Instruction::I32And);
+                func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                func.instruction(&Instruction::I32Const(arr_save));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::Else);
+                func.instruction(&Instruction::I32Const(arr_save));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
                 func.instruction(&Instruction::I32Const(4));
                 func.instruction(&Instruction::I32Add);
+                func.instruction(&Instruction::End);
                 self.emit_expr(index, func);
                 if index.wasm_ty == ValType::I64 {
                     func.instruction(&Instruction::I32WrapI64);
@@ -9825,6 +9876,7 @@ impl CHIRCodeGen {
                     emit_zero(value.wasm_ty, func);
                 }
                 emit_store(value.wasm_ty, func);
+                self.expr_scratch_exit();
                 // ArraySet is Unit — no value produced
             }
 
@@ -10071,14 +10123,31 @@ impl CHIRCodeGen {
                 }
             }
             CHIRLValue::Index { array, index } => {
+                // w66b：视图切片写入需按 len 最高位选择数据基址（+4 内联 / +4 指针）。
+                let lv_arr_save = self.expr_scratch_enter();
+                func.instruction(&Instruction::I32Const(lv_arr_save));
                 self.emit_expr(array, func);
                 if !self.expr_produces_wasm_value_ctx(array) {
                     emit_zero(ValType::I32, func);
                 } else if array.wasm_ty == ValType::I64 {
                     func.instruction(&Instruction::I32WrapI64);
                 }
+                func.instruction(&Instruction::I32Store(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::I32Const(lv_arr_save));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::I32Const(i32::MIN));
+                func.instruction(&Instruction::I32And);
+                func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                func.instruction(&Instruction::I32Const(lv_arr_save));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::Else);
+                func.instruction(&Instruction::I32Const(lv_arr_save));
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
                 func.instruction(&Instruction::I32Const(4));
                 func.instruction(&Instruction::I32Add);
+                func.instruction(&Instruction::End);
                 self.emit_expr(index, func);
                 if !self.expr_produces_wasm_value_ctx(index) {
                     emit_zero(ValType::I32, func);
@@ -10094,6 +10163,7 @@ impl CHIRCodeGen {
                     emit_zero(value.wasm_ty, func);
                 }
                 emit_store(value.wasm_ty, func);
+                self.expr_scratch_exit();
             }
             CHIRLValue::Slice { array, start, end } => {
                 // 切片赋值：值为数组/Slice 时按元素拷贝；标量时仅求值（填充语义暂略）
@@ -11055,46 +11125,52 @@ impl CHIRCodeGen {
 
     /// __arr_slice(arr: i32, start: i64, len: i64, elem_size: i32) -> i32
     ///
-    /// 返回新数组：从 start 起拷贝 len 个元素（cjc 的 slice(start, length) 语义；
-    /// 越界由调用方/检查模式负责，此处按给定范围拷贝）。
+    /// w66b：返回**视图**——共享 arr 的数据区（cjc 切片语义：`a[1..3]` 与
+    /// `a.slice(s,n)` 的写回作用于原数组）。视图头 8 字节：
+    /// `[0]=len | 0x80000000`（高位标记为视图），`[4]=数据基址`（= arr 的数据区
+    /// 起始 + start*elem_size）。普通数组头仍是 `[len>=0][data@4..]`；数据访问
+    /// 助手按 len 最高位区分两种布局。深拷贝由 `Array.clone` 独立完成。
     fn build_rt_arr_slice(&self) -> wasm_encoder::Function {
         use wasm_encoder::Instruction::*;
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let alloc_idx = self.func_indices[RT_ALLOC];
-        // 参数 0..3；局部 4=dst
-        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32)]);
-        // dst = alloc(4 + len * elem_size)
-        f.instruction(&I32Const(4));
-        f.instruction(&LocalGet(2));
-        f.instruction(&I32WrapI64);
-        f.instruction(&LocalGet(3));
-        f.instruction(&I32Mul);
-        f.instruction(&I32Add);
-        f.instruction(&Call(alloc_idx));
-        f.instruction(&LocalSet(4));
-        // 写长度
-        f.instruction(&LocalGet(4));
-        f.instruction(&LocalGet(2));
-        f.instruction(&I32WrapI64);
-        f.instruction(&I32Store(mem(0, 2)));
-        // memory.copy(dst+4, arr+4+start*elem_size, len*elem_size)
-        f.instruction(&LocalGet(4));
-        f.instruction(&I32Const(4));
-        f.instruction(&I32Add);
+        // 参数 0..3；局部 4=base, 5=hdr
+        let mut f = wasm_encoder::Function::new(vec![(2, ValType::I32)]);
+        // base = (arr.len & MIN != 0) ? load(arr+4) : arr+4
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MIN));
+        f.instruction(&I32And);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&Else);
         f.instruction(&LocalGet(0));
         f.instruction(&I32Const(4));
         f.instruction(&I32Add);
+        f.instruction(&End);
+        f.instruction(&LocalSet(4));
+        // hdr = alloc(8)
+        f.instruction(&I32Const(8));
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(5));
+        // store len|MIN at hdr+0
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32WrapI64);
+        f.instruction(&I32Const(i32::MIN));
+        f.instruction(&I32Or);
+        f.instruction(&I32Store(mem(0, 2)));
+        // store base + start*elem_size at hdr+4
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(4));
         f.instruction(&LocalGet(1));
         f.instruction(&I32WrapI64);
         f.instruction(&LocalGet(3));
         f.instruction(&I32Mul);
         f.instruction(&I32Add);
-        f.instruction(&LocalGet(2));
-        f.instruction(&I32WrapI64);
-        f.instruction(&LocalGet(3));
-        f.instruction(&I32Mul);
-        f.instruction(&MemoryCopy { src_mem: 0, dst_mem: 0 });
-        f.instruction(&LocalGet(4));
+        f.instruction(&I32Store(mem(4, 2)));
+        f.instruction(&LocalGet(5));
         f.instruction(&End);
         f
     }

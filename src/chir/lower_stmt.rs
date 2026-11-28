@@ -24,13 +24,13 @@ impl<'a> LoweringContext<'a> {
                     };
                     value_chir = self.insert_cast_if_needed(value_chir, decl_wasm);
                     decl_wasm
-                } else if let Pattern::Binding(name) = pattern {
-                    self.type_ctx.locals.get(name.as_str())
-                        .map(|t| match t {
-                            crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                            t => t.to_wasm(),
-                        })
-                        .unwrap_or(value_chir.wasm_ty)
+                } else if let Pattern::Binding(_name) = pattern {
+                    // w66b：无显式类型的绑定以「实际降低值的槽类型」为准。sema 的
+                    // locals 推断对 `Option<T>.Some`/`Option<T>.None` 等会丢失类型
+                    // 实参而误判为标量（如 Int64），若沿用会让局部槽按 I64 分配、
+                    // 读取时把载荷指针当整数打印（q01 链式）。value 的槽类型才是真实
+                    // 存储形态。
+                    value_chir.wasm_ty
                 } else {
                     value_chir.wasm_ty
                 };
@@ -99,13 +99,13 @@ impl<'a> LoweringContext<'a> {
                     };
                     value_chir = self.insert_cast_if_needed(value_chir, decl_wasm);
                     decl_wasm
-                } else if let Pattern::Binding(name) = pattern {
-                    self.type_ctx.locals.get(name.as_str())
-                        .map(|t| match t {
-                            crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                            t => t.to_wasm(),
-                        })
-                        .unwrap_or(value_chir.wasm_ty)
+                } else if let Pattern::Binding(_name) = pattern {
+                    // w66b：无显式类型的绑定以「实际降低值的槽类型」为准。sema 的
+                    // locals 推断对 `Option<T>.Some`/`Option<T>.None` 等会丢失类型
+                    // 实参而误判为标量（如 Int64），若沿用会让局部槽按 I64 分配、
+                    // 读取时把载荷指针当整数打印（q01 链式）。value 的槽类型才是真实
+                    // 存储形态。
+                    value_chir.wasm_ty
                 } else {
                     value_chir.wasm_ty
                 };
@@ -193,6 +193,13 @@ impl<'a> LoweringContext<'a> {
                 if let Some(stmt) = self.try_lower_collection_index_assign(target, value)? {
                     return Ok(stmt);
                 }
+                // w66b：`obj.prop = v`（mut prop）→ 调用脱糖 setter `Cls.__set_prop`。
+                // 此前按字段偏移写入（get_field_offset 对属性名返回 0），仅在属性
+                // 恰好映射到首个字段（offset 0）时侥幸正确；对象统一带 RTTI 头后
+                // offset 0 是类型 id，必须走 setter。
+                if let Some(stmt) = self.try_lower_property_set(target, value)? {
+                    return Ok(stmt);
+                }
                 // 已知赋值目标的静态类型时，数组字面量按目标元素类型归一化，
                 // 使写入步长与读侧（按目标静态元素类型取步长）一致。
                 let expected_ast = self.assign_target_ast_type(target);
@@ -204,6 +211,8 @@ impl<'a> LoweringContext<'a> {
                         value_chir = self.copy_struct_value(value_chir, &sname)?;
                     }
                 }
+                // w66b：赋值目标为 Any 时把具体类型值装箱为 `[tag][payload]`。
+                value_chir = self.coerce_value_to_any(value_chir, expected_ast.as_ref());
                 let target_chir = self.lower_assign_target(target)?;
 
                 // 若赋值目标是已知类型的局部变量，插入类型强制转换，防止 local.set 类型不匹配
@@ -236,6 +245,8 @@ impl<'a> LoweringContext<'a> {
                 let chir_opt = if let Some(expr) = expr_opt {
                     let ret_ast = self.return_ast_ty.clone();
                     let mut val = self.lower_expr_expected(expr, ret_ast.as_ref())?;
+                    // w66b：函数返回类型为 Any 时把具体类型返回值装箱为 `[tag][payload]`。
+                    val = self.coerce_value_to_any(val, ret_ast.as_ref());
                     // 确保返回值类型与函数签名一致
                     if let Some(ret_ty) = self.return_wasm_ty {
                         val = self.insert_cast_if_needed(val, ret_ty);
@@ -669,16 +680,25 @@ impl<'a> LoweringContext<'a> {
                         value: crate::chir::CHIRExpr::int_const(0, crate::ast::Type::Int64),
                     };
                     // len = i64.load(arr_ptr) → actually i32.load then extend
+                    // w66b：屏蔽视图头最高位（视图 len 存储为 len|0x80000000）。
                     let len_expr = crate::chir::CHIRExpr::new(
                         crate::chir::CHIRExprKind::Cast {
                             expr: Box::new(crate::chir::CHIRExpr::new(
-                                crate::chir::CHIRExprKind::FieldGet {
-                                    object: Box::new(crate::chir::CHIRExpr::new(
-                                        crate::chir::CHIRExprKind::Local(arr_local),
+                                crate::chir::CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::BitAnd,
+                                    left: Box::new(crate::chir::CHIRExpr::new(
+                                        crate::chir::CHIRExprKind::FieldGet {
+                                            object: Box::new(crate::chir::CHIRExpr::new(
+                                                crate::chir::CHIRExprKind::Local(arr_local),
+                                                crate::ast::Type::Int32, wasm_encoder::ValType::I32,
+                                            )),
+                                            field_offset: 0,
+                                            field_ty: crate::ast::Type::Int32,
+                                        },
                                         crate::ast::Type::Int32, wasm_encoder::ValType::I32,
                                     )),
-                                    field_offset: 0,
-                                    field_ty: crate::ast::Type::Int32,
+                                    right: Box::new(crate::chir::CHIRExpr::int_const(
+                                        i32::MAX as i64, crate::ast::Type::Int32)),
                                 },
                                 crate::ast::Type::Int32, wasm_encoder::ValType::I32,
                             )),
@@ -1183,6 +1203,67 @@ impl<'a> LoweringContext<'a> {
         Ok(Some(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
             crate::chir::CHIRExprKind::Call { func_idx: put_idx, args: vec![obj, key, val] },
             crate::ast::Type::Unit, wasm_encoder::ValType::I32,
+        ))))
+    }
+
+    /// w66b：`obj.prop = v`（mut prop）→ 调用解析期脱糖的 setter `Cls.__set_prop`。
+    /// 返回 None 表示目标不是已知类/结构体的属性写入（交回普通字段赋值路径）。
+    fn try_lower_property_set(
+        &mut self,
+        target: &AssignTarget,
+        value: &crate::ast::Expr,
+    ) -> Result<Option<CHIRStmt>, String> {
+        let (obj_expr, field) = match target {
+            AssignTarget::Field { object, field } => {
+                (crate::ast::Expr::Var(object.clone()), field.clone())
+            }
+            AssignTarget::ExprField { object, field } => ((**object).clone(), field.clone()),
+            _ => return Ok(None),
+        };
+        let obj_ty = if let crate::ast::Expr::Var(n) = &obj_expr {
+            self.var_ast_type(n)
+                .or_else(|| self.type_ctx.infer_expr(&obj_expr).ok())
+        } else {
+            self.type_ctx.infer_expr(&obj_expr).ok()
+        };
+        let cls = match &obj_ty {
+            Some(crate::ast::Type::Struct(n, _)) => n.clone(),
+            _ => return Ok(None),
+        };
+        let mangled = format!("{}.__set_{}", cls, field);
+        let func_idx = self.func_indices.get(&format!("{}${}", mangled, 2))
+            .or_else(|| self.func_indices.get(&mangled))
+            .copied();
+        let func_idx = match func_idx {
+            Some(f) => f,
+            None => return Ok(None),
+        };
+        let (param_tys, param_ast_tys): (Vec<wasm_encoder::ValType>, Vec<crate::ast::Type>) = {
+            let keya = format!("{}${}", mangled, 2);
+            self.type_ctx.functions.get(&keya)
+                .or_else(|| self.type_ctx.functions.get(&mangled))
+                .map(|sig| (
+                    sig.params.iter().map(|p| match p {
+                        crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                        t => t.to_wasm(),
+                    }).collect(),
+                    sig.params.clone(),
+                ))
+                .unwrap_or_default()
+        };
+        let recv = self.lower_expr(&obj_expr)?;
+        let recv = self.insert_cast_if_needed(recv, wasm_encoder::ValType::I32);
+        let mut val = self.lower_expr_expected(value, param_ast_tys.get(1))?;
+        if let Some(pt) = param_ast_tys.get(1) {
+            val = self.coerce_value_to_any(val, Some(pt));
+        }
+        if let Some(&tw) = param_tys.get(1) {
+            val = self.insert_cast_if_needed(val, tw);
+        }
+        Ok(Some(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Call { func_idx, args: vec![recv, val] },
+            crate::ast::Type::Unit,
+            wasm_encoder::ValType::I32,
         ))))
     }
 
