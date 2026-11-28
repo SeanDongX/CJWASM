@@ -1836,9 +1836,35 @@ impl<'a> LoweringContext<'a> {
                         let n_chir = self.insert_cast_if_needed(n_chir, ValType::I32);
                         let init_chir = self.lower_expr(init_expr)?;
                         let n_local = self.alloc_local_typed("__gc_arr_n".into(), ValType::I32);
+                        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_local), crate::ast::Type::Int32, ValType::I32);
+                        let is_lambda_init = matches!(init_expr, Expr::Lambda { .. });
+                        // G5a：非 lambda 的重复初值（`Array<T>(n, v)` / `repeat: v`）→
+                        // `array.new $arr (v) (n)` 单指令，取代 array.new_default + n 次
+                        // array.set 循环。语义相同（同一引用/值重复 n 次）；先算 n 再算 v，
+                        // 保持源程序求值顺序。
+                        if !is_lambda_init {
+                            let v_local = self.alloc_local_typed("__gc_arr_v".into(), elem_wasm);
+                            let v_value = self.insert_cast_if_needed(init_chir, elem_wasm);
+                            let arr_expr = CHIRExpr::new(
+                                CHIRExprKind::ArrayNew {
+                                    len: Box::new(n_get()),
+                                    init: Box::new(CHIRExpr::new(CHIRExprKind::Local(v_local), elem_ast_ty.clone(), elem_wasm)),
+                                },
+                                ty.clone(),
+                                arr_wasm,
+                            );
+                            let stmts = vec![
+                                crate::chir::CHIRStmt::Let { local_idx: n_local, value: n_chir },
+                                crate::chir::CHIRStmt::Let { local_idx: v_local, value: v_value },
+                            ];
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(arr_expr)) }),
+                                ty.clone(),
+                                arr_wasm,
+                            ));
+                        }
                         let arr_local = self.alloc_local_typed("__gc_arr".into(), arr_wasm);
                         let i_local = self.alloc_local_typed("__gc_arr_i".into(), ValType::I32);
-                        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_local), crate::ast::Type::Int32, ValType::I32);
                         let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_local), ty.clone(), arr_wasm);
                         let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_local), crate::ast::Type::Int32, ValType::I32);
 
@@ -1848,7 +1874,6 @@ impl<'a> LoweringContext<'a> {
                             arr_wasm,
                         );
 
-                        let is_lambda_init = matches!(init_expr, Expr::Lambda { .. });
                         let init_local = self.alloc_local_typed("__gc_arr_init".into(), if is_lambda_init { ValType::I32 } else { elem_wasm });
                         let init_value = if is_lambda_init { init_chir } else { self.insert_cast_if_needed(init_chir, elem_wasm) };
 

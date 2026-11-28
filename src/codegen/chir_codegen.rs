@@ -6032,7 +6032,31 @@ impl CHIRCodeGen {
                 // ArraySet is Unit — no value produced
             }
 
-            CHIRExprKind::ArrayNew { len, init: _ } => {
+            CHIRExprKind::ArrayNew { len, init } => {
+                // G5a：GC 数组（元素为已登记类 ref）→ `array.new $arr (v) (n)` 单指令。
+                // 元素类型来自 Array<T> 的 T；v 先入栈、n 在后（wasm 操作数顺序）。
+                if matches!(expr.wasm_ty, ValType::Ref(_)) {
+                    if let Some(aidx) = self.gc_types.array_index_of(&expr.ty) {
+                        let elem_ty = match &expr.ty {
+                            Type::Array(e) => self.gc_types.gc_wasm_ty(e),
+                            _ => ValType::I32,
+                        };
+                        self.emit_expr(init, func);
+                        if !self.expr_produces_wasm_value_ctx(init) {
+                            emit_zero(init.wasm_ty, func);
+                        } else if init.wasm_ty != elem_ty {
+                            self.emit_cast(init.wasm_ty, elem_ty, func);
+                        }
+                        self.emit_expr(len, func);
+                        if !self.expr_produces_wasm_value_ctx(len) {
+                            func.instruction(&Instruction::I32Const(0));
+                        } else if len.wasm_ty == ValType::I64 {
+                            func.instruction(&Instruction::I32WrapI64);
+                        }
+                        func.instruction(&Instruction::ArrayNew(aidx));
+                        return;
+                    }
+                }
                 let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
                 const ARR_PTR_SAVE: i32 = 48;
                 // alloc: 4 (length header) + len * 8
