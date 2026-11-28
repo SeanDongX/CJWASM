@@ -292,17 +292,25 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // w58a：若程序未自定义 `Exception` 类，注入合成基类
     //（字段 `message: String` + `init(message)`）。使 `Exception.message`、
     // `class X <: Exception` 的 `super(m)`、以及裸 `Exception(...)` 构造均可用。
+    // w61a：同时注册内建异常子类（Overflow/IndexOutOfBounds/Arithmetic/
+    // NegativeArraySize/ConcurrentModification），各自独立 type-id 并挂到
+    // Exception 继承链上，使 `catch (e: OverflowException)` 等可做运行期类型匹配。
     let synthesized;
-    let program: &Program = if program.classes.iter().any(|c| c.name == "Exception")
-        || !program_uses_exception(program)
-    {
+    let needs_exc = program_uses_exception(program)
+        || program.classes.iter().any(|c| c.name == "Exception");
+    let program: &Program = if !needs_exc {
         program
     } else {
-        synthesized = {
-            let mut p = program.clone();
+        let mut p = program.clone();
+        if !p.classes.iter().any(|c| c.name == "Exception") {
             p.classes.push(synthetic_exception_class());
-            p
-        };
+        }
+        for name in BUILTIN_EXCEPTION_SUBTYPES {
+            if !p.classes.iter().any(|c| c.name == *name) {
+                p.classes.push(synthetic_exception_subclass(name));
+            }
+        }
+        synthesized = p;
         &synthesized
     };
     // 构建类型推断上下文
@@ -601,6 +609,10 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__hashmap_grow",
         "__hashset_grow",
         "__hashmap_grow_str",
+        // w61a: 异常调用栈快照（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__exc_snapshot",
+        "__out_write",
+        "__out_flush",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -1717,11 +1729,19 @@ fn collect_lambdas_from_expr(
     }
 }
 
+/// w61a：是否为内建异常类型名（含基类）。
+fn is_builtin_exc_name(name: &str) -> bool {
+    name == "Exception" || BUILTIN_EXCEPTION_SUBTYPES.iter().any(|n| *n == name)
+}
+
 /// w58a：类型是否引用 `Exception`（Struct/Qualified 形态）。
 fn type_uses_exception(t: &Type) -> bool {
     match t {
-        Type::Struct(n, args) => n == "Exception" || args.iter().any(type_uses_exception),
-        Type::Qualified(parts) => parts.last().map(|s| s == "Exception").unwrap_or(false),
+        Type::Struct(n, args) => is_builtin_exc_name(n) || args.iter().any(type_uses_exception),
+        Type::Qualified(parts) => parts
+            .last()
+            .map(|s| is_builtin_exc_name(s))
+            .unwrap_or(false),
         _ => false,
     }
 }
@@ -1732,9 +1752,9 @@ fn type_uses_exception(t: &Type) -> bool {
 pub(crate) fn program_uses_exception(program: &Program) -> bool {
     use crate::ast::Stmt;
     for c in &program.classes {
-        if c.extends.as_deref() == Some("Exception")
-            || c.implements.iter().any(|s| s == "Exception")
-            || c.supertype_args.iter().any(|(n, _)| n == "Exception")
+        if c.extends.as_deref().map_or(false, is_builtin_exc_name)
+            || c.implements.iter().any(|s| is_builtin_exc_name(s))
+            || c.supertype_args.iter().any(|(n, _)| is_builtin_exc_name(n))
         {
             return true;
         }
@@ -1894,6 +1914,37 @@ fn expr_uses_exception(e: &crate::ast::Expr) -> bool {
         Expr::MapLiteral { entries } => {
             entries.iter().any(|(k, v)| expr_uses_exception(k) || expr_uses_exception(v))
         }
+        // w61a：try/catch/finally。catch 类型提及 Exception/内建异常子类、任一
+        // 子句体/资源/finally 使用异常，均视为「使用异常」，以便合成基类与子类。
+        Expr::TryBlock {
+            resources,
+            body,
+            catch_body,
+            catch_type,
+            catch_types,
+            catch_clauses,
+            finally_body,
+            ..
+        } => {
+            if body.iter().any(stmt_uses_exception)
+                || resources.iter().any(|(_, e)| expr_uses_exception(e))
+                || finally_body
+                    .as_ref()
+                    .map_or(false, |b| b.iter().any(stmt_uses_exception))
+                || catch_body.iter().any(stmt_uses_exception)
+            {
+                return true;
+            }
+            if catch_type.as_ref().map_or(false, type_uses_exception)
+                || catch_types.iter().any(type_uses_exception)
+            {
+                return true;
+            }
+            catch_clauses.iter().any(|c| {
+                c.types.iter().any(type_uses_exception)
+                    || c.body.iter().any(stmt_uses_exception)
+            })
+        }
         Expr::Spawn { body } => body.iter().any(stmt_uses_exception),
         Expr::Synchronized { lock, body } => {
             expr_uses_exception(lock) || body.iter().any(stmt_uses_exception)
@@ -1912,6 +1963,41 @@ fn expr_uses_exception(e: &crate::ast::Expr) -> bool {
             _ => false,
         }),
         _ => false,
+    }
+}
+
+/// w61a：内建异常子类名（合成类，父类 Exception，独立 type-id）。
+pub(crate) const BUILTIN_EXCEPTION_SUBTYPES: &[&str] = &[
+    "OverflowException",
+    "IndexOutOfBoundsException",
+    "ArithmeticException",
+    "NegativeArraySizeException",
+    "ConcurrentModificationException",
+];
+
+/// w61a：合成内建异常子类。无自有字段/方法，继承 Exception 的 `message` 字段
+/// （offset 4，父类 RTTI 头占 4 字节）；仅用于运行期类型 id 与 catch 匹配。
+pub(crate) fn synthetic_exception_subclass(name: &str) -> crate::ast::ClassDef {
+    crate::ast::ClassDef {
+        visibility: crate::ast::Visibility::Public,
+        name: name.to_string(),
+        type_params: vec![],
+        constraints: vec![],
+        is_abstract: false,
+        is_sealed: false,
+        is_open: true,
+        has_decl_attr: false,
+        extends: Some("Exception".to_string()),
+        implements: vec![],
+        supertype_args: vec![],
+        fields: vec![],
+        init: None,
+        inits: vec![],
+        deinit: None,
+        static_init: None,
+        methods: vec![],
+        primary_ctor_params: vec![],
+        primary_ctor_member_flags: vec![],
     }
 }
 

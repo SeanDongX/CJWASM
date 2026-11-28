@@ -1506,6 +1506,60 @@ impl<'a> LoweringContext<'a> {
                             stmts, result: Some(Box::new(CHIRExpr::new(CHIRExprKind::Local(r_l), ty.clone(), target))) }),
                         ty.clone(), target));
                 }
+                // w61a：窄整数（Int8/Int16/UInt8/UInt16）的 + - * 在 checked 下
+                // 按目标宽度检查溢出，超出范围抛 OverflowException（message
+                // add/sub/mul，与 cjc 一致）。运算在 i32 上完成（宽运算助手仍会
+                // 拦截 i32 级溢出），随后做窄范围比较。
+                if self.checked
+                    && matches!(*op, crate::ast::BinOp::Add | crate::ast::BinOp::Sub | crate::ast::BinOp::Mul)
+                    && matches!(wasm_ty, ValType::I32)
+                {
+                    if let Some((_, min, max)) = Self::narrow_checked_type(&ty) {
+                        let msg = match op {
+                            crate::ast::BinOp::Add => "add",
+                            crate::ast::BinOp::Sub => "sub",
+                            _ => "mul",
+                        };
+                        let a = self.lower_expr(left)?;
+                        let a = self.insert_cast_if_needed(a, ValType::I32);
+                        let b = self.lower_expr(right)?;
+                        let b = self.insert_cast_if_needed(b, ValType::I32);
+                        let r_l = self.alloc_local_typed("__nchk_r".into(), ValType::I32);
+                        let r_get = || CHIRExpr::new(CHIRExprKind::Local(r_l), crate::ast::Type::Int32, ValType::I32);
+                        let inner = CHIRExpr::new(
+                            CHIRExprKind::Binary { op: op.clone(), left: Box::new(a), right: Box::new(b) },
+                            crate::ast::Type::Int32, ValType::I32,
+                        );
+                        let minc = || CHIRExpr::new(CHIRExprKind::Integer(min), crate::ast::Type::Int32, ValType::I32);
+                        let maxc = || CHIRExpr::new(CHIRExprKind::Integer(max), crate::ast::Type::Int32, ValType::I32);
+                        let lt = CHIRExpr::new(
+                            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(r_get()), right: Box::new(minc()) },
+                            Type::Bool, ValType::I32);
+                        let gt = CHIRExpr::new(
+                            CHIRExprKind::Binary { op: crate::ast::BinOp::Gt, left: Box::new(r_get()), right: Box::new(maxc()) },
+                            Type::Bool, ValType::I32);
+                        let bad = CHIRExpr::new(
+                            CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalOr, left: Box::new(lt), right: Box::new(gt) },
+                            Type::Bool, ValType::I32);
+                        let raise = self.build_raise_exc_block(msg, "OverflowException");
+                        let stmts = vec![
+                            crate::chir::CHIRStmt::Let { local_idx: r_l, value: inner },
+                            crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(bad),
+                                    then_block: crate::chir::CHIRBlock {
+                                        stmts: vec![crate::chir::CHIRStmt::Expr(raise)], result: None },
+                                    else_block: None,
+                                },
+                                Type::Unit, ValType::I32,
+                            )),
+                        ];
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                stmts, result: Some(Box::new(r_get())) }),
+                            ty.clone(), ValType::I32));
+                    }
+                }
                 let left_chir = self.lower_expr(left)?;
                 let right_chir = self.lower_expr(right)?;
 
@@ -1716,6 +1770,10 @@ impl<'a> LoweringContext<'a> {
                         }
                         let from_ty = inner.wasm_ty;
                         let to_ty = to_wasm;
+                        // w61a：窄化转换 checked 范围检查（越界抛 OverflowException）。
+                        if let Some(e) = self.maybe_lower_checked_narrow_cast(name, &ty, &inner) {
+                            return Ok(e);
+                        }
                         if from_ty == to_ty {
                             // w55a：即使 WASM 类型相同（如 Rune→UInt32 都是 I32），
                             // 也须把结果 AST 类型改写为本次转换的目标类型。原实现
@@ -3483,6 +3541,10 @@ impl<'a> LoweringContext<'a> {
                         }
                         let from_ty = inner.wasm_ty;
                         let to_ty = to_wasm;
+                        // w61a：窄化转换 checked 范围检查（越界抛 OverflowException）。
+                        if let Some(e) = self.maybe_lower_checked_narrow_cast(name, &ty, &inner) {
+                            return Ok(e);
+                        }
                         if from_ty == to_ty {
                             // w55a：即使 WASM 类型相同（如 Rune→UInt32 都是 I32），
                             // 也须把结果 AST 类型改写为本次转换的目标类型。原实现
@@ -4344,6 +4406,18 @@ impl<'a> LoweringContext<'a> {
                     },
                     self.exc_flag_set_stmt(1),
                 ];
+                // w61a：快照调用栈 + 清除 std 帧标志（用户 throw 不带 std 帧）。
+                let mut stmts = stmts;
+                if let Some(&snap_idx) = self.func_indices.get("__exc_snapshot") {
+                    stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: snap_idx, args: vec![] },
+                        crate::ast::Type::Unit, ValType::I32,
+                    )));
+                }
+                stmts.push(crate::chir::CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Global("__exc_std_frames".into()),
+                    value: CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
+                });
                 if self.try_body_depth == 0 {
                     stmts.extend(self.exc_propagate_action());
                 }
@@ -8014,47 +8088,63 @@ impl<'a> LoweringContext<'a> {
                 }))
             }
             Type::Map(k, v) => {
-                let val_ty = (**v).clone();
-                let val_wasm = match &val_ty {
-                    Type::Unit | Type::Nothing => ValType::I32,
-                    t => t.to_wasm(),
-                };
-                if !matches!(val_wasm, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64) {
-                    return Ok(None);
-                }
-                // w55c：String 键走内容哈希版 get（键按 i32 指针传入）。
-                let key_is_str = matches!(k.as_ref(), Type::String);
-                let rt = if key_is_str { "__hashmap_get_str" } else { "__hashmap_get" };
-                let Some(&get_idx) = self.func_indices.get(rt) else {
-                    return Ok(None);
-                };
-                let arr = self.lower_expr(array)?;
-                let arr = self.insert_cast_if_needed(arr, ValType::I32);
-                let key = self.lower_expr(index)?;
-                let key = if key_is_str {
-                    self.insert_cast_if_needed(key, ValType::I32)
-                } else {
-                    self.insert_cast_if_needed(key, ValType::I64)
-                };
-                let call = CHIRExpr::new(
-                    CHIRExprKind::Call { func_idx: get_idx, args: vec![arr, key] },
-                    Type::Int64, ValType::I64,
-                );
-                // w55c：浮点值按位重解释（i64 槽 → f64/f32）。
-                if matches!(val_wasm, ValType::F32 | ValType::F64) {
-                    return Ok(Some(self.i64_slot_to_float_value(call, val_wasm, val_ty)));
-                }
-                Ok(Some(if val_wasm == ValType::I32 {
-                    CHIRExpr::new(
-                        CHIRExprKind::Cast { expr: Box::new(call), from_ty: ValType::I64, to_ty: ValType::I32 },
-                        val_ty, ValType::I32,
-                    )
-                } else {
-                    CHIRExpr::new(call.kind, val_ty, ValType::I64)
-                }))
+                self.lower_hashmap_index_get(array, index, (**k).clone(), (**v).clone())
+            }
+            // w61a：`HashMap<K,V>` 常以 Struct("HashMap",[K,V]) 形态出现（类型注解/
+            // 构造函数推断），此前未拦截而走原生数组下标，嵌套 HashMap 取值时
+            // 把内层 HashMap 指针当作数组基址 → __arr_get_i64 越界 trap。
+            Type::Struct(name, args) if name == "HashMap" && args.len() >= 2 => {
+                self.lower_hashmap_index_get(array, index, args[0].clone(), args[1].clone())
             }
             _ => Ok(None),
         }
+    }
+
+    /// w61a：HashMap 下标读公共实现（Map 与 Struct("HashMap") 两种表示）。
+    fn lower_hashmap_index_get(
+        &mut self,
+        array: &Expr,
+        index: &Expr,
+        k_ty: Type,
+        val_ty: Type,
+    ) -> Result<Option<CHIRExpr>, String> {
+        let val_wasm = match &val_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        if !matches!(val_wasm, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64) {
+            return Ok(None);
+        }
+        // w55c：String 键走内容哈希版 get（键按 i32 指针传入）。
+        let key_is_str = matches!(k_ty, Type::String);
+        let rt = if key_is_str { "__hashmap_get_str" } else { "__hashmap_get" };
+        let Some(&get_idx) = self.func_indices.get(rt) else {
+            return Ok(None);
+        };
+        let arr = self.lower_expr(array)?;
+        let arr = self.insert_cast_if_needed(arr, ValType::I32);
+        let key = self.lower_expr(index)?;
+        let key = if key_is_str {
+            self.insert_cast_if_needed(key, ValType::I32)
+        } else {
+            self.insert_cast_if_needed(key, ValType::I64)
+        };
+        let call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: get_idx, args: vec![arr, key] },
+            Type::Int64, ValType::I64,
+        );
+        // w55c：浮点值按位重解释（i64 槽 → f64/f32）。
+        if matches!(val_wasm, ValType::F32 | ValType::F64) {
+            return Ok(Some(self.i64_slot_to_float_value(call, val_wasm, val_ty)));
+        }
+        Ok(Some(if val_wasm == ValType::I32 {
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(call), from_ty: ValType::I64, to_ty: ValType::I32 },
+                val_ty, ValType::I32,
+            )
+        } else {
+            CHIRExpr::new(call.kind, val_ty, ValType::I64)
+        }))
     }
 
     /// w54c: 解析 Option 载荷类型。兼容 `Type::Option(inner)` 与
@@ -9259,6 +9349,105 @@ impl<'a> LoweringContext<'a> {
         self.current_func_name.as_deref() == Some("main")
     }
 
+    /// w61a：窄整数类型 →（显示名, 最小值, 最大值）。非窄类型返回 None。
+    fn narrow_checked_type(t: &Type) -> Option<(&'static str, i64, i64)> {
+        match t {
+            Type::Int8 => Some(("Int8", i8::MIN as i64, i8::MAX as i64)),
+            Type::Int16 => Some(("Int16", i16::MIN as i64, i16::MAX as i64)),
+            Type::UInt8 => Some(("UInt8", 0, u8::MAX as i64)),
+            Type::UInt16 => Some(("UInt16", 0, u16::MAX as i64)),
+            _ => None,
+        }
+    }
+
+    /// w61a：窄化转换目标名 →（显示名, 最小值, 最大值）。
+    fn narrow_by_name(name: &str) -> Option<(&'static str, i64, i64)> {
+        match name {
+            "Int8" => Some(("Int8", i8::MIN as i64, i8::MAX as i64)),
+            "Int16" => Some(("Int16", i16::MIN as i64, i16::MAX as i64)),
+            "UInt8" => Some(("UInt8", 0, u8::MAX as i64)),
+            "UInt16" => Some(("UInt16", 0, u16::MAX as i64)),
+            _ => None,
+        }
+    }
+
+    /// w61a：checked 模式下窄化转换（→ Int8/Int16/UInt8/UInt16）的范围检查。
+    /// 返回 Some(块) 表示已就地生成「越界抛 OverflowException，否则截断」的
+    /// 表达式；None 表示无需检查（非 checked / 非窄目标 / 同宽窄类型）。
+    fn maybe_lower_checked_narrow_cast(
+        &mut self,
+        name: &str,
+        target_ty: &Type,
+        inner: &CHIRExpr,
+    ) -> Option<CHIRExpr> {
+        if !self.checked || !matches!(inner.wasm_ty, ValType::I32 | ValType::I64) {
+            return None;
+        }
+        let (tname, min, max) = Self::narrow_by_name(name)?;
+        let same_narrow = matches!(
+            (&inner.ty, tname),
+            (crate::ast::Type::Int8, "Int8")
+                | (crate::ast::Type::Int16, "Int16")
+                | (crate::ast::Type::UInt8, "UInt8")
+                | (crate::ast::Type::UInt16, "UInt16")
+        );
+        if same_narrow {
+            return None;
+        }
+        let v_l = self.alloc_local_typed("__ncast_v".into(), ValType::I64);
+        let v_get = || CHIRExpr::new(CHIRExprKind::Local(v_l), crate::ast::Type::Int64, ValType::I64);
+        let v_val = self.insert_cast_if_needed(inner.clone(), ValType::I64);
+        let maxc = CHIRExpr::new(CHIRExprKind::Integer(max), crate::ast::Type::Int64, ValType::I64);
+        let minc = CHIRExpr::new(CHIRExprKind::Integer(min), crate::ast::Type::Int64, ValType::I64);
+        let big = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Gt, left: Box::new(v_get()), right: Box::new(maxc) },
+            Type::Bool, ValType::I32);
+        let small = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(v_get()), right: Box::new(minc) },
+            Type::Bool, ValType::I32);
+        let raise_big = self.build_raise_exc_block(
+            &format!("The result would be greater than {}.Max.", tname),
+            "OverflowException",
+        );
+        let raise_small = self.build_raise_exc_block(
+            &format!("The result would be less than {}.Min.", tname),
+            "OverflowException",
+        );
+        let inner_if = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(small),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Expr(raise_small)], result: None },
+                else_block: None,
+            },
+            Type::Unit, ValType::I32,
+        );
+        let outer_if = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(big),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Expr(raise_big)], result: None },
+                else_block: Some(crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Expr(inner_if)], result: None }),
+            },
+            Type::Unit, ValType::I32,
+        );
+        let result = CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(v_get()), from_ty: ValType::I64, to_ty: ValType::I32 },
+            target_ty.clone(), ValType::I32,
+        );
+        Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    crate::chir::CHIRStmt::Let { local_idx: v_l, value: v_val },
+                    crate::chir::CHIRStmt::Expr(outer_if),
+                ],
+                result: Some(Box::new(result)),
+            }),
+            target_ty.clone(), ValType::I32,
+        ))
+    }
+
     /// 读取全局异常标志并转换为 Bool（`__exc_flag != 0`）。
     pub(crate) fn exc_flag_get(&self) -> CHIRExpr {
         let g = CHIRExpr::new(
@@ -9376,7 +9565,20 @@ impl<'a> LoweringContext<'a> {
     /// 收尾守卫打印 cjc 风格栈并以退出码 1 终止（out-of-try 亦走异常语义）。
     /// 供 checked 移位/除法/取模在 lower 期就地抛异常（消息/类型名由 codegen intern）。
     fn build_raise_exc_block(&mut self, msg: &str, type_name: &str) -> CHIRExpr {
-        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        self.build_raise_exc_block_ex(msg, type_name, false, None)
+    }
+
+    /// w61a：`build_raise_exc_block` 的扩展版，支持：
+    /// - `std_frames`：置 `__exc_std_frames=1`（未捕获打印时附带 cjc std 内部帧，
+    ///   用于 ConcurrentModificationException）；
+    /// - `frame_line_local`：覆盖 `__exc_frame_line`（D15 需要 for 语句行号）。
+    pub(crate) fn build_raise_exc_block_ex(
+        &mut self,
+        msg: &str,
+        type_name: &str,
+        std_frames: bool,
+        frame_line_local: Option<u32>,
+    ) -> CHIRExpr {        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let p = self.alloc_local_typed("__exc_tmp".into(), ValType::I32);
         let p_get = || CHIRExpr::new(CHIRExprKind::Local(p), Type::Int32, ValType::I32);
         let alloc = CHIRExpr::new(
@@ -9386,7 +9588,15 @@ impl<'a> LoweringContext<'a> {
             },
             Type::Int32, ValType::I32,
         );
-        let tid = self.class_dispatch.type_ids.get("Exception").copied().unwrap_or(0) as i64;
+        // w61a：按异常种类取独立 type-id（与 codegen 合成子类一致），供 catch
+        // 运行期类型匹配；未注册时退回基类 Exception。
+        let tid = self
+            .class_dispatch
+            .type_ids
+            .get(type_name)
+            .or_else(|| self.class_dispatch.type_ids.get("Exception"))
+            .copied()
+            .unwrap_or(0) as i64;
         let stmts = vec![
             // w60a：快照抛出时刻源码行。
             crate::chir::CHIRStmt::Assign {
@@ -9426,8 +9636,51 @@ impl<'a> LoweringContext<'a> {
             },
             self.exc_flag_set_stmt(1),
         ];
+        // w61a：快照活动调用栈（须在异常返回、帧弹出之前）。
+        let mut stmts = stmts;
+        if let Some(&snap_idx) = self.func_indices.get("__exc_snapshot") {
+            stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: snap_idx, args: vec![] },
+                Type::Unit, ValType::I32,
+            )));
+        }
+        stmts.push(crate::chir::CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Global("__exc_std_frames".into()),
+            value: CHIRExpr::new(
+                CHIRExprKind::Integer(if std_frames { 1 } else { 0 }),
+                Type::Int32, ValType::I32,
+            ),
+        });
+        if let Some(line_local) = frame_line_local {
+            stmts.push(crate::chir::CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Global("__exc_frame_line".into()),
+                value: CHIRExpr::new(CHIRExprKind::Local(line_local), Type::Int32, ValType::I32),
+            });
+        }
+        // w61a：已有待处理异常时不覆盖首个异常的状态（cjc 在首个异常处展开）。
+        let guard = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Global("__exc_flag".into()),
+                            Type::Int32, ValType::I32,
+                        )),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                    },
+                    Type::Bool, ValType::I32,
+                )),
+                then_block: crate::chir::CHIRBlock { stmts, result: None },
+                else_block: None,
+            },
+            Type::Unit, ValType::I32,
+        );
         CHIRExpr::new(
-            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: None }),
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Expr(guard)],
+                result: None,
+            }),
             Type::Unit, ValType::I32,
         )
     }
@@ -9442,7 +9695,7 @@ impl<'a> LoweringContext<'a> {
 
     /// 未捕获异常在本函数内无外层 try 时的收尾动作：main 打印异常文本到 stderr
     /// 并以退出码 1 终止（w59b），其它函数返回默认值向调用方传播。
-    fn exc_propagate_action(&self) -> Vec<crate::chir::CHIRStmt> {
+    pub(crate) fn exc_propagate_action(&mut self) -> Vec<crate::chir::CHIRStmt> {
         if self.is_main_fn() {
             self.uncaught_exit_stmts()
         } else {
@@ -9467,7 +9720,7 @@ impl<'a> LoweringContext<'a> {
     /// <TypeName>: <message>
     /// \t at default.<func>()(<path>:<line>)
     /// ```
-    pub(crate) fn uncaught_exit_stmts(&self) -> Vec<crate::chir::CHIRStmt> {
+    pub(crate) fn uncaught_exit_stmts(&mut self) -> Vec<crate::chir::CHIRStmt> {
         let fd = 1;
         let print = |arg: Option<Box<CHIRExpr>>, nl: bool| {
             crate::chir::CHIRStmt::Expr(CHIRExpr::new(
@@ -9484,6 +9737,12 @@ impl<'a> LoweringContext<'a> {
         stmts.push(crate::chir::CHIRStmt::Assign {
             target: crate::chir::CHIRLValue::Global("__exc_flag".into()),
             value: int(0),
+        });
+        // w61a：异常文本直出（绕过 stdout 缓冲）——复现 cjc 的「stderr 先于被
+        // 缓冲的 stdout」合并顺序；随后再 flush 早前缓冲的普通输出。
+        stmts.push(crate::chir::CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Global("__out_direct".into()),
+            value: int(1),
         });
         stmts.push(print(Some(Box::new(lit("An exception has occurred:"))), true));
         // 类型名/消息全局（非 0 视为已设置）。g_i32 用于指针比较/长度读取，
@@ -9561,20 +9820,168 @@ impl<'a> LoweringContext<'a> {
             },
             Type::Unit, ValType::I32,
         )));
-        // 首帧：\t at default.<func>()(<path>:<line>)
+        // w61a：多帧栈。快照缓冲 __exc_frames[0..__exc_depth)，每帧
+        // [name_ptr][caller_line]。帧序：0=最外层，depth-1=最内层（当前函数）。
+        // 打印顺序为最内层→最外层；最内层行号取 __exc_frame_line，其余帧行号
+        // 取下一帧槽中记录的调用点行号。
+        // ConcurrentModificationException：先补 cjc std 内部固定帧。
+        let std_flag = CHIRExpr::new(CHIRExprKind::Global("__exc_std_frames".into()), Type::Int32, ValType::I32);
+        let std_cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::NotEq,
+                left: Box::new(std_flag),
+                right: Box::new(int(0)),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let std_block = crate::chir::CHIRBlock {
+            stmts: vec![
+                print(Some(Box::new(lit("\t at std.collection.ConcurrentModificationException::init()(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/collection/concurrent_modification_exception.cj:13)"))), true),
+                print(Some(Box::new(lit("\t at _CNac15ForwardIteratorIG_G0_E4nextHv.exception_outlined_func(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/collection/tree_map.cj:1020)"))), true),
+                print(Some(Box::new(lit("\t at std.collection.HashMapIterator<...>::next()(/opt/cangjieBuildWorkSpace/cangjie_runtime/std/libs/std/collection/hash_map.cj:1174)"))), true),
+            ],
+            result: None,
+        };
+        stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If { cond: Box::new(std_cond), then_block: std_block, else_block: None },
+            Type::Unit, ValType::I32,
+        )));
+
+        let n_l = self.alloc_local_typed("__stk_n".into(), ValType::I32);
+        let i_l = self.alloc_local_typed("__stk_i".into(), ValType::I32);
+        let nm_l = self.alloc_local_typed("__stk_name".into(), ValType::I32);
+        let ln_l = self.alloc_local_typed("__stk_line".into(), ValType::I32);
+        let lget = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int32, ValType::I32);
+        let gl = |name: &str| CHIRExpr::new(CHIRExprKind::Global(name.into()), Type::Int32, ValType::I32);
+        let add = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(a), right: Box::new(b) },
+            Type::Int32, ValType::I32);
+        let mul = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Mul, left: Box::new(a), right: Box::new(b) },
+            Type::Int32, ValType::I32);
+        let load32 = |p: CHIRExpr, off: u32| CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(p), offset: off, align: 2 },
+            Type::Int32, ValType::I32);
+
+        // fallback（__exc_depth==0）：保持旧的单帧输出。
         let mut frame_text = format!("\t at default.{}()(", func_name);
         frame_text.push_str(&path);
         frame_text.push(':');
-        stmts.push(print(Some(Box::new(lit(&frame_text))), false));
-        // 行号（抛出时刻快照 __exc_frame_line，Int32 → 十进制）。
-        stmts.push(print(
-            Some(Box::new(CHIRExpr::new(
-                CHIRExprKind::Global("__exc_frame_line".into()),
-                Type::Int32, ValType::I32,
-            ))),
-            false,
-        ));
-        stmts.push(print(Some(Box::new(lit(")\n"))), false));
+        let fallback = crate::chir::CHIRBlock {
+            stmts: vec![
+                print(Some(Box::new(lit(&frame_text))), false),
+                print(Some(Box::new(gl("__exc_frame_line"))), false),
+                print(Some(Box::new(lit(")\n"))), false),
+            ],
+            result: None,
+        };
+
+        // i = n; while (i > 0) { i--; ... print frame i }
+        let line_then = crate::chir::CHIRBlock {
+            stmts: vec![crate::chir::CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Local(ln_l),
+                value: gl("__exc_frame_line"),
+            }],
+            result: None,
+        };
+        let line_else = crate::chir::CHIRBlock {
+            stmts: vec![crate::chir::CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Local(ln_l),
+                value: load32(
+                    add(gl("__exc_frames"), mul(add(lget(i_l), int(1)), int(8))),
+                    4,
+                ),
+            }],
+            result: None,
+        };
+        let frame_loop = crate::chir::CHIRBlock {
+            stmts: vec![
+                crate::chir::CHIRStmt::Let { local_idx: i_l, value: lget(n_l) },
+                crate::chir::CHIRStmt::While {
+                    cond: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Gt,
+                            left: Box::new(lget(i_l)),
+                            right: Box::new(int(0)),
+                        },
+                        Type::Bool, ValType::I32,
+                    ),
+                    body: crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Assign {
+                                target: crate::chir::CHIRLValue::Local(i_l),
+                                value: CHIRExpr::new(
+                                    CHIRExprKind::Binary {
+                                        op: crate::ast::BinOp::Sub,
+                                        left: Box::new(lget(i_l)),
+                                        right: Box::new(int(1)),
+                                    },
+                                    Type::Int32, ValType::I32,
+                                ),
+                            },
+                            crate::chir::CHIRStmt::Assign {
+                                target: crate::chir::CHIRLValue::Local(nm_l),
+                                value: load32(add(gl("__exc_frames"), mul(lget(i_l), int(8))), 0),
+                            },
+                            crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(CHIRExpr::new(
+                                        CHIRExprKind::Binary {
+                                            op: crate::ast::BinOp::Eq,
+                                            left: Box::new(lget(i_l)),
+                                            right: Box::new(CHIRExpr::new(
+                                                CHIRExprKind::Binary {
+                                                    op: crate::ast::BinOp::Sub,
+                                                    left: Box::new(lget(n_l)),
+                                                    right: Box::new(int(1)),
+                                                },
+                                                Type::Int32, ValType::I32,
+                                            )),
+                                        },
+                                        Type::Bool, ValType::I32,
+                                    )),
+                                    then_block: line_then,
+                                    else_block: Some(line_else),
+                                },
+                                Type::Unit, ValType::I32,
+                            )),
+                            print(Some(Box::new(lit("\t at "))), false),
+                            print(Some(Box::new(CHIRExpr::new(
+                                CHIRExprKind::Local(nm_l), Type::String, ValType::I32,
+                            ))), false),
+                            print(Some(Box::new(lit(&format!("({}:", path)))), false),
+                            print(Some(Box::new(lget(ln_l))), false),
+                            print(Some(Box::new(lit(")\n"))), false),
+                        ],
+                        result: None,
+                    },
+                },
+            ],
+            result: None,
+        };
+        stmts.push(crate::chir::CHIRStmt::Let { local_idx: n_l, value: gl("__exc_depth") });
+        stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(lget(n_l)),
+                        right: Box::new(int(0)),
+                    },
+                    Type::Bool, ValType::I32,
+                )),
+                then_block: fallback,
+                else_block: Some(frame_loop),
+            },
+            Type::Unit, ValType::I32,
+        )));
+        // w61a：异常文本已直出，flush 之前缓冲的普通 stdout，再退出。
+        if let Some(&fl) = self.func_indices.get("__out_flush") {
+            stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: fl, args: vec![] },
+                Type::Unit, ValType::I32,
+            )));
+        }
         // WASI proc_exit 是导入函数索引 1（fd_write=0, proc_exit=1）。
         stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
             CHIRExprKind::Call {
@@ -9589,7 +9996,7 @@ impl<'a> LoweringContext<'a> {
     /// w59b：main 末尾的未捕获异常检查 —— `if (__exc_flag) { <打印并退出> }`。
     /// 用于「异常在非 main 函数抛出并跨函数传播（标志已置位、函数返回默认值）」
     /// 时，main 仍能以 stderr 文本 + 退出码 1 终止。
-    pub(crate) fn main_uncaught_guard(&self) -> crate::chir::CHIRStmt {
+    pub(crate) fn main_uncaught_guard(&mut self) -> crate::chir::CHIRStmt {
         crate::chir::CHIRStmt::Expr(CHIRExpr::new(
             CHIRExprKind::If {
                 cond: Box::new(self.exc_flag_get()),
@@ -9690,6 +10097,16 @@ impl<'a> LoweringContext<'a> {
 mod tests {
     use super::*;
     use crate::ast::{Program, BinOp, Stmt, Type};
+
+    /// w61a：解析 + 降低整段程序（供合成异常类 / 窄整数检查断言使用）。
+    fn parse_and_lower(src: &str) -> crate::chir::CHIRProgram {
+        let tokens: Vec<_> = crate::lexer::Lexer::new(src)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("词法应成功");
+        let mut parser = crate::parser::Parser::new(tokens);
+        let program = parser.parse_program().expect("语法应成功");
+        crate::chir::lower::lower_program(&program).expect("降低应成功")
+    }
 
     #[test]
     fn test_lower_integer() {
@@ -11772,5 +12189,54 @@ mod tests {
             crate::chir::CHIRStmt::Let { value, .. } if matches!(value.kind, CHIRExprKind::Block(_))
         ));
         assert!(has_deep, "嵌套 struct 字段应产生递归深拷贝语句");
+    }
+
+    #[test]
+    fn test_w61a_synthetic_exception_subclasses_registered() {
+        // 仅 catch OverflowException 的程序也应合成 Exception 基类与全部内建子类。
+        let p = parse_and_lower(
+            "main(): Int64 {\n  try {\n    let x = [1][0]\n  } catch (e: OverflowException) {\n    println(e.message)\n  }\n  return 0\n}\n",
+        );
+        for n in [
+            "Exception",
+            "OverflowException",
+            "IndexOutOfBoundsException",
+            "ArithmeticException",
+            "NegativeArraySizeException",
+            "ConcurrentModificationException",
+        ] {
+            assert!(p.classes.iter().any(|c| c.name == n), "缺少合成异常类 {n}");
+        }
+        let ov = p.classes.iter().find(|c| c.name == "OverflowException").unwrap();
+        assert_eq!(ov.extends.as_deref(), Some("Exception"));
+        // 子类 type-id 独立（索引互异）。
+        let idx: Vec<usize> = ["OverflowException", "IndexOutOfBoundsException"]
+            .iter()
+            .map(|n| p.classes.iter().position(|c| c.name == *n).unwrap())
+            .collect();
+        assert_ne!(idx[0], idx[1]);
+    }
+
+    #[test]
+    fn test_w61a_narrow_int_arith_emits_overflow_raise() {
+        // Int8 + Int8 在 checked 下应生成窄范围检查并抛 OverflowException。
+        let p = parse_and_lower(
+            "func add8(a: Int8, b: Int8): Int8 {\n  return a + b\n}\nmain(): Int64 { return 0 }\n",
+        );
+        let f = p.functions.iter().find(|f| f.name == "add8").unwrap();
+        let dbg = format!("{:?}", f.body);
+        assert!(dbg.contains("OverflowException"), "窄整数加法应抛 OverflowException");
+    }
+
+    #[test]
+    fn test_w61a_narrow_cast_emits_range_messages() {
+        // Int8(x) 窄化转换应生成「greater than Int8.Max.」/「less than Int8.Min.」。
+        let p = parse_and_lower(
+            "func mkv(v: Int64): Int8 {\n  return Int8(v)\n}\nmain(): Int64 { return 0 }\n",
+        );
+        let f = p.functions.iter().find(|f| f.name == "mkv").unwrap();
+        let dbg = format!("{:?}", f.body);
+        assert!(dbg.contains("greater than Int8.Max."));
+        assert!(dbg.contains("less than Int8.Min."));
     }
 }
