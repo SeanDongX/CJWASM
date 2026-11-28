@@ -852,6 +852,17 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// G8：构造「primitive → String」调用（__i64_to_str/__f64_to_str/...）。
+    /// 线性助手返回 i32 串；--gc 下必须包成 GC array i8，否则 i32 会被误当作
+    /// GC ref 存入 (ref $Str) 槽（type_methods 等 `n.toString()` 的根因）。
+    fn scalar_str_call(&self, func_idx: u32, inner: CHIRExpr) -> CHIRExpr {
+        let lin = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx, args: vec![inner] },
+            Type::String, ValType::I32,
+        );
+        if self.gc_string() { self.gc_wrap_str(lin) } else { lin }
+    }
+
     /// G8：把线性 i32 串包成 GC array i8（`__gc_linear_to_str`）。
     fn gc_wrap_str(&self, lin: CHIRExpr) -> CHIRExpr {
         match self.func_indices.get("__gc_linear_to_str").copied() {
@@ -5824,10 +5835,7 @@ impl<'a> LoweringContext<'a> {
                         if let Some(&func_idx) = self.func_indices.get("__i64_to_str") {
                             let inner = self.lower_expr(object)?;
                             let inner = self.insert_cast_if_needed(inner, ValType::I64);
-                            return Ok(Some(CHIRExpr::new(
-                                CHIRExprKind::Call { func_idx, args: vec![inner] },
-                                Type::String, self.str_val_ty(),
-                            )));
+                            return Ok(Some(self.scalar_str_call(func_idx, inner)));
                         }
                     }
                     "toFloat64" => {
@@ -5861,10 +5869,7 @@ impl<'a> LoweringContext<'a> {
                         let inner = self.lower_expr(object)?;
                         let inner = self.insert_cast_if_needed(inner, ValType::I64);
                         if let Some(&func_idx) = self.func_indices.get("__i64_to_str") {
-                            return Ok(Some(CHIRExpr::new(
-                                CHIRExprKind::Call { func_idx, args: vec![inner] },
-                                Type::String, self.str_val_ty(),
-                            )));
+                            return Ok(Some(self.scalar_str_call(func_idx, inner)));
                         }
                     }
                     _ => {}
@@ -5876,10 +5881,7 @@ impl<'a> LoweringContext<'a> {
                     let inner = self.lower_expr(object)?;
                     let inner = self.insert_cast_if_needed(inner, ValType::I32);
                     if let Some(&func_idx) = self.func_indices.get("__rune_to_str") {
-                        return Ok(Some(CHIRExpr::new(
-                            CHIRExprKind::Call { func_idx, args: vec![inner] },
-                            Type::String, self.str_val_ty(),
-                        )));
+                        return Ok(Some(self.scalar_str_call(func_idx, inner)));
                     }
                 }
             }
@@ -5889,10 +5891,7 @@ impl<'a> LoweringContext<'a> {
                         if let Some(&func_idx) = self.func_indices.get("__f64_to_str") {
                             let inner = self.lower_expr(object)?;
                             let inner = self.insert_cast_if_needed(inner, ValType::F64);
-                            return Ok(Some(CHIRExpr::new(
-                                CHIRExprKind::Call { func_idx, args: vec![inner] },
-                                Type::String, self.str_val_ty(),
-                            )));
+                            return Ok(Some(self.scalar_str_call(func_idx, inner)));
                         }
                     }
                     "toInt64" => {
@@ -5907,10 +5906,7 @@ impl<'a> LoweringContext<'a> {
                         let inner = self.lower_expr(object)?;
                         let inner = self.insert_cast_if_needed(inner, ValType::F64);
                         if let Some(&func_idx) = self.func_indices.get("__f64_to_str") {
-                            return Ok(Some(CHIRExpr::new(
-                                CHIRExprKind::Call { func_idx, args: vec![inner] },
-                                Type::String, self.str_val_ty(),
-                            )));
+                            return Ok(Some(self.scalar_str_call(func_idx, inner)));
                         }
                     }
                     _ => {}
@@ -5920,10 +5916,7 @@ impl<'a> LoweringContext<'a> {
                 if method == "toString" {
                     let inner = self.lower_expr(object)?;
                     if let Some(&func_idx) = self.func_indices.get("__bool_to_str") {
-                        return Ok(Some(CHIRExpr::new(
-                            CHIRExprKind::Call { func_idx, args: vec![inner] },
-                            Type::String, self.str_val_ty(),
-                        )));
+                        return Ok(Some(self.scalar_str_call(func_idx, inner)));
                     }
                 }
             }

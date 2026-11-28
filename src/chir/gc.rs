@@ -173,13 +173,149 @@ fn mark_unsafe_ty(ty: &Type, out: &mut HashSet<String>) {
     }
 }
 
+/// G8c：无类型注解变量的初值「语法类型」推断。只识别安全网必须看见的构造：
+/// 容器构造调用（`HashMap<K,V>()`/`HashSet<T>()`/`ArrayList<T>()`/`Array<T>()`
+/// 等带显式类型实参）、`Some(x)`/`Option(x)`、数组字面量、块/if/match 的结果。
+/// 未知形态返回 None（保守不标记——漏检交由 CHIR 安全扫描或运行期兜底）。
+fn infer_init_ty(value: &crate::ast::Expr) -> Option<Type> {
+    use crate::ast::Expr;
+    match value {
+        Expr::String(_) | Expr::Interpolate(_) => Some(Type::String),
+        Expr::Array(elems) => {
+            let elem = elems
+                .iter()
+                .find_map(infer_init_ty)
+                .unwrap_or(Type::Int64);
+            Some(Type::Array(Box::new(elem)))
+        }
+        Expr::Some(inner) => Some(Type::Option(Box::new(
+            infer_init_ty(inner).unwrap_or(Type::Int64),
+        ))),
+        Expr::Call { name, type_args, args, .. }
+        | Expr::ConstructorCall { name, type_args, args, .. } => {
+            if let Some(targs) = type_args {
+                if !targs.is_empty() {
+                    return Some(Type::Struct(name.clone(), targs.clone()));
+                }
+            }
+            // Some("x") / Option("x") 无显式类型实参时也按 Option<内层> 处理。
+            if name == "Some" || name == "Option" {
+                let t = args
+                    .first()
+                    .and_then(infer_init_ty)
+                    .unwrap_or(Type::Int64);
+                return Some(Type::Option(Box::new(t)));
+            }
+            None
+        }
+        Expr::Block(_, Some(res)) => infer_init_ty(res),
+        Expr::If { then_branch, else_branch, .. } => {
+            infer_init_ty(then_branch).or_else(|| else_branch.as_deref().and_then(infer_init_ty))
+        }
+        Expr::Match { arms, .. } => arms.iter().find_map(|a| infer_init_ty(&a.body)),
+        _ => None,
+    }
+}
+
+/// G8c：String API 中「GC 子集未实现或实现有误」的方法名。程序中出现任一即令
+/// String 回退线性表示（线性路径与默认路径逐字节一致，保证语义正确）。这也覆盖
+/// 接收者静态类型推断失败、绕过 GC 分派 bail 的情形（如 `numStr.toInt64()` 被当作
+/// 数值方法处理）。核心子集（toString/isEmpty/contains/startsWith/endsWith/size/
+/// 拼接/插值/==/compare）不在表内，benches/gc/strings 仍保持 GC String。
+const UNSUPPORTED_STRING_METHODS: &[&str] = &[
+    "toArray", "indexOf", "lastIndexOf", "replace", "split", "substring",
+    "toInt64", "trim", "trimAscii", "trimStart", "trimEnd", "toAsciiLower",
+    "toAsciiUpper", "padStart", "padEnd", "count", "lines", "isBlank",
+    "compareTo", "join", "runes", "chars", "repeat",
+];
+
+fn expr_has_unsupported_string_op(expr: &crate::ast::Expr) -> bool {
+    use crate::ast::Expr;
+    match expr {
+        Expr::MethodCall { object, method, args, named_args, type_args } => {
+            if UNSUPPORTED_STRING_METHODS.contains(&method.as_str()) {
+                return true;
+            }
+            let _ = type_args;
+            expr_has_unsupported_string_op(object)
+                || args.iter().any(expr_has_unsupported_string_op)
+                || named_args.iter().any(|(_, e)| expr_has_unsupported_string_op(e))
+        }
+        Expr::Call { args, named_args, .. } | Expr::ConstructorCall { args, named_args, .. } => {
+            args.iter().any(expr_has_unsupported_string_op)
+                || named_args.iter().any(|(_, e)| expr_has_unsupported_string_op(e))
+        }
+        Expr::Binary { left, right, .. } => {
+            expr_has_unsupported_string_op(left) || expr_has_unsupported_string_op(right)
+        }
+        Expr::Unary { expr, .. } | Expr::PostfixIncr(expr) | Expr::PostfixDecr(expr)
+        | Expr::PrefixIncr(expr) | Expr::PrefixDecr(expr) | Expr::Field { object: expr, .. }
+        | Expr::TupleIndex { object: expr, .. } | Expr::Some(expr) | Expr::Throw(expr) => {
+            expr_has_unsupported_string_op(expr)
+        }
+        Expr::Return(opt) => opt.as_deref().map_or(false, expr_has_unsupported_string_op),
+        Expr::Array(es) | Expr::Tuple(es) => es.iter().any(expr_has_unsupported_string_op),
+        Expr::Index { array, index } => {
+            expr_has_unsupported_string_op(array) || expr_has_unsupported_string_op(index)
+        }
+        Expr::If { cond, then_branch, else_branch } => {
+            expr_has_unsupported_string_op(cond)
+                || expr_has_unsupported_string_op(then_branch)
+                || else_branch.as_deref().map_or(false, expr_has_unsupported_string_op)
+        }
+        Expr::Block(stmts, res) => {
+            stmts.iter().any(stmt_has_unsupported_string_op)
+                || res.as_deref().map_or(false, expr_has_unsupported_string_op)
+        }
+        Expr::Match { expr, arms } => {
+            expr_has_unsupported_string_op(expr)
+                || arms.iter().any(|a| expr_has_unsupported_string_op(&a.body))
+        }
+        _ => false,
+    }
+}
+
+fn stmt_has_unsupported_string_op(stmt: &crate::ast::Stmt) -> bool {
+    use crate::ast::Stmt;
+    match stmt {
+        Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Const { value, .. } => {
+            expr_has_unsupported_string_op(value)
+        }
+        Stmt::Expr(e) | Stmt::Return(Some(e)) => expr_has_unsupported_string_op(e),
+        Stmt::Assign { value, .. } => expr_has_unsupported_string_op(value),
+        Stmt::While { cond, body } | Stmt::DoWhile { cond, body } => {
+            expr_has_unsupported_string_op(cond)
+                || body.iter().any(stmt_has_unsupported_string_op)
+        }
+        Stmt::For { iterable, body, .. } => {
+            expr_has_unsupported_string_op(iterable)
+                || body.iter().any(stmt_has_unsupported_string_op)
+        }
+        Stmt::Loop { body } | Stmt::UnsafeBlock { body } => {
+            body.iter().any(stmt_has_unsupported_string_op)
+        }
+        Stmt::WhileLet { expr, body, .. } => {
+            expr_has_unsupported_string_op(expr)
+                || body.iter().any(stmt_has_unsupported_string_op)
+        }
+        Stmt::LocalFunc(f) => f.body.iter().any(stmt_has_unsupported_string_op),
+        _ => false,
+    }
+}
+
 fn walk_stmt_types(stmts: &[crate::ast::Stmt], out: &mut HashSet<String>) {
     use crate::ast::Stmt;
     for st in stmts {
         match st {
-            Stmt::Let { ty, .. } | Stmt::Var { ty, .. } | Stmt::Const { ty, .. } => {
+            Stmt::Let { ty, value, .. }
+            | Stmt::Var { ty, value, .. }
+            | Stmt::Const { ty, value, .. } => {
                 if let Some(t) = ty {
                     mark_unsafe_ty(t, out);
+                } else if let Some(t) = infer_init_ty(value) {
+                    // G8c：无注解局部变量——按初值语法推断容器类型，确保
+                    // `let m = HashMap<Int64, MyClass>()` 中的类被标记回退。
+                    mark_unsafe_ty(&t, out);
                 }
             }
             Stmt::While { body, .. }
@@ -254,9 +390,18 @@ fn stmts_have_string_container(stmts: &[crate::ast::Stmt]) -> bool {
     use crate::ast::Stmt;
     for st in stmts {
         match st {
-            Stmt::Let { ty, .. } | Stmt::Var { ty, .. } | Stmt::Const { ty, .. } => {
+            Stmt::Let { ty, value, .. }
+            | Stmt::Var { ty, value, .. }
+            | Stmt::Const { ty, value, .. } => {
                 if let Some(t) = ty {
                     if is_linear_container_of_string(t) {
+                        return true;
+                    }
+                } else if let Some(t) = infer_init_ty(value) {
+                    // G8c：无注解局部变量——`let s = ["a","b"]` / `let sm =
+                    // HashMap<String,Int64>()` / `let o = Some("s")` 等推断出
+                    // 线性容器承载 String 时触发整程序 String 回退。
+                    if is_linear_container_of_string(&t) {
                         return true;
                     }
                 }
@@ -303,6 +448,50 @@ fn stmts_have_string_container(stmts: &[crate::ast::Stmt]) -> bool {
 /// 整个程序的 String 回退线性表示（与类安全网同构）。裸 String 的局部/参数/
 /// 返回仍可走 GC ref，故只在容器内触发。
 pub fn string_must_fallback(program: &Program) -> bool {
+    // G8c：出现 GC 子集未实现的 String 方法（toArray/indexOf/replace/split/
+    // substring/toInt64/trim/…）时整程序回退线性 String —— 线性路径与默认路径
+    // 逐字节一致，避免 GC 子集外的静默错误。
+    for f in &program.functions {
+        if f.body.iter().any(stmt_has_unsupported_string_op) {
+            return true;
+        }
+    }
+    for c in &program.classes {
+        for init in &c.inits {
+            if init.body.iter().any(stmt_has_unsupported_string_op) {
+                return true;
+            }
+        }
+        if let Some(init) = &c.init {
+            if init.body.iter().any(stmt_has_unsupported_string_op) {
+                return true;
+            }
+        }
+        for m in &c.methods {
+            if m.func.body.iter().any(stmt_has_unsupported_string_op) {
+                return true;
+            }
+        }
+    }
+    for sd in &program.structs {
+        for init in &sd.inits {
+            if init.body.iter().any(stmt_has_unsupported_string_op) {
+                return true;
+            }
+        }
+    }
+    for ext in &program.extends {
+        for m in &ext.methods {
+            if m.body.iter().any(stmt_has_unsupported_string_op) {
+                return true;
+            }
+        }
+    }
+    for c in &program.constants {
+        if expr_has_unsupported_string_op(&c.init) {
+            return true;
+        }
+    }
     // 类/结构体字段：类含 String 字段即回退为线性布局，故裸 String 也算不安全。
     for c in &program.classes {
         if c.fields.iter().any(|f| type_contains_string(&f.ty)) {
@@ -549,6 +738,10 @@ impl GcTypeMap {
             // 保留线性表示 —— 安全网 exclude 的一种前置强制形式。
             let ok = cd.implements.is_empty()
                 && cd.type_params.is_empty()
+                // G8c：泛型单态化产物（如 `Box$Int64`/`Stack$Int64`）不迁移——
+                // 其字段/方法布局常与泛型特化路径耦合，迁移后产生非法 wasm
+                // （generic_advanced 的 i64.extend_i32_s 类型错）。保持线性更安全。
+                && !cd.name.contains('$')
                 && !unsafe_names.contains(&cd.name)
                 && root != "Exception";
             let entry = group_ok.entry(root).or_insert(true);

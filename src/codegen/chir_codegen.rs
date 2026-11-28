@@ -1063,10 +1063,12 @@ impl CHIRCodeGen {
                 let mut bytes = Vec::new();
                 bytes.extend_from_slice(&(s.len() as i32).to_le_bytes());
                 bytes.extend_from_slice(s.as_bytes());
-                if self.gc {
+                if self.gc_types.gc_string() {
                     // G8：--gc 下字符串字面量仅由 `array.new_data` 读取。活动
                     // 数据段在实例化后即被丢弃，无法再用作 array.new_data 的源，
                     // 故必须发为被动段（passive）。
+                    // G8c：String 回退线性（gc_string=false）时仍须发活动段，否则
+                    // 线性路径读到的地址未被初始化（表现为字面量全 0/空）。
                     data.passive(bytes);
                 } else {
                     data.active(0, &ConstExpr::i32_const(*addr as i32), bytes);
@@ -1111,7 +1113,7 @@ impl CHIRCodeGen {
         module.section(&elements);
         // G8：--gc 下 `array.new_data` 引用数据段索引，需在 code 段之前声明
         // DataCount 段（否则验证器认为数据段数为 0）。
-        if self.gc && !self.string_data.is_empty() {
+        if self.gc_types.gc_string() && !self.string_data.is_empty() {
             let mut dc = wasm_encoder::DataCountSection { count: self.string_data.len() as u32 };
             module.section(&dc);
         }
