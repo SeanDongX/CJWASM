@@ -228,15 +228,29 @@ enum TopDeclIdx {
     Const(usize),
 }
 
+/// 3.2.3.1(4) 解析期“声明前使用”检查命中的违规种类。
+enum OrderUseViolation {
+    /// 初始化式引用了其后才声明的顶层变量（消息携带变量名）。
+    Var(String),
+    /// 初始化式引用了其后才声明的类型的 static 变量。
+    Static {
+        field: String,
+        init: String,
+    },
+}
+
 /// 3.2.3.1(4)：返回首个“引用了其后才声明的顶层变量”的（变量名, 引用者种类）描述。
 /// 仅在无 import / 无 package 的单文件程序上调用（调用方保证），避免影响 std 与多文件。
+///
+/// w64a：同时判定 3.3.2.2(9)——顶层变量初始化式引用其后声明的 class/struct
+/// static 变量（`var g = S.sv` 且 `struct S` 在 `g` 之后声明）。
 fn first_global_use_before_decl(
     order: &[TopDeclIdx],
     consts: &[ConstDef],
     funcs: &[Function],
     structs: &[StructDef],
     classes: &[ClassDef],
-) -> Option<String> {
+) -> Option<OrderUseViolation> {
     use std::collections::HashMap;
     let mut gpos: HashMap<&str, usize> = HashMap::new();
     for (pos, d) in order.iter().enumerate() {
@@ -246,7 +260,35 @@ fn first_global_use_before_decl(
             }
         }
     }
-    if gpos.is_empty() {
+    // 类型名 → 声明位置；static 字段名 → 该类型的声明位置。
+    let mut type_pos: HashMap<&str, usize> = HashMap::new();
+    let mut static_pos: HashMap<(&str, &str), usize> = HashMap::new();
+    for (pos, d) in order.iter().enumerate() {
+        match *d {
+            TopDeclIdx::Struct(i) => {
+                if let Some(s) = structs.get(i) {
+                    type_pos.insert(s.name.as_str(), pos);
+                    for fld in &s.fields {
+                        if fld.is_static {
+                            static_pos.insert((s.name.as_str(), fld.name.as_str()), pos);
+                        }
+                    }
+                }
+            }
+            TopDeclIdx::Class(i) => {
+                if let Some(c) = classes.get(i) {
+                    type_pos.insert(c.name.as_str(), pos);
+                    for fld in &c.fields {
+                        if fld.is_static {
+                            static_pos.insert((c.name.as_str(), fld.name.as_str()), pos);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if gpos.is_empty() && static_pos.is_empty() {
         return None;
     }
     for (pos, d) in order.iter().enumerate() {
@@ -296,7 +338,26 @@ fn first_global_use_before_decl(
         for r in refs {
             if let Some(&gp) = gpos.get(r.as_str()) {
                 if gp > pos {
-                    return Some(r);
+                    return Some(OrderUseViolation::Var(r));
+                }
+            }
+        }
+        // 顶层变量初始化式中的 `Type.static` 引用：static 所属类型若在后声明即非法。
+        if let TopDeclIdx::Const(i) = *d {
+            if let Some(c) = consts.get(i) {
+                for (ty, field) in crate::sema::order_static_refs_in_expr(&c.init) {
+                    // `ty` 必须是本文件声明的类型（被局部/参数同名遮蔽的保守跳过）。
+                    if type_pos.get(ty.as_str()).is_none() {
+                        continue;
+                    }
+                    if let Some(&sp) = static_pos.get(&(ty.as_str(), field.as_str())) {
+                        if sp > pos {
+                            return Some(OrderUseViolation::Static {
+                                field,
+                                init: c.name.clone(),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1162,16 +1223,27 @@ impl Parser {
         // w27c 3.2.3.1(4)：顶层变量必须在声明之前使用（函数/结构体/类体引用其后声明的
         // 顶层变量即非法）。仅无 import / 无 package 的单文件程序判定，std 与多文件不受影响。
         if imports.is_empty() && package_name.is_none() {
-            if let Some(name) =
+            if let Some(violation) =
                 first_global_use_before_decl(&decl_order, &constants, &functions, &structs, &classes)
             {
-                return self.bail(ParseError::UnexpectedToken(
-                    Token::Ident(name.clone()),
-                    format!(
-                        "顶层变量 '{}' 在其声明/初始化之前被使用（3.2.3.1(4)）",
-                        name
-                    ),
-                ));
+                return match violation {
+                    OrderUseViolation::Var(name) => self.bail(ParseError::UnexpectedToken(
+                        Token::Ident(name.clone()),
+                        format!(
+                            "顶层变量 '{}' 在其声明/初始化之前被使用（3.2.3.1(4)）",
+                            name
+                        ),
+                    )),
+                    OrderUseViolation::Static { field, init } => {
+                        self.bail(ParseError::UnexpectedToken(
+                            Token::Ident(field.clone()),
+                            format!(
+                                "global/static variable '{}' is used before initialization during initializing '{}'（3.3.2.2(9)）",
+                                field, init
+                            ),
+                        ))
+                    }
+                };
             }
         }
         // 13.1.3.5(3)：@C 结构体字段必须是满足 CType 约束的类型。

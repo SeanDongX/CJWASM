@@ -22,8 +22,12 @@ pub fn l1_std_top_modules() -> &'static [&'static str] {
     L1_STD_TOP
 }
 
-/// 将 quote(...) 宏调用内容替换为空（quote()），避免词法错误（如 \( \) 和关键字）
-/// quote 内部是原始 token 模板，cjwasm 不执行宏展开，只需保留调用外壳
+/// 将 quote(...) 宏调用内容替换为插值表达式占位形式，避免词法错误（如 \( \) 和关键字）。
+///
+/// quote 内部是原始 token 模板，cjwasm 不执行宏展开，只需保留调用外壳。w64a：
+/// 为检查 `ToTokens` 约束（14.1.1(6)）与“Tokens 只能与 Tokens 相加”
+/// （14.1.2(4)），把 `$ident` / `$(expr)` 代码插值抽取为 `quote(__Q__(e...))`，
+/// 由解析器保留为 `Expr::Quote` 的插值表达式；无插值时退化为 `quote()`。
 fn strip_quote_contents(source: &str) -> String {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -32,32 +36,139 @@ fn strip_quote_contents(source: &str) -> String {
     while i < len {
         // 检查是否以 "quote(" 开始（quote 后紧跟括号）
         if i + 6 <= len && &bytes[i..i + 6] == b"quote(" {
-            out.push_str("quote()");
-            i += 6; // skip "quote("
-            // 消费直到匹配的 ')'，跟踪嵌套深度
+            i += 6; // 跳过 "quote("
             let mut depth = 1usize;
+            let mut interps: Vec<String> = Vec::new();
+            // 消费直到匹配的 ')'，跟踪嵌套深度，同时抽取代码插值。
             while i < len && depth > 0 {
-                let ch = bytes[i];
-                if ch == b'(' {
-                    depth += 1;
-                } else if ch == b')' {
-                    depth -= 1;
-                } else if ch == b'"' {
-                    // 跳过字符串字面量
-                    i += 1;
-                    while i < len {
-                        let sc = bytes[i];
-                        if sc == b'\\' {
-                            i += 2;
-                            continue;
+                match bytes[i] {
+                    // 转义序列（如 \$、\(、\)）：跳过下一字节，不参与计数/插值。
+                    b'\\' => {
+                        i += 2;
+                    }
+                    b'"' => {
+                        // 跳过字符串字面量（其中的 '(' ')' '$' 均非结构字符）。
+                        i += 1;
+                        while i < len {
+                            let sc = bytes[i];
+                            if sc == b'\\' {
+                                i += 2;
+                                continue;
+                            }
+                            if sc == b'"' {
+                                break;
+                            }
+                            i += 1;
                         }
-                        if sc == b'"' {
+                        if i < len {
+                            i += 1;
+                        }
+                    }
+                    b'$' => {
+                        let mut j = i + 1;
+                        if j < len && bytes[j] == b'(' {
+                            // $(expr)：定位与之匹配的 ')'（跳过字符串与转义）。
+                            j += 1;
+                            let inner_start = j;
+                            let mut d = 1i32;
+                            while j < len && d > 0 {
+                                match bytes[j] {
+                                    b'\\' => {
+                                        j += 2;
+                                        continue;
+                                    }
+                                    b'"' => {
+                                        j += 1;
+                                        while j < len {
+                                            let sc = bytes[j];
+                                            if sc == b'\\' {
+                                                j += 2;
+                                                continue;
+                                            }
+                                            if sc == b'"' {
+                                                break;
+                                            }
+                                            j += 1;
+                                        }
+                                        if j < len {
+                                            j += 1;
+                                        }
+                                        continue;
+                                    }
+                                    b'(' => d += 1,
+                                    b')' => d -= 1,
+                                    _ => {}
+                                }
+                                if d > 0 {
+                                    j += 1;
+                                }
+                            }
+                            if d == 0 && j < len {
+                                let text = &source[inner_start..j];
+                                if !text.trim().is_empty() {
+                                    interps.push(text.to_string());
+                                }
+                                i = j + 1;
+                            } else {
+                                i = j;
+                            }
+                        } else if j < len && bytes[j] == b'`' {
+                            // $`raw ident`：反引号原始标识符插值。
+                            j += 1;
+                            while j < len && bytes[j] != b'`' {
+                                j += 1;
+                            }
+                            if j < len {
+                                interps.push(source[i + 1..=j].to_string());
+                                i = j + 1;
+                            } else {
+                                i = j;
+                            }
+                        } else if j < len
+                            && (bytes[j].is_ascii_alphabetic()
+                                || bytes[j] == b'_'
+                                || bytes[j] >= 0x80)
+                        {
+                            // $ident：简单标识符插值（按字节推进到非标识符字符）。
+                            while j < len
+                                && (bytes[j].is_ascii_alphanumeric()
+                                    || bytes[j] == b'_'
+                                    || bytes[j] >= 0x80)
+                            {
+                                j += 1;
+                            }
+                            let text = &source[i + 1..j];
+                            if !text.is_empty() {
+                                interps.push(text.to_string());
+                            }
+                            i = j;
+                        } else {
+                            // 孤立 '$'（无操作数）：保持原有词法/校验行为。
+                            i += 1;
+                        }
+                    }
+                    b'(' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
                             break;
                         }
+                    }
+                    _ => {
                         i += 1;
                     }
                 }
-                i += 1;
+            }
+            if interps.is_empty() {
+                out.push_str("quote()");
+            } else {
+                out.push_str("quote(__Q__(");
+                out.push_str(&interps.join(", "));
+                out.push_str("))");
             }
             continue;
         }
@@ -2007,6 +2118,30 @@ extend<T> Array<T> <: SortByExtension<T> {
         let out = strip_quote_contents(source);
         assert!(out.contains("中文"));
         assert!(out.contains("r'严'"));
+    }
+
+    #[test]
+    fn test_strip_quote_contents_extracts_interpolations() {
+        // w64a：无插值 → quote()；$ident / $(expr) 抽取为 __Q__(...)。
+        assert_eq!(strip_quote_contents("let t = quote(a + b)"), "let t = quote()");
+        assert_eq!(
+            strip_quote_contents("let t = quote(a + $x)"),
+            "let t = quote(__Q__(x))"
+        );
+        assert_eq!(
+            strip_quote_contents("let t = quote(2 + $(v + 1))"),
+            "let t = quote(__Q__(v + 1))"
+        );
+        // 字符串内的 `$` 与 `quote(` 不参与抽取。
+        assert_eq!(
+            strip_quote_contents("let t = quote(\"$x\" + $y)"),
+            "let t = quote(__Q__(y))"
+        );
+        // 转义 `\$` 不是插值。
+        assert_eq!(
+            strip_quote_contents("let t = quote(\\$x)"),
+            "let t = quote()"
+        );
     }
 
     #[test]

@@ -90,6 +90,17 @@ pub enum Expr {
     /// 字符串插值 "Hello, ${name}!"
     /// 各部分依次为字面量文本或表达式
     Interpolate(Vec<InterpolatePart>),
+    /// quote(...) 表达式（14.1）：结果类型为 Tokens。
+    ///
+    /// 流水线在词法前把 quote 内容替换为 `quote(__Q__(interp, ...))`，解析器
+    /// 仅保留其中的代码插值表达式（14.1.1）用于类型检查：
+    /// - 插值表达式须实现 `ToTokens`（14.1.1(6)）；
+    /// - `quote(x)` 的结果为 Tokens，只支持与 Tokens 相加（14.1.2(4)）。
+    /// 直接解析未经流水线转换的源码（单元测试等）时 `interpolations` 为空。
+    Quote {
+        /// `$ident` / `$(expr)` 插值内的表达式，按出现顺序。
+        interpolations: Vec<Expr>,
+    },
     /// 变量引用
     Var(String),
     /// C 互操作：按引用传递实参 `inout x`（13.1.2.3）。

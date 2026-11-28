@@ -99,6 +99,18 @@ pub fn mangle_name(name: &str, type_args: &[Type]) -> String {
     }
 }
 
+/// w64c：把实例集合转成按单态化名稳定排序的 Vec。
+///
+/// `HashSet` 的迭代顺序取决于进程随机哈希种子；若直接用其迭代顺序生成结构体/
+/// 枚举/类/函数节点，会改变程序节点顺序，进而改变函数 index、字符串数据段
+/// 地址、type 段编号，使同一源码两次编译的 wasm 字节不同。所有影响发射顺序
+/// 的遍历都走这里，按 `mangle_name` 排序（该名对每个实例唯一且稳定）。
+fn sorted_insts(insts: &HashSet<(String, Vec<Type>)>) -> Vec<(String, Vec<Type>)> {
+    let mut v: Vec<(String, Vec<Type>)> = insts.iter().cloned().collect();
+    v.sort_by_cached_key(|(name, args)| mangle_name(name, args));
+    v
+}
+
 /// 在类型中替换 TypeParam
 fn substitute_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
     match ty {
@@ -1646,11 +1658,19 @@ pub fn monomorphize_program(program: &mut Program) {
     // 以按具体类型实参特化，避免子类特化方法体内解析到泛型父方法导致的类型错配。
     expand_class_super_insts(program, &mut class_insts);
 
+    // w64c：实例集合的迭代顺序受随机哈希种子影响。所有会生成程序节点
+    // （结构体/枚举/类/函数）或影响其发射顺序的遍历都改用按单态化名稳定排序的
+    // 视图，保证同一源码两次编译产出逐字节相同的 wasm。
+    let func_insts_sorted = sorted_insts(&func_insts);
+    let struct_insts_sorted = sorted_insts(&struct_insts);
+    let enum_insts_sorted = sorted_insts(&enum_insts);
+    let class_insts_sorted = sorted_insts(&class_insts);
+
     // 收集类型实现信息用于约束检查
     let type_impls = collect_type_implementations(program);
 
     // 约束检查：泛型函数
-    for (name, type_args) in &func_insts {
+    for (name, type_args) in &func_insts_sorted {
         if let Some(def) = program
             .functions
             .iter()
@@ -1667,7 +1687,7 @@ pub fn monomorphize_program(program: &mut Program) {
     }
 
     // 约束检查：泛型结构体
-    for (name, type_args) in &struct_insts {
+    for (name, type_args) in &struct_insts_sorted {
         if let Some(def) = program
             .structs
             .iter()
@@ -1684,7 +1704,7 @@ pub fn monomorphize_program(program: &mut Program) {
     }
 
     // 约束检查：泛型枚举
-    for (name, type_args) in &enum_insts {
+    for (name, type_args) in &enum_insts_sorted {
         if let Some(def) = program
             .enums
             .iter()
@@ -1701,7 +1721,7 @@ pub fn monomorphize_program(program: &mut Program) {
     }
 
     // 约束检查：泛型类
-    for (name, type_args) in &class_insts {
+    for (name, type_args) in &class_insts_sorted {
         if let Some(def) = program
             .classes
             .iter()
@@ -1721,27 +1741,27 @@ pub fn monomorphize_program(program: &mut Program) {
     let mut struct_rewrites: HashMap<(String, Vec<Type>), String> = HashMap::new();
     let mut struct_pattern_rewrites: HashMap<String, String> = HashMap::new();
 
-    for (name, type_args) in &struct_insts {
+    for (name, type_args) in &struct_insts_sorted {
         let mangled = mangle_name(name, type_args);
         struct_rewrites.insert((name.clone(), type_args.clone()), mangled.clone());
         struct_pattern_rewrites.insert(mangled.clone(), mangled.clone());
     }
 
     // 泛型枚举也加入 struct_rewrites（枚举实例化名也需要重写）
-    for (name, type_args) in &enum_insts {
+    for (name, type_args) in &enum_insts_sorted {
         let mangled = mangle_name(name, type_args);
         struct_rewrites.insert((name.clone(), type_args.clone()), mangled.clone());
         struct_pattern_rewrites.insert(mangled.clone(), mangled.clone());
     }
 
     // 泛型类也加入 struct_rewrites
-    for (name, type_args) in &class_insts {
+    for (name, type_args) in &class_insts_sorted {
         let mangled = mangle_name(name, type_args);
         struct_rewrites.insert((name.clone(), type_args.clone()), mangled.clone());
         struct_pattern_rewrites.insert(mangled.clone(), mangled.clone());
     }
 
-    for (name, type_args) in &func_insts {
+    for (name, type_args) in &func_insts_sorted {
         let mangled = mangle_name(name, type_args);
         func_rewrites.insert((name.clone(), type_args.clone()), mangled);
     }
@@ -1753,7 +1773,7 @@ pub fn monomorphize_program(program: &mut Program) {
     };
 
     let mut new_structs = Vec::new();
-    for (name, type_args) in &struct_insts {
+    for (name, type_args) in &struct_insts_sorted {
         let def = program
             .structs
             .iter()
@@ -1810,7 +1830,7 @@ pub fn monomorphize_program(program: &mut Program) {
             .cloned()
             .collect();
         let mut specialized_struct_methods: Vec<Function> = Vec::new();
-        for (name, type_args) in &struct_insts {
+        for (name, type_args) in &struct_insts_sorted {
             let def = match program.structs.iter().find(|s| &s.name == name && s.type_params.len() == type_args.len()) {
                 Some(d) => d,
                 None => continue,
@@ -1873,7 +1893,7 @@ pub fn monomorphize_program(program: &mut Program) {
 
     // 泛型枚举单态化
     let mut new_enums = Vec::new();
-    for (name, type_args) in &enum_insts {
+    for (name, type_args) in &enum_insts_sorted {
         let def = program
             .enums
             .iter()
@@ -1908,7 +1928,7 @@ pub fn monomorphize_program(program: &mut Program) {
 
     // 泛型类单态化
     let mut new_classes = Vec::new();
-    for (name, type_args) in &class_insts {
+    for (name, type_args) in &class_insts_sorted {
         let def = program
             .classes
             .iter()
@@ -2102,7 +2122,7 @@ pub fn monomorphize_program(program: &mut Program) {
 
     // 泛型函数单态化（支持特化：若已存在同名非泛型函数，则优先使用）
     let mut new_functions = Vec::new();
-    for (name, type_args) in &func_insts {
+    for (name, type_args) in &func_insts_sorted {
         let mangled_name = mangle_name(name, type_args);
 
         // 泛型特化检查：若程序中已存在名为 mangled_name 的非泛型函数，跳过生成

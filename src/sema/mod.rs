@@ -9478,6 +9478,9 @@ impl<'a, 'i> InstantiationScan<'a, 'i> {
         match expr {
             // `inout x` 实参包装：内部表达式照常参与实例化扫描。
             Expr::Inout(inner) => self.scan_expr(inner),
+            // 14.1：quote 的插值表达式仅用于只读类型探测，不参与本扫描
+            //（避免其内部构造实参等检查误伤官方正例）。
+            Expr::Quote { .. } => {}
             Expr::Call { name, args, named_args, .. }
             | Expr::ConstructorCall { name, args, named_args, .. } => {
                 self.check_ctor_name(name);
@@ -17278,6 +17281,22 @@ pub(crate) fn order_refs_in_expr(e: &Expr) -> Vec<String> {
     v
 }
 
+/// 3.3.2.2(9)（w64a）：收集表达式中的 `Type.member` 限定引用（类型名, 成员名）。
+///
+/// 供解析器判定“顶层变量初始化式引用了其后声明的类型的 static 变量”；
+/// 仅识别对象为裸类型名（`Var`）的字段访问，局部变量同名遮蔽由调用方保守跳过。
+pub(crate) fn order_static_refs_in_expr(e: &Expr) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    walk_expr(e, &mut |x| {
+        if let Expr::Field { object, field } = x {
+            if let Expr::Var(ty) = &**object {
+                v.push((ty.clone(), field.clone()));
+            }
+        }
+    });
+    v
+}
+
 /// 3.2.3.1(4)（w27c）：收集函数体中对外层名字的引用，排除形参与体内任意
 /// 绑定名（含嵌套块/lambda 引入的同名局部，保守排除以避免误报遮蔽）。
 pub(crate) fn order_refs_in_body(params: &[Param], body: &[Stmt]) -> Vec<String> {
@@ -22259,6 +22278,8 @@ fn scan_ct_expr(
     match expr {
         // `inout x` 实参包装：内部表达式照常参与 break/continue/return 合法性检查。
         Expr::Inout(inner) => scan_ct_expr(inner, loop_depth, in_func, errors),
+        // 14.1：quote 的插值表达式仅用于只读类型探测，不参与控制转移扫描。
+        Expr::Quote { .. } => {}
         Expr::Break => {
             if loop_depth == 0 {
                 errors.push(SemanticError {
@@ -41262,6 +41283,74 @@ main() {}"#,
              class Ab <: Aa {}\n\
              func fg<X>(a: Aa) {}\n\
              func fh<X>(a: Ab) { fg<X>(a) }\n\
+             main() {}\n",
+        );
+    }
+
+    #[test]
+    fn test_w64a_quote_tokens_arithmetic() {
+        // 14.1.2(4)：quote 结果为 Tokens，只能与 Tokens 相加。
+        // 直接给出流水线转换后的 __Q__ 形态（Parser 亦接受该形态）。
+        let errs = assert_invalid(
+            "import std.ast.*\n\
+             main() {\n\
+             \x20   let t = quote(__Q__(x))\n\
+             \x20   let y = t + 1\n\
+             }\n",
+        );
+        assert!(errs.iter().any(|e| e.message.contains("Tokens")), "{:?}", errs);
+        // Tokens + Tokens 合法。
+        assert_valid(
+            "import std.ast.*\n\
+             main() {\n\
+             \x20   let t = quote(__Q__(1)) + quote(__Q__(2))\n\
+             }\n",
+        );
+    }
+
+    #[test]
+    fn test_w64a_quote_interpolation_requires_to_tokens() {
+        // 14.1.1(6)：插值表达式须实现 ToTokens；未实现的自定义 class 非法。
+        let errs = assert_invalid(
+            "import std.ast.*\n\
+             class C {}\n\
+             main() {\n\
+             \x20   let c = C()\n\
+             \x20   let t = quote(__Q__(c))\n\
+             }\n",
+        );
+        assert!(errs.iter().any(|e| e.message.contains("ToTokens")), "{:?}", errs);
+        // 显式实现 ToTokens 的用户类型合法。
+        assert_valid(
+            "import std.ast.*\n\
+             interface ToTokens {}\n\
+             class C <: ToTokens {}\n\
+             main() {\n\
+             \x20   let c = C()\n\
+             \x20   let t = quote(__Q__(c))\n\
+             }\n",
+        );
+    }
+
+    #[test]
+    fn test_w64a_global_init_static_declared_later() {
+        // 3.3.2.2(9)：全局初始化式引用其后声明的 struct static 变量非法。
+        assert_invalid(
+            "class C1 {\n\
+             \x20   static var sVar: Int32 = 0\n\
+             }\n\
+             var gInt1: Int32 = S1.sVar\n\
+             struct S1 {\n\
+             \x20   static var sVar: Int32 = C1.sVar\n\
+             }\n\
+             main() {}\n",
+        );
+        // 先声明后引用合法。
+        assert_valid(
+            "class C1 {\n\
+             \x20   static var sVar: Int32 = 0\n\
+             }\n\
+             var gInt1: Int32 = C1.sVar\n\
              main() {}\n",
         );
     }
