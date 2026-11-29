@@ -22,6 +22,29 @@ fn type_cast_wasm(name: &str) -> Option<ValType> {
     }
 }
 
+/// w85a(D7)：类型转换构造函数的结果 AST 类型。
+///
+/// 类型推断对 `Call` 形态的转换（如 `UInt32(4294967295)`）退化为 Int32/Int64，
+/// 丢掉有/无符号性（见 type_inference 对 `Expr::Call` 名字的分派）。转换本身
+/// 的语义结果类型是**目标类型**，故 lowering 以本函数的结果作为转换表达式的 AST
+/// 类型，避免后续 println/插值/`toString` 按有符号性打印（UInt32 4294967295 → -1）。
+fn type_cast_ast(name: &str) -> Option<crate::ast::Type> {
+    use crate::ast::Type;
+    match name {
+        "Float32" => Some(Type::Float32),
+        "Float64" => Some(Type::Float64),
+        "Int8" => Some(Type::Int8),
+        "Int16" => Some(Type::Int16),
+        "Int32" => Some(Type::Int32),
+        "Int64" => Some(Type::Int64),
+        "UInt8" => Some(Type::UInt8),
+        "UInt16" => Some(Type::UInt16),
+        "UInt32" => Some(Type::UInt32),
+        "UInt64" => Some(Type::UInt64),
+        _ => None,
+    }
+}
+
 /// 若语句是产生非 Unit 值的表达式语句（`Stmt::Expr(e)`），返回其结果类型与 WASM 类型。
 ///
 /// w54d：用于 try/catch 块的“末表达式即块值”语义（try 表达式值）。
@@ -3027,17 +3050,26 @@ impl<'a> LoweringContext<'a> {
                         }
                         let from_ty = inner.wasm_ty;
                         let to_ty = to_wasm;
+                        // w85a(D7)：转换结果的 AST 类型取目标类型（类型推断对 Call
+                        // 形态的转换丢有/无符号性，UInt32→Int32 导致按有符号打印）。
+                        // 仅对“无符号且宽度 > 31 位”的目标覆盖（UInt8/UInt16 值在
+                        // Int32 正区间内，按 Int32 显示无差异；Int8/Int16 等有符号
+                        // 目标维持既有 Int32 归一化以减少影响面）。
+                        let target_ast = match type_cast_ast(name) {
+                            Some(t @ (crate::ast::Type::UInt32 | crate::ast::Type::UInt64)) => t,
+                            _ => ty.clone(),
+                        };
                         // w61a：窄化转换 checked 范围检查（越界抛 OverflowException）。
-                        if let Some(e) = self.maybe_lower_checked_narrow_cast(name, &ty, &inner) {
+                        if let Some(e) = self.maybe_lower_checked_narrow_cast(name, &target_ast, &inner) {
                             return Ok(e);
                         }
                         // w69c：Int64↔UInt64 同宽符号转换的 checked 范围检查。
-                        if let Some(e) = self.maybe_lower_checked_sign64_cast(name, &ty, &inner) {
+                        if let Some(e) = self.maybe_lower_checked_sign64_cast(name, &target_ast, &inner) {
                             return Ok(e);
                         }
                         // w81a(D5/D6)：浮点→整数 checked 预检（NaN/±Inf/越界/负转无符号
                         // 抛可捕获 OverflowException，避免 wasm trunc trap）。
-                        if let Some(e) = self.maybe_lower_checked_float_to_int_cast(name, &ty, &inner) {
+                        if let Some(e) = self.maybe_lower_checked_float_to_int_cast(name, &target_ast, &inner) {
                             return Ok(e);
                         }
                         if from_ty == to_ty {
@@ -3046,7 +3078,7 @@ impl<'a> LoweringContext<'a> {
                             // 直接返回 inner，使 `UInt32(r'f')` 的结果类型仍是 Rune，
                             // 进而 println 按字符打印 'f' 而非码点 102。
                             let mut retagged = inner;
-                            retagged.ty = ty.clone();
+                            retagged.ty = target_ast.clone();
                             retagged.wasm_ty = to_ty;
                             return Ok(retagged);
                         }
@@ -3066,10 +3098,10 @@ impl<'a> LoweringContext<'a> {
                                 _ => 0xFFFFFFFFi64,
                             };
                             let mut ext = self.zero_extend_uint_to_i64(inner, mask);
-                            ext.ty = ty.clone();
+                            ext.ty = target_ast.clone();
                             return Ok(ext);
                         }
-                        let ast_ty = ty.clone();
+                        let ast_ty = target_ast.clone();
                         return Ok(CHIRExpr {
                             kind: CHIRExprKind::Cast { expr: Box::new(inner), from_ty, to_ty },
                             ty: ast_ty,
@@ -5771,17 +5803,26 @@ impl<'a> LoweringContext<'a> {
                         }
                         let from_ty = inner.wasm_ty;
                         let to_ty = to_wasm;
+                        // w85a(D7)：转换结果的 AST 类型取目标类型（类型推断对 Call
+                        // 形态的转换丢有/无符号性，UInt32→Int32 导致按有符号打印）。
+                        // 仅对“无符号且宽度 > 31 位”的目标覆盖（UInt8/UInt16 值在
+                        // Int32 正区间内，按 Int32 显示无差异；Int8/Int16 等有符号
+                        // 目标维持既有 Int32 归一化以减少影响面）。
+                        let target_ast = match type_cast_ast(name) {
+                            Some(t @ (crate::ast::Type::UInt32 | crate::ast::Type::UInt64)) => t,
+                            _ => ty.clone(),
+                        };
                         // w61a：窄化转换 checked 范围检查（越界抛 OverflowException）。
-                        if let Some(e) = self.maybe_lower_checked_narrow_cast(name, &ty, &inner) {
+                        if let Some(e) = self.maybe_lower_checked_narrow_cast(name, &target_ast, &inner) {
                             return Ok(e);
                         }
                         // w69c：Int64↔UInt64 同宽符号转换的 checked 范围检查。
-                        if let Some(e) = self.maybe_lower_checked_sign64_cast(name, &ty, &inner) {
+                        if let Some(e) = self.maybe_lower_checked_sign64_cast(name, &target_ast, &inner) {
                             return Ok(e);
                         }
                         // w81a(D5/D6)：浮点→整数 checked 预检（NaN/±Inf/越界/负转无符号
                         // 抛可捕获 OverflowException，避免 wasm trunc trap）。
-                        if let Some(e) = self.maybe_lower_checked_float_to_int_cast(name, &ty, &inner) {
+                        if let Some(e) = self.maybe_lower_checked_float_to_int_cast(name, &target_ast, &inner) {
                             return Ok(e);
                         }
                         if from_ty == to_ty {
@@ -5790,7 +5831,7 @@ impl<'a> LoweringContext<'a> {
                             // 直接返回 inner，使 `UInt32(r'f')` 的结果类型仍是 Rune，
                             // 进而 println 按字符打印 'f' 而非码点 102。
                             let mut retagged = inner;
-                            retagged.ty = ty.clone();
+                            retagged.ty = target_ast.clone();
                             retagged.wasm_ty = to_ty;
                             return Ok(retagged);
                         }
@@ -5810,10 +5851,10 @@ impl<'a> LoweringContext<'a> {
                                 _ => 0xFFFFFFFFi64,
                             };
                             let mut ext = self.zero_extend_uint_to_i64(inner, mask);
-                            ext.ty = ty.clone();
+                            ext.ty = target_ast.clone();
                             return Ok(ext);
                         }
-                        let ast_ty = ty.clone();
+                        let ast_ty = target_ast.clone();
                         return Ok(CHIRExpr {
                             kind: CHIRExprKind::Cast { expr: Box::new(inner), from_ty, to_ty },
                             ty: ast_ty,
@@ -22025,6 +22066,30 @@ mod tests {
         let chir = ctx.lower_expr(&pow).unwrap();
         assert_eq!(chir.wasm_ty, ValType::F64);
         assert!(matches!(&chir.kind, CHIRExprKind::MathBinary { op, .. } if op == "pow"));
+    }
+
+    #[test]
+    fn test_w85a_d7_conversion_result_ast_type() {
+        // w85a(D7)：`UInt32(<literal>)` 等类型转换的结果 AST 类型须为目标类型
+        // （类型推断对 Call 形态丢有/无符号性，导致 println/插值按有符号打印）。
+        assert_eq!(type_cast_ast("UInt32"), Some(Type::UInt32));
+        assert_eq!(type_cast_ast("Int64"), Some(Type::Int64));
+        assert_eq!(type_cast_ast("Float64"), Some(Type::Float64));
+        assert_eq!(type_cast_ast("NotAType"), None);
+
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let uint32 = Expr::Call {
+            name: "UInt32".into(),
+            type_args: None,
+            args: vec![Expr::Integer(4294967295)],
+            named_args: vec![],
+        };
+        let chir = ctx.lower_expr(&uint32).unwrap();
+        assert_eq!(chir.ty, Type::UInt32);
+        assert_eq!(chir.wasm_ty, ValType::I32);
     }
 
     // ── w55c: batch-55 回归单测 ──────────────────────────────────────────

@@ -1873,6 +1873,11 @@ impl Parser {
                 Ok(Expr::None)
             }
             Some(Token::Ok) => {
+                // w85a(D13)：支持 Ok<T>(value) 显式类型实参（与 Some<T> 一致，
+                // 类型实参在此仅作语法接受，值类型由上下文推断）。
+                if self.check(&Token::Lt) {
+                    let _type_args = self.parse_opt_type_args()?;
+                }
                 self.expect(Token::LParen)?;
                 let first = self.parse_expr()?;
                 let value = if self.check(&Token::Comma) {
@@ -1889,6 +1894,10 @@ impl Parser {
                 Ok(Expr::Ok(Box::new(value)))
             }
             Some(Token::Err) => {
+                // w85a(D13)：支持 Err<T>(value) 显式类型实参。
+                if self.check(&Token::Lt) {
+                    let _type_args = self.parse_opt_type_args()?;
+                }
                 self.expect(Token::LParen)?;
                 let first = self.parse_expr()?;
                 let value = if self.check(&Token::Comma) {
@@ -4423,6 +4432,15 @@ main() { Test.f<Array<Int64>>(1) }
         // enum_defs 判定（避免把 `Klass<Int64>.SCheck(...)` 误判为变体）。
         ok("enum Box2<T> { | Empty | Has(T) }\n\
             main() { let a = Box2<Int64>.Has(3)\n let b = Box2<Int64>.Empty\n a.count() }");
+    }
+
+    #[test]
+    fn test_w85a_d13_ok_err_explicit_type_args_parse() {
+        // w85a(D13)：`Ok<T>(v)` / `Err<T>(v)` 显式类型实参的构造器调用须能解析
+        //（与 `Some<T>(v)` 一致；类型实参在此仅作语法接受，值类型由上下文推断）。
+        parse_ok_only("enum Res<T> { | Ok(T) | Err(Int64) }\n\
+            main() { let a: Res<Int64> = Err<Int64>(20)\n let b = Ok<Int64>(5)\n a.count() + b.count() }");
+        parse_ok_only("main() { let x = Err<Int64>(7) }");
     }
 
     #[test]

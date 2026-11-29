@@ -5586,6 +5586,7 @@ fn is_builtin_free_call_name(name: &str) -> bool {
             | "ceil"
             | "trunc"
             | "nearest"
+            | "round"
             | "abs"
             | "neg"
             | "copysign"
@@ -9832,7 +9833,7 @@ impl<'a> Checker<'a> {
                 | "releaseArrayRawData"
                 | "acquireCStringRawPtr"
                 | "readCString"
-                | "sqrt" | "floor" | "ceil" | "trunc" | "nearest" | "abs" | "copysign"
+                | "sqrt" | "floor" | "ceil" | "trunc" | "nearest" | "round" | "abs" | "copysign"
                 | "neg" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp"
                 | "log" | "ln" | "log2" | "log10" | "pow" | "fmin" | "fmax" | "cbrt"
                 | "collectArray" | "println" | "print" | "panic" | "toString" | "sort"
@@ -10969,7 +10970,7 @@ impl<'a> Checker<'a> {
                     "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32",
                     "UInt64", "Float16", "Float32", "Float64", "Bool", "Rune", "String",
                     "Unit", "BigInt", "BigDecimal", "sqrt", "floor", "ceil", "trunc",
-                    "nearest", "abs", "copysign", "neg", "sin", "cos", "tan", "asin",
+                    "nearest", "round", "abs", "copysign", "neg", "sin", "cos", "tan", "asin",
                     "acos", "atan", "exp", "log", "ln", "log2", "log10", "pow", "fmin",
                     "fmax", "cbrt", "collectArray", "println", "print", "panic",
                     "toString", "sort", "now", "exit", "sleep", "random", "line",

@@ -11096,15 +11096,30 @@ impl CHIRCodeGen {
                 if index.wasm_ty == ValType::I64 {
                     func.instruction(&Instruction::I32WrapI64);
                 }
-                let elem_size = wasm_ty_bytes(value.wasm_ty) as i32;
+                // w85a(D14)：写侧步长/宽度必须与读侧（ArrayGet 按数组静态元素类型
+                // 取 wasm_ty_bytes(elem)）一致。此前按 value.wasm_ty 取步长，把 Int64
+                // 值写入 Array<UInt8>/Array<Int32>（4 字节槽）时按 8 字节跨步，导致
+                // `arr[i]=v` 越界清零相邻字节 / 中间索引丢写。目标数组静态类型为
+                // Array(elem) 时以 elem 为准，否则（如内置辅助以 Int32 指针局部承载
+                // 数组）回退 value 类型，保持既有行为。
+                let elem_wasm = match &array.ty {
+                    Type::Array(e) => match &**e {
+                        Type::Unit | Type::Nothing => ValType::I32,
+                        t => t.to_wasm(),
+                    },
+                    _ => value.wasm_ty,
+                };
+                let elem_size = wasm_ty_bytes(elem_wasm) as i32;
                 func.instruction(&Instruction::I32Const(elem_size));
                 func.instruction(&Instruction::I32Mul);
                 func.instruction(&Instruction::I32Add);
                 self.emit_expr(value, func);
                 if !self.expr_produces_wasm_value_ctx(value) {
-                    emit_zero(value.wasm_ty, func);
+                    emit_zero(elem_wasm, func);
+                } else if value.wasm_ty != elem_wasm {
+                    self.emit_cast(value.wasm_ty, elem_wasm, func);
                 }
-                emit_store(value.wasm_ty, func);
+                emit_store(elem_wasm, func);
                 self.expr_scratch_exit();
                 // ArraySet is Unit — no value produced
             }
@@ -11396,15 +11411,30 @@ impl CHIRCodeGen {
                 } else if index.wasm_ty == ValType::I64 {
                     func.instruction(&Instruction::I32WrapI64);
                 }
-                let elem_size = wasm_ty_bytes(value.wasm_ty) as i32;
+                // w85a(D14)：写侧步长/宽度必须与读侧（ArrayGet 按数组静态元素类型
+                // 取 wasm_ty_bytes(elem)）一致。此前按 value.wasm_ty 取步长，把 Int64
+                // 值写入 Array<UInt8>/Array<Int32>（4 字节槽）时按 8 字节跨步，导致
+                // `arr[i]=v` 越界清零相邻字节 / 中间索引丢写。目标数组静态类型为
+                // Array(elem) 时以 elem 为准，否则（如内置辅助以 Int32 指针局部承载
+                // 数组）回退 value 类型，保持既有行为。
+                let elem_wasm = match &array.ty {
+                    Type::Array(e) => match &**e {
+                        Type::Unit | Type::Nothing => ValType::I32,
+                        t => t.to_wasm(),
+                    },
+                    _ => value.wasm_ty,
+                };
+                let elem_size = wasm_ty_bytes(elem_wasm) as i32;
                 func.instruction(&Instruction::I32Const(elem_size));
                 func.instruction(&Instruction::I32Mul);
                 func.instruction(&Instruction::I32Add);
                 self.emit_expr(value, func);
                 if !self.expr_produces_wasm_value_ctx(value) {
-                    emit_zero(value.wasm_ty, func);
+                    emit_zero(elem_wasm, func);
+                } else if value.wasm_ty != elem_wasm {
+                    self.emit_cast(value.wasm_ty, elem_wasm, func);
                 }
-                emit_store(value.wasm_ty, func);
+                emit_store(elem_wasm, func);
                 self.expr_scratch_exit();
             }
             CHIRLValue::Slice { array, start, end } => {

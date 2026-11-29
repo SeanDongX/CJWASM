@@ -5237,6 +5237,7 @@ fn is_prelude_identifier(name: &str) -> bool {
             | "ceil"
             | "trunc"
             | "nearest"
+            | "round"
             | "pow"
             | "fmin"
             | "fmax"
