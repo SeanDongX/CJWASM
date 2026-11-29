@@ -1490,7 +1490,43 @@ impl GcTypeMap {
         //
         // 阶段 7b：`CJWASM_GC_IFACE_PROTO=1` 时放开该排除——接口静态类型改走
         // `(ref null $GObject)`，实现类可进入 GC 候选（单实现原型）。
-        let proto_iface = std::env::var("CJWASM_GC_IFACE_PROTO").is_ok();
+        //
+        // 阶段 9a：未设 env 时**自动开启**（整程序接口实现类全 GC 候选才真正生效），
+        // env 仍可强制开/关：
+        //   - CJWASM_GC_IFACE_PROTO=0|false|off → 强制关（退回全线性接口表示）；
+        //   - 其他值（1/true/…）→ 强制开（与既有 is_ok 语义一致）；
+        //   - 未设置 → 自动：程序含接口、存在「extends 指向接口」的实现类、且不存在
+        //     经 implements 多超类型引入接口的实现类（后者无法进入 GC 候选，与 ref
+        //     槽混用会致非法 wasm）。下方 7c 安全网再收紧为「全部 extends 实现类均为
+        //     GC 候选」才真正生效，否则整体退回线性。
+        let proto_iface = match std::env::var("CJWASM_GC_IFACE_PROTO").ok().as_deref() {
+            Some("0") | Some("false") | Some("off") => false,
+            Some(_) => true,
+            None => {
+                let ifaces: HashSet<&str> =
+                    program.interfaces.iter().map(|i| i.name.as_str()).collect();
+                let any_extends_impl = program.classes.iter().any(|c| {
+                    c.extends
+                        .as_deref()
+                        .map(|p| ifaces.contains(p))
+                        .unwrap_or(false)
+                });
+                let any_multi_impl = program.classes.iter().any(|c| {
+                    c.implements.iter().any(|p| ifaces.contains(p.as_str()))
+                });
+                // 保守排除：接口含默认方法体（default_body）时，GC 原型下默认方法的
+                // 隐式 this 派发尚未支持（oop_containers_2 实测产生非法 wasm）。此类
+                // 程序不自动开启（env 仍可强制开）。
+                let has_default_method_iface = program
+                    .interfaces
+                    .iter()
+                    .any(|i| i.methods.iter().any(|m| m.default_body.is_some()));
+                any_extends_impl && !any_multi_impl && !has_default_method_iface
+            }
+        };
+        if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+            eprintln!("[gc] proto_iface={}", proto_iface);
+        }
         {
             let iface_names: HashSet<&str> =
                 program.interfaces.iter().map(|i| i.name.as_str()).collect();
