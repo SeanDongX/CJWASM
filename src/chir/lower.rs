@@ -1246,6 +1246,7 @@ fn lower_program_with(
             "__gc_linear_to_str", "__gc_str_concat", "__gc_str_eq", "__gc_str_compare",
             "__gc_str_contains", "__gc_str_starts_with", "__gc_str_ends_with",
             "__gc_print_str", "__gc_println_str",
+            "__gc_eprint_str", "__gc_eprintln_str",
         ].iter().enumerate() {
             func_indices.insert(name.to_string(), gc_base + k as u32);
         }

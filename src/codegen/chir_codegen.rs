@@ -188,6 +188,8 @@ const RT_GC_STR_STARTS_WITH: &str = "__gc_str_starts_with";
 const RT_GC_STR_ENDS_WITH: &str = "__gc_str_ends_with";
 const RT_GC_PRINT_STR: &str = "__gc_print_str";         // (ref) -> ()
 const RT_GC_PRINTLN_STR: &str = "__gc_println_str";     // (ref) -> ()
+const RT_GC_EPRINT_STR: &str = "__gc_eprint_str";       // (ref) -> ()  fd=2
+const RT_GC_EPRINTLN_STR: &str = "__gc_eprintln_str";   // (ref) -> ()  fd=2
 /// w61a：异常抛出时的调用栈快照复制（无参，读写模块级全局）。
 const RT_EXC_SNAPSHOT: &str = "__exc_snapshot";
 /// w61a：stdout 行缓冲写入/刷新（对齐 cjc 重定向输出的缓冲语义）。
@@ -939,9 +941,11 @@ impl CHIRCodeGen {
                 self.gc_str_globals.insert(s.clone(), next + k as u32);
             }
         }
-        // G8：--gc String 助手 9 个仅在启用 GC 时追加到 RT 函数末尾；默认路径完全
+        // G8：--gc String 助手仅在启用 GC 时追加到 RT 函数末尾；默认路径完全
         // 不引入这些函数/类型，保证无 --gc 输出与基线逐字节一致。
-        let extra_gc_rt: u32 = if self.gc_types.gc_string() { 9 } else { 0 };
+        // 11 个：linear_to_str / concat / eq / compare / contains / starts / ends
+        //        / print / println / eprint / eprintln
+        let extra_gc_rt: u32 = if self.gc_types.gc_string() { 11 } else { 0 };
 
         // ── 用户函数索引 = 导入数量 + 用户序号 ─────────────────────────
         // 支持重载：用 "name$arity" 修饰名精确匹配；原名作为 fallback
@@ -1112,6 +1116,7 @@ impl CHIRCodeGen {
                 RT_GC_LINEAR_TO_STR, RT_GC_STR_CONCAT, RT_GC_STR_EQ, RT_GC_STR_COMPARE,
                 RT_GC_STR_CONTAINS, RT_GC_STR_STARTS_WITH, RT_GC_STR_ENDS_WITH,
                 RT_GC_PRINT_STR, RT_GC_PRINTLN_STR,
+                RT_GC_EPRINT_STR, RT_GC_EPRINTLN_STR,
             ].iter().enumerate() {
                 self.func_indices.insert(name.to_string(), base + k as u32);
             }
@@ -1990,10 +1995,10 @@ impl CHIRCodeGen {
                 functions.function(ty_ss_i32);
                 rt_type_indices.push(ty_ss_i32);
             }
-            // print / println: [s] -> ()
+            // print / println / eprint / eprintln: [s] -> ()
             let ty_s_void = self.type_index(types);
             types.ty().function(vec![s], vec![]);
-            for _ in 0..2 {
+            for _ in 0..4 {
                 functions.function(ty_s_void);
                 rt_type_indices.push(ty_s_void);
             }
@@ -2216,8 +2221,10 @@ impl CHIRCodeGen {
         codes.function(&self.build_gc_str_affix(false)); // starts_with
         codes.function(&self.build_gc_str_affix(true));  // ends_with
         codes.function(&self.build_gc_str_contains());
-        codes.function(&self.build_gc_print_str(false, alloc_idx));
-        codes.function(&self.build_gc_print_str(true, alloc_idx));
+        codes.function(&self.build_gc_print_str(false, alloc_idx, 1));
+        codes.function(&self.build_gc_print_str(true, alloc_idx, 1));
+        codes.function(&self.build_gc_print_str(false, alloc_idx, 2));
+        codes.function(&self.build_gc_print_str(true, alloc_idx, 2));
     }
 
     fn gc_str_idx(&self) -> u32 {
@@ -2604,8 +2611,8 @@ impl CHIRCodeGen {
         f
     }
 
-    /// (ref) -> ()：把 GC 串逐字节拷到线性 scratch 后 fd_write（stdout）。
-    fn build_gc_print_str(&self, newline: bool, alloc_idx: u32) -> wasm_encoder::Function {
+    /// (ref) -> ()：把 GC 串逐字节拷到线性 scratch 后 fd_write（fd=1 stdout / fd=2 stderr）。
+    fn build_gc_print_str(&self, newline: bool, alloc_idx: u32, fd: i32) -> wasm_encoder::Function {
         use wasm_encoder::Instruction::*;
         let str_idx = self.gc_str_idx();
         // param 0 = ref; locals 1=len,2=ptr,3=i
@@ -2670,8 +2677,8 @@ impl CHIRCodeGen {
         f.instruction(&I32Store(Self::mem(4, 2)));
         // w61a 同步：stdout（fd==1）与线性打印助手一致经 __out_write 缓冲，
         // 避免 GC 串直写与标量缓冲写交织导致输出乱序（与 --gc 合入前的直写
-        // 序列内容/顺序一致，且与默认模式逐字节对齐）。
-        self.emit_print_write(1, &mut f);
+        // 序列内容/顺序一致，且与默认模式逐字节对齐）。stderr 直写。
+        self.emit_print_write(fd, &mut f);
         f.instruction(&End);
         f
     }
@@ -11071,7 +11078,9 @@ impl CHIRCodeGen {
                         && matches!(arg_expr.wasm_ty, ValType::Ref(_))
                     {
                         self.emit_expr(arg_expr, func);
-                        let rt = if *newline { RT_GC_PRINTLN_STR } else { RT_GC_PRINT_STR };
+                        let rt = if *fd == 2 {
+                            if *newline { RT_GC_EPRINTLN_STR } else { RT_GC_EPRINT_STR }
+                        } else if *newline { RT_GC_PRINTLN_STR } else { RT_GC_PRINT_STR };
                         if let Some(&idx) = self.func_indices.get(rt) {
                             func.instruction(&Instruction::Call(idx));
                         }

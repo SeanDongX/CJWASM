@@ -1323,8 +1323,10 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// __str_concat(a, b) 调用；无助手时退化为 a（保底）。
+    /// G8：--gc 下 String 为 GC ref，须走 __gc_str_concat 否则类型不符。
     fn gen_str_concat(&self, a: CHIRExpr, b: CHIRExpr) -> CHIRExpr {
-        match self.func_indices.get("__str_concat").copied() {
+        let name = if self.gc_string() { "__gc_str_concat" } else { "__str_concat" };
+        match self.func_indices.get(name).copied() {
             Some(idx) => CHIRExpr::new(
                 CHIRExprKind::Call { func_idx: idx, args: vec![a, b] },
                 Type::String, self.str_val_ty(),
@@ -2162,6 +2164,27 @@ impl<'a> LoweringContext<'a> {
         }
         self.tostring_func_idx_for(ty)
             .map(|(idx, _)| self.lower_tostring_call(val, idx))
+    }
+
+    /// G5b/--gc：ToString 文本化（接收者按自身 wasm 表示直传）。
+    ///
+    /// 与 `lower_tostring_value` 的区别：后者把接收者强转 i32（线性 ABI），
+    /// 在 `--gc` 下若接收者是 typed ref 会破坏 wasm 类型。这里保留 val 原样，
+    /// 并按 `str_val_ty()` 返回 GC 串。
+    fn lower_tostring_value_any(&mut self, val: CHIRExpr, ty: &Type) -> Option<CHIRExpr> {
+        if let Some(cls) = self.tostring_dispatch_class(ty) {
+            if let Some(e) = self.build_virtual_dispatch(
+                &cls, "toString", vec![val.clone()], Type::String, self.str_val_ty(),
+            ) {
+                return Some(e);
+            }
+        }
+        self.tostring_func_idx_for(ty).map(|(idx, _)| {
+            CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: idx, args: vec![val] },
+                Type::String, self.str_val_ty(),
+            )
+        })
     }
 
     /// w54a: 运行时助手索引查询（供 lower_stmt 等兄弟模块使用，避免暴露 func_indices）。
@@ -13409,6 +13432,18 @@ impl<'a> LoweringContext<'a> {
                     return self.gc_wrap_str(lin);
                 }
                 return inner;
+            }
+            // Option<T>（含类型注解解析出的 Struct("Option",[T])）：Some(x)/None
+            // 文本化（GC 可空 ref 或线性盒，lower_option_to_str 两者皆覆盖）。
+            if let Some(inner) = crate::chir::gc::option_inner(ty).cloned() {
+                return self.lower_option_to_str(val, inner);
+            }
+            // 实现 ToString 的类/struct/enum：--gc 下接收者可能是 typed ref，
+            // 按原表示直传（不做 i32 cast），返回 GC 串。
+            if self.has_tostring(ty) {
+                if let Some(e) = self.lower_tostring_value_any(val.clone(), ty) {
+                    return e;
+                }
             }
             // Int64/Bool/Float64 等标量：lower_scalar_to_str 在 gc 下自带 wrap。
             return self.lower_scalar_to_str(val);
