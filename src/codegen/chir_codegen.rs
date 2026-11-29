@@ -11943,7 +11943,15 @@ impl CHIRCodeGen {
             }
             CHIRExprKind::RefCast { expr: inner, heap_idx } => {
                 self.emit_expr(inner, func);
-                func.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(*heap_idx)));
+                // 任务包 #4（2.1b）：目标可空性由表达式结果类型决定。既有调用点
+                // （is/as 的 GC 路径）结果均为非空 typed ref，行为不变；GC
+                // ArrayList 的 Option<类> 元素取值需要可空 `ref.cast`（None=null）。
+                let nullable = matches!(expr.wasm_ty, ValType::Ref(rt) if rt.nullable);
+                if nullable {
+                    func.instruction(&Instruction::RefCastNullable(HeapType::Concrete(*heap_idx)));
+                } else {
+                    func.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(*heap_idx)));
+                }
             }
 
             // §10（A1）：Any GC struct 盒。

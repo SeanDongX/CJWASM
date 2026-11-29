@@ -763,6 +763,15 @@ impl<'a> LoweringContext<'a> {
                         Some(crate::ast::Type::Struct(n, a)) if n == "ArrayList" => {
                             let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
                             let list_chir = self.lower_expr(iterable)?;
+                            // 任务包 #4（2.1b）：GC ref 元素 → size/get 助手迭代。
+                            let list_ty = crate::ast::Type::Struct(
+                                "ArrayList".to_string(),
+                                vec![elem.clone()],
+                            );
+                            if let Some(l) = self.gc_al_layout(&list_ty) {
+                                let stmt = self.lower_for_gc_arraylist(var, list_chir, &l, body)?;
+                                return Ok(stmt);
+                            }
                             let stmt = self.lower_for_arraylist(var, list_chir, elem, body)?;
                             return Ok(stmt);
                         }
@@ -1392,6 +1401,24 @@ impl<'a> LoweringContext<'a> {
         match &base_ty {
             crate::ast::Type::Struct(name, args) if name == "ArrayList" => {
                 let elem = args.first().cloned().unwrap_or(crate::ast::Type::Int64);
+                // 任务包 #4（2.1b）：GC ref 元素走 `__gc_arraylist_set$T`。
+                if let Some(l) = self.gc_al_layout(&base_ty) {
+                    let set_idx = self.self_fn("set", &l)?;
+                    let obj = self.lower_expr(&base_expr)?;
+                    let obj = self.insert_cast_if_needed(obj, Self::gc_al_list_valty(&l));
+                    let idx = self.lower_expr(index)?;
+                    let idx = self.insert_cast_if_needed(idx, wasm_encoder::ValType::I32);
+                    let val = self.lower_expr_expected(value, Some(&l.elem_ty))?;
+                    let val = self.coerce_value_to_any(val, Some(&l.elem_ty));
+                    return Ok(Some(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Call {
+                            func_idx: set_idx,
+                            args: vec![obj, idx, val],
+                        },
+                        crate::ast::Type::Unit,
+                        wasm_encoder::ValType::I32,
+                    ))));
+                }
                 let elem_wasm = match &elem {
                     crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
                     t => t.to_wasm(),
@@ -2838,6 +2865,85 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// `for (x in list)`：ArrayList 布局 [len:i32][cap:i32][data:i32]，元素为 8 字节槽。
+    /// 任务包 #4（2.1b）：`for (x in list)`，list 为 GC `ArrayList<T_ref>`：
+    /// `let __list = list; let __n = size(__list); let i=0;
+    ///  while (i<__n) { let x = get(__list, i); body; i++ }`。
+    fn lower_for_gc_arraylist(
+        &mut self,
+        var: &str,
+        list_chir: crate::chir::CHIRExpr,
+        l: &crate::chir::GcArrayListLayout,
+        body: &[Stmt],
+    ) -> Result<CHIRStmt, String> {
+        use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRLValue, CHIRStmt};
+        use wasm_encoder::ValType;
+        let list_l = self.alloc_local_typed(
+            format!("__for_gcl_{}", var),
+            Self::gc_al_list_valty(l),
+        );
+        let n_l = self.alloc_local_typed(format!("__for_gck_{}", var), ValType::I32);
+        let i_l = self.alloc_local_typed(format!("__for_gci_{}", var), ValType::I32);
+        let elem_valty = self.gc_wasm_ty(&l.elem_ty);
+        let elem_l = self.alloc_local_typed(var.to_string(), elem_valty);
+        self.local_ast_types.insert(var.to_string(), l.elem_ty.clone());
+
+        let mut body_block = self.lower_loop_body_ctx(body)?;
+        let make_increment = || -> CHIRStmt {
+            CHIRStmt::Assign {
+                target: CHIRLValue::Local(i_l),
+                value: CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Add,
+                        left: Box::new(CHIRExpr::new(CHIRExprKind::Local(i_l), crate::ast::Type::Int32, ValType::I32)),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32)),
+                    },
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                ),
+            }
+        };
+        patch_continue_in_block(&mut body_block, &make_increment);
+
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), crate::ast::Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), crate::ast::Type::Int32, ValType::I32);
+        let elem_v = self.gc_al_get_call(self.gc_al_list_expr(list_l, l), l, i_get())?;
+        body_block.stmts.insert(0, CHIRStmt::Let { local_idx: elem_l, value: elem_v });
+        body_block.stmts.push(make_increment());
+
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(i_get()),
+                right: Box::new(n_get()),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let size_call = self.gc_al_size_call(self.gc_al_list_expr(list_l, l), l)?;
+        let n_init = CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(size_call), from_ty: ValType::I64, to_ty: ValType::I32 },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let {
+                local_idx: list_l,
+                value: self.insert_cast_if_needed(list_chir, Self::gc_al_list_valty(l)),
+            },
+            CHIRStmt::Let { local_idx: n_l, value: n_init },
+            CHIRStmt::Let {
+                local_idx: i_l,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
+            },
+            CHIRStmt::While { cond, body: body_block },
+        ];
+        Ok(CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            crate::ast::Type::Unit,
+            ValType::I32,
+        )))
+    }
+
     fn lower_for_arraylist(
         &mut self,
         var: &str,
