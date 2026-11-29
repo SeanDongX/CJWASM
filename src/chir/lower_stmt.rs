@@ -162,6 +162,15 @@ impl<'a> LoweringContext<'a> {
 
             // 赋值语句
             Stmt::Assign { target, value } => {
+                // 同步 #13（w82c 多重赋值）：`(a, b, ...) = rhs` 元组解构赋值。
+                // 默认路径为兼容旧行为（历史实现把整个函数体降级为空占位，等价
+                // 丢弃该语句），**仅在 --gc 下**实现，以保证默认产物逐字节不变
+                // （红线）；--gc 下 G8b 拒绝静默吞掉 lowering 错误，故须真正降低。
+                if self.gc_types.enabled {
+                    if let AssignTarget::Tuple(targets) = target {
+                        return self.lower_tuple_assign(targets, value);
+                    }
+                }
                 // w58b：对「被局部函数引用捕获」的可变变量赋值 → 写入其堆 cell。
                 if let AssignTarget::Var(name) = target {
                     if self.boxed_vars.contains(name.as_str()) {
@@ -1231,6 +1240,76 @@ impl<'a> LoweringContext<'a> {
 
     /// 元组解构：`let (a, b) = t` / `var (x, y) = f()`。
     /// 元组运行时为堆指针，元素位于 `i*8` 字节槽。展开为：
+    /// 同步 #13（w82c）：`(a, b, ...) = rhs` 元组解构赋值降低（仅 --gc）。
+    /// 先把源存到临时指针局部，再逐元素 `TupleGet` 读出并写入各目标。
+    fn lower_tuple_assign(
+        &mut self,
+        targets: &[AssignTarget],
+        value: &crate::ast::Expr,
+    ) -> Result<CHIRStmt, String> {
+        let src = self.lower_expr(value)?;
+        let tuple_ty = self
+            .type_ctx
+            .infer_expr(value)
+            .unwrap_or_else(|_| src.ty.clone());
+        let mut stmts = Vec::new();
+        self.lower_tuple_assign_into(targets, &tuple_ty, src, &mut stmts)?;
+        Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: None }),
+            crate::ast::Type::Unit,
+            wasm_encoder::ValType::I32,
+        )))
+    }
+
+    fn lower_tuple_assign_into(
+        &mut self,
+        targets: &[AssignTarget],
+        tuple_ty: &crate::ast::Type,
+        src: crate::chir::CHIRExpr,
+        out: &mut Vec<CHIRStmt>,
+    ) -> Result<(), String> {
+        let elem_types: Vec<crate::ast::Type> = match tuple_ty {
+            crate::ast::Type::Tuple(ts) => ts.clone(),
+            _ => Vec::new(),
+        };
+        let ptr_local =
+            self.alloc_local_typed("__tuple_assign_ptr".into(), wasm_encoder::ValType::I32);
+        let src = self.insert_cast_if_needed(src, wasm_encoder::ValType::I32);
+        out.push(CHIRStmt::Let { local_idx: ptr_local, value: src });
+        let ptr_get = || crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Local(ptr_local),
+            crate::ast::Type::Tuple(elem_types.clone()),
+            wasm_encoder::ValType::I32,
+        );
+        for (i, t) in targets.iter().enumerate() {
+            let elem_ty = elem_types.get(i).cloned().unwrap_or(crate::ast::Type::Int64);
+            let elem_wasm = match &elem_ty {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => {
+                    wasm_encoder::ValType::I32
+                }
+                ty => self.gc_wasm_ty(ty),
+            };
+            let elem_expr = crate::chir::CHIRExpr::new(
+                crate::chir::CHIRExprKind::TupleGet {
+                    tuple: Box::new(ptr_get()),
+                    index: i,
+                },
+                elem_ty.clone(),
+                elem_wasm,
+            );
+            match t {
+                AssignTarget::Tuple(inner) => {
+                    self.lower_tuple_assign_into(inner, &elem_ty, elem_expr, out)?;
+                }
+                _ => {
+                    let lv = self.lower_assign_target(t)?;
+                    out.push(CHIRStmt::Assign { target: lv, value: elem_expr });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 先把源存到临时指针局部，然后逐元素用 TupleGet 读出绑定到各自局部；
     /// 嵌套元组递归处理。此前 Pattern::Tuple 落入 `_ => Expr(value)` 分支
     /// （仅求值源、局部未初始化），解构变量读出垃圾。

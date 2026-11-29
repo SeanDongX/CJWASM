@@ -7,6 +7,9 @@
 //! 设计目标：零 panic、无 I/O、纯函数，与 CodeGen 解耦。
 
 use crate::ast::{BinOp, Expr, Program, Stmt, Type, TypeConstraint, UnaryOp};
+
+#[cfg(test)]
+mod w82c_tests;
 use std::collections::HashMap;
 
 /// 语义分析上下文：保存预分析推断出的类型信息
@@ -639,6 +642,10 @@ pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
             &mut errors,
         );
     }
+
+    // w81d（n03）：`Enum.Member` 引用的成员必须是该枚举的构造器
+    // （cjc：'Blue' is not a member of enum 'Color'）。
+    check_enum_constructor_member_resolution(program, &mut errors);
 
     // 声明层泛型检查：类型参数重名、约束左界必须是类型变量（9.1(4)/9.2(4)）。
     check_generic_declarations(program, &mut errors);
@@ -6269,6 +6276,16 @@ fn collect_expr_direct_refs(expr: &Expr, out: &mut Vec<String>) {
 }
 
 fn check_class(cls: &ClassDef, index: &ProgramIndex<'_>, errors: &mut Vec<SemanticError>) {
+    // w81d（n07）：sealed 只能修饰 abstract 类（cjc：non-abstract class cannot
+    // be modified by 'sealed'）。
+    if cls.is_sealed && !cls.is_abstract {
+        errors.push(SemanticError {
+            message: format!(
+                "非抽象类 '{}' 不能使用 'sealed' 修饰（non-abstract class cannot be modified by 'sealed'）",
+                cls.name
+            ),
+        });
+    }
     let mut by_name: HashMap<String, Vec<Sig>> = HashMap::new();
     for method in &cls.methods {
         let sig = sig_of_class_method(method, &cls.type_params);
@@ -10641,6 +10658,79 @@ fn check_enum_variants(en: &EnumDef, errors: &mut Vec<SemanticError>) {
                     ),
                 });
                 break;
+            }
+        }
+    }
+}
+
+/// w81d（n03）：`Enum.Member` 形式访问的成员必须是该枚举的构造器。
+///
+/// parser 把 `Klass.member` / `Klass.member(args)` 统一记为
+/// `Expr::VariantConst { enum_name, variant_name }`；这里仅对本文件声明的枚举
+/// 断言成员名存在（同一 AST 也承载类静态成员访问，故按 enum 名过滤以免误伤）。
+fn check_enum_constructor_member_resolution(program: &Program, errors: &mut Vec<SemanticError>) {
+    if program.enums.is_empty() {
+        return;
+    }
+    let variants: HashMap<&str, HashSet<&str>> = program
+        .enums
+        .iter()
+        .map(|e| {
+            (
+                e.name.as_str(),
+                e.variants.iter().map(|v| v.name.as_str()).collect(),
+            )
+        })
+        .collect();
+    let mut reported: HashSet<(String, String)> = HashSet::new();
+    let mut scan_body = |body: &[Stmt]| {
+        walk_stmts(body, &mut |e| {
+            if let Expr::VariantConst {
+                enum_name,
+                variant_name,
+                ..
+            } = e
+            {
+                if let Some(vs) = variants.get(enum_name.as_str()) {
+                    if !vs.contains(variant_name.as_str())
+                        && reported.insert((enum_name.clone(), variant_name.clone()))
+                    {
+                        errors.push(SemanticError {
+                            message: format!(
+                                "枚举 '{}' 没有成员 '{}'（'{}' is not a member of enum '{}'）",
+                                enum_name, variant_name, variant_name, enum_name
+                            ),
+                        });
+                    }
+                }
+            }
+        });
+    };
+    for f in &program.functions {
+        scan_body(&f.body);
+    }
+    for c in &program.classes {
+        for init in &c.inits {
+            scan_body(&init.body);
+        }
+        for m in &c.methods {
+            scan_body(&m.func.body);
+        }
+    }
+    for s in &program.structs {
+        for init in &s.inits {
+            scan_body(&init.body);
+        }
+    }
+    for ext in &program.extends {
+        for m in &ext.methods {
+            scan_body(&m.body);
+        }
+    }
+    for iface in &program.interfaces {
+        for m in &iface.methods {
+            if let Some(body) = &m.default_body {
+                scan_body(body);
             }
         }
     }
@@ -21845,6 +21935,24 @@ fn check_param_list(
     check_order: bool,
     errors: &mut Vec<SemanticError>,
 ) {
+    // w81d（n01）：形参名在同一形参列表中不得重复（cjc：redefinition of 'a'）。
+    // 通配符 `_` 允许重复出现。
+    {
+        let mut seen_params: HashSet<&str> = HashSet::new();
+        for p in params {
+            if p.name == "_" {
+                continue;
+            }
+            if !seen_params.insert(p.name.as_str()) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "{}的形参 '{}' 被重复声明（redefinition of '{}'）",
+                        label, p.name, p.name
+                    ),
+                });
+            }
+        }
+    }
     if check_order {
         if let Some(idx) = first_unnamed_after_named(params) {
             errors.push(SemanticError {
@@ -27157,7 +27265,9 @@ fn gather_block_returns<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
 fn check_return_literal_types(program: &Program, errors: &mut Vec<SemanticError>) {
     let inspect = |name: &str,
                    return_type: Option<&Type>,
+                   params: &[Param],
                    body: &[Stmt],
+                   other_sigs: &[&[Param]],
                    errors: &mut Vec<SemanticError>| {
         let mut rets: Vec<&Expr> = Vec::new();
         gather_fn_returns(body, &mut rets);
@@ -27202,10 +27312,14 @@ fn check_return_literal_types(program: &Program, errors: &mut Vec<SemanticError>
                     ),
                 });
             }
-            // 直接递归且无返回类型标注：无法推断（仅限顶层自由函数；成员方法
-            // 可能通过同名重载解析到其它实现，保守跳过）。
+            // 直接递归且无返回类型标注：无法推断（仅限顶层自由函数）。w82b：
+            // 同名重载感知——仅当该调用按实参类型无法解析到任何其它同名重载、
+            // 只能解析到自身时才判定为递归；解析不到精确重载时保守放行。
             let last = name.rsplit('.').next().unwrap_or(name);
-            let self_called = !name.contains('.') && rets_self_call(body, last);
+            let self_called = !name.contains('.') && {
+                let vars = local_var_types_full(params, body);
+                rets_self_call(body, last, params, other_sigs, &vars)
+            };
             if self_called {
                 errors.push(SemanticError {
                     message: format!(
@@ -27217,11 +27331,20 @@ fn check_return_literal_types(program: &Program, errors: &mut Vec<SemanticError>
         }
     };
 
-    fn rets_self_call(body: &[Stmt], name: &str) -> bool {
+    fn rets_self_call(
+        body: &[Stmt],
+        name: &str,
+        params: &[Param],
+        other_sigs: &[&[Param]],
+        vars: &HashMap<String, Type>,
+    ) -> bool {
         let mut found = false;
         // 自定义遍历：不进入嵌套函数/lambda。
         struct V<'a> {
             name: &'a str,
+            params: &'a [Param],
+            other_sigs: &'a [&'a [Param]],
+            vars: &'a HashMap<String, Type>,
             found: &'a mut bool,
         }
         impl<'a> V<'a> {
@@ -27261,7 +27384,15 @@ fn check_return_literal_types(program: &Program, errors: &mut Vec<SemanticError>
                 }
                 match e {
                     Expr::Call { name, args, named_args, .. } => {
-                        if name == self.name {
+                        if name == self.name
+                            && call_is_self_recursive(
+                                args,
+                                named_args,
+                                self.params,
+                                self.other_sigs,
+                                self.vars,
+                            )
+                        {
                             *self.found = true;
                             return;
                         }
@@ -27308,6 +27439,9 @@ fn check_return_literal_types(program: &Program, errors: &mut Vec<SemanticError>
         }
         let mut v = V {
             name,
+            params,
+            other_sigs,
+            vars,
             found: &mut found,
         };
         v.stmts(body);
@@ -27315,23 +27449,118 @@ fn check_return_literal_types(program: &Program, errors: &mut Vec<SemanticError>
     }
 
     for f in &program.functions {
-        inspect(&f.name, f.return_type.as_ref(), &f.body, errors);
+        let other_sigs: Vec<&[Param]> = program
+            .functions
+            .iter()
+            .filter(|g| g.name == f.name && !std::ptr::eq(*g, f))
+            .map(|g| g.params.as_slice())
+            .collect();
+        inspect(
+            &f.name,
+            f.return_type.as_ref(),
+            &f.params,
+            &f.body,
+            &other_sigs,
+            errors,
+        );
     }
     for c in &program.classes {
         for m in &c.methods {
+            let other_sigs: Vec<&[Param]> = c
+                .methods
+                .iter()
+                .filter(|n| n.func.name == m.func.name && !std::ptr::eq(&n.func, &m.func))
+                .map(|n| n.func.params.as_slice())
+                .collect();
             inspect(
                 &m.func.name,
                 m.func.return_type.as_ref(),
+                &m.func.params,
                 &m.func.body,
+                &other_sigs,
                 errors,
             );
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
-            inspect(&m.name, m.return_type.as_ref(), &m.body, errors);
+            let other_sigs: Vec<&[Param]> = ext
+                .methods
+                .iter()
+                .filter(|n| n.name == m.name && !std::ptr::eq(*n, m))
+                .map(|n| n.params.as_slice())
+                .collect();
+            inspect(
+                &m.name,
+                m.return_type.as_ref(),
+                &m.params,
+                &m.body,
+                &other_sigs,
+                errors,
+            );
         }
     }
+}
+
+/// w82b：判断函数体内的一次同名调用是否真的解析回自身（重载感知）。
+///
+/// - 无其它同名重载：同名调用必然解析到自身（保持原有判定）。
+/// - 存在其它同名重载：仅当自身签名可接受实参、且**所有**其它同名重载都
+///   明确不可接受时才判为递归；任一其它重载可接受或实参类型不可判定时
+///   保守放行（不产生误拒）。
+fn call_is_self_recursive(
+    args: &[Expr],
+    named_args: &[(String, Expr)],
+    params: &[Param],
+    other_sigs: &[&[Param]],
+    vars: &HashMap<String, Type>,
+) -> bool {
+    if other_sigs.is_empty() {
+        return true;
+    }
+    if sig_may_accept(args, named_args, params, vars) != Some(true) {
+        return false;
+    }
+    for sig in other_sigs {
+        if sig_may_accept(args, named_args, sig, vars) != Some(false) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 一次调用能否在类型层面绑定到给定形参签名：
+/// `Some(true)` 可接受、`Some(false)` 明确不可接受、`None` 条件不足（保守）。
+fn sig_may_accept(
+    args: &[Expr],
+    named_args: &[(String, Expr)],
+    params: &[Param],
+    vars: &HashMap<String, Type>,
+) -> Option<bool> {
+    // 命名实参、默认值、变长形参：无法安全判定。
+    if !named_args.is_empty() {
+        return None;
+    }
+    if params
+        .iter()
+        .any(|p| p.variadic || p.is_named || p.default.is_some())
+    {
+        return None;
+    }
+    let ps = strip_self_params(params);
+    if ps.len() != args.len() {
+        return Some(false);
+    }
+    for (a, p) in args.iter().zip(ps.iter()) {
+        let k = classify_arg(a, vars);
+        if matches!(k, ArgClass::Unknown) {
+            return None;
+        }
+        if !arg_param_ok(&k, &p.ty) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// 一次调用候选的形参签名（已剥离 `this`/`self` 接收者）。
@@ -30328,7 +30557,60 @@ fn check_composition_type_chain(program: &Program, errors: &mut Vec<SemanticErro
         Some((&**left, &**right))
     }
 
-    let mut report = |left: &Expr, right: &Expr, errors: &mut Vec<SemanticError>| {
+    // w82c(b)：本地类型表（用于解析局部变量的静态类型 + op_call 签名 + 名义子类型）。
+    let mut classes: HashMap<&str, &ClassDef> = HashMap::new();
+    let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+    for c in &program.classes {
+        classes.insert(c.name.as_str(), c);
+        let mut ps: Vec<String> = Vec::new();
+        if let Some(p) = &c.extends {
+            ps.push(p.clone());
+        }
+        ps.extend(c.implements.iter().cloned());
+        parents.insert(c.name.clone(), ps);
+    }
+    for i in &program.interfaces {
+        parents.insert(i.name.clone(), i.parents.clone());
+    }
+    for s in &program.structs {
+        parents.entry(s.name.clone()).or_default();
+    }
+    for e in &program.enums {
+        parents.entry(e.name.clone()).or_default();
+    }
+    let aliases: HashMap<String, Type> = program.type_aliases.iter().cloned().collect();
+    let ctx = ComposeCtx {
+        classes: &classes,
+        free: &free_func,
+        parents: &parents,
+        aliases: &aliases,
+    };
+
+    let report = |left: &Expr, right: &Expr, vars: &HashMap<String, Type>, errors: &mut Vec<SemanticError>| {
+        // 情形 1（w82c）：两侧的操作数均可由局部变量绑定 / 直接 lambda / 构造值确定类型。
+        if let (Some((_, lret)), Some((rparam, _))) = (
+            compose_local_operand_sig(left, vars, &ctx),
+            compose_local_operand_sig(right, vars, &ctx),
+        ) {
+            // 左侧返回类型须可静态确定；无法推断（如脱糖内层 lambda 的体不可推断）
+            // 时保守放行，避免把占位 Unit 误当成真实返回类型。
+            if let Some(lret) = lret {
+                if compose_ty_definite(&lret, &ctx)
+                    && compose_ty_definite(&rparam, &ctx)
+                    && !compose_subtype(&lret, &rparam, &ctx)
+                {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "无效的二元运算符 '~>'：左操作数返回类型 {} 不能赋给右操作数的形参类型 {}（4.22.2(5)）",
+                            type_display(&lret),
+                            type_display(&rparam),
+                        ),
+                    });
+                }
+            }
+            return;
+        }
+        // 情形 2：保留既有窄判定——两侧均为裸顶层自由函数名。
         let (Expr::Var(lname), Expr::Var(rname)) = (left, right) else {
             return;
         };
@@ -30368,36 +30650,394 @@ fn check_composition_type_chain(program: &Program, errors: &mut Vec<SemanticErro
         }
     };
 
-    let mut scan = |body: &[Stmt], errors: &mut Vec<SemanticError>| {
+    let scan = |params: &[Param], body: &[Stmt], errors: &mut Vec<SemanticError>| {
+        // 顺序扫描局部绑定得到当前作用域内变量的静态类型（`let f = F()` / `let g = {..}`）。
+        let vars = compose_local_types(params, body, &ctx);
         walk_stmts(body, &mut |e| {
             if let Expr::Lambda { params, body, .. } = e {
                 if let Some((left, right)) = decompose(params, body) {
-                    report(left, right, errors);
+                    report(left, right, &vars, errors);
                 }
             }
         });
     };
 
     for f in &program.functions {
-        scan(&f.body, errors);
+        scan(&f.params, &f.body, errors);
     }
     for c in &program.classes {
         for m in &c.methods {
-            scan(&m.func.body, errors);
+            scan(&m.func.params, &m.func.body, errors);
         }
         for init in &c.inits {
-            scan(&init.body, errors);
+            scan(&init.params, &init.body, errors);
         }
     }
     for s in &program.structs {
         for init in &s.inits {
-            scan(&init.body, errors);
+            scan(&init.params, &init.body, errors);
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
-            scan(&m.body, errors);
+            scan(&m.params, &m.body, errors);
         }
+    }
+}
+
+/// w82c(b)：组合运算符类型检查所需的本地上下文（类表 / 自由函数 / 父类型 / 类型别名）。
+struct ComposeCtx<'a> {
+    classes: &'a HashMap<&'a str, &'a ClassDef>,
+    free: &'a HashMap<&'a str, &'a Function>,
+    parents: &'a HashMap<String, Vec<String>>,
+    aliases: &'a HashMap<String, Type>,
+}
+
+/// 规范化类型：空元组 → Unit；解析类型别名；`Range`/`Range<T>` → `Type::Range`。
+fn compose_norm(t: &Type, aliases: &HashMap<String, Type>) -> Type {
+    fn go(t: &Type, aliases: &HashMap<String, Type>, depth: usize) -> Type {
+        if depth > 16 {
+            return t.clone();
+        }
+        match t {
+            Type::Tuple(xs) if xs.is_empty() => Type::Unit,
+            Type::Tuple(xs) => Type::Tuple(xs.iter().map(|x| go(x, aliases, depth + 1)).collect()),
+            Type::Array(x) => Type::Array(Box::new(go(x, aliases, depth + 1))),
+            Type::VArray(x, _) => Type::Array(Box::new(go(x, aliases, depth + 1))),
+            Type::Struct(n, args) => {
+                if n == "Range" {
+                    return Type::Range;
+                }
+                if args.is_empty() {
+                    if let Some(a) = aliases.get(n.as_str()) {
+                        return go(a, aliases, depth + 1);
+                    }
+                }
+                Type::Struct(
+                    n.clone(),
+                    args.iter().map(|x| go(x, aliases, depth + 1)).collect(),
+                )
+            }
+            Type::Function { params, ret } => Type::Function {
+                params: params.iter().map(|x| go(x, aliases, depth + 1)).collect(),
+                ret: Box::new(ret.as_ref().as_ref().map(|r| go(r, aliases, depth + 1))),
+            },
+            Type::Option(x) => Type::Option(Box::new(go(x, aliases, depth + 1))),
+            Type::Slice(x) => Type::Slice(Box::new(go(x, aliases, depth + 1))),
+            _ => t.clone(),
+        }
+    }
+    go(t, aliases, 0)
+}
+
+/// 类型是否完全可在本地判定（避免对未知外部类型做子类型判定而误拒合法组合）。
+fn compose_ty_definite(t: &Type, ctx: &ComposeCtx<'_>) -> bool {
+    match t {
+        Type::TypeParam(_) | Type::This | Type::Qualified(_) => false,
+        Type::Struct(n, args) => {
+            (n == "Object" || ctx.parents.contains_key(n.as_str()) || ctx.aliases.contains_key(n.as_str()))
+                && args.iter().all(|a| compose_ty_definite(a, ctx))
+        }
+        Type::Tuple(xs) => xs.iter().all(|x| compose_ty_definite(x, ctx)),
+        Type::Array(x) | Type::VArray(x, _) | Type::Option(x) | Type::Slice(x) => {
+            compose_ty_definite(x, ctx)
+        }
+        Type::Function { params, ret } => {
+            params.iter().all(|p| compose_ty_definite(p, ctx))
+                && ret.as_ref().as_ref().map_or(true, |r| compose_ty_definite(r, ctx))
+        }
+        _ => true,
+    }
+}
+
+/// 名义子类型：child 是否为 parent 的同类或（本地）子类型。
+fn compose_is_subtype_name(
+    child: &str,
+    parent: &str,
+    parents: &HashMap<String, Vec<String>>,
+    depth: usize,
+) -> bool {
+    if child == parent {
+        return true;
+    }
+    if depth > 32 {
+        return false;
+    }
+    match parents.get(child) {
+        Some(ps) => ps
+            .iter()
+            .any(|p| compose_is_subtype_name(p, parent, parents, depth + 1)),
+        None => false,
+    }
+}
+
+/// 组合类型可赋值性：`a` 能否作为 `b` 类型的值（与 conformance 的 subtype 口径一致）。
+fn compose_subtype(a: &Type, b: &Type, ctx: &ComposeCtx<'_>) -> bool {
+    fn go(a: &Type, b: &Type, ctx: &ComposeCtx<'_>, depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        let a = compose_norm(a, ctx.aliases);
+        let b = compose_norm(b, ctx.aliases);
+        if a == b {
+            return true;
+        }
+        match (&a, &b) {
+            // Nothing 是所有类型的子类型。
+            (Type::Nothing, _) => true,
+            // 所有本地引用类型均 <: Object。
+            (Type::Struct(n, _), Type::Struct(m, _)) if m == "Object" => {
+                ctx.parents.contains_key(n.as_str())
+            }
+            (Type::Tuple(xs), Type::Tuple(ys)) => {
+                xs.len() == ys.len()
+                    && xs.iter().zip(ys.iter()).all(|(x, y)| go(x, y, ctx, depth + 1))
+            }
+            (
+                Type::Function {
+                    params: pa,
+                    ret: ra,
+                },
+                Type::Function {
+                    params: pb,
+                    ret: rb,
+                },
+            ) => {
+                // 形参逆变、返回协变。
+                if pa.len() != pb.len() {
+                    return false;
+                }
+                if !pa.iter().zip(pb.iter()).all(|(x, y)| go(y, x, ctx, depth + 1)) {
+                    return false;
+                }
+                match (ra.as_ref().as_ref(), rb.as_ref().as_ref()) {
+                    (Some(x), Some(y)) => go(x, y, ctx, depth + 1),
+                    _ => true,
+                }
+            }
+            (Type::Array(x), Type::Array(y)) => go(x, y, ctx, depth + 1),
+            (Type::Struct(n, _), Type::Struct(m, _)) => {
+                compose_is_subtype_name(n, m, ctx.parents, 0)
+            }
+            _ => false,
+        }
+    }
+    go(a, b, ctx, 0)
+}
+
+/// 解析操作数的可调用签名（首个位置形参类型，返回类型），仅限可静态确定者。
+fn compose_callable_sig(t: &Type, ctx: &ComposeCtx<'_>) -> Option<(Type, Option<Type>)> {
+    let t = compose_norm(t, ctx.aliases);
+    match t {
+        Type::Function { params, ret } => {
+            let p = params.first()?.clone();
+            // 返回类型无法推断时保持 None（不伪造 Unit），由调用方保守放行。
+            let r = ret.as_ref().as_ref().cloned();
+            Some((p, r))
+        }
+        Type::Struct(name, _) => {
+            let cls = ctx.classes.get(name.as_str())?;
+            let m = cls.methods.iter().find(|m| {
+                let short = m.func.name.rsplit('.').next().unwrap_or(&m.func.name);
+                short == "op_call"
+                    && m.func.params.iter().filter(|p| !p.is_named && !is_receiver_param(&p.name)).count() == 1
+            })?;
+            let p = m
+                .func
+                .params
+                .iter()
+                .find(|p| !p.is_named && !is_receiver_param(&p.name))?
+                .ty
+                .clone();
+            let r = compose_func_return(&m.func, ctx)?;
+            Some((compose_norm(&p, ctx.aliases), Some(r)))
+        }
+        _ => None,
+    }
+}
+
+/// 函数/方法返回类型：显式标注优先，否则由体末尾表达式推断；空体为 Unit。
+fn compose_func_return(f: &Function, ctx: &ComposeCtx<'_>) -> Option<Type> {
+    if let Some(rt) = &f.return_type {
+        return Some(compose_norm(rt, ctx.aliases));
+    }
+    let mut known: HashMap<String, Type> = HashMap::new();
+    for p in &f.params {
+        known.insert(p.name.clone(), compose_norm(&p.ty, ctx.aliases));
+    }
+    for s in f.body.iter().rev() {
+        match s {
+            Stmt::Expr(e) => {
+                if let Some(t) = compose_infer_expr(e, &known, ctx) {
+                    return Some(t);
+                }
+            }
+            Stmt::Return(Some(e)) => {
+                if let Some(t) = compose_infer_expr(e, &known, ctx) {
+                    return Some(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(Type::Unit)
+}
+
+/// 组合检查用表达式类型推断：在 `infer_expr` 基础上补充 Range / 静态方法调用 /
+/// 自由函数调用 / `nothing()` / 递归 lambda 等形态。
+fn compose_infer_expr(
+    e: &Expr,
+    known: &HashMap<String, Type>,
+    ctx: &ComposeCtx<'_>,
+) -> Option<Type> {
+    match e {
+        Expr::Tuple(items) => Some(compose_norm(
+            &Type::Tuple(
+                items
+                    .iter()
+                    .map(|x| compose_infer_expr(x, known, ctx).unwrap_or(Type::Int64))
+                    .collect(),
+            ),
+            ctx.aliases,
+        )),
+        Expr::Array(items) => Some(Type::Array(Box::new(
+            items
+                .iter()
+                .find_map(|x| compose_infer_expr(x, known, ctx))
+                .unwrap_or(Type::Int64),
+        ))),
+        Expr::Range { .. } => Some(Type::Range),
+        Expr::Lambda {
+            params,
+            return_type,
+            body,
+            ..
+        } => {
+            let ptypes: Vec<Type> = params
+                .iter()
+                .map(|(_, t)| compose_norm(t, ctx.aliases))
+                .collect();
+            let ret = match return_type {
+                Some(t) => Some(compose_norm(t, ctx.aliases)),
+                None => {
+                    let mut inner = known.clone();
+                    for (n, t) in params {
+                        inner.insert(n.clone(), compose_norm(t, ctx.aliases));
+                    }
+                    compose_infer_expr(body, &inner, ctx)
+                }
+            };
+            Some(Type::Function {
+                params: ptypes,
+                ret: Box::new(ret),
+            })
+        }
+        Expr::Block(stmts, trailing) => {
+            if let Some(tr) = trailing {
+                return compose_infer_expr(tr, known, ctx);
+            }
+            for s in stmts.iter().rev() {
+                if let Stmt::Expr(inner) = s {
+                    if let Some(t) = compose_infer_expr(inner, known, ctx) {
+                        return Some(t);
+                    }
+                }
+            }
+            None
+        }
+        Expr::Call { name, .. } => {
+            if name == "nothing" {
+                return Some(Type::Nothing);
+            }
+            if let Some(f) = ctx.free.get(name.as_str()) {
+                return compose_func_return(f, ctx);
+            }
+            infer_expr(e, known)
+        }
+        Expr::MethodCall {
+            object, method, ..
+        } => {
+            if let Expr::Var(cls) = &**object {
+                if let Some(c) = ctx.classes.get(cls.as_str()) {
+                    if let Some(m) = c.methods.iter().find(|m| {
+                        m.func.name.rsplit('.').next().unwrap_or(&m.func.name) == method.as_str()
+                    }) {
+                        return compose_func_return(&m.func, ctx);
+                    }
+                }
+            }
+            infer_expr(e, known)
+        }
+        _ => infer_expr(e, known),
+    }
+}
+
+/// 顺序扫描局部绑定，得到当前作用域变量的静态类型表（保守：无法确定者不入表）。
+fn compose_local_types(
+    params: &[Param],
+    body: &[Stmt],
+    ctx: &ComposeCtx<'_>,
+) -> HashMap<String, Type> {
+    fn walk(stmts: &[Stmt], known: &mut HashMap<String, Type>, ctx: &ComposeCtx<'_>) {
+        for s in stmts {
+            match s {
+                Stmt::Let {
+                    pattern: Pattern::Binding(n),
+                    ty,
+                    value,
+                }
+                | Stmt::Var {
+                    pattern: Pattern::Binding(n),
+                    ty,
+                    value,
+                } => {
+                    let t = match ty {
+                        Some(t) => Some(compose_norm(t, ctx.aliases)),
+                        None => compose_infer_expr(value, known, ctx),
+                    };
+                    if let Some(t) = t {
+                        known.insert(n.clone(), t);
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body }
+                | Stmt::For { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::WhileLet { body, .. } => walk(body, known, ctx),
+                Stmt::Expr(Expr::Block(b, _)) => walk(b, known, ctx),
+                _ => {}
+            }
+        }
+    }
+    let mut known: HashMap<String, Type> = HashMap::new();
+    for p in params {
+        known.insert(p.name.clone(), compose_norm(&p.ty, ctx.aliases));
+    }
+    walk(body, &mut known, ctx);
+    known
+}
+
+/// 操作数若为“局部变量 / 直接 lambda / 构造值”，解析出其可调用签名；否则 None。
+fn compose_local_operand_sig(
+    e: &Expr,
+    vars: &HashMap<String, Type>,
+    ctx: &ComposeCtx<'_>,
+) -> Option<(Type, Option<Type>)> {
+    match e {
+        Expr::Var(n) => {
+            let t = vars.get(n.as_str())?;
+            compose_callable_sig(t, ctx)
+        }
+        Expr::Lambda { .. } => {
+            let t = compose_infer_expr(e, vars, ctx)?;
+            compose_callable_sig(&t, ctx)
+        }
+        Expr::ConstructorCall { name, type_args, .. } => compose_callable_sig(
+            &Type::Struct(name.clone(), type_args.clone().unwrap_or_default()),
+            ctx,
+        ),
+        _ => None,
     }
 }
 
@@ -36612,8 +37252,26 @@ mod tests {
 
     #[test]
     fn test_validate_inherit_sealed_class_same_file_ok() {
-        // sealed 类允许在同包（单文件）内被继承
-        assert_valid("sealed class A {}\nclass B <: A {}\nmain() {}\n");
+        // sealed 类允许在同包（单文件）内被继承（w81d：sealed 仅可修饰 abstract 类）
+        assert_valid("sealed abstract class A {}\nclass B <: A {}\nmain() {}\n");
+    }
+
+    #[test]
+    fn test_w81d_duplicate_param_name_rejected() {
+        // 5.1.2.1：形参名在同一形参列表中不得重复。
+        assert_invalid("func f(a: Int64, a: Int64): Int64 { return a }\nmain() { println(f(1, 2)) }\n");
+    }
+
+    #[test]
+    fn test_w81d_enum_unknown_member_rejected() {
+        // 2.1.11：`Color.Blue` 引用的成员必须是构造器。
+        assert_invalid("enum Color {\n    | Red\n    | Green\n}\nmain() { let c = Color.Blue\n println(\"ok\") }\n");
+    }
+
+    #[test]
+    fn test_w81d_sealed_non_abstract_rejected() {
+        // 3.4.2：sealed 只能修饰 abstract 类。
+        assert_invalid("sealed class S {\n    public init() {}\n}\nmain() {}\n");
     }
 
 
@@ -40410,6 +41068,27 @@ main() {}"#,
         );
         // 正例：引用顶层常量。
         assert_valid("let g = 3\nfunc f(s!: Int64 = g) {}\nmain() {}\n");
+    }
+
+    #[test]
+    fn test_w82b_overload_aware_recursion() {
+        // w82b：同名重载函数相互调用不应被判为递归（S1 正例根因）。
+        assert_valid(
+            "func getBit(x: UInt8, idx: UInt8) { x + idx }\n\
+             func getBit(x: Int8, idx: UInt8) { getBit(UInt8(x), idx) }\n\
+             main() { getBit(Int8(1), 0) }\n",
+        );
+        // 实参可精确判定只匹配另一重载：放行。
+        assert_valid(
+            "func f(x: Int8) { 1 }\nfunc f(x: String) { f(Int8(1)) }\nmain() { f(\"s\") }\n",
+        );
+        // 重载 + 实参类型不可判定：保守放行（不误拒）。
+        assert_valid(
+            "func f(x: Int8) { 0 }\nfunc f(x: String) { f(g()) }\n\
+             func g(): Int8 { 1 }\nmain() {}\n",
+        );
+        // 唯一名字的直接递归仍须标注返回类型（保持 5.1.4(8)）。
+        assert_invalid("func r(n: Int32) { if (n != 1) { r(n - 1) } }\nmain() {}\n");
     }
 
     #[test]

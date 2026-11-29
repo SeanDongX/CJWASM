@@ -17,9 +17,12 @@ pub fn stdlib_method_return_type(type_name: &str, type_args: &[Type], method: &s
 
     match (type_name, method) {
         // ── ArrayList / LinkedList / ArrayStack ──────────────────────────────
-        // 底层 WASM 实现均直接返回元素值（i64），不包装为 Option
-        ("ArrayList" | "LinkedList" | "ArrayStack", "get" | "first" | "last" | "pop" | "remove") => {
+        ("ArrayList" | "LinkedList" | "ArrayStack", "get" | "pop" | "remove") => {
             Some(elem())
+        }
+        // w81d（D1）：cjc 的 first/last 返回 Option<T>（Some(v)/None）。
+        ("ArrayList" | "LinkedList" | "ArrayStack", "first" | "last") => {
+            Some(Type::Option(Box::new(elem())))
         }
         // Unit 返回值不暴露，避免 .to_wasm() panic
         (

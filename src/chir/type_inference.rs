@@ -110,6 +110,13 @@ pub struct TypeInferenceContext {
     /// w69a：扫描某个函数（尤其类方法）中的 λ 时，λ 所处的类上下文。用于
     /// λ 合成时捕获 `this`（D5）以及按类字段/方法推断 λ 的返回类型。
     pub lambda_owner_class: Option<String>,
+
+    /// w82f：同名同 arity 的自由函数/静态方法重载表（`name$arity` →
+    /// `[(形参 AST 类型, 返回类型, 函数索引)]`，按声明序）。由 `lower_program`
+    /// 在分配函数索引后填充；调用点据此按实参静态类型决议，避免 `func_indices`
+    /// 的 last-wins 覆盖使同 arity 不同形参类型的重载在运行期一律派发到最后
+    /// 一个声明（`f(Int8(1))` 与 `f(UInt8(1))` 都打印后者的值）。
+    pub function_overloads: HashMap<String, Vec<(Vec<Type>, Type, u32)>>,
 }
 
 impl TypeInferenceContext {
@@ -132,6 +139,7 @@ impl TypeInferenceContext {
             ctor_param_types: HashMap::new(),
             ctor_field_types: HashMap::new(),
             lambda_owner_class: None,
+            function_overloads: HashMap::new(),
         }
     }
 
