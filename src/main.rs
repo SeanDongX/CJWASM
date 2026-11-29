@@ -344,6 +344,18 @@ fn cmd_compile(args: &[String]) {
         units.push((path_str, prog));
     }
 
+    // w86b：多包可见性校验（显式多文件编译时生效；单包/单文件早退，零影响）。
+    // 跨包引用非 public 顶层声明、跨包继承/实现 internal 或 sealed 类型应被拒绝。
+    if multi_explicit && units.len() > 1 {
+        let vis_errs = pipeline::check_cross_package_visibility(&units);
+        if !vis_errs.is_empty() {
+            for e in &vis_errs {
+                eprintln!("语义错误: {}", e);
+            }
+            std::process::exit(1);
+        }
+    }
+
     // w45a：多文件包结构校验（仅多文件 + --check-packages 时启用）。
     // 覆盖 11 章多文件负例的包规则，单文件/默认调用零影响。
     if check_packages && units.len() > 1 {

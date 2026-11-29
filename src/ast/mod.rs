@@ -701,6 +701,9 @@ pub struct AssocTypeDef {
 #[derive(Debug, Clone)]
 pub struct InterfaceDef {
     pub visibility: Visibility,
+    /// 是否为 `sealed` 接口（6.2.1.2(6)：只能在声明所在包内被继承/实现/扩展）。
+    /// w86b：解析器此前丢弃了接口上的 `sealed` 修饰符，跨包可见性校验需要它。
+    pub is_sealed: bool,
     pub name: String,
     /// 接口泛型类型参数（如 `interface I<T>` 的 ["T"]）。
     pub type_params: Vec<String>,

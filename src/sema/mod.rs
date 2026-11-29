@@ -13360,6 +13360,287 @@ fn collect_bindings_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
     }
 }
 
+/// w86b：跨包可见性校验用——收集单个文件中
+///   (1) `used`：所有被引用的名字（类型位置、构造/函数调用名、裸变量名、枚举名）；
+///   (2) `bound`：文件内绑定的名字（形参、局部 let/var/for/match 绑定），
+///       用于排除“局部变量与被引用类型同名”造成的误判。
+/// 保守实现：只做名字级收集，不做类型推断；调用方（pipeline 的跨包校验）只在
+/// 名字能唯一对应到其它包中非 public 顶层声明时才报错。
+pub(crate) fn collect_visibility_refs(program: &Program) -> (HashSet<String>, HashSet<String>) {
+    use crate::ast::{Expr, Type};
+    let mut used: HashSet<String> = HashSet::new();
+    let mut bound: HashSet<String> = HashSet::new();
+
+    fn add_type(ty: &Type, used: &mut HashSet<String>) {
+        match ty {
+            Type::Struct(n, args) => {
+                used.insert(n.clone());
+                for a in args {
+                    add_type(a, used);
+                }
+            }
+            Type::Qualified(path) => {
+                if let Some(last) = path.last() {
+                    used.insert(last.clone());
+                }
+            }
+            Type::Array(t) | Type::Option(t) | Type::Slice(t) | Type::VArray(t, _) => {
+                add_type(t, used)
+            }
+            Type::Result(a, b) | Type::Map(a, b) => {
+                add_type(a, used);
+                add_type(b, used);
+            }
+            Type::Tuple(ts) => {
+                for t in ts {
+                    add_type(t, used);
+                }
+            }
+            Type::Function { params, ret } => {
+                for p in params {
+                    add_type(p, used);
+                }
+                if let Some(r) = ret.as_ref() {
+                    add_type(r, used);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn add_params(params: &[crate::ast::Param], used: &mut HashSet<String>, bound: &mut HashSet<String>) {
+        for p in params {
+            bound.insert(p.name.clone());
+            add_type(&p.ty, used);
+        }
+    }
+
+    fn add_body(stmts: &[Stmt], used: &mut HashSet<String>, bound: &mut HashSet<String>) {
+        collect_bindings_stmts(stmts, bound);
+        walk_stmts(stmts, &mut |e| match e {
+            Expr::Var(n) => {
+                used.insert(n.clone());
+            }
+            Expr::Call { name, .. } => {
+                used.insert(name.clone());
+            }
+            Expr::ConstructorCall { name, .. } | Expr::StructInit { name, .. } => {
+                used.insert(name.clone());
+            }
+            Expr::VariantConst { enum_name, .. } => {
+                used.insert(enum_name.clone());
+            }
+            Expr::GenericFunctionRef { name, .. } => {
+                used.insert(name.clone());
+            }
+            Expr::Cast { target_ty, .. } => add_type(target_ty, used),
+            Expr::IsType { target_ty, .. } => add_type(target_ty, used),
+            Expr::Lambda { params, .. } => {
+                for (n, t) in params {
+                    bound.insert(n.clone());
+                    add_type(t, used);
+                }
+            }
+            _ => {}
+        });
+    }
+
+    for f in &program.functions {
+        add_params(&f.params, &mut used, &mut bound);
+        if let Some(r) = &f.return_type {
+            add_type(r, &mut used);
+        }
+        add_body(&f.body, &mut used, &mut bound);
+    }
+    for c in &program.classes {
+        // 继承/实现关系由调用方（pipeline 跨包校验）单独判定（sealed 语义不同），
+        // 这里不把父类型名计入 used。
+        add_params(&c.primary_ctor_params, &mut used, &mut bound);
+        for fld in &c.fields {
+            add_type(&fld.ty, &mut used);
+        }
+        for m in &c.methods {
+            add_params(&m.func.params, &mut used, &mut bound);
+            if let Some(r) = &m.func.return_type {
+                add_type(r, &mut used);
+            }
+            add_body(&m.func.body, &mut used, &mut bound);
+        }
+        if let Some(init) = &c.init {
+            add_params(&init.params, &mut used, &mut bound);
+            add_body(&init.body, &mut used, &mut bound);
+        }
+        for init in &c.inits {
+            add_params(&init.params, &mut used, &mut bound);
+            add_body(&init.body, &mut used, &mut bound);
+        }
+        if let Some(b) = &c.static_init {
+            add_body(b, &mut used, &mut bound);
+        }
+        if let Some(b) = &c.deinit {
+            add_body(b, &mut used, &mut bound);
+        }
+    }
+    for s in &program.structs {
+        add_params(&s.primary_ctor_params, &mut used, &mut bound);
+        for fld in &s.fields {
+            add_type(&fld.ty, &mut used);
+        }
+        for init in &s.inits {
+            add_params(&init.params, &mut used, &mut bound);
+            add_body(&init.body, &mut used, &mut bound);
+        }
+    }
+    for e in &program.enums {
+        for v in &e.variants {
+            if let Some(t) = &v.payload {
+                add_type(t, &mut used);
+            }
+        }
+    }
+    for it in &program.interfaces {
+        // 父接口同样由调用方单独判定（sealed），不计入 used。
+        for m in &it.methods {
+            add_params(&m.params, &mut used, &mut bound);
+            if let Some(r) = &m.return_type {
+                add_type(r, &mut used);
+            }
+            if let Some(b) = &m.default_body {
+                add_body(b, &mut used, &mut bound);
+            }
+        }
+    }
+    for ext in &program.extends {
+        used.insert(ext.target_type.clone());
+        if let Some(i) = &ext.interface {
+            used.insert(i.clone());
+        }
+        for t in &ext.type_args {
+            add_type(t, &mut used);
+        }
+        for m in &ext.methods {
+            add_params(&m.params, &mut used, &mut bound);
+            if let Some(r) = &m.return_type {
+                add_type(r, &mut used);
+            }
+            add_body(&m.body, &mut used, &mut bound);
+        }
+    }
+    for cd in &program.constants {
+        add_type(&cd.ty, &mut used);
+        used.extend(order_call_names_in_expr(&cd.init));
+        walk_expr(&cd.init, &mut |e| {
+            if let Expr::Var(n) = e {
+                used.insert(n.clone());
+            }
+        });
+    }
+    for (_, ty) in &program.type_aliases {
+        add_type(ty, &mut used);
+    }
+
+    (used, bound)
+}
+
+/// w86b：收集“可推断接收者类型”的成员访问 `(类型名, 成员名)`。
+///
+/// 仅处理能由局部构造推断出接收者类型的形态，避免误报：
+///   - `let v = Type(...)` / `var v = Type(...)` / `v = Type{...}` 绑定后 `v.member`；
+///   - `Type(...).member` / `Type{...}.member` 直接链式访问。
+/// 供 pipeline 跨包成员可见性校验使用（成员默认 internal，跨包不可见）。
+pub(crate) fn collect_member_accesses(program: &Program) -> Vec<(String, String)> {
+    use crate::ast::{Expr, Pattern, Stmt};
+    use std::collections::HashMap;
+
+    fn ctor_type(e: &Expr) -> Option<String> {
+        match e {
+            Expr::ConstructorCall { name, .. } | Expr::StructInit { name, .. } => {
+                Some(name.clone())
+            }
+            // 构造器在本编译器中常被解析为普通 Call。
+            Expr::Call { name, .. } => Some(name.clone()),
+            _ => None,
+        }
+    }
+    fn collect_bindings(stmts: &[Stmt], map: &mut HashMap<String, String>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { pattern, value, .. } | Stmt::Var { pattern, value, .. } => {
+                    if let Pattern::Binding(v) = pattern {
+                        if let Some(t) = ctor_type(value) {
+                            map.insert(v.clone(), t);
+                        }
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::WhileLet { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body } => collect_bindings(body, map),
+                _ => {}
+            }
+        }
+    }
+    fn push_access(e: &Expr, map: &HashMap<String, String>, out: &mut Vec<(String, String)>) {
+        match e {
+            Expr::MethodCall {
+                object, method, ..
+            } => {
+                let t = match object.as_ref() {
+                    Expr::Var(v) => map.get(v).cloned(),
+                    other => ctor_type(other),
+                };
+                if let Some(t) = t {
+                    out.push((t, method.clone()));
+                }
+            }
+            Expr::Field { object, field } => {
+                let t = match object.as_ref() {
+                    Expr::Var(v) => map.get(v).cloned(),
+                    other => ctor_type(other),
+                };
+                if let Some(t) = t {
+                    out.push((t, field.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    fn scan_body(body: &[Stmt], out: &mut Vec<(String, String)>) {
+        let mut map: HashMap<String, String> = HashMap::new();
+        collect_bindings(body, &mut map);
+        walk_stmts(body, &mut |e| push_access(e, &map, out));
+    }
+
+    let mut out: Vec<(String, String)> = Vec::new();
+    for f in &program.functions {
+        scan_body(&f.body, &mut out);
+    }
+    for c in &program.classes {
+        for m in &c.methods {
+            scan_body(&m.func.body, &mut out);
+        }
+        if let Some(init) = &c.init {
+            scan_body(&init.body, &mut out);
+        }
+        for init in &c.inits {
+            scan_body(&init.body, &mut out);
+        }
+    }
+    for s in &program.structs {
+        for init in &s.inits {
+            scan_body(&init.body, &mut out);
+        }
+    }
+    for ext in &program.extends {
+        for m in &ext.methods {
+            scan_body(&m.body, &mut out);
+        }
+    }
+    out
+}
+
 /// 收集类（含父类/接口）中所有实例成员的名字（字段、实例函数、属性基名）。
 /// 任一父类型无法本地解析时返回 None，调用方保守跳过。
 fn collect_instance_member_names<'a>(

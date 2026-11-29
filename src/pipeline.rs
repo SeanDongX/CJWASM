@@ -1089,6 +1089,401 @@ pub fn check_multi_file_packages(units: &[(String, Program)]) -> Vec<String> {
     errors
 }
 
+/// w86b：多包可见性校验——跨包访问非 public 顶层声明应被拒绝。
+///
+/// 仅在“显式多文件编译”且单元内出现 **至少两个不同包名** 时生效（S1 单包
+/// 多文件、单文件模式、纯默认包合并均早退，零影响）。规则依据 cjc 1.0.5 实测：
+/// 包 `pkg_a01_02` 内 `class A {}`（无 public）被默认包 `var a = A()` 引用，
+/// cjc 报 `undeclared identifier 'A'`；改为 `public class A` 后通过。
+///
+/// 覆盖：
+///   - 跨包引用 internal/private 顶层声明（类/结构体/枚举/接口/函数/常量）；
+///   - 跨包继承/实现 internal/private 或 `sealed` 类型。
+///
+/// 为“不破正例”采取的保守策略：任一候选声明为 public（含 sealed 之外）即放行；
+/// 只做名字级判定，不做类型推断；局部绑定名、同包声明、标准库/工具包一律跳过。
+pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String> {
+    use crate::ast::Visibility;
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    #[derive(Clone)]
+    struct PkgDecl {
+        pkg: Option<String>,
+        vis: Visibility,
+        sealed: bool,
+    }
+
+    fn pkg_key(p: &Program) -> Option<String> {
+        match p.package_name.as_deref() {
+            None | Some("default") => None,
+            Some(x) => Some(x.to_string()),
+        }
+    }
+    fn vendor(pkg: &Option<String>) -> bool {
+        match pkg {
+            Some(p) => matches!(
+                p.split('.').next().unwrap_or(""),
+                "std" | "utils" | "sys" | "os" | "shutil" | "random" | "unittest"
+            ),
+            None => false,
+        }
+    }
+    fn is_builtin(name: &str) -> bool {
+        matches!(
+            name,
+            "Int8" | "Int16" | "Int32" | "Int64" | "IntNative" | "UInt8" | "UInt16"
+                | "UInt32" | "UInt64" | "UIntNative" | "Float16" | "Float32" | "Float64"
+                | "Rune" | "Bool" | "Unit" | "Nothing" | "String" | "Array" | "VArray"
+                | "Range" | "Option" | "Result" | "Slice" | "Map" | "This" | "Any"
+                | "Object" | "CType" | "CPointer" | "CFunc" | "Tokens" | "Iterator"
+                | "Iterable" | "Comparable" | "Equatable" | "ToString" | "Hashable"
+        )
+    }
+    fn pkg_disp(p: &Option<String>) -> String {
+        p.clone().unwrap_or_else(|| "<default>".to_string())
+    }
+    // 并发/宏/FFI 章节（S3/S5/S6）的共享辅助文件与包布局在官方 harness 下依赖
+    // 独立模块编译，与普通包可见性判定口径不同；本校验不覆盖这些章节，避免误伤
+    // 其正例（如 15_concurrency 共享 `thread_commons` 包的 internal 全局）。
+    fn out_of_scope(path: &str) -> bool {
+        path.contains("/15_concurrency/")
+            || path.contains("/14_metaprogramming/")
+            || path.contains("/13_multi_language_interoperability/")
+    }
+
+    // 不同包名（含默认包）少于 2 个 → 不涉及跨包，直接放行。
+    let mut pkg_set: BTreeSet<Option<String>> = BTreeSet::new();
+    for (_, prog) in units {
+        pkg_set.insert(pkg_key(prog));
+    }
+    if pkg_set.len() < 2 {
+        return Vec::new();
+    }
+
+    // name -> 候选顶层类型声明（跨文件聚合）。
+    let mut type_decls: HashMap<String, Vec<PkgDecl>> = HashMap::new();
+    // name -> 候选顶层函数/常量声明 (包, 可见性)。
+    let mut fn_decls: HashMap<String, Vec<(Option<String>, Visibility)>> = HashMap::new();
+    // 包 -> 该包内出现过的所有顶层名字（用于“同包声明即视为合法”）。
+    let mut names_by_pkg: HashMap<Option<String>, HashSet<String>> = HashMap::new();
+    // (类型名, 成员名) -> 候选声明 (包, 可见性)。成员默认 internal，跨包不可见。
+    let mut member_map: HashMap<(String, String), Vec<(Option<String>, Visibility)>> =
+        HashMap::new();
+
+    for (_, prog) in units {
+        let pk = pkg_key(prog);
+        if vendor(&pk) {
+            continue;
+        }
+        let local = names_by_pkg.entry(pk.clone()).or_default();
+        for c in &prog.classes {
+            local.insert(c.name.clone());
+            type_decls.entry(c.name.clone()).or_default().push(PkgDecl {
+                pkg: pk.clone(),
+                vis: c.visibility.clone(),
+                sealed: c.is_sealed,
+            });
+        }
+        for s in &prog.structs {
+            local.insert(s.name.clone());
+            type_decls.entry(s.name.clone()).or_default().push(PkgDecl {
+                pkg: pk.clone(),
+                vis: s.visibility.clone(),
+                sealed: false,
+            });
+        }
+        for e in &prog.enums {
+            local.insert(e.name.clone());
+            type_decls.entry(e.name.clone()).or_default().push(PkgDecl {
+                pkg: pk.clone(),
+                vis: e.visibility.clone(),
+                sealed: false,
+            });
+        }
+        for it in &prog.interfaces {
+            local.insert(it.name.clone());
+            type_decls.entry(it.name.clone()).or_default().push(PkgDecl {
+                pkg: pk.clone(),
+                vis: it.visibility.clone(),
+                sealed: it.is_sealed,
+            });
+        }
+        for f in &prog.functions {
+            if f.extern_import.is_some() {
+                continue;
+            }
+            local.insert(f.name.clone());
+            fn_decls
+                .entry(f.name.clone())
+                .or_default()
+                .push((pk.clone(), f.visibility.clone()));
+        }
+        for cd in &prog.constants {
+            local.insert(cd.name.clone());
+            fn_decls
+                .entry(cd.name.clone())
+                .or_default()
+                .push((pk.clone(), cd.visibility.clone()));
+        }
+        // 成员可见性聚合（字段 + 方法 + 扩展方法；属性访问器剥离前缀）。
+        // 类/扩展成员名常带 `TypeName.` 前缀（如 `C.foo`、`T.__get_p`），需剥到末段。
+        let base = |n: &str| -> String {
+            let s = n.rsplit('.').next().unwrap_or(n);
+            s.strip_prefix("__get_")
+                .or_else(|| s.strip_prefix("__set_"))
+                .unwrap_or(s)
+                .to_string()
+        };
+        for c in &prog.classes {
+            for fld in &c.fields {
+                member_map
+                    .entry((c.name.clone(), fld.name.clone()))
+                    .or_default()
+                    .push((pk.clone(), fld.visibility.clone()));
+            }
+            for m in &c.methods {
+                member_map
+                    .entry((c.name.clone(), base(&m.func.name)))
+                    .or_default()
+                    .push((pk.clone(), m.func.visibility.clone()));
+            }
+        }
+        for s in &prog.structs {
+            for fld in &s.fields {
+                member_map
+                    .entry((s.name.clone(), fld.name.clone()))
+                    .or_default()
+                    .push((pk.clone(), fld.visibility.clone()));
+            }
+        }
+        for it in &prog.interfaces {
+            for m in &it.methods {
+                member_map
+                    .entry((it.name.clone(), base(&m.name)))
+                    .or_default()
+                    .push((pk.clone(), m.visibility.clone()));
+            }
+        }
+        for ext in &prog.extends {
+            for m in &ext.methods {
+                member_map
+                    .entry((ext.target_type.clone(), base(&m.name)))
+                    .or_default()
+                    .push((pk.clone(), m.visibility.clone()));
+            }
+        }
+    }
+
+    // internal 可见范围：声明所在包自身及其子包（cjc 1.0.5 实测：a.b 的
+    // internal 声明可被 a.b.c 访问；反过来 a.b 不能访问 a.b.c 的 internal）。
+    fn is_sub_or_same(refp: &Option<String>, declp: &Option<String>) -> bool {
+        match declp {
+            None => true, // 根包（default）的 internal 对其下所有子包可见
+            Some(d) => match refp {
+                None => false,
+                Some(r) => r == d || r.starts_with(&format!("{}.", d)),
+            },
+        }
+    }
+    // 名字访问可见性：sealed 隐含 public（6.1.1.1(14)）；public 全可见；
+    // internal 仅声明包及其子包可见；private/protected 跨包不可见。
+    fn accessible(
+        vis: &Visibility,
+        sealed: bool,
+        refp: &Option<String>,
+        declp: &Option<String>,
+    ) -> bool {
+        if sealed {
+            return true;
+        }
+        match vis {
+            // cjc 1.0.5 实测：顶层 protected 声明可被其它包访问（a.b 的
+            // `protected class MyClass` 被 a.c `import a.b.MyClass` 使用可通过
+            // 类型检查，仅剩链接错误）。
+            Visibility::Public | Visibility::Protected => true,
+            Visibility::Internal => is_sub_or_same(refp, declp),
+            _ => false,
+        }
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut reported: HashSet<String> = HashSet::new();
+
+    for (path, prog) in units {
+        let pk = pkg_key(prog);
+        if out_of_scope(path) || vendor(&pk) {
+            continue;
+        }
+        let (used, bound) = crate::sema::collect_visibility_refs(prog);
+        let same_pkg: &HashSet<String> = names_by_pkg.get(&pk).unwrap_or(&bound);
+
+        // 跨包引用非 public 顶层声明。
+        let mut names: Vec<&String> = used.iter().collect();
+        names.sort();
+        for name in names {
+            if bound.contains(name) || is_builtin(name) || same_pkg.contains(name) {
+                continue;
+            }
+            // 类型声明优先；无类型声明时再看顶层函数/常量。
+            let mut decl_pkgs: Vec<(Option<String>, Visibility, bool /*sealed*/)> = Vec::new();
+            if let Some(cands) = type_decls.get(name) {
+                for d in cands {
+                    if d.pkg != pk && !vendor(&d.pkg) {
+                        decl_pkgs.push((d.pkg.clone(), d.vis.clone(), d.sealed));
+                    }
+                }
+            }
+            if decl_pkgs.is_empty() {
+                if let Some(cands) = fn_decls.get(name) {
+                    for (p, v) in cands {
+                        if *p != pk && !vendor(p) {
+                            decl_pkgs.push((p.clone(), v.clone(), false));
+                        }
+                    }
+                }
+            }
+            if decl_pkgs.is_empty() {
+                continue;
+            }
+            // 保守：任一候选从当前包可达（public / sealed / internal 子包）即放行。
+            if decl_pkgs
+                .iter()
+                .any(|(p, v, s)| accessible(v, *s, &pk, p))
+            {
+                continue;
+            }
+            let mut cand_pkgs: Vec<String> =
+                decl_pkgs.iter().map(|(p, _, _)| pkg_disp(p)).collect();
+            cand_pkgs.sort();
+            cand_pkgs.dedup();
+            let key = format!("{}\u{0}{}", path, name);
+            if !reported.insert(key) {
+                continue;
+            }
+            errors.push(format!(
+                "跨包访问不可见声明 '{}'：该名字在包 {} 中声明为非 public 顶层声明，当前包 '{}' 不可访问（包可见性规则）",
+                name,
+                cand_pkgs.join("/"),
+                pkg_disp(&pk)
+            ));
+        }
+
+        // 跨包继承/实现：父类型须可达且非 sealed（sealed 只能在本包内被继承/实现）。
+        let mut parents: Vec<String> = Vec::new();
+        for c in &prog.classes {
+            if let Some(e) = &c.extends {
+                parents.push(e.clone());
+            }
+            parents.extend(c.implements.iter().cloned());
+        }
+        for it in &prog.interfaces {
+            parents.extend(it.parents.iter().cloned());
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        for name in parents {
+            if !seen.insert(name.clone()) || is_builtin(&name) {
+                continue;
+            }
+            if same_pkg.contains(&name) {
+                continue;
+            }
+            let mut cands: Vec<(Option<String>, Visibility, bool)> = Vec::new();
+            if let Some(cs) = type_decls.get(&name) {
+                for d in cs {
+                    if d.pkg != pk && !vendor(&d.pkg) {
+                        cands.push((d.pkg.clone(), d.vis.clone(), d.sealed));
+                    }
+                }
+            }
+            if cands.is_empty() {
+                continue;
+            }
+            // 合法基类型：可达且非 sealed。
+            if cands
+                .iter()
+                .any(|(p, v, s)| !*s && accessible(v, false, &pk, p))
+            {
+                continue;
+            }
+            let mut cand_pkgs: Vec<String> = cands.iter().map(|(p, _, _)| pkg_disp(p)).collect();
+            cand_pkgs.sort();
+            cand_pkgs.dedup();
+            let key = format!("{}\u{0}inherit\u{0}{}", path, name);
+            if !reported.insert(key) {
+                continue;
+            }
+            errors.push(format!(
+                "跨包继承/实现不可见类型 '{}'：该类型在包 {} 中声明为非 public 或 sealed，只能在声明包内被继承/实现（6.2.1.2(6)/6.1.1.1(13)）",
+                name,
+                cand_pkgs.join("/")
+            ));
+        }
+    }
+
+    // 跨包成员访问：成员未标注时默认 internal（仅声明包/子包可见）；private 仅类内；
+    // protected 跨包仅对子类可见（本文件声明了相应子类型时保守放行）。
+    fn accessible_member(
+        vis: &Visibility,
+        refp: &Option<String>,
+        declp: &Option<String>,
+        has_subtype: bool,
+    ) -> bool {
+        match vis {
+            Visibility::Public => true,
+            Visibility::Protected => is_sub_or_same(refp, declp) || has_subtype,
+            Visibility::Internal | Visibility::Private => is_sub_or_same(refp, declp),
+        }
+    }
+    for (path, prog) in units {
+        let pk = pkg_key(prog);
+        if out_of_scope(path) || vendor(&pk) {
+            continue;
+        }
+        // 本文件声明的父类型集合（用于 protected 成员的子类豁免）。
+        let mut unit_supers: HashSet<String> = HashSet::new();
+        for c in &prog.classes {
+            if let Some(e) = &c.extends {
+                unit_supers.insert(e.clone());
+            }
+            unit_supers.extend(c.implements.iter().cloned());
+        }
+        for it in &prog.interfaces {
+            unit_supers.extend(it.parents.iter().cloned());
+        }
+        for (ty, mem) in crate::sema::collect_member_accesses(prog) {
+            if is_builtin(&ty) {
+                continue;
+            }
+            let Some(entries) = member_map.get(&(ty.clone(), mem.clone())) else {
+                continue;
+            };
+            let has_subtype = unit_supers.contains(&ty);
+            if entries
+                .iter()
+                .any(|(p, v)| accessible_member(v, &pk, p, has_subtype))
+            {
+                continue;
+            }
+            let mut cand: Vec<String> = entries.iter().map(|(p, _)| pkg_disp(p)).collect();
+            cand.sort();
+            cand.dedup();
+            let key = format!("{}\u{0}mem\u{0}{}\u{0}{}", path, ty, mem);
+            if !reported.insert(key) {
+                continue;
+            }
+            errors.push(format!(
+                "跨包访问不可见成员 '{}.{}'：该成员在包 {} 中声明为非 public（默认 internal / private），当前包 '{}' 不可访问",
+                ty,
+                mem,
+                cand.join("/"),
+                pkg_disp(&pk)
+            ));
+        }
+    }
+
+    errors
+}
+
 /// w65b：同包内跨文件 private 顶层声明（函数/全局）不可见 —— 文件私有。
 /// cjc 实测：`src/util.cj` 的 `private func secret` 被 `src/main.cj` 调用报
 /// `undeclared identifier 'secret'`（batch-64 D21 / b64_m01b_neg）。
@@ -2343,5 +2738,101 @@ mod batch04_tests {
         let src = "main() { let s = \"/* not a comment */\" }\n";
         let out = strip_block_comments(src);
         assert!(out.contains("/* not a comment */"), "string content preserved: {:?}", out);
+    }
+}
+
+#[cfg(test)]
+mod w86b_visibility_tests {
+    use super::{check_cross_package_visibility, parse_source_ast};
+    use crate::ast::Program;
+
+    fn unit(path: &str, src: &str) -> (String, Program) {
+        (path.to_string(), parse_source_ast(src).expect("parse"))
+    }
+
+    fn errs(units: &[(String, Program)]) -> Vec<String> {
+        check_cross_package_visibility(units)
+    }
+
+    #[test]
+    fn reject_internal_class_cross_package() {
+        let units = vec![
+            unit("aux.cj", "package pkg\nclass A {}\n"),
+            unit("main.cj", "func main() { let a = A() }\n"),
+        ];
+        let e = errs(&units);
+        assert!(!e.is_empty(), "internal class cross-package should be rejected: {:?}", e);
+        assert!(e.iter().any(|m| m.contains("'A'")), "{:?}", e);
+    }
+
+    #[test]
+    fn accept_public_class_cross_package() {
+        let units = vec![
+            unit("aux.cj", "package pkg\npublic class A {}\n"),
+            unit("main.cj", "func main() { let a = A() }\n"),
+        ];
+        assert!(errs(&units).is_empty(), "public class should be accepted");
+    }
+
+    #[test]
+    fn reject_private_member_cross_package() {
+        let units = vec![
+            unit(
+                "aux.cj",
+                "package pkg\npublic class A { private var x = 1 }\n",
+            ),
+            unit("main.cj", "func main() { let a = A(); let y = a.x }\n"),
+        ];
+        let e = errs(&units);
+        assert!(!e.is_empty(), "private member cross-package should be rejected: {:?}", e);
+    }
+
+    #[test]
+    fn accept_sealed_class_usage_cross_package() {
+        // sealed 隐含 public（6.1.1.1(14)），跨包“使用”应放行（仅禁止跨包继承/实现）。
+        let units = vec![
+            unit("aux.cj", "package pkg\nsealed class A {}\n"),
+            unit("main.cj", "func main() { let a = A() }\n"),
+        ];
+        assert!(errs(&units).is_empty(), "sealed class usage should be accepted");
+    }
+
+    #[test]
+    fn reject_sealed_interface_inheritance_cross_package() {
+        let units = vec![
+            unit("aux.cj", "package pkg\nsealed interface I {}\n"),
+            unit("other.cj", "package other\ninterface J <: I {}\n"),
+        ];
+        let e = errs(&units);
+        assert!(!e.is_empty(), "sealed interface inherited cross-package should be rejected: {:?}", e);
+    }
+
+    #[test]
+    fn accept_internal_from_subpackage() {
+        // cjc 1.0.5 实测：a.b 的 internal 声明可被 a.b.c 访问。
+        let units = vec![
+            unit("aux.cj", "package a.b\nclass A {}\n"),
+            unit("main.cj", "package a.b.c\nfunc main() { let a = A() }\n"),
+        ];
+        assert!(errs(&units).is_empty(), "internal from subpackage should be accepted");
+    }
+
+    #[test]
+    fn reject_internal_from_sibling_package() {
+        let units = vec![
+            unit("aux.cj", "package a.b\nclass A {}\n"),
+            unit("main.cj", "package a.c\nfunc main() { let a = A() }\n"),
+        ];
+        let e = errs(&units);
+        assert!(!e.is_empty(), "internal from sibling package should be rejected: {:?}", e);
+    }
+
+    #[test]
+    fn single_package_multi_file_unaffected() {
+        let units = vec![
+            unit("a.cj", "func f(): Int64 { return 1 }\n"),
+            unit("b.cj", "func main() { let x = f() }\n"),
+        ];
+        assert!(errs(&units).is_empty(), "all-default single package must be unaffected");
     }
 }

@@ -3692,6 +3692,7 @@ mod tests {
         };
         let iface = crate::ast::InterfaceDef {
             visibility: Visibility::Public,
+            is_sealed: false,
             name: "I".to_string(),
             type_params: vec![],
             constraints: vec![],

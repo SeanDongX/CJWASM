@@ -902,7 +902,7 @@ impl Parser {
                         structs.push(sd)
                     }
                     Some(Token::Interface) => {
-                        let it = self.parse_interface_with_visibility(visibility)?;
+                        let it = self.parse_interface_with_visibility(visibility, false)?;
                         if ann_attr {
                             self.attr_meta.annotation_decls.insert(it.name.clone());
                         }
@@ -926,7 +926,7 @@ impl Parser {
                                     "Class".to_string(),
                                 ));
                             }
-                            interfaces.push(self.parse_interface_with_visibility(vis)?)
+                            interfaces.push(self.parse_interface_with_visibility(vis, is_sealed)?)
                         } else {
                             // 类级属性（`@Test`/`@TestTemplate` 等）可能由宏处理，
                             // 供类体内的保守豁免（ctor 签名重复）使用。
@@ -3070,6 +3070,7 @@ impl Parser {
     pub(crate) fn parse_interface_with_visibility(
         &mut self,
         visibility: Visibility,
+        is_sealed: bool,
     ) -> Result<crate::ast::InterfaceDef, ParseErrorAt> {
         self.expect(Token::Interface)?;
         let name = match self.advance() {
@@ -3470,6 +3471,7 @@ impl Parser {
         self.expect(Token::RBrace)?;
         Ok(crate::ast::InterfaceDef {
             visibility,
+            is_sealed,
             name,
             type_params: iface_own_type_params,
             constraints: iface_own_constraints,
