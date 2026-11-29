@@ -611,6 +611,8 @@ pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
         check_private_parent_access(cls, program, &index, &mut errors);
         // 6.1.2.3(3)(4)：实例成员变量初始化表达式的引用限制。
         check_instance_field_initializers(cls, &mut errors);
+        // w97c(NS14)：静态变量初始化式不得引用实例成员变量（b96_n09）。
+        check_static_field_init_instance_refs(&cls.name, &cls.fields, &mut errors);
         // 6.1.2.1(56)：open/abstract 类构造函数不得调用实例成员函数/属性。
         check_open_class_ctor_member_calls(cls, &index, &mut errors);
         // 6.1.2.1(9)：`let` 成员变量形参生成的成员不可重新赋值。
@@ -656,6 +658,8 @@ pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
         }
         // 2.1.10.2 结构体构造器规则（参数顺序/默认值/确定赋值/this 使用等）。
         check_struct_ctor_rules(st, program, &mut errors);
+        // w97c(NS14)：结构体静态变量初始化式同样不得引用实例成员。
+        check_static_field_init_instance_refs(&st.name, &st.fields, &mut errors);
         check_impl_generic_constraint_loosening(
             &st.name,
             &st.type_params,
@@ -670,6 +674,8 @@ pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
     check_struct_mutual_ctor_cycles(program, &mut errors);
     // 6.2.5(3)/(4)：Any 不能通过 extend 再次实现。
     check_extend_any_interface(program, &mut errors);
+    // w97c(NS15)：extend 追加接口父类型时必须实现其抽象方法（b96_n10）。
+    check_extend_interface_implementation(program, &index, &mut errors);
     // 6.2.3(1)：接口只能继承接口。
     check_interface_parent_kinds(program, &index, &mut errors);
     // w90b（D2）：泛型接口继承/类实现/扩展实现处，类型实参个数须与接口形参个数一致
@@ -8496,6 +8502,67 @@ fn check_instance_field_initializers(cls: &ClassDef, errors: &mut Vec<SemanticEr
     }
 }
 
+/// w97c(NS14)：静态变量初始化式不得引用实例成员变量。
+///
+/// cjc 报 `'a' is non-static member, cannot be accessed by static variable`
+/// （b96_n09：`class C { let a = 1; static let b = a }`）。静态字段的初始化
+/// 在实例上下文之外求值，裸标识符解析到实例成员即为非法。初始化式内由
+/// lambda 形参 / 局部 let / match 模式引入的绑定不算字段引用。
+fn check_static_field_init_instance_refs(
+    owner: &str,
+    fields: &[FieldDef],
+    errors: &mut Vec<SemanticError>,
+) {
+    let instance_fields: HashSet<String> = fields
+        .iter()
+        .filter(|f| !f.is_static)
+        .map(|f| f.name.clone())
+        .collect();
+    if instance_fields.is_empty() {
+        return;
+    }
+    for f in fields.iter().filter(|f| f.is_static) {
+        let Some(expr) = &f.default else {
+            continue;
+        };
+        let mut locals: HashSet<String> = HashSet::new();
+        walk_expr(expr, &mut |e| match e {
+            Expr::Lambda { params, .. } => {
+                for (n, _) in params {
+                    locals.insert(n.clone());
+                }
+            }
+            Expr::Block(stmts, _) => collect_bindings_stmts(stmts, &mut locals),
+            Expr::Match { arms, .. } => {
+                for arm in arms {
+                    collect_pattern_bindings(&arm.pattern, &mut locals);
+                }
+            }
+            Expr::IfLet { pattern, .. } => collect_pattern_bindings(pattern, &mut locals),
+            _ => {}
+        });
+        let mut hit: Option<String> = None;
+        walk_expr(expr, &mut |e| {
+            if hit.is_some() {
+                return;
+            }
+            if let Expr::Var(name) = e {
+                if !locals.contains(name.as_str()) && instance_fields.contains(name.as_str()) {
+                    hit = Some(name.clone());
+                }
+            }
+        });
+        if let Some(name) = hit {
+            errors.push(SemanticError {
+                message: format!(
+                    "'{}' is non-static member, cannot be accessed by static variable（{} 的静态变量 '{}' 初始化式）",
+                    name, owner, f.name
+                ),
+            });
+        }
+    }
+}
+
 /// 是否为 `this` / `self` 接收者表达式。
 fn is_this_expr(e: &Expr) -> bool {
     matches!(e, Expr::Var(n) if n == "this" || n == "self")
@@ -10072,6 +10139,76 @@ fn check_extend_any_interface(program: &Program, errors: &mut Vec<SemanticError>
                     ext.target_type
                 ),
             });
+        }
+    }
+}
+
+/// w97c(NS15)：`extend S <: I { }` 为已有类型追加接口父类型时，该类型
+/// （含其全部 extend 块提供的方法）必须实现 I 的全部抽象方法。
+///
+/// cjc 报 `implementation of function or property is needed in 'extend S'`
+/// （b96_n10）。类/结构体声明处的 `implements` 已有对应检查；extend 路径此前
+/// 缺失，导致 `extend S <: I {}` 被误接受。
+fn check_extend_interface_implementation<'a>(
+    program: &'a Program,
+    index: &ProgramIndex<'a>,
+    errors: &mut Vec<SemanticError>,
+) {
+    // 目标类型 → 全部 extend 块声明的接口与成员（多块合并）。
+    let mut ifaces: HashMap<&'a str, Vec<(&'a str, Vec<Type>)>> = HashMap::new();
+    let mut ext_methods: HashMap<&'a str, Vec<&'a Function>> = HashMap::new();
+    for ext in &program.extends {
+        let methods = ext_methods.entry(ext.target_type.as_str()).or_default();
+        for f in &ext.methods {
+            methods.push(f);
+        }
+        let Some(iface) = ext.interface.as_deref() else {
+            continue;
+        };
+        let base = iface.trim().split('<').next().unwrap_or("").trim();
+        if base.is_empty() || base == "Any" {
+            continue;
+        }
+        ifaces
+            .entry(ext.target_type.as_str())
+            .or_default()
+            .push((base, ext.interface_args.clone()));
+    }
+    for (target, supers) in ifaces {
+        // 内建类型（数值/布尔/Rune/String 等）的成员由编译器内建方法表提供
+        // （`isNaN` 等），不在用户 extend 块中——完整性检查只针对用户自定义
+        // 类型，否则 std 的 `extend Float64 <: ...` 会被误判缺实现（w97c 回归）。
+        if is_builtin_type_name(target) {
+            continue;
+        }
+        // 目标类型自身声明的方法（class 成员 / struct、enum 的 `Type.m` 函数）。
+        let mut own: Vec<Sig> = Vec::new();
+        if let Some(cls) = index.classes.get(target) {
+            for m in &cls.methods {
+                own.push(sig_of_class_method(m, &cls.type_params));
+            }
+        } else {
+            let tp = index.type_params.get(target).cloned().unwrap_or_default();
+            for f in program.functions.iter() {
+                if owner_name(&f.name) == Some(target) {
+                    own.push(sig_of_function(f, &tp));
+                }
+            }
+        }
+        // 全部 extend 块为当前目标提供的方法都算实现。
+        if let Some(methods) = ext_methods.get(target) {
+            for f in methods {
+                own.push(sig_of_function(f, &[]));
+            }
+        }
+        let Some(parents) = collect_interface_methods_with_args(&supers, &[], index) else {
+            continue;
+        };
+        if parents.iter().any(|p| p.abstract_) {
+            check_abstract_methods_implemented(target, own, &parents, index, errors);
+        } else {
+            // 6.2.4.1(9)：多接口默认实现冲突同样适用于 extend 实现。
+            check_multiple_default_conflicts(target, &own, &parents, index, errors, "类型");
         }
     }
 }
@@ -42296,23 +42433,36 @@ main() {}"#,
     #[test]
     fn test_w19d_catch_union_member_access() {
         // 12.1.1(20)/(22)：多类型 catch 的捕获变量只能访问最小公共超类型成员。
-        let src_bad = "open class Father {}\n\
-             class C1 <: Father { func onlyC1() {} }\n\
-             class C2 <: Father { func onlyC2() {} }\n\
+        // w97c(NS13)：catch 类型须为 Exception/Error 子类，故测试类型均继承 Exception。
+        let src_bad = "open class Father <: Exception {\n\
+             init() { super(\"f\") }\n\
+             }\n\
+             class C1 <: Father {\n\
+             init() { super() }\n\
+             func onlyC1() {}\n\
+             }\n\
+             class C2 <: Father {\n\
+             init() { super() }\n\
+             }\n\
              main() { try { 0 } catch (e: C1 | C2) { e.onlyC1() } }";
         let errs = assert_invalid(src_bad);
         assert!(errs.iter().any(|e| e.message.contains("不能访问仅在子类型上声明的成员")));
         // 访问公共祖先成员合法。
         assert_valid(
-            "open class Father { func shared() {} }\n\
-             class C1 <: Father { func onlyC1() {} }\n\
-             class C2 <: Father {}\n\
+            "open class Father <: Exception {\n\
+             init() { super(\"f\") }\n\
+             func shared() {}\n\
+             }\n\
+             class C1 <: Father { init() { super() } func onlyC1() {} }\n\
+             class C2 <: Father { init() { super() } }\n\
              main() { try { 0 } catch (e: C1 | C2) { e.shared() } }",
         );
         // 单一类型 catch 模式不受此规则限制（静态类型即该类型）。
         assert_valid(
-            "open class Father {}\n\
-             class C1 <: Father { func onlyC1() {} }\n\
+            "open class Father <: Exception {\n\
+             init() { super(\"f\") }\n\
+             }\n\
+             class C1 <: Father { init() { super() } func onlyC1() {} }\n\
              main() { try { 0 } catch (e: C1) { e.onlyC1() } }",
         );
     }
@@ -44357,6 +44507,39 @@ main() {}"#,
         );
     }
 
+    // w97c(NS14)：static let 初始化式引用实例成员变量被拒绝（b96_n09）。
+    #[test]
+    fn test_w97c_static_init_instance_ref_rejected() {
+        let errs = assert_invalid(
+            "class C {\n let a: Int64 = 1\n static let b: Int64 = a\n}\nmain() { println(C.b) }",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("non-static member")),
+            "期望 non-static member 错误，实际: {:?}",
+            errs
+        );
+        // 静态字段初始化式引用另一个静态字段是合法的。
+        assert_valid(
+            "class C {\n static let a: Int64 = 1\n static let b: Int64 = a\n}\nmain() { println(C.b) }",
+        );
+    }
+
+    // w97c(NS15)：extend 追加接口父类型但未实现抽象方法被拒绝（b96_n10）。
+    #[test]
+    fn test_w97c_extend_missing_impl_rejected() {
+        let errs = assert_invalid(
+            "interface I {\n func f(): Int64\n}\nstruct S {\n let v: Int64\n init(v: Int64) { this.v = v }\n}\nextend S <: I {\n}\nmain() { println(\"x\") }",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("未正确实现接口方法 'f'")),
+            "期望缺少实现错误，实际: {:?}",
+            errs
+        );
+        // extend 块中提供实现后合法。
+        assert_valid(
+            "interface I {\n func f(): Int64\n}\nstruct S {\n let v: Int64\n init(v: Int64) { this.v = v }\n}\nextend S <: I {\n func f(): Int64 { return v }\n}\nmain() { println(\"x\") }",
+        );
+    }
 }
 
 /// w44b：`utils.assert.Assert.equals(...)`（官方测试辅助断言）返回 Unit，

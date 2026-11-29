@@ -46,8 +46,8 @@ main() {
         let xs: Array<Shape> = [Sq(k + 1), Rect(k + 1, 2), Sq(k + 2)]
         total = total + arrSum(xs)
         let list = ArrayList<Shape>()
-        list.append(Sq(k + 1))
-        list.append(Rect(2, k + 1))
+        list.add(Sq(k + 1))
+        list.add(Rect(2, k + 1))
         total = total + listSum(list)
         let o: Option<Shape> = Some(Rect(k + 1, k + 2))
         total = total + optArea(o)

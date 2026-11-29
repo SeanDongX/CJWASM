@@ -31,7 +31,7 @@ main(): Int64 {
     var cnt = 0
     for (s in strs) { cnt = cnt + 1 }
     if (cnt == 3) { r = r + 4 }
-    strs.set(0, "zzz")
+    strs[0] = "zzz"
     if (strs[0] == "zzz") { r = r + 8 }
     strs.remove(0)
     if (strs.size == 2 && strs[0] == "banana") { r = r + 16 }
@@ -49,7 +49,7 @@ main(): Int64 {
     }
     pts.remove(0)
     if (pts.size == 2 && pts[0].x == 6) { r = r + 64 }
-    pts.set(0, Point(99))
+    pts[0] = Point(99)
     if (pts[0].x == 99) { r = r + 128 }
 
     // (4) ArrayList<Any>：add 标量/字符串载荷，取出为 Any 后判型与 toString

@@ -26,7 +26,7 @@ main(): Int64 {
     var sl = s.slice(0..1)
     if (sl.size == 1 && sl[0] == "c") { r = r + 16 }
     var cp = s.clone()
-    cp.set(0, "zz")
+    cp[0] = "zz"
     if (s[0] == "c" && cp[0] == "zz") { r = r + 32 }
 
     var ps = ArrayList<Point>()
@@ -36,7 +36,7 @@ main(): Int64 {
     let pl = ps.last
     if (pf.isSome() && pf.getOrThrow().x == 10) { r = r + 64 }
     if (pl.isSome() && pl.getOrThrow().x == 20) { r = r + 128 }
-    ps.set(1, Point(21))
+    ps[1] = Point(21)
     if (ps[1].x == 21) { r = r + 256 }
 
     var an = ArrayList<Any>()

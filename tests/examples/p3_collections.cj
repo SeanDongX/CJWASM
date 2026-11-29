@@ -8,9 +8,9 @@ func testArrayList(): Int64 {
     var result: Int64 = 0
 
     let list = ArrayList<Int64>()
-    list.append(10)
-    list.append(20)
-    list.append(30)
+    list.add(10)
+    list.add(20)
+    list.add(30)
 
     // get
     result = result + list.get(0)  // +10
@@ -18,7 +18,7 @@ func testArrayList(): Int64 {
     result = result + list.get(2)  // +30
 
     // set
-    list.set(1, 99)
+    list[1] = 99
     result = result + list.get(1)  // +99
 
     // remove
@@ -36,15 +36,15 @@ func testHashMap(): Int64 {
     var result: Int64 = 0
 
     let map = HashMap<Int64, Int64>()
-    map.put(1, 100)
-    map.put(2, 200)
-    map.put(3, 300)
+    map.add(1, 100)
+    map.add(2, 200)
+    map.add(3, 300)
 
     // containsKey
-    if (map.containsKey(1) != 0) {
+    if (map.contains(1)) {
         result = result + 1  // +1
     }
-    if (map.containsKey(99) != 0) {
+    if (map.contains(99)) {
         result = result + 1000  // 不应执行
     }
 

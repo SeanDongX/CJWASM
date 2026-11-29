@@ -148,13 +148,13 @@ main() {
 
     // #67: ArrayList<T> — append/get/set
     let list = ArrayList()
-    list.append(10)
-    list.append(20)
-    list.append(30)
+    list.add(10)
+    list.add(20)
+    list.add(30)
     @Assert(list.get(0), 10)
     @Assert(list.get(1), 20)
     @Assert(list.get(2), 30)
-    list.set(1, 99)
+    list[1] = 99
     @Assert(list.get(1), 99)
 
     // #70: ArrayStack<T> — push/peek (基于 ArrayList)
@@ -167,8 +167,8 @@ main() {
 
     // #68-#69: HashMap/HashSet — 运行时函数已注册，调用验证不崩溃
     let map = HashMap()
-    map.put(1, 100)
-    map.put(2, 200)
+    map.add(1, 100)
+    map.add(2, 200)
     println(map.get(1))
 
     let set = HashSet()
