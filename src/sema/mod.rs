@@ -17952,6 +17952,94 @@ fn is_concrete_non_any_type(ty: &Type, program: &Program) -> bool {
     }
 }
 
+/// w79c(n02)：把字段声明类型中的类型参数代入实参（仅 9.5.1.2(2) 判定所需）。
+fn subst_type_params_for_check(ty: &Type, map: &HashMap<String, Type>) -> Type {
+    if map.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Type::TypeParam(n) => map.get(n).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Array(e) => Type::Array(Box::new(subst_type_params_for_check(e, map))),
+        Type::VArray(e, n) => Type::VArray(Box::new(subst_type_params_for_check(e, map)), *n),
+        Type::Struct(n, args) => Type::Struct(
+            n.clone(),
+            args.iter().map(|a| subst_type_params_for_check(a, map)).collect(),
+        ),
+        Type::Tuple(es) => {
+            Type::Tuple(es.iter().map(|e| subst_type_params_for_check(e, map)).collect())
+        }
+        Type::Function { params, ret } => Type::Function {
+            params: params.iter().map(|p| subst_type_params_for_check(p, map)).collect(),
+            ret: Box::new(ret.as_ref().as_ref().map(|r| subst_type_params_for_check(r, map))),
+        },
+        Type::Option(e) => Type::Option(Box::new(subst_type_params_for_check(e, map))),
+        Type::Result(a, b) => Type::Result(
+            Box::new(subst_type_params_for_check(a, map)),
+            Box::new(subst_type_params_for_check(b, map)),
+        ),
+        Type::Slice(e) => Type::Slice(Box::new(subst_type_params_for_check(e, map))),
+        Type::Map(a, b) => Type::Map(
+            Box::new(subst_type_params_for_check(a, map)),
+            Box::new(subst_type_params_for_check(b, map)),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// w79c(n02)：查类/结构体（含类继承链）中 `field` 的声明类型与所属类型的形参名。
+fn field_decl_and_type_params(
+    program: &Program,
+    base: &str,
+    field: &str,
+) -> Option<(Type, Vec<String>)> {
+    if let Some(c) = program.classes.iter().find(|c| c.name == base) {
+        let mut cur = Some(c);
+        let mut guard = 0;
+        while let Some(cd) = cur {
+            if let Some(f) = cd.fields.iter().find(|f| f.name == field) {
+                return Some((f.ty.clone(), cd.type_params.clone()));
+            }
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            cur = cd
+                .extends
+                .as_ref()
+                .and_then(|p| program.classes.iter().find(|x| &x.name == p));
+        }
+        return None;
+    }
+    if let Some(s) = program.structs.iter().find(|s| s.name == base) {
+        if let Some(f) = s.fields.iter().find(|f| f.name == field) {
+            return Some((f.ty.clone(), s.type_params.clone()));
+        }
+    }
+    None
+}
+
+/// w79c(n02)：表达式的本地静态类型（保守）——变量及字段访问链；无法确定返回 None。
+fn local_expr_type_for_check(
+    e: &Expr,
+    var_types: &HashMap<String, Type>,
+    program: &Program,
+) -> Option<Type> {
+    match e {
+        Expr::Var(v) => var_types.get(v).cloned(),
+        Expr::Field { object, field } | Expr::OptionalChain { object, field, .. } => {
+            let ot = local_expr_type_for_check(object, var_types, program)?;
+            let (base, targs) = match ot {
+                Type::Struct(n, a) => (n, a),
+                _ => return None,
+            };
+            let (decl_ty, tparams) = field_decl_and_type_params(program, &base, field)?;
+            let subst: HashMap<String, Type> = tparams.into_iter().zip(targs.into_iter()).collect();
+            Some(subst_type_params_for_check(&decl_ty, &subst))
+        }
+        _ => None,
+    }
+}
+
 /// 9.5.1.2(1)/(2)：未被任何约束限定的类型参数 T 只能当作 `T` 或 `Any` 使用；
 /// 不能赋值/返回给具体类型，也不能访问具体成员或作为具体类型的实参传递。
 fn check_unconstrained_type_param_usage(program: &Program, errors: &mut Vec<SemanticError>) {
@@ -17991,8 +18079,11 @@ fn check_unconstrained_type_param_usage(program: &Program, errors: &mut Vec<Sema
             return;
         }
         let var_types = local_var_types_full(params, body);
+        // w79c(n02)：接收者可能是 `x` 或 `b.v`（字段访问，字段类型代入后为无约束 T）。
         let is_uncon_var = |e: &Expr| -> bool {
-            matches!(e, Expr::Var(v) if var_types.get(v).and_then(|t| type_param_name_of(t, &unconstrained)).is_some())
+            local_expr_type_for_check(e, &var_types, program)
+                .and_then(|t| type_param_name_of(&t, &unconstrained))
+                .is_some()
         };
         let concrete = |ty: &Type| is_concrete_non_any_type(ty, program);
         // 允许在无约束 T 上访问的 Any 级成员（保守白名单）。
@@ -31569,6 +31660,30 @@ fn check_unqualified_foreign_method_call(
     for f in &program.functions {
         global_funcs.insert(f.name.rsplit('.').next().unwrap_or(&f.name));
     }
+    // w79b（D5）：类型（class / interface）→ 声明的方法末段名集合。接口声明的
+    // 成员经实现/继承后可在子类方法体内无前缀虚调用；判定「赊先方法」时须把
+    // 祖先接口/父类声明的成员一并计入，否则单实现者的 override（如
+    // `Base.label` 内 `name()`，name 仅在 interface State 与子类 R 定义）会被
+    // 误判为「无资格调用其它类成员」（3.2.3.3）。
+    let mut members_of: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for c in &program.classes {
+        members_of.insert(
+            c.name.as_str(),
+            c.methods
+                .iter()
+                .map(|m| m.func.name.rsplit('.').next().unwrap_or(&m.func.name))
+                .collect(),
+        );
+    }
+    for i in &program.interfaces {
+        members_of.insert(
+            i.name.as_str(),
+            i.methods
+                .iter()
+                .map(|m| m.name.rsplit('.').next().unwrap_or(&m.name))
+                .collect(),
+        );
+    }
     let mut top_vars: HashSet<&str> = HashSet::new();
     for c in &program.constants {
         top_vars.insert(c.name.as_str());
@@ -31580,6 +31695,16 @@ fn check_unqualified_foreign_method_call(
             .map(|m| m.func.name.rsplit('.').next().unwrap_or(&m.func.name))
             .collect();
         let anc = ancestors_of(&c.name, index);
+        // w79b（D5）：祖先（父类 + 接口）声明的全部成员方法名，用于放行对祖先
+        // 声明成员的无前缀虚调用。
+        let mut anc_members: HashSet<&str> = HashSet::new();
+        for a in &anc {
+            if let Some(set) = members_of.get(*a) {
+                for name in set {
+                    anc_members.insert(*name);
+                }
+            }
+        }
         for m in &c.methods {
             let mut local_funcs: HashSet<String> = HashSet::new();
             collect_local_func_names(&m.func.body, &mut local_funcs);
@@ -31588,6 +31713,7 @@ fn check_unqualified_foreign_method_call(
                     return;
                 };
                 if own.contains(name.as_str())
+                    || anc_members.contains(name.as_str())
                     || global_funcs.contains(name.as_str())
                     || top_vars.contains(name.as_str())
                     || local_funcs.contains(name)
@@ -40330,6 +40456,14 @@ main() {}"#,
         );
         assert_valid(
             "class C1 { static func s_f() { 1 } func bar1() { s_f() } }\nmain() {}\n",
+        );
+        // w79b（D5）：基类方法体内无前缀调用「经接口声明、子类实现」的方法，
+        // 单实现者时不应被误判为无资格调用其它类成员（虚派发合法）。
+        assert_valid(
+            "interface I { func name(): String }\n\
+             abstract class B <: I { func label(): String { name() } }\n\
+             class R <: B { public override func name(): String { \"r\" } }\n\
+             main() {}\n",
         );
     }
 

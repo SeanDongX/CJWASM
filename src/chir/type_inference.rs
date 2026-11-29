@@ -1111,7 +1111,8 @@ impl TypeInferenceContext {
                 "isEmpty" | "isBlank" | "contains" | "startsWith" | "endsWith" => {
                     return Ok(Type::Bool)
                 }
-                "toArray" => return Ok(Type::Array(Box::new(Type::Int64))),
+                // cjc：`toArray(): Array<UInt8>`（与 __str_to_array 的 4 字节元素槽一致）
+                "toArray" => return Ok(Type::Array(Box::new(Type::UInt8))),
                 // w69d：String.toRuneArray() → Array<Rune>
                 "toRuneArray" => return Ok(Type::Array(Box::new(Type::Rune))),
                 _ => {}
@@ -1571,7 +1572,7 @@ impl TypeInferenceContext {
     }
 
     /// w76b（D4）：按名字把类型形参替换为给定实参（递归进容器/函数类型）。
-    fn subst_named_params(ty: &Type, names: &[String], vals: &[Type]) -> Type {
+    pub(crate) fn subst_named_params(ty: &Type, names: &[String], vals: &[Type]) -> Type {
         if names.is_empty() {
             return ty.clone();
         }
