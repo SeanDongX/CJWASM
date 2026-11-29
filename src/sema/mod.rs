@@ -5672,18 +5672,21 @@ fn recurse_expr_blocks(
         }
         Expr::Match { expr, arms } => {
             recurse_expr_blocks(expr, outer, globals, closed, errors);
-            let mut arm_closed = closed.clone();
+            // w81b（R1）：每个 case 臂的绑定是**独立作用域**。此前把前序臂的绑定名
+            // 累积进 `arm_closed` 并作为后续臂的 `closed` 传入，使后续臂内的同名新
+            // 声明（`case A => let v = 6; match(v){...}`）被误判为「已离开作用域」
+            // （closed 集合与「嵌套块已结束」共用同一名字空间）。臂绑定本就不在
+            // 后续臂的 `child`（outer）中，天然不可见；无需再借 closed 表达。
+            let arm_closed = closed.clone();
             for arm in arms {
                 let mut child = outer.clone();
                 let mut names = Vec::new();
                 pattern_binding_names(&arm.pattern, &mut names);
-                child.extend(names.clone());
+                child.extend(names);
                 if let Some(g) = &arm.guard {
                     recurse_expr_blocks(g, &child, globals, &arm_closed, errors);
                 }
                 recurse_expr_blocks(&arm.body, &child, globals, &arm_closed, errors);
-                // 同一 match 的其它分支不可见本分支绑定名。
-                arm_closed.extend(names);
             }
         }
         Expr::Lambda { params, body, .. } => {
@@ -24906,8 +24909,12 @@ fn check_function_name_lvalue(program: &Program, errors: &mut Vec<SemanticError>
     }
     // 顶层 let/var 名字：对其赋值是合法的（即使存在同名函数/宏生成的同名实体）。
     let top_vars: HashSet<String> = program.constants.iter().map(|c| c.name.clone()).collect();
-    let mut check_stmts = |stmts: &[Stmt], params: &HashSet<String>| {
+    let mut check_stmts = |stmts: &[Stmt], params: &HashSet<String>, extra: &HashSet<String>| {
         let mut declared: HashSet<String> = params.clone();
+        // w81b（R8）：把当前类/结构体的字段名视作「已声明」——类方法内对自有字段
+        // 的无前缀赋值（`hits = hits + 1`）是合法的，即使该名字恰为另一类的无参
+        // 方法名（此前 `declared` 只含局部/形参，导致误判为「函数不能作为赋值目标」）。
+        declared.extend(extra.iter().cloned());
         collect_block_local_names(stmts, &mut declared);
         let mut report = |s: &Stmt| {
             if let Stmt::Assign { target, .. } = s {
@@ -24945,32 +24952,54 @@ fn check_function_name_lvalue(program: &Program, errors: &mut Vec<SemanticError>
         for_each_assign(stmts, &mut report);
     };
     let pnames = |ps: &[Param]| -> HashSet<String> { ps.iter().map(|p| p.name.clone()).collect() };
+    let no_extra: HashSet<String> = HashSet::new();
     for f in &program.functions {
-        check_stmts(&f.body, &pnames(&f.params));
+        check_stmts(&f.body, &pnames(&f.params), &no_extra);
     }
     for c in &program.classes {
+        // w81b（R8）：类字段名（含继承链中的字段）作为可赋值成员名；仅字段，
+        // 不含方法名——避免把「给方法名赋值」这一本应报错的写法放行。
+        let mut cfields: HashSet<String> = HashSet::new();
+        let mut cur: Option<String> = Some(c.name.clone());
+        let mut guard = 0usize;
+        while let Some(n) = cur {
+            guard += 1;
+            if guard > 64 { break; }
+            match program.classes.iter().find(|x| x.name == n) {
+                Some(cd) => {
+                    for f in &cd.fields {
+                        cfields.insert(f.name.clone());
+                    }
+                    cur = cd.extends.clone();
+                }
+                None => break,
+            }
+        }
         if let Some(i) = &c.init {
-            check_stmts(&i.body, &pnames(&i.params));
+            check_stmts(&i.body, &pnames(&i.params), &cfields);
         }
         for m in &c.methods {
-            check_stmts(&m.func.body, &pnames(&m.func.params));
+            check_stmts(&m.func.body, &pnames(&m.func.params), &cfields);
         }
     }
     for s in &program.structs {
+        let sfields: HashSet<String> = s.fields.iter().map(|f| f.name.clone())
+            .chain(s.primary_ctor_params.iter().map(|p| p.name.clone()))
+            .collect();
         for i in &s.inits {
-            check_stmts(&i.body, &pnames(&i.params));
+            check_stmts(&i.body, &pnames(&i.params), &sfields);
         }
     }
     for i in &program.interfaces {
         for m in &i.methods {
             if let Some(b) = &m.default_body {
-                check_stmts(b, &pnames(&m.params));
+                check_stmts(b, &pnames(&m.params), &no_extra);
             }
         }
     }
     for x in &program.extends {
         for m in &x.methods {
-            check_stmts(&m.body, &pnames(&m.params));
+            check_stmts(&m.body, &pnames(&m.params), &no_extra);
         }
     }
 }

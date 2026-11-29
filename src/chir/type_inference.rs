@@ -77,6 +77,12 @@ pub struct TypeInferenceContext {
     /// 别名实例被当作普通泛型结构体、按错误布局访问（D17）。
     pub import_aliases: HashMap<String, String>,
 
+    /// w81c(D18)：类型别名 → 目标类型（`type IntList = ArrayList<Int64>`）。
+    /// 解析阶段把别名原样保留到 AST；此处供类型推断/降低把别名展开为真实
+    /// 泛型实例（ArrayList<Int64>），使 `IntList()` 构造、方法分派与返回类型
+    /// 都走同一单态化路径。
+    pub type_aliases: HashMap<String, Type>,
+
     /// w76b（D4）：接口的泛型类型参数名（`interface I<T>` → ["T"]）。用于按
     /// receiver 的泛型实参代入接口方法声明返回类型（`a: I<Int64>; a.f().value()`
     /// 中 `a.f()` 应推断为 `I<Int64>` 而非保守 Int64）。
@@ -120,6 +126,7 @@ impl TypeInferenceContext {
             global_consts: HashMap::new(),
             enum_variants: HashMap::new(),
             import_aliases: HashMap::new(),
+            type_aliases: HashMap::new(),
             type_params_of: HashMap::new(),
             iface_methods: HashMap::new(),
             ctor_param_types: HashMap::new(),
@@ -163,12 +170,59 @@ impl TypeInferenceContext {
         self.import_aliases.get(name).cloned().unwrap_or_else(|| name.to_string())
     }
 
+    /// w81c(D18)：递归展开类型别名（`Struct("IntList", [])` → `ArrayList<Int64>`）。
+    /// `Struct(name, [])` 命中别名表时替换为目标类型并继续展开；其余保持结构、
+    /// 仅递归展开类型实参。深度上限避免别名环（sema 已拒绝环，这里只做兜底）。
+    pub fn expand_type_alias(&self, t: &Type) -> Type {
+        self.expand_type_alias_depth(t, 0)
+    }
+
+    fn expand_type_alias_depth(&self, t: &Type, depth: usize) -> Type {
+        if depth > 32 {
+            return t.clone();
+        }
+        match t {
+            Type::Struct(name, args) if args.is_empty() => {
+                if let Some(target) = self.type_aliases.get(name) {
+                    return self.expand_type_alias_depth(target, depth + 1);
+                }
+                Type::Struct(name.clone(), vec![])
+            }
+            Type::Struct(name, args) => Type::Struct(
+                name.clone(),
+                args.iter().map(|a| self.expand_type_alias_depth(a, depth + 1)).collect(),
+            ),
+            Type::Array(e) => Type::Array(Box::new(self.expand_type_alias_depth(e, depth + 1))),
+            Type::VArray(e, n) => Type::VArray(Box::new(self.expand_type_alias_depth(e, depth + 1)), *n),
+            Type::Option(e) => Type::Option(Box::new(self.expand_type_alias_depth(e, depth + 1))),
+            Type::Result(a, b) => Type::Result(
+                Box::new(self.expand_type_alias_depth(a, depth + 1)),
+                Box::new(self.expand_type_alias_depth(b, depth + 1)),
+            ),
+            Type::Slice(e) => Type::Slice(Box::new(self.expand_type_alias_depth(e, depth + 1))),
+            Type::Map(k, v) => Type::Map(
+                Box::new(self.expand_type_alias_depth(k, depth + 1)),
+                Box::new(self.expand_type_alias_depth(v, depth + 1)),
+            ),
+            Type::Tuple(ts) => Type::Tuple(
+                ts.iter().map(|x| self.expand_type_alias_depth(x, depth + 1)).collect(),
+            ),
+            Type::Function { params, ret } => Type::Function {
+                params: params.iter().map(|p| self.expand_type_alias_depth(p, depth + 1)).collect(),
+                ret: Box::new(ret.as_ref().as_ref().map(|r| self.expand_type_alias_depth(r, depth + 1))),
+            },
+            other => other.clone(),
+        }
+    }
+
     /// 从程序构建上下文
     /// w71c（D10）：整型常量表达式求值（仅 Int64 字面量、已折叠 const 名、
     /// 基本整数运算）；不可折叠返回 None。
     fn fold_const_int(e: &Expr, consts: &HashMap<String, i64>) -> Option<i64> {
         match e {
             Expr::Integer(n) => Some(*n),
+            // w81a(D9)：超出 i64 范围的十进制字面量已按回绕位模式存放为 u64。
+            Expr::IntegerOverflow(v, _) => Some(*v as i64),
             Expr::Var(name) => consts.get(name.as_str()).copied(),
             Expr::Unary { op, expr } => {
                 let v = Self::fold_const_int(expr, consts)?;
@@ -224,6 +278,11 @@ impl TypeInferenceContext {
                     ctx.import_aliases.insert(a.clone(), last.to_string());
                 }
             }
+        }
+
+        // w81c(D18)：收集类型别名映射（`type IntList = ArrayList<Int64>`）。
+        for (name, target) in &program.type_aliases {
+            ctx.type_aliases.insert(name.clone(), target.clone());
         }
 
         // w31a：顶层变量（program.constants）——记录类型，字面量初值记入
@@ -460,6 +519,11 @@ impl TypeInferenceContext {
             // 字面量
             Expr::Integer(_) => Ok(Type::Int64),
             Expr::IntegerSuffixed(_, _) => Ok(Type::Int64),
+            // w81a(D9)：超 i64 范围、以回绕位模式存放的十进制字面量
+            //（如 `9223372036854775808` / `-9223372036854775808` 的量值）。
+            // 此前未处理落到 `_` 兜底推断为 Int32，导致 lowering 时按 i32 常量
+            // 截断（i64::MIN as i32 == 0），使 `-9223372036854775808` 得 0。
+            Expr::IntegerOverflow(_, _) => Ok(Type::Int64),
             Expr::Float(_) => Ok(Type::Float64),
             Expr::Float32(_) => Ok(Type::Float32),
             // w65c：带 `f32`/`f64`/`f16` 后缀的浮点字面量此前未处理，落到
@@ -1076,6 +1140,20 @@ impl TypeInferenceContext {
                 _ => {}
             }
         }
+        // w81a(D8)：std.overflow 的 checked 运算（checkedAdd/Sub/Mul/Div/Mod/Pow）
+        // 返回 Option<T>（T 为接收者整型），使链式 `.isSome()/isNone()/getOrThrow()`
+        // 能派发到 Option 内建方法。
+        if matches!(
+            obj_ty,
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntNative
+                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::UIntNative
+        ) && matches!(
+            method,
+            "checkedAdd" | "checkedSub" | "checkedMul" | "checkedDiv" | "checkedMod"
+                | "checkedPow"
+        ) {
+            return Ok(Type::Option(Box::new(obj_ty.clone())));
+        }
         // w54b: 数值/Bool 接收者的 toString 返回 String（含 for-in 的 UInt8 字节变量）
         if matches!(
             obj_ty,
@@ -1087,7 +1165,17 @@ impl TypeInferenceContext {
         {
             return Ok(Type::String);
         }
-        // String 接收者：镜像 lower_expr::try_lower_builtin_method 的返回类型。
+        // w81c(R7)：数值接收者的 Comparable<T>.compare 返回 Ordering 枚举（i32 编码）。
+        if matches!(
+            obj_ty,
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+                | Type::IntNative | Type::UInt8 | Type::UInt16 | Type::UInt32
+                | Type::UInt64 | Type::UIntNative
+        ) && method == "compare"
+            && _args.len() == 1
+        {
+            return Ok(Type::Struct("Ordering".to_string(), vec![]));
+        }
         // 否则会落入通用 fallback 返回 Int64，导致 `let s = x.trim()` /
         // `let r = x.replace(..)` 等局部变量被错误推断为 Int64（wasm_ty=I64），
         // println 时打印出字符串指针的低位整数而非内容。
@@ -1644,6 +1732,14 @@ impl TypeInferenceContext {
                 _ => None,
             };
         }
+        // w81a(D4)：Float64.Inf / Float32.Inf 常量（±∞）。
+        if field == "Inf" {
+            return match type_name {
+                "Float64" => Some(Type::Float64),
+                "Float32" => Some(Type::Float32),
+                _ => None,
+            };
+        }
         if field != "Max" && field != "Min" {
             return None;
         }
@@ -1989,6 +2085,31 @@ mod tests {
         assert_eq!(ctx.infer_expr(&Expr::Integer(42)).unwrap(), Type::Int64);
         assert_eq!(ctx.infer_expr(&Expr::Bool(true)).unwrap(), Type::Bool);
         assert_eq!(ctx.infer_expr(&Expr::String("hello".into())).unwrap(), Type::String);
+    }
+
+    #[test]
+    fn test_w81a_infer_integer_overflow_literal() {
+        // w81a(D9)：超 i64 范围的十进制字面量（以回绕位模式存放）推断为 Int64，
+        // 而非兜底 Int32（后者使 lowering 按 i32 截断成 0）。
+        let ctx = TypeInferenceContext::new();
+        assert_eq!(
+            ctx.infer_expr(&Expr::IntegerOverflow((i64::MAX as u64) + 1, None)).unwrap(),
+            Type::Int64
+        );
+    }
+
+    #[test]
+    fn test_w81a_infer_checked_method_returns_option() {
+        // w81a(D8)：std.overflow 的 checkedX 返回 Option<接收者类型>。
+        let ctx = TypeInferenceContext::new();
+        let expr = Expr::MethodCall {
+            object: Box::new(Expr::Integer(5)),
+            method: "checkedAdd".to_string(),
+            args: vec![Expr::Integer(7)],
+            named_args: vec![],
+            type_args: None,
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Option(Box::new(Type::Int64)));
     }
 
     #[test]
@@ -2502,6 +2623,31 @@ mod tests {
             type_args: None, named_args: vec![],
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Float32);
+    }
+
+    #[test]
+    fn test_w81c_expand_type_alias() {
+        // w81c(D18)：`type IntList = ArrayList<Int64>` 别名展开为泛型实例（含嵌套）。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.type_aliases.insert(
+            "IntList".into(),
+            Type::Struct("ArrayList".into(), vec![Type::Int64]),
+        );
+        // 直接别名 → 展开为 ArrayList<Int64>
+        assert_eq!(
+            ctx.expand_type_alias(&Type::Struct("IntList".into(), vec![])),
+            Type::Struct("ArrayList".into(), vec![Type::Int64])
+        );
+        // 嵌套（Array<IntList>）→ 内层同样展开
+        assert_eq!(
+            ctx.expand_type_alias(&Type::Array(Box::new(Type::Struct("IntList".into(), vec![])))),
+            Type::Array(Box::new(Type::Struct("ArrayList".into(), vec![Type::Int64])))
+        );
+        // 未知名字保持不变
+        assert_eq!(
+            ctx.expand_type_alias(&Type::Struct("Plain".into(), vec![])),
+            Type::Struct("Plain".into(), vec![])
+        );
     }
 
     // ─── If/Match 推断 ───

@@ -382,10 +382,22 @@ impl<'a> LoweringContext<'a> {
             }
 
             // Break 语句
-            Stmt::Break => Ok(CHIRStmt::Break),
+            // w80b：位于 try 体内且目标循环被 try-finally 包裹时，改为置挂起标志，
+            // 待 finally 执行完后再真正 break（cjc：finally 先于 break 生效）。
+            Stmt::Break => {
+                if let Some(s) = self.try_pending_loop_break(1) {
+                    return Ok(s);
+                }
+                Ok(CHIRStmt::Break)
+            }
 
             // Continue 语句
-            Stmt::Continue => Ok(CHIRStmt::Continue),
+            Stmt::Continue => {
+                if let Some(s) = self.try_pending_loop_break(2) {
+                    return Ok(s);
+                }
+                Ok(CHIRStmt::Continue)
+            }
 
             // w58b：局部函数声明 —— 在声明点构造闭包对象并绑定到同名局部变量，
             // 后续按名调用走函数值（call_indirect）路径；作为值返回即闭包指针。
@@ -394,7 +406,7 @@ impl<'a> LoweringContext<'a> {
             // While 语句
             Stmt::While { cond, body } => {
                 let mut cond_chir = self.lower_expr(cond)?;
-                let mut body_block = self.lower_stmts_to_block(body)?;
+                let mut body_block = self.lower_loop_body_ctx(body)?;
                 // w59b：try-finally 内循环体发生 return（置 __ret_flag）后停止迭代。
                 if let Some(rf) = self.finally_ret.last().map(|c| c.flag) {
                     cond_chir = crate::chir::CHIRExpr::new(
@@ -415,7 +427,7 @@ impl<'a> LoweringContext<'a> {
 
             // Loop 语句
             Stmt::Loop { body } => {
-                let mut body_block = self.lower_stmts_to_block(body)?;
+                let mut body_block = self.lower_loop_body_ctx(body)?;
                 // w59b：try-finally 内 return 后立即跳出无限循环。
                 if let Some(rf) = self.finally_ret.last().map(|c| c.flag) {
                     let brk = crate::chir::CHIRStmt::Expr(crate::chir::CHIRExpr::new(
@@ -566,7 +578,7 @@ impl<'a> LoweringContext<'a> {
                         wasm_encoder::ValType::I32,
                     );
                     // 降低循环体
-                    let mut body_block = self.lower_stmts_to_block(body)?;
+                    let mut body_block = self.lower_loop_body_ctx(body)?;
                     // step 按循环变量类型重解释（var 为 I64 时直接使用）
                     let step_as_var_ty = || -> crate::chir::CHIRExpr {
                         let e = crate::chir::CHIRExpr::new(
@@ -874,7 +886,7 @@ impl<'a> LoweringContext<'a> {
                     };
                     let elem_assign = CHIRStmt::Let { local_idx: elem_local, value: elem_expr };
                     // lower body
-                    let mut body_block = self.lower_stmts_to_block(body)?;
+                    let mut body_block = self.lower_loop_body_ctx(body)?;
                     // prepend elem assignment
                     body_block.stmts.insert(0, elem_assign);
                     // increment: __idx = __idx + 1
@@ -912,7 +924,7 @@ impl<'a> LoweringContext<'a> {
             // DoWhile 循环：降为 loop { body; if !cond break }
             Stmt::DoWhile { body, cond } => {
                 let cond_chir = self.lower_expr(cond)?;
-                let mut body_block = self.lower_stmts_to_block(body)?;
+                let mut body_block = self.lower_loop_body_ctx(body)?;
                 // if (!cond) break
                 let not_cond = crate::chir::CHIRExpr::new(
                     crate::chir::CHIRExprKind::Unary {
@@ -1141,10 +1153,23 @@ impl<'a> LoweringContext<'a> {
                 }
 
                 // Lower body statements
+                // w80b：while-let 体同样是一层循环作用域，压入 LoopCtx 使
+                // break/continue 跨越 try-finally 的挂起机制可正确计数。
+                self.loop_ctx.push(super::lower_expr::LoopCtx::default());
                 for s in body {
                     if let Ok(chir_s) = self.lower_stmt(s) {
                         loop_stmts.push(chir_s);
                     }
+                }
+                if let Some(p) = self.loop_ctx.pop().and_then(|c| c.pending) {
+                    loop_stmts.insert(0, CHIRStmt::Assign {
+                        target: CHIRLValue::Local(p),
+                        value: crate::chir::CHIRExpr::new(
+                            crate::chir::CHIRExprKind::Integer(0),
+                            crate::ast::Type::Int32,
+                            wasm_encoder::ValType::I32,
+                        ),
+                    });
                 }
 
                 let loop_body = crate::chir::CHIRBlock { stmts: loop_stmts, result: None };
@@ -1485,7 +1510,14 @@ impl<'a> LoweringContext<'a> {
                 }
                 let obj_expr = crate::ast::Expr::Var(object.clone());
                 let obj_chir = self.lower_expr(&obj_expr)?;
-                let obj_ty = self.type_ctx.infer_expr(&obj_expr)?;
+                // w81b（R4）：接收者类型优先取 lowering 端登记的静态类型。此前只用
+                // type_ctx.infer_expr（对泛型方法体内形参/模式绑定常退化为 Int32），
+                // 使 get_field_offset 落入按类名全局回退——同一字段名在模板类与其
+                // 单态化实例中偏移不同，回退结果随 HashMap 迭代序变化，导致同源两次
+                // 编译产物不同（m_lru3 的 Node.prev/next 12/16 与 16/20）。
+                let obj_ty = self.local_ast_types.get(object.as_str()).cloned()
+                    .or_else(|| self.type_ctx.infer_expr(&obj_expr).ok())
+                    .unwrap_or(crate::ast::Type::Int32);
                 let offset = self.get_field_offset(&obj_ty, field)?;
 
                 Ok(CHIRLValue::Field {
@@ -1652,15 +1684,37 @@ impl<'a> LoweringContext<'a> {
             let chir_stmt = self.lower_stmt(stmt)?;
             // w59b：处于 try-finally 延迟返回上下文时，块内语句（含嵌套块的后续
             // 语句）以 `if(!__ret_flag)` 守卫，使 return 之后不再执行剩余语句。
-            if let Some(rf) = self.finally_ret.last().map(|c| c.flag) {
+            // w81b（R10）：**普通**块语句额外以 `!__exc_flag` 守卫，实现抛出后的
+            // 函数级展开。此前守卫仅用于 try-finally 延迟返回上下文，非 try 函数
+            // 内被调函数（含接口虚调用）抛出后，本函数仍继续执行循环后继语句与
+            // 循环之后的赋值（m_throwiface `after=100 tail=3`，cjc 为 0/0）。
+            // catch/finally 体降低前已由 try lowering 清零异常标志，守卫恒真。
+            //
+            // 不包裹 return/break/continue：把值返回语句包进条件后，若条件为假函数
+            // 落到块尾而无返回值，产生非法 wasm（w69a_closures：“return expected
+            // [i64] but got []”）。异常挂起时这些控制流仍直接生效；调用方守卫依据
+            // __exc_flag 继续向外传播，语义不受影响。finally 延迟返回上下文保持
+            // 原有包裹（return 已被降为置标志）。
+            let fin_flag = self.finally_ret.last().map(|c| c.flag);
+            let is_ctrl = matches!(stmt, Stmt::Return(_) | Stmt::Break | Stmt::Continue);
+            if fin_flag.is_some() || !is_ctrl {
+                let guard = self.guard_cond_expr(fin_flag);
+                // 同步 #12（w81b 泛化 exc 守卫的 GC 交互）：守卫把 `let x = <ref>`
+                // 变成条件赋值，而 WasmGC 的非空引用局部不可默认初始化——若某条
+                // 路径跳过赋值，后续 local.get 会被 wasmtime 判为
+                // "uninitialized local"。故对非空引用局部的 Let/Assign 补 else
+                // 分支写入同类型默认值（struct.new_default/array.new_default/
+                // AnyBox），保证每条路径都确定性赋值。异常挂起时 else 只会写一个
+                // 随即被丢弃的默认值（后续语句同样被守卫跳过），不影响语义。
+                let else_block = self.gc_uninit_guard_else(&chir_stmt);
                 chir_stmts.push(crate::chir::CHIRStmt::Expr(crate::chir::CHIRExpr::new(
                     crate::chir::CHIRExprKind::If {
-                        cond: Box::new(self.guard_cond_expr(Some(rf))),
+                        cond: Box::new(guard),
                         then_block: crate::chir::CHIRBlock {
                             stmts: vec![chir_stmt],
                             result: None,
                         },
-                        else_block: None,
+                        else_block,
                     },
                     crate::ast::Type::Unit,
                     wasm_encoder::ValType::I32,
@@ -1674,6 +1728,104 @@ impl<'a> LoweringContext<'a> {
             stmts: chir_stmts,
             result,
         })
+    }
+
+    /// 同步 #12：exc 守卫的 else 分支——为非空引用局部的 Let/Assign 提供默认值。
+    /// 仅 `--gc` 且局部 WASM 类型为 `(ref $T)`（非可空）时生效；返回 None 表示
+    /// 不需要补默认（可空/标量/非 Let-Assign 语句）。
+    fn gc_uninit_guard_else(&mut self, stmt: &CHIRStmt) -> Option<CHIRBlock> {
+        use crate::chir::CHIRExprKind;
+        use wasm_encoder::ValType;
+        if !self.gc_types.enabled {
+            return None;
+        }
+        let (local_idx, value) = match stmt {
+            CHIRStmt::Let { local_idx, value } => (*local_idx, value),
+            CHIRStmt::Assign { target: CHIRLValue::Local(idx), value } => (*idx, value),
+            _ => return None,
+        };
+        let lty = self
+            .local_wasm_tys
+            .get(&local_idx)
+            .copied()
+            .unwrap_or(value.wasm_ty);
+        let ValType::Ref(rt) = lty else { return None };
+        if rt.nullable {
+            return None;
+        }
+        let default = self.gc_default_value(&value.ty, lty)?;
+        Some(CHIRBlock {
+            stmts: vec![CHIRStmt::Let {
+                local_idx,
+                value: crate::chir::CHIRExpr::new(default, value.ty.clone(), lty),
+            }],
+            result: None,
+        })
+    }
+
+    /// 同步 #12：按 AST 类型构造「非空引用」的默认值表达式（异常路径占位）。
+    /// - `Any` → 零载荷 AnyBox；
+    /// - Array/VArray → `array.new_default` 长度 0；
+    /// - 其余（类/结构体）→ `struct.new` 全字段零值。
+    fn gc_default_value(
+        &mut self,
+        ty: &crate::ast::Type,
+        lty: ValType,
+    ) -> Option<crate::chir::CHIRExprKind> {
+        use crate::ast::Type;
+        use crate::chir::{AnyBoxFamily, CHIRExpr, CHIRExprKind};
+        use wasm_encoder::{HeapType, RefType, ValType};
+        match ty {
+            Type::Struct(n, a) if n == "Any" && a.is_empty() => {
+                let box_idx = self.gc_types.any_box_index()?;
+                let box_ty = ValType::Ref(RefType {
+                    nullable: false,
+                    heap_type: HeapType::Concrete(box_idx),
+                });
+                let tmp = self.alloc_local_typed("__any_uninit".into(), box_ty);
+                Some(CHIRExprKind::AnyBoxNew {
+                    tag: 0,
+                    family: AnyBoxFamily::I64,
+                    value: None,
+                    tmp_local: tmp,
+                })
+            }
+            Type::Array(_) | Type::VArray(_, _) => {
+                let zero = CHIRExpr::new(
+                    CHIRExprKind::Integer(0),
+                    Type::Int32,
+                    ValType::I32,
+                );
+                Some(CHIRExprKind::ArrayNewDefault(Box::new(zero)))
+            }
+            _ => {
+                let name = self.gc_types.resolve_struct_name(ty)?.to_string();
+                Some(CHIRExprKind::StructNew {
+                    struct_name: name,
+                    fields: Vec::new(),
+                })
+            }
+        }
+    }
+
+    /// w80b：降低循环体并维护 `LoopCtx` 栈。若循环体内确有跨 try-finally 的
+    /// break/continue（按需分配了挂起标志局部），则在循环体首显式清零，避免异常
+    /// 路径下挂起标志残留到后续迭代。
+    pub(crate) fn lower_loop_body_ctx(&mut self, body: &[Stmt]) -> Result<CHIRBlock, String> {
+        self.loop_ctx.push(super::lower_expr::LoopCtx::default());
+        let mut block = self.lower_stmts_to_block(body)?;
+        let pending = self.loop_ctx.pop().and_then(|c| c.pending);
+        if let Some(p) = pending {
+            block.stmts.insert(0, CHIRStmt::Assign {
+                target: CHIRLValue::Local(p),
+                value: crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Integer(0),
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                ),
+            });
+        }
+        Ok(block)
     }
 
     /// w58b：以堆 cell 绑定一个被局部函数按引用捕获的变量。
@@ -1992,7 +2144,7 @@ impl<'a> LoweringContext<'a> {
                 ),
             }
         };
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         body_block.stmts.insert(0, elem_assign);
         Self::replace_continue_inc(&mut body_block, &incr);
         body_block.stmts.push(incr());
@@ -2099,7 +2251,7 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Tuple(vec![k_ty.clone(), v_ty.clone()]),
         );
 
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         let make_increment = || -> CHIRStmt {
             CHIRStmt::Assign {
                 target: CHIRLValue::Local(idx_local),
@@ -2314,7 +2466,7 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 4, align: payload_align },
             elem_ty.clone(), elem_wasm,
         );
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         body_block.stmts.insert(
             0,
             CHIRStmt::Let { local_idx: elem_local, value: payload },
@@ -2457,7 +2609,7 @@ impl<'a> LoweringContext<'a> {
             value: tuple_new,
         };
 
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         body_block.stmts.insert(0, tuple_let);
         let make_increment = || -> CHIRStmt {
             CHIRStmt::Assign {
@@ -2522,7 +2674,7 @@ impl<'a> LoweringContext<'a> {
         let elem_local = self.alloc_local_typed(var.to_string(), elem_wasm);
         self.local_ast_types.insert(var.to_string(), elem_ty.clone());
 
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         let make_increment = || -> CHIRStmt {
             CHIRStmt::Assign {
                 target: CHIRLValue::Local(idx_local),
@@ -2630,7 +2782,7 @@ impl<'a> LoweringContext<'a> {
         let elem_local = self.alloc_local_typed(var.to_string(), elem_wasm);
         self.local_ast_types.insert(var.to_string(), elem_ty.clone());
 
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         let make_increment = || -> CHIRStmt {
             CHIRStmt::Assign {
                 target: CHIRLValue::Local(idx_local),
