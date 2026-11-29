@@ -412,11 +412,42 @@ impl<'a> LoweringContext<'a> {
             .or_else(|| self.current_class.as_ref().map(|(c, _)| c.as_str()))
     }
 
+    /// w71c（D11）：静态作用域的类链——当前类沿 `class_extends` 到根。
+    /// 子类静态方法体内裸引用父类 `protected static` 成员时按此链查找所属类。
+    fn static_scope_chain(&self) -> Vec<String> {
+        self.chain_from(self.static_scope_class())
+    }
+
+    /// w71c（D11）：仅 static func / static init 上下文（不含实例方法）的类链，
+    /// 用于裸方法调用与 static prop getter 的解析，保持既有实例方法作用域不变。
+    fn static_ctx_chain(&self) -> Vec<String> {
+        self.chain_from(self.current_static_class.as_deref())
+    }
+
+    fn chain_from(&self, start: Option<&str>) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut cur = start.map(|s| s.to_string());
+        while let Some(c) = cur {
+            if chain.contains(&c) {
+                break;
+            }
+            chain.push(c.clone());
+            cur = self.class_extends.get(&c).cloned();
+        }
+        chain
+    }
+
     /// w56a：无前缀 static 字段引用（当前类作用域内）→ (wasm 全局槽名, 字段类型)。
+    /// w71c：沿类链查找（父类 static 字段在子类静态上下文可见）。
     pub fn static_field_global(&self, name: &str) -> Option<(String, crate::ast::Type)> {
-        let cls = self.static_scope_class()?;
-        let fty = self.static_field_types.get(cls)?.get(name)?.clone();
-        Some((format!("__static_{}_{}", cls, name), fty))
+        for cls in self.static_scope_chain() {
+            if let Some(fields) = self.static_field_types.get(&cls) {
+                if let Some(fty) = fields.get(name).cloned() {
+                    return Some((format!("__static_{}_{}", cls, name), fty));
+                }
+            }
+        }
+        None
     }
 
     /// w56a：显式 `Class.field` 形式的 static 字段引用 → (wasm 全局槽名, 字段类型)。
@@ -1900,13 +1931,21 @@ impl<'a> LoweringContext<'a> {
                         ));
                     }
                     CHIRExprKind::Global(name.clone())
-                } else if let Some(cls) = self.current_static_class.clone() {
+                } else if !self.static_ctx_chain().is_empty() {
                     // w69b（D17）：static func / static init 体内裸引用 static prop
                     // （如 `return summary`）→ 直接调用静态 getter
                     // `Cls.__get_<prop>`。静态 getter 无实例语义，首参传 0 占位
                     // （getter 体内的 static 字段/prop 访问不依赖 this）。
-                    let getter_name = format!("{}.__get_{}", cls, name);
-                    if let Some(&func_idx) = self.func_indices.get(&getter_name) {
+                    // w71c（D11）：沿类链查找 getter（父类 static prop 在子类可见）。
+                    let mut found: Option<(String, u32)> = None;
+                    for cls in self.static_ctx_chain() {
+                        let getter_name = format!("{}.__get_{}", cls, name);
+                        if let Some(&idx) = self.func_indices.get(&getter_name) {
+                            found = Some((getter_name, idx));
+                            break;
+                        }
+                    }
+                    if let Some((getter_name, func_idx)) = found {
                         let ret_ty = self.func_return_types.get(&getter_name)
                             .cloned()
                             .unwrap_or_else(|| ty.clone());
@@ -3105,13 +3144,24 @@ impl<'a> LoweringContext<'a> {
                         // w62a：静态上下文中的无前缀静态方法调用（如
                         // `static var x = initX()` 位于 A.__static_fields_init 中）。
                         // 方法 lift 后命名为 `Class.name`，此处按当前静态类补全前缀。
-                        if let Some(cls) = self.current_static_class.clone() {
-                            let mangled = format!("{}.{}", cls, name);
-                            let arity_mangled = format!("{}${}", mangled, args.len());
-                            let idx = self.func_indices.get(&arity_mangled)
-                                .or_else(|| self.func_indices.get(&mangled))
-                                .copied();
-                            if let Some(func_idx) = idx {
+                        if !self.static_ctx_chain().is_empty() {
+                            // w71c（D11）：沿类链（当前类 → 父类）解析，父类 protected
+                            // static 方法在子类静态上下文可见。
+                            let mut found: Option<(String, u32)> = None;
+                            for cls in self.static_ctx_chain() {
+                                let mangled = format!("{}.{}", cls, name);
+                                let arity_mangled = format!("{}${}", mangled, args.len());
+                                if let Some(func_idx) = self
+                                    .func_indices
+                                    .get(&arity_mangled)
+                                    .or_else(|| self.func_indices.get(&mangled))
+                                    .copied()
+                                {
+                                    found = Some((mangled, func_idx));
+                                    break;
+                                }
+                            }
+                            if let Some((mangled, func_idx)) = found {
                                 let mut call_args = Vec::new();
                                 for a in args {
                                     call_args.push(self.lower_expr(a)?);
@@ -3480,6 +3530,12 @@ impl<'a> LoweringContext<'a> {
                 let obj_ty = if let Expr::Var(name) = object.as_ref() {
                     self.local_ast_types.get(name).cloned()
                         .unwrap_or_else(|| self.type_ctx.infer_expr(object).unwrap_or(crate::ast::Type::Int32))
+                } else if let Some(t) = self.current_class_call_return_ty(object) {
+                    // w71b（D7）：`area().toString()` —— 无前缀调用当前类/枚举的实例
+                    // 方法时，type_ctx 不认识隐式 this 调用，按默认标量推断会让
+                    // `Float64.toString` 误走整数路径（12 而非 12.000000）。按被调
+                    // 方法的真实返回类型修正 receiver 类型。
+                    t
                 } else if let Some(inner) = self.option_head_inner_type(object) {
                     // w66b：`Option<T>.Some(v).map(...)` 链式调用——被调对象是 Option
                     // 构造表达式时，type_ctx 推断会丢失 Option 外壳（按载荷标量），
@@ -3609,23 +3665,17 @@ impl<'a> LoweringContext<'a> {
                                 (rt.clone(), wt)
                             })
                             .unwrap_or_else(|| (ty.clone(), wasm_ty));
-                        // w62b：receiver 静态类型带具体类型实参（如 `Box<String>`）时，
-                        // 上面的 search_starts 已把方法精确解析到 `Box$String.get`。
-                        // 此时不应再走按类层次 type id 的虚派发：泛型模板自身
-                        // （`Box`）会被当作 static_cls 的候选解析回泛型方法
-                        // `Box.get`（返回 TypeParam，按指针打印垃圾，D7）。
-                        let specialized_receiver = matches!(
-                            &obj_ty,
-                            crate::ast::Type::Struct(_, ta) if !ta.is_empty()
-                        );
-                        // w56b：若静态类型有多个候选实现（子类覆写/接口多实现），
-                        // 改走运行期 type id 分派。
-                        if !specialized_receiver {
-                            if let Some(disp) = self.build_virtual_dispatch(
-                                &cls, method, call_args.clone(), ret_ty.clone(), ret_wasm,
-                            ) {
-                                return Ok(disp);
-                            }
+                        // w62b/w71a：receiver 静态类型带具体类型实参（如 `Base<Int64>`）
+                        // 时，search_starts 已把直接调用精确解析到 `Base$Int64.get`。
+                        // 但若该泛型类有（特化）子类覆写此方法，仍需按运行期 type id
+                        // 虚派发（`Base<Int64> b = Derived<Int64>(); b.m()` 应走子类）。
+                        // 用**特化名** `Base$Int64` 作为派发起点，避免泛型模板 Base
+                        // 污染候选集（其 type id 从不出现于任何实例）。
+                        let dispatch_cls = self.dispatch_class_name(&obj_ty, &cls);
+                        if let Some(disp) = self.build_virtual_dispatch(
+                            &dispatch_cls, method, call_args.clone(), ret_ty.clone(), ret_wasm,
+                        ) {
+                            return Ok(disp);
                         }
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Call { func_idx, args: call_args },
@@ -4038,6 +4088,9 @@ impl<'a> LoweringContext<'a> {
                 };
                 if let Some(ref cls) = class_name {
                     let getter = format!("__get_{}", field);
+                    // w71a：泛型接收者（`Base<Int64>`）用其单态化名 `Base$Int64`
+                    // 作派发起点，避免泛型模板 Base 的 type id 污染候选集。
+                    let dispatch_cls = self.dispatch_class_name(&obj_ty, cls);
                     // w67a：类/接口 prop 读取统一按接收者运行期 type-id 虚派发。
                     // 此前只对「静态类自身有 getter」直接静态调用、仅接口走虚派发，
                     // 导致：(a) 父类引用（Base）读取被子类覆写的 prop 时永远调基类
@@ -4045,11 +4098,11 @@ impl<'a> LoweringContext<'a> {
                     // getter 实现时退化为按字段偏移读取，得到对象指针整数/NUL 串
                     // （D1 h01）。build_virtual_dispatch 对单实现回退静态调用，故
                     // 类与接口统一走此入口。
-                    if self.is_known_class_type(cls) {
+                    if self.is_known_class_type(&dispatch_cls) {
                         let obj_chir = self.lower_expr(object)?;
                         let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
                         let guess_ty = self.type_ctx.infer_field_type(&obj_ty, field).ok()
-                            .or_else(|| self.resolve_class_method(cls, &getter, 1)
+                            .or_else(|| self.resolve_class_method(&dispatch_cls, &getter, 1)
                                 .and_then(|(_, k)| self.func_return_types.get(&k).cloned()))
                             .unwrap_or(crate::ast::Type::String);
                         let guess_wasm = match &guess_ty {
@@ -4057,7 +4110,7 @@ impl<'a> LoweringContext<'a> {
                             t => t.to_wasm(),
                         };
                         if let Some(e) = self.build_virtual_dispatch(
-                            cls, &getter, vec![obj_chir], guess_ty, guess_wasm,
+                            &dispatch_cls, &getter, vec![obj_chir], guess_ty, guess_wasm,
                         ) {
                             return Ok(e);
                         }
@@ -7087,6 +7140,14 @@ impl<'a> LoweringContext<'a> {
             }
             Type::String => {
                 match method {
+                    // w71a：String.toString() 返回自身（cjc：`"x".toString() == "x"`）。
+                    // 此前落到通用 fallback 生成 Nop，`"a:" + s.toString()` 得到
+                    // 空/长度错误的 NUL 串（D8）。
+                    "toString" if args.is_empty() => {
+                        let inner = self.lower_expr(object)?;
+                        let inner = self.insert_cast_if_needed(inner, ValType::I32);
+                        return Ok(Some(CHIRExpr::new(inner.kind, Type::String, ValType::I32)));
+                    }
                     "toInt64" => {
                         let inner = self.lower_expr(object)?;
                         let inner = self.insert_cast_if_needed(inner, ValType::I32);
@@ -13594,7 +13655,21 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                 }
-                let idx = self.alloc_local_typed(name.clone(), wasm_encoder::ValType::I64);
+                // w71b(D9)：绑定变量的槽类型与静态类型必须取匹配主体类型。
+                // 此前一律按 I64 分配且不登记 local_ast_types，String/枚举等指针主体
+                // 被当作整数，导致 `"long:" + x` 走通用加法得到空串。
+                let (bind_ast_ty, bind_wasm_ty) = match subject_ty {
+                    Some(t) => {
+                        let w = match t {
+                            crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                            t => t.to_wasm(),
+                        };
+                        (t.clone(), w)
+                    }
+                    None => (crate::ast::Type::Int64, wasm_encoder::ValType::I64),
+                };
+                self.local_ast_types.insert(name.clone(), bind_ast_ty);
+                let idx = self.alloc_local_typed(name.clone(), bind_wasm_ty);
                 Ok(CHIRPattern::Binding(idx))
             }
             crate::ast::Pattern::Literal(lit) => {
@@ -13999,6 +14074,19 @@ impl<'a> LoweringContext<'a> {
             (Type::TypeParam(_), _) => false,
             _ => param == a,
         }
+    }
+
+    /// w71b（D7）：当 `object` 是对当前类/枚举实例方法的无前缀调用
+    /// （`area()` 形式）时，返回该方法的真实返回类型。供 receiver 类型推断使用，
+    /// 避免隐式 this 调用被 type_ctx 误判为默认标量。
+    fn current_class_call_return_ty(&self, object: &Expr) -> Option<crate::ast::Type> {
+        let (cls, _) = self.current_class.as_ref()?;
+        if let Expr::Call { name, args, named_args, .. } = object {
+            let arity = args.len() + named_args.len() + 1;
+            let (_fi, key) = self.resolve_class_method(cls, name, arity)?;
+            return self.func_return_types.get(&key).cloned();
+        }
+        None
     }
 
     fn resolve_class_method(&self, class: &str, method: &str, arity: usize) -> Option<(u32, String)> {
@@ -14459,6 +14547,23 @@ impl<'a> LoweringContext<'a> {
     fn is_known_class_type(&self, name: &str) -> bool {
         self.class_dispatch.type_ids.contains_key(name)
             || self.class_dispatch.supers.values().any(|v| v.iter().any(|s| s == name))
+    }
+
+    /// w71a：为虚派发选定的类名。接收者是带具体类型实参的泛型类（如 `Base<Int64>`）
+    /// 时，程序里真正存在的是单态化类 `Base$Int64`；泛型模板 `Base` 的 type id
+    /// 永不出现于任何实例，若以它作派发起点会把候选集错配到模板/模板子类，
+    /// 漏掉实际的特化子类实例（运行期 tag 命中不了 → 落回零值）。此处返回
+    /// 已存在的特化名，否则回退原类名。
+    fn dispatch_class_name(&self, obj_ty: &crate::ast::Type, raw: &str) -> String {
+        if let crate::ast::Type::Struct(n, ta) = obj_ty {
+            if !ta.is_empty() {
+                let mangled = crate::monomorph::mangle_name(n, ta);
+                if self.class_dispatch.type_ids.contains_key(&mangled) {
+                    return mangled;
+                }
+            }
+        }
+        raw.to_string()
     }
 
     /// 生成 `tag == id(C)` 的或链（C 为 target 及其子类型），结果为 Bool。

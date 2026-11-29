@@ -643,6 +643,8 @@ impl CHIRCodeGen {
             CHIRExprKind::Match { subject, arms } => {
                 self.collect_strings_from_expr(subject);
                 for arm in arms {
+                    // w71b(D9)：字符串字面量模式也需 intern，否则内容比较拿到地址 0。
+                    self.collect_strings_from_pattern(&arm.pattern);
                     if let Some(g) = &arm.guard {
                         self.collect_strings_from_expr(g);
                     }
@@ -707,7 +709,18 @@ impl CHIRCodeGen {
         }
     }
 
-    /// Pre-scan a block for CallIndirect nodes and register their type signatures
+    /// w71b(D9)：递归收集模式内嵌的字符串字面量（String 常量模式按内容比较需要 intern 地址）。
+    fn collect_strings_from_pattern(&mut self, pat: &crate::chir::CHIRPattern) {
+        use crate::chir::CHIRPattern;
+        match pat {
+            CHIRPattern::Literal(crate::chir::CHIRLiteral::String(s)) => {
+                self.intern_string(s);
+            }
+            _ => {}
+        }
+    }
+
+
     fn collect_call_indirect_types(&self, block: &CHIRBlock, types: &mut wasm_encoder::TypeSection) {
         for stmt in &block.stmts {
             match stmt {
@@ -11037,6 +11050,19 @@ impl CHIRCodeGen {
                 CHIRPattern::Literal(lit) => {
                     // subject == literal ?
                     func.instruction(&Instruction::I32Const(MATCH_SAVE));
+                    if let CHIRLiteral::String(s) = lit {
+                        // w71b(D9)：String 常量模式按内容比较（此前落入 I32Const(0) 恒不匹配）。
+                        // subject 为 String 指针 `[len][bytes]`，与 intern 后的字面量地址
+                        // 一起交给 __checked_str_eq 做逐字节比较。
+                        func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                        let addr = self.string_addresses.get(s).copied().unwrap_or(0);
+                        func.instruction(&Instruction::I32Const(addr as i32));
+                        if let Some(&eq_idx) = self.func_indices.get("__checked_str_eq") {
+                            func.instruction(&Instruction::Call(eq_idx));
+                        } else {
+                            func.instruction(&Instruction::I32Eq);
+                        }
+                    } else {
                     match subject.wasm_ty {
                         ValType::I64 => {
                             func.instruction(&Instruction::I64Load(MemArg { offset: 0, align: 3, memory_index: 0 }));
@@ -11057,6 +11083,7 @@ impl CHIRCodeGen {
                             func.instruction(&Instruction::I32Eq);
                         }
                     };
+                    }
                     func.instruction(&Instruction::If(block_ty));
                     self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
                     func.instruction(&Instruction::Else);

@@ -78,6 +78,16 @@ pub fn lower_function(
     // 预扫描函数体中的 let/var 声明类型
     type_ctx.collect_locals_from_function(func);
 
+    // w71b（D2）：实例方法/构造函数体内的 λ 返回类型推断必须带类上下文——
+    // λ 体内的无前缀方法调用（`{ => inc() }`）按类方法返回类型推断。此前
+    // 外层方法降低时 lambda_owner_class 为空，λ 表达式被推断为 `()->Int32`，
+    // 而 λ 合成函数按类上下文推断为 `()->Int64`，call_indirect 签名失配 trap。
+    if let Some(class_name) = current_class_name {
+        if type_ctx.lambda_owner_class.is_none() {
+            type_ctx.lambda_owner_class = Some(class_name.to_string());
+        }
+    }
+
     let return_ty = func.return_type.clone().unwrap_or(crate::ast::Type::Unit);
     let return_wasm = match &return_ty {
         crate::ast::Type::Unit | crate::ast::Type::Nothing => None,
@@ -953,6 +963,25 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         if let Some(dot) = func.name.find('.') {
             let prefix = &func.name[..dot];
             if struct_names.contains(prefix) && !method_class_map.contains_key(&func.name) {
+                method_class_map.insert(func.name.clone(), prefix.to_string());
+            }
+        }
+    }
+    // w71b（D7）：枚举实例方法（parser 转为 `Enum.method(this, ...)` 顶级函数）
+    // 同样需要类上下文。此前枚举方法未登记，方法体内无前缀调用另一实例方法
+    // （`report()` 内 `label()`/`area()`）无法按隐式 this 解析，静默返回 0。
+    // 泛型枚举单态化名以 `$` 分隔，取基名判枚举归属，但类上下文用完整前缀。
+    let enum_names: std::collections::HashSet<String> =
+        program.enums.iter().map(|e| e.name.clone()).collect();
+    for func in &all_funcs {
+        let has_this = func.params.first().map(|p| p.name == "this").unwrap_or(false);
+        if !has_this {
+            continue;
+        }
+        if let Some(dot) = func.name.find('.') {
+            let prefix = &func.name[..dot];
+            let base = prefix.split('$').next().unwrap_or(prefix);
+            if enum_names.contains(base) && !method_class_map.contains_key(&func.name) {
                 method_class_map.insert(func.name.clone(), prefix.to_string());
             }
         }
