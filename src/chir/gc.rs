@@ -1307,6 +1307,15 @@ impl GcTypeMap {
             if let Some(inner) = option_inner(ty) {
                 return field_ok(inner, candidates);
             }
+            // 任务包 #4（2.2-4）：`ArrayList<T_ref>` 字段是 GC struct 的可空 ref
+            // 字段（`gc_field_ty`），与 `Option<ref>`/`Array<ref>` 同构——不应因
+            // 其字段把整类排除出 GC 候选（否则类退回线性后字段写 ref 触发
+            // ArrayList/item 载荷族回退）。
+            if let Type::Struct(n, a) = ty {
+                if n == "ArrayList" && a.len() == 1 && arraylist_elem_gc_shaped(&a[0]) {
+                    return true;
+                }
+            }
             match ty {
                 Type::Struct(name, _) => candidates.contains(name),
                 Type::Array(inner) | Type::VArray(inner, _) if GC4_ARRAYS => {
