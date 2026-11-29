@@ -9937,6 +9937,17 @@ impl<'a> LoweringContext<'a> {
                                 )));
                             }
                         }
+                        // §pkg3(d)：String.hashCode() —— GC array-i8 逐字节内容哈希，
+                        // 与默认路径 `__str_wyhash` 逐位一致。
+                        "hashCode" if args.is_empty() => {
+                            if let Some(idx) = self.gc_helper_idx("__gc_str_wyhash") {
+                                let obj = self.lower_expr(object)?;
+                                return Ok(Some(CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx: idx, args: vec![obj] },
+                                    Type::Int64, ValType::I64,
+                                )));
+                            }
+                        }
                         _ => {
                             return Err(format!("String.{} 暂不支持 --gc", method));
                         }

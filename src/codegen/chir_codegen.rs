@@ -210,6 +210,9 @@ const RT_GC_PRINT_STR: &str = "__gc_print_str";         // (ref) -> ()
 const RT_GC_PRINTLN_STR: &str = "__gc_println_str";     // (ref) -> ()
 const RT_GC_EPRINT_STR: &str = "__gc_eprint_str";       // (ref) -> ()  fd=2
 const RT_GC_EPRINTLN_STR: &str = "__gc_eprintln_str";   // (ref) -> ()  fd=2
+// §pkg3(d)：String.hashCode() 在 --gc 下的内容哈希——把 GC array-i8 拷到线性
+// scratch 后复用 `__str_wyhash`，保证与默认路径逐位一致（(ref) -> i64）。
+const RT_GC_STR_WYHASH: &str = "__gc_str_wyhash";       // (ref) -> i64
 /// w61a：异常抛出时的调用栈快照复制（无参，读写模块级全局）。
 const RT_EXC_SNAPSHOT: &str = "__exc_snapshot";
 /// w61a：stdout 行缓冲写入/刷新（对齐 cjc 重定向输出的缓冲语义）。
@@ -996,9 +999,9 @@ impl CHIRCodeGen {
         }
         // G8：--gc String 助手仅在启用 GC 时追加到 RT 函数末尾；默认路径完全
         // 不引入这些函数/类型，保证无 --gc 输出与基线逐字节一致。
-        // 11 个：linear_to_str / concat / eq / compare / contains / starts / ends
-        //        / print / println / eprint / eprintln
-        let extra_gc_rt: u32 = if self.gc_types.gc_string() { 11 } else { 0 };
+        // 12 个：linear_to_str / concat / eq / compare / contains / starts / ends
+        //        / print / println / eprint / eprintln / str_wyhash(§pkg3(d))
+        let extra_gc_rt: u32 = if self.gc_types.gc_string() { 12 } else { 0 };
 
         // ── 用户函数索引 = 导入数量 + 用户序号 ─────────────────────────
         // 支持重载：用 "name$arity" 修饰名精确匹配；原名作为 fallback
@@ -1175,6 +1178,7 @@ impl CHIRCodeGen {
                 RT_GC_STR_CONTAINS, RT_GC_STR_STARTS_WITH, RT_GC_STR_ENDS_WITH,
                 RT_GC_PRINT_STR, RT_GC_PRINTLN_STR,
                 RT_GC_EPRINT_STR, RT_GC_EPRINTLN_STR,
+                RT_GC_STR_WYHASH,
             ].iter().enumerate() {
                 self.func_indices.insert(name.to_string(), base + k as u32);
             }
@@ -2170,6 +2174,13 @@ impl CHIRCodeGen {
                 functions.function(ty_s_void);
                 rt_type_indices.push(ty_s_void);
             }
+            // §pkg3(d): __gc_str_wyhash: [s] -> i64（追加于 GC 助手末尾，与名字
+            // 注册列表/发射顺序一致）。
+            let s2: ValType = self.gc_types.string_val_ty();
+            let ty_s_i64 = self.type_index(types);
+            types.ty().function(vec![s2], vec![ValType::I64]);
+            functions.function(ty_s_i64);
+            rt_type_indices.push(ty_s_i64);
         }
         rt_type_indices
     }
@@ -2392,10 +2403,11 @@ impl CHIRCodeGen {
         self.emit_gc_string_helpers(codes);
     }
 
-    /// G8：生成 `--gc` String（wasm array i8）运行时助手（11 个）。默认路径（gc 关）
+    /// G8：生成 `--gc` String（wasm array i8）运行时助手（12 个）。默认路径（gc 关）
     /// 不发射任何函数，保证无 --gc 输出与基线逐字节一致。
     /// 发射顺序必须与 RT_NAMES 之后登记的索引顺序一致：
-    /// linear_to_str, concat, eq, compare, contains, starts_with, ends_with, print*。
+    /// linear_to_str, concat, eq, compare, contains, starts_with, ends_with, print*,
+    /// str_wyhash(§pkg3(d))。
     fn emit_gc_string_helpers(&self, codes: &mut CodeSection) {
         if !self.gc_types.gc_string() {
             return;
@@ -2412,6 +2424,9 @@ impl CHIRCodeGen {
         codes.function(&self.build_gc_print_str(true, alloc_idx, 1));
         codes.function(&self.build_gc_print_str(false, alloc_idx, 2));
         codes.function(&self.build_gc_print_str(true, alloc_idx, 2));
+        // §pkg3(d)：String.hashCode()（GC array-i8 → 线性 scratch → __str_wyhash）。
+        let wyhash_idx = self.func_indices[RT_STR_WYHASH];
+        codes.function(&self.build_gc_str_wyhash(alloc_idx, wyhash_idx));
     }
 
     fn gc_str_idx(&self) -> u32 {
@@ -2866,6 +2881,64 @@ impl CHIRCodeGen {
         // 避免 GC 串直写与标量缓冲写交织导致输出乱序（与 --gc 合入前的直写
         // 序列内容/顺序一致，且与默认模式逐字节对齐）。stderr 直写。
         self.emit_print_write(fd, &mut f);
+        f.instruction(&End);
+        f
+    }
+
+    /// §pkg3(d)：`__gc_str_wyhash(ref) -> i64` —— 把 GC array-i8 逐字节拷到线性
+    /// scratch `[len@0][bytes@4]` 后调用 `__str_wyhash`，保证与默认路径逐位一致。
+    fn build_gc_str_wyhash(&self, alloc_idx: u32, wyhash_idx: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // param 0 = ref str; locals 1=len(i32), 2=ptr(i32), 3=i(i32)
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+        ]);
+        // len = array.len(str)
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(1));
+        // ptr = __alloc(len + 4)
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(2));
+        // store(ptr+0, len)
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Store(Self::mem(0, 2)));
+        // i=0; copy bytes → ptr+4+i
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(3));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // store8(ptr+4+i) = array.get_u(str, i)
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32Store8(Self::mem(0, 0)));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // return __str_wyhash(ptr)
+        f.instruction(&LocalGet(2));
+        f.instruction(&Call(wyhash_idx));
         f.instruction(&End);
         f
     }

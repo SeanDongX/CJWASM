@@ -1518,6 +1518,8 @@ fn lower_program_with(
             "__gc_str_contains", "__gc_str_starts_with", "__gc_str_ends_with",
             "__gc_print_str", "__gc_println_str",
             "__gc_eprint_str", "__gc_eprintln_str",
+            // §pkg3(d)：String.hashCode() 的 GC array-i8 内容哈希（须与 codegen 同序末尾）
+            "__gc_str_wyhash",
         ].iter().enumerate() {
             func_indices.insert(name.to_string(), gc_base + k as u32);
         }
