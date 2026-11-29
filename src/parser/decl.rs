@@ -3381,12 +3381,14 @@ impl Parser {
             let m_name = if mods.is_operator {
                 self.parse_operator_name()?.to_string()
             } else {
-                match self.advance() {
-                    Some(Token::Ident(n)) => n,
-                    Some(tok) => {
-                        return self.bail(ParseError::UnexpectedToken(tok, "方法名".to_string()))
+                // w88a（D3）：接口方法名同样允许上下文关键字作标识符
+                //（`_` 等仍非法，见 advance_binding_ident 的约束）。
+                match self.advance_binding_ident() {
+                    Some(n) => n,
+                    None => {
+                        let tok = self.advance().unwrap_or(Token::Semicolon);
+                        return self.bail(ParseError::UnexpectedToken(tok, "方法名".to_string()));
                     }
-                    None => return self.bail(ParseError::UnexpectedEof),
                 }
             };
             // 泛型方法签名：func name<A, B: Bound>(...)
@@ -4824,16 +4826,19 @@ impl Parser {
                     let op_name = self.parse_operator_name()?;
                     (format!("{}.{}", name, op_name), vec![])
                 } else {
-                    match self.advance() {
-                        Some(Token::Ident(n)) => {
+                    // w88a（D3）：成员方法名允许上下文关键字（open/sealed/
+                    // abstract/override/…）作普通标识符（cjc 1.0.5 实测），
+                    // 但 `_` 等仍非法（6.1.2.4(3)，test_a03_38）。
+                    match self.advance_binding_ident() {
+                        Some(n) => {
                             let tp = self.parse_type_params()?;
                             (format!("{}.{}", name, n), tp)
                         }
-                        Some(tok) => {
+                        None => {
+                            let tok = self.advance().unwrap_or(Token::Semicolon);
                             return self
-                                .bail(ParseError::UnexpectedToken(tok, "方法名".to_string()))
+                                .bail(ParseError::UnexpectedToken(tok, "方法名".to_string()));
                         }
-                        None => return self.bail(ParseError::UnexpectedEof),
                     }
                 };
                 // 合并类的泛型参数与方法自身的泛型参数，使类的 T 在方法体和返回类型中可识别为 TypeParam

@@ -1615,6 +1615,41 @@ impl<'a> LoweringContext<'a> {
             .or_else(|| self.type_ctx.locals.get(name).cloned())
     }
 
+    /// w88a（D2）：lowering 感知的表达式静态 AST 类型。`type_ctx.infer_expr` 不
+    /// 认识 match 绑定/模式绑定等仅登记在 `local_ast_types` 的局部（对
+    /// `Option<C>` 的 `Some(x)` 载荷、枚举载荷绑定），使 `x.field[i]`、`x.field[0].f`
+    /// 这类以绑定为基址的嵌套容器访问退化到原生数组/字段路径，读到零值/垃圾。
+    /// 本函数对 Var/Field/Index 链递归使用 `local_ast_types`，其余退回类型推断。
+    pub(crate) fn expr_static_ast_ty(&self, e: &Expr) -> Option<Type> {
+        match e {
+            Expr::Var(n) => self.var_ast_type(n),
+            Expr::Field { object, field } => {
+                let base = self.expr_static_ast_ty(object)?;
+                self.field_value_type(&base, field)
+            }
+            Expr::Index { array, index } => match self.expr_static_ast_ty(array)? {
+                Type::Array(el) => Some(*el),
+                Type::String => Some(Type::UInt8),
+                Type::Tuple(ts) => {
+                    let idx = match index.as_ref() {
+                        Expr::Integer(n) => *n as usize,
+                        _ => 0,
+                    };
+                    ts.get(idx).cloned()
+                }
+                Type::Struct(n, a)
+                    if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList" =>
+                {
+                    a.first().cloned()
+                }
+                Type::Struct(n, a) if n == "HashMap" && a.len() >= 2 => a.get(1).cloned(),
+                Type::Map(_, v) => Some(*v),
+                _ => None,
+            },
+            _ => self.type_ctx.infer_expr(e).ok(),
+        }
+    }
+
     /// w65b：内建标量/字符串类型的类型名（用于解析 `extend T` 上的成员方法调用）。
     /// 返回 `None` 表示非内建值型目标（类/struct/泛型等走对象引用路径）。
     pub fn builtin_receiver_type_name(ty: &Type) -> Option<&'static str> {
@@ -4910,11 +4945,15 @@ impl<'a> LoweringContext<'a> {
                         return Ok(CHIRExpr::new(CHIRExprKind::Global(gname), fty, w));
                     }
                 }
-                let obj_ty = if let Expr::Var(name) = object.as_ref() {
-                    self.local_ast_types.get(name).cloned()
-                        .unwrap_or_else(|| self.type_ctx.infer_expr(object).unwrap_or(crate::ast::Type::Int32))
-                } else {
-                    self.type_ctx.infer_expr(object)?
+                // w88a（D2）：对象静态类型经 lowering 感知解析（覆盖 match/模式
+                // 绑定经 local_ast_types 登记的字段/索引链），使 `x.arr[0].field`
+                // （x 为 Option<C> 的 Some 载荷）按真实元素类型取字段偏移。
+                let obj_ty = match self.expr_static_ast_ty(object) {
+                    Some(t) => t,
+                    None if matches!(object.as_ref(), Expr::Var(_)) => {
+                        self.type_ctx.infer_expr(object).unwrap_or(crate::ast::Type::Int32)
+                    }
+                    None => self.type_ctx.infer_expr(object)?,
                 };
 
                 // w81d（D3）：Range 值的 `.step` 访问器。Range 布局为
@@ -5111,12 +5150,9 @@ impl<'a> LoweringContext<'a> {
             // w54b：切片表达式 `s[start..end]`（parser 产出 SliceExpr；
             // 含端 `..=` 已在上界 +1）。String 走 __str_substring 生成新 String。
             Expr::SliceExpr { array, start, end } => {
-                let obj_ast_ty = if let Expr::Var(name) = array.as_ref() {
-                    self.local_ast_types.get(name).cloned()
-                        .or_else(|| self.type_ctx.locals.get(name.as_str()).cloned())
-                } else {
-                    self.type_ctx.infer_expr(array).ok()
-                };
+                // w88a（D2）：同 Index 路径，经 lowering 感知解析静态类型。
+                let obj_ast_ty = self.expr_static_ast_ty(array)
+                    .or_else(|| self.type_ctx.infer_expr(array).ok());
                 if matches!(obj_ast_ty, Some(crate::ast::Type::String)) {
                     if let Some(&func_idx) = self.func_indices.get("__str_substring") {
                         let str_chir = self.lower_expr(array)?;
@@ -5160,12 +5196,12 @@ impl<'a> LoweringContext<'a> {
                 // Check if this is tuple indexing (pair[0]) vs array indexing。
                 // 非 Var 的被索引表达式（如元组嵌套 t[1][0]、函数返回元组 f()[0]）
                 // 也按类型推断判定：若为 Tuple 则走 TupleGet（无数组头 4 字节偏移）。
-                let obj_ast_ty = if let Expr::Var(name) = array.as_ref() {
-                    self.local_ast_types.get(name).cloned()
-                        .or_else(|| self.type_ctx.locals.get(name.as_str()).cloned())
-                } else {
-                    self.type_ctx.infer_expr(array).ok()
-                };
+                // w88a（D2）：静态类型经 lowering 感知解析（覆盖 match/模式绑定经
+                // local_ast_types 登记的字段链），使 `x.arr[i]`（x 为 Option<C> 的
+                // Some 载荷）走 ArrayList 运行时 get 而非原生数组下标（后者把集合
+                // 对象 4 字节头部当数组长度，元素读成零值/垃圾）。
+                let obj_ast_ty = self.expr_static_ast_ty(array)
+                    .or_else(|| self.type_ctx.infer_expr(array).ok());
 
                 // w56b：下标运算符重载 —— 被索引对象是类/结构体实例且定义了
                 // `operator []`（op_index）时，降级为 `obj.op_index(i)` 调用。

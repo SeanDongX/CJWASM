@@ -742,6 +742,19 @@ mod tests {
         assert_eq!(program.functions[0].name, "add");
     }
 
+    // w88a（D3）：open/sealed/abstract 等修饰符关键字在表达式标识符位置可作
+    // 普通变量（cjc 1.0.5 实测），此前 `open + 1` 报 "意外的 token: Open"。
+    #[test]
+    fn test_parse_contextual_keyword_as_identifier() {
+        let source = "func test(): Int64 { let open = 5 var cnt = open + 1 return cnt }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        assert_eq!(program.functions.len(), 1);
+        assert_eq!(program.functions[0].name, "test");
+    }
+
     #[test]
     fn test_parse_struct() {
         let source = "struct Point { x: Int64, y: Int64 }";

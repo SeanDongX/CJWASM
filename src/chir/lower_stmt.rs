@@ -713,7 +713,11 @@ impl<'a> LoweringContext<'a> {
                     let iter_ty = match iterable {
                         crate::ast::Expr::Var(name) => self.local_ast_types.get(name).cloned()
                             .or_else(|| self.type_ctx.infer_expr(iterable).ok()),
-                        _ => self.type_ctx.infer_expr(iterable).ok(),
+                        // w88a（D2）：非 Var 可迭代对象（如 match 绑定的 `x.arr`）
+                        // 经 lowering 感知解析静态类型，使 `for (e in x.arr)` 按
+                        // ArrayList<class> 运行时布局迭代，而非把集合对象当原生数组。
+                        _ => self.expr_static_ast_ty(iterable)
+                            .or_else(|| self.type_ctx.infer_expr(iterable).ok()),
                     };
                     match &iter_ty {
                         // w58c：Range 变量迭代 —— 走 Range 值的 start/end/step/inclusive。
@@ -1322,15 +1326,36 @@ impl<'a> LoweringContext<'a> {
     ) -> Result<Option<CHIRStmt>, String> {
         let (base_expr, index) = match target {
             AssignTarget::Index { array, index } => (crate::ast::Expr::Var(array.clone()), index),
+            // w88a（D1）：`this.field[i] = v` / `obj.a.b[i] = v` 在解析器侧被归一为
+            // IndexPath（字段链 + 下标）。此前此处只识别 Index/ExprIndex，IndexPath
+            // 落到原生数组下标写（按 4 字节头部布局写集合对象），使类字段容器经
+            // 显式 `this.` 基址的下标写被静默丢弃。这里把字段链重建为表达式基址，
+            // 交给下方集合类型分派（ArrayList→set / HashMap→put）；非集合类型仍
+            // 返回 None 交回原生下标路径。
+            AssignTarget::IndexPath { base, fields, index } => {
+                let mut e = crate::ast::Expr::Var(base.clone());
+                for f in fields {
+                    e = crate::ast::Expr::Field {
+                        object: Box::new(e),
+                        field: f.clone(),
+                    };
+                }
+                (e, index)
+            }
             AssignTarget::ExprIndex { expr, index } => ((**expr).clone(), index),
             _ => return Ok(None),
         };
-        let base_ty = if let crate::ast::Expr::Var(name) = &base_expr {
-            self.var_ast_type(name)
-                .or_else(|| self.type_ctx.infer_expr(&base_expr).ok())
-        } else {
-            self.type_ctx.infer_expr(&base_expr).ok()
-        };
+        // w88a（D2）：基址静态类型经 lowering 感知解析（覆盖 match/模式绑定的
+        // `x.field[i] = v`），退回类型推断。
+        let base_ty = self.expr_static_ast_ty(&base_expr)
+            .or_else(|| {
+                if let crate::ast::Expr::Var(name) = &base_expr {
+                    self.var_ast_type(name)
+                        .or_else(|| self.type_ctx.infer_expr(&base_expr).ok())
+                } else {
+                    self.type_ctx.infer_expr(&base_expr).ok()
+                }
+            });
         let Some(base_ty) = base_ty else { return Ok(None) };
         match &base_ty {
             crate::ast::Type::Struct(name, args) if name == "ArrayList" => {
@@ -3392,6 +3417,97 @@ mod tests {
         };
         let chir = ctx.lower_stmt(&stmt).unwrap();
         assert!(matches!(chir, CHIRStmt::Assign { .. }));
+    }
+
+    // w88a（D1）：`this.field[i] = v` 经解析器归一为 IndexPath。此前
+    // try_lower_collection_index_assign 只识别 Index/ExprIndex，IndexPath 落到
+    // 原生数组下标写，使类字段容器的显式 this. 基址下标写被静默丢弃。下面两条
+    // 断言 IndexPath 基址为 ArrayList/HashMap 时分别派发到 set/put 运行时助手。
+    #[test]
+    fn test_lower_assign_index_path_arraylist_set() {
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.add_local("h".into(), Type::Struct("Holder".into(), vec![]));
+        let fi: HashMap<String, u32> =
+            [("__arraylist_set".to_string(), 7u32)].into_iter().collect();
+        let fp = HashMap::new();
+        let so = HashMap::new();
+        let co = HashMap::new();
+        let mut ci: HashMap<String, HashMap<String, (u32, Type)>> = HashMap::new();
+        ci.insert(
+            "Holder".into(),
+            [(
+                "a".to_string(),
+                (8u32, Type::Struct("ArrayList".into(), vec![Type::Int64])),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        ctx.alloc_local_typed("h".into(), wasm_encoder::ValType::I32);
+
+        let stmt = Stmt::Assign {
+            target: AssignTarget::IndexPath {
+                base: "h".into(),
+                fields: vec!["a".into()],
+                index: Box::new(Expr::Integer(1)),
+            },
+            value: Expr::Integer(5),
+        };
+        let chir = ctx.lower_stmt(&stmt).unwrap();
+        assert!(
+            matches!(
+                chir,
+                CHIRStmt::Expr(ref e)
+                    if matches!(e.kind, crate::chir::CHIRExprKind::Call { func_idx: 7, .. })
+            ),
+            "expected ArrayList set call, got {:?}",
+            chir
+        );
+    }
+
+    #[test]
+    fn test_lower_assign_index_path_hashmap_put() {
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.add_local("h".into(), Type::Struct("Holder".into(), vec![]));
+        let fi: HashMap<String, u32> =
+            [("__hashmap_put_str".to_string(), 9u32)].into_iter().collect();
+        let fp = HashMap::new();
+        let so = HashMap::new();
+        let co = HashMap::new();
+        let mut ci: HashMap<String, HashMap<String, (u32, Type)>> = HashMap::new();
+        ci.insert(
+            "Holder".into(),
+            [(
+                "m".to_string(),
+                (
+                    8u32,
+                    Type::Struct("HashMap".into(), vec![Type::String, Type::Int64]),
+                ),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        ctx.alloc_local_typed("h".into(), wasm_encoder::ValType::I32);
+
+        let stmt = Stmt::Assign {
+            target: AssignTarget::IndexPath {
+                base: "h".into(),
+                fields: vec!["m".into()],
+                index: Box::new(Expr::String("k".into())),
+            },
+            value: Expr::Integer(3),
+        };
+        let chir = ctx.lower_stmt(&stmt).unwrap();
+        assert!(
+            matches!(
+                chir,
+                CHIRStmt::Expr(ref e)
+                    if matches!(e.kind, crate::chir::CHIRExprKind::Call { func_idx: 9, .. })
+            ),
+            "expected HashMap put call, got {:?}",
+            chir
+        );
     }
 
     #[test]

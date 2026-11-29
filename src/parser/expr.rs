@@ -994,6 +994,16 @@ impl Parser {
                     }
                     let name = match self.advance() {
                         Some(Token::Ident(name)) => name,
+                        // w88a（D3）：成员名允许上下文关键字（cjc 1.0.5 实测
+                        // `c.open` / `c.sealed()` 合法）。
+                        Some(Token::Open) => "open".to_string(),
+                        Some(Token::Sealed) => "sealed".to_string(),
+                        Some(Token::Abstract) => "abstract".to_string(),
+                        Some(Token::Override) => "override".to_string(),
+                        Some(Token::Private) => "private".to_string(),
+                        Some(Token::Protected) => "protected".to_string(),
+                        Some(Token::Public) => "public".to_string(),
+                        Some(Token::Redef) => "redef".to_string(),
                         Some(Token::None) => "None".to_string(),
                         Some(Token::Some) => "Some".to_string(),
                         Some(Token::Ok) => "Ok".to_string(),
@@ -2298,6 +2308,19 @@ impl Parser {
                     "quote 表达式必须写成 quote(...)（14(3)）".to_string(),
                 ));
             }
+            // w88a（D3）：规范 1.1(6) 及 cjc 1.0.5 实测允许作标识符的修饰符
+            // 关键字（open/sealed/abstract/override/private/protected/public/
+            // redef）在表达式标识符位置按普通变量接受；它们只在声明修饰符位置
+            // 作关键字。此前 `let open = 5` 可声明但 `open + 1` 处报
+            // "意外的 token: Open, 期望: 表达式"。
+            Some(Token::Open) => Ok(Expr::Var("open".to_string())),
+            Some(Token::Sealed) => Ok(Expr::Var("sealed".to_string())),
+            Some(Token::Abstract) => Ok(Expr::Var("abstract".to_string())),
+            Some(Token::Override) => Ok(Expr::Var("override".to_string())),
+            Some(Token::Private) => Ok(Expr::Var("private".to_string())),
+            Some(Token::Protected) => Ok(Expr::Var("protected".to_string())),
+            Some(Token::Public) => Ok(Expr::Var("public".to_string())),
+            Some(Token::Redef) => Ok(Expr::Var("redef".to_string())),
             Some(Token::Ident(name)) => {
                 // 仅当首字母大写时解析为枚举变体 (Color.Red)，否则 . 后续为字段/方法
                 // 变体名也必须首字母大写，避免将静态方法 Point.origin() 误解析
