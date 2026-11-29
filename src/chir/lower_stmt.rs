@@ -1556,7 +1556,9 @@ impl<'a> LoweringContext<'a> {
             wasm_encoder::ValType::I32,
         );
         // 调用（Invoke 降低里的 callee 为 Try(inner)，按穿透取 tmp 值）。
-        let call = self.lower_expr(&object)?;
+        // w92a：此路径把调用结果直接当对象指针写字段（nil 安全），基址必须按
+        // 裸值上下文降低——值消费位置的可选调用已改为返回 Option<R> 盒。
+        let call = self.lower_field_base_raw_optcall(&object)?;
         let recv = self.insert_cast_if_needed(call, wasm_encoder::ValType::I32);
         let val = self.lower_expr(value)?;
         let val = self.insert_cast_if_needed(val, field_wasm);
@@ -2277,7 +2279,9 @@ impl<'a> LoweringContext<'a> {
             | AssignTarget::OptionalField { object, field } => {
                 // 复杂表达式字段赋值，如 obj.method().field、arr[i].field；
                 // 可选链字段赋值 a?.b = v 沿用同一 lowering。
-                let obj_chir = self.lower_expr(object)?;
+                // w92a(NF8 递延)：可选函数调用 `b?(1).v = 9` 的基址按裸值上下文降低
+                //（Option 装箱只用于值消费位置），保持既有直接字段访问语义。
+                let obj_chir = self.lower_field_base_raw_optcall(object)?;
                 let obj_ty = self.type_ctx.infer_expr(object)?;
                 let offset = self.get_field_offset(&obj_ty, field)?;
                 Ok(CHIRLValue::Field {
@@ -2969,15 +2973,63 @@ impl<'a> LoweringContext<'a> {
                 slot
             }
         };
+        // w92a(NF8)：用户 Hashable 键（含载荷枚举 / 实现 hashCode+== 的 struct/class）
+        // 在 put 时按用户 hashCode 入桶、按用户 == 判等；迭代时的「键仍在表中」
+        // 判定与取值必须走同一语义（__hashmap_contains_struct / __hashmap_get_struct），
+        // 否则按键槽指针身份哈希会探测到错误的桶，导致大量键被跳过
+        //（b90_a8：4 个键仅 1 个命中，checksum 32 vs 199185）。
+        let user_eq = if key_is_str {
+            None
+        } else {
+            self.user_key_hash_eq(&k_ty).map(|(_h, e)| e)
+        };
+        let eq_arg = |eq_idx: u32| {
+            CHIRExpr::new(CHIRExprKind::Integer(eq_idx as i64), crate::ast::Type::Int32, ValType::I32)
+        };
         // w69d：先以 contains 校验该键仍在桶中（remove 后 ord 保留键，须跳过）。
-        let contains_call = CHIRExpr::new(
-            CHIRExprKind::Call { func_idx: contains_idx, args: vec![l32(map_local), mk_key_arg(k_slot.clone())] },
-            crate::ast::Type::Bool, ValType::I32,
-        );
-        let v_slot = CHIRExpr::new(
-            CHIRExprKind::Call { func_idx: get_idx, args: vec![l32(map_local), mk_key_arg(k_slot)] },
-            crate::ast::Type::Int64, ValType::I64,
-        );
+        let contains_call = if let Some(eq_idx) = user_eq {
+            match self.func_indices.get("__hashmap_contains_struct").copied() {
+                Some(fi) => CHIRExpr::new(
+                    CHIRExprKind::Call {
+                        func_idx: fi,
+                        args: vec![l32(map_local), k_slot.clone(), eq_arg(eq_idx)],
+                    },
+                    crate::ast::Type::Bool, ValType::I32,
+                ),
+                None => CHIRExpr::new(
+                    CHIRExprKind::Call {
+                        func_idx: contains_idx,
+                        args: vec![l32(map_local), mk_key_arg(k_slot.clone())],
+                    },
+                    crate::ast::Type::Bool, ValType::I32,
+                ),
+            }
+        } else {
+            CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: contains_idx, args: vec![l32(map_local), mk_key_arg(k_slot.clone())] },
+                crate::ast::Type::Bool, ValType::I32,
+            )
+        };
+        let v_slot = if let Some(eq_idx) = user_eq {
+            match self.func_indices.get("__hashmap_get_struct").copied() {
+                Some(fi) => CHIRExpr::new(
+                    CHIRExprKind::Call {
+                        func_idx: fi,
+                        args: vec![l32(map_local), k_slot.clone(), eq_arg(eq_idx)],
+                    },
+                    crate::ast::Type::Int64, ValType::I64,
+                ),
+                None => CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: get_idx, args: vec![l32(map_local), mk_key_arg(k_slot)] },
+                    crate::ast::Type::Int64, ValType::I64,
+                ),
+            }
+        } else {
+            CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: get_idx, args: vec![l32(map_local), mk_key_arg(k_slot)] },
+                crate::ast::Type::Int64, ValType::I64,
+            )
+        };
         let v_val = self.collection_slot_to_value(v_slot, &v_ty);
         let tuple_new = CHIRExpr::new(
             CHIRExprKind::TupleNew { elements: vec![k_val, v_val] },

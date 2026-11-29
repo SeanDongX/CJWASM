@@ -175,6 +175,7 @@ fn ctor_expand_body(
     _init_index: usize,
     body: &[crate::ast::Stmt],
     class_by_name: &HashMap<&str, &crate::ast::ClassDef>,
+    model: &std::collections::HashSet<String>,
 ) -> Option<Vec<crate::ast::Stmt>> {
     let cdef = *class_by_name.get(class_name)?;
     let deleg_idx = body.iter().position(|s| ctor_delegation_of(s).is_some());
@@ -220,7 +221,14 @@ fn ctor_expand_body(
                             .enumerate()
                             .find(|(_, i)| i.params.is_empty())
                             .map(|(i, def)| (i, def.params.clone()))
-                    } else if p_has_field_defaults {
+                    } else if p_has_field_defaults || model.contains(p.name.as_str()) {
+                        // w92a(NF9)：父类无显式 init 但属于三态模型时，其默认构造
+                        // 已合成为 `P.__ctor_full`（空体或仅字段初始化器 + 隐式 super）。
+                        // 多级默认构造链（`class C <: B {}`，`class B <: A {}`，
+                        // A 有 init 体）此前在中间层 B 处 p_inits 为空且无字段默认，
+                        // 隐式 super() 目标判为 None → B 的 full 不调用 A 的 full，
+                        // 祖先 init 体（static var 自增等）整体丢失。此处对模型内
+                        // 祖先补发对无参 full（index 0）的调用。
                         Some((0, vec![]))
                     } else {
                         None
@@ -960,10 +968,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             let has_deleg = inits
                 .iter()
                 .any(|i| i.body.iter().any(|s| ctor_delegation_of(s).is_some()));
-            let has_field_defaults =
-                c.fields.iter().any(|f| !f.is_static && f.default.is_some());
             let mut ancestor_has_init_body = false;
-            let mut ancestor_has_field_defaults = false;
             let mut cur = c.extends.clone();
             let mut guard = 0;
             while let Some(pn) = cur {
@@ -976,18 +981,17 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                         if ctor_inits(p).iter().any(|i| !i.body.is_empty()) {
                             ancestor_has_init_body = true;
                         }
-                        if p.fields.iter().any(|f| !f.is_static && f.default.is_some()) {
-                            ancestor_has_field_defaults = true;
-                        }
                         cur = p.extends.clone();
                     }
                     None => break,
                 }
             }
-            let needs_default = inits.is_empty()
-                && !has_field_defaults
-                && !ancestor_has_field_defaults
-                && ancestor_has_init_body;
+            // w92a(NF9)：默认构造（无显式 init）只需祖先链上存在显式 init 体，
+            // 即须进入模型——即使本类有实例字段初始化器。此前 `!has_field_defaults`
+            // 把「每层都有字段默认值」的多级链（b90_a4：Leaf/Mid 均有 `var x = n`）
+            // 全部排除在模型外，回退到 w89b 的「内联祖先字段但丢弃祖先 init 体」
+            // 路径，导致静态 var 自增不执行（counter 恒 0）。
+            let needs_default = inits.is_empty() && ancestor_has_init_body;
             if has_deleg || needs_default {
                 set.insert(c.name.clone());
             }
@@ -1157,7 +1161,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                     }
                 };
                 let expanded = if model {
-                    ctor_expand_body(&c.name, init_index, &init_def.body, &class_by_name)
+                    ctor_expand_body(&c.name, init_index, &init_def.body, &class_by_name, &ctor_model)
                 } else {
                     None
                 };
