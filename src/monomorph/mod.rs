@@ -2224,12 +2224,37 @@ fn check_constraints(
 
 /// w72c：扫描 stmt 中 `obj.method<T,...>(...)` 的显式泛型方法调用，收集具体
 /// 类型实参（不含类型参数者）到 `out`。
-fn scan_method_calls(stmts: &[Stmt], out: &mut HashSet<(String, Vec<Type>)>) {
+fn scan_method_calls(stmts: &[Stmt], program: &Program, out: &mut HashSet<(String, Vec<Type>)>) {
     for s in stmts {
         s.walk(&mut |e: &Expr| {
             if let Expr::MethodCall { method, type_args: Some(tas), .. } = e {
                 if !tas.is_empty() && !tas.iter().any(contains_type_param) {
                     out.insert((method.clone(), tas.clone()));
+                }
+            }
+            // w88d(D2)：类内裸调用「方法级泛型方法」（`show<Int64>(7)`）——
+            // 此前只收集 Expr::MethodCall，不收裸 Expr::Call{show<Int64>}，故
+            // monomorph 不生成 `C.show$Int64`，调用点降级为零值（空串）。这里
+            // 补充收集显式类型实参的裸调用（仅当存在同名方法级泛型类方法）。
+            if let Expr::Call { name, type_args: Some(tas), .. } = e {
+                if !tas.is_empty() && !tas.iter().any(contains_type_param) {
+                    let short = name.rsplit('.').next().unwrap_or(name.as_str());
+                    let matches = program.classes.iter().any(|c| {
+                        c.methods.iter().any(|m| {
+                            let ms = m
+                                .func
+                                .name
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(m.func.name.as_str());
+                            ms == short
+                                && !m.func.type_params.is_empty()
+                                && m.func.type_params.len() == tas.len()
+                        })
+                    });
+                    if matches {
+                        out.insert((short.to_string(), tas.clone()));
+                    }
                 }
             }
         });
@@ -2491,6 +2516,31 @@ fn scan_body_lambda_calls(
                             program,
                             &it.type_params, &recv_args, &m.params,
                             &m.type_params, args, &locals, ctx, off,
+                        ) {
+                            out.insert((method.clone(), tas));
+                        }
+                    }
+                }
+            }
+            // w88c（D7）：`extend<T> Wrap<T> { func mapped<U>(...) }` 上的隐式方法级
+            // 泛型 + λ 实参（`w.mapped({x: Int64 => ...})`）。此前只扫描类方法，
+            // 扩展方法被遗漏 → `Wrap$Int64.mapped$Int64` 从不生成，调用点回退到
+            // 模板 `Wrap$Int64.mapped`（U 未代入，按 i32 占位）→ 非法 wasm。
+            for ext in &program.extends {
+                if ext.target_type != recv_base {
+                    continue;
+                }
+                let ext_tps: Vec<String> = ext.type_params.clone();
+                for m in &ext.methods {
+                    let short = m.name.rsplit('.').next().unwrap_or(m.name.as_str());
+                    if short == method.as_str()
+                        && !m.type_params.is_empty()
+                        && m.params.len() == args.len() + 1
+                    {
+                        if let Some(tas) = infer_lambda_tas(
+                            program,
+                            &ext_tps, &recv_args, &m.params,
+                            &m.type_params, args, &locals, ctx, 1,
                         ) {
                             out.insert((method.clone(), tas));
                         }
@@ -2787,42 +2837,42 @@ fn collect_annot_locals(stmts: &[Stmt], locals: &mut HashMap<String, Type>) {
 fn collect_method_insts(program: &Program) -> Vec<(String, Vec<Type>)> {
     let mut raw: HashSet<(String, Vec<Type>)> = HashSet::new();
     for f in &program.functions {
-        scan_method_calls(&f.body, &mut raw);
+        scan_method_calls(&f.body, program, &mut raw);
         scan_implicit_static_method_calls(&f.body, program, &mut raw);
     }
     for c in &program.classes {
         for m in &c.methods {
-            scan_method_calls(&m.func.body, &mut raw);
+            scan_method_calls(&m.func.body, program, &mut raw);
             scan_implicit_static_method_calls(&m.func.body, program, &mut raw);
         }
         if let Some(i) = &c.init {
-            scan_method_calls(&i.body, &mut raw);
+            scan_method_calls(&i.body, program, &mut raw);
             scan_implicit_static_method_calls(&i.body, program, &mut raw);
         }
         for i in &c.inits {
-            scan_method_calls(&i.body, &mut raw);
+            scan_method_calls(&i.body, program, &mut raw);
             scan_implicit_static_method_calls(&i.body, program, &mut raw);
         }
         if let Some(d) = &c.deinit {
-            scan_method_calls(d, &mut raw);
+            scan_method_calls(d, program, &mut raw);
             scan_implicit_static_method_calls(d, program, &mut raw);
         }
         if let Some(s) = &c.static_init {
-            scan_method_calls(s, &mut raw);
+            scan_method_calls(s, program, &mut raw);
             scan_implicit_static_method_calls(s, program, &mut raw);
         }
     }
     for it in &program.interfaces {
         for m in &it.methods {
             if let Some(b) = &m.default_body {
-                scan_method_calls(b, &mut raw);
+                scan_method_calls(b, program, &mut raw);
                 scan_implicit_static_method_calls(b, program, &mut raw);
             }
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
-            scan_method_calls(&m.body, &mut raw);
+            scan_method_calls(&m.body, program, &mut raw);
             scan_implicit_static_method_calls(&m.body, program, &mut raw);
         }
     }
@@ -3831,7 +3881,41 @@ pub fn monomorphize_program(program: &mut Program) {
                     .collect()
             }),
             methods,
-            inits: vec![],
+            // w88b：保留全部构造函数的特化副本。此前置空使泛型类主构造函数
+            // （`N(let x: Int64)`，位于 inits 而非 init）的成员变量参数信息丢失，
+            // `init() { x = 1 }` 内对 x 的写、方法内对 x 的读全部报「变量未定义」。
+            // 非泛型类本就按 inits 逐一生成 `__<Cls>_init`，特化类保持一致。
+            inits: def
+                .inits
+                .iter()
+                .map(|i| InitDef {
+                    is_const: i.is_const,
+                    visibility: i.visibility.clone(),
+                    params: i
+                        .params
+                        .iter()
+                        .map(|p| Param {
+                            name: p.name.clone(),
+                            ty: substitute_type(&p.ty, &subst),
+                            default: p.default.as_ref().map(|d| {
+                                substitute_expr(d.clone(), &subst, &rewrites)
+                            }),
+                            variadic: p.variadic,
+                            is_named: p.is_named,
+                            is_inout: p.is_inout,
+                        })
+                        .collect(),
+                    body: i
+                        .body
+                        .iter()
+                        .cloned()
+                        .map(|s| substitute_stmt(s, &subst, &rewrites))
+                        .collect(),
+                    member_param_flags: i.member_param_flags.clone(),
+                    member_param_vis: i.member_param_vis.clone(),
+                    member_param_mut: i.member_param_mut.clone(),
+                })
+                .collect(),
             primary_ctor_params: vec![],
             primary_ctor_member_flags: vec![],
         });
@@ -3897,23 +3981,31 @@ pub fn monomorphize_program(program: &mut Program) {
                         is_inout: p.is_inout,
                     }
                 }).collect();
-                specialized_extend_methods.push(Function {
-                    is_unsafe: f.is_unsafe,
-                    is_mut: f.is_mut,
-                    is_c_func: f.is_c_func,
-                    is_const: f.is_const,
-                    visibility: f.visibility.clone(),
-                    name: new_name,
-                    type_params: vec![],
-                    constraints: vec![],
-                    params,
-                    return_type: f.return_type.as_ref().map(|t| substitute_type(t, &subst)),
-                    throws: f.throws.clone(),
-                    body: f.body.iter().cloned()
-                        .map(|s| substitute_stmt(s, &subst, &rewrites))
-                        .collect(),
-                    extern_import: None,
-                });
+                // w88c（D7）：带方法级类型参数（`func mapped<U>`）的 extend 方法**不**生成
+                // 仅做类级代入的中间版本 `Wrap$Int64.mapped`——它的方法级 U 仍未代入，
+                // 体内 `f(this.v)` 的实参 class 级 T 已变 Int64（i64）而 U 仍按 i32
+                // 占位，生成 `call_indirect (i32,i64)->i32` + i64 存储 → 非法 wasm。
+                // 具体实例由下方按 method_insts 合成的 `Wrap$Int64.mapped$Int64` 提供；
+                // 泛型模板 `Wrap.mapped` 仍由 extend 原样保留（自洽可编译）。
+                if f.type_params.is_empty() {
+                    specialized_extend_methods.push(Function {
+                        is_unsafe: f.is_unsafe,
+                        is_mut: f.is_mut,
+                        is_c_func: f.is_c_func,
+                        is_const: f.is_const,
+                        visibility: f.visibility.clone(),
+                        name: new_name,
+                        type_params: vec![],
+                        constraints: vec![],
+                        params,
+                        return_type: f.return_type.as_ref().map(|t| substitute_type(t, &subst)),
+                        throws: f.throws.clone(),
+                        body: f.body.iter().cloned()
+                            .map(|s| substitute_stmt(s, &subst, &rewrites))
+                            .collect(),
+                        extern_import: None,
+                    });
+                }
                 // w74a（D3）：extend 方法自身带方法级类型参数（`func map2<U>`）时，
                 // 上面的类级特化把方法级 `U` 原样留空（type_params 清空、体内仍是
                 // `Box<U>`/`(T)->U`），构造出的对象类型实参未绑定 → 调用点拿到指针
@@ -4441,6 +4533,31 @@ mod tests {
             .expect("语法分析应成功")
     }
 
+    #[test]
+    fn test_w88d_collect_bare_generic_method_call() {
+        // w88d(D2)：类内裸调用「方法级泛型方法」`show<Int64>(7)` 应收集为
+        // (short=show, [Int64]) 实例，使 monomorph 生成 `C.show$Int64`；此前只
+        // 收集 Expr::MethodCall，裸 Expr::Call 不收 → 调用点降级为空串。
+        let program = parse_program_w75b(
+            r#"
+class C {
+    func show<U>(x: U): String where U <: ToString { return "[" + x.toString() + "]" }
+    func go(): String { return show<Int64>(7) }
+}
+main() { let c = C()
+    println(c.go()) }
+"#,
+        );
+        let insts = collect_method_insts(&program);
+        assert!(
+            insts
+                .iter()
+                .any(|(n, a)| n == "show" && a == &vec![Type::Int64]),
+            "裸调用 show<Int64> 未被 collect_method_insts 收集: {:?}",
+            insts
+        );
+    }
+
     /// w75b（项 4/5）：非泛型类方法体内的泛型构造驱动实例化并改名；泛型方法的
     /// 隐式类型实参（λ 体推断）生成 `map$Int64` 特化。
     #[test]
@@ -4542,6 +4659,32 @@ mod tests {
         assert!(
             names.iter().any(|n| n.as_str() == "Pair$Int64.swapped"),
             "应生成 Pair$Int64.swapped，实际函数名={:?}",
+            names
+        );
+    }
+
+    #[test]
+    fn test_w88c_generic_extend_implicit_lambda_method_level() {
+        // w88c（D7）：泛型扩展中的泛型方法**隐式**（无显式 `<U>`）由 λ 返回类型
+        // 推断方法级实参，应生成 `Wrap$Int64.mapped$Int64`；且不应再生成仅类级
+        // 代入、方法级 U 未代入的非法中间版本 `Wrap$Int64.mapped`（其体内
+        // `f(this.v)` 会产出 i32/i64 失配的非法 wasm）。
+        let mut program = crate::pipeline::parse_source(
+            "class Wrap<T> {\n    var v: T\n    init(v: T) { this.v = v }\n}\n\
+             extend<T> Wrap<T> {\n    func get2(): T { this.v }\n    func mapped<U>(f: (T) -> U): Wrap<U> { Wrap<U>(f(this.v)) }\n}\n\
+             main(): Int64 {\n    let w = Wrap<Int64>(7)\n    let w2 = w.mapped({ x: Int64 => x * 2 })\n    return w2.get2()\n}\n",
+        )
+        .unwrap();
+        monomorphize_program(&mut program);
+        let names: Vec<&String> = program.functions.iter().map(|f| &f.name).collect();
+        assert!(
+            names.iter().any(|n| n.as_str() == "Wrap$Int64.mapped$Int64"),
+            "应生成 Wrap$Int64.mapped$Int64，实际={:?}",
+            names
+        );
+        assert!(
+            !names.iter().any(|n| n.as_str() == "Wrap$Int64.mapped"),
+            "不应生成方法级 U 未代入的中间版本，实际={:?}",
             names
         );
     }

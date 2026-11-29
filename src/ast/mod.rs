@@ -701,6 +701,9 @@ pub struct AssocTypeDef {
 #[derive(Debug, Clone)]
 pub struct InterfaceDef {
     pub visibility: Visibility,
+    /// 是否为 `sealed` 接口（6.2.1.2(6)：只能在声明所在包内被继承/实现/扩展）。
+    /// w86b：解析器此前丢弃了接口上的 `sealed` 修饰符，跨包可见性校验需要它。
+    pub is_sealed: bool,
     pub name: String,
     /// 接口泛型类型参数（如 `interface I<T>` 的 ["T"]）。
     pub type_params: Vec<String>,
@@ -723,6 +726,9 @@ pub struct InterfaceDef {
 pub struct ExtendDef {
     /// 被扩展的类型名
     pub target_type: String,
+    /// `extend<T, ...>` 自身声明的类型形参名（无泛型形参时为空）。
+    /// w88c（D7）：单态化/隐式方法级泛型推断需要按此把目标类型实参代入。
+    pub type_params: Vec<String>,
     /// 被扩展类型的泛型实参（如 `extend Foo<T>` 的 `<T>`；无实参时为空）。
     /// 8.1(2)/8.3(1)(3)：扩展泛型类型必须提供与声明一致的泛型参数。
     pub type_args: Vec<Type>,

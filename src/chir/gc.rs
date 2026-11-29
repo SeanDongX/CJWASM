@@ -151,8 +151,24 @@ pub fn option_inner(ty: &Type) -> Option<&Type> {
 }
 
 /// 字段类型是否为可作 GC struct 字段的值类型（G1 只迁移值字段）。
-fn is_value_field_ty(ty: &Type) -> bool {
-    matches!(
+/// w88b（6.1.2.1(11)）：类名形式主构造函数的成员变量参数隐式定义实例字段。
+/// parser 为保持 sema 判定不把它们写入 `cd.fields`，lower.rs 的
+/// `build_class_fields` 按 member_param_flags 合成布局；GC struct 布局必须
+/// 与之同序（否则合成字段的偏移在 GC struct 中不存在，字段读写生成非法 wasm）。
+fn class_member_param_fields(cd: &ClassDef) -> Vec<(String, Type)> {
+    let mut out: Vec<(String, Type)> = Vec::new();
+    let mut seen: HashSet<String> = cd.fields.iter().map(|f| f.name.clone()).collect();
+    for init in cd.init.iter().chain(cd.inits.iter()) {
+        for (p, flag) in init.params.iter().zip(init.member_param_flags.iter()) {
+            if *flag && seen.insert(p.name.clone()) {
+                out.push((p.name.clone(), p.ty.clone()));
+            }
+        }
+    }
+    out
+}
+
+fn is_value_field_ty(ty: &Type) -> bool {    matches!(
         ty,
         Type::Int8
             | Type::Int16
@@ -1401,7 +1417,11 @@ impl GcTypeMap {
                 if !group_ok.get(&root).copied().unwrap_or(false) {
                     continue;
                 }
-                if !cd.fields.iter().all(|f| field_ok(&f.ty, &candidates)) {
+                // w88b：成员变量参数合成字段与显式字段一起参与 GC 表示判定。
+                let member_ok = class_member_param_fields(cd)
+                    .iter()
+                    .all(|(_, ty)| field_ok(ty, &candidates));
+                if !member_ok || !cd.fields.iter().all(|f| field_ok(&f.ty, &candidates)) {
                     bad_groups.push(root);
                 }
             }
@@ -1494,6 +1514,19 @@ impl GcTypeMap {
                     storage_override: None,
                 });
                 offset += f.ty.size();
+            }
+            // w88b：成员变量参数（隐式字段）与 lower.rs 的 build_class_fields 同序。
+            for (name, ty) in class_member_param_fields(cd) {
+                if fields.iter().any(|x| x.name == name) {
+                    continue;
+                }
+                fields.push(GcField {
+                    name: name.clone(),
+                    offset,
+                    ty: ty.clone(),
+                    storage_override: None,
+                });
+                offset += ty.size();
             }
             let out = (fields, offset);
             cache.insert(name.to_string(), out.clone());

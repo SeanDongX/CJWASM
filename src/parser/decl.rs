@@ -902,7 +902,7 @@ impl Parser {
                         structs.push(sd)
                     }
                     Some(Token::Interface) => {
-                        let it = self.parse_interface_with_visibility(visibility)?;
+                        let it = self.parse_interface_with_visibility(visibility, false)?;
                         if ann_attr {
                             self.attr_meta.annotation_decls.insert(it.name.clone());
                         }
@@ -926,7 +926,7 @@ impl Parser {
                                     "Class".to_string(),
                                 ));
                             }
-                            interfaces.push(self.parse_interface_with_visibility(vis)?)
+                            interfaces.push(self.parse_interface_with_visibility(vis, is_sealed)?)
                         } else {
                             // 类级属性（`@Test`/`@TestTemplate` 等）可能由宏处理，
                             // 供类体内的保守豁免（ctor 签名重复）使用。
@@ -3070,6 +3070,7 @@ impl Parser {
     pub(crate) fn parse_interface_with_visibility(
         &mut self,
         visibility: Visibility,
+        is_sealed: bool,
     ) -> Result<crate::ast::InterfaceDef, ParseErrorAt> {
         self.expect(Token::Interface)?;
         let name = match self.advance() {
@@ -3380,12 +3381,14 @@ impl Parser {
             let m_name = if mods.is_operator {
                 self.parse_operator_name()?.to_string()
             } else {
-                match self.advance() {
-                    Some(Token::Ident(n)) => n,
-                    Some(tok) => {
-                        return self.bail(ParseError::UnexpectedToken(tok, "方法名".to_string()))
+                // w88a（D3）：接口方法名同样允许上下文关键字作标识符
+                //（`_` 等仍非法，见 advance_binding_ident 的约束）。
+                match self.advance_binding_ident() {
+                    Some(n) => n,
+                    None => {
+                        let tok = self.advance().unwrap_or(Token::Semicolon);
+                        return self.bail(ParseError::UnexpectedToken(tok, "方法名".to_string()));
                     }
-                    None => return self.bail(ParseError::UnexpectedEof),
                 }
             };
             // 泛型方法签名：func name<A, B: Bound>(...)
@@ -3470,6 +3473,7 @@ impl Parser {
         self.expect(Token::RBrace)?;
         Ok(crate::ast::InterfaceDef {
             visibility,
+            is_sealed,
             name,
             type_params: iface_own_type_params,
             constraints: iface_own_constraints,
@@ -3488,9 +3492,13 @@ impl Parser {
         // w27d：记录是否为泛型扩展。`where` 约束子句只能出现在带自身类型形参的
         // 声明上（cjc: "unexpected 'where' in non-generic declaration"）。
         let has_type_params = self.check(&Token::Lt);
-        if has_type_params {
-            let _ = self.parse_type_params()?;
-        }
+        // w88c（D7）：保留 `extend<T, ...>` 自身的类型形参名，供单态化时把
+        // 目标类型实参（`Wrap<Int64>` → T=Int64）代入隐式方法级泛型推断。
+        let extend_type_params: Vec<String> = if has_type_params {
+            self.parse_type_params()?
+        } else {
+            Vec::new()
+        };
         // 扩展目标可为普通类型名或类型关键字（extend Unit / Nothing / Tuple / Array<T> ...）
         let target_type = match self.advance_type_name() {
             Some(n) => n,
@@ -3841,6 +3849,7 @@ impl Parser {
         self.expect(Token::RBrace)?;
         Ok(crate::ast::ExtendDef {
             target_type,
+            type_params: extend_type_params,
             type_args,
             interface,
             interface_args,
@@ -4765,7 +4774,7 @@ impl Parser {
                 let _ = self.parse_where_clause()?;
                 self.receiver_name = Some("this".to_string());
                 self.expect(Token::LBrace)?;
-                let body = self.parse_stmts()?;
+                let mut body = self.parse_stmts()?;
                 self.expect(Token::RBrace)?;
                 self.receiver_name = None;
                 // 6.1.2.1(24)：主构造函数不能通过 this(...) 调用自身或其它构造函数。
@@ -4774,6 +4783,40 @@ impl Parser {
                         Token::Init,
                         "主构造函数不能通过 this(...) 调用构造函数（6.1.2.1(24)）".to_string(),
                     ));
+                }
+                // w88b：类名形式主构造函数的成员变量参数（`C(public var x: Int64)`）
+                // 隐式定义实例字段，并在构造体内隐式赋值 `this.x = x`（6.1.2.1(11)）。
+                // 字段本身由 lower/类型推断侧按 member_param_flags 合成（保持
+                // `cls.fields` 不含自动字段——sema 的 6.1.2.1(16) 冲突检查依赖这一点）。
+                // 注意：成员变量参数的默认值不构成字段定义处的初始值（6.1.2.1(20)），
+                // 故这里只补构造体赋值。
+                let mut init_prefix: Vec<Stmt> = Vec::new();
+                for (i, p) in params.iter().enumerate() {
+                    if !member_param_flags.get(i).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    init_prefix.push(Stmt::Assign {
+                        target: AssignTarget::Field {
+                            object: "this".to_string(),
+                            field: p.name.clone(),
+                        },
+                        value: Expr::Var(p.name.clone()),
+                    });
+                }
+                if !init_prefix.is_empty() {
+                    // 6.1.2.1(23)/(24)：显式 super(...)/this(...) 必须是构造函数体的
+                    // 第一条语句。隐式成员变量赋值须插在其后（cjc：先父构造，再赋成员）。
+                    let mut lead = 0usize;
+                    while lead < body.len() {
+                        match &body[lead] {
+                            Stmt::Expr(Expr::SuperCall { .. }) => lead += 1,
+                            Stmt::Expr(e) if expr_calls_this_ctor(e) => lead += 1,
+                            _ => break,
+                        }
+                    }
+                    let rest = body.split_off(lead);
+                    body.extend(init_prefix);
+                    body.extend(rest);
                 }
                 let idef = crate::ast::InitDef {
                     is_const: mods.is_const,
@@ -4822,16 +4865,19 @@ impl Parser {
                     let op_name = self.parse_operator_name()?;
                     (format!("{}.{}", name, op_name), vec![])
                 } else {
-                    match self.advance() {
-                        Some(Token::Ident(n)) => {
+                    // w88a（D3）：成员方法名允许上下文关键字（open/sealed/
+                    // abstract/override/…）作普通标识符（cjc 1.0.5 实测），
+                    // 但 `_` 等仍非法（6.1.2.4(3)，test_a03_38）。
+                    match self.advance_binding_ident() {
+                        Some(n) => {
                             let tp = self.parse_type_params()?;
                             (format!("{}.{}", name, n), tp)
                         }
-                        Some(tok) => {
+                        None => {
+                            let tok = self.advance().unwrap_or(Token::Semicolon);
                             return self
-                                .bail(ParseError::UnexpectedToken(tok, "方法名".to_string()))
+                                .bail(ParseError::UnexpectedToken(tok, "方法名".to_string()));
                         }
-                        None => return self.bail(ParseError::UnexpectedEof),
                     }
                 };
                 // 合并类的泛型参数与方法自身的泛型参数，使类的 T 在方法体和返回类型中可识别为 TypeParam

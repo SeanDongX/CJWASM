@@ -916,21 +916,26 @@ fn lower_program_with(
     // 函数 `I.f`，首参为 `this`（与类方法一致）。实现类未覆写时
     // resolve_class_method 会沿接口链解析到 `I.f`；覆写时类自身方法优先。
     // 仅处理非泛型接口/方法的实例默认实现（泛型单态化另行处理）。
+    // w88b：static 成员（含 static prop 访问器）同样需要降低——接口默认方法体内
+    // 读写自身 static 属性（`p3 = false`）依赖 `I.__set_p3` / `I.__get_p3` 存在；
+    // static 访问器无形参 this，参数表原样保留。
     let interface_default_funcs: Vec<Function> = program.interfaces.iter()
         .filter(|it| it.type_params.is_empty())
         .flat_map(|it| {
             it.methods.iter()
-                .filter(|m| !m.is_static && m.default_body.is_some() && m.type_params.is_empty())
+                .filter(|m| m.default_body.is_some() && m.type_params.is_empty())
                 .map(|m| {
                     let mut params = Vec::with_capacity(m.params.len() + 1);
-                    params.push(Param {
-                        name: "this".to_string(),
-                        ty: Type::Struct(it.name.clone(), vec![]),
-                        default: None,
-                        variadic: false,
-                        is_named: false,
-                        is_inout: false,
-                    });
+                    if !m.is_static {
+                        params.push(Param {
+                            name: "this".to_string(),
+                            ty: Type::Struct(it.name.clone(), vec![]),
+                            default: None,
+                            variadic: false,
+                            is_named: false,
+                            is_inout: false,
+                        });
+                    }
                     params.extend(m.params.iter().cloned());
                     Function {
                         is_unsafe: false,
@@ -1335,12 +1340,15 @@ fn lower_program_with(
     let mut localfn_refcaps: HashMap<String, HashSet<String>> = HashMap::new();
     let mut localfn_infos: HashMap<String, HashMap<String, LocalFuncInfo>> = HashMap::new();
     let mut localfn_boxed: HashMap<String, HashSet<String>> = HashMap::new();
+    // w88b：合成局部函数 → 声明点类上下文 (类名, 是否 static)。
+    let mut localfn_classes: HashMap<String, (String, bool)> = HashMap::new();
     {
         let funcs_snapshot: Vec<&Function> = all_funcs.clone();
         for func in &funcs_snapshot {
             let mut fctx = type_ctx.clone();
             fctx.collect_locals_from_function(func);
             let (mut_names, _declared) = collect_mut_declared_names(&func.body);
+            let class_ctx = owning_class_context(program, func);
             collect_local_funcs_closure(
                 &func.body,
                 &func.name,
@@ -1351,6 +1359,8 @@ fn lower_program_with(
                 &mut localfn_refcaps,
                 &mut localfn_infos,
                 &mut localfn_boxed,
+                class_ctx.as_ref().map(|(c, s)| (c.as_str(), *s)),
+                &mut localfn_classes,
             );
         }
     }
@@ -1782,6 +1792,18 @@ fn lower_program_with(
                 offset += field.ty.size() as u32;
             }
         }
+        // w88b：类名形式主构造函数的成员变量参数隐式定义实例字段（6.1.2.1(11)）。
+        // parser 为保持 sema 6.1.2.1(16) 判定不把它们写入 `fields`，此处按
+        // member_param_flags 合成布局，使构造体/方法体内 `x` / `this.x` 可解析。
+        for init in cd.init.iter().chain(cd.inits.iter()) {
+            for (p, flag) in init.params.iter().zip(init.member_param_flags.iter()) {
+                if *flag && !offsets.contains_key(&p.name) {
+                    offsets.insert(p.name.clone(), offset);
+                    info.insert(p.name.clone(), (offset, p.ty.clone()));
+                    offset += p.ty.size() as u32;
+                }
+            }
+        }
         cache.insert(class_name.to_string(), (offsets, info));
     }
     let mut field_cache: HashMap<String, (HashMap<String, u32>, HashMap<String, (u32, Type)>)> = HashMap::new();
@@ -2002,6 +2024,134 @@ fn lower_program_with(
         // `static init() { ... }` 编译为 ClassName.__static_init，同样处于静态上下文。
         static_method_class.insert(format!("{}.__static_init", c.name), c.name.clone());
     }
+    // w88b：extend 的 static 成员同样处于被扩展类型的静态上下文——扩展体内
+    // 裸引用被扩展类型的 static 字段/属性（`extend Foo { static func setP(v) { p = v } }`）
+    // 需按 Foo 解析。此前仅登记类自身方法，扩展开启的 static 方法落入无类上下文。
+    for ext in &program.extends {
+        for (i, m) in ext.methods.iter().enumerate() {
+            if ext.static_method_indices.contains(&i) {
+                static_method_class
+                    .entry(m.name.clone())
+                    .or_insert(ext.target_type.clone());
+            }
+        }
+    }
+    // w88b：接口的 static 成员（含 static prop 访问器）默认实现同样以静态上下文
+    // 降低（裸引用自身 static 字段/属性）。
+    for it in &program.interfaces {
+        for m in &it.methods {
+            if m.is_static && m.default_body.is_some() && m.type_params.is_empty() {
+                static_method_class
+                    .entry(format!("{}.{}", it.name, m.name))
+                    .or_insert(it.name.clone());
+            }
+        }
+    }
+
+    // w88b：无返回标注的「局部函数」返回类型推断（补 sema 盲区——sema 主流程
+    // 只遍历顶层函数/类方法）。合成函数首参 __env 跳过；捕获名按 caps 类型入
+    // 作用域；类方法内的局部函数并入该类字段（实例/static），使 `s * 2` 这类
+    // 末尾表达式可推断出 Int64，与调用点假设一致（否则调用点按 Int64、函数体
+    // 按 Unit 生成 → call_indirect 签名失配 trap）。
+    let mut localfn_ret_types: HashMap<String, Type> = HashMap::new();
+    for f in &localfn_funcs {
+        if f.return_type.is_some() {
+            continue;
+        }
+        let mut known: HashMap<String, Type> = type_ctx.locals.clone();
+        for p in &f.params {
+            known.insert(p.name.clone(), p.ty.clone());
+        }
+        if let Some(caps) = localfn_caps.get(&f.name) {
+            for (cn, ct) in caps {
+                known.insert(cn.clone(), ct.clone());
+            }
+        }
+        // w88b：函数体自身的局部变量（`return z` 的 z）也须入推断作用域，
+        // 否则 `func local(){ var z=…; return z }` 推断不出返回类型。
+        {
+            let mut lctx = type_ctx.clone();
+            for p in &f.params {
+                lctx.add_local(p.name.clone(), p.ty.clone());
+            }
+            if let Some(caps) = localfn_caps.get(&f.name) {
+                for (cn, ct) in caps {
+                    lctx.add_local(cn.clone(), ct.clone());
+                }
+            }
+            lctx.collect_locals_from_function(f);
+            for (k, v) in &lctx.locals {
+                known.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        if let Some((cls, _)) = localfn_classes.get(&f.name) {
+            if let Some(fields) = class_field_info.get(cls) {
+                for (fname, (_, fty)) in fields {
+                    known.insert(fname.clone(), fty.clone());
+                }
+            }
+            if let Some(sf) = static_field_types.get(cls) {
+                for (fname, fty) in sf {
+                    known.insert(fname.clone(), fty.clone());
+                }
+            }
+        }
+        if let Some(ret) = crate::sema::infer_return_from_body(&f.body, &known) {
+            localfn_ret_types.insert(f.name.clone(), ret);
+        }
+    }
+    // w88b：把推断到的局部函数返回类型并入函数返回类型表（lower_function 与
+    // 调用点共用），使无标注局部函数体内 `return v` / 末尾表达式按真实类型返回。
+    for f in &localfn_funcs {
+        if f.return_type.is_none() {
+            if let Some(ret) = localfn_ret_types.get(&f.name) {
+                func_return_types
+                    .entry(f.name.clone())
+                    .or_insert_with(|| ret.clone());
+            }
+        }
+    }
+    // w88b：局部函数「作为返回值」时的函数类型推断——`func foo() { func bar(){}; return bar }`
+    // 的 foo 无标注，sema 无从得知 bar 的类型，foo 被判 Unit，调用点（`var f = foo();
+    // f()`）无法间接调用。若 foo 的 return/末尾表达式恰为体内声明的局部函数名，
+    // 则把 foo 的返回类型定为该局部函数的函数类型。
+    {
+        let mut localfn_type_of: HashMap<String, Type> = HashMap::new();
+        for f in &localfn_funcs {
+            let ret = f
+                .return_type
+                .clone()
+                .or_else(|| localfn_ret_types.get(&f.name).cloned())
+                .unwrap_or(Type::Unit);
+            localfn_type_of.insert(
+                f.name.clone(),
+                Type::Function {
+                    params: f.params.iter().skip(1).map(|p| p.ty.clone()).collect(),
+                    ret: Box::new(Some(ret)),
+                },
+            );
+        }
+        let mut enclosing_names: Vec<String> = localfn_infos.keys().cloned().collect();
+        enclosing_names.sort();
+        for enclosing in enclosing_names {
+            if func_return_types.contains_key(&enclosing) {
+                continue;
+            }
+            let infos = match localfn_infos.get(&enclosing) {
+                Some(i) => i,
+                None => continue,
+            };
+            let body = match all_funcs.iter().find(|f| f.name == enclosing) {
+                Some(f) => &f.body,
+                None => continue,
+            };
+            if let Some(lname) = find_returned_local_fn(body, infos) {
+                if let Some(fty) = localfn_type_of.get(&infos[&lname].synthetic_name) {
+                    func_return_types.insert(enclosing.clone(), fty.clone());
+                }
+            }
+        }
+    }
 
     // 构建类继承关系图
     let class_extends_map: HashMap<String, String> = program.classes.iter()
@@ -2162,6 +2312,13 @@ fn lower_program_with(
         let current_class_name = method_class_map
             .get(&func.name)
             .or_else(|| lambda_class_map.get(&func.name))
+            .or_else(|| {
+                // w88b：类方法/构造函数内合成的局部函数继承实例类上下文
+                //（static 方法内的局部函数不设，仅走静态作用域）。
+                localfn_classes.get(&func.name).and_then(|(c, st)| {
+                    if *st { None } else { Some(c) }
+                })
+            })
             .map(|s| s.as_str());
         let lambda_base = global_lambda_offset;
         global_lambda_offset += lambda_counts[fi];
@@ -2181,7 +2338,16 @@ fn lower_program_with(
             current_class_name,
             &static_field_types,
             &class_names,
-            static_method_class.get(&func.name).map(|s| s.as_str()),
+            static_method_class
+                .get(&func.name)
+                .map(|s| s.as_str())
+                .or_else(|| {
+                    // w88b：static 方法内合成的局部函数继承静态类上下文
+                    //（裸引用 static 字段/属性按该类解析）。
+                    localfn_classes.get(&func.name).and_then(|(c, st)| {
+                        if *st { Some(c.as_str()) } else { None }
+                    })
+                }),
             lambda_base,
             lambda_caps_map.get(&func.name).map(|v| v.as_slice()).unwrap_or(&[]),
             localfn_refcaps.get(&func.name).unwrap_or(&empty_set),
@@ -2193,16 +2359,17 @@ fn lower_program_with(
             Ok(chir_func) => {
                 chir_functions.push(chir_func);
             }
-            Err(_e) => {
-                // G8b：--gc 下不允许静默吞掉 lowering 错误（例如使用了非核心
-                // String 方法）。w53a 的空函数占位会让"暂不支持 --gc"的 bail
-                // 变成静默的错误数据；GC 模式下改为向上报错，让编译期失败。
-                // 默认路径保留静默空函数占位：w86a（项 3）实测 conformance 正例
-                // 中有 24 个依赖此行为（例：01_lexical_structure/.../test_a01_01、
-                // 05_function/06_closures/a03/test_a03_04、06_class_and_interface/...
-                // 等），否则 positive 5132 会掉。
-                if gc_types.enabled {
-                    return Err(_e);
+            Err(e) => {
+                // w88b：checked 模式下 lowering 失败必须如实上报，不能静默降为空
+                // 函数体（那会掩盖真正的 lowering 缺口，让非法生成的 wasm 通过）。
+                // unchecked 模式保留空占位以维持索引对齐（仅供容忍性场景）。
+                // G8b：--gc 下始终上抛（w53a 的空函数占位会让"暂不支持 --gc"的
+                // bail 变成静默的错误数据），与 checked 上报统一。
+                if crate::checked_mode() || gc_types.enabled {
+                    return Err(format!(
+                        "lower_function({}) 失败: {}",
+                        func.name, e
+                    ));
                 }
                 // 生成空函数占位，避免索引错位
                 let empty_body = crate::chir::CHIRBlock { stmts: vec![], result: None };
@@ -2313,6 +2480,53 @@ fn collect_mut_declared_names(stmts: &[crate::ast::Stmt]) -> (HashSet<String>, H
     (muts, decls)
 }
 
+/// w88b：返回函数声明点所处的类上下文 `(类名, 是否 static 方法)`。
+/// 用于把类方法内局部函数合成为闭包时继承 `this` / 静态作用域（镜像 λ 的
+/// `class_of_func`）。顶层函数返回 None。
+fn owning_class_context(program: &Program, func: &Function) -> Option<(String, bool)> {
+    let fname = func.name.as_str();
+    for c in &program.classes {
+        for m in &c.methods {
+            if m.func.name == fname {
+                return Some((c.name.clone(), m.is_static));
+            }
+        }
+        if fname == format!("__{}_init", c.name) {
+            return Some((c.name.clone(), false));
+        }
+    }
+    for it in &program.interfaces {
+        for m in &it.methods {
+            if m.default_body.is_some() && format!("{}.{}", it.name, m.name) == fname {
+                return Some((it.name.clone(), m.is_static));
+            }
+        }
+    }
+    for ext in &program.extends {
+        for (i, m) in ext.methods.iter().enumerate() {
+            if m.name == fname {
+                let is_static = ext.static_method_indices.contains(&i);
+                return Some((ext.target_type.clone(), is_static));
+            }
+        }
+    }
+    // struct（及单态化实例化 `S$T.m`）/类方法的合成名：仅当首参为 this 时按实例
+    // 上下文处理（static 成员已在类/扩展表中登记）。
+    let has_this = func.params.first().map(|p| p.name == "this").unwrap_or(false);
+    if has_this {
+        if let Some(dot) = fname.find('.') {
+            let prefix = &fname[..dot];
+            if program.structs.iter().any(|s| s.name == prefix)
+                || program.interfaces.iter().any(|i| i.name == prefix)
+                || program.extends.iter().any(|e| e.target_type == prefix)
+            {
+                return Some((prefix.to_string(), false));
+            }
+        }
+    }
+    None
+}
+
 /// w58b：把函数体内的每处 `Stmt::LocalFunc` 合成为一个闭包 ABI 顶级函数，
 /// 并记录声明点构造闭包所需的捕获信息（按名索引到所属函数）。
 #[allow(clippy::too_many_arguments)]
@@ -2326,6 +2540,11 @@ fn collect_local_funcs_closure(
     out_refcaps: &mut HashMap<String, HashSet<String>>,
     out_infos: &mut HashMap<String, HashMap<String, LocalFuncInfo>>,
     out_boxed: &mut HashMap<String, HashSet<String>>,
+    // w88b：局部函数声明点所处的类上下文 (类名, 是否 static 方法内)。
+    // 实例方法内的局部函数按 λ 的规则捕获 `this` 并把合成函数降为实例上下文，
+    // 使体内裸字段/静态成员访问（`s = 3`、`t = 4`）得以解析。
+    class_ctx: Option<(&str, bool)>,
+    out_classes: &mut HashMap<String, (String, bool)>,
 ) {
     use crate::ast::Stmt;
     for stmt in stmts {
@@ -2348,10 +2567,25 @@ fn collect_local_funcs_closure(
                 // 一律为局部函数预留首位 self 槽，递归调用经该槽取得闭包指针。
                 let self_ty = Type::Function {
                     params: f.params.iter().map(|p| p.ty.clone()).collect(),
-                    ret: Box::new(f.return_type.clone()),
+                    // w88c（D8）：省略返回类型的局部函数为 Unit，避免递归/嵌套调用
+                    // 经该捕获槽时把 Unit 误判为 Int64（call_indirect 签名失配）。
+                    ret: Box::new(Some(
+                        f.return_type.clone().unwrap_or(Type::Unit),
+                    )),
                 };
                 let self_name = Some(f.name.clone());
                 let mut caps: Vec<(String, Type)> = vec![(f.name.clone(), self_ty)];
+                // w88b：实例方法内的局部函数捕获 `this`（首槽，先于自由变量），
+                // 合成函数按实例上下文降低；static 方法内只登记静态类上下文。
+                if let Some((cls, is_static)) = class_ctx {
+                    out_classes.insert(synth_name.clone(), (cls.to_string(), is_static));
+                    if !is_static {
+                        caps.insert(
+                            0,
+                            ("this".to_string(), Type::Struct(cls.to_string(), vec![])),
+                        );
+                    }
+                }
                 let mut ref_caps: HashSet<String> = HashSet::new();
                 bound.push(f.name.clone());
                 for name in &used {
@@ -2436,6 +2670,8 @@ fn collect_local_funcs_closure(
                     out_refcaps,
                     out_infos,
                     out_boxed,
+                    class_ctx,
+                    out_classes,
                 );
             }
             Stmt::While { body, .. }
@@ -2454,6 +2690,8 @@ fn collect_local_funcs_closure(
                     out_refcaps,
                     out_infos,
                     out_boxed,
+                    class_ctx,
+                    out_classes,
                 );
             }
             _ => {}
@@ -2829,11 +3067,56 @@ fn collect_used_vars_expr(expr: &crate::ast::Expr, out: &mut Vec<String>) {
     }
 }
 
+/// w88c（D8）：赋值目标中作为自由变量引用的局部名（局部函数捕获分析用）。
+/// `t = v` 的 `t`、`arr[i] = v` 的 `arr`、`obj.f = v` 的 `obj` 都需计入。
+fn collect_assign_target_vars(t: &crate::ast::AssignTarget, out: &mut Vec<String>) {
+    use crate::ast::AssignTarget as T;
+    fn push(out: &mut Vec<String>, n: &str) {
+        if !out.iter().any(|x| x == n) {
+            out.push(n.to_string());
+        }
+    }
+    match t {
+        T::Var(n) => push(out, n),
+        T::Index { array, index } => {
+            push(out, array);
+            collect_used_vars_expr(index, out);
+        }
+        T::Field { object, .. } => push(out, object),
+        T::FieldPath { base, .. } | T::IndexPath { base, .. } => push(out, base),
+        T::ExprIndex { expr, index } => {
+            collect_used_vars_expr(expr, out);
+            collect_used_vars_expr(index, out);
+        }
+        T::ExprField { object, .. } | T::OptionalField { object, .. } => {
+            collect_used_vars_expr(object, out);
+        }
+        T::Slice { array, start, end } => {
+            collect_used_vars_expr(array, out);
+            collect_used_vars_expr(start, out);
+            collect_used_vars_expr(end, out);
+        }
+        T::Tuple(ts) => {
+            for x in ts {
+                collect_assign_target_vars(x, out);
+            }
+        }
+        T::SuperField { .. } => {}
+    }
+}
+
 fn collect_used_vars_stmt(stmt: &crate::ast::Stmt, out: &mut Vec<String>) {
     use crate::ast::Stmt;
     match stmt {
+        Stmt::Assign { target, value } => {
+            // w88b：赋值左值同样是「对自由变量的引用」。此前只收集右值，
+            // 使局部函数 / λ 体内 `outer = ...` 的外层可变变量未被捕获，
+            // 合成函数降低时该名解析失败（变量未定义）。
+            collect_used_vars_target(target, out);
+            collect_used_vars_expr(value, out);
+        }
         Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Const { value, .. }
-        | Stmt::Assign { value, .. } | Stmt::Expr(value) | Stmt::Return(Some(value)) => {
+        | Stmt::Expr(value) | Stmt::Return(Some(value)) => {
             collect_used_vars_expr(value, out);
         }
         Stmt::Return(None) | Stmt::Break | Stmt::Continue => {}
@@ -2859,6 +3142,125 @@ fn collect_used_vars_stmt(stmt: &crate::ast::Stmt, out: &mut Vec<String>) {
         Stmt::LocalFunc(f) => {
             for s in &f.body { collect_used_vars_stmt(s, out); }
         }
+    }
+}
+
+/// w88b：在函数体内查找 `return <局部函数名>` / 末尾表达式恰为局部函数名的情形，
+/// 返回该局部函数名（用于推断外层函数的返回值是「函数类型」）。
+fn find_returned_local_fn(
+    stmts: &[crate::ast::Stmt],
+    infos: &HashMap<String, LocalFuncInfo>,
+) -> Option<String> {
+    use crate::ast::{Expr, Stmt};
+    fn scan_expr(e: &Expr, infos: &HashMap<String, LocalFuncInfo>, out: &mut Option<String>) {
+        if out.is_some() {
+            return;
+        }
+        match e {
+            Expr::Block(ss, result) => {
+                scan_stmts(ss, infos, out);
+                if out.is_none() {
+                    if let Some(r) = result {
+                        scan_expr(r, infos, out);
+                    }
+                }
+            }
+            Expr::If { then_branch, else_branch, .. } => {
+                scan_expr(then_branch, infos, out);
+                if let Some(e) = else_branch {
+                    scan_expr(e, infos, out);
+                }
+            }
+            Expr::IfLet { then_branch, else_branch, .. } => {
+                scan_expr(then_branch, infos, out);
+                if let Some(e) = else_branch {
+                    scan_expr(e, infos, out);
+                }
+            }
+            Expr::Match { arms, .. } => {
+                for a in arms {
+                    scan_expr(&a.body, infos, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn scan_stmts(ss: &[Stmt], infos: &HashMap<String, LocalFuncInfo>, out: &mut Option<String>) {
+        for s in ss {
+            if out.is_some() {
+                return;
+            }
+            match s {
+                Stmt::Return(Some(Expr::Var(n))) => {
+                    if infos.contains_key(n) {
+                        *out = Some(n.clone());
+                    }
+                }
+                Stmt::Return(Some(e)) | Stmt::Expr(e) => scan_expr(e, infos, out),
+                Stmt::While { body, .. }
+                | Stmt::WhileLet { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body } => scan_stmts(body, infos, out),
+                Stmt::Let { value, .. }
+                | Stmt::Var { value, .. }
+                | Stmt::Const { value, .. }
+                | Stmt::Assign { value, .. } => scan_expr(value, infos, out),
+                _ => {}
+            }
+        }
+        // 末尾表达式（隐式返回）
+        if out.is_none() {
+            if let Some(Stmt::Expr(Expr::Var(n))) = ss.last() {
+                if infos.contains_key(n) {
+                    *out = Some(n.clone());
+                }
+            }
+        }
+    }
+    let mut out = None;
+    scan_stmts(stmts, infos, &mut out);
+    out
+}
+
+/// w88b：收集赋值左值中出现的变量名（供闭包捕获分析）。字段名/属性名不算自由
+/// 变量；`_`（通配符）忽略。与 `collect_bound_names_*` 及 `expr_to_assign_target`
+/// 的形态保持一致。
+fn collect_used_vars_target(target: &crate::ast::AssignTarget, out: &mut Vec<String>) {
+    use crate::ast::AssignTarget;
+    let mut push = |n: &String, out: &mut Vec<String>| {
+        if n != "_" && !out.iter().any(|x| x == n) {
+            out.push(n.clone());
+        }
+    };
+    match target {
+        AssignTarget::Var(name) => push(name, out),
+        AssignTarget::Index { array, index } => {
+            push(array, out);
+            collect_used_vars_expr(index, out);
+        }
+        AssignTarget::Field { object, .. } => push(object, out),
+        AssignTarget::FieldPath { base, .. } => push(base, out),
+        AssignTarget::IndexPath { base, index, .. } => {
+            push(base, out);
+            collect_used_vars_expr(index, out);
+        }
+        AssignTarget::ExprIndex { expr, index } => {
+            collect_used_vars_expr(expr, out);
+            collect_used_vars_expr(index, out);
+        }
+        AssignTarget::ExprField { object, .. }
+        | AssignTarget::OptionalField { object, .. } => collect_used_vars_expr(object, out),
+        AssignTarget::Slice { array, start, end } => {
+            collect_used_vars_expr(array, out);
+            collect_used_vars_expr(start, out);
+            collect_used_vars_expr(end, out);
+        }
+        AssignTarget::Tuple(targets) => {
+            for t in targets { collect_used_vars_target(t, out); }
+        }
+        AssignTarget::SuperField { .. } => {}
     }
 }
 
@@ -3116,6 +3518,38 @@ fn collect_lambdas_from_expr_expected(
     collect_lambdas_from_expr(expr, counter, out, caps_out, ctx);
 }
 
+/// w88d(D1)：内置高阶函数（Array/ArrayList/ArrayStack/LinkedList 与 Option 上的
+/// map/removeIf/filter/count/forEach）单参 λ 的期望形参类型 = 接收者元素静态类型。
+/// 此前 parser 把未注解 λ 形参默认成 Int64，合成闭包按 i64 槽生成，而运行期传入
+/// 的是 String/类 i32 ref 指针 → indirect call type mismatch（Int64 元素两侧同为
+/// i64，故此前未暴露）。仅对单实参 HOF 与内建接收者返回 `Some`，避免影响用户自定义
+/// 同名方法。
+fn builtin_hof_lambda_elem_ty(
+    ctx: &TypeInferenceContext,
+    object: &crate::ast::Expr,
+    method: &str,
+    nargs: usize,
+) -> Option<Type> {
+    use crate::ast::Type;
+    if nargs != 1 {
+        return None;
+    }
+    if !matches!(method, "map" | "removeIf" | "filter" | "count" | "forEach") {
+        return None;
+    }
+    let obj = ctx.infer_expr(object).ok()?;
+    match obj {
+        Type::Array(e) => Some(*e),
+        Type::Option(p) => Some(*p),
+        Type::Struct(n, a)
+            if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList" || n == "Option" =>
+        {
+            a.first().cloned()
+        }
+        _ => None,
+    }
+}
+
 /// w73b（项 4）/ w75b（项 4）：解析实例方法的形参 AST 类型（含 this，故实参 i
 /// 对应 i+1）。先按 receiver 单态化名查 `Cls$Args.method[ $arity]`，再回退原名；
 /// 均缺失时（隐式方法级泛型 `b.map { s => s.size }`）扫描已生成的单态化方法
@@ -3367,10 +3801,31 @@ fn collect_lambdas_from_expr(
                 method,
                 args,
             );
+            // w88d(D1)：内建 HOF（Array/ArrayList/Option 的 map/removeIf/filter/
+            // count/forEach）未命中实例化签名时，按接收者元素静态类型给未注解 λ
+            // 形参注入期望类型（String/类→i32 ref、Int64→i64），使合成闭包与
+            // call_indirect 结果槽宽度一致，避免 indirect call type mismatch。
+            let builtin_elem = if expected.is_none() {
+                builtin_hof_lambda_elem_ty(ctx, object, method, args.len())
+            } else {
+                None
+            };
             for (i, a) in args.iter().enumerate() {
+                let builtin_owned;
+                let exp = if let Some(v) = expected.as_ref().and_then(|v| v.get(i + 1)) {
+                    Some(v)
+                } else if let Some(et) = builtin_elem.as_ref() {
+                    builtin_owned = Type::Function {
+                        params: vec![et.clone()],
+                        ret: Box::new(None),
+                    };
+                    Some(&builtin_owned)
+                } else {
+                    None
+                };
                 collect_lambdas_from_expr_expected(
                     a,
-                    expected.as_ref().and_then(|v| v.get(i + 1)),
+                    exp,
                     counter, out, caps_out, ctx,
                 );
             }
@@ -4281,6 +4736,7 @@ mod tests {
         };
         let iface = crate::ast::InterfaceDef {
             visibility: Visibility::Public,
+            is_sealed: false,
             name: "I".to_string(),
             type_params: vec![],
             constraints: vec![],
@@ -4414,11 +4870,9 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_program_function_fails_placeholder() {
-        // w86a（项 3）：lowering 出错的函数在默认路径仍以降级为空表占位保留
-        // （实测 conformance 正例依赖此静默行为，故未改为编译失败）。
-        // Function that triggers lower error (assign to undefined var) -> Err path
-        // lower_program pushes empty placeholder on Err
+    fn test_lower_program_function_fails_reported() {
+        // w88b：checked 模式下 lowering 失败必须如实上报原错误（不得静默降为空表，
+        // 否则非法生成的 wasm 会被 conformance 的「编译成功即 pass」口径掩盖）。
         use crate::ast::AssignTarget;
         let bad_func = make_func(
             "bad",
@@ -4429,11 +4883,13 @@ mod tests {
             }],
         );
         let program = make_program(vec![bad_func]);
-        let chir_program = lower_program(&program).unwrap();
-        // Should still succeed (placeholder), function count 1
-        assert_eq!(chir_program.functions.len(), 1);
-        assert_eq!(chir_program.functions[0].name, "bad");
-        assert!(chir_program.functions[0].body.stmts.is_empty());
+        let err = lower_program(&program).expect_err("checked 模式应报 lowering 错误");
+        assert!(
+            err.contains("__nonexistent_var__"),
+            "错误信息应包含原变量名: {}",
+            err
+        );
+        assert!(err.contains("bad"), "错误信息应包含函数名: {}", err);
     }
 
     // ── w58b：局部函数 / 闭包 / 嵌套 λ 回归 ─────────────────────────────
