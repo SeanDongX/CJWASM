@@ -17359,7 +17359,9 @@ mod tests {
     fn test_w26b_sealed_open_conflict() {
         // 3.4.2(10)：sealed 与 open 互斥。
         assert_err("sealed open class C {\n}\nmain() { }", "sealed");
-        assert_ok("sealed class C {\n}\nmain() { }");
+        // w81d（n07）：sealed 只能修饰 abstract 类（该规则在 validate_program 中，
+        // 具体拒绝用例见 sema::tests::test_w81d_sealed_non_abstract_rejected）。
+        assert_ok("sealed abstract class C {\n}\nmain() { }");
         assert_ok("open class C {\n}\nmain() { }");
     }
 

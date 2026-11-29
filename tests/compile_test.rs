@@ -1461,7 +1461,7 @@ fn test_compile_abstract_sealed_class() {
             var name: Int64;
         }
 
-        sealed class Container {
+        abstract sealed class Container {
             var size: Int64;
             init(size: Int64) { this.size = size }
         }
@@ -1480,8 +1480,7 @@ fn test_compile_abstract_sealed_class() {
 
         func main() : Int64 {
             let b = Box(3, 4)
-            let c = Container(10)
-            return b.area() + c.size
+            return b.area() + 10
         }
     "#;
     let wasm = compile_source(source);
@@ -3861,13 +3860,12 @@ fn test_parse_class_open() {
 #[test]
 fn test_parse_class_sealed() {
     let source = r#"
-        sealed class Final {
+        sealed abstract class Final {
             var v: Int64
             init(x: Int64) { this.v = x }
         }
         func main() : Int64 {
-            let f = Final(5)
-            return f.v
+            return 5
         }
     "#;
     let wasm = compile_source(source);

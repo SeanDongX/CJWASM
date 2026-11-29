@@ -7917,13 +7917,6 @@ impl CHIRCodeGen {
         // w59b：插入前按需扩容（负载因子 ≥ 0.75 时桶数翻倍 + rehash）。
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::Call(self.func_indices[RT_HASHMAP_GROW]));
-        // w61a：modCount++（供迭代期间并发修改检测）。
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Load(mem(12, 2)));
-        f.instruction(&Instruction::I32Const(1));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::I32Store(mem(12, 2)));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Load(mem(4, 2)));
         f.instruction(&Instruction::LocalSet(3));
@@ -7972,6 +7965,15 @@ impl CHIRCodeGen {
                 f.instruction(&Instruction::I32Const(1));
                 f.instruction(&Instruction::I32Add);
                 f.instruction(&Instruction::I32Store(mem(0, 2)));
+                // w81d（D2）：仅在「新键插入」时 modCount++（供迭代期间并发修改
+                // 检测）。cjc 允许迭代中修改已存在键的值（只改值不改结构），故
+                // 更新分支不得递增版本，否则误抛 ConcurrentModificationException。
+                f.instruction(&Instruction::LocalGet(0));
+                f.instruction(&Instruction::LocalGet(0));
+                f.instruction(&Instruction::I32Load(mem(12, 2)));
+                f.instruction(&Instruction::I32Const(1));
+                f.instruction(&Instruction::I32Add);
+                f.instruction(&Instruction::I32Store(mem(12, 2)));
                 // w69d：新键 → 记录插入序
                 self.emit_hashmap_ord_append(&mut f, false);
                 f.instruction(&Instruction::Br(2));
@@ -9586,13 +9588,6 @@ impl CHIRCodeGen {
         // w59b：插入前按需扩容（负载因子 ≥ 0.75 时桶数翻倍并按内容哈希 rehash）。
         f.instruction(&LocalGet(0));
         f.instruction(&Call(grow_idx));
-        // w61a：modCount++（供迭代期间并发修改检测）。
-        f.instruction(&LocalGet(0));
-        f.instruction(&LocalGet(0));
-        f.instruction(&I32Load(mem(12, 2)));
-        f.instruction(&I32Const(1));
-        f.instruction(&I32Add);
-        f.instruction(&I32Store(mem(12, 2)));
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(4, 2)));
         f.instruction(&LocalSet(3)); // cap
@@ -9651,6 +9646,13 @@ impl CHIRCodeGen {
                 f.instruction(&I32Const(1));
                 f.instruction(&I32Add);
                 f.instruction(&I32Store(mem(0, 2)));
+                // w81d（D2）：仅新键插入时 modCount++（迭代中改已有键的值不失效）。
+                f.instruction(&LocalGet(0));
+                f.instruction(&LocalGet(0));
+                f.instruction(&I32Load(mem(12, 2)));
+                f.instruction(&I32Const(1));
+                f.instruction(&I32Add);
+                f.instruction(&I32Store(mem(12, 2)));
                 // w69d：新键 → 记录插入序（键为 i32 指针）
                 self.emit_hashmap_ord_append(&mut f, true);
                 f.instruction(&Br(2)); // break

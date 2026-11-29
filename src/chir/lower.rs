@@ -2044,6 +2044,16 @@ fn collect_used_vars_expr(expr: &crate::ast::Expr, out: &mut Vec<String>) {
                 out.push(name.clone());
             }
         }
+        // w81d（R5/R9）：插值串 `${x}` 中的变量同样是 λ 的自由变量引用。此前
+        // 此函数无 Interpolate 分支，使「仅在插值中出现」的外层局部变量未被捕获，
+        // λ 体内该名解析到错误槽位（打印堆偏移数字而非字符串/默认值）。
+        Expr::Interpolate(parts) => {
+            for p in parts {
+                if let crate::ast::InterpolatePart::Expr(x) = p {
+                    collect_used_vars_expr(x, out);
+                }
+            }
+        }
         Expr::Inout(e) | Expr::Unary { expr: e, .. } | Expr::Cast { expr: e, .. }
         | Expr::Some(e) | Expr::Ok(e) | Expr::Err(e) | Expr::Throw(e) | Expr::Try(e)
         | Expr::IsType { expr: e, .. } | Expr::PostfixIncr(e) | Expr::PostfixDecr(e)
@@ -2598,6 +2608,7 @@ fn collect_lambdas_from_expr(
             // w58b：不在此递归进入 λ 体 —— 嵌套 λ 在该 λ 合成函数被扫描时发射，
             // 保证发射顺序与降低顺序一致（D13）。
         }
+        // （插值串中的 λ 收集见本函数末尾 w81c(D15) 的 Expr::Interpolate 分支；w81d(R5/R6) 的同一修复与之合并。）
         Expr::Binary { left, right, .. } => {
             collect_lambdas_from_expr(left, counter, out, caps_out, ctx);
             collect_lambdas_from_expr(right, counter, out, caps_out, ctx);

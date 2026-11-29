@@ -640,6 +640,10 @@ pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
         );
     }
 
+    // w81d（n03）：`Enum.Member` 引用的成员必须是该枚举的构造器
+    // （cjc：'Blue' is not a member of enum 'Color'）。
+    check_enum_constructor_member_resolution(program, &mut errors);
+
     // 声明层泛型检查：类型参数重名、约束左界必须是类型变量（9.1(4)/9.2(4)）。
     check_generic_declarations(program, &mut errors);
     // 9.5.1.1(12)/(13)：值类型/枚举上界的递归约束非法（T <: S<T>）。
@@ -6269,6 +6273,16 @@ fn collect_expr_direct_refs(expr: &Expr, out: &mut Vec<String>) {
 }
 
 fn check_class(cls: &ClassDef, index: &ProgramIndex<'_>, errors: &mut Vec<SemanticError>) {
+    // w81d（n07）：sealed 只能修饰 abstract 类（cjc：non-abstract class cannot
+    // be modified by 'sealed'）。
+    if cls.is_sealed && !cls.is_abstract {
+        errors.push(SemanticError {
+            message: format!(
+                "非抽象类 '{}' 不能使用 'sealed' 修饰（non-abstract class cannot be modified by 'sealed'）",
+                cls.name
+            ),
+        });
+    }
     let mut by_name: HashMap<String, Vec<Sig>> = HashMap::new();
     for method in &cls.methods {
         let sig = sig_of_class_method(method, &cls.type_params);
@@ -10641,6 +10655,79 @@ fn check_enum_variants(en: &EnumDef, errors: &mut Vec<SemanticError>) {
                     ),
                 });
                 break;
+            }
+        }
+    }
+}
+
+/// w81d（n03）：`Enum.Member` 形式访问的成员必须是该枚举的构造器。
+///
+/// parser 把 `Klass.member` / `Klass.member(args)` 统一记为
+/// `Expr::VariantConst { enum_name, variant_name }`；这里仅对本文件声明的枚举
+/// 断言成员名存在（同一 AST 也承载类静态成员访问，故按 enum 名过滤以免误伤）。
+fn check_enum_constructor_member_resolution(program: &Program, errors: &mut Vec<SemanticError>) {
+    if program.enums.is_empty() {
+        return;
+    }
+    let variants: HashMap<&str, HashSet<&str>> = program
+        .enums
+        .iter()
+        .map(|e| {
+            (
+                e.name.as_str(),
+                e.variants.iter().map(|v| v.name.as_str()).collect(),
+            )
+        })
+        .collect();
+    let mut reported: HashSet<(String, String)> = HashSet::new();
+    let mut scan_body = |body: &[Stmt]| {
+        walk_stmts(body, &mut |e| {
+            if let Expr::VariantConst {
+                enum_name,
+                variant_name,
+                ..
+            } = e
+            {
+                if let Some(vs) = variants.get(enum_name.as_str()) {
+                    if !vs.contains(variant_name.as_str())
+                        && reported.insert((enum_name.clone(), variant_name.clone()))
+                    {
+                        errors.push(SemanticError {
+                            message: format!(
+                                "枚举 '{}' 没有成员 '{}'（'{}' is not a member of enum '{}'）",
+                                enum_name, variant_name, variant_name, enum_name
+                            ),
+                        });
+                    }
+                }
+            }
+        });
+    };
+    for f in &program.functions {
+        scan_body(&f.body);
+    }
+    for c in &program.classes {
+        for init in &c.inits {
+            scan_body(&init.body);
+        }
+        for m in &c.methods {
+            scan_body(&m.func.body);
+        }
+    }
+    for s in &program.structs {
+        for init in &s.inits {
+            scan_body(&init.body);
+        }
+    }
+    for ext in &program.extends {
+        for m in &ext.methods {
+            scan_body(&m.body);
+        }
+    }
+    for iface in &program.interfaces {
+        for m in &iface.methods {
+            if let Some(body) = &m.default_body {
+                scan_body(body);
             }
         }
     }
@@ -21845,6 +21932,24 @@ fn check_param_list(
     check_order: bool,
     errors: &mut Vec<SemanticError>,
 ) {
+    // w81d（n01）：形参名在同一形参列表中不得重复（cjc：redefinition of 'a'）。
+    // 通配符 `_` 允许重复出现。
+    {
+        let mut seen_params: HashSet<&str> = HashSet::new();
+        for p in params {
+            if p.name == "_" {
+                continue;
+            }
+            if !seen_params.insert(p.name.as_str()) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "{}的形参 '{}' 被重复声明（redefinition of '{}'）",
+                        label, p.name, p.name
+                    ),
+                });
+            }
+        }
+    }
     if check_order {
         if let Some(idx) = first_unnamed_after_named(params) {
             errors.push(SemanticError {
@@ -36612,8 +36717,26 @@ mod tests {
 
     #[test]
     fn test_validate_inherit_sealed_class_same_file_ok() {
-        // sealed 类允许在同包（单文件）内被继承
-        assert_valid("sealed class A {}\nclass B <: A {}\nmain() {}\n");
+        // sealed 类允许在同包（单文件）内被继承（w81d：sealed 仅可修饰 abstract 类）
+        assert_valid("sealed abstract class A {}\nclass B <: A {}\nmain() {}\n");
+    }
+
+    #[test]
+    fn test_w81d_duplicate_param_name_rejected() {
+        // 5.1.2.1：形参名在同一形参列表中不得重复。
+        assert_invalid("func f(a: Int64, a: Int64): Int64 { return a }\nmain() { println(f(1, 2)) }\n");
+    }
+
+    #[test]
+    fn test_w81d_enum_unknown_member_rejected() {
+        // 2.1.11：`Color.Blue` 引用的成员必须是构造器。
+        assert_invalid("enum Color {\n    | Red\n    | Green\n}\nmain() { let c = Color.Blue\n println(\"ok\") }\n");
+    }
+
+    #[test]
+    fn test_w81d_sealed_non_abstract_rejected() {
+        // 3.4.2：sealed 只能修饰 abstract 类。
+        assert_invalid("sealed class S {\n    public init() {}\n}\nmain() {}\n");
     }
 
 
