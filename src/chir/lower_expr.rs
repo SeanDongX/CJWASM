@@ -225,6 +225,11 @@ pub struct LoweringContext<'a> {
     /// 所有映射回退 `Type::to_wasm()`，默认路径行为不变。
     pub gc_types: crate::chir::gc::GcTypeMap,
 
+    /// w92a(NF): `f?(args)` 在「直接字段/下标基址」等裸值消费位置的降低深度。
+    /// >0 时可选函数调用保持既有裸值语义（Some→call_indirect 结果，None→抛
+    /// NoneValueException）；==0 时按 cjc 语义返回 Option<R>（None→None）。
+    pub optcall_raw_depth: u32,
+
     /// w56b：类层次运行期信息（虚派发 / as-is）。
     pub class_dispatch: ClassDispatchInfo,
 
@@ -412,6 +417,7 @@ impl<'a> LoweringContext<'a> {
             zip_partial_locals: std::collections::HashSet::new(),
             checked: crate::checked_mode(),
             gc_types: crate::chir::gc::GcTypeMap::default(),
+            optcall_raw_depth: 0,
             class_dispatch: ClassDispatchInfo::default(),
             match_payload_hint: None,
             try_body_depth: 0,
@@ -6693,7 +6699,7 @@ impl<'a> LoweringContext<'a> {
                         || matches!(&obj_ty, crate::ast::Type::Struct(n, _) if n == "Range")
                         || matches!(object.as_ref(), Expr::Range { .. }))
                 {
-                    let obj_chir = self.lower_expr(object)?;
+                    let obj_chir = self.lower_field_base_raw_optcall(object)?;
                     let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
                     return Ok(CHIRExpr::new(
                         CHIRExprKind::Load { ptr: Box::new(obj_chir), offset: 16, align: 3 },
@@ -6789,13 +6795,13 @@ impl<'a> LoweringContext<'a> {
                     if field == "size" || field == "length" {
                         // §10（item3）：GC array（含 Array<Any>）→ array.len。
                         if self.gc_types.array_index_of(&obj_ty).is_some() {
-                            let obj_chir = self.lower_expr(object)?;
+                            let obj_chir = self.lower_field_base_raw_optcall(object)?;
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::ArrayLen(Box::new(obj_chir)),
                                 crate::ast::Type::Int64, ValType::I64,
                             ));
                         }
-                        let obj_chir = self.lower_expr(object)?;
+                        let obj_chir = self.lower_field_base_raw_optcall(object)?;
                         let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
                         let raw = CHIRExpr::new(
                             CHIRExprKind::Load { ptr: Box::new(obj_chir), offset: 0, align: 2 },
@@ -6817,7 +6823,7 @@ impl<'a> LoweringContext<'a> {
                 }
                 // w65d: StringBuilder.size → 内部字符串的字节长度。
                 if matches!(&obj_ty, crate::ast::Type::Struct(n, _) if n == "StringBuilder") && field == "size" {
-                    let obj_chir = self.lower_expr(object)?;
+                    let obj_chir = self.lower_field_base_raw_optcall(object)?;
                     let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
                     let str_ptr = CHIRExpr::new(
                         CHIRExprKind::Load { ptr: Box::new(obj_chir), offset: 0, align: 2 },
@@ -6835,7 +6841,7 @@ impl<'a> LoweringContext<'a> {
 
                 // String.size → load i32 length at offset 0, then extend to i64
                 if matches!(obj_ty, crate::ast::Type::String) && field == "size" {
-                    let obj_chir = self.lower_expr(object)?;
+                    let obj_chir = self.lower_field_base_raw_optcall(object)?;
                     // G8：--gc 下 String 是 GC array，size = array.len（→ i64）。
                     if self.gc_string() {
                         return Ok(CHIRExpr::new(
@@ -6939,7 +6945,7 @@ impl<'a> LoweringContext<'a> {
                     // （D1 h01）。build_virtual_dispatch 对单实现回退静态调用，故
                     // 类与接口统一走此入口。
                     if self.is_known_class_type(&dispatch_cls) {
-                        let obj_chir = self.lower_expr(object)?;
+                        let obj_chir = self.lower_field_base_raw_optcall(object)?;
                         // G7：--gc 下接收者为 GC typed ref，原样透传；线性路径
                         // （含接口方案 (b) 的 i32 指针）按目标类型转换。
                         let obj_target = self.gc_wasm_ty(&obj_ty);
@@ -6965,7 +6971,7 @@ impl<'a> LoweringContext<'a> {
                         // 非类层次 struct（如泛型结构体实例）：直接静态 getter。
                         let getter_name = format!("{}.__get_{}", cls, field);
                         if let Some(&func_idx) = self.func_indices.get(&getter_name) {
-                            let obj_chir = self.lower_expr(object)?;
+                            let obj_chir = self.lower_field_base_raw_optcall(object)?;
                             // G7：GC typed ref 接收者透传，其余按目标类型转换。
                             let obj_target = self.gc_wasm_ty(&obj_ty);
                             let obj_chir = if matches!(obj_target, ValType::Ref(_)) {
@@ -6985,7 +6991,7 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
 
-                let obj_chir = self.lower_expr(object)?;
+                let obj_chir = self.lower_field_base_raw_optcall(object)?;
                 // G3/G4：表达式本身是 GC typed ref 时，其 CHIR 静态类型（如
                 // `a.next ?? c` 收敛到 Node）比 type_ctx 的退化推断可靠。
                 let obj_ty = if matches!(obj_chir.wasm_ty, ValType::Ref(_))
@@ -9456,23 +9462,55 @@ impl<'a> LoweringContext<'a> {
                     },
                     call_ret_ty.clone(), call_ret_wasm,
                 );
-                // w91b(NF1)：可选函数调用空指针守卫——ptr != 0 才 call_indirect，
-                // 否则抛 NoneValueException（置位 __exc_flag，由外层 try 体守卫接住；
-                // 不在 try 体内时按未捕获异常收尾）。
-                let result_expr = if opt_fn_callee {
-                    let cond = CHIRExpr::new(
-                        CHIRExprKind::Binary {
-                            op: crate::ast::BinOp::NotEq,
-                            left: Box::new(callee_get()),
-                            right: Box::new(CHIRExpr::new(
-                                CHIRExprKind::Integer(0),
-                                crate::ast::Type::Int32,
-                                ValType::I32,
-                            )),
+                // w91b(NF1)：可选函数调用空指针守卫——ptr != 0 才 call_indirect。
+                // w92a(NF8 递延)：按 cjc 语义，值消费位置 `f?(args)` 的结果类型为
+                // Option<R>：Some → Some(返回值)，None → None（不抛异常）。仅在
+                // 「裸值消费位置」（直接字段/下标基址，optcall_raw_depth>0）或返回
+                // Unit 时保持旧路径（None → 抛 NoneValueException），避免破坏
+                // `b?(1).v = 9` 这类直接字段访问。
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::NotEq,
+                        left: Box::new(callee_get()),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(0),
+                            crate::ast::Type::Int32,
+                            ValType::I32,
+                        )),
+                    },
+                    crate::ast::Type::Bool,
+                    ValType::I32,
+                );
+                let as_option = opt_fn_callee
+                    && self.optcall_raw_depth == 0
+                    && !matches!(call_ret_ty, crate::ast::Type::Unit | crate::ast::Type::Nothing);
+                let option_out_ty = if as_option {
+                    Some(crate::ast::Type::Option(Box::new(call_ret_ty.clone())))
+                } else {
+                    None
+                };
+                let result_expr = if as_option {
+                    let some = self.wrap_value_in_option(call, call_ret_ty.clone());
+                    let none = self.lower_option_none(call_ret_ty.clone());
+                    let opt_ty = crate::ast::Type::Option(Box::new(call_ret_ty.clone()));
+                    CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(cond),
+                            then_block: crate::chir::CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(some)),
+                            },
+                            else_block: Some(crate::chir::CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(none)),
+                            }),
                         },
-                        crate::ast::Type::Bool,
+                        opt_ty,
                         ValType::I32,
-                    );
+                    )
+                } else if opt_fn_callee {
+                    // 裸值/Unit 位置：None 抛 NoneValueException（置位 __exc_flag，
+                    // 由外层 try 体守卫接住；不在 try 体内时按未捕获异常收尾）。
                     let raise = self.build_raise_exc_block_ex("", "NoneValueException", false, None);
                     let mut else_stmts = vec![crate::chir::CHIRStmt::Expr(raise)];
                     if self.try_body_depth == 0 {
@@ -9497,10 +9535,17 @@ impl<'a> LoweringContext<'a> {
                 } else {
                     call
                 };
-                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                let block = CHIRExprKind::Block(crate::chir::CHIRBlock {
                     stmts: vec![crate::chir::CHIRStmt::Let { local_idx: callee_local, value: callee_chir }],
                     result: Some(Box::new(result_expr)),
-                })
+                });
+                // w92a(NF8 递延)：可选调用返回 Option<R> 时以实际降低结果类型构造
+                // 表达式（顶层类型推断对 Try 被调用者只给 Int64；若沿用会把
+                // Option 盒指针当整数打印/参与运算）。
+                return Ok(match option_out_ty {
+                    Some(t) => CHIRExpr::new(block, t, ValType::I32),
+                    None => CHIRExpr::new(block, ty, wasm_ty),
+                });
             }
 
             // Lambda 表达式求值（w55c：统一装箱）：
@@ -22718,6 +22763,33 @@ impl<'a> LoweringContext<'a> {
             }),
             val_ty, val_wasm,
         )))
+    }
+
+    /// w92a(NF8 递延)：以「裸值」上下文降低字段/字段赋值目标的基础对象。
+    /// 可选函数调用 `f?(args)` 在此位置按 cjc 的直接成员访问语义取调用结果
+    /// （Some → call_indirect 返回值；None → 既有 NoneValueException），不做
+    /// Option 装箱，避免把 Option 盒当作对象指针读写字段。
+    pub(crate) fn lower_field_base_raw_optcall(
+        &mut self,
+        object: &crate::ast::Expr,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let is_optcall = matches!(
+            object,
+            Expr::Invoke { callee, .. }
+                if matches!(callee.as_ref(), Expr::Try(inner)
+                    if matches!(self.expr_static_ast_ty(inner),
+                        Some(Type::Option(t))
+                            if matches!(t.as_ref(), Type::Function { .. })))
+        );
+        if is_optcall {
+            self.optcall_raw_depth += 1;
+        }
+        let r = self.lower_expr(object);
+        if is_optcall {
+            self.optcall_raw_depth = self.optcall_raw_depth.saturating_sub(1);
+        }
+        r
     }
 
     /// w91b(NF1)：`f?(args) ?? default` —— `f` 为 `Option<函数类型>` 时可空调用
