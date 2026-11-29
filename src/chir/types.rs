@@ -102,6 +102,10 @@ pub enum CHIRExprKind {
     RefTest { expr: Box<CHIRExpr>, heap_idx: u32 },
     /// G7：`ref.cast (ref $T)`。`as` 的 GC 路径成功分支，向下转型到目标类。
     RefCast { expr: Box<CHIRExpr>, heap_idx: u32 },
+    /// 阶段 13a（itable O(1) 派发）：读取 `$GObject` 的 itable 首字段
+    /// （wasm field 0，i32 基址）。仅 `--gc` + 接口原型派发路径使用；结果 i32。
+    /// 基址为 0 表示对象未经 itable 登记 → 调用方回落 ref.test 链兜底。
+    ItableBase(Box<CHIRExpr>),
 
     // §10：`Any` 装箱盒的 GC struct 操作（`--gc` 路径）。
     /// `struct.new_default $AnyBox` + `struct.set` 各字段，返回盒 ref。

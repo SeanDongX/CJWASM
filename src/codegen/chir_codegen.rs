@@ -394,6 +394,18 @@ fn dummy_void() -> wasm_encoder::Function {
     f
 }
 
+/// 阶段 13a：单个 (类, 槽) itable thunk 计划。
+#[derive(Debug, Clone)]
+struct ItableThunk {
+    slot: u32,
+    /// 实现方法函数索引；None = 该类未实现该槽（发 unreachable 占位）。
+    impl_idx: Option<u32>,
+    /// ref.cast 目标 heap 类型（实现方法声明类）。
+    cast_heap: u32,
+    /// 槽返回 wasm 类型（仅 impl_idx=Some 时有意义）。
+    ret: ValType,
+}
+
 /// CHIR 代码生成器
 pub struct CHIRCodeGen {
     /// 用户函数名 → WASM 函数索引（已加 IMPORT_COUNT 偏移）
@@ -437,6 +449,14 @@ pub struct CHIRCodeGen {
     current_local_types: std::cell::RefCell<HashMap<u32, ValType>>,
     /// 函数索引 → 参数 WASM 类型列表（用于 call 指令前的参数类型修正）
     func_param_types: HashMap<u32, Vec<ValType>>,
+    /// 阶段 13a（itable O(1) 派发）：类名 → thunk 块基址（写入对象 field 0）。
+    itable_base_by_class: HashMap<String, u32>,
+    /// 阶段 13a：按 (块序, 槽序) 排列的 thunk 计划；函数索引 = itable_thunk_base + 位置。
+    itable_thunks: Vec<ItableThunk>,
+    /// 阶段 13a：槽 → 统一 `call_indirect` 函数类型索引。
+    itable_slot_type_idx: HashMap<u32, u32>,
+    /// 阶段 13a：thunk 函数索引空间起点。
+    itable_thunk_base: u32,
 
     /// w31a：运行时检查模式（`--checked`）。开启后整数算术/数组下标经检查
     /// 版运行时助手（溢出/越界 trap），`_start` 按 main 返回值退出。
@@ -491,6 +511,10 @@ impl CHIRCodeGen {
             func_type_by_sig: std::cell::RefCell::new(HashMap::new()),
             current_local_types: std::cell::RefCell::new(HashMap::new()),
             func_param_types: HashMap::new(),
+            itable_base_by_class: HashMap::new(),
+            itable_thunks: Vec::new(),
+            itable_slot_type_idx: HashMap::new(),
+            itable_thunk_base: 0,
             checked: crate::checked_mode(),
             expr_scratch_depth: std::cell::Cell::new(0),
             gc_types: crate::chir::GcTypeMap::default(),
@@ -1401,6 +1425,22 @@ impl CHIRCodeGen {
             }
         }
 
+        // 阶段 13a：构建 itable thunk 计划（需在用户函数发射前就绪，供 StructNew/init
+        // 写 itable 基址）。thunk 追加在全部既有函数（含 checked_start / gc_str_init）之后。
+        {
+            let has_user_start = program.functions.iter().any(|f| f.name == "_start");
+            let has_main = program.functions.iter().any(|f| f.name == "main");
+            let has_checked_start = self.checked && !has_user_start && has_main;
+            let has_str_init = !self.gc_str_globals.is_empty();
+            let thunk_base = IMPORT_COUNT
+                + user_count
+                + RT_NAMES.len() as u32
+                + extra_gc_rt
+                + has_checked_start as u32
+                + has_str_init as u32;
+            self.build_itable_plan(program, thunk_base);
+        }
+
         let mut types = TypeSection::new();
         let mut imports = ImportSection::new();
         let mut functions = FunctionSection::new();
@@ -1799,6 +1839,63 @@ impl CHIRCodeGen {
             None
         };
 
+        // ── 3c. 阶段 13a：itable thunk 声明（追加在 checked_start/gc_str_init 之后）──
+        // 仅在计划非空（--gc + 原型 + 存在接口方法槽）时引入类型/函数，保证默认与
+        // 非原型 --gc 产物零改动。
+        if !self.itable_thunks.is_empty() {
+            let gobject = ValType::Ref(wasm_encoder::RefType {
+                nullable: true,
+                heap_type: wasm_encoder::HeapType::Concrete(
+                    self.gc_types.object_type_index.unwrap_or(crate::chir::GC_TYPE_BASE),
+                ),
+            });
+            let mut slot_ty: HashMap<u32, u32> = HashMap::new();
+            for th in &self.itable_thunks {
+                if th.impl_idx.is_some() {
+                    let slot = th.slot;
+                    if slot_ty.contains_key(&slot) {
+                        continue;
+                    }
+                    let params = vec![gobject.clone()];
+                    let results = vec![th.ret];
+                    let key = (params.clone(), results.clone());
+                    let existing = self.func_type_by_sig.borrow().get(&key).copied();
+                    let idx = if let Some(ix) = existing {
+                        ix
+                    } else {
+                        let ix = self.type_index(&types);
+                        types.ty().function(params, results);
+                        self.func_type_by_sig.borrow_mut().insert(key, ix);
+                        ix
+                    };
+                    slot_ty.insert(slot, idx);
+                }
+            }
+            let placeholder_ty = {
+                let params = vec![gobject.clone()];
+                let results: Vec<ValType> = vec![];
+                let key = (params.clone(), results.clone());
+                let existing = self.func_type_by_sig.borrow().get(&key).copied();
+                if let Some(ix) = existing {
+                    ix
+                } else {
+                    let ix = self.type_index(&types);
+                    types.ty().function(params, results);
+                    self.func_type_by_sig.borrow_mut().insert(key, ix);
+                    ix
+                }
+            };
+            for th in &self.itable_thunks {
+                let ty = if th.impl_idx.is_some() {
+                    *slot_ty.get(&th.slot).unwrap_or(&placeholder_ty)
+                } else {
+                    placeholder_ty
+                };
+                functions.function(ty);
+            }
+            self.itable_slot_type_idx = slot_ty;
+        }
+
         // ── 4. 内存段 ─────────────────────────────────────────────────
         memories.memory(MemoryType {
             minimum: MEMORY_PAGES_MIN,
@@ -1942,6 +2039,25 @@ impl CHIRCodeGen {
             codes.function(&f);
         }
 
+        // ── 7b. 阶段 13a：itable thunk 函数体（顺序与 3c 声明一致）──────────
+        for th in &self.itable_thunks {
+            let mut f = wasm_encoder::Function::new(vec![]);
+            match th.impl_idx {
+                Some(fi) => {
+                    f.instruction(&Instruction::LocalGet(0));
+                    f.instruction(&Instruction::RefCastNonNull(
+                        wasm_encoder::HeapType::Concrete(th.cast_heap),
+                    ));
+                    f.instruction(&Instruction::Call(fi));
+                }
+                None => {
+                    f.instruction(&Instruction::Unreachable);
+                }
+            }
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+
         // ── 8. 数据段：字符串常量 ─────────────────────────────────────
         let data_section = if !self.string_data.is_empty() {
             let mut data = wasm_encoder::DataSection::new();
@@ -1969,7 +2085,8 @@ impl CHIRCodeGen {
         // total WASM functions = imports + user funcs + RT funcs
         let total_funcs = (IMPORT_COUNT + user_count + RT_NAMES.len() as u32 + extra_gc_rt
             + if checked_start.is_some() { 1 } else { 0 }
-            + if gc_str_init_idx.is_some() { 1 } else { 0 }) as u64;
+            + if gc_str_init_idx.is_some() { 1 } else { 0 }
+            + self.itable_thunks.len() as u32) as u64;
         let table_size = if total_funcs > 0 { total_funcs } else { 1 };
         let mut tables = wasm_encoder::TableSection::new();
         tables.table(wasm_encoder::TableType {
@@ -13935,6 +14052,124 @@ impl CHIRCodeGen {
         Some((layout.type_index, idx + 1))
     }
 
+    /// 阶段 13a（itable O(1) 派发）：在 CHIR 函数表上解析某类（含继承链）对某方法的
+    /// 实现函数索引与 `ref.cast` 目标 heap。仅接受实例方法（params.len()==1，即接收者）。
+    fn itable_resolve_impl(&self, program: &crate::chir::CHIRProgram, class: &str, method: &str) -> Option<(u32, u32)> {
+        let mut cur = Some(class.to_string());
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(c) = cur {
+            if seen.iter().any(|x| x == &c) {
+                break;
+            }
+            seen.push(c.clone());
+            let fname = format!("{}.{}", c, method);
+            if let Some(pos) = program
+                .functions
+                .iter()
+                .position(|f| f.name == fname && f.params.len() == 1)
+            {
+                let fi = IMPORT_COUNT + pos as u32;
+                let heap = self
+                    .gc_types
+                    .type_of(&crate::ast::Type::Struct(c.clone(), vec![]))
+                    .unwrap_or(self.gc_types.object_type_index.unwrap_or(crate::chir::GC_TYPE_BASE));
+                return Some((fi, heap));
+            }
+            cur = self.gc_types.layout(&c).and_then(|l| l.super_type.clone());
+        }
+        None
+    }
+
+    /// 阶段 13a：构建 itable thunk 计划。仅在 `--gc` + 接口原型开启且存在接口方法槽时
+    /// 生效；按 GC 类 type_index 升序分块，每块 `iface_slot_count` 个 thunk。
+    /// 仅「零显式参数」的槽进入 O(1) 派发（其余槽发 unreachable 占位，回落 ref.test）。
+    fn build_itable_plan(&mut self, program: &crate::chir::CHIRProgram, thunk_base: u32) {
+        self.itable_base_by_class.clear();
+        self.itable_thunks.clear();
+        self.itable_thunk_base = thunk_base;
+        let n = self.gc_types.iface_slot_count;
+        if n == 0 || !self.gc || !self.gc_types.proto_iface {
+            return;
+        }
+        let recv = ValType::Ref(wasm_encoder::RefType {
+            nullable: true,
+            heap_type: wasm_encoder::HeapType::Concrete(
+                self.gc_types.object_type_index.unwrap_or(crate::chir::GC_TYPE_BASE),
+            ),
+        });
+        // 类块：GC 布局按 type_index 升序（确定性）。
+        let mut classes: Vec<(u32, String)> = self
+            .gc_types
+            .structs
+            .iter()
+            .map(|(name, l)| (l.type_index, name.clone()))
+            .collect();
+        classes.sort();
+        let gobject = ValType::Ref(wasm_encoder::RefType {
+            nullable: true,
+            heap_type: wasm_encoder::HeapType::Concrete(
+                self.gc_types.object_type_index.unwrap_or(crate::chir::GC_TYPE_BASE),
+            ),
+        });
+        let _ = recv;
+        for (block, (_ti, cname)) in classes.iter().enumerate() {
+            let base = thunk_base + block as u32 * n;
+            self.itable_base_by_class.insert(cname.clone(), base);
+            for slot in 0..n {
+                let si = slot as usize;
+                let (iface, method, arity) = self
+                    .gc_types
+                    .iface_slot_defs
+                    .get(si)
+                    .cloned()
+                    .unwrap_or_default();
+                let ret = self.gc_types.iface_slot_ret.get(si).copied().flatten();
+                let mut chosen: Option<ItableThunk> = None;
+                if !method.is_empty() && arity == 0 {
+                    if let Some(ret) = ret {
+                        if let Some((fi, heap)) = self.itable_resolve_impl(program, cname, &method) {
+                            chosen = Some(ItableThunk {
+                                slot,
+                                impl_idx: Some(fi),
+                                cast_heap: heap,
+                                ret,
+                            });
+                        }
+                    }
+                }
+                let _ = &iface;
+                self.itable_thunks.push(chosen.unwrap_or(ItableThunk {
+                    slot,
+                    impl_idx: None,
+                    cast_heap: 0,
+                    ret: ValType::I32,
+                }));
+            }
+        }
+        let _ = gobject;
+        if std::env::var("CJWASM_ITABLE_DEBUG").is_ok() {
+            eprintln!(
+                "[itable] classes={} slots={} thunks={} base={}",
+                classes.len(),
+                n,
+                self.itable_thunks.len(),
+                thunk_base
+            );
+            for (pos, th) in self.itable_thunks.iter().enumerate() {
+                let cname = classes.get(pos / n as usize).map(|x| x.1.clone()).unwrap_or_default();
+                eprintln!(
+                    "[itable]  thunk pos={} func={} class={} slot={} impl={:?} heap={}",
+                    pos,
+                    thunk_base + pos as u32,
+                    cname,
+                    th.slot,
+                    th.impl_idx,
+                    th.cast_heap
+                );
+            }
+        }
+    }
+
     fn emit_function(&self, func: &CHIRFunction, codes: &mut CodeSection) {
         let param_count = func.params.len() as u32;
         let is_init = Self::extract_init_class_name(&func.name).is_some();
@@ -14005,7 +14240,15 @@ impl CHIRCodeGen {
                 // 见 docs/gc-wasmgc/PLAN.md 偏差说明）。
                 wasm_func.instruction(&Instruction::StructNewDefault(layout.type_index));
                 wasm_func.instruction(&Instruction::LocalSet(this_local));
-                if layout.has_vtable {
+                if let Some(&itable_base) = self.itable_base_by_class.get(&class_name) {
+                    // 阶段 13a：itable 基址写入对象 field 0（O(1) 派发）。
+                    wasm_func.instruction(&Instruction::LocalGet(this_local));
+                    wasm_func.instruction(&Instruction::I32Const(itable_base as i32));
+                    wasm_func.instruction(&Instruction::StructSet {
+                        struct_type_index: layout.type_index,
+                        field_index: 0,
+                    });
+                } else if layout.has_vtable {
                     wasm_func.instruction(&Instruction::LocalGet(this_local));
                     wasm_func.instruction(&Instruction::I32Const(layout.type_index as i32));
                     wasm_func.instruction(&Instruction::StructSet {
@@ -14745,6 +14988,19 @@ impl CHIRCodeGen {
                 }
             }
 
+            CHIRExprKind::ItableBase(inner) => {
+                // 阶段 13a：读 `$GObject` 的 field 0（itable 基址，i32）。
+                self.emit_expr(inner, func);
+                let obj_idx = self
+                    .gc_types
+                    .object_type_index
+                    .unwrap_or(crate::chir::GC_TYPE_BASE);
+                func.instruction(&Instruction::StructGet {
+                    struct_type_index: obj_idx,
+                    field_index: 0,
+                });
+            }
+
             // §10（A1）：Any GC struct 盒。
             CHIRExprKind::AnyBoxNew { tag, family, value, tmp_local } => {
                 use crate::chir::AnyBoxFamily as F;
@@ -15339,7 +15595,13 @@ impl CHIRCodeGen {
                         if matches!(expr.wasm_ty, ValType::Ref(_)) {
                             // 阶段 11a：先压入继承自 `$GObject` 的 itable 槽（默认 0，
                             // 表示未登记 → 虚调用继续走 ref.test 链兜底）。
-                            func.instruction(&Instruction::I32Const(0));
+                            // 阶段 13a：O(1) 派发启用时写入本类 thunk 块基址。
+                            let itable_base = self
+                                .itable_base_by_class
+                                .get(struct_name)
+                                .copied()
+                                .unwrap_or(0);
+                            func.instruction(&Instruction::I32Const(itable_base as i32));
                             for fld in &layout.fields {
                                 if let Some((_, fexpr)) =
                                     fields.iter().find(|(n, _)| n == &fld.name)

@@ -218,6 +218,13 @@ pub struct GcTypeMap {
     pub iface_method_slots: HashMap<String, u32>,
     /// 阶段 12a：全局接口方法槽总数（= `iface_method_slots` 的不同槽位数）。
     pub iface_slot_count: u32,
+    /// 阶段 13a（itable O(1) 派发落地）：按槽索引排列的槽定义
+    /// `(接口名, 方法名, arity)`。为 `None`/空项表示该槽未被任何接口声明。
+    /// 供 codegen 合成 per-(class,slot) thunk 与统一 `call_indirect` 签名。
+    pub iface_slot_defs: Vec<(String, String, usize)>,
+    /// 阶段 13a：按槽索引排列的返回值 wasm 类型（`None` = Unit/未登记，
+    /// 不参与 O(1) 派发，回落 ref.test 链）。
+    pub iface_slot_ret: Vec<Option<ValType>>,
     /// 全部 GC 子类型数量（struct + array + string + any box），用于类型段 rec group 计数。
     pub gc_type_count: u32,
 }
@@ -1668,6 +1675,39 @@ impl GcTypeMap {
             .max()
             .map(|m| m + 1)
             .unwrap_or(0);
+        // 阶段 13a：按槽索引填充槽定义与返回类型（O(1) 派发 thunk 合成所需）。
+        let n = map.iface_slot_count as usize;
+        let mut defs = vec![(String::new(), String::new(), 0usize); n];
+        let mut rets: Vec<Option<ValType>> = vec![None; n];
+        for iface in &program.interfaces {
+            for m in &iface.methods {
+                let key = format!("{}.{}${}", iface.name, m.name, m.params.len());
+                if let Some(&slot) = map.iface_method_slots.get(&key) {
+                    let si = slot as usize;
+                    if si >= n {
+                        continue;
+                    }
+                    defs[si] = (iface.name.clone(), m.name.clone(), m.params.len());
+                    // 阶段 13a：仅标量返回进入 O(1) 派发。引用返回（String/类/接口）
+                    // 的「接口声明类型」与「实现方法返回类型」在 wasm 表示上可能因
+                    // 解析归一化差异而不一致（如 Struct("String") vs Type::String），
+                    // 致 thunk 签名与 call_indirect 立即类型失配；引用返回暂回落
+                    // ref.test 链，待后续阶段统一类型归一化后再放开。
+                    let ret = match &m.return_type {
+                        Some(Type::Unit) | Some(Type::Nothing) | None => None,
+                        Some(t) => match map.gc_wasm_ty(t) {
+                            v @ (ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64) => {
+                                Some(v)
+                            }
+                            _ => None,
+                        },
+                    };
+                    rets[si] = ret;
+                }
+            }
+        }
+        map.iface_slot_defs = defs;
+        map.iface_slot_ret = rets;
         map
     }
 
@@ -1763,6 +1803,8 @@ impl GcTypeMap {
             iface_array_type_index: None,
             iface_method_slots: HashMap::new(),
             iface_slot_count: 0,
+            iface_slot_defs: Vec::new(),
+            iface_slot_ret: Vec::new(),
             gc_type_count: 0,
         };
         if !enabled {

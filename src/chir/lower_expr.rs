@@ -26575,6 +26575,121 @@ impl<'a> LoweringContext<'a> {
                     ret_ty.clone(), ret_wasm,
                 );
             }
+            // 阶段 13a（itable O(1) 派发，proto 门控）：零显式参数、接口静态接收者、
+            // 返回值与槽签名一致时，用「读 field0 基址 → base+slot → call_indirect」
+            // 替换 ref.test 链；base==0（未登记对象）仍回落 ref.test 链兜底。
+            let explicit = call_args.len().saturating_sub(1);
+            if self.gc_types.proto_iface && self.gc_types.iface_slot_count > 0 && explicit == 0 {
+                if let Some(slot) = self.gc_types.iface_method_slot(static_cls, method, explicit) {
+                    let slot_ret = self
+                        .gc_types
+                        .iface_slot_ret
+                        .get(slot as usize)
+                        .copied()
+                        .flatten();
+                    let recv_ok = match recv_wasm {
+                        ValType::Ref(rt) => {
+                            rt.nullable
+                                && matches!(rt.heap_type,
+                                    wasm_encoder::HeapType::Concrete(i)
+                                    if Some(i) == self.gc_types.object_type_index)
+                        }
+                        _ => false,
+                    };
+                    if let Some(sret) = slot_ret {
+                        if recv_ok && sret == ret_wasm {
+                            if std::env::var("CJWASM_ITABLE_DEBUG").is_ok() {
+                                eprintln!("[itable] O(1) dispatch {}.{} slot={}", static_cls, method, slot);
+                            }
+                            let base_tmp =
+                                self.alloc_local_typed("__it_base".into(), ValType::I32);
+                            let base_local = || {
+                                CHIRExpr::new(
+                                    CHIRExprKind::Local(base_tmp),
+                                    crate::ast::Type::Int32,
+                                    ValType::I32,
+                                )
+                            };
+                            let zero = || {
+                                CHIRExpr::new(
+                                    CHIRExprKind::Integer(0),
+                                    crate::ast::Type::Int32,
+                                    ValType::I32,
+                                )
+                            };
+                            let slot_c = CHIRExpr::new(
+                                CHIRExprKind::Integer(slot as i64),
+                                crate::ast::Type::Int32,
+                                ValType::I32,
+                            );
+                            let cond = CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::Eq,
+                                    left: Box::new(base_local()),
+                                    right: Box::new(zero()),
+                                },
+                                crate::ast::Type::Bool,
+                                ValType::I32,
+                            );
+                            let callee = CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::Add,
+                                    left: Box::new(base_local()),
+                                    right: Box::new(slot_c),
+                                },
+                                crate::ast::Type::Int32,
+                                ValType::I32,
+                            );
+                            let it_call = CHIRExpr::new(
+                                CHIRExprKind::CallIndirect {
+                                    type_idx: 0,
+                                    args: vec![recv_local()],
+                                    callee: Box::new(callee),
+                                },
+                                ret_ty.clone(),
+                                ret_wasm,
+                            );
+                            let if_expr = CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(cond),
+                                    then_block: crate::chir::CHIRBlock {
+                                        stmts: vec![],
+                                        result: Some(Box::new(acc.clone())),
+                                    },
+                                    else_block: Some(crate::chir::CHIRBlock {
+                                        stmts: vec![],
+                                        result: Some(Box::new(it_call)),
+                                    }),
+                                },
+                                ret_ty.clone(),
+                                ret_wasm,
+                            );
+                            let stmts = vec![
+                                crate::chir::CHIRStmt::Let {
+                                    local_idx: recv_tmp,
+                                    value: call_args[0].clone(),
+                                },
+                                crate::chir::CHIRStmt::Let {
+                                    local_idx: base_tmp,
+                                    value: CHIRExpr::new(
+                                        CHIRExprKind::ItableBase(Box::new(recv_local())),
+                                        crate::ast::Type::Int32,
+                                        ValType::I32,
+                                    ),
+                                },
+                            ];
+                            return Some(CHIRExpr::new(
+                                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                    stmts,
+                                    result: Some(Box::new(if_expr)),
+                                }),
+                                ret_ty,
+                                ret_wasm,
+                            ));
+                        }
+                    }
+                }
+            }
             let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: recv_tmp, value: call_args[0].clone() }];
             return Some(CHIRExpr::new(
                 CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(acc)) }),
