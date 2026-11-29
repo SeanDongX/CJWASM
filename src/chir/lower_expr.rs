@@ -1539,7 +1539,10 @@ impl<'a> LoweringContext<'a> {
                 ),
                 crate::ast::InterpolatePart::Expr(e) => {
                     let inner = self.lower_expr(e)?;
-                    if matches!(inner.ty, Type::String) {
+                    if Self::is_any_type(&inner.ty) {
+                        // §10（A3 延伸）：Any 盒按 tag 取载荷文本化。
+                        self.lower_any_to_string(inner)
+                    } else if matches!(inner.ty, Type::String) {
                         inner
                     } else if matches!(inner.wasm_ty, ValType::Ref(_)) {
                         // class/Option<类> 等 ref：经 toString/占位转 GC 串
@@ -1616,7 +1619,12 @@ impl<'a> LoweringContext<'a> {
                 CHIRExprKind::RefAsNonNull(Box::new(local_get())),
                 inner_ty.clone(), non_null_ty,
             );
-            let payload_str = self.lower_class_to_str(payload, &payload_name);
+            let payload_str = if matches!(inner_ty, Type::String) {
+                // Option<String>：载荷本身即 GC 串 ref，直接取用。
+                payload
+            } else {
+                self.lower_class_to_str(payload, &payload_name)
+            };
             let some_str = self.gen_str_concat(
                 Self::str_lit_s("Some(", self.str_val_ty()),
                 self.gen_str_concat(payload_str, Self::str_lit_s(")", self.str_val_ty())),
@@ -1681,6 +1689,10 @@ impl<'a> LoweringContext<'a> {
         // G8：String 已是字符串，直接返回（--gc 下为 ref String，println 直接输出）。
         if matches!(inner.ty, crate::ast::Type::String) {
             return inner;
+        }
+        // §10（A3 延伸）：Any 盒按 tag 取载荷文本化（GC 盒 struct.get / 线性 load）。
+        if Self::is_any_type(&inner.ty) {
+            return self.lower_any_to_string(inner);
         }
         // Option<T>（含类型注解解析出的 Struct("Option",[T])）
         if let Some(ity) = crate::chir::gc::option_inner(&inner.ty).cloned() {
@@ -4818,6 +4830,14 @@ impl<'a> LoweringContext<'a> {
                 };
 
                 // ── 内置类型方法处理 ──
+                // §10（A3 延伸）：`x.toString()`（x: Any）—— 按 Any 盒 tag 取载荷
+                // 文本化（GC 盒 struct.get / 线性盒 load），默认与 --gc 共用。
+                if Self::is_any_type(&obj_ty) && method == "toString"
+                    && args.is_empty() && named_args.is_empty()
+                {
+                    let recv = self.lower_expr(object)?;
+                    return Ok(self.lower_any_to_string(recv));
+                }
                 // w54b: String.padStart/padEnd 的 padding 是命名参数，需单列处理
                 if let Some(result) = self.try_lower_builtin_named_method(
                     object, &obj_ty, method, args, named_args,
@@ -7945,7 +7965,10 @@ impl<'a> LoweringContext<'a> {
                         }
                         crate::ast::InterpolatePart::Expr(e) => {
                             let inner = self.lower_expr(e)?;
-                            if matches!(inner.wasm_ty, ValType::Ref(_)) {
+                            if Self::is_any_type(&inner.ty) {
+                                // §10（A3 延伸）：Any 盒按 tag 取载荷文本化。
+                                self.lower_any_to_string(inner)
+                            } else if matches!(inner.wasm_ty, ValType::Ref(_)) {
                                 // --gc：class/Option<类> 为 typed ref，经 toString/占位转字符串
                                 // 后再拼接；默认线性路径不进入此分支（逐字节不变）。
                                 self.lower_to_str(inner)
@@ -18006,6 +18029,299 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
+    /// §10（A3 延伸）：`Any` 值 → String。`--gc` 下 Any 为 GC struct 盒（读盒
+    /// tag/载荷）；默认路径为线性 `[tag@0][payload@4]` 盒。两者都按盒 tag 分派
+    /// 内建值类型，String 载荷直接取用，标量经 `__i64_to_str` 等文本化。
+    fn lower_any_to_string(&mut self, boxed: CHIRExpr) -> CHIRExpr {
+        if self.gc_types.any_box_index().is_some() {
+            self.lower_any_to_string_gc(boxed)
+        } else {
+            self.lower_any_to_string_linear(boxed)
+        }
+    }
+
+    /// 默认路径：线性 Any 盒 `[tag@0][payload@4]` → 线性 String（i32）。
+    fn lower_any_to_string_linear(&mut self, boxed: CHIRExpr) -> CHIRExpr {
+        use crate::ast::Type;
+        let str_ty = self.str_val_ty();
+        let recv = self.alloc_local_typed("__anyts_recv".into(), ValType::I32);
+        let recv_get = || CHIRExpr::new(CHIRExprKind::Local(recv), Type::Int32, ValType::I32);
+        let tag = || CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(recv_get()), offset: 0, align: 2 },
+            Type::Int32, ValType::I32);
+        let payload = |off: u32, align: u32, ty: Type, w: ValType| CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(recv_get()), offset: off, align },
+            ty, w);
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let cond_for = |t: i32| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(tag()), right: Box::new(int(t as i64)) },
+            Type::Bool, ValType::I32);
+        let mut acc = Self::str_lit_s("", str_ty.clone());
+        let mut wrap = |cond: CHIRExpr, then: CHIRExpr, acc: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then)) },
+                else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(acc)) }),
+            },
+            Type::String, str_ty.clone());
+        // String(16)：载荷即线性串指针。
+        acc = wrap(cond_for(16), payload(4, 2, Type::String, ValType::I32), acc);
+        if let Some(bi) = self.func_indices.get("__bool_to_str").copied() {
+            acc = wrap(cond_for(14), self.scalar_str_call(bi, payload(4, 2, Type::Bool, ValType::I32)), acc);
+        }
+        if let Some(ri) = self.func_indices.get("__rune_to_str").copied() {
+            acc = wrap(cond_for(15), self.scalar_str_call(ri, payload(4, 2, Type::Rune, ValType::I32)), acc);
+        }
+        if let Some(fi) = self.func_indices.get("__f64_to_str").copied() {
+            acc = wrap(cond_for(13), self.scalar_str_call(fi, payload(4, 3, Type::Float64, ValType::F64)), acc);
+            for t in [12i32, 11] {
+                let a32 = payload(4, 2, Type::Float32, ValType::F32);
+                let a64 = CHIRExpr::new(CHIRExprKind::Cast { expr: Box::new(a32), from_ty: ValType::F32, to_ty: ValType::F64 }, Type::Float64, ValType::F64);
+                acc = wrap(cond_for(t), self.scalar_str_call(fi, a64), acc);
+            }
+        }
+        if let Some(ii) = self.func_indices.get("__i64_to_str").copied() {
+            for t in [4i32, 5, 9, 10] {
+                acc = wrap(cond_for(t), self.scalar_str_call(ii, payload(4, 3, Type::Int64, ValType::I64)), acc);
+            }
+            for t in [1i32, 2, 3, 6, 7, 8] {
+                let a32 = payload(4, 2, Type::Int32, ValType::I32);
+                let a64 = CHIRExpr::new(CHIRExprKind::Cast { expr: Box::new(a32), from_ty: ValType::I32, to_ty: ValType::I64 }, Type::Int64, ValType::I64);
+                acc = wrap(cond_for(t), self.scalar_str_call(ii, a64), acc);
+            }
+        }
+        let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: recv, value: boxed }];
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(acc)) }),
+            Type::String, str_ty)
+    }
+
+    /// §10（A3 延伸）：`--gc` GC Any 盒 → String（GC array i8）。
+    fn lower_any_to_string_gc(&mut self, boxed: CHIRExpr) -> CHIRExpr {
+        use crate::ast::Type;
+        use crate::chir::AnyBoxFamily;
+        use wasm_encoder::{HeapType, RefType};
+        let str_ty = self.str_val_ty();
+        let any_ty = Type::Struct("Any".to_string(), vec![]);
+        let box_wasm = boxed.wasm_ty;
+        let tmp = self.alloc_local_typed("__anyts_gc".into(), box_wasm);
+        let box_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), any_ty.clone(), box_wasm);
+        let tag = || CHIRExpr::new(CHIRExprKind::AnyBoxTag(Box::new(box_get())), Type::Int32, ValType::I32);
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let cond_for = |t: i32| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(tag()), right: Box::new(int(t as i64)) },
+            Type::Bool, ValType::I32);
+        let bget = |family: AnyBoxFamily, cast: Option<(u32, bool)>, ty: Type, w: ValType| CHIRExpr::new(
+            CHIRExprKind::AnyBoxGet { box_ref: Box::new(box_get()), family, cast },
+            ty, w);
+        let mut acc = Self::str_lit_s("", str_ty.clone());
+        let mut wrap = |cond: CHIRExpr, then: CHIRExpr, acc: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then)) },
+                else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(acc)) }),
+            },
+            Type::String, str_ty.clone());
+        // String(16)：GC 下载荷为 GC 串 ref；否则为线性串 i32。
+        if self.gc_types.gc_string() {
+            if let Some(sidx) = self.gc_types.string_type_index {
+                let nonnull = ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(sidx) });
+                acc = wrap(cond_for(16), bget(AnyBoxFamily::Ref, Some((sidx, false)), Type::String, nonnull), acc);
+            }
+        } else {
+            acc = wrap(cond_for(16), bget(AnyBoxFamily::I32, None, Type::String, ValType::I32), acc);
+        }
+        if let Some(bi) = self.func_indices.get("__bool_to_str").copied() {
+            acc = wrap(cond_for(14), self.scalar_str_call(bi, bget(AnyBoxFamily::I32, None, Type::Bool, ValType::I32)), acc);
+        }
+        if let Some(ri) = self.func_indices.get("__rune_to_str").copied() {
+            acc = wrap(cond_for(15), self.scalar_str_call(ri, bget(AnyBoxFamily::I32, None, Type::Rune, ValType::I32)), acc);
+        }
+        if let Some(fi) = self.func_indices.get("__f64_to_str").copied() {
+            acc = wrap(cond_for(13), self.scalar_str_call(fi, bget(AnyBoxFamily::F64, None, Type::Float64, ValType::F64)), acc);
+            for t in [12i32, 11] {
+                let a32 = bget(AnyBoxFamily::F32, None, Type::Float32, ValType::F32);
+                let a64 = CHIRExpr::new(CHIRExprKind::Cast { expr: Box::new(a32), from_ty: ValType::F32, to_ty: ValType::F64 }, Type::Float64, ValType::F64);
+                acc = wrap(cond_for(t), self.scalar_str_call(fi, a64), acc);
+            }
+        }
+        if let Some(ii) = self.func_indices.get("__i64_to_str").copied() {
+            for t in [4i32, 5, 9, 10] {
+                acc = wrap(cond_for(t), self.scalar_str_call(ii, bget(AnyBoxFamily::I64, None, Type::Int64, ValType::I64)), acc);
+            }
+            for t in [1i32, 2, 3, 6, 7, 8] {
+                let a32 = bget(AnyBoxFamily::I32, None, Type::Int32, ValType::I32);
+                let a64 = CHIRExpr::new(CHIRExprKind::Cast { expr: Box::new(a32), from_ty: ValType::I32, to_ty: ValType::I64 }, Type::Int64, ValType::I64);
+                acc = wrap(cond_for(t), self.scalar_str_call(ii, a64), acc);
+            }
+        }
+        let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: boxed }];
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(acc)) }),
+            Type::String, str_ty)
+    }
+
+    /// §10（A3 延伸）：`--gc` 下 `Any as T`。内建类型读 GC 盒 tag + 载荷生成
+    /// Option<T>（标量为线性盒，String 为可空 GC 串 ref）；类目标用 ref.test /
+    /// ref.cast 生成可空 typed ref（线性类则取 i32 载荷读 RTTI 判定）。
+    fn lower_any_as_cast_gc(
+        &mut self,
+        target: &crate::ast::Type,
+        boxed: CHIRExpr,
+    ) -> Option<CHIRExpr> {
+        use crate::ast::Type;
+        use crate::chir::{AnyBoxFamily, CHIRAnyTest};
+        use wasm_encoder::{HeapType, RefType};
+        let any_ty = Type::Struct("Any".to_string(), vec![]);
+        let bool_ty = Type::Bool;
+        let box_wasm = boxed.wasm_ty;
+        let tmp = self.alloc_local_typed("__anyas_gc".into(), box_wasm);
+        let box_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), any_ty.clone(), box_wasm);
+        let box_tag = || CHIRExpr::new(CHIRExprKind::AnyBoxTag(Box::new(box_get())), Type::Int32, ValType::I32);
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let eq = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(a), right: Box::new(b) },
+            bool_ty.clone(), ValType::I32);
+        let bget = |family: AnyBoxFamily, cast: Option<(u32, bool)>, ty: Type, w: ValType| CHIRExpr::new(
+            CHIRExprKind::AnyBoxGet { box_ref: Box::new(box_get()), family, cast },
+            ty, w);
+        // 内建类型：盒 tag 相等 → Some(载荷)，否则 None。
+        if let Some(tag) = Self::any_builtin_tag(target) {
+            // String 目标且 GC String 生效：Option<String> = 可空 GC 串 ref。
+            if tag == 16 && self.gc_types.gc_string() {
+                let sidx = self.gc_types.string_type_index?;
+                let cond = eq(box_tag(), int(16));
+                let nonnull = ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(sidx) });
+                let null_ty = ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(sidx) });
+                let then_v = bget(AnyBoxFamily::Ref, Some((sidx, false)), target.clone(), nonnull);
+                let else_v = CHIRExpr::new(CHIRExprKind::RefNull(sidx), target.clone(), null_ty);
+                let if_e = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then_v)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(else_v)) }),
+                    },
+                    Type::Option(Box::new(target.clone())), null_ty);
+                let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: boxed }];
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(if_e)) }),
+                    Type::Option(Box::new(target.clone())), null_ty));
+            }
+            // 标量 / 线性 String：Option<T> 仍为线性盒 [tag=cond][payload]。
+            let family = match tag {
+                4 | 5 | 9 | 10 => AnyBoxFamily::I64,
+                11 | 12 => AnyBoxFamily::F32,
+                13 => AnyBoxFamily::F64,
+                _ => AnyBoxFamily::I32,
+            };
+            let (payload_ty, payload_wasm, align) = match family {
+                AnyBoxFamily::I64 => (Type::Int64, ValType::I64, 3u32),
+                AnyBoxFamily::F32 => (Type::Float32, ValType::F32, 2u32),
+                AnyBoxFamily::F64 => (Type::Float64, ValType::F64, 3u32),
+                _ => (target.clone(), ValType::I32, 2u32),
+            };
+            let cond = eq(box_tag(), int(tag as i64));
+            let payload = bget(family, None, payload_ty, payload_wasm);
+            return Some(self.build_linear_any_option(tmp, boxed, cond, payload, align, target));
+        }
+        // 类目标：复用 gc_any_test_for_type 给出的判别方式。
+        let (test, _) = self.gc_any_test_for_type(target)?;
+        match test {
+            CHIRAnyTest::GcClass { heap_idx } => {
+                let anyref = bget(
+                    AnyBoxFamily::Ref, None, any_ty.clone(), AnyBoxFamily::Ref.wasm_ty());
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::RefTest { expr: Box::new(anyref), heap_idx },
+                    bool_ty, ValType::I32);
+                let nonnull = ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(heap_idx) });
+                let null_ty = ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(heap_idx) });
+                let then_v = bget(AnyBoxFamily::Ref, Some((heap_idx, false)), target.clone(), nonnull);
+                let else_v = CHIRExpr::new(CHIRExprKind::RefNull(heap_idx), target.clone(), null_ty);
+                let if_e = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then_v)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(else_v)) }),
+                    },
+                    Type::Option(Box::new(target.clone())), null_ty);
+                let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: boxed }];
+                Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(if_e)) }),
+                    Type::Option(Box::new(target.clone())), null_ty))
+            }
+            CHIRAnyTest::GcLinearClass { accepted_ids } => {
+                let payload = bget(AnyBoxFamily::I32, None, Type::Int32, ValType::I32);
+                let rtti = || CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(payload.clone()), offset: 0, align: 2 },
+                    Type::Int32, ValType::I32);
+                let or = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalOr, left: Box::new(a), right: Box::new(b) },
+                    bool_ty.clone(), ValType::I32);
+                let mut ids: Option<CHIRExpr> = None;
+                for id in &accepted_ids {
+                    let c = eq(rtti(), int(*id as i64));
+                    ids = Some(match ids {
+                        None => c,
+                        Some(prev) => or(prev, c),
+                    });
+                }
+                let ids = ids.unwrap_or_else(|| int(0));
+                let tag_ok = eq(box_tag(), int(crate::chir::ANY_TAG_OBJECT as i64));
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalAnd, left: Box::new(tag_ok), right: Box::new(ids) },
+                    bool_ty, ValType::I32);
+                Some(self.build_linear_any_option(tmp, boxed, cond, payload, 2u32, target))
+            }
+            _ => None,
+        }
+    }
+
+    /// §10：把 `cond` + `payload` 装进线性 Option 盒 `[tag=cond][payload@4]`。
+    /// `recv_local` 先绑定 `boxed`（Any 盒），供 cond/payload 复用。
+    fn build_linear_any_option(
+        &mut self,
+        recv_local: u32,
+        boxed: CHIRExpr,
+        cond: CHIRExpr,
+        payload: CHIRExpr,
+        align: u32,
+        target: &crate::ast::Type,
+    ) -> CHIRExpr {
+        use crate::ast::Type;
+        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        // Option 盒 `[tag:i32 @0][payload @4]`：载荷 8 字节时总大小 12，否则 8。
+        let payload_bytes: i32 = match payload.wasm_ty {
+            ValType::I64 | ValType::F64 => 12,
+            _ => 8,
+        };
+        let opt = self.alloc_local_typed("__anyas_opt".into(), ValType::I32);
+        let opt_get = || CHIRExpr::new(CHIRExprKind::Local(opt), Type::Int32, ValType::I32);
+        let alloc = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: alloc_idx,
+                args: vec![CHIRExpr::new(CHIRExprKind::Integer(payload_bytes as i64), Type::Int32, ValType::I32)],
+            },
+            Type::Int32, ValType::I32,
+        );
+        let store_tag = CHIRExpr::new(
+            CHIRExprKind::Store { ptr: Box::new(opt_get()), value: Box::new(cond), offset: 0, align: 2 },
+            Type::Unit, ValType::I32,
+        );
+        let store_val = CHIRExpr::new(
+            CHIRExprKind::Store { ptr: Box::new(opt_get()), value: Box::new(payload), offset: 4, align },
+            Type::Unit, ValType::I32,
+        );
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: recv_local, value: boxed },
+            crate::chir::CHIRStmt::Let { local_idx: opt, value: alloc },
+            crate::chir::CHIRStmt::Expr(store_tag),
+            crate::chir::CHIRStmt::Expr(store_val),
+        ];
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(opt_get())) }),
+            Type::Option(Box::new(target.clone())), ValType::I32)
+    }
+
     /// w67b（D16/p04）：`Any as ToString`。ToString 对全部内建值类型恒成立，
     /// 结果 Option<ToString> 的载荷存放该值的字符串形式（供 `s.toString()` 直接取用）。
     /// 类实例（ANY_TAG_OBJECT）本助手不处理（返回 None，交回通用路径）。
@@ -18101,6 +18417,13 @@ impl<'a> LoweringContext<'a> {
         // w68b（项 1）：`Any as 内建类型` —— cjc 返回 Option<T>（类型判别失败 → None）。
         // Any 盒布局 `[tag: i32 @0][payload @4]`；按盒 tag 判定动态类型后解包载荷。
         if Self::is_any_type(&inner_chir.ty) {
+            // §10（A3 延伸）：--gc 下 Any 为 GC struct 盒，用 struct.get tag/载荷
+            // 解包（避免把盒 ref 强转 i32 触发线性安全网回退）。
+            if self.gc_types.any_box_index().is_some() {
+                if let Some(e) = self.lower_any_as_cast_gc(target, inner_chir.clone()) {
+                    return Some(e);
+                }
+            }
             if let Some(tag) = Self::any_builtin_tag(target) {
                 if let Some(e) = self.lower_any_as_builtin_cast(tag, target, inner_chir.clone()) {
                     return Some(e);

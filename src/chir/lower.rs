@@ -454,7 +454,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 return Err(e);
             }
         };
-        if gc_types.structs.is_empty() && gc_types.any_box_index().is_none() {
+        if gc_types.structs.is_empty() && gc_types.any_box_index().is_none()
+            && !gc_types.gc_string()
+        {
             return Ok(chir);
         }
         let mut bad: std::collections::HashSet<String> = std::collections::HashSet::new();
