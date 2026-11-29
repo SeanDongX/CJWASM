@@ -163,6 +163,9 @@ const RT_ARRAYLIST_NEW: &str = "__arraylist_new";
 const RT_ARRAYLIST_APPEND: &str = "__arraylist_append";
 const RT_ARRAYLIST_GET: &str = "__arraylist_get";
 const RT_ARRAYLIST_SET: &str = "__arraylist_set";
+// w86a（项 2）：checked 模式下带越界检查的 ArrayList 下标读/写。
+const RT_ARRAYLIST_GET_CHK: &str = "__arraylist_get_chk";
+const RT_ARRAYLIST_SET_CHK: &str = "__arraylist_set_chk";
 const RT_ARRAYLIST_REMOVE: &str = "__arraylist_remove";
 const RT_ARRAYLIST_SIZE: &str = "__arraylist_size";
 const RT_HASHMAP_NEW: &str = "__hashmap_new";
@@ -306,6 +309,8 @@ const RT_NAMES: &[&str] = &[
     RT_STR_WYHASH,
     // w85b（D10）：std.math.atan2 四象限反正切（追加于末尾；lower.rs 镜像须同步）
     RT_MATH_ATAN2,
+    // w86a（项 2）：checked 模式 ArrayList 越界检查读/写（追加于末尾；lower.rs 镜像须同步）
+    RT_ARRAYLIST_GET_CHK, RT_ARRAYLIST_SET_CHK,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -872,6 +877,9 @@ impl CHIRCodeGen {
             "OverflowException", "IndexOutOfBoundsException", "ArithmeticException",
             "NegativeArraySizeException", "ConcurrentModificationException", "Exception",
             "The length of the array is ", ", but the index is ", ".",
+            // w86a（项 2）：ArrayList 越界异常动态消息片段（对齐 cjc 1.0.5）。
+            "index: ", ", size: ",
+            " cannot be less than 0 or greater than the arraylist size: ",
             // w62c：std.convert parse 的 IllegalArgumentException 类型名与各消息
             "IllegalArgumentException",
             "The string is empty.", "The value part is empty.",
@@ -1106,6 +1114,9 @@ impl CHIRCodeGen {
             (RT_STR_WYHASH, vec![ValType::I32]),
             // w85b（D10）：std.math.atan2(y, x)
             (RT_MATH_ATAN2, vec![ValType::F64, ValType::F64]),
+            // w86a（项 2）：checked 模式 ArrayList 越界检查读/写
+            (RT_ARRAYLIST_GET_CHK, vec![ValType::I32, ValType::I64]),
+            (RT_ARRAYLIST_SET_CHK, vec![ValType::I32, ValType::I64, ValType::I64]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -1842,6 +1853,12 @@ impl CHIRCodeGen {
         types.ty().function(vec![ValType::F64, ValType::F64], vec![ValType::F64]);
         functions.function(ty_atan2);
         rt_type_indices.push(ty_atan2);
+        // w86a（项 2）: __arraylist_get_chk: (i32,i64)→i64；
+        // __arraylist_set_chk: (i32,i64,i64)→()（复用既有类型索引）
+        functions.function(ty_i32i64_i64);
+        rt_type_indices.push(ty_i32i64_i64);
+        functions.function(ty_i32i64i64_void);
+        rt_type_indices.push(ty_i32i64i64_void);
         rt_type_indices
     }
 
@@ -2059,6 +2076,9 @@ impl CHIRCodeGen {
         codes.function(&Self::build_rt_str_wyhash());
         // w85b（D10）：std.math.atan2 四象限反正切（顺序须与 RT_NAMES 一致）
         codes.function(&Self::build_rt_math_atan2());
+        // w86a（项 2）：checked 模式 ArrayList 越界检查读/写（顺序须与 RT_NAMES 一致）
+        codes.function(&self.build_rt_arraylist_get_chk());
+        codes.function(&self.build_rt_arraylist_set_chk());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -7751,6 +7771,143 @@ impl CHIRCodeGen {
         f
     }
 
+    /// w86a（项 2）：`__arraylist_get_chk(arr: i32, idx: i64) -> i64`。
+    /// checked 模式下 ArrayList 下标读。越界（idx < 0 或 idx >= size）抛可捕获
+    /// IndexOutOfBoundsException，消息逐字节对齐 cjc 1.0.5：`index: {idx}, size: {size}`。
+    /// 未越界时按 8 字节槽读取原始 i64（浮点元素由 lowering 侧按位重解释）。
+    fn build_rt_arraylist_get_chk(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
+        let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
+        let prefix = self.string_addresses.get("index: ").copied().unwrap_or(0) as i32;
+        let mid = self.string_addresses.get(", size: ").copied().unwrap_or(0) as i32;
+        // locals: 2=exc i32, 3=size i64, 4=msg i32
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32), (1, ValType::I64), (1, ValType::I32),
+        ]);
+        // size = (load(arr+0) & 0x7fffffff) as u32 → i64
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&LocalSet(3));
+        // bad = idx < 0 || idx >= size
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Const(0));
+        f.instruction(&I64LtS);
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I64GeS);
+        f.instruction(&I32Or);
+        f.instruction(&If(BlockType::Empty));
+        {
+            // msg = "index: " + str(idx) + ", size: " + str(size)
+            f.instruction(&I32Const(prefix));
+            f.instruction(&LocalSet(4));
+            f.instruction(&LocalGet(4));
+            f.instruction(&LocalGet(1));
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(4));
+            f.instruction(&LocalGet(4));
+            f.instruction(&I32Const(mid));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(4));
+            f.instruction(&LocalGet(4));
+            f.instruction(&LocalGet(3));
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(4));
+            self.emit_raise_exc_msg_local(&mut f, 2, 4, "IndexOutOfBoundsException", Some(ValType::I64));
+        }
+        f.instruction(&End);
+        // data[idx]（8 字节槽）
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32WrapI64);
+        f.instruction(&I32Const(8));
+        f.instruction(&I32Mul);
+        f.instruction(&I32Add);
+        f.instruction(&I64Load(mem(0, 3)));
+        f.instruction(&End);
+        f
+    }
+
+    /// w86a（项 2）：`__arraylist_set_chk(arr: i32, idx: i64, val: i64)`。
+    /// checked 模式下 ArrayList 下标写；越界同 `__arraylist_get_chk` 抛可捕获异常。
+    fn build_rt_arraylist_set_chk(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
+        let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
+        let prefix = self.string_addresses.get("index: ").copied().unwrap_or(0) as i32;
+        // cjc 1.0.5 的 ArrayList 写越界消息与读不同：
+        // `index: {idx} cannot be less than 0 or greater than the arraylist size: {size}.`
+        let mid = self
+            .string_addresses
+            .get(" cannot be less than 0 or greater than the arraylist size: ")
+            .copied()
+            .unwrap_or(0) as i32;
+        let dot = self.string_addresses.get(".").copied().unwrap_or(0) as i32;
+        // params: 0=arr, 1=idx i64, 2=val i64; locals: 3=exc i32, 4=size i64, 5=msg i32
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32), (1, ValType::I64), (1, ValType::I32),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Const(0));
+        f.instruction(&I64LtS);
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64GeS);
+        f.instruction(&I32Or);
+        f.instruction(&If(BlockType::Empty));
+        {
+            f.instruction(&I32Const(prefix));
+            f.instruction(&LocalSet(5));
+            f.instruction(&LocalGet(5));
+            f.instruction(&LocalGet(1));
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(5));
+            f.instruction(&LocalGet(5));
+            f.instruction(&I32Const(mid));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(5));
+            f.instruction(&LocalGet(5));
+            f.instruction(&LocalGet(4));
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(5));
+            f.instruction(&LocalGet(5));
+            f.instruction(&I32Const(dot));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(5));
+            self.emit_raise_exc_msg_local(&mut f, 3, 5, "IndexOutOfBoundsException", None);
+        }
+        f.instruction(&End);
+        // data[idx] = val
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32WrapI64);
+        f.instruction(&I32Const(8));
+        f.instruction(&I32Mul);
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I64Store(mem(0, 3)));
+        f.instruction(&End);
+        f
+    }
+
     fn emit_arraylist_set(&self) -> wasm_encoder::Function {
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let mut f = wasm_encoder::Function::new(vec![]);
@@ -10543,6 +10700,28 @@ impl CHIRCodeGen {
                         func.instruction(if is_div { &Instruction::I64DivU } else { &Instruction::I64RemU });
                     } else {
                         func.instruction(if is_div { &Instruction::I32DivU } else { &Instruction::I32RemU });
+                    }
+                } else if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq)
+                    && (Self::is_unsigned_int_ty(&left.ty) || Self::is_unsigned_int_ty(&right.ty))
+                    && matches!(operand_ty, ValType::I32 | ValType::I64)
+                {
+                    // w86a：无符号整数有序比较必须用 lt_u/le_u/gt_u/ge_u。此前统一发
+                    // *_s，最高位置位时（如 UInt64.Max > 5）按有符号数比较得反值。
+                    // 仅当任一操作数为无符号整数时启用；结果仍为 I32 布尔。
+                    if operand_ty == ValType::I64 {
+                        func.instruction(match op {
+                            BinOp::Lt => &Instruction::I64LtU,
+                            BinOp::LtEq => &Instruction::I64LeU,
+                            BinOp::Gt => &Instruction::I64GtU,
+                            _ => &Instruction::I64GeU,
+                        });
+                    } else {
+                        func.instruction(match op {
+                            BinOp::Lt => &Instruction::I32LtU,
+                            BinOp::LtEq => &Instruction::I32LeU,
+                            BinOp::Gt => &Instruction::I32GtU,
+                            _ => &Instruction::I32GeU,
+                        });
                     }
                 } else {
                     self.emit_binary_op(op, operand_ty, func);

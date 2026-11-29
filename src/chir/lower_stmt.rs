@@ -168,6 +168,14 @@ impl<'a> LoweringContext<'a> {
 
             // 赋值语句
             Stmt::Assign { target, value } => {
+                // w86a（项 3）：`(a, b, ...) = rhs` 元组解构赋值降低（默认路径）。
+                // 此前 default 路径未处理 AssignTarget::Tuple，lower_assign_target
+                // 出错后整个函数被静默降为空函数体（等价丢弃）。这里把 GC 分支的
+                // 等价实现落到默认路径：先把源元组指针存临时局部，再逐元素
+                // TupleGet 读出写入各目标（交换 `(a,b)=(b,a)` 亦正确）。
+                if let AssignTarget::Tuple(targets) = target {
+                    return self.lower_tuple_assign(targets, value);
+                }
                 // w58b：对「被局部函数引用捕获」的可变变量赋值 → 写入其堆 cell。
                 if let AssignTarget::Var(name) = target {
                     if self.boxed_vars.contains(name.as_str()) {
@@ -1337,7 +1345,16 @@ impl<'a> LoweringContext<'a> {
                     | wasm_encoder::ValType::F64) {
                     return Ok(None);
                 }
-                let Some(set_idx) = self.rt_func_idx("__arraylist_set") else {
+                // w86a（项 2）：checked 模式改用带越界检查的写助手（越界抛
+                // 可捕获 IndexOutOfBoundsException）；unchecked 保持裸写行为。
+                // 若 checked 助手未注册（如单测构造的上下文）则退回裸写助手。
+                let set_idx = if self.checked {
+                    self.rt_func_idx("__arraylist_set_chk")
+                        .or_else(|| self.rt_func_idx("__arraylist_set"))
+                } else {
+                    self.rt_func_idx("__arraylist_set")
+                };
+                let Some(set_idx) = set_idx else {
                     return Ok(None);
                 };
                 let obj = self.lower_expr(&base_expr)?;
@@ -1420,6 +1437,78 @@ impl<'a> LoweringContext<'a> {
             crate::chir::CHIRExprKind::Call { func_idx: put_idx, args: vec![obj, key, val] },
             crate::ast::Type::Unit, wasm_encoder::ValType::I32,
         ))))
+    }
+
+    /// w86a（项 3）：元组解构赋值 `(a, b, ...) = rhs` 的默认路径降低。
+    /// 先把源元组存到临时指针局部，再逐元素 `TupleGet` 读出写入各目标；
+    /// 嵌套元组递归处理。`(a,b)=(b,a)` 因 RHS 先整体物化而语义正确。
+    fn lower_tuple_assign(
+        &mut self,
+        targets: &[AssignTarget],
+        value: &crate::ast::Expr,
+    ) -> Result<CHIRStmt, String> {
+        let src = self.lower_expr(value)?;
+        let tuple_ty = self
+            .type_ctx
+            .infer_expr(value)
+            .unwrap_or_else(|_| src.ty.clone());
+        let mut stmts = Vec::new();
+        self.lower_tuple_assign_into(targets, &tuple_ty, src, &mut stmts)?;
+        Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: None }),
+            crate::ast::Type::Unit,
+            wasm_encoder::ValType::I32,
+        )))
+    }
+
+    /// w86a（项 3）：逐元素展开元组解构（`lower_tuple_assign` 的递归辅助）。
+    fn lower_tuple_assign_into(
+        &mut self,
+        targets: &[AssignTarget],
+        tuple_ty: &crate::ast::Type,
+        src: crate::chir::CHIRExpr,
+        out: &mut Vec<CHIRStmt>,
+    ) -> Result<(), String> {
+        let elem_types: Vec<crate::ast::Type> = match tuple_ty {
+            crate::ast::Type::Tuple(ts) => ts.clone(),
+            _ => Vec::new(),
+        };
+        let ptr_local =
+            self.alloc_local_typed("__tuple_assign_ptr".into(), wasm_encoder::ValType::I32);
+        let src = self.insert_cast_if_needed(src, wasm_encoder::ValType::I32);
+        out.push(CHIRStmt::Let { local_idx: ptr_local, value: src });
+        let ptr_get = || crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Local(ptr_local),
+            crate::ast::Type::Tuple(elem_types.clone()),
+            wasm_encoder::ValType::I32,
+        );
+        for (i, t) in targets.iter().enumerate() {
+            let elem_ty = elem_types.get(i).cloned().unwrap_or(crate::ast::Type::Int64);
+            let elem_wasm = match &elem_ty {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => {
+                    wasm_encoder::ValType::I32
+                }
+                ty => ty.to_wasm(),
+            };
+            let elem_expr = crate::chir::CHIRExpr::new(
+                crate::chir::CHIRExprKind::TupleGet {
+                    tuple: Box::new(ptr_get()),
+                    index: i,
+                },
+                elem_ty.clone(),
+                elem_wasm,
+            );
+            match t {
+                AssignTarget::Tuple(inner) => {
+                    self.lower_tuple_assign_into(inner, &elem_ty, elem_expr, out)?;
+                }
+                _ => {
+                    let lv = self.lower_assign_target(t)?;
+                    out.push(CHIRStmt::Assign { target: lv, value: elem_expr });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// w66b：`obj.prop = v`（mut prop）→ 调用解析期脱糖的 setter `Cls.__set_prop`。
@@ -3517,5 +3606,39 @@ mod tests {
         let cond_dbg = format!("{:?}", cond);
         assert!(cond_dbg.contains("__exc_flag"), "守卫条件应读取 __exc_flag");
         assert!(matches!(then_block.stmts.first(), Some(CHIRStmt::Break)));
+    }
+
+    #[test]
+    fn test_lower_tuple_assign_swap() {
+        // w86a（项 3）：`(a, b) = (b, a)` 默认路径应降为 Block：先存源元组指针，
+        // 再对每个目标发 TupleGet + Assign（此前整个函数降为空占位）。
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.add_local("a".into(), Type::Int64);
+        type_ctx.add_local("b".into(), Type::Int64);
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        ctx.alloc_local_typed("a".into(), wasm_encoder::ValType::I64);
+        ctx.alloc_local_typed("b".into(), wasm_encoder::ValType::I64);
+
+        let stmt = Stmt::Assign {
+            target: AssignTarget::Tuple(vec![
+                AssignTarget::Var("a".into()),
+                AssignTarget::Var("b".into()),
+            ]),
+            value: Expr::Tuple(vec![
+                Expr::Var("b".into()),
+                Expr::Var("a".into()),
+            ]),
+        };
+        let chir = ctx.lower_stmt(&stmt).unwrap();
+        let CHIRStmt::Expr(e) = chir else { panic!("期望 Expr(Block)，实际 {:?}", chir) };
+        let crate::chir::CHIRExprKind::Block(b) = &e.kind else {
+            panic!("期望 Block，实际 {:?}", e.kind)
+        };
+        let assigns = b.stmts.iter().filter(|s| matches!(s, CHIRStmt::Assign { .. })).count();
+        assert_eq!(assigns, 2, "两个目标各应有一次 Assign");
+        let dbg = format!("{:?}", b);
+        assert!(dbg.contains("TupleGet"), "应逐元素 TupleGet 读出源元组: {}", dbg);
     }
 }

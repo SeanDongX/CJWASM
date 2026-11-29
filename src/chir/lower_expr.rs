@@ -8423,6 +8423,93 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// w86a（项 4）：HashMap<Hashable struct, V> 下标读 `m[k]`，带 contains 守卫；
+    /// 缺失键抛可捕获 NoneValueException（消息 "Value does not exist!\n"，
+    /// 对齐 cjc 1.0.5）。present 时按值类型解码原始 i64 槽。
+    pub(crate) fn lower_hashmap_struct_index_get(
+        &mut self,
+        array: &Expr,
+        index: &Expr,
+        k_ty: &Type,
+        val_ty: &Type,
+    ) -> Result<Option<CHIRExpr>, String> {
+        let Some((_hash_idx, eq_idx)) = self.user_key_hash_eq(k_ty) else {
+            return Ok(None);
+        };
+        let Some(&get_idx) = self.func_indices.get("__hashmap_get_struct") else {
+            return Ok(None);
+        };
+        let Some(&con_idx) = self.func_indices.get("__hashmap_contains_struct") else {
+            return Ok(None);
+        };
+        let val_wasm = match val_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        if !matches!(val_wasm, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64) {
+            return Ok(None);
+        }
+        let obj = self.lower_expr(array)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let keyv = self.lower_expr(index)?;
+        let keyv = self.insert_cast_if_needed(keyv, ValType::I32);
+        let obj_l = self.alloc_local_typed("__hsi_obj".into(), ValType::I32);
+        let key_l = self.alloc_local_typed("__hsi_key".into(), ValType::I32);
+        let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+        let key_i32 = || CHIRExpr::new(CHIRExprKind::Local(key_l), Type::Int32, ValType::I32);
+        let key_i64 = || CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(key_i32()),
+                from_ty: ValType::I32, to_ty: ValType::I64,
+            },
+            Type::Int64, ValType::I64,
+        );
+        let eq_arg = || CHIRExpr::new(CHIRExprKind::Integer(eq_idx as i64), Type::Int32, ValType::I32);
+        let present = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: con_idx, args: vec![obj_get(), key_i64(), eq_arg()] },
+            Type::Bool, ValType::I32,
+        );
+        let raw = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: get_idx, args: vec![obj_get(), key_i64(), eq_arg()] },
+            Type::Int64, ValType::I64,
+        );
+        let val_expr = if matches!(val_wasm, ValType::F32 | ValType::F64) {
+            self.i64_slot_to_float_value(raw, val_wasm, val_ty.clone())
+        } else if val_wasm == ValType::I32 {
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(raw), from_ty: ValType::I64, to_ty: ValType::I32 },
+                val_ty.clone(), ValType::I32,
+            )
+        } else {
+            CHIRExpr::new(raw.kind, val_ty.clone(), ValType::I64)
+        };
+        let raise = self.build_raise_exc_block_ex(
+            "Value does not exist!\n", "NoneValueException", false, None);
+        let mut else_stmts = vec![crate::chir::CHIRStmt::Expr(raise)];
+        if self.try_body_depth == 0 {
+            else_stmts.extend(self.exc_propagate_action());
+        }
+        let zero = self.chir_zero(val_wasm);
+        let ife = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(present),
+                then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(val_expr)) },
+                else_block: Some(crate::chir::CHIRBlock { stmts: else_stmts, result: Some(Box::new(zero)) }),
+            },
+            val_ty.clone(), val_wasm,
+        );
+        Ok(Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                    crate::chir::CHIRStmt::Let { local_idx: key_l, value: keyv },
+                ],
+                result: Some(Box::new(ife)),
+            }),
+            val_ty.clone(), val_wasm,
+        )))
+    }
+
     /// w72a（D5）：HashMap<Hashable struct, V>.get(k) → Option<V>。
     /// 以 contains_struct 判定存在性、get_struct 取原始槽值后按值类型解码装箱。
     /// w73b（项 1）：`remove=true` 时改用 remove_struct 取（并删除）槽值，
@@ -16380,7 +16467,17 @@ impl<'a> LoweringContext<'a> {
                 if !matches!(elem_wasm, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64) {
                     return Ok(None);
                 }
-                let Some(&get_idx) = self.func_indices.get("__arraylist_get") else {
+                // w86a（项 2）：checked 模式改用带越界检查的读助手（越界抛
+                // 可捕获 IndexOutOfBoundsException）；unchecked 保持裸读行为。
+                // 若 checked 助手未注册（如单测构造的上下文）则退回裸读助手。
+                let get_idx = if self.checked {
+                    self.func_indices.get("__arraylist_get_chk")
+                        .or_else(|| self.func_indices.get("__arraylist_get"))
+                        .copied()
+                } else {
+                    self.func_indices.get("__arraylist_get").copied()
+                };
+                let Some(get_idx) = get_idx else {
                     return Ok(None);
                 };
                 let arr = self.lower_expr(array)?;
@@ -16434,22 +16531,14 @@ impl<'a> LoweringContext<'a> {
         }
         // w55c：String 键走内容哈希版 get（键按 i32 指针传入）。
         let key_is_str = matches!(k_ty, Type::String);
-        // w72a（D5）：Hashable struct 键走用户 hashCode/operator == 的全表扫描路径。
+        // w72a（D5）/ w86a（项 4）：Hashable struct 键走用户 hashCode/operator == 的
+        // 全表扫描路径；w86a 起以 contains_struct 守卫，缺失键抛 NoneValueException
+        // （此前缺失时静默返回原始槽 0，与 cjc 不一致）。
         if !key_is_str {
-            if let Some(raw) =
-                self.lower_hashmap_struct_call(array, index, None, None, &k_ty, 1)?
+            if let Some(e) =
+                self.lower_hashmap_struct_index_get(array, index, &k_ty, &val_ty)?
             {
-                if matches!(val_wasm, ValType::F32 | ValType::F64) {
-                    return Ok(Some(self.i64_slot_to_float_value(raw, val_wasm, val_ty)));
-                }
-                return Ok(Some(if val_wasm == ValType::I32 {
-                    CHIRExpr::new(
-                        CHIRExprKind::Cast { expr: Box::new(raw), from_ty: ValType::I64, to_ty: ValType::I32 },
-                        val_ty, ValType::I32,
-                    )
-                } else {
-                    CHIRExpr::new(raw.kind, val_ty, ValType::I64)
-                }));
+                return Ok(Some(e));
             }
         }
         let rt = if key_is_str { "__hashmap_get_str" } else { "__hashmap_get" };
@@ -22803,6 +22892,36 @@ mod tests {
         assert_eq!(chir.wasm_ty, ValType::F64);
         assert!(matches!(chir.kind, CHIRExprKind::Block(_)),
             "浮点索引读应经临时槽按位重解释（Block）");
+    }
+
+    #[test]
+    fn test_lower_arraylist_index_get_checked_uses_chk_helper() {
+        // w86a（项 2）：checked 模式下 ArrayList<Int64>[i] 应走带越界检查的
+        // __arraylist_get_chk（越界抛可捕获 IndexOutOfBoundsException）。
+        if !crate::checked_mode() {
+            return;
+        }
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.add_local("a".into(), Type::Struct("ArrayList".into(), vec![Type::Int64]));
+        let mut fi = HashMap::new();
+        fi.insert("__arraylist_get".to_string(), 60u32);
+        fi.insert("__arraylist_get_chk".to_string(), 77u32);
+        let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let expr = Expr::Index {
+            array: Box::new(Expr::Var("a".into())),
+            index: Box::new(Expr::Integer(0)),
+        };
+        let chir = ctx.lower_expr(&expr).unwrap();
+        let dbg = format!("{:?}", chir);
+        assert!(
+            dbg.contains("func_idx: 77"),
+            "checked 模式应调用 __arraylist_get_chk(77): {}",
+            dbg
+        );
+        assert!(!dbg.contains("func_idx: 60"), "不应退回裸读助手: {}", dbg);
     }
 
     #[test]
