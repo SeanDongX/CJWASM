@@ -679,10 +679,33 @@ impl GcTypeMap {
         Self::debug_sets(&program.classes, &unsafe_names);
         // G8b：String 安全网——String 落入线性布局时整程序回退线性 String。
         let string_gc = !string_must_fallback(program);
+        // §pkg3(a) 安全网：值语义 struct（线性布局、字段为线性 i32 槽）无法承载
+        // GC ref。若某值 struct 的字段为 `Any`（GC 盒 ref）→ 整程序 Any 盒回退线性；
+        // 若为裸类引用 → 把该类排除出 GC（保持线性指针，修复 ref→i32 非法 wasm）。
+        // 仅含类（无值 struct Any 字段）的程序仍让类 Any 字段走 anyref（item(a)）。
+        let mut allow_any_box = true;
+        for sd in &program.structs {
+            for fld in &sd.fields {
+                if matches!(&fld.ty, Type::Struct(n, a) if n == "Any" && a.is_empty()) {
+                    allow_any_box = false;
+                }
+                if let Type::Struct(n, _) = &fld.ty {
+                    if n != "Any" && n != "Option" && n != "Array" {
+                        unsafe_names.insert(n.clone());
+                    }
+                }
+            }
+        }
         if std::env::var("CJWASM_GC_DEBUG").is_ok() {
             eprintln!("[gc] string_gc={}", string_gc);
         }
-        Self::build_from_classes_with(&program.classes, enabled, &unsafe_names, string_gc)
+        Self::build_from_classes_with(
+            &program.classes,
+            enabled,
+            &unsafe_names,
+            string_gc,
+            allow_any_box,
+        )
     }
 
     /// 调试：打印候选/不安全集合（`CJWASM_GC_DEBUG=1`）。
@@ -703,7 +726,7 @@ impl GcTypeMap {
 
     /// 从类定义构建映射（不做容器分析；仅供测试/无 unsafe 信息时使用）。
     pub fn build_from_classes(classes: &[ClassDef], enabled: bool) -> Self {
-        Self::build_from_classes_with(classes, enabled, &HashSet::new(), true)
+        Self::build_from_classes_with(classes, enabled, &HashSet::new(), true, true)
     }
 
     fn build_from_classes_with(
@@ -711,6 +734,7 @@ impl GcTypeMap {
         enabled: bool,
         unsafe_names: &HashSet<String>,
         string_gc: bool,
+        allow_any_box: bool,
     ) -> Self {
         let mut map = GcTypeMap {
             enabled,
@@ -775,6 +799,12 @@ impl GcTypeMap {
         // Self 字段）因候选取自名字集合而天然支持。
         fn field_ok(ty: &Type, candidates: &HashSet<String>) -> bool {
             if is_value_field_ty(ty) {
+                return true;
+            }
+            // §pkg3(a)：字段声明类型 `Any` → anyref（GC `$AnyBox` 可空 ref）。
+            // `Any` 盒恒注册，故含 Any 字段的类/结构体可进入 GC 候选；字段读写经
+            // struct.get/set（anyref 槽）完成，`Any as/is T` 在盒 ref 上判型。
+            if matches!(ty, Type::Struct(n, a) if n == "Any" && a.is_empty()) {
                 return true;
             }
             // 先判 Option（类型注解解析出的 `Struct("Option",[T])` 也走这里）
@@ -943,9 +973,12 @@ impl GcTypeMap {
         }
         // §10（A1）：`Any` 装箱盒的 GC struct 类型，排在全部 class struct 之后、
         // array 之前。codegen 类型段按同序发射（class structs → Any 盒 → arrays
-        // → String），保证两端索引一致。
-        map.any_box_type_index = Some(next_index);
-        next_index += 1;
+        // → String），保证两端索引一致。§pkg3(a)：值 struct 含 Any 字段时
+        // `allow_any_box=false`，保持线性 `[tag][payload]` 盒（不注册 GC 盒）。
+        if allow_any_box {
+            map.any_box_type_index = Some(next_index);
+            next_index += 1;
+        }
         let struct_count = next_index - GC_TYPE_BASE;
         if GC4_ARRAYS {
             for name in &order {
