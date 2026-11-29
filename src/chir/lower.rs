@@ -1319,9 +1319,14 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let mut func_return_types: HashMap<String, crate::ast::Type> = HashMap::new();
     for func in &all_funcs {
         if let Some(ref ret_ty) = func.return_type {
-            func_return_types.insert(func.name.clone(), ret_ty.clone());
+            // w81c(D18)：返回类型可能是类型别名（`func f(): IntList`），展开为
+            // 真实泛型实例（ArrayList<Int64>），使调用点得到正确的容器类型以分派
+            // 方法/下标（否则 size 读 0、下标越界）。
+            let ret_ty = type_ctx.expand_type_alias(ret_ty);
+            func_return_types.insert(func.name.clone(), ret_ty);
         } else if let Some(inferred) = sema_inferred.get(&func.name) {
-            func_return_types.insert(func.name.clone(), inferred.clone());
+            let inferred = type_ctx.expand_type_alias(inferred);
+            func_return_types.insert(func.name.clone(), inferred);
         }
     }
 
@@ -2745,6 +2750,16 @@ fn collect_lambdas_from_expr(
         Expr::Synchronized { lock, body } => {
             collect_lambdas_from_expr(lock, counter, out, caps_out, ctx);
             for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+        }
+        // w81c(D15)：字符串插值中的 λ（如 `println("${applyTwice<Int64>({ x => x*2 }, 3)}")`）
+        // 此前缺此分支，插值内的 λ 从不发射，闭包对象 fn_idx 落 0 → 间接调用表首项
+        // 签名失配 trap。按 lowering 顺序（左→右）收集各插值表达式的 λ。
+        Expr::Interpolate(parts) => {
+            for p in parts {
+                if let crate::ast::InterpolatePart::Expr(e) = p {
+                    collect_lambdas_from_expr(e, counter, out, caps_out, ctx);
+                }
+            }
         }
         _ => {}
     }

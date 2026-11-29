@@ -11745,7 +11745,8 @@ impl CHIRCodeGen {
                 }
                 CHIRPattern::Tuple { elements } => {
                     use crate::chir::CHIRTuplePatElem;
-                    let has_literal = elements.iter().any(|e| matches!(e, CHIRTuplePatElem::Literal { .. }));
+                    let has_literal = elements.iter().any(|e| matches!(e,
+                        CHIRTuplePatElem::Literal { .. } | CHIRTuplePatElem::NestedLiteral { .. }));
                     // w62c：`case (a, b) where a == b` —— 元组解构 pattern 的 where
                     // 守卫此前被整体忽略（命中即执行 body）。守卫求值依赖绑定后的
                     // a/b 局部，故纳入 has_condition 走统一的 if-else 链。
@@ -11754,15 +11755,23 @@ impl CHIRCodeGen {
                     // 先绑定元素（元组指针 + i*8）：读取只依赖 subject 指针，与字面量
                     // 条件无关；先绑定可让随后求值的 where 守卫看到 a/b 的值。
                     for e in elements {
-                        if let CHIRTuplePatElem::Binding { index, local_idx, wasm_ty } = e {
-                            func.instruction(&Instruction::I32Const(MATCH_SAVE));
-                            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
-                            if *index > 0 {
-                                func.instruction(&Instruction::I32Const((*index * 8) as i32));
-                                func.instruction(&Instruction::I32Add);
+                        match e {
+                            CHIRTuplePatElem::Binding { index, local_idx, wasm_ty } => {
+                                func.instruction(&Instruction::I32Const(MATCH_SAVE));
+                                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                if *index > 0 {
+                                    func.instruction(&Instruction::I32Const((*index * 8) as i32));
+                                    func.instruction(&Instruction::I32Add);
+                                }
+                                emit_load(*wasm_ty, func);
+                                func.instruction(&Instruction::LocalSet(*local_idx));
                             }
-                            emit_load(*wasm_ty, func);
-                            func.instruction(&Instruction::LocalSet(*local_idx));
+                            // w81c(D14)：嵌套元组内层元素绑定（先按路径取内层指针）。
+                            CHIRTuplePatElem::NestedBinding { path, local_idx, wasm_ty } => {
+                                emit_tuple_nested_value(path, *wasm_ty, func);
+                                func.instruction(&Instruction::LocalSet(*local_idx));
+                            }
+                            _ => {}
                         }
                     }
                     if has_condition {
@@ -11776,6 +11785,21 @@ impl CHIRCodeGen {
                                     func.instruction(&Instruction::I32Add);
                                 }
                                 emit_load(*wasm_ty, func);
+                                match wasm_ty {
+                                    ValType::I64 => {
+                                        func.instruction(&Instruction::I64Const(*value));
+                                        func.instruction(&Instruction::I64Eq);
+                                    }
+                                    _ => {
+                                        func.instruction(&Instruction::I32Const(*value as i32));
+                                        func.instruction(&Instruction::I32Eq);
+                                    }
+                                }
+                                if ci > 0 { func.instruction(&Instruction::I32And); }
+                                ci += 1;
+                            } else if let CHIRTuplePatElem::NestedLiteral { path, value, wasm_ty } = e {
+                                // w81c(D14)：嵌套元组内层常量检查。
+                                emit_tuple_nested_value(path, *wasm_ty, func);
                                 match wasm_ty {
                                     ValType::I64 => {
                                         func.instruction(&Instruction::I64Const(*value));
@@ -11821,7 +11845,8 @@ impl CHIRCodeGen {
                                 }
                                 CHIRPattern::Tuple { elements } => {
                                     use crate::chir::CHIRTuplePatElem;
-                                    elements.iter().any(|e| matches!(e, CHIRTuplePatElem::Literal { .. }))
+                                    elements.iter().any(|e| matches!(e,
+                                        CHIRTuplePatElem::Literal { .. } | CHIRTuplePatElem::NestedLiteral { .. }))
                                         || prev_arm.guard.is_some()
                                 }
                                 _ => true,
@@ -13895,6 +13920,29 @@ fn emit_load(ty: ValType, func: &mut wasm_encoder::Function) {
         ValType::F32 => { func.instruction(&Instruction::F32Load(MemArg { offset: 0, align: 2, memory_index: 0 })); }
         ValType::F64 => { func.instruction(&Instruction::F64Load(MemArg { offset: 0, align: 3, memory_index: 0 })); }
         _ => {}
+    }
+}
+
+/// w81c(D14)：按嵌套元组模式的索引路径从 subject 元组指针取值。
+/// `path` 前 len-1 个索引处读取 i32 得下一层元组指针（槽宽 8 字节），
+/// 末索引处按 `wasm_ty` 读取最终值。subject 指针存于 MATCH_SAVE(60)。
+fn emit_tuple_nested_value(path: &[usize], wasm_ty: ValType, func: &mut wasm_encoder::Function) {
+    const MATCH_SAVE: i32 = 60;
+    func.instruction(&Instruction::I32Const(MATCH_SAVE));
+    func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+    let n = path.len();
+    for (k, &idx) in path.iter().enumerate() {
+        if idx > 0 {
+            func.instruction(&Instruction::I32Const((idx * 8) as i32));
+            func.instruction(&Instruction::I32Add);
+        }
+        if k + 1 < n {
+            // 中间层：读取下一层元组指针
+            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+        } else {
+            // 末层：读取最终值
+            emit_load(wasm_ty, func);
+        }
     }
 }
 

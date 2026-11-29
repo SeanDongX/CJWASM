@@ -516,6 +516,8 @@ fn subst_pattern(pattern: CHIRPattern, param_count: u32, caller_next_local: u32)
             elements: elements.into_iter().map(|e| match e {
                 crate::chir::CHIRTuplePatElem::Binding { index, local_idx, wasm_ty } =>
                     crate::chir::CHIRTuplePatElem::Binding { index, local_idx: remap(local_idx), wasm_ty },
+                crate::chir::CHIRTuplePatElem::NestedBinding { path, local_idx, wasm_ty } =>
+                    crate::chir::CHIRTuplePatElem::NestedBinding { path, local_idx: remap(local_idx), wasm_ty },
                 other => other,
             }).collect(),
         },

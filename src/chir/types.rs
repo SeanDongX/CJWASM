@@ -321,6 +321,12 @@ pub enum CHIRTuplePatElem {
     Literal { index: usize, value: i64, wasm_ty: wasm_encoder::ValType },
     Binding { index: usize, local_idx: u32, wasm_ty: wasm_encoder::ValType },
     Wildcard,
+    /// w81c(D14)：嵌套元组模式 `case (a, (b, s)) =>` 的内层元素绑定。
+    /// `path` 为从 subject 元组指针出发的索引序列：前 len-1 个索引处读取 i32
+    /// 得到下一层元组指针（每层槽宽 8 字节），末索引处按 `wasm_ty` 读取最终值。
+    NestedBinding { path: Vec<usize>, local_idx: u32, wasm_ty: wasm_encoder::ValType },
+    /// w81c(D14)：嵌套元组模式内层的常量检查。`path` 含义同 [`Self::NestedBinding`]。
+    NestedLiteral { path: Vec<usize>, value: i64, wasm_ty: wasm_encoder::ValType },
 }
 
 

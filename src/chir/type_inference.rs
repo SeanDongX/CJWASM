@@ -77,6 +77,12 @@ pub struct TypeInferenceContext {
     /// 别名实例被当作普通泛型结构体、按错误布局访问（D17）。
     pub import_aliases: HashMap<String, String>,
 
+    /// w81c(D18)：类型别名 → 目标类型（`type IntList = ArrayList<Int64>`）。
+    /// 解析阶段把别名原样保留到 AST；此处供类型推断/降低把别名展开为真实
+    /// 泛型实例（ArrayList<Int64>），使 `IntList()` 构造、方法分派与返回类型
+    /// 都走同一单态化路径。
+    pub type_aliases: HashMap<String, Type>,
+
     /// w76b（D4）：接口的泛型类型参数名（`interface I<T>` → ["T"]）。用于按
     /// receiver 的泛型实参代入接口方法声明返回类型（`a: I<Int64>; a.f().value()`
     /// 中 `a.f()` 应推断为 `I<Int64>` 而非保守 Int64）。
@@ -120,6 +126,7 @@ impl TypeInferenceContext {
             global_consts: HashMap::new(),
             enum_variants: HashMap::new(),
             import_aliases: HashMap::new(),
+            type_aliases: HashMap::new(),
             type_params_of: HashMap::new(),
             iface_methods: HashMap::new(),
             ctor_param_types: HashMap::new(),
@@ -161,6 +168,51 @@ impl TypeInferenceContext {
     /// w67a：把导入别名解析回真实类型名（无别名则原样返回）。
     pub fn canon_name(&self, name: &str) -> String {
         self.import_aliases.get(name).cloned().unwrap_or_else(|| name.to_string())
+    }
+
+    /// w81c(D18)：递归展开类型别名（`Struct("IntList", [])` → `ArrayList<Int64>`）。
+    /// `Struct(name, [])` 命中别名表时替换为目标类型并继续展开；其余保持结构、
+    /// 仅递归展开类型实参。深度上限避免别名环（sema 已拒绝环，这里只做兜底）。
+    pub fn expand_type_alias(&self, t: &Type) -> Type {
+        self.expand_type_alias_depth(t, 0)
+    }
+
+    fn expand_type_alias_depth(&self, t: &Type, depth: usize) -> Type {
+        if depth > 32 {
+            return t.clone();
+        }
+        match t {
+            Type::Struct(name, args) if args.is_empty() => {
+                if let Some(target) = self.type_aliases.get(name) {
+                    return self.expand_type_alias_depth(target, depth + 1);
+                }
+                Type::Struct(name.clone(), vec![])
+            }
+            Type::Struct(name, args) => Type::Struct(
+                name.clone(),
+                args.iter().map(|a| self.expand_type_alias_depth(a, depth + 1)).collect(),
+            ),
+            Type::Array(e) => Type::Array(Box::new(self.expand_type_alias_depth(e, depth + 1))),
+            Type::VArray(e, n) => Type::VArray(Box::new(self.expand_type_alias_depth(e, depth + 1)), *n),
+            Type::Option(e) => Type::Option(Box::new(self.expand_type_alias_depth(e, depth + 1))),
+            Type::Result(a, b) => Type::Result(
+                Box::new(self.expand_type_alias_depth(a, depth + 1)),
+                Box::new(self.expand_type_alias_depth(b, depth + 1)),
+            ),
+            Type::Slice(e) => Type::Slice(Box::new(self.expand_type_alias_depth(e, depth + 1))),
+            Type::Map(k, v) => Type::Map(
+                Box::new(self.expand_type_alias_depth(k, depth + 1)),
+                Box::new(self.expand_type_alias_depth(v, depth + 1)),
+            ),
+            Type::Tuple(ts) => Type::Tuple(
+                ts.iter().map(|x| self.expand_type_alias_depth(x, depth + 1)).collect(),
+            ),
+            Type::Function { params, ret } => Type::Function {
+                params: params.iter().map(|p| self.expand_type_alias_depth(p, depth + 1)).collect(),
+                ret: Box::new(ret.as_ref().as_ref().map(|r| self.expand_type_alias_depth(r, depth + 1))),
+            },
+            other => other.clone(),
+        }
     }
 
     /// 从程序构建上下文
@@ -226,6 +278,11 @@ impl TypeInferenceContext {
                     ctx.import_aliases.insert(a.clone(), last.to_string());
                 }
             }
+        }
+
+        // w81c(D18)：收集类型别名映射（`type IntList = ArrayList<Int64>`）。
+        for (name, target) in &program.type_aliases {
+            ctx.type_aliases.insert(name.clone(), target.clone());
         }
 
         // w31a：顶层变量（program.constants）——记录类型，字面量初值记入
@@ -1108,7 +1165,17 @@ impl TypeInferenceContext {
         {
             return Ok(Type::String);
         }
-        // String 接收者：镜像 lower_expr::try_lower_builtin_method 的返回类型。
+        // w81c(R7)：数值接收者的 Comparable<T>.compare 返回 Ordering 枚举（i32 编码）。
+        if matches!(
+            obj_ty,
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+                | Type::IntNative | Type::UInt8 | Type::UInt16 | Type::UInt32
+                | Type::UInt64 | Type::UIntNative
+        ) && method == "compare"
+            && _args.len() == 1
+        {
+            return Ok(Type::Struct("Ordering".to_string(), vec![]));
+        }
         // 否则会落入通用 fallback 返回 Int64，导致 `let s = x.trim()` /
         // `let r = x.replace(..)` 等局部变量被错误推断为 Int64（wasm_ty=I64），
         // println 时打印出字符串指针的低位整数而非内容。
@@ -2556,6 +2623,31 @@ mod tests {
             type_args: None, named_args: vec![],
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Float32);
+    }
+
+    #[test]
+    fn test_w81c_expand_type_alias() {
+        // w81c(D18)：`type IntList = ArrayList<Int64>` 别名展开为泛型实例（含嵌套）。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.type_aliases.insert(
+            "IntList".into(),
+            Type::Struct("ArrayList".into(), vec![Type::Int64]),
+        );
+        // 直接别名 → 展开为 ArrayList<Int64>
+        assert_eq!(
+            ctx.expand_type_alias(&Type::Struct("IntList".into(), vec![])),
+            Type::Struct("ArrayList".into(), vec![Type::Int64])
+        );
+        // 嵌套（Array<IntList>）→ 内层同样展开
+        assert_eq!(
+            ctx.expand_type_alias(&Type::Array(Box::new(Type::Struct("IntList".into(), vec![])))),
+            Type::Array(Box::new(Type::Struct("ArrayList".into(), vec![Type::Int64])))
+        );
+        // 未知名字保持不变
+        assert_eq!(
+            ctx.expand_type_alias(&Type::Struct("Plain".into(), vec![])),
+            Type::Struct("Plain".into(), vec![])
+        );
     }
 
     // ─── If/Match 推断 ───
