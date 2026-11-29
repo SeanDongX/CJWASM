@@ -119,6 +119,11 @@ const RT_HASHMAP_PUT_STRUCT: &str = "__hashmap_put_struct";
 const RT_HASHMAP_GET_STRUCT: &str = "__hashmap_get_struct";
 const RT_HASHMAP_CONTAINS_STRUCT: &str = "__hashmap_contains_struct";
 const RT_HASHMAP_REMOVE_STRUCT: &str = "__hashmap_remove_struct";
+// w74b（D5）：Option<Int64> 等 i64 载荷 Option 作 HashMap 键的哈希/相等助手。
+// 与 w72a 的 struct 键助手复用同一套桶操作（键槽存 Option 盒指针，查找经
+// call_indirect 派发到 __option_eq_i64；put 的桶选择用 __option_hash_i64）。
+const RT_OPTION_HASH_I64: &str = "__option_hash_i64";
+const RT_OPTION_EQ_I64: &str = "__option_eq_i64";
 // w54c: 无符号 i64 → 字符串（UInt64/UIntNative 打印）
 const RT_U64_TO_STR: &str = "__u64_to_str";
 // w54b: String API / 迭代 / 插值余项（追加于末尾，保持既有助手索引稳定）
@@ -279,6 +284,8 @@ const RT_NAMES: &[&str] = &[
     RT_HASHMAP_TO_ARRAY,
     // w72a（D5）：HashMap 以 Hashable struct 为键的 put/get/contains/remove（追加于末尾；lower.rs 镜像须同步）
     RT_HASHMAP_PUT_STRUCT, RT_HASHMAP_GET_STRUCT, RT_HASHMAP_CONTAINS_STRUCT, RT_HASHMAP_REMOVE_STRUCT,
+    // w74b（D5）：Option<i64 载荷> 作 HashMap 键的哈希/相等（追加于末尾；lower.rs 镜像须同步）
+    RT_OPTION_HASH_I64, RT_OPTION_EQ_I64,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -406,10 +413,19 @@ impl CHIRCodeGen {
 
     /// 构建结构体/类的字段偏移和对象大小信息
     fn build_type_layout_info(&mut self, program: &CHIRProgram) {
+        // w74d：直接实现接口的结构体带 4B RTTI 头（与 lowering 端一致）。其 type-id
+        // 使用独立命名空间（10001 起），字段偏移整体 +4。
+        let struct_rtti_names = crate::chir::lower::struct_rtti_names(&program.structs);
+        let struct_rtti: std::collections::HashSet<String> =
+            struct_rtti_names.iter().cloned().collect();
+        for (i, n) in struct_rtti_names.iter().enumerate() {
+            self.class_has_vtable.insert(n.clone(), true);
+            self.class_type_ids.insert(n.clone(), 10001 + i as u32);
+        }
         // 结构体字段偏移 + 对象大小
         for sd in &program.structs {
             let mut fields = HashMap::new();
-            let mut offset = 0u32;
+            let mut offset = if struct_rtti.contains(&sd.name) { 4u32 } else { 0u32 };
             for f in &sd.fields {
                 fields.insert(f.name.clone(), (offset, f.ty.clone()));
                 offset += f.ty.size();
@@ -1049,6 +1065,9 @@ impl CHIRCodeGen {
             (RT_HASHSET_ADD_STRUCT, vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32]),
             (RT_HASHSET_CONTAINS_STRUCT, vec![ValType::I32, ValType::I64, ValType::I32]),
             (RT_HASHSET_REMOVE_STRUCT, vec![ValType::I32, ValType::I64, ValType::I32]),
+            // w74b（D5）：Option 键助手
+            (RT_OPTION_HASH_I64, vec![ValType::I32]),
+            (RT_OPTION_EQ_I64, vec![ValType::I32, ValType::I32]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -1760,6 +1779,12 @@ impl CHIRCodeGen {
         // w72a（D5）: __hashmap_remove_struct: (i32, i64, i32) → i64
         functions.function(ty_hm_find_struct_i64);
         rt_type_indices.push(ty_hm_find_struct_i64);
+        // w74b（D5）: __option_hash_i64: (i32) → i64；__option_eq_i64: (i32, i32) → i32
+        //（复用既有的 i32→i64 与 (i32,i32)→i32 类型索引）
+        functions.function(ty_i32_i64);
+        rt_type_indices.push(ty_i32_i64);
+        functions.function(ty_i32i32_i32);
+        rt_type_indices.push(ty_i32i32_i32);
         rt_type_indices
     }
 
@@ -1965,6 +1990,9 @@ impl CHIRCodeGen {
         codes.function(&self.build_rt_hashmap_find_struct_i64(false));
         codes.function(&self.build_rt_hashmap_contains_struct());
         codes.function(&self.build_rt_hashmap_find_struct_i64(true));
+        // w74b（D5）: Option 键哈希/相等助手（顺序须与 RT_NAMES 一致）
+        codes.function(&self.build_rt_option_hash_i64());
+        codes.function(&self.build_rt_option_eq_i64());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -12791,6 +12819,51 @@ impl CHIRCodeGen {
         f
     }
 
+    /// w74b（D5）：`__option_hash_i64(opt: i32) -> i64` —— Option 盒
+    /// `[tag:i32 @0][payload:i64 @4]` 作 HashMap 键时的哈希：None（tag==0）返回
+    /// 固定哈希 0，Some(v) 直接返回载荷 v 作为哈希（Int64 的 hashCode(v)=v）。
+    fn build_rt_option_hash_i64(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // param 0=opt
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(0, 2))); f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I64)));
+        f.instruction(&I64Const(0));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0)); f.instruction(&I64Load(mem(4, 3)));
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// w74b（D5）：`__option_eq_i64(a: i32, b: i32) -> i32` —— Option 盒的相等判定，
+    /// 按 tag + i64 载荷比较：tag 不同则不等；同为 None 相等；同为 Some 比较载荷。
+    fn build_rt_option_eq_i64(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // params 0=a,1=b
+        let mut f = wasm_encoder::Function::new(vec![]);
+        // tag 不同 → 0
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalGet(1)); f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Ne);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&I32Const(0));
+        f.instruction(&Else);
+        // tag 相同：None → 1；Some → 载荷比较
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(0, 2))); f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&I32Const(1));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0)); f.instruction(&I64Load(mem(4, 3)));
+        f.instruction(&LocalGet(1)); f.instruction(&I64Load(mem(4, 3)));
+        f.instruction(&I64Eq);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
 
     /// __arr_flat(outer: i32, elem_size: i32) -> i32
     ///

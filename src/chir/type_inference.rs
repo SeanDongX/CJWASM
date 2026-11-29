@@ -425,15 +425,19 @@ impl TypeInferenceContext {
                     return Ok(ret.as_ref().as_ref().cloned().unwrap_or(Type::Int64));
                 }
                 // 优先按 name$arity 修饰名查找（支持重载函数精确匹配）
-                let mangled = format!("{}${}", name, args.len());
+                // w74c（D9）：`import pkg.mod.fn as alias` —— 调用点把别名解析回真实
+                // 符号名后再查签名；否则别名调用被推断为 Int32，而真实函数返回
+                // I64（如 Int64 返回），导致调用结果按 i32 存取 → 非法 wasm。
+                let canon = self.canon_name(name);
+                let mangled = format!("{}${}", canon, args.len());
                 if let Some(sig) = self.functions.get(mangled.as_str())
-                    .or_else(|| self.functions.get(name.as_str()))
+                    .or_else(|| self.functions.get(canon.as_str()))
                 {
                     return Ok(sig.return_ty.clone());
                 }
                 // w58c：隐式泛型调用（无 type_args，原泛型定义已被单态化移除）。
                 // 按实参类型匹配 `name$Type$arity` 特化签名，取其返回类型。
-                if let Some(ret) = self.infer_specialized_call_return(name, args) {
+                if let Some(ret) = self.infer_specialized_call_return(&canon, args) {
                     return Ok(ret);
                 }
                 // 内置函数
@@ -601,8 +605,14 @@ impl TypeInferenceContext {
                         }
                     }
                     Type::Tuple(types) => {
-                        // 元组索引，返回第一个元素类型（简化）
-                        Ok(types.first().cloned().unwrap_or(Type::Int64))
+                        // w74c（D8）：元组下标按实际字面量下标取元素类型（此前一律返回
+                        // 首元素类型，使嵌套元组 `t[1][0]` 的外层下标把内层元组（指针）
+                        // 当作首元素类型推断，落到数组路径按 4 字节头读长度而越界/读垃圾）。
+                        let idx = match index.as_ref() {
+                            Expr::Integer(n) => *n as usize,
+                            _ => 0,
+                        };
+                        Ok(types.get(idx).cloned().unwrap_or(Type::Int64))
                     }
                     // w58c：HashMap 下标返回值类型。此前落到 `_ => Int64`，使
                     // `m["a"][1]` 的内层下标把 ArrayList 指针当作 Int64 数组基址
@@ -1117,6 +1127,22 @@ impl TypeInferenceContext {
                 if let Some(methods) = self.class_method_returns.get(n) {
                     if let Some(ret_ty) = methods.get(method) {
                         return Ok(ret_ty.clone());
+                    }
+                }
+            }
+            // w74a（D3）：泛型类上的 extend<T> 实例方法（单态化为 `Box$Int64.replace`
+            // 并作为顶级函数登记，见 monomorph 的 extended-method 特化）不在
+            // class_method_returns（该表仅收类自身方法）中。此前链式调用
+            // `x.replace(...).first` 的 receiver 类型退化为通用 fallback 的 Int64，
+            // 使后续 `.first`（prop getter）绕过类派发、按标量字段偏移读取对象头
+            // 得到垃圾整数。按单态化名/原名在 functions 中补查真实返回类型。
+            for n in &names {
+                for key in [
+                    format!("{}.{}", n, method),
+                    format!("{}.{}${}", n, method, _args.len()),
+                ] {
+                    if let Some(sig) = self.functions.get(&key) {
+                        return Ok(sig.return_ty.clone());
                     }
                 }
             }

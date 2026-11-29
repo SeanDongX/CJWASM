@@ -53,10 +53,18 @@ pub struct ClassDispatchInfo {
     pub type_ids: HashMap<String, u32>,
     /// 类名 → 直接父类型列表（extends 在前，implements 在后）
     pub supers: HashMap<String, Vec<String>>,
-    /// w67a：实现接口的（单态化后）结构体名 → 接口名。结构体无 RTTI 头，
-    /// 无法按运行期 type-id 派发；经接口类型调用结构体方法时，从本表收集
-    /// 候选实现并静态解析（D10 泛型 struct 实现接口）。
+    /// w67a：实现接口的（单态化后）结构体名 → 接口名。
+    /// w74d：这些结构体实例带 4B RTTI 头（见 struct_type_ids），经接口类型
+    /// 调用时可与类一样按运行期 type-id 派发；本表仍用于收集候选实现。
     pub struct_impls: Vec<(String, String)>,
+    /// w74d：直接实现至少一个接口的结构体名 → 独立命名空间的类型 id
+    /// （从 10001 起，与 1 起的 class type-id 不冲突）。仅这些结构体在对象头
+    /// offset 0 写 type-id，字段偏移整体 +4。
+    pub struct_type_ids: HashMap<String, u32>,
+    /// w74d：结构体名 → 直接实现的（接口名, 泛型实参）。用于静态类型带泛型实参
+    /// （`Container<Int64>`）时过滤虚派发候选，避免不同实例化的实现混入同一
+    /// if-链（返回类型不一致 → 非法 wasm）。
+    pub struct_supertype_args: HashMap<String, Vec<(String, Vec<crate::ast::Type>)>>,
     /// w72c：泛型模板类名（`class GenBox<T>` 等，type_params 非空）。这些模板本身
     /// 不可实例化，运行期对象头只会出现其单态化名（`GenBox$Int64`）的类型 id；
     /// 虚派发候选枚举必须跳过模板，否则会选中模板的「未解析类型参数」方法，
@@ -479,7 +487,9 @@ impl<'a> LoweringContext<'a> {
         let size: u32 = self.type_ctx.struct_fields.get(name)
             .map(|fields| fields.values().map(|t| t.size() as u32).sum())
             .unwrap_or(8);
-        size.max(8)
+        // w74d：实现接口的结构体带 4B RTTI 头（与字段偏移表一致）。
+        let header = if self.class_dispatch.struct_type_ids.contains_key(name) { 4u32 } else { 0u32 };
+        (size + header).max(8)
     }
 
     /// w56a：把实参强制为形参的 WASM 类型（Unit/Nothing 实参按形参类型补零值）。
@@ -1183,6 +1193,42 @@ impl<'a> LoweringContext<'a> {
                 }
             }
             _ => None,
+        }
+    }
+
+    /// w74b（D7）：Option 内建方法链式调用的结果静态类型，用于 receiver 类型推断，
+    /// 使 `x.getOrThrow().getOrThrow()` 这类链按正确的 Option 载荷分派（否则
+    /// `type_ctx` 无法解析 match 绑定变量的类型，链尾 getOrThrow 退化成 unit）。
+    fn option_builtin_result_ty(&self, e: &Expr) -> Option<Type> {
+        let Expr::MethodCall { object, method, args, .. } = e else {
+            return None;
+        };
+        if !args.is_empty() {
+            return None;
+        }
+        let rt = self.expr_static_ty_for_option_chain(object)?;
+        let payload = Self::option_payload_type(&rt)?;
+        match method.as_str() {
+            "getOrThrow" | "getOrDefault" => Some(payload),
+            "isSome" | "isNone" => Some(crate::ast::Type::Bool),
+            _ => None,
+        }
+    }
+
+    /// w74b（D7）：Option 链中某个表达式的静态类型：局部变量取 `local_ast_types`
+    /// （覆盖 match 绑定），方法调用递归按 `option_builtin_result_ty` 解析，
+    /// 其余退回 Option 构造识别 / type_ctx 推断。
+    fn expr_static_ty_for_option_chain(&self, e: &Expr) -> Option<Type> {
+        match e {
+            Expr::Var(n) => self.local_ast_types.get(n).cloned(),
+            Expr::MethodCall { .. } => self.option_builtin_result_ty(e),
+            _ => {
+                if let Some(inner) = self.option_head_inner_type(e) {
+                    Some(crate::ast::Type::Option(Box::new(inner)))
+                } else {
+                    self.type_ctx.infer_expr(e).ok()
+                }
+            }
         }
     }
 
@@ -2600,6 +2646,55 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
 
+                // w74a（D2/D10）：String 的序比较（< <= > >=）按内容（UTF-8 字节序）
+                // 比较，而非比较堆指针。此前只有 ==/!= 走内容比较，`<` 等落到下方
+                // 通用 Binary，比较两个 i32 字符串指针——字面量因分配顺序碰巧正确，
+                // 插值/concat 构造串与字面量、以及泛型函数内的接口方法返回值比较
+                // 全部按地址判定（表现为比较结果整体反向）。
+                // __str_compare 返回 0=LT / 1=EQ / 2=GT。
+                if matches!(op, crate::ast::BinOp::Lt | crate::ast::BinOp::LtEq
+                    | crate::ast::BinOp::Gt | crate::ast::BinOp::GtEq)
+                    && matches!(left_chir.ty, Type::String)
+                    && matches!(right_chir.ty, Type::String)
+                {
+                    if let Some(cmp_idx) = self.func_indices.get("__str_compare").copied() {
+                        let cmp = || CHIRExpr::new(
+                            CHIRExprKind::Call {
+                                func_idx: cmp_idx,
+                                args: vec![
+                                    self.insert_cast_if_needed(left_chir.clone(), ValType::I32),
+                                    self.insert_cast_if_needed(right_chir.clone(), ValType::I32),
+                                ],
+                            },
+                            Type::Int32,
+                            ValType::I32,
+                        );
+                        let k = |c: i64| CHIRExpr::new(CHIRExprKind::Integer(c), Type::Int32, ValType::I32);
+                        // (比较基准编码, 是否"等于"): < → ==LT；>= → !=LT；
+                        // > → ==GT；<= → !=GT。
+                        let (code, want_eq) = match op {
+                            crate::ast::BinOp::Lt => (0i64, true),
+                            crate::ast::BinOp::LtEq => (2i64, false),
+                            crate::ast::BinOp::Gt => (2i64, true),
+                            _ => (0i64, false),
+                        };
+                        let bin_op = if want_eq {
+                            crate::ast::BinOp::Eq
+                        } else {
+                            crate::ast::BinOp::NotEq
+                        };
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: bin_op,
+                                left: Box::new(cmp()),
+                                right: Box::new(k(code)),
+                            },
+                            Type::Bool,
+                            ValType::I32,
+                        ));
+                    }
+                }
+
                 // String * 整数：字符串重复重载 → 调用运行时 __str_repeat(str, n)
                 // （`"f" * 16` 这类写法在 std 用例中常见）
                 if matches!(op, crate::ast::BinOp::Mul) && matches!(ty, Type::String) {
@@ -3252,6 +3347,11 @@ impl<'a> LoweringContext<'a> {
 
                 // 函数查找：优先按 "name$arity" 修饰名（支持重载），fallback 原名
                 // 对 "ClassName.method" 形式，也尝试 arity+1（含 this 参数）
+                // w74c（D9）：`import pkg.mod.fn as alias` —— 调用点把别名解析回真实
+                // 符号名（canon_name 对非别名原样返回）。此前别名调用按原名查不到函数，
+                // 落到「未知函数」返回 unit（静默空输出）。
+                let canon_name: String = self.type_ctx.canon_name(name);
+                let name: &String = if canon_name.as_str() != name.as_str() { &canon_name } else { name };
                 // w67b（D6）：泛型函数隐式类型实参调用优先解析到匹配的特化函数
                 // （泛型模板名 `name` 存在但为空占位；特化名 `name$T1$T2` 才是实体）。
                 if let Some((gidx, gret_ty, gret_wasm)) =
@@ -3802,6 +3902,11 @@ impl<'a> LoweringContext<'a> {
                     // 方法时，type_ctx 不认识隐式 this 调用，按默认标量推断会让
                     // `Float64.toString` 误走整数路径（12 而非 12.000000）。按被调
                     // 方法的真实返回类型修正 receiver 类型。
+                    t
+                } else if let Some(t) = self.option_builtin_result_ty(object) {
+                    // w74b（D7）：`x.getOrThrow().getOrThrow()` —— 链尾 receiver 是
+                    // 前一个 Option 内建方法的调用；type_ctx 无法解析 match 绑定变量
+                    // 类型，这里按 Option 载荷给出正确的 receiver 静态类型。
                     t
                 } else if let Some(inner) = self.option_head_inner_type(object) {
                     // w66b：`Option<T>.Some(v).map(...)` 链式调用——被调对象是 Option
@@ -5365,8 +5470,23 @@ impl<'a> LoweringContext<'a> {
                     // 退回元素的具体类型，导致类型模式按裸值而非 Any 盒判别。
                     t if Self::is_any_type(t) => Some(subject_chir.ty.clone()),
                     t if Self::option_payload_type(t).is_some() => Some(subject_chir.ty.clone()),
-                    _ => self.type_ctx.infer_expr(subject).ok()
-                        .or_else(|| Some(subject_chir.ty.clone())),
+                    // w74c（D6）：局部变量主体（尤其枚举方法体内的 `this`）优先用
+                    // lowering 记录的精确 AST 类型。类型推断不认识 `this`，会把主体
+                    // 退化为 Int32，使泛型枚举载荷无法按主体类型实参特化
+                    // （载荷绑定类型停留在 TypeParam，toString 输出空/NUL）。
+                    _ => {
+                        if let Expr::Var(name) = subject.as_ref() {
+                            if let Some(t) = self.local_ast_types.get(name) {
+                                Some(t.clone())
+                            } else {
+                                self.type_ctx.infer_expr(subject).ok()
+                                    .or_else(|| Some(subject_chir.ty.clone()))
+                            }
+                        } else {
+                            self.type_ctx.infer_expr(subject).ok()
+                                .or_else(|| Some(subject_chir.ty.clone()))
+                        }
+                    }
                 };
                 // w56d：判定被匹配枚举（用于解析无前缀变体模式 `case Number(n)`）。
                 let enum_hint: Option<String> = match subject.as_ref() {
@@ -7065,13 +7185,48 @@ impl<'a> LoweringContext<'a> {
             return None;
         };
         for n in Self::resolve_type_names(name, args) {
-            if !self.struct_field_offsets.contains_key(n.as_str()) {
+            // w74b（D4）：键类型既可以是实现 Hashable 的值语义 struct，也可以是
+            // 实现 Hashable 的 class（对象指针键）。class 的字段布局登记在
+            // class_field_offsets（与 struct 共用该表），据此放宽判定；用户
+            // hashCode/op_eq 均以对象指针为 receiver，与 struct 路径一致。
+            if !self.struct_field_offsets.contains_key(n.as_str())
+                && !self.class_field_offsets.contains_key(n.as_str())
+            {
                 continue;
             }
             let h = self.func_indices.get(&format!("{}.hashCode", n)).copied();
             let e = self.func_indices.get(&format!("{}.op_eq", n)).copied();
             if let (Some(h), Some(e)) = (h, e) {
                 return Some((h, e));
+            }
+        }
+        None
+    }
+
+    /// w74b（D5）：HashMap 键的「哈希/相等」派发信息。struct/class 键走用户
+    /// `hashCode`/`op_eq`（`user_struct_hash_eq`）；`Option<i64 载荷>` 键走
+    /// 运行期助手 `__option_hash_i64`/`__option_eq_i64`（Option 盒按 tag+载荷
+    /// 比较，None 固定哈希）。返回 None 表示该键类型不适合用户语义路径。
+    pub(crate) fn user_key_hash_eq(&self, elem: &Type) -> Option<(u32, u32)> {
+        if let Some(p) = self.user_struct_hash_eq(elem) {
+            return Some(p);
+        }
+        // Option 键类型在声明的 Map 键位上有两种表示：内部 `Type::Option(T)`，
+        // 以及类型注解解析出的 `Type::Struct("Option", [T])`。二者同义。
+        let opt_inner: Option<&Type> = match elem {
+            Type::Option(inner) => Some(inner.as_ref()),
+            Type::Struct(name, args) if name == "Option" => args.first(),
+            _ => None,
+        };
+        if let Some(inner) = opt_inner {
+            // 仅 i64 宽载荷（Int64/IntNative/UInt64/UIntNative）走 Option 助手。
+            if matches!(inner.to_wasm(), ValType::I64) {
+                if let (Some(&h), Some(&e)) = (
+                    self.func_indices.get("__option_hash_i64"),
+                    self.func_indices.get("__option_eq_i64"),
+                ) {
+                    return Some((h, e));
+                }
             }
         }
         None
@@ -7154,7 +7309,7 @@ impl<'a> LoweringContext<'a> {
         k_ty: &Type,
         kind: u8,
     ) -> Result<Option<CHIRExpr>, String> {
-        let Some((hash_idx, eq_idx)) = self.user_struct_hash_eq(k_ty) else {
+        let Some((hash_idx, eq_idx)) = self.user_key_hash_eq(k_ty) else {
             return Ok(None);
         };
         let rt = match kind {
@@ -7254,7 +7409,7 @@ impl<'a> LoweringContext<'a> {
         val_ty: &Type,
         remove: bool,
     ) -> Result<Option<CHIRExpr>, String> {
-        let Some((_hash_idx, eq_idx)) = self.user_struct_hash_eq(k_ty) else {
+        let Some((_hash_idx, eq_idx)) = self.user_key_hash_eq(k_ty) else {
             return Ok(None);
         };
         let fetch_rt = if remove { "__hashmap_remove_struct" } else { "__hashmap_get_struct" };
@@ -9300,7 +9455,7 @@ impl<'a> LoweringContext<'a> {
                 // 键以 i32 指针传入；其它键类型保持 i64。
                 let key_is_str = matches!(k.as_ref(), Type::String);
                 // w72a（D5）：键为实现 Hashable 的用户 struct 时走用户 hashCode/== 路径。
-                let key_is_struct = !key_is_str && self.user_struct_hash_eq(&**k).is_some();
+                let key_is_struct = !key_is_str && self.user_key_hash_eq(&**k).is_some();
                 match method {
                     // w59b：cjc HashMap 的插入方法名为 `add`（另有既有 `put` 别名）。
                     "put" | "add" if args.len() == 2 => {
@@ -14863,6 +15018,17 @@ impl<'a> LoweringContext<'a> {
             };
             return Some((CHIRAnyTest::Tag(tag), w));
         }
+        // w74b（D7）：Option 值装箱为 Any 时按引用类存放（盒 tag = ANY_TAG_OBJECT，
+        // 盒载荷为 Option 盒指针）。类型模式 `case x: Option<...>` 应绑定「盒载荷」
+        // ——即 Option 盒引用——而非解包成载荷标量；判别用盒 tag == ANY_TAG_OBJECT。
+        let is_option = match ty {
+            crate::ast::Type::Option(_) => true,
+            crate::ast::Type::Struct(n, _) => n == "Option",
+            _ => false,
+        };
+        if is_option {
+            return Some((CHIRAnyTest::Tag(crate::chir::ANY_TAG_OBJECT), wasm_encoder::ValType::I32));
+        }
         let cls = match ty {
             crate::ast::Type::Struct(n, _) => n.clone(),
             crate::ast::Type::Qualified(parts) => parts.last()?.clone(),
@@ -14871,10 +15037,23 @@ impl<'a> LoweringContext<'a> {
         if !self.is_known_class_type(&cls) {
             return None;
         }
-        let accepted_ids: Vec<i32> = self.class_dispatch.all_classes.iter().enumerate()
+        let mut accepted_ids: Vec<i32> = self.class_dispatch.all_classes.iter().enumerate()
             .filter(|(_, c)| self.class_dispatch.is_subtype(c, &cls))
             .map(|(i, _)| (i as i32) + 1)
             .collect();
+        // w74d：直接实现接口的结构体（独立 type-id 命名空间）也参与类型判别。
+        if let Some(&sid) = self.class_dispatch.struct_type_ids.get(&cls) {
+            accepted_ids.push(sid as i32);
+        }
+        for (s, iface) in &self.class_dispatch.struct_impls {
+            if iface == &cls || self.class_dispatch.is_subtype(iface, &cls) {
+                if let Some(&sid) = self.class_dispatch.struct_type_ids.get(s) {
+                    accepted_ids.push(sid as i32);
+                }
+            }
+        }
+        accepted_ids.sort_unstable();
+        accepted_ids.dedup();
         Some((CHIRAnyTest::Class { accepted_ids, subject_is_box: true }, wasm_encoder::ValType::I32))
     }
 
@@ -14911,7 +15090,15 @@ impl<'a> LoweringContext<'a> {
     /// 类是否在堆对象头部拥有 RTTI 头（offset 0 = type id）：
     /// 有父类型、或被其他类当作父类型者皆有头。
     fn class_has_rtti(&self, cls: &str) -> bool {
+        // w74d：直接实现接口的结构体同样带 RTTI 头。
+        if self.class_dispatch.struct_type_ids.contains_key(cls) {
+            return true;
+        }
         if self.class_dispatch.supers.get(cls).map_or(false, |v| !v.is_empty()) {
+            return true;
+        }
+        // w74d：接口名本身——只要存在带 RTTI 头的实现类/结构体，运行期 tag 即有意义。
+        if self.class_dispatch.struct_impls.iter().any(|(_, i)| i.as_str() == cls) {
             return true;
         }
         self.class_dispatch.supers.values().any(|v| v.iter().any(|s| s == cls))
@@ -15119,6 +15306,44 @@ impl<'a> LoweringContext<'a> {
                 cands.push(((id as i64) + 1, fi, key));
             }
         }
+        // w74d：静态类型为接口时，合并「直接实现该接口的结构体」候选。这些结构体
+        // 实例带 RTTI 头（独立 type-id 命名空间 10001 起），可与类候选一样按运行期
+        // type-id 派发。此前多实现者场景按确定性顺序取首个静态实现，导致
+        // `Array<Shape> = [Sq(3), Rect(2,5)]` 中 Rect 被误派发到 Sq.area（读成 4）。
+        if !self.class_dispatch.type_ids.contains_key(static_cls) {
+            let mut struct_cands: Vec<(i64, u32, String)> = Vec::new();
+            for (s, iface) in &self.class_dispatch.struct_impls {
+                if iface.as_str() == static_cls
+                    || self.class_dispatch.is_subtype(iface.as_str(), static_cls)
+                {
+                    let Some(&sid) = self.class_dispatch.struct_type_ids.get(s) else {
+                        continue;
+                    };
+                    // w74d：静态类型带泛型实参时，按候选结构体实现该接口的实参过滤
+                    // （`Container<Int64>` 不应混入 `Wrap$String`，否则 get() 返回
+                    // 类型不一致生成非法 wasm）。未登记实参的候选跳过。
+                    if !static_args.is_empty() {
+                        let cand_args = self.class_dispatch.struct_supertype_args
+                            .get(s)
+                            .and_then(|v| v.iter().find(|(n, _)| n.as_str() == static_cls))
+                            .map(|(_, a)| a.clone());
+                        let Some(cand_args) = cand_args else { continue };
+                        if cand_args.len() != static_args.len()
+                            || !static_args.iter().zip(cand_args.iter())
+                                .all(|(sa, ca)| Self::types_compatible(sa, ca))
+                        {
+                            continue;
+                        }
+                    }
+                    if let Some((fi, key)) = self.resolve_class_method(s, method, arity) {
+                        struct_cands.push((sid as i64, fi, key));
+                    }
+                }
+            }
+            struct_cands.sort();
+            struct_cands.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+            cands.extend(struct_cands);
+        }
         // 以已解析方法签名为准确定返回类型（接口/多态调用点的推断可能不准）
         let real_ret = cands.iter()
             .find_map(|(_, _, k)| self.func_return_types.get(k).cloned())
@@ -15140,36 +15365,7 @@ impl<'a> LoweringContext<'a> {
             matches!(ret_ty, crate::ast::Type::Unit | crate::ast::Type::Nothing);
         let ret_ty = if is_unit_ret { crate::ast::Type::Unit } else { ret_ty };
         let ret_wasm = if is_unit_ret { ValType::I32 } else { ret_wasm };
-        // w67a：静态类型为接口、且无类实现者时，收集实现该接口的结构体方法。
-        // 结构体实例无 RTTI 头，无法按运行期 type-id 派发；此处按确定性顺序
-        // 解析候选实现并静态调用（D10 泛型 struct 实现接口）。多实现时取首个
-        // 可解析实现（泛型接口调用的已知限制）。
-        if cands.is_empty() && !self.class_dispatch.type_ids.contains_key(static_cls) {
-            let mut sc: Vec<(u32, String)> = Vec::new();
-            for (s, iface) in &self.class_dispatch.struct_impls {
-                if iface == static_cls {
-                    if let Some((fi, key)) = self.resolve_class_method(s, method, arity) {
-                        sc.push((fi, key));
-                    }
-                }
-            }
-            sc.sort();
-            sc.dedup();
-            if let Some((fi, key)) = sc.first() {
-                // 以被调方法的真实返回类型为准（调用点推断对接口泛型可能不准，
-                // 如 `c.get()` 被推断成 Unit 会丢失 i64 返回值）。
-                let (rty, rwasm) = self.func_return_types.get(key).map(|rt| match rt {
-                    crate::ast::Type::Unit | crate::ast::Type::Nothing => {
-                        (crate::ast::Type::Unit, ValType::I32)
-                    }
-                    t => (t.clone(), t.to_wasm()),
-                }).unwrap_or((ret_ty, ret_wasm));
-                return Some(CHIRExpr::new(
-                    CHIRExprKind::Call { func_idx: *fi, args: call_args },
-                    rty, rwasm,
-                ));
-            }
-        }
+        // w74d：结构体实现者候选已在上面合并进 cands；若仍为空，走下方静态回退。
         if cands.is_empty() {
             // 非层次类型（如 struct）或静态类型自身有实现：回退静态调用
             let (fi, _) = self.resolve_class_method(static_cls, method, arity)?;
@@ -15488,6 +15684,10 @@ impl<'a> LoweringContext<'a> {
     /// 目标类型名是否为本程序已知的类或接口。
     fn is_known_class_type(&self, name: &str) -> bool {
         self.class_dispatch.type_ids.contains_key(name)
+            // w74d：实现接口的结构体也带 RTTI 头，可做运行期类型判别。
+            || self.class_dispatch.struct_type_ids.contains_key(name)
+            // w74d：接口名（lowering 为每个接口建立了 supers 条目，可能无父接口）。
+            || self.class_dispatch.supers.contains_key(name)
             || self.class_dispatch.supers.values().any(|v| v.iter().any(|s| s == name))
     }
 
@@ -15501,6 +15701,13 @@ impl<'a> LoweringContext<'a> {
             if !ta.is_empty() {
                 let mangled = crate::monomorph::mangle_name(n, ta);
                 if self.class_dispatch.type_ids.contains_key(&mangled) {
+                    return mangled;
+                }
+                // w74c（D6）：泛型枚举实例（静态类型带实参，如 `Rslt<Int64,String>`）
+                // 的方法特化在 mangled 名下（`Rslt$Int64$String.render`）。返回 mangled
+                // 使虚派发回退把调用解析到特化方法，而非泛型模板——模板的载荷绑定
+                // 类型停留在 TypeParam，`v.toString()` 输出空/NUL。
+                if self.enum_defs.iter().any(|e| e.name == mangled) {
                     return mangled;
                 }
             }
@@ -15518,6 +15725,20 @@ impl<'a> LoweringContext<'a> {
                 ids.push((id as i64) + 1);
             }
         }
+        // w74d：直接实现接口的结构体（独立 type-id 命名空间）同样纳入判型链。
+        // 目标类型本身是带 RTTI 头的结构体时也须包含其自身 id（`x is Circle`）。
+        if let Some(&sid) = self.class_dispatch.struct_type_ids.get(target_cls) {
+            ids.push(sid as i64);
+        }
+        for (s, iface) in &self.class_dispatch.struct_impls {
+            if (iface == target_cls || self.class_dispatch.is_subtype(iface, target_cls)) {
+                if let Some(&sid) = self.class_dispatch.struct_type_ids.get(s) {
+                    ids.push(sid as i64);
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
         for id in ids.iter().rev() {
             let cond = CHIRExpr::new(
                 CHIRExprKind::Binary {
@@ -16814,6 +17035,39 @@ mod tests {
         let chir = ctx.lower_expr(&Expr::Bool(true)).unwrap();
         assert!(matches!(chir.kind, CHIRExprKind::Bool(true)));
         assert_eq!(chir.wasm_ty, ValType::I32);
+    }
+
+    #[test]
+    fn test_lower_string_lt_uses_str_compare() {
+        // w74a（D2/D10）：String 的 `<` 必须按内容（__str_compare）比较，
+        // 而不是把两个字符串指针当整数比较（后者结果依赖分配顺序）。
+        let type_ctx = TypeInferenceContext::new();
+        let mut fi = HashMap::new();
+        fi.insert("__str_compare".to_string(), 7u32);
+        let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let expr = Expr::Binary {
+            op: crate::ast::BinOp::Lt,
+            left: Box::new(Expr::String("a".into())),
+            right: Box::new(Expr::String("b".into())),
+        };
+        let chir = ctx.lower_expr(&expr).unwrap();
+        assert_eq!(chir.ty, Type::Bool);
+        match chir.kind {
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left, right } => {
+                match left.kind {
+                    CHIRExprKind::Call { func_idx, .. } => assert_eq!(func_idx, 7, "应调用 __str_compare"),
+                    other => panic!("左操作数应为 __str_compare 调用，实际 {:?}", other),
+                }
+                match right.kind {
+                    CHIRExprKind::Integer(0) => {}
+                    other => panic!("右操作数应为 LT 编码 0，实际 {:?}", other),
+                }
+            }
+            other => panic!("`<` 应降为 cmp(Eq)LT 判定，实际 {:?}", other),
+        }
     }
 
     #[test]

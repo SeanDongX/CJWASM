@@ -844,6 +844,21 @@ fn collect_instantiations(
                     }
                 }
             }
+            // w74c（D6）：显式类型实参的枚举变体构造 `Rslt<Int64,String>.Ok(7)`
+            // 必须驱动泛型枚举实例化（此前只收集 Call/StructInit/ConstructorCall，
+            // 枚举实例永不生成 → 枚举方法回退到泛型模板，载荷绑定类型为 TypeParam，
+            // toString 输出空/NUL）。
+            VariantConst {
+                enum_name, type_args, ..
+            } => {
+                if let Option::Some(tas) = type_args.as_ref() {
+                    if let Option::Some(n) = ge.get(enum_name) {
+                        if *n == tas.len() {
+                            ei.insert((enum_name.clone(), tas.clone()));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -905,6 +920,38 @@ fn collect_instantiations(
                 }
             }
             _ => {}
+        }
+    }
+
+    // w74c（D6）：递归收集语句块中 Let/Var/Const 类型注解引用的泛型实例
+    // （含嵌套循环块与局部函数体）。
+    fn collect_from_stmts(
+        stmts: &[Stmt],
+        gs: &std::collections::HashMap<String, usize>,
+        ge: &std::collections::HashMap<String, usize>,
+        gc: &std::collections::HashMap<String, usize>,
+        si: &mut HashSet<(String, Vec<Type>)>,
+        ei: &mut HashSet<(String, Vec<Type>)>,
+        ci: &mut HashSet<(String, Vec<Type>)>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { ty: Some(ty), .. }
+                | Stmt::Var { ty: Some(ty), .. }
+                | Stmt::Const { ty: Some(ty), .. } => {
+                    collect_from_type(ty, gs, ge, gc, si, ei, ci);
+                }
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body } => {
+                    collect_from_stmts(body, gs, ge, gc, si, ei, ci)
+                }
+                Stmt::WhileLet { body, .. } => collect_from_stmts(body, gs, ge, gc, si, ei, ci),
+                Stmt::LocalFunc(f) => collect_from_stmts(&f.body, gs, ge, gc, si, ei, ci),
+                _ => {}
+            }
         }
     }
 
@@ -979,6 +1026,27 @@ fn collect_instantiations(
                 &mut struct_insts,
                 &mut enum_insts,
                 &mut class_insts,
+            );
+        }
+    }
+
+    // P2.2 (w74c D6)：局部变量/常量类型注解中的泛型枚举实例。
+    // `let o: Rslt<Int64,String>` 是枚举实例最常见来源；此前只从函数签名/字段收集，
+    // 遗漏局部注解，使 `Rslt<Int64,String>.render()` 解析不到特化方法而回退到泛型
+    // 模板（载荷绑定为 TypeParam，toString 输出空/NUL）。仅收集枚举，保持结构体/类
+    // 实例收集范围不变（最小影响面）。
+    {
+        let mut dummy_si: HashSet<(String, Vec<Type>)> = HashSet::new();
+        let mut dummy_ci: HashSet<(String, Vec<Type>)> = HashSet::new();
+        for func in &program.functions {
+            collect_from_stmts(
+                &func.body,
+                &generic_structs,
+                &generic_enums,
+                &generic_classes,
+                &mut dummy_si,
+                &mut enum_insts,
+                &mut dummy_ci,
             );
         }
     }
@@ -1262,6 +1330,97 @@ fn collect_instantiations(
             }
             let after = func_insts.len() + struct_insts.len()
                 + enum_insts.len() + class_insts.len();
+            if after == before {
+                break;
+            }
+        }
+    }
+
+    // w74c（D6）：从已实例化的泛型类/结构体的字段类型（代入类型实参后）收集
+    // 其中引用的泛型实例。典型场景：`Holder<Int64,String>` 的字段 `r: Rslt<T,E>`
+    // 代入后为 `Rslt<Int64,String>` —— 枚举实例此前只从局部注解/显式构造收集，
+    // 遗漏“经泛型类字段持有”的枚举，使 `h.show()` 内 `r.render()` 解析不到特化
+    // 方法而回退模板（载荷绑定 TypeParam → toString 空/NUL）。迭代到不动点。
+    {
+        for _round in 0..32 {
+            let before = struct_insts.len() + enum_insts.len() + class_insts.len();
+            let class_seeds: Vec<(String, Vec<Type>)> = class_insts.iter().cloned().collect();
+            for (name, type_args) in &class_seeds {
+                let def = match program.classes.iter().find(|c| {
+                    &c.name == name && c.type_params.len() == type_args.len()
+                }) {
+                    Some(d) => d,
+                    None => continue,
+                };
+                let subst: HashMap<_, _> = def
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(type_args.iter().cloned())
+                    .collect();
+                for field in &def.fields {
+                    collect_from_type(
+                        &substitute_type(&field.ty, &subst),
+                        &generic_structs,
+                        &generic_enums,
+                        &generic_classes,
+                        &mut struct_insts,
+                        &mut enum_insts,
+                        &mut class_insts,
+                    );
+                }
+                for m in &def.methods {
+                    for p in &m.func.params {
+                        collect_from_type(
+                            &substitute_type(&p.ty, &subst),
+                            &generic_structs,
+                            &generic_enums,
+                            &generic_classes,
+                            &mut struct_insts,
+                            &mut enum_insts,
+                            &mut class_insts,
+                        );
+                    }
+                    if let Some(r) = &m.func.return_type {
+                        collect_from_type(
+                            &substitute_type(r, &subst),
+                            &generic_structs,
+                            &generic_enums,
+                            &generic_classes,
+                            &mut struct_insts,
+                            &mut enum_insts,
+                            &mut class_insts,
+                        );
+                    }
+                }
+            }
+            let struct_seeds: Vec<(String, Vec<Type>)> = struct_insts.iter().cloned().collect();
+            for (name, type_args) in &struct_seeds {
+                let def = match program.structs.iter().find(|s| {
+                    &s.name == name && s.type_params.len() == type_args.len()
+                }) {
+                    Some(d) => d,
+                    None => continue,
+                };
+                let subst: HashMap<_, _> = def
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(type_args.iter().cloned())
+                    .collect();
+                for field in &def.fields {
+                    collect_from_type(
+                        &substitute_type(&field.ty, &subst),
+                        &generic_structs,
+                        &generic_enums,
+                        &generic_classes,
+                        &mut struct_insts,
+                        &mut enum_insts,
+                        &mut class_insts,
+                    );
+                }
+            }
+            let after = struct_insts.len() + enum_insts.len() + class_insts.len();
             if after == before {
                 break;
             }
@@ -2006,6 +2165,17 @@ fn collect_method_insts(program: &Program) -> Vec<(String, Vec<Type>)> {
                         && m.func.type_params.len() == margs.len()
                 })
             })
+            // w74a（D3）：extend 中的方法级泛型成员（`extend<T> Box<T> { func
+            // map2<U> }`）同样要收集其实例化，否则调用点不改名、且 monomorph
+            // 的 extend 特化无法合成 `Box$Int64.map2$String`。
+            || program.extends.iter().any(|e| {
+                e.methods.iter().any(|m| {
+                    let short = m.name.rsplit('.').next().unwrap_or(m.name.as_str());
+                    !m.type_params.is_empty()
+                        && short == mname.as_str()
+                        && m.type_params.len() == margs.len()
+                })
+            })
         })
         .collect();
     out.sort_by_cached_key(|(n, args)| method_mangled_short(n, args));
@@ -2132,6 +2302,64 @@ fn expand_insts_from_method_insts(
                     }
                     let body_sub: Vec<Stmt> = m
                         .func
+                        .body
+                        .iter()
+                        .cloned()
+                        .map(|s| substitute_stmt(s, &subst, &empty))
+                        .collect();
+                    for s in &body_sub {
+                        s.walk(&mut |e: &Expr| match e {
+                            Expr::ConstructorCall { name, type_args: Some(tas), .. }
+                            | Expr::StructInit { name, type_args: Some(tas), .. }
+                            | Expr::Call { name, type_args: Some(tas), .. } => {
+                                if !tas.is_empty() && !tas.iter().any(contains_type_param) {
+                                    if gs.get(name) == Some(&tas.len()) {
+                                        struct_insts.insert((name.clone(), tas.clone()));
+                                    }
+                                    if ge.get(name) == Some(&tas.len()) {
+                                        enum_insts.insert((name.clone(), tas.clone()));
+                                    }
+                                    if gc.get(name) == Some(&tas.len()) {
+                                        class_insts.insert((name.clone(), tas.clone()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        });
+                    }
+                }
+            }
+        }
+        // w74a（D3）：extend 方法级泛型（`extend<T> Box<T> { func map2<U> }`）的
+        // 方法实参代入：补入其形参/返回类型/体内构造出现的具体泛型实参
+        // （如 `map2<String>` 体内 `Box<U>` → `Box<String>`）。否则 Box$String 等
+        // 不被实例化，布局表缺失使 `.v` 字段类型退回模板 TypeParam(T)。
+        for (mname, margs) in method_insts {
+            for e in &program.extends {
+                for m in &e.methods {
+                    let short = m.name.rsplit('.').next().unwrap_or(m.name.as_str());
+                    if short != mname.as_str() || m.type_params.len() != margs.len() {
+                        continue;
+                    }
+                    let subst: HashMap<String, Type> = m
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(margs.iter().cloned())
+                        .collect();
+                    for p in &m.params {
+                        collect_ty(
+                            &substitute_type(&p.ty, &subst),
+                            &gs, &ge, &gc, struct_insts, enum_insts, class_insts,
+                        );
+                    }
+                    if let Some(r) = &m.return_type {
+                        collect_ty(
+                            &substitute_type(r, &subst),
+                            &gs, &ge, &gc, struct_insts, enum_insts, class_insts,
+                        );
+                    }
+                    let body_sub: Vec<Stmt> = m
                         .body
                         .iter()
                         .cloned()
@@ -2472,9 +2700,34 @@ pub fn monomorphize_program(program: &mut Program) {
             .collect();
         new_structs.push(StructDef {
             visibility: def.visibility.clone(),
-            name: mangled_name,
+            name: mangled_name.clone(),
             type_params: vec![],
-            constraints: vec![],
+            // w74d：保留结构体级 `<: I<...>>` 约束并按实例化替换泛型实参，
+            // 供接口虚派发按静态类型实参过滤候选（此前特化实例 constraints 为空，
+            // 无法判定其实现的接口实参）。
+            constraints: def
+                .constraints
+                .iter()
+                .map(|c| {
+                    if &c.param == name {
+                        crate::ast::TypeConstraint {
+                            param: mangled_name.clone(),
+                            bounds: c.bounds.clone(),
+                            bound_args: c
+                                .bound_args
+                                .iter()
+                                .map(|args| {
+                                    args.iter()
+                                        .map(|t| substitute_type(t, &subst))
+                                        .collect()
+                                })
+                                .collect(),
+                        }
+                    } else {
+                        c.clone()
+                    }
+                })
+                .collect(),
             fields,
             inits: def.inits.clone(),
             primary_ctor_params: def.primary_ctor_params.clone(),
@@ -2594,7 +2847,88 @@ pub fn monomorphize_program(program: &mut Program) {
     }
     program.enums.append(&mut new_enums);
 
-    // 泛型类单态化
+    // w74c（D6）：泛型枚举方法单态化。枚举成员函数被 lift 为顶级函数
+    // "Rslt.render"（隐式 this 形参为 Rslt<T,E>）。此前只特化了枚举变体定义，
+    // 方法仍停留在泛型形态：`Rslt<Int64,String>.render()` 在调用点解析不到
+    // `Rslt$Int64$String.render` 而回退到模板，`match(this)` 的载荷绑定类型仍是
+    // TypeParam，其 `toString()` 输出空串/NUL（String 载荷变成定长 NUL）。这里为
+    // 每个枚举实例复制一份方法，替换 this/返回/体中的类型参数（与结构体方法同法）。
+    {
+        let method_snapshot: Vec<Function> = program
+            .functions
+            .iter()
+            .filter(|f| f.type_params.is_empty() && f.extern_import.is_none())
+            .cloned()
+            .collect();
+        let mut specialized_enum_methods: Vec<Function> = Vec::new();
+        for (name, type_args) in &enum_insts_sorted {
+            let def = match program
+                .enums
+                .iter()
+                .find(|e| &e.name == name && e.type_params.len() == type_args.len())
+            {
+                Some(d) => d,
+                None => continue,
+            };
+            let subst: HashMap<_, _> = def
+                .type_params
+                .iter()
+                .cloned()
+                .zip(type_args.iter().cloned())
+                .collect();
+            let mangled_name = mangle_name(name, type_args);
+            let dot_prefix = format!("{}.", name);
+            for f in &method_snapshot {
+                if !f.name.starts_with(&dot_prefix) {
+                    continue;
+                }
+                let new_name = format!("{}.{}", mangled_name, &f.name[dot_prefix.len()..]);
+                // 已存在同名（例如显式特化）或本次已生成则跳过
+                if method_snapshot.iter().any(|g| g.name == new_name)
+                    || specialized_enum_methods.iter().any(|g| g.name == new_name)
+                {
+                    continue;
+                }
+                specialized_enum_methods.push(Function {
+                    is_unsafe: f.is_unsafe,
+                    is_mut: f.is_mut,
+                    is_c_func: f.is_c_func,
+                    is_const: f.is_const,
+                    visibility: f.visibility.clone(),
+                    name: new_name,
+                    type_params: vec![],
+                    constraints: vec![],
+                    params: f
+                        .params
+                        .iter()
+                        .map(|p| Param {
+                            name: p.name.clone(),
+                            ty: substitute_type(&p.ty, &subst),
+                            default: p
+                                .default
+                                .as_ref()
+                                .map(|d| substitute_expr(d.clone(), &subst, &rewrites)),
+                            variadic: p.variadic,
+                            is_named: p.is_named,
+                            is_inout: p.is_inout,
+                        })
+                        .collect(),
+                    return_type: f.return_type.as_ref().map(|t| substitute_type(t, &subst)),
+                    throws: f.throws.clone(),
+                    body: f
+                        .body
+                        .iter()
+                        .cloned()
+                        .map(|s| substitute_stmt(s, &subst, &rewrites))
+                        .collect(),
+                    extern_import: None,
+                });
+            }
+        }
+        program.functions.extend(specialized_enum_methods);
+    }
+
+
     let mut new_classes = Vec::new();
     for (name, type_args) in &class_insts_sorted {
         let def = program
@@ -2856,6 +3190,76 @@ pub fn monomorphize_program(program: &mut Program) {
                         .collect(),
                     extern_import: None,
                 });
+                // w74a（D3）：extend 方法自身带方法级类型参数（`func map2<U>`）时，
+                // 上面的类级特化把方法级 `U` 原样留空（type_params 清空、体内仍是
+                // `Box<U>`/`(T)->U`），构造出的对象类型实参未绑定 → 调用点拿到指针
+                // 垃圾。这里按 collect_method_insts 收集的方法级实参（`map2<String>`
+                // 已在 substitute_expr 中改名为 `map2$String`）为每个组合合成
+                // `Box$Int64.map2$String`，class 级 T 与方法级 U 同时代入，命名与
+                // class 自身方法级特化（w72c）一致。
+                if !f.type_params.is_empty() {
+                    let short = f.name.rsplit('.').next().unwrap_or(f.name.as_str()).to_string();
+                    let mut matches: Vec<&Vec<Type>> = method_insts.iter()
+                        .filter(|(n, ta)| n == &short && ta.len() == f.type_params.len())
+                        .map(|(_, ta)| ta)
+                        .collect();
+                    matches.sort_by_cached_key(|ta| {
+                        ta.iter().map(type_mangle_suffix).collect::<Vec<_>>().join("$")
+                    });
+                    matches.dedup();
+                    for margs in matches {
+                        let mut subst2 = subst.clone();
+                        for (tp, ta) in f.type_params.iter().zip(margs.iter()) {
+                            subst2.insert(tp.clone(), ta.clone());
+                        }
+                        let suffix = method_mangled_short(&short, margs);
+                        let new_name2 = format!("{}.{}", mangled_name, suffix);
+                        if program.functions.iter().any(|g| g.name == new_name2)
+                            || specialized_extend_methods.iter().any(|g| g.name == new_name2)
+                        {
+                            continue;
+                        }
+                        let params2: Vec<Param> = f.params.iter().map(|p| {
+                            let ty = if p.name == "this" {
+                                match &p.ty {
+                                    Type::Struct(n, _) if n == name => {
+                                        Type::Struct(mangled_name.clone(), vec![])
+                                    }
+                                    other => substitute_type(other, &subst2),
+                                }
+                            } else {
+                                substitute_type(&p.ty, &subst2)
+                            };
+                            Param {
+                                name: p.name.clone(),
+                                ty,
+                                default: p.default.as_ref()
+                                    .map(|d| substitute_expr(d.clone(), &subst2, &rewrites)),
+                                variadic: p.variadic,
+                                is_named: p.is_named,
+                                is_inout: p.is_inout,
+                            }
+                        }).collect();
+                        specialized_extend_methods.push(Function {
+                            is_unsafe: f.is_unsafe,
+                            is_mut: f.is_mut,
+                            is_c_func: f.is_c_func,
+                            is_const: f.is_const,
+                            visibility: f.visibility.clone(),
+                            name: new_name2,
+                            type_params: vec![],
+                            constraints: vec![],
+                            params: params2,
+                            return_type: f.return_type.as_ref()
+                                .map(|t| substitute_type(t, &subst2)),
+                            throws: f.throws.clone(),
+                            body: f.body.iter().cloned()
+                                .map(|s| substitute_stmt(s, &subst2, &rewrites))
+                                .collect(),
+                            extern_import: None,
+                        });
+                    }
+                }
             }
         }
         program.functions.extend(specialized_extend_methods);
@@ -3263,6 +3667,39 @@ mod tests {
             names.iter().any(|n| n.as_str() == "Pair$Int64.swapped"),
             "应生成 Pair$Int64.swapped，实际函数名={:?}",
             names
+        );
+    }
+
+    #[test]
+    fn test_w74a_generic_extend_method_level_specialized() {
+        // w74a（D3）：`extend<T> Box<T> { func map2<U> }` 的方法级类型实参
+        // 应随 `map2<String>` 调用点特化为 `Box$Int64.map2$String`，体内
+        // `Box<U>` 代入为 `Box<String>`，并实例化 Box$String（供布局表使用）。
+        let mut program = crate::pipeline::parse_source(
+            "class Box<T> {\n    let v: T\n    init(v: T) { this.v = v }\n}\n\
+             extend<T> Box<T> {\n    func map2<U>(f: (T) -> U): Box<U> { return Box<U>(f(v)) }\n}\n\
+             main(): Int64 {\n    let b = Box<Int64>(7)\n    let c = b.map2<String>({ x => \"v\" + x.toString() })\n    return 0\n}\n",
+        )
+        .unwrap();
+        monomorphize_program(&mut program);
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.name == "Box$Int64.map2$String")
+            .unwrap_or_else(|| panic!(
+                "应生成 Box$Int64.map2$String，实际={:?}",
+                program.functions.iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+            ));
+        assert_eq!(
+            f.return_type,
+            Some(Type::Struct("Box".to_string(), vec![Type::String])),
+            "返回类型应为 Box<String>"
+        );
+        // Box$String 必须被实例化（否则字段布局退回模板 TypeParam(T)）。
+        assert!(
+            program.classes.iter().any(|c| c.name == "Box$String"),
+            "应实例化 Box$String，实际类={:?}",
+            program.classes.iter().map(|c| c.name.clone()).collect::<Vec<_>>()
         );
     }
 

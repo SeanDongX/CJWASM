@@ -1264,7 +1264,7 @@ impl<'a> LoweringContext<'a> {
         // w55c：String 键走内容哈希版 put（键按 i32 指针传入）。
         let key_is_str = matches!(k_ty, crate::ast::Type::String);
         // w72a（D5）：键为实现 Hashable 的用户 struct 时走用户 hashCode/== 路径。
-        if !key_is_str && self.user_struct_hash_eq(&k_ty).is_some() {
+        if !key_is_str && self.user_key_hash_eq(&k_ty).is_some() {
             if let Some(e) = self.lower_hashmap_struct_call(
                 base_expr, index, Some(value), Some(&val_ty), &k_ty, 0,
             )? {

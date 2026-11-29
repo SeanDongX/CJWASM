@@ -3799,7 +3799,12 @@ impl Parser {
                     "static 成员函数不能声明 this/self 形参（10.1.2.1(15)）".to_string(),
                 ));
             }
-            if !has_self && !func.name.starts_with("static ") {
+            // w74a（D3）：static 扩展成员不插入隐式 this 首参（与 class/enum 的
+            // `!mods.is_static` 判定一致）。此前误用 `func.name.starts_with("static ")`
+            // ——函数名从不带该前缀——导致 `extend P { static func make() }` 也被
+            // 塞入 this 形参：调用点按无 this 传参，体内形参槽整体错位，工厂返回
+            // 零值/错位对象。
+            if !has_self && !mods.is_static {
                 func.params.insert(
                     0,
                     crate::ast::Param {
@@ -6186,6 +6191,32 @@ extend Nothing { func g() {} }
 extend Rune { func h() {} }
 main() {}
 "#);
+    }
+
+    #[test]
+    fn test_extend_static_member_has_no_implicit_this() {
+        // w74a（D3）：extend 中的 static 成员与 class/enum 一致，不插入隐式
+        // this 首参。此前误判使 `extend P { static func make() }` 多出 this，
+        // 调用点按无 this 传参 → 形参槽错位、工厂返回零值对象。
+        let prog = parse_source_ast(
+            "class P {\n    var n: Int64\n    init(n: Int64) { this.n = n }\n}\n\
+             extend P {\n    public static func make(x: Int64): P { return P(x) }\n    public func plus(x: Int64): Int64 { return n + x }\n}\n\
+             main() {}\n",
+        )
+        .expect("parse ok");
+        let ext = prog.extends.first().expect("应有一个 extend");
+        let make = ext.methods.iter().find(|m| m.name == "P.make").expect("应有 P.make");
+        assert!(
+            !make.params.iter().any(|p| p.name == "this"),
+            "static 扩展成员不应有隐式 this 形参，实际={:?}",
+            make.params.iter().map(|p| p.name.clone()).collect::<Vec<_>>()
+        );
+        let plus = ext.methods.iter().find(|m| m.name == "P.plus").expect("应有 P.plus");
+        assert_eq!(
+            plus.params.first().map(|p| p.name.as_str()),
+            Some("this"),
+            "实例扩展成员应有隐式 this 首参"
+        );
     }
 
     #[test]
