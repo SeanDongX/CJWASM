@@ -767,6 +767,9 @@ impl<'a> LoweringContext<'a> {
                         _ => self.expr_static_ast_ty(iterable)
                             .or_else(|| self.type_ctx.infer_expr(iterable).ok()),
                     };
+                    // w94a：HashSet<用户 Hashable> 的 for-in 改为插入序（对齐 cjc）：
+                    // 走 __hashset_iter_array 生成有序快照，再按普通数组迭代。
+                    let mut set_ord_arr: Option<crate::chir::CHIRExpr> = None;
                     match &iter_ty {
                         // w58c：Range 变量迭代 —— 走 Range 值的 start/end/step/inclusive。
                         Some(crate::ast::Type::Range) => {
@@ -814,8 +817,49 @@ impl<'a> LoweringContext<'a> {
                         Some(crate::ast::Type::Struct(n, a)) if n == "HashSet" => {
                             let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
                             let set_chir = self.lower_expr(iterable)?;
-                            let stmt = self.lower_for_hashset(var, set_chir, elem, body)?;
-                            return Ok(stmt);
+                            // 同步 #21：GC HashSet（String/类/接口元素）自带插入序
+                            // order 表迭代（lower_for_hashset → lower_for_hashset_gc），
+                            // 不走 w94a 的线性快照路径（后者把 GC ref 当 i32 头读）。
+                            let set_ty = crate::ast::Type::Struct(
+                                "HashSet".to_string(),
+                                vec![elem.clone()],
+                            );
+                            let is_gc_set =
+                                self.gc_types.gc_hashset_layout(&set_ty).is_some();
+                            // w94a：用户 Hashable 元素 → 插入序快照数组，再走数组迭代。
+                            // 同步 #21：仅线性 HashSet 走快照；GC HashSet 走 lower_for_hashset
+                            // 内部的 lower_for_hashset_gc（读 ref 槽，不能按 i32 头遍历）。
+                            if is_gc_set {
+                                let stmt = self.lower_for_hashset(var, set_chir, elem, body)?;
+                                return Ok(stmt);
+                            }
+                            if let Some((_h, eq_idx)) = self.user_key_hash_eq(&elem) {
+                                if let Some(&fi) = self.func_indices.get("__hashset_iter_array") {
+                                    let set_i32 = self.insert_cast_if_needed(set_chir, wasm_encoder::ValType::I32);
+                                    let esize = match elem.to_wasm() {
+                                        wasm_encoder::ValType::I64 | wasm_encoder::ValType::F64 => 8i64,
+                                        _ => 4i64,
+                                    };
+                                    set_ord_arr = Some(crate::chir::CHIRExpr::new(
+                                        crate::chir::CHIRExprKind::Call {
+                                            func_idx: fi,
+                                            args: vec![
+                                                set_i32,
+                                                crate::chir::CHIRExpr::int_const(esize, crate::ast::Type::Int32),
+                                                crate::chir::CHIRExpr::int_const(eq_idx as i64, crate::ast::Type::Int32),
+                                            ],
+                                        },
+                                        crate::ast::Type::Array(Box::new(elem.clone())),
+                                        wasm_encoder::ValType::I32,
+                                    ));
+                                } else {
+                                    let stmt = self.lower_for_hashset(var, set_chir, elem, body)?;
+                                    return Ok(stmt);
+                                }
+                            } else {
+                                let stmt = self.lower_for_hashset(var, set_chir, elem, body)?;
+                                return Ok(stmt);
+                            }
                         }
                         // w84b(D3/D4)：LinkedList/ArrayStack 以 ArrayList 运行时布局
                         // 表示（len@0、data_ptr@8、i64 槽），按同一路径迭代；此前
@@ -842,7 +886,10 @@ impl<'a> LoweringContext<'a> {
                     // for (elem in arr) → 数组迭代
                     // let __arr = arr; let __idx = 0; let __len = arr.length;
                     // while (__idx < __len) { let elem = arr[__idx]; body; __idx++ }
-                    let arr_chir = self.lower_expr(iterable)?;
+                    let arr_chir = match set_ord_arr {
+                        Some(e) => e,
+                        None => self.lower_expr(iterable)?,
+                    };
                     // 阶段 6（6b-1）：`Array<String>`（`$GArr$Str`）以
                     // array.len / array.get 迭代（线性头布局不适用）。class/Any
                     // 的 GC array 保持既有线性迭代路径（阶段 6 范围外）。
@@ -3607,6 +3654,11 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Tuple(vec![k_ty.clone(), v_ty.clone()]),
             ValType::I32,
         );
+        // w94a：值侧 `__hashmap_get_struct` 经 call_indirect 派发到用户 operator ==，
+        // 其函数体可能构造元组并使用 scratch 槽 88；TupleNew 自身也把元组指针暂存
+        // 在 scratch 88，若元素求值发生在指针暂存之后会覆盖该指针（for-in 读回
+        // 错误的元组，v 变成 eq 形参指针）。先把含调用的元素溢出到局部变量。
+        let tuple_new = self.spill_tuple_elements(tuple_new);
         let tuple_let = CHIRStmt::Let { local_idx: tuple_local, value: tuple_new };
 
         body_block.stmts.insert(0, tuple_let);
