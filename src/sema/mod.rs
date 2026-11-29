@@ -27262,7 +27262,9 @@ fn gather_block_returns<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
 fn check_return_literal_types(program: &Program, errors: &mut Vec<SemanticError>) {
     let inspect = |name: &str,
                    return_type: Option<&Type>,
+                   params: &[Param],
                    body: &[Stmt],
+                   other_sigs: &[&[Param]],
                    errors: &mut Vec<SemanticError>| {
         let mut rets: Vec<&Expr> = Vec::new();
         gather_fn_returns(body, &mut rets);
@@ -27307,10 +27309,14 @@ fn check_return_literal_types(program: &Program, errors: &mut Vec<SemanticError>
                     ),
                 });
             }
-            // 直接递归且无返回类型标注：无法推断（仅限顶层自由函数；成员方法
-            // 可能通过同名重载解析到其它实现，保守跳过）。
+            // 直接递归且无返回类型标注：无法推断（仅限顶层自由函数）。w82b：
+            // 同名重载感知——仅当该调用按实参类型无法解析到任何其它同名重载、
+            // 只能解析到自身时才判定为递归；解析不到精确重载时保守放行。
             let last = name.rsplit('.').next().unwrap_or(name);
-            let self_called = !name.contains('.') && rets_self_call(body, last);
+            let self_called = !name.contains('.') && {
+                let vars = local_var_types_full(params, body);
+                rets_self_call(body, last, params, other_sigs, &vars)
+            };
             if self_called {
                 errors.push(SemanticError {
                     message: format!(
@@ -27322,11 +27328,20 @@ fn check_return_literal_types(program: &Program, errors: &mut Vec<SemanticError>
         }
     };
 
-    fn rets_self_call(body: &[Stmt], name: &str) -> bool {
+    fn rets_self_call(
+        body: &[Stmt],
+        name: &str,
+        params: &[Param],
+        other_sigs: &[&[Param]],
+        vars: &HashMap<String, Type>,
+    ) -> bool {
         let mut found = false;
         // 自定义遍历：不进入嵌套函数/lambda。
         struct V<'a> {
             name: &'a str,
+            params: &'a [Param],
+            other_sigs: &'a [&'a [Param]],
+            vars: &'a HashMap<String, Type>,
             found: &'a mut bool,
         }
         impl<'a> V<'a> {
@@ -27366,7 +27381,15 @@ fn check_return_literal_types(program: &Program, errors: &mut Vec<SemanticError>
                 }
                 match e {
                     Expr::Call { name, args, named_args, .. } => {
-                        if name == self.name {
+                        if name == self.name
+                            && call_is_self_recursive(
+                                args,
+                                named_args,
+                                self.params,
+                                self.other_sigs,
+                                self.vars,
+                            )
+                        {
                             *self.found = true;
                             return;
                         }
@@ -27413,6 +27436,9 @@ fn check_return_literal_types(program: &Program, errors: &mut Vec<SemanticError>
         }
         let mut v = V {
             name,
+            params,
+            other_sigs,
+            vars,
             found: &mut found,
         };
         v.stmts(body);
@@ -27420,23 +27446,118 @@ fn check_return_literal_types(program: &Program, errors: &mut Vec<SemanticError>
     }
 
     for f in &program.functions {
-        inspect(&f.name, f.return_type.as_ref(), &f.body, errors);
+        let other_sigs: Vec<&[Param]> = program
+            .functions
+            .iter()
+            .filter(|g| g.name == f.name && !std::ptr::eq(*g, f))
+            .map(|g| g.params.as_slice())
+            .collect();
+        inspect(
+            &f.name,
+            f.return_type.as_ref(),
+            &f.params,
+            &f.body,
+            &other_sigs,
+            errors,
+        );
     }
     for c in &program.classes {
         for m in &c.methods {
+            let other_sigs: Vec<&[Param]> = c
+                .methods
+                .iter()
+                .filter(|n| n.func.name == m.func.name && !std::ptr::eq(&n.func, &m.func))
+                .map(|n| n.func.params.as_slice())
+                .collect();
             inspect(
                 &m.func.name,
                 m.func.return_type.as_ref(),
+                &m.func.params,
                 &m.func.body,
+                &other_sigs,
                 errors,
             );
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
-            inspect(&m.name, m.return_type.as_ref(), &m.body, errors);
+            let other_sigs: Vec<&[Param]> = ext
+                .methods
+                .iter()
+                .filter(|n| n.name == m.name && !std::ptr::eq(*n, m))
+                .map(|n| n.params.as_slice())
+                .collect();
+            inspect(
+                &m.name,
+                m.return_type.as_ref(),
+                &m.params,
+                &m.body,
+                &other_sigs,
+                errors,
+            );
         }
     }
+}
+
+/// w82b：判断函数体内的一次同名调用是否真的解析回自身（重载感知）。
+///
+/// - 无其它同名重载：同名调用必然解析到自身（保持原有判定）。
+/// - 存在其它同名重载：仅当自身签名可接受实参、且**所有**其它同名重载都
+///   明确不可接受时才判为递归；任一其它重载可接受或实参类型不可判定时
+///   保守放行（不产生误拒）。
+fn call_is_self_recursive(
+    args: &[Expr],
+    named_args: &[(String, Expr)],
+    params: &[Param],
+    other_sigs: &[&[Param]],
+    vars: &HashMap<String, Type>,
+) -> bool {
+    if other_sigs.is_empty() {
+        return true;
+    }
+    if sig_may_accept(args, named_args, params, vars) != Some(true) {
+        return false;
+    }
+    for sig in other_sigs {
+        if sig_may_accept(args, named_args, sig, vars) != Some(false) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 一次调用能否在类型层面绑定到给定形参签名：
+/// `Some(true)` 可接受、`Some(false)` 明确不可接受、`None` 条件不足（保守）。
+fn sig_may_accept(
+    args: &[Expr],
+    named_args: &[(String, Expr)],
+    params: &[Param],
+    vars: &HashMap<String, Type>,
+) -> Option<bool> {
+    // 命名实参、默认值、变长形参：无法安全判定。
+    if !named_args.is_empty() {
+        return None;
+    }
+    if params
+        .iter()
+        .any(|p| p.variadic || p.is_named || p.default.is_some())
+    {
+        return None;
+    }
+    let ps = strip_self_params(params);
+    if ps.len() != args.len() {
+        return Some(false);
+    }
+    for (a, p) in args.iter().zip(ps.iter()) {
+        let k = classify_arg(a, vars);
+        if matches!(k, ArgClass::Unknown) {
+            return None;
+        }
+        if !arg_param_ok(&k, &p.ty) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// 一次调用候选的形参签名（已剥离 `this`/`self` 接收者）。
@@ -40533,6 +40654,27 @@ main() {}"#,
         );
         // 正例：引用顶层常量。
         assert_valid("let g = 3\nfunc f(s!: Int64 = g) {}\nmain() {}\n");
+    }
+
+    #[test]
+    fn test_w82b_overload_aware_recursion() {
+        // w82b：同名重载函数相互调用不应被判为递归（S1 正例根因）。
+        assert_valid(
+            "func getBit(x: UInt8, idx: UInt8) { x + idx }\n\
+             func getBit(x: Int8, idx: UInt8) { getBit(UInt8(x), idx) }\n\
+             main() { getBit(Int8(1), 0) }\n",
+        );
+        // 实参可精确判定只匹配另一重载：放行。
+        assert_valid(
+            "func f(x: Int8) { 1 }\nfunc f(x: String) { f(Int8(1)) }\nmain() { f(\"s\") }\n",
+        );
+        // 重载 + 实参类型不可判定：保守放行（不误拒）。
+        assert_valid(
+            "func f(x: Int8) { 0 }\nfunc f(x: String) { f(g()) }\n\
+             func g(): Int8 { 1 }\nmain() {}\n",
+        );
+        // 唯一名字的直接递归仍须标注返回类型（保持 5.1.4(8)）。
+        assert_invalid("func r(n: Int32) { if (n != 1) { r(n - 1) } }\nmain() {}\n");
     }
 
     #[test]
