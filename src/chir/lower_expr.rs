@@ -18138,6 +18138,18 @@ impl<'a> LoweringContext<'a> {
                 if self.class_dispatch.type_ids.contains_key(&mangled) {
                     return mangled;
                 }
+                // w82d（D17 残留）：泛型**结构体**实例（静态类型带实参但名字保留为模板名
+                // `Box<Int64>`，如数组元素 `arr[0]`）的特化字段布局/方法注册在 mangled
+                // 名下（`Box$Int64`）。泛型模板结构体不进入 `type_ids`（仅类进入），故此前
+                // 未在此返回特化名，虚派发退回以模板名 `Box` 为起点 → 候选为空 → 静态回退
+                // 解析到模板方法 `Box.get`（无 RTTI 头，字段偏移 0），把元素首 4 字节 RTTI
+                // type-id 当作字段读出。改为：mangled 结构体存在（字段布局或类字段表登记，
+                // 与 specialized_only 判定同源）时同样返回特化名。
+                if self.class_field_info.contains_key(&mangled)
+                    || self.struct_field_offsets.contains_key(&mangled)
+                {
+                    return mangled;
+                }
                 // w74c（D6）：泛型枚举实例（静态类型带实参，如 `Rslt<Int64,String>`）
                 // 的方法特化在 mangled 名下（`Rslt$Int64$String.render`）。返回 mangled
                 // 使虚派发回退把调用解析到特化方法，而非泛型模板——模板的载荷绑定
@@ -22208,6 +22220,38 @@ mod tests {
         assert_eq!(chir.wasm_ty, ValType::I32);
         assert!(matches!(chir.kind, CHIRExprKind::Block(_)),
             "类 is 应降级为读 type id 的 Block，实际 {:?}", chir.kind);
+    }
+
+    #[test]
+    fn test_w82d_dispatch_class_name_specialized_struct() {
+        // w82d：泛型结构体实例（静态类型保留模板名 `Box<Int64>`，如数组元素
+        // `arr[0]`）应把派发起点解析到特化结构体名 `Box$Int64`，否则虚派发回退到
+        // 泛型模板方法（字段偏移 0）把 RTTI type-id 当字段读出。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let co = HashMap::new(); let ci = HashMap::new();
+        let mut so: HashMap<String, HashMap<String, u32>> = HashMap::new();
+        let mut box_i64_fields = HashMap::new();
+        box_i64_fields.insert("v".to_string(), 4u32);
+        so.insert("Box$Int64".to_string(), box_i64_fields);
+        let ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        // 模板名 + 具体实参 → 特化结构体名（存在时）
+        assert_eq!(
+            ctx.dispatch_class_name(
+                &Type::Struct("Box".into(), vec![Type::Int64]),
+                "Box",
+            ),
+            "Box$Int64",
+        );
+        // 无特化登记 → 原样回退
+        assert_eq!(
+            ctx.dispatch_class_name(
+                &Type::Struct("Wrap".into(), vec![Type::Int64]),
+                "Wrap",
+            ),
+            "Wrap",
+        );
     }
 
     #[test]
