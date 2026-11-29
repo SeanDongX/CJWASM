@@ -30,10 +30,17 @@
 // oq=Some(Q(7))
 // nq=None
 
-class Point {
+class Point <: Equatable<Point> {
     var v: Int64;
     init(v: Int64) {
         this.v = v
+    }
+    // w70b（项 5，compat 语义）：Array<Point>.contains/indexOf 要求 Point <: Equatable<Point>。
+    public operator func ==(o: Point): Bool {
+        return this.v == o.v
+    }
+    public operator func !=(o: Point): Bool {
+        return this.v != o.v
     }
 }
 

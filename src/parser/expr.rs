@@ -2447,6 +2447,29 @@ impl Parser {
                             });
                         }
                         if matches!(self.peek(), Some(Token::Dot) | Some(Token::LBrace)) {
+                            // w71a（D4）：`Type<Args>.method<Params>(...)` 这类“以泛型类
+                            // 前缀限定的泛型静态方法调用”（如 `Gen<Int64>.of<Int64>(7)`）。
+                            // 此前类型实参 `<Args>` 被丢弃，调用只能落到泛型模板方法
+                            // `Gen.of`（未特化，构造/读字段按错误宽度），静态工厂返回垃圾。
+                            // 折叠为 `Call{name, type_args, args:[]}` 作 object 以保留
+                            // 类前缀实参，供 CHIR lowering 解析到单态化类 `Gen$Int64.of`。
+                            // 仅在 `.<member><` 形态下启用，避免影响 `Type<Args>.Variant`
+                            // 枚举变体与 `Option<Args>.None`（后者已在上方特判）。
+                            if self.peek() == Some(&Token::Dot)
+                                && matches!(self.peek_at(1), Some(Token::Ident(_)))
+                                && matches!(self.peek_at(2), Some(Token::Lt))
+                            {
+                                if let Some(tas) = type_args.clone() {
+                                    if !tas.is_empty() {
+                                        return Ok(Expr::Call {
+                                            name,
+                                            type_args: Some(tas),
+                                            args: Vec::new(),
+                                            named_args: Vec::new(),
+                                        });
+                                    }
+                                }
+                            }
                             Ok(Expr::Var(name))
                         } else {
                             Ok(fold_func_value_ref(name, type_args))

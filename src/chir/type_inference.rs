@@ -106,6 +106,52 @@ impl TypeInferenceContext {
     }
 
     /// 从程序构建上下文
+    /// w71c（D10）：整型常量表达式求值（仅 Int64 字面量、已折叠 const 名、
+    /// 基本整数运算）；不可折叠返回 None。
+    fn fold_const_int(e: &Expr, consts: &HashMap<String, i64>) -> Option<i64> {
+        match e {
+            Expr::Integer(n) => Some(*n),
+            Expr::Var(name) => consts.get(name.as_str()).copied(),
+            Expr::Unary { op, expr } => {
+                let v = Self::fold_const_int(expr, consts)?;
+                match op {
+                    UnaryOp::Neg => Some(v.wrapping_neg()),
+                    UnaryOp::BitNot => Some(!v),
+                    _ => None,
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                let a = Self::fold_const_int(left, consts)?;
+                let b = Self::fold_const_int(right, consts)?;
+                match op {
+                    BinOp::Add => Some(a.wrapping_add(b)),
+                    BinOp::Sub => Some(a.wrapping_sub(b)),
+                    BinOp::Mul => Some(a.wrapping_mul(b)),
+                    BinOp::Div => {
+                        if b == 0 { None } else { a.checked_div(b) }
+                    }
+                    BinOp::Mod => {
+                        if b == 0 { None } else { a.checked_rem(b) }
+                    }
+                    BinOp::Shl => {
+                        if !(0..64).contains(&b) { None } else { a.checked_shl(b as u32) }
+                    }
+                    BinOp::Shr => {
+                        if !(0..64).contains(&b) { None } else { a.checked_shr(b as u32) }
+                    }
+                    BinOp::BitAnd => Some(a & b),
+                    BinOp::BitOr => Some(a | b),
+                    BinOp::BitXor => Some(a ^ b),
+                    BinOp::Pow => {
+                        if !(0..63).contains(&b) { None } else { a.checked_pow(b as u32) }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn from_program(program: &Program) -> Self {
         let mut ctx = Self::new();
 
@@ -149,8 +195,12 @@ impl TypeInferenceContext {
                         | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::UIntNative
                 );
                 if int_like {
-                    if let crate::ast::Expr::Integer(n) = &c.init {
-                        ctx.global_consts.insert(c.name.clone(), *n);
+                    // w71c（D10）：整型 const/let 链按声明序常量折叠（字面量、已折叠的
+                    // 前序 const、整数二元/一元运算），使 `static const X = C + 1` 等
+                    // 在静态初始化期（早于 __init_globals）也得到正确值，与 cjc 的
+                    // 编译期 const 语义一致。任一操作数不可折叠则不内联（走全局槽）。
+                    if let Some(v) = Self::fold_const_int(&c.init, &ctx.global_consts) {
+                        ctx.global_consts.insert(c.name.clone(), v);
                     }
                 }
             }
@@ -446,6 +496,18 @@ impl TypeInferenceContext {
                         .map_or(false, |vs| vs.contains(method))
                     {
                         return Ok(Type::Struct(en.clone(), vec![]));
+                    }
+                }
+                // w71b(D7)：静态方法链式调用 `Type.method(...)`（如
+                // `E.make(0).describe()`）的返回类型。解析器把 `Type.method`
+                // 记为 MethodCall{Var(Type)}，此前仅枚举变体与内建 parse 特判，
+                // 其余静态方法按 receiver 推断失败（Int32），使外层方法无法解析
+                // 到枚举/类方法而静默返回 0（描述串为空）。
+                if let Expr::Var(n) = object.as_ref() {
+                    let key_arity = format!("{}.{}${}", n, method, args.len());
+                    let key = format!("{}.{}", n, method);
+                    if let Some(sig) = self.functions.get(&key_arity).or_else(|| self.functions.get(&key)) {
+                        return Ok(sig.return_ty.clone());
                     }
                 }
                 // w62c：std.convert 的 `Int64.parse` / `Float64.parse` 静态调用。

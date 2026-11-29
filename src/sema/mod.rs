@@ -9489,6 +9489,18 @@ impl<'a, 'i> InstantiationScan<'a, 'i> {
                 self.scan_named(named_args);
             }
             Expr::MethodCall { object, args, named_args, .. } => {
+                // w71a/w71c：`Type<Args>.member<...>(...)` 被 parser 折叠为
+                // `Call{name: Type, type_args, args: []}` 作方法 object——这是类型
+                // 前缀而非构造调用，不得触发「抽象类/接口不能被实例化」检查。
+                if let Expr::Call { name: _, type_args: Some(ta), args: oargs, named_args: onamed, .. } =
+                    object.as_ref()
+                {
+                    if !ta.is_empty() && oargs.is_empty() && onamed.is_empty() {
+                        self.scan_exprs(args);
+                        self.scan_named(named_args);
+                        return;
+                    }
+                }
                 self.scan_expr(object);
                 self.scan_exprs(args);
                 self.scan_named(named_args);
