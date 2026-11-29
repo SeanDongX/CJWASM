@@ -1145,6 +1145,11 @@ struct Checker<'a> {
     /// 是否启用“未定义标识符”严格检查：仅对无（复杂）import 的单文件程序开启，
     /// 避免把导入符号误判为未定义。
     strict_scope: bool,
+    /// w89a(n06)：当前正在检查的顶层泛型函数「类型参数 → 上界名列表」。
+    /// 仅在 check_function 设置；用于判定无上界的泛型类型参数上的比较运算非法。
+    active_tp_bounds: HashMap<String, Vec<String>>,
+    /// w89a(n06)：变量名 → 其声明类型为类型参数时的参数名（`a: T` → "a" → "T"）。
+    tp_vars: HashMap<String, String>,
     /// 正在检查“成员访问接收者”（`X.f` / `X.m()` 中的 X）时的深度计数。
     /// 该上下文下大写首字母名可能是命名空间/类型限定（如 `LibC.mallocCString`），
     /// 不能仅凭“未知大写名”判为未定义，故在 `strict_allow_name` 中放行。
@@ -2809,6 +2814,8 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         cur_interface: None,
         cur_owner: None,
         strict_scope,
+        active_tp_bounds: HashMap::new(),
+        tp_vars: HashMap::new(),
         strict_member_obj_depth: 0,
         owner_members,
         self_init_ok: Vec::new(),
@@ -6471,8 +6478,21 @@ impl<'a> Checker<'a> {
         if func.body.is_empty() {
             return;
         }
+        // w89a(n06)：记录当前泛型函数的类型参数与上界，供函数体内「无上界泛型
+        // 类型参数上的比较运算」判定使用（仅顶层自由函数启用，保守）。
+        let saved_tp_bounds = std::mem::take(&mut self.active_tp_bounds);
+        for tp in &func.type_params {
+            self.active_tp_bounds.entry(tp.clone()).or_default();
+        }
+        for c in &func.constraints {
+            self.active_tp_bounds
+                .entry(c.param.clone())
+                .or_default()
+                .extend(c.bounds.iter().cloned());
+        }
         let ret = func.return_type.as_ref().map(|t| self.ty_of_ann(t));
         self.check_params_body_extra(&func.params, &func.body, None, ret);
+        self.active_tp_bounds = saved_tp_bounds;
     }
 
     /// 5.1.2.1(2)：局部函数形参中的非命名形参必须位于命名形参之前。
@@ -6530,6 +6550,10 @@ impl<'a> Checker<'a> {
     ) {
         let mut scope = extra.cloned().unwrap_or_default();
         for p in params {
+            // w89a(n06)：登记「变量名 → 声明类型参数名」，供无上界泛型比较判定。
+            if let Type::TypeParam(tp) = &p.ty {
+                self.tp_vars.insert(p.name.clone(), tp.clone());
+            }
             let ty = if p.variadic {
                 Ty::Unknown
             } else {
@@ -8704,6 +8728,55 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w89a（n03）：同一模式内绑定变量名不得重复（cjc：`redefinition of
+    /// declaration 'x'`，如 `case A(x, x)`）。裸变体名（`B`/`None` 等）不是绑定，
+    /// 不计入重复；`Or` 各备选独立绑定，不合并判定。
+    fn check_pattern_dup_bindings(&mut self, p: &Pattern) {
+        let mut names: Vec<String> = Vec::new();
+        self.collect_pattern_bindings(p, &mut names);
+        let mut seen: HashSet<String> = HashSet::new();
+        for n in names {
+            if !seen.insert(n.clone()) {
+                self.err(format!(
+                    "模式绑定名 '{}' 重复定义（4.4.1.4(3)）",
+                    n
+                ));
+                break;
+            }
+        }
+    }
+
+    fn collect_pattern_bindings(&self, p: &Pattern, out: &mut Vec<String>) {
+        match p {
+            Pattern::Binding(n) => {
+                if n != "_" && !self.enum_variants.contains(n) {
+                    out.push(n.clone());
+                }
+            }
+            Pattern::Variant { payload, .. } => {
+                if let Some(pl) = payload {
+                    self.collect_pattern_bindings(pl, out);
+                }
+            }
+            Pattern::Tuple(ps) => {
+                for q in ps {
+                    self.collect_pattern_bindings(q, out);
+                }
+            }
+            Pattern::Struct { fields, .. } => {
+                for (_, q) in fields {
+                    self.collect_pattern_bindings(q, out);
+                }
+            }
+            Pattern::TypeTest { binding, .. } => {
+                if binding != "_" && !self.enum_variants.contains(binding) {
+                    out.push(binding.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// 4.4(14)/4.4.1.6(7)：带选择子的 match 对枚举必须穷尽。
     ///
     /// 保守策略：仅在单文件（strict_scope）下判定；从**被引用的变体名**反推
@@ -8727,53 +8800,108 @@ impl<'a> Checker<'a> {
         if matches!(sel_ty, Ty::Option(_)) {
             return;
         }
+        // w89a(D9)：选择子为元组（`match ((x, y))`）且全部臂均为同元组模式时，
+        // 按分量递归判定覆盖。此前把「元组模式里的枚举子模式」整体当作未覆盖
+        // 全部变体，对合法程序误报未穷尽（e02/m_matchtuple）。
+        let tuple_arity = arms
+            .first()
+            .and_then(|a| match &a.pattern {
+                Pattern::Tuple(ps) => Some(ps.len()),
+                _ => None,
+            })
+            .filter(|&n| n > 0 && arms.iter().all(|a| matches!(&a.pattern, Pattern::Tuple(ps) if ps.len() == n)));
+        if let Some(arity) = tuple_arity {
+            let mut missing_by_enum: Vec<(String, Vec<String>)> = Vec::new();
+            for j in 0..arity {
+                let pats: Vec<(&Pattern, bool)> = arms
+                    .iter()
+                    .map(|a| {
+                        let sub = match &a.pattern {
+                            Pattern::Tuple(ps) => &ps[j],
+                            _ => unreachable!(),
+                        };
+                        (sub, a.guard.is_some())
+                    })
+                    .collect();
+                if let Some((e, miss)) = self.enum_coverage_missing(&pats) {
+                    if let Some(ent) = missing_by_enum.iter_mut().find(|(n, _)| *n == e) {
+                        for m in miss {
+                            if !ent.1.contains(&m) {
+                                ent.1.push(m);
+                            }
+                        }
+                    } else {
+                        missing_by_enum.push((e, miss));
+                    }
+                }
+            }
+            for (e, miss) in missing_by_enum {
+                self.err(format!(
+                    "match 表达式未穷尽枚举 '{}'：缺少 {}（4.4(14)/4.4.1.6(7)）",
+                    e,
+                    miss.join("、")
+                ));
+            }
+            return;
+        }
+        let pats: Vec<(&Pattern, bool)> =
+            arms.iter().map(|a| (&a.pattern, a.guard.is_some())).collect();
+        if let Some((e, miss)) = self.enum_coverage_missing(&pats) {
+            self.err(format!(
+                "match 表达式未穷尽枚举 '{}'：缺少 {}（4.4(14)/4.4.1.6(7)）",
+                e,
+                miss.join("、")
+            ));
+        }
+    }
+
+    /// w89a(D9)：对一组「模式 + 是否带守卫」判定枚举覆盖，返回 (枚举名, 缺失变体)。
+    /// 出现兜底模式、无可反查的枚举、或变体名跨多个枚举时返回 None（视为无法判定，
+    /// 不报错）；完全覆盖返回 None；否则返回缺失集合。带守卫的臂不贡献完整覆盖。
+    fn enum_coverage_missing(&self, pats: &[(&Pattern, bool)]) -> Option<(String, Vec<String>)> {
+        for (p, _) in pats {
+            if pattern_is_enum_catch_all(p, &self.enum_variants) {
+                return None;
+            }
+        }
         let mut refs: Vec<String> = Vec::new();
         let mut covered: HashSet<String> = HashSet::new();
-        for arm in arms {
-            collect_pattern_variant_refs(&arm.pattern, &self.enum_variants, &mut refs);
-            if arm.guard.is_some() {
+        for (p, has_guard) in pats {
+            collect_pattern_variant_refs(p, &self.enum_variants, &mut refs);
+            if *has_guard {
                 continue;
             }
             collect_fully_covered_variants(
-                &arm.pattern,
+                p,
                 &self.enum_variants,
                 &self.enum_variant_arity,
                 &mut covered,
             );
         }
         if refs.is_empty() {
-            return;
+            return None;
         }
         let mut enum_nm: Option<String> = None;
         for r in &refs {
-            let e = match self.variant_enum.get(r) {
-                Some(e) => e.clone(),
-                None => return,
-            };
+            let e = self.variant_enum.get(r)?.clone();
             match &enum_nm {
                 None => enum_nm = Some(e),
                 Some(x) if *x == e => {}
-                Some(_) => return,
+                Some(_) => return None,
             }
         }
-        let e = match enum_nm {
-            Some(e) => e,
-            None => return,
-        };
-        let missing: Vec<String> = match self.enum_variant_sets.get(&e) {
-            Some(vs) => vs
-                .iter()
-                .filter(|(n, _)| !covered.contains(n))
-                .map(|(n, _)| n.clone())
-                .collect(),
-            None => return,
-        };
-        if !missing.is_empty() {
-            self.err(format!(
-                "match 表达式未穷尽枚举 '{}'：缺少 {}（4.4(14)/4.4.1.6(7)）",
-                e,
-                missing.join("、")
-            ));
+        let e = enum_nm?;
+        let missing: Vec<String> = self
+            .enum_variant_sets
+            .get(&e)?
+            .iter()
+            .filter(|(n, _)| !covered.contains(n))
+            .map(|(n, _)| n.clone())
+            .collect();
+        if missing.is_empty() {
+            None
+        } else {
+            Some((e, missing))
         }
     }
 
@@ -12302,6 +12430,8 @@ impl<'a> Checker<'a> {
                             "case 分支体不能为空（4.4(6)）".to_string(),
                         );
                     }
+                    // w89a（n03）：同一模式内绑定变量名不得重复（`case A(x, x)`）。
+                    self.check_pattern_dup_bindings(&arm.pattern);
                     // 空元组模式 `()` 表示 Unit 常量模式，单元素无元组模式；
                     // 只有 ≥2 元素的元组模式才要求选择子为元组类型。
                     if scalar_selector
@@ -13406,6 +13536,34 @@ impl<'a> Checker<'a> {
                         lt.name(),
                         rt.name()
                     ));
+                }
+                // w89a（n06）：无上界泛型类型参数上的关系运算非法（cjc：
+                // `invalid binary operator '<' on type 'Generics-T'`）。仅当两侧
+                // 操作数均为形如 `a: T` 的类型参数变量、且 T 无任何上界时判定；
+                // 有上界（Comparable/类等）保守放行。
+                if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq)
+                    && *lt == Ty::Unknown
+                    && *rt == Ty::Unknown
+                    && !self.active_tp_bounds.is_empty()
+                {
+                    if let (Expr::Var(l), Expr::Var(r)) = (left, right) {
+                        let tl = self.tp_vars.get(l).cloned();
+                        let tr = self.tp_vars.get(r).cloned();
+                        let unbounded = |tp: &str| {
+                            self.active_tp_bounds
+                                .get(tp)
+                                .map_or(false, |b| b.is_empty())
+                        };
+                        if let (Some(tl), Some(tr)) = (tl, tr) {
+                            if unbounded(&tl) || unbounded(&tr) {
+                                self.err(format!(
+                                    "invalid binary operator '{}' on type 'Generics-{}'（14.1.2(4)）",
+                                    bin_symbol(op),
+                                    tl
+                                ));
+                            }
+                        }
+                    }
                 }
                 Ty::Bool
             }

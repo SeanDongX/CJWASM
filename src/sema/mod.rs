@@ -703,6 +703,9 @@ pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
     // w20d：09 章泛型负例——未声明类型参数、类型参数作值、多类上界、无穷实例化、
     // 显式类型实参个数、继承泛型接口的约束满足。
     check_undefined_type_identifiers(program, &mut errors);
+    // w89a（n07）：泛型约束上界名必须能解析到已声明类型（接口/类/类型参数等），
+    // 否则 cjc 报 `undeclared type name`；此前仅 monomorph 运行期告警。
+    check_constraint_bound_names(program, &mut errors);
     check_type_param_used_as_value(program, &mut errors);
     check_multiple_class_bounds(program, &index, &mut errors);
     check_infinite_generic_instantiation(program, &mut errors);
@@ -5247,6 +5250,14 @@ fn is_prelude_identifier(name: &str) -> bool {
             | "Less"
             | "Greater"
             | "Equal"
+            | "Countable"
+            | "Resource"
+            | "LessThan"
+            | "GreaterThan"
+            | "NotEqual"
+            | "Zero"
+            | "ComparableCollection"
+            | "Joinable"
             | "Exception"
             | "Error"
             | "ArithmeticException"
@@ -5263,6 +5274,7 @@ fn is_prelude_identifier(name: &str) -> bool {
             | "CString"
             | "CStr"
             | "CFunc"
+            | "CType"
             | "Duration"
             // 常用内建函数 / 伪变量
             | "print"
@@ -33377,7 +33389,84 @@ fn check_undefined_type_identifiers(program: &Program, errors: &mut Vec<Semantic
     }
 }
 
-/// 9.5.1.1(7)：若类型的多个类上界不是同一条继承链上的类，则非法。
+/// 9.5.1.1(3)/9.1(4)：泛型约束上界必须是可解析的类型名。
+///
+/// cjc 对 `where T <: NoSuchIface`（未声明的接口）报 `undeclared type name`。
+/// 此前 cjwasm 仅把约束记入 AST，运行期单态化时打印告警后继续编译。此处对
+/// 单文件（无通配导入）做声明期校验：上界名须为用户已声明类型、类型参数或
+/// prelude 内建接口/类型。
+fn check_constraint_bound_names(program: &Program, errors: &mut Vec<SemanticError>) {
+    if !imports_allow_undefined_check(program) {
+        return;
+    }
+    let declared_tps = collect_declared_type_param_names(program);
+    let mut known: HashSet<String> = HashSet::new();
+    for c in &program.classes {
+        known.insert(c.name.clone());
+    }
+    for s in &program.structs {
+        known.insert(s.name.clone());
+    }
+    for i in &program.interfaces {
+        known.insert(i.name.clone());
+    }
+    for e in &program.enums {
+        known.insert(e.name.clone());
+    }
+    for (n, _) in &program.type_aliases {
+        known.insert(n.clone());
+    }
+    let mut all: Vec<&TypeConstraint> = Vec::new();
+    for f in &program.functions {
+        all.extend(f.constraints.iter());
+    }
+    for c in &program.classes {
+        all.extend(c.constraints.iter());
+        for m in &c.methods {
+            all.extend(m.func.constraints.iter());
+        }
+    }
+    // w89a 修正：struct/enum 没有 extends 字段，`struct S <: I` 的接口实现也落在
+    // constraints 里——它们是「实现声明」而非泛型 where 约束，不计入未声明上界检查
+    //（std.unittest 的 Measurement 等导入接口会被误拒）；其名字计入 known，
+    // 使这些类型自身方法内的 where 约束仍可通过。
+    for s in &program.structs {
+        for c in &s.constraints {
+            for b in &c.bounds {
+                known.insert(b.clone());
+            }
+        }
+    }
+    for e in &program.enums {
+        for c in &e.constraints {
+            for b in &c.bounds {
+                known.insert(b.clone());
+            }
+        }
+    }
+    for i in &program.interfaces {
+        all.extend(i.constraints.iter());
+        for m in &i.methods {
+            all.extend(m.constraints.iter());
+        }
+    }
+    let mut reported: HashSet<String> = HashSet::new();
+    for c in all {
+        for b in &c.bounds {
+            if !known.contains(b)
+                && !declared_tps.contains(b)
+                && !is_prelude_identifier(b)
+                && reported.insert(b.clone())
+            {
+                errors.push(SemanticError {
+                    message: format!("未声明的类型 '{}'（9.5.1.1(3)）", b),
+                });
+            }
+        }
+    }
+}
+
+
 fn check_multiple_class_bounds(
     program: &Program,
     index: &ProgramIndex<'_>,
