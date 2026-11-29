@@ -485,7 +485,9 @@ impl CHIRCodeGen {
     /// `ArrayList<T_ref>` 9 助手）。名字列表长度派生，杜绝硬编码漂移。
     fn extra_gc_rt(&self) -> u32 {
         let string_rt = if self.gc_types.gc_string() { GC_STRING_RT.len() as u32 } else { 0 };
-        string_rt + self.gc_types.gc_arraylist_rt_names().len() as u32
+        string_rt
+            + self.gc_types.gc_arraylist_rt_names().len() as u32
+            + self.gc_types.gc_hash_rt_names().len() as u32
     }
 
     /// 取得一个 4 字节临时内存槽（供复合字面量在求值子表达式期间暂存指针）。
@@ -1221,7 +1223,6 @@ impl CHIRCodeGen {
             for (k, name) in names.iter().enumerate() {
                 self.func_indices.insert(name.clone(), base + k as u32);
             }
-            // 按名登记形参类型（helper 当前未被 lowering 调用，2.1b 起使用）。
             let mut k = 0u32;
             for l in self.gc_types.arraylist_layouts_sorted() {
                 let anyref = ValType::Ref(RefType { nullable: true, heap_type: HeapType::ANY });
@@ -1242,6 +1243,60 @@ impl CHIRCodeGen {
                 ] {
                     self.func_param_types
                         .insert(base + k, params);
+                    k += 1;
+                }
+            }
+        }
+        // 任务包 #5（阶段 4a）：HashMap/HashSet 助手（ArrayList 助手之后）。
+        {
+            let names = self.gc_types.gc_hash_rt_names();
+            let al_count = self.gc_types.gc_arraylist_rt_names().len() as u32;
+            let base =
+                IMPORT_COUNT + user_count + RT_NAMES.len() as u32 + gc_str_count + al_count;
+            for (k, name) in names.iter().enumerate() {
+                self.func_indices.insert(name.clone(), base + k as u32);
+            }
+            let mut k = 0u32;
+            for l in self.gc_types.hashmap_layouts_sorted() {
+                let map_ref = ValType::Ref(RefType {
+                    nullable: true,
+                    heap_type: HeapType::Concrete(l.type_index),
+                });
+                let ks = self.gc_types.hashmap_key_storage(l);
+                let vs = self.gc_types.hashmap_val_storage(l);
+                for params in [
+                    vec![],
+                    vec![map_ref.clone(), ValType::I32],
+                    vec![map_ref.clone(), ks.clone(), vs.clone()],
+                    vec![map_ref.clone(), ks.clone()],
+                    vec![map_ref.clone(), ks.clone()],
+                    vec![map_ref.clone(), ks.clone()],
+                    vec![map_ref.clone()],
+                    vec![map_ref.clone()],
+                    vec![map_ref.clone(), ValType::I32],
+                    vec![map_ref.clone(), ValType::I32],
+                ] {
+                    self.func_param_types.insert(base + k, params);
+                    k += 1;
+                }
+            }
+            for l in self.gc_types.hashset_layouts_sorted() {
+                let set_ref = ValType::Ref(RefType {
+                    nullable: true,
+                    heap_type: HeapType::Concrete(l.type_index),
+                });
+                let ks = self.gc_types.hashset_elem_storage(l);
+                for params in [
+                    vec![],
+                    vec![set_ref.clone(), ValType::I32],
+                    vec![set_ref.clone(), ks.clone()],
+                    vec![set_ref.clone(), ks.clone()],
+                    vec![set_ref.clone(), ks.clone()],
+                    vec![set_ref.clone()],
+                    vec![set_ref.clone()],
+                    vec![set_ref.clone(), ValType::I32],
+                ] {
+                    self.func_param_types.insert(base + k, params);
                     k += 1;
                 }
             }
@@ -1302,7 +1357,9 @@ impl CHIRCodeGen {
             && (!self.gc_types.structs.is_empty()
                 || self.gc_types.string_type_index.is_some()
                 || self.gc_types.any_box_type_index.is_some()
-                || !self.gc_types.arraylists.is_empty())
+                || !self.gc_types.arraylists.is_empty()
+                || !self.gc_types.hashmaps.is_empty()
+                || !self.gc_types.hashsets.is_empty())
         {
             let mut layouts: Vec<&crate::chir::GcStructLayout> =
                 self.gc_types.structs.values().collect();
@@ -1452,6 +1509,56 @@ impl CHIRCodeGen {
                         shared: false,
                     },
                 });
+            }
+            // 任务包 #5（阶段 4a）：Hash 容器类型，排在数组列表之后，顺序与
+            // GcTypeMap::reindex_maps 一致：$GHashRefArr →（entry,map）×K$V →
+            // （entry,set）×T。
+            if self.gc_types.hash_ref_array_index().is_some() {
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            element_type: StorageType::Val(ValType::Ref(RefType {
+                                nullable: true,
+                                heap_type: HeapType::ANY,
+                            })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
+            let emit_struct = |subtypes: &mut Vec<SubType>,
+                               fields: Vec<crate::chir::GcField>| {
+                let fields: Vec<FieldType> = fields
+                    .iter()
+                    .map(|f| FieldType {
+                        element_type: StorageType::Val(self.gc_types.gc_field_storage_ty(f)),
+                        mutable: true,
+                    })
+                    .collect();
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Struct(StructType {
+                            fields: fields.into(),
+                        }),
+                        shared: false,
+                    },
+                });
+            };
+            for l in self.gc_types.hashmap_layouts_sorted() {
+                emit_struct(
+                    &mut subtypes,
+                    self.gc_types.hashmap_entry_fields(&l.key_ty, Some(&l.val_ty)),
+                );
+                emit_struct(&mut subtypes, self.gc_types.hashmap_fields());
+            }
+            for l in self.gc_types.hashset_layouts_sorted() {
+                emit_struct(&mut subtypes, self.gc_types.hashmap_entry_fields(&l.elem_ty, None));
+                emit_struct(&mut subtypes, self.gc_types.hashmap_fields());
             }
             if !subtypes.is_empty() {
                 let n = subtypes.len() as u32;
@@ -2335,6 +2442,58 @@ impl CHIRCodeGen {
                 rt_type_indices.push(ty);
             }
         }
+        // 任务包 #5（阶段 4a）：HashMap/HashSet 助手函数类型（与名字登记同序）。
+        for l in self.gc_types.hashmap_layouts_sorted() {
+            let map_ref = ValType::Ref(RefType {
+                nullable: true,
+                heap_type: HeapType::Concrete(l.type_index),
+            });
+            let ks = self.gc_types.hashmap_key_storage(l);
+            let vs = self.gc_types.hashmap_val_storage(l);
+            for op in crate::chir::gc::GC_HASHMAP_RT_OPS {
+                let (params, results): (Vec<ValType>, Vec<ValType>) = match *op {
+                    "new" => (vec![], vec![map_ref.clone()]),
+                    "grow" => (vec![map_ref.clone(), ValType::I32], vec![]),
+                    "put" => (vec![map_ref.clone(), ks.clone(), vs.clone()], vec![]),
+                    "get" => (vec![map_ref.clone(), ks.clone()], vec![vs.clone()]),
+                    "contains" => (vec![map_ref.clone(), ks.clone()], vec![ValType::I32]),
+                    "remove" => (vec![map_ref.clone(), ks.clone()], vec![vs.clone()]),
+                    "size" => (vec![map_ref.clone()], vec![ValType::I64]),
+                    "clear" => (vec![map_ref.clone()], vec![]),
+                    "key_at" => (vec![map_ref.clone(), ValType::I32], vec![ks.clone()]),
+                    "val_at" => (vec![map_ref.clone(), ValType::I32], vec![vs.clone()]),
+                    _ => unreachable!("unknown HashMap helper op"),
+                };
+                let ty = self.type_index(types);
+                types.ty().function(params, results);
+                functions.function(ty);
+                rt_type_indices.push(ty);
+            }
+        }
+        for l in self.gc_types.hashset_layouts_sorted() {
+            let set_ref = ValType::Ref(RefType {
+                nullable: true,
+                heap_type: HeapType::Concrete(l.type_index),
+            });
+            let ks = self.gc_types.hashset_elem_storage(l);
+            for op in crate::chir::gc::GC_HASHSET_RT_OPS {
+                let (params, results): (Vec<ValType>, Vec<ValType>) = match *op {
+                    "new" => (vec![], vec![set_ref.clone()]),
+                    "grow" => (vec![set_ref.clone(), ValType::I32], vec![]),
+                    "add" => (vec![set_ref.clone(), ks.clone()], vec![ValType::I32]),
+                    "contains" => (vec![set_ref.clone(), ks.clone()], vec![ValType::I32]),
+                    "remove" => (vec![set_ref.clone(), ks.clone()], vec![]),
+                    "size" => (vec![set_ref.clone()], vec![ValType::I64]),
+                    "clear" => (vec![set_ref.clone()], vec![]),
+                    "key_at" => (vec![set_ref.clone(), ValType::I32], vec![ks.clone()]),
+                    _ => unreachable!("unknown HashSet helper op"),
+                };
+                let ty = self.type_index(types);
+                types.ty().function(params, results);
+                functions.function(ty);
+                rt_type_indices.push(ty);
+            }
+        }
 
         rt_type_indices
     }
@@ -2563,6 +2722,9 @@ impl CHIRCodeGen {
         // ── 任务包 #4（2.1a）：--gc ArrayList<ref> 助手（GC String 助手之后，
         // 与名字/类型登记同序；未登记元素族时不发射）──
         self.emit_gc_arraylist_helpers(codes);
+        // ── 任务包 #5（阶段 4a）：--gc HashMap/HashSet 助手（ArrayList 助手之后，
+        // 与名字/类型登记同序；未登记族时不发射）──
+        self.emit_gc_hash_helpers(codes);
 
     }
 
@@ -2941,6 +3103,1191 @@ impl CHIRCodeGen {
         f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_CAP });
         f.instruction(&End);
         f
+    }
+
+    // ── 任务包 #5（阶段 4a）：HashMap/HashSet GC 运行时助手 ──────────────
+    //
+    // `$GHashMap$K$V = struct { size:i32, cap:i32, data:(ref null any-array),
+    //   modCount:i32, order:(ref null any-array), order_cap:i32, order_len:i32 }`；
+    // 条目 `$GHEntry$K$V = struct { hash:i64, key:K, val:V }`。开放寻址桶表
+    // （null=空槽，key=null 的条目为删除墓碑）；order 保存插入序条目引用
+    // （for-in 顺序）。HashSet 同构、条目无 val。
+    // 字符串键：__gc_str_wyhash 内容哈希 + __gc_str_eq；类键：哈希 0 + ref.eq。
+
+    fn gc_hash_anyref() -> ValType {
+        ValType::Ref(RefType { nullable: true, heap_type: HeapType::ANY })
+    }
+
+    fn gc_hash_ty(idx: u32) -> ValType {
+        ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(idx) })
+    }
+
+    fn gc_hash_entry_ty(idx: u32) -> ValType {
+        ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(idx) })
+    }
+
+    fn gc_hash_arr_ty(idx: u32) -> ValType {
+        ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(idx) })
+    }
+
+    fn gc_hash_push_zero(f: &mut wasm_encoder::Function, ty: ValType) {
+        use wasm_encoder::Instruction::*;
+        match ty {
+            ValType::I32 => f.instruction(&I32Const(0)),
+            ValType::I64 => f.instruction(&I64Const(0)),
+            ValType::F32 => f.instruction(&F32Const(0.0)),
+            ValType::F64 => f.instruction(&F64Const(0.0)),
+            ValType::Ref(rt) => f.instruction(&RefNull(rt.heap_type)),
+            _ => f.instruction(&I32Const(0)),
+        };
+    }
+
+    fn gc_hash_is_str(k: &crate::ast::Type) -> bool {
+        matches!(k, crate::ast::Type::String)
+    }
+
+    /// 压入键的 i64 哈希。
+    fn gc_hash_emit_hash(&self, f: &mut wasm_encoder::Function, key_local: u32, is_str: bool) {
+        use wasm_encoder::Instruction::*;
+        if is_str {
+            if let Some(&w) = self.func_indices.get(RT_GC_STR_WYHASH) {
+                f.instruction(&LocalGet(key_local));
+                f.instruction(&Call(w));
+                return;
+            }
+        }
+        f.instruction(&I64Const(0));
+    }
+
+    /// 比较条目键与查询键，压入 i32。
+    fn gc_hash_emit_eq(
+        &self,
+        f: &mut wasm_encoder::Function,
+        entry_s: u32,
+        entry_local: u32,
+        key_local: u32,
+        is_str: bool,
+    ) {
+        use wasm_encoder::Instruction::*;
+        f.instruction(&LocalGet(entry_local));
+        f.instruction(&StructGet {
+            struct_type_index: entry_s,
+            field_index: crate::chir::gc::HME_FIELD_KEY,
+        });
+        f.instruction(&LocalGet(key_local));
+        if is_str {
+            if let Some(&eq) = self.func_indices.get(RT_GC_STR_EQ) {
+                f.instruction(&Call(eq));
+            } else {
+                f.instruction(&RefEq);
+            }
+        } else {
+            f.instruction(&RefEq);
+        }
+    }
+
+    /// idx = (h & 0x7fffffff) % cap。
+    fn gc_hash_emit_idx(
+        f: &mut wasm_encoder::Function,
+        h_local: u32,
+        cap_local: u32,
+        idx_local: u32,
+    ) {
+        use wasm_encoder::Instruction::*;
+        f.instruction(&LocalGet(h_local));
+        f.instruction(&I32WrapI64);
+        f.instruction(&I32Const(0x7fffffff));
+        f.instruction(&I32And);
+        f.instruction(&LocalGet(cap_local));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(idx_local));
+    }
+
+    /// 条目键是否为墓碑（key == null）。
+    fn gc_hash_emit_tombstone(f: &mut wasm_encoder::Function, entry_s: u32, entry_local: u32) {
+        use wasm_encoder::Instruction::*;
+        f.instruction(&LocalGet(entry_local));
+        f.instruction(&StructGet {
+            struct_type_index: entry_s,
+            field_index: crate::chir::gc::HME_FIELD_KEY,
+        });
+        f.instruction(&RefIsNull);
+    }
+
+    /// 向 map/set 的 order 表追加条目引用（局部：order_new_local/ i_local）。
+    fn gc_hash_emit_order_append(
+        f: &mut wasm_encoder::Function,
+        map_s: u32,
+        entry_local: u32,
+        hra: u32,
+        order_new_local: u32,
+        i_local: u32,
+    ) {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        // newarr = array.new_default HRA (order_len+1)
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&ArrayNewDefault(hra));
+        f.instruction(&LocalSet(order_new_local));
+        // i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(i_local));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(i_local));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(order_new_local));
+        f.instruction(&LocalGet(i_local));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(i_local));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&LocalGet(i_local));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(i_local));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // new[oldlen] = entry
+        f.instruction(&LocalGet(order_new_local));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&LocalGet(entry_local));
+        f.instruction(&ArraySet(hra));
+        // map.order = newarr; order_len++ ; order_cap++
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(order_new_local));
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDCAP });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDCAP });
+    }
+
+    /// 扩容 + 重哈希：`(map, newcap)`。
+    fn build_gc_hm_grow(&self, map_s: u32, entry_s: u32, hra: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let arr_ty = Self::gc_hash_arr_ty(hra);
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        // params 0=map,1=newcap; locals 2=old,3=oldcap,4=i,5=newarr,6=slot,7=entry,8=idx,9=h
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, arr_ty.clone()),
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, arr_ty.clone()),
+            (1, Self::gc_hash_anyref()),
+            (1, entry_ty),
+            (1, ValType::I32),
+            (1, ValType::I64),
+        ]);
+        // old = map.data; oldcap = map.cap
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(3));
+        // newarr = array.new_default newcap; map.data=newarr; map.cap=newcap
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayNewDefault(hra));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(5));
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        // i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(4));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // slot = old[i]
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(4));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(6));
+        // if slot != null
+        f.instruction(&LocalGet(6));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        // entry = cast; h = entry.hash; idx = ...
+        f.instruction(&LocalGet(6));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(7));
+        f.instruction(&LocalGet(7));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalSet(9));
+        Self::gc_hash_emit_idx(&mut f, 9, 1, 8);
+        // 探测到空槽
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(8));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(7));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&Br(2));
+        f.instruction(&End);
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(8));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End); // else
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(4));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// `(map) -> (ref $GHashMap)`：空表。
+    fn build_gc_hm_new(&self, map_s: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&StructNewDefault(map_s));
+        f.instruction(&End);
+        f
+    }
+
+    /// `(map, key, val) -> ()`。
+    fn build_gc_hm_put(
+        &self,
+        l: &crate::chir::GcHashMapLayout,
+        hra: u32,
+        grow_idx: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let map_s = l.type_index;
+        let entry_s = l.entry_type_index;
+        let is_str = Self::gc_hash_is_str(&l.key_ty);
+        let arr_ty = Self::gc_hash_arr_ty(hra);
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        // params 0=map,1=key,2=val; locals 3=cap,4=idx,5=h,6=slot,7=entry,8=tomb,9=order_new,10=i
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, Self::gc_hash_anyref()),
+            (1, entry_ty),
+            (1, ValType::I32),
+            (1, arr_ty),
+            (1, ValType::I32),
+        ]);
+        // h = hash(key)
+        self.gc_hash_emit_hash(&mut f, 1, is_str);
+        f.instruction(&LocalSet(5));
+        // if cap == 0 -> grow(16)
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(16));
+        f.instruction(&Call(grow_idx));
+        f.instruction(&End);
+        // cap = map.cap
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(3));
+        // if (size+1)*4 > cap*3 -> grow(cap*2); cap=map.cap
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Mul);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(3));
+        f.instruction(&I32Mul);
+        f.instruction(&I32GtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(2));
+        f.instruction(&I32Mul);
+        f.instruction(&Call(grow_idx));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(3));
+        f.instruction(&End);
+        Self::gc_hash_emit_idx(&mut f, 5, 3, 4);
+        // tomb = -1
+        f.instruction(&I32Const(-1));
+        f.instruction(&LocalSet(8));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        // slot = data[idx]
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(4));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(6));
+        f.instruction(&LocalGet(6));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        // —— 空槽：插入 ——
+        f.instruction(&StructNewDefault(entry_s));
+        f.instruction(&LocalSet(7));
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(5));
+        f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(1));
+        f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_KEY });
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(2));
+        f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_VAL });
+        // idx = tomb != -1 ? tomb : idx
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(-1));
+        f.instruction(&I32Ne);
+        f.instruction(&If(BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(8));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(4));
+        f.instruction(&End);
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(7));
+        f.instruction(&ArraySet(hra));
+        // size++; modCount++
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_MODCOUNT });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_MODCOUNT });
+        Self::gc_hash_emit_order_append(&mut f, map_s, 7, hra, 9, 10);
+        f.instruction(&Return);
+        f.instruction(&Else);
+        // —— 非空槽：比较 ——
+        f.instruction(&LocalGet(6));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(7));
+        Self::gc_hash_emit_tombstone(&mut f, entry_s, 7);
+        f.instruction(&If(BlockType::Empty));
+        // 墓碑：记录首个
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(-1));
+        f.instruction(&I32Eq);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalSet(8));
+        f.instruction(&End);
+        f.instruction(&Else);
+        // hash 相等且键相等 → 更新
+        f.instruction(&LocalGet(7));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(5));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        self.gc_hash_emit_eq(&mut f, entry_s, 7, 1, is_str);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(2));
+        f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_VAL });
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End); // tombstone if
+        f.instruction(&End); // null if
+        // idx = (idx+1)%cap
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(4));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// 查找族（get/contains 共用）：参数 0=map,1=key。
+    fn build_gc_hm_lookup(
+        &self,
+        l: &crate::chir::GcHashMapLayout,
+        hra: u32,
+        want_val: bool,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let map_s = l.type_index;
+        let entry_s = l.entry_type_index;
+        let is_str = Self::gc_hash_is_str(&l.key_ty);
+        let anyref = Self::gc_hash_anyref();
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        let ret_ty = if want_val {
+            self.gc_types.hashmap_val_storage(l)
+        } else {
+            ValType::I32
+        };
+        // params 0,1; locals 2=cap,3=idx,4=h,5=slot,6=entry
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, anyref),
+            (1, entry_ty),
+        ]);
+        // cap = map.cap; if 0 -> 默认
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        if want_val {
+            Self::gc_hash_push_zero(&mut f, ret_ty.clone());
+        } else {
+            f.instruction(&I32Const(0));
+        }
+        f.instruction(&Return);
+        f.instruction(&End);
+        self.gc_hash_emit_hash(&mut f, 1, is_str);
+        f.instruction(&LocalSet(4));
+        Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        if want_val {
+            Self::gc_hash_push_zero(&mut f, ret_ty.clone());
+        } else {
+            f.instruction(&I32Const(0));
+        }
+        f.instruction(&Return);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(6));
+        Self::gc_hash_emit_tombstone(&mut f, entry_s, 6);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(6));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, is_str);
+        f.instruction(&If(BlockType::Empty));
+        if want_val {
+            f.instruction(&LocalGet(6));
+            f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_VAL });
+        } else {
+            f.instruction(&I32Const(1));
+        }
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        if want_val {
+            Self::gc_hash_push_zero(&mut f, ret_ty);
+        } else {
+            f.instruction(&I32Const(0));
+        }
+        f.instruction(&End);
+        f
+    }
+
+    /// `(map,key) -> val`：删除（返回旧值；墓碑 + order 移除）。
+    fn build_gc_hm_remove(
+        &self,
+        l: &crate::chir::GcHashMapLayout,
+        hra: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let map_s = l.type_index;
+        let entry_s = l.entry_type_index;
+        let is_str = Self::gc_hash_is_str(&l.key_ty);
+        let anyref = Self::gc_hash_anyref();
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        let ret_ty = self.gc_types.hashmap_val_storage(l);
+        // params 0,1; locals 2=cap,3=idx,4=h,5=slot,6=entry,7=i,8=j,9=tomb
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, anyref),
+            (1, entry_ty),
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, entry_ty),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        Self::gc_hash_push_zero(&mut f, ret_ty.clone());
+        f.instruction(&Return);
+        f.instruction(&End);
+        self.gc_hash_emit_hash(&mut f, 1, is_str);
+        f.instruction(&LocalSet(4));
+        Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        Self::gc_hash_push_zero(&mut f, ret_ty.clone());
+        f.instruction(&Return);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(6));
+        Self::gc_hash_emit_tombstone(&mut f, entry_s, 6);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(6));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, is_str);
+        f.instruction(&If(BlockType::Empty));
+        // 墓碑覆盖
+        f.instruction(&StructNewDefault(entry_s));
+        f.instruction(&LocalSet(9));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(9));
+        f.instruction(&ArraySet(hra));
+        // size--
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        // order 移除：i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(7));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(7));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalGet(6));
+        f.instruction(&RefEq);
+        f.instruction(&If(BlockType::Empty));
+        // j = i; 左移
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalSet(8));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(8));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // order_len--
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&End);
+        f.instruction(&LocalGet(7));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(7));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // 返回旧值
+        f.instruction(&LocalGet(6));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_VAL });
+        f.instruction(&Return);
+        f.instruction(&End); // eq
+        f.instruction(&End); // hash
+        f.instruction(&End); // tombstone
+        f.instruction(&End); // slot-null
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        Self::gc_hash_push_zero(&mut f, ret_ty);
+        f.instruction(&End);
+        f
+    }
+
+    /// `(map) -> i64`：size。
+    fn build_gc_hm_size(&self, map_s: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&End);
+        f
+    }
+
+    /// `(map) -> ()`：clear。
+    fn build_gc_hm_clear(&self, map_s: u32, hra: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        for field in [
+            HM_FIELD_CAP,
+            HM_FIELD_SIZE,
+            HM_FIELD_MODCOUNT,
+            HM_FIELD_ORDLEN,
+            HM_FIELD_ORDCAP,
+        ] {
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Const(0));
+            f.instruction(&StructSet { struct_type_index: map_s, field_index: field });
+        }
+        for field in [HM_FIELD_DATA, HM_FIELD_ORDER] {
+            f.instruction(&LocalGet(0));
+            f.instruction(&RefNull(HeapType::Concrete(hra)));
+            f.instruction(&StructSet { struct_type_index: map_s, field_index: field });
+        }
+        f.instruction(&End);
+        f
+    }
+
+    /// `(map, i) -> key`：插入序第 i 个条目的键。
+    fn build_gc_hm_key_at(
+        &self,
+        map_s: u32,
+        entry_s: u32,
+        hra: u32,
+        want_val: bool,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&StructGet {
+            struct_type_index: entry_s,
+            field_index: if want_val { HME_FIELD_VAL } else { HME_FIELD_KEY },
+        });
+        f.instruction(&End);
+        f
+    }
+
+    // ── HashSet 助手（与 map 同构，无 val）──
+
+    fn build_gc_hs_add(
+        &self,
+        l: &crate::chir::GcHashSetLayout,
+        hra: u32,
+        grow_idx: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let map_s = l.type_index;
+        let entry_s = l.entry_type_index;
+        let is_str = Self::gc_hash_is_str(&l.elem_ty);
+        let arr_ty = Self::gc_hash_arr_ty(hra);
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        // params 0=set,1=key; locals 2=cap,3=idx,4=h,5=slot,6=entry,7=tomb,8=order_new,9=i
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, Self::gc_hash_anyref()),
+            (1, entry_ty),
+            (1, ValType::I32),
+            (1, arr_ty),
+            (1, ValType::I32),
+        ]);
+        self.gc_hash_emit_hash(&mut f, 1, is_str);
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(16));
+        f.instruction(&Call(grow_idx));
+        f.instruction(&End);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Mul);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(3));
+        f.instruction(&I32Mul);
+        f.instruction(&I32GtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(2));
+        f.instruction(&I32Mul);
+        f.instruction(&Call(grow_idx));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(2));
+        f.instruction(&End);
+        Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
+        f.instruction(&I32Const(-1));
+        f.instruction(&LocalSet(7));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&StructNewDefault(entry_s));
+        f.instruction(&LocalSet(6));
+        f.instruction(&LocalGet(6));
+        f.instruction(&LocalGet(4));
+        f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(6));
+        f.instruction(&LocalGet(1));
+        f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_KEY });
+        f.instruction(&LocalGet(7));
+        f.instruction(&I32Const(-1));
+        f.instruction(&I32Ne);
+        f.instruction(&If(BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(7));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(3));
+        f.instruction(&End);
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(6));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_MODCOUNT });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_MODCOUNT });
+        Self::gc_hash_emit_order_append(&mut f, map_s, 6, hra, 8, 9);
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(6));
+        Self::gc_hash_emit_tombstone(&mut f, entry_s, 6);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(7));
+        f.instruction(&I32Const(-1));
+        f.instruction(&I32Eq);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalSet(7));
+        f.instruction(&End);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(6));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, is_str);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(0));
+        f.instruction(&End);
+        f
+    }
+
+    fn build_gc_hs_contains(
+        &self,
+        l: &crate::chir::GcHashSetLayout,
+        hra: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let map_s = l.type_index;
+        let entry_s = l.entry_type_index;
+        let is_str = Self::gc_hash_is_str(&l.elem_ty);
+        let anyref = Self::gc_hash_anyref();
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, anyref),
+            (1, entry_ty),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        self.gc_hash_emit_hash(&mut f, 1, is_str);
+        f.instruction(&LocalSet(4));
+        Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(6));
+        Self::gc_hash_emit_tombstone(&mut f, entry_s, 6);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(6));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, is_str);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(0));
+        f.instruction(&End);
+        f
+    }
+
+    fn build_gc_hs_remove(
+        &self,
+        l: &crate::chir::GcHashSetLayout,
+        hra: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let map_s = l.type_index;
+        let entry_s = l.entry_type_index;
+        let is_str = Self::gc_hash_is_str(&l.elem_ty);
+        let anyref = Self::gc_hash_anyref();
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        // params 0,1; locals 2=cap,3=idx,4=h,5=slot,6=entry,7=i,8=j,9=tomb
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, anyref),
+            (1, entry_ty),
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, entry_ty),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        self.gc_hash_emit_hash(&mut f, 1, is_str);
+        f.instruction(&LocalSet(4));
+        Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Return);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(6));
+        Self::gc_hash_emit_tombstone(&mut f, entry_s, 6);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(6));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, is_str);
+        f.instruction(&If(BlockType::Empty));
+        // 墓碑
+        f.instruction(&StructNewDefault(entry_s));
+        f.instruction(&LocalSet(9));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(9));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        // order 移除
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(7));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(7));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalGet(6));
+        f.instruction(&RefEq);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalSet(8));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(8));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&End);
+        f.instruction(&LocalGet(7));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(7));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&Return);
+        f.instruction(&End); // eq
+        f.instruction(&End); // hash
+        f.instruction(&End); // tombstone
+        f.instruction(&End); // slot-null
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// 发出全部 hash 容器助手（与 `gc_hash_rt_names` 同序：map 族 → set 族）。
+    fn emit_gc_hash_helpers(&self, codes: &mut CodeSection) {
+        let Some(hra) = self.gc_types.hash_ref_array_index() else { return };
+        for l in self.gc_types.hashmap_layouts_sorted() {
+            let key = crate::chir::GcTypeMap::hashmap_key(&l.key_ty, &l.val_ty);
+            let name = |op: &str| {
+                self.func_indices[&crate::chir::GcTypeMap::gc_hashmap_rt_name(op, &key)]
+            };
+            codes.function(&self.build_gc_hm_new(l.type_index));
+            codes.function(&self.build_gc_hm_grow(l.type_index, l.entry_type_index, hra));
+            codes.function(&self.build_gc_hm_put(l, hra, name("grow")));
+            codes.function(&self.build_gc_hm_lookup(l, hra, true));
+            codes.function(&self.build_gc_hm_lookup(l, hra, false));
+            codes.function(&self.build_gc_hm_remove(l, hra));
+            codes.function(&self.build_gc_hm_size(l.type_index));
+            codes.function(&self.build_gc_hm_clear(l.type_index, hra));
+            codes.function(&self.build_gc_hm_key_at(l.type_index, l.entry_type_index, hra, false));
+            codes.function(&self.build_gc_hm_key_at(l.type_index, l.entry_type_index, hra, true));
+        }
+        for l in self.gc_types.hashset_layouts_sorted() {
+            let name = |op: &str| {
+                self.func_indices
+                    [&crate::chir::GcTypeMap::gc_hashset_rt_name(op, &l.elem_name)]
+            };
+            codes.function(&self.build_gc_hm_new(l.type_index));
+            codes.function(&self.build_gc_hm_grow(l.type_index, l.entry_type_index, hra));
+            codes.function(&self.build_gc_hs_add(l, hra, name("grow")));
+            codes.function(&self.build_gc_hs_contains(l, hra));
+            codes.function(&self.build_gc_hs_remove(l, hra));
+            codes.function(&self.build_gc_hm_size(l.type_index));
+            codes.function(&self.build_gc_hm_clear(l.type_index, hra));
+            codes.function(&self.build_gc_hm_key_at(l.type_index, l.entry_type_index, hra, false));
+        }
     }
 
     /// (linear str) -> ref str：把线性 `[len][utf8]` 拷成 GC array i8。

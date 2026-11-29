@@ -94,6 +94,59 @@ pub const AL_FIELD_MODCOUNT: u32 = 3;
 pub const GC_ARRAYLIST_RT_OPS: &[&str] =
     &["new", "append", "get", "set", "insert", "remove", "size", "clone", "grow"];
 
+/// 任务包 #5（阶段 4a）：`HashMap<K,V>` 的 GC struct 布局。
+///
+/// `$GHashMap$K$V = struct { size:i32, cap:i32, data:(ref null $GHashRefArr),
+/// modCount:i32, order:(ref null $GHashRefArr), order_cap:i32, order_len:i32 }`。
+/// `data` 为开放寻址桶表（anyref 元素指向 `$GHEntry$K$V` 或 null）；`order`
+/// 为插入序条目表（for-in 按此顺序）。条目 struct：
+/// `$GHEntry$K$V = struct { hash:i64, key:K存储, val:V存储 }`。
+#[derive(Debug, Clone)]
+pub struct GcHashMapLayout {
+    /// `$GHashMap$K$V` struct 类型索引。
+    pub type_index: u32,
+    /// `$GHEntry$K$V` struct 类型索引。
+    pub entry_type_index: u32,
+    /// 键的 mangle 名（`String`/类名）。
+    pub key_name: String,
+    /// 值的 mangle 名。
+    pub val_name: String,
+    pub key_ty: Type,
+    pub val_ty: Type,
+}
+
+/// 任务包 #5（阶段 4a）：`HashSet<T_ref>` 的 GC struct 布局。
+/// 与 HashMap 同构（无 val）：条目 `$GHSetEntry$T = struct { hash:i64, key:T }`。
+#[derive(Debug, Clone)]
+pub struct GcHashSetLayout {
+    pub type_index: u32,
+    pub entry_type_index: u32,
+    pub elem_name: String,
+    pub elem_ty: Type,
+}
+
+/// 任务包 #5：`$GHashMap$` 字段索引（顺序即声明顺序）。
+pub const HM_FIELD_SIZE: u32 = 0;
+pub const HM_FIELD_CAP: u32 = 1;
+pub const HM_FIELD_DATA: u32 = 2;
+pub const HM_FIELD_MODCOUNT: u32 = 3;
+pub const HM_FIELD_ORDER: u32 = 4;
+pub const HM_FIELD_ORDCAP: u32 = 5;
+pub const HM_FIELD_ORDLEN: u32 = 6;
+
+/// 任务包 #5：`$GHEntry$`/`$GHSetEntry$` 字段索引。
+pub const HME_FIELD_HASH: u32 = 0;
+pub const HME_FIELD_KEY: u32 = 1;
+pub const HME_FIELD_VAL: u32 = 2;
+
+/// 任务包 #5：HashMap 运行时助手基础名（每个 `(K,V)` 族一套）。
+pub const GC_HASHMAP_RT_OPS: &[&str] =
+    &["new", "grow", "put", "get", "contains", "remove", "size", "clear", "key_at", "val_at"];
+
+/// 任务包 #5：HashSet 运行时助手基础名（每个 `T` 族一套）。
+pub const GC_HASHSET_RT_OPS: &[&str] =
+    &["new", "grow", "add", "contains", "remove", "size", "clear", "key_at"];
+
 /// 叶子类 → GC struct 类型表。
 #[derive(Debug, Clone, Default)]
 pub struct GcTypeMap {
@@ -125,6 +178,17 @@ pub struct GcTypeMap {
     /// （mangle 名）。`reindex_arraylists` 会跳过这些族，使对应
     /// `ArrayList<T>` 退回线性表示，而不影响其它族/整程序 Any 盒。
     pub fallback_arraylist_elems: HashSet<String>,
+    /// 任务包 #5（阶段 4a）：程序中出现过的 `(K,V)` HashMap 对（按族去重）。
+    pub hashmap_pairs: Vec<(Type, Type)>,
+    /// 任务包 #5：程序中出现过的 `HashSet<T>` 元素类型。
+    pub hashset_elems: Vec<Type>,
+    /// 任务包 #5：已登记的 `$GHashMap$K$V` 单态化布局，键为 `K$V` mangle。
+    pub hashmaps: HashMap<String, GcHashMapLayout>,
+    /// 任务包 #5：已登记的 `$GHashSet$T` 单态化布局，键为 `T` mangle。
+    pub hashsets: HashMap<String, GcHashSetLayout>,
+    /// 任务包 #5：Hash 容器共享的 `$GHashRefArr = (array (mut anyref))` 类型索引
+    /// （存在任一 map/set 族时登记）。
+    pub hash_ref_array_type_index: Option<u32>,
     /// 全部 GC 子类型数量（struct + array + string + any box），用于类型段 rec group 计数。
     pub gc_type_count: u32,
 }
@@ -248,7 +312,10 @@ fn mark_unsafe_ty(ty: &Type, out: &mut HashSet<String>) {
             // 同样不再把实参类标记为 unsafe（元素为标量/其它容器时维持原判断）。
             let exempt = name == "Option"
                 || (GC4_ARRAYS && name == "Array")
-                || (name == "ArrayList" && args.len() == 1 && arraylist_elem_gc_shaped(&args[0]));
+                || (name == "ArrayList" && args.len() == 1 && arraylist_elem_gc_shaped(&args[0]))
+                // 任务包 #5：GC 形态 HashMap/HashSet 的键值存于 GC 条目 struct。
+                || (name == "HashMap" && args.len() == 2 && hm_static_shape(&args[0], &args[1]))
+                || (name == "HashSet" && args.len() == 1 && hashset_static_shape(&args[0]));
             if !exempt {
                 // 泛型实参中的类同样视为容器内引用
                 for a in args {
@@ -257,6 +324,12 @@ fn mark_unsafe_ty(ty: &Type, out: &mut HashSet<String>) {
             }
         }
         Type::Struct(..) => {}
+        Type::Map(k, v) => {
+            if !hm_static_shape(k, v) {
+                collect_container_structs(k, out);
+                collect_container_structs(v, out);
+            }
+        }
         _ => collect_container_structs(ty, out),
     }
 }
@@ -276,6 +349,14 @@ fn infer_init_ty(value: &crate::ast::Expr) -> Option<Type> {
                 .unwrap_or(Type::Int64);
             Some(Type::Array(Box::new(elem)))
         }
+        // 任务包 #5：元组字面量（元组是线性 8 字节槽布局，承载 String 时必须
+        // 触发整程序 String 回退，否则 GC 串 ref 写入线性槽生成非法 wasm）。
+        Expr::Tuple(elems) => Some(Type::Tuple(
+            elems
+                .iter()
+                .map(|e| infer_init_ty(e).unwrap_or(Type::Int64))
+                .collect(),
+        )),
         Expr::Some(inner) => Some(Type::Option(Box::new(
             infer_init_ty(inner).unwrap_or(Type::Int64),
         ))),
@@ -350,7 +431,108 @@ fn arraylist_elem_gc_shaped(elem: &Type) -> bool {
 }
 
 /// 任务包 #4：递归收集 `ArrayList<T>` 出现的元素类型（按 mangle 名去重）。
+/// 任务包 #5（阶段 4a）：扫描过程中顺带收集的 HashMap/HashSet 类型。
+/// 复用既有 `collect_arraylist_*` 全 AST 遍历（在 `collect_arraylist_ty` 入口
+/// 调用 [`scan_type_containers`]，构造调用处调用 [`scan_ctor_containers`]）。
+thread_local! {
+    static CONTAINER_SCAN: std::cell::RefCell<(Vec<(Type, Type)>, Vec<Type>)> =
+        std::cell::RefCell::new((Vec::new(), Vec::new()));
+}
+
+fn record_map_pair(k: &Type, v: &Type) {
+    CONTAINER_SCAN.with(|c| c.borrow_mut().0.push((k.clone(), v.clone())));
+}
+
+fn record_set_elem(t: &Type) {
+    CONTAINER_SCAN.with(|c| c.borrow_mut().1.push(t.clone()));
+}
+
+/// 递归扫描类型中的 `Map<K,V>`/`Struct("HashMap")`/`Struct("HashSet")`。
+fn scan_type_containers(ty: &Type) {
+    match ty {
+        Type::Map(k, v) => {
+            record_map_pair(k, v);
+            scan_type_containers(k);
+            scan_type_containers(v);
+        }
+        Type::Struct(n, a) if n == "HashMap" && a.len() == 2 => {
+            record_map_pair(&a[0], &a[1]);
+            for x in a {
+                scan_type_containers(x);
+            }
+        }
+        Type::Struct(n, a) if n == "HashSet" && a.len() == 1 => {
+            record_set_elem(&a[0]);
+            scan_type_containers(&a[0]);
+        }
+        Type::Array(t) | Type::VArray(t, _) | Type::Slice(t) | Type::Option(t) => {
+            scan_type_containers(t)
+        }
+        Type::Result(a, b) => {
+            scan_type_containers(a);
+            scan_type_containers(b);
+        }
+        Type::Struct(_, args) => {
+            for x in args {
+                scan_type_containers(x);
+            }
+        }
+        Type::Tuple(ts) => {
+            for t in ts {
+                scan_type_containers(t);
+            }
+        }
+        Type::Function { params, ret } => {
+            for p in params {
+                scan_type_containers(p);
+            }
+            if let Some(r) = ret.as_ref() {
+                scan_type_containers(r);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 构造调用 `HashMap<K,V>()` / `HashSet<T>()` 的显式类型实参。
+fn scan_ctor_containers(name: &str, type_args: &Option<Vec<Type>>) {
+    let Some(ts) = type_args else { return };
+    if name == "HashMap" && ts.len() == 2 {
+        record_map_pair(&ts[0], &ts[1]);
+    } else if name == "HashSet" && ts.len() == 1 {
+        record_set_elem(&ts[0]);
+    }
+    for t in ts {
+        scan_type_containers(t);
+    }
+}
+
+/// 任务包 #5：收集程序中的 HashMap 对与 HashSet 元素类型（去重保序）。
+fn collect_map_elems(program: &Program) -> (Vec<(Type, Type)>, Vec<Type>) {
+    CONTAINER_SCAN.with(|c| *c.borrow_mut() = (Vec::new(), Vec::new()));
+    let _ = collect_arraylist_elems(program);
+    let (pairs, sets) = CONTAINER_SCAN.with(|c| c.borrow().clone());
+    let mut seen: HashSet<String> = HashSet::new();
+    let pairs = pairs
+        .into_iter()
+        .filter(|(k, v)| {
+            seen.insert(format!(
+                "{}\u{0}{}",
+                type_mangle_suffix(k),
+                type_mangle_suffix(v)
+            ))
+        })
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let sets = sets
+        .into_iter()
+        .filter(|t| seen.insert(type_mangle_suffix(t)))
+        .collect();
+    (pairs, sets)
+}
+
 fn collect_arraylist_ty(ty: &Type, out: &mut Vec<Type>, seen: &mut HashSet<String>) {
+    scan_type_containers(ty);
     if let Some(elem) = arraylist_elem_of(ty) {
         if seen.insert(type_mangle_suffix(elem)) {
             out.push(elem.clone());
@@ -421,8 +603,9 @@ fn map_lambda_syntactic_ret(e: &crate::ast::Expr) -> Option<Type> {
 fn collect_arraylist_expr(e: &crate::ast::Expr, out: &mut Vec<Type>, seen: &mut HashSet<String>) {
     use crate::ast::Expr;
     match e {
-        Expr::Call { type_args, args, named_args, .. }
-        | Expr::ConstructorCall { type_args, args, named_args, .. } => {
+        Expr::Call { name, type_args, args, named_args, .. }
+        | Expr::ConstructorCall { name, type_args, args, named_args, .. } => {
+            scan_ctor_containers(name, type_args);
             collect_arraylist_targs(type_args, out, seen);
             for a in args {
                 collect_arraylist_expr(a, out, seen);
@@ -452,7 +635,8 @@ fn collect_arraylist_expr(e: &crate::ast::Expr, out: &mut Vec<Type>, seen: &mut 
                 collect_arraylist_expr(a, out, seen);
             }
         }
-        Expr::StructInit { type_args, fields, .. } => {
+        Expr::StructInit { name, type_args, fields, .. } => {
+            scan_ctor_containers(name, type_args);
             collect_arraylist_targs(type_args, out, seen);
             for (_, v) in fields {
                 collect_arraylist_expr(v, out, seen);
@@ -857,12 +1041,61 @@ fn option_gc_shaped(ty: &Type) -> bool {
     arraylist_elem_gc_shaped(inner)
 }
 
+/// 任务包 #5：`HashMap<K,V>`/`HashSet<T>` 是否可能以 GC 表示承载 String/类。
+/// 静态近似（不解析类表）：键为 String/Struct（类或枚举），值为标量/String/
+/// Struct/Option<ref>。实际登记（`reindex_maps`）再按当前映射严格筛选——静态
+/// 多放行的场合由 CHIR 安全网（ref 泄漏 → 回退 String/类后重降）兜底。
+fn hm_static_shape(k: &Type, v: &Type) -> bool {
+    let key_ok = matches!(k, Type::String) || matches!(k, Type::Struct(..));
+    let val_ok = is_value_field_ty(v)
+        || matches!(v, Type::Unit)
+        || matches!(v, Type::String)
+        || matches!(v, Type::Struct(..))
+        || option_inner(v).map_or(false, |i| {
+            matches!(i, Type::String) || matches!(i, Type::Struct(..))
+        });
+    key_ok && val_ok
+}
+
+fn hashset_static_shape(t: &Type) -> bool {
+    matches!(t, Type::String) || matches!(t, Type::Struct(..))
+}
+
+/// `Type::Map` 或 `Struct("HashMap",[K,V])` 的键值类型。
+pub fn hashmap_kv_of(ty: &Type) -> Option<(&Type, &Type)> {
+    match ty {
+        Type::Map(k, v) => Some((k.as_ref(), v.as_ref())),
+        Type::Struct(n, a) if n == "HashMap" && a.len() == 2 => Some((&a[0], &a[1])),
+        _ => None,
+    }
+}
+
+/// `Struct("HashSet",[T])` 的元素类型。
+pub fn hashset_elem_of(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Struct(n, a) if n == "HashSet" && a.len() == 1 => Some(&a[0]),
+        _ => None,
+    }
+}
+
 fn is_linear_container_of_string(ty: &Type) -> bool {
     // 任务包 #4（2.1b）：`ArrayList<T_ref>` 的元素存于 GC array（`$GArrayList$T`），
     // 不再属于「线性容器承载 String」——否则整程序 String 被回退线性、数组列表
     // 类型无从登记。仅豁免 GC ref 形态元素（标量/其它容器仍按线性判断）。
     if let Type::Struct(n, args) = ty {
         if n == "ArrayList" && args.len() == 1 && arraylist_elem_gc_shaped(&args[0]) {
+            return false;
+        }
+    }
+    // 任务包 #5（阶段 4a）：GC 形态的 HashMap/HashSet 键值存于 GC 条目 struct
+    // （ref 字段），不再属于「线性容器承载 String」。
+    if let Some((k, v)) = hashmap_kv_of(ty) {
+        if hm_static_shape(k, v) {
+            return false;
+        }
+    }
+    if let Some(t) = hashset_elem_of(ty) {
+        if hashset_static_shape(t) {
             return false;
         }
     }
@@ -893,6 +1126,17 @@ fn is_linear_container_of_string(ty: &Type) -> bool {
 fn type_forces_string_fallback(ty: &Type) -> bool {
     if let Type::Struct(n, args) = ty {
         if n == "ArrayList" && args.len() == 1 && arraylist_elem_gc_shaped(&args[0]) {
+            return false;
+        }
+    }
+    // 任务包 #5：GC 形态 HashMap/HashSet 字段（条目 struct ref）豁免。
+    if let Some((k, v)) = hashmap_kv_of(ty) {
+        if hm_static_shape(k, v) {
+            return false;
+        }
+    }
+    if let Some(t) = hashset_elem_of(ty) {
+        if hashset_static_shape(t) {
             return false;
         }
     }
@@ -1094,7 +1338,7 @@ pub fn string_must_fallback(program: &Program) -> bool {
 }
 /// 与 `monomorph::type_mangle_suffix` 对齐的类型后缀（用于把泛型实参类型
 /// 还原为单态化后的类名，如 `Stack<Int64>` → `Stack$Int64`）。
-fn type_mangle_suffix(ty: &Type) -> String {
+pub fn type_mangle_suffix(ty: &Type) -> String {
     match ty {
         Type::Int8 => "Int8".into(),
         Type::Int16 => "Int16".into(),
@@ -1214,6 +1458,8 @@ impl GcTypeMap {
             }
         }
         // 任务包 #4（2.1a）：扫描程序中的 `ArrayList<T>` 元素类型，供类型段登记。
+        // 任务包 #5：同一次遍历顺带收集 HashMap/HashSet 族。
+        let (hashmap_pairs, hashset_elems) = collect_map_elems(program);
         let arraylist_elems = collect_arraylist_elems(program);
         Self::build_from_classes_with(
             &program.classes,
@@ -1222,6 +1468,8 @@ impl GcTypeMap {
             string_gc,
             allow_any_box,
             arraylist_elems,
+            hashmap_pairs,
+            hashset_elems,
         )
     }
 
@@ -1233,6 +1481,7 @@ impl GcTypeMap {
         string_gc: bool,
         allow_any_box: bool,
     ) -> Self {
+        let (hashmap_pairs, hashset_elems) = collect_map_elems(program);
         let arraylist_elems = collect_arraylist_elems(program);
         Self::build_from_classes_with(
             &program.classes,
@@ -1241,6 +1490,8 @@ impl GcTypeMap {
             string_gc,
             allow_any_box,
             arraylist_elems,
+            hashmap_pairs,
+            hashset_elems,
         )
     }
 
@@ -1262,7 +1513,9 @@ impl GcTypeMap {
 
     /// 从类定义构建映射（不做容器分析；仅供测试/无 unsafe 信息时使用）。
     pub fn build_from_classes(classes: &[ClassDef], enabled: bool) -> Self {
-        Self::build_from_classes_with(classes, enabled, &HashSet::new(), true, true, Vec::new())
+        Self::build_from_classes_with(
+            classes, enabled, &HashSet::new(), true, true, Vec::new(), Vec::new(), Vec::new(),
+        )
     }
 
     fn build_from_classes_with(
@@ -1272,6 +1525,8 @@ impl GcTypeMap {
         string_gc: bool,
         allow_any_box: bool,
         arraylist_elems: Vec<Type>,
+        hashmap_pairs: Vec<(Type, Type)>,
+        hashset_elems: Vec<Type>,
     ) -> Self {
         let mut map = GcTypeMap {
             enabled,
@@ -1284,6 +1539,11 @@ impl GcTypeMap {
             ref_array_type_index: None,
             arraylist_elems,
             fallback_arraylist_elems: HashSet::new(),
+            hashmap_pairs,
+            hashset_elems,
+            hashmaps: HashMap::new(),
+            hashsets: HashMap::new(),
+            hash_ref_array_type_index: None,
             gc_type_count: 0,
         };
         if !enabled {
@@ -1392,6 +1652,24 @@ impl GcTypeMap {
             // ArrayList/item 载荷族回退）。
             if let Type::Struct(n, a) = ty {
                 if n == "ArrayList" && a.len() == 1 && arraylist_elem_gc_shaped(&a[0]) {
+                    return true;
+                }
+            }
+            // 任务包 #5：GC 形态的 HashMap/HashSet 字段是 GC struct 可空 ref 字段。
+            if let Some((k, v)) = hashmap_kv_of(ty) {
+                let key_ok = matches!(k, Type::String) || field_ok(k, candidates);
+                let val_ok = is_value_field_ty(v)
+                    || matches!(v, Type::Unit | Type::String)
+                    || field_ok(v, candidates)
+                    || option_inner(v).map_or(false, |i| {
+                        matches!(i, Type::String) || field_ok(i, candidates)
+                    });
+                if key_ok && val_ok {
+                    return true;
+                }
+            }
+            if let Some(t) = hashset_elem_of(ty) {
+                if matches!(t, Type::String) || field_ok(t, candidates) {
                     return true;
                 }
             }
@@ -1636,9 +1914,13 @@ impl GcTypeMap {
     /// `Option<ref>`、`Array<登记类>`。安全网回退后（String/Any/类被禁用）
     /// 对应族自动消失。确定性：按元素 mangle 名排序登记。
     pub fn reindex_arraylists(&mut self) {
-        self.gc_type_count = self.gc_type_count.saturating_sub(self.arraylist_extra());
+        // 任务包 #5：尾部同时悬挂数组列表与 hash 容器类型，先整体摘除再重算。
+        self.gc_type_count = self
+            .gc_type_count
+            .saturating_sub(self.arraylist_extra() + self.map_extra());
         self.clear_arraylist_types();
-        if !self.enabled || self.arraylist_elems.is_empty() {
+        self.clear_map_types();
+        if !self.enabled {
             return;
         }
         let mut elems: Vec<Type> = self
@@ -1652,43 +1934,44 @@ impl GcTypeMap {
             .collect();
         elems.sort_by_key(type_mangle_suffix);
         elems.dedup_by(|a, b| type_mangle_suffix(a) == type_mangle_suffix(b));
-        if elems.is_empty() {
-            return;
-        }
-        let needs_ref_arr = elems.iter().any(|t| !is_any_ty(t));
         let mut next = GC_TYPE_BASE + self.gc_type_count;
-        if needs_ref_arr {
-            self.ref_array_type_index = Some(next);
-            next += 1;
-        }
-        let ref_arr = self.ref_array_type_index;
-        for elem in elems {
-            let key = type_mangle_suffix(&elem);
-            let (data_index, box_idx) = if is_any_ty(&elem) {
-                // T = Any：复用 pkg2 的 any_array（元素为可空 Any 盒 ref）。
-                match (self.any_array_type_index, self.any_box_type_index) {
-                    (Some(a), b) => (a, b),
-                    _ => continue,
-                }
-            } else {
-                match ref_arr {
-                    Some(a) => (a, None),
-                    None => continue,
-                }
-            };
-            self.arraylists.insert(
-                key.clone(),
-                GcArrayListLayout {
-                    type_index: next,
-                    elem_name: key,
-                    elem_ty: elem,
-                    data_type_index: data_index,
-                    data_elem_box: box_idx,
-                },
-            );
-            next += 1;
+        if !elems.is_empty() {
+            let needs_ref_arr = elems.iter().any(|t| !is_any_ty(t));
+            if needs_ref_arr {
+                self.ref_array_type_index = Some(next);
+                next += 1;
+            }
+            let ref_arr = self.ref_array_type_index;
+            for elem in elems {
+                let key = type_mangle_suffix(&elem);
+                let (data_index, box_idx) = if is_any_ty(&elem) {
+                    // T = Any：复用 pkg2 的 any_array（元素为可空 Any 盒 ref）。
+                    match (self.any_array_type_index, self.any_box_type_index) {
+                        (Some(a), b) => (a, b),
+                        _ => continue,
+                    }
+                } else {
+                    match ref_arr {
+                        Some(a) => (a, None),
+                        None => continue,
+                    }
+                };
+                self.arraylists.insert(
+                    key.clone(),
+                    GcArrayListLayout {
+                        type_index: next,
+                        elem_name: key,
+                        elem_ty: elem,
+                        data_type_index: data_index,
+                        data_elem_box: box_idx,
+                    },
+                );
+                next += 1;
+            }
         }
         self.gc_type_count = next - GC_TYPE_BASE;
+        // 任务包 #5：随后登记 HashMap/HashSet 族（尾部追加）。
+        self.reindex_maps();
     }
 
     /// 任务包 #4：元素类型在当前映射下是否为 GC 可表示的引用。
@@ -1768,6 +2051,241 @@ impl GcTypeMap {
                 out.push(Self::gc_arraylist_rt_name(op, &l.elem_name));
             }
         }
+        out
+    }
+
+    // ── 任务包 #5（阶段 4a）：HashMap/HashSet GC 布局与助手名 ──────────────
+
+    /// 任务包 #5：尾部 hash 容器类型数量（每个族 2 个 struct + 共享 ref array）。
+    pub fn map_extra(&self) -> u32 {
+        let n = (self.hashmaps.len() + self.hashsets.len()) as u32 * 2;
+        n + u32::from(self.hash_ref_array_type_index.is_some())
+    }
+
+    fn clear_map_types(&mut self) {
+        self.hashmaps.clear();
+        self.hashsets.clear();
+        self.hash_ref_array_type_index = None;
+    }
+
+    /// HashMap 族的键（`<K>_<V>` mangle）。
+    pub fn hashmap_key(k: &Type, v: &Type) -> String {
+        format!("{}${}", type_mangle_suffix(k), type_mangle_suffix(v))
+    }
+
+    /// 任务包 #5：`(K,V)` 族在当前映射下是否可 GC 承载。
+    pub fn hashmap_family_ok(&self, k: &Type, v: &Type) -> bool {
+        // 键必须是已登记的 GC ref（String/类）；Any 盒键不作支持。
+        let key_ok = matches!(self.gc_wasm_ty(k), ValType::Ref(_)) && !is_any_ty(k);
+        let val_ok = is_value_field_ty(v)
+            || matches!(v, Type::Unit)
+            || matches!(self.gc_wasm_ty(v), ValType::Ref(_));
+        key_ok && val_ok
+    }
+
+    /// 任务包 #5：HashSet 元素是否可 GC 承载（String/登记类）。
+    pub fn hashset_elem_ok(&self, t: &Type) -> bool {
+        matches!(self.gc_wasm_ty(t), ValType::Ref(_)) && !is_any_ty(t)
+    }
+
+    fn reindex_maps(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let mut pairs: Vec<(Type, Type)> = self
+            .hashmap_pairs
+            .iter()
+            .filter(|(k, v)| self.hashmap_family_ok(k, v))
+            .cloned()
+            .collect();
+        pairs.sort_by_key(|(k, v)| Self::hashmap_key(k, v));
+        pairs.dedup_by(|a, b| Self::hashmap_key(&a.0, &a.1) == Self::hashmap_key(&b.0, &b.1));
+        let mut sets: Vec<Type> = self
+            .hashset_elems
+            .iter()
+            .filter(|t| self.hashset_elem_ok(t))
+            .cloned()
+            .collect();
+        sets.sort_by_key(type_mangle_suffix);
+        sets.dedup_by(|a, b| type_mangle_suffix(a) == type_mangle_suffix(b));
+        if pairs.is_empty() && sets.is_empty() {
+            return;
+        }
+        let mut next = GC_TYPE_BASE + self.gc_type_count;
+        self.hash_ref_array_type_index = Some(next);
+        next += 1;
+        for (k, v) in pairs {
+            let key = Self::hashmap_key(&k, &v);
+            let entry_type_index = next;
+            next += 1;
+            let type_index = next;
+            next += 1;
+            self.hashmaps.insert(
+                key.clone(),
+                GcHashMapLayout {
+                    type_index,
+                    entry_type_index,
+                    key_name: type_mangle_suffix(&k),
+                    val_name: type_mangle_suffix(&v),
+                    key_ty: k,
+                    val_ty: v,
+                },
+            );
+        }
+        for t in sets {
+            let key = type_mangle_suffix(&t);
+            let entry_type_index = next;
+            next += 1;
+            let type_index = next;
+            next += 1;
+            self.hashsets.insert(
+                key.clone(),
+                GcHashSetLayout { type_index, entry_type_index, elem_name: key, elem_ty: t },
+            );
+        }
+        self.gc_type_count = next - GC_TYPE_BASE;
+        if std::env::var("CJWASM_GC_DEBUG").is_ok()
+            && (!self.hashmaps.is_empty() || !self.hashsets.is_empty())
+        {
+            eprintln!(
+                "[gc] hash containers: maps={:?} sets={:?} hra={:?}",
+                self.hashmaps.keys().collect::<Vec<_>>(),
+                self.hashsets.keys().collect::<Vec<_>>(),
+                self.hash_ref_array_type_index,
+            );
+        }
+    }
+
+    /// 任务包 #5：`Type::Map`/`Struct("HashMap")` 的 GC struct 类型索引。
+    pub fn gc_hashmap_type_index(&self, ty: &Type) -> Option<u32> {
+        if !self.enabled {
+            return None;
+        }
+        self.gc_hashmap_layout(ty).map(|l| l.type_index)
+    }
+
+    pub fn gc_hashmap_layout(&self, ty: &Type) -> Option<&GcHashMapLayout> {
+        if !self.enabled {
+            return None;
+        }
+        let (k, v) = hashmap_kv_of(ty)?;
+        self.hashmaps.get(&Self::hashmap_key(k, v))
+    }
+
+    pub fn gc_hashset_layout(&self, ty: &Type) -> Option<&GcHashSetLayout> {
+        if !self.enabled {
+            return None;
+        }
+        let t = hashset_elem_of(ty)?;
+        self.hashsets.get(&type_mangle_suffix(t))
+    }
+
+    pub fn gc_hashset_type_index(&self, ty: &Type) -> Option<u32> {
+        self.gc_hashset_layout(ty).map(|l| l.type_index)
+    }
+
+    pub fn hashmap_layouts_sorted(&self) -> Vec<&GcHashMapLayout> {
+        let mut v: Vec<&GcHashMapLayout> = self.hashmaps.values().collect();
+        v.sort_by_key(|l| l.type_index);
+        v
+    }
+
+    pub fn hashset_layouts_sorted(&self) -> Vec<&GcHashSetLayout> {
+        let mut v: Vec<&GcHashSetLayout> = self.hashsets.values().collect();
+        v.sort_by_key(|l| l.type_index);
+        v
+    }
+
+    /// `$GHashMap$` 字段列表（codegen 类型段发射用）。
+    pub fn hashmap_fields(&self) -> Vec<GcField> {
+        let data_ty = match self.hash_ref_array_type_index {
+            Some(i) => ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(i) }),
+            None => ValType::Ref(RefType { nullable: true, heap_type: HeapType::ANY }),
+        };
+        vec![
+            GcField { name: "size".into(), offset: 0, ty: Type::Int32, storage_override: None },
+            GcField { name: "cap".into(), offset: 4, ty: Type::Int32, storage_override: None },
+            GcField { name: "data".into(), offset: 8, ty: Type::Unit, storage_override: Some(data_ty.clone()) },
+            GcField { name: "modCount".into(), offset: 12, ty: Type::Int32, storage_override: None },
+            GcField { name: "order".into(), offset: 16, ty: Type::Unit, storage_override: Some(data_ty) },
+            GcField { name: "order_cap".into(), offset: 20, ty: Type::Int32, storage_override: None },
+            GcField { name: "order_len".into(), offset: 24, ty: Type::Int32, storage_override: None },
+        ]
+    }
+
+    /// `$GHEntry$K$V` / `$GHSetEntry$T` 的字段列表。
+    pub fn hashmap_entry_fields(&self, k: &Type, v: Option<&Type>) -> Vec<GcField> {
+        let mut fields = vec![
+            GcField { name: "hash".into(), offset: 0, ty: Type::Int64, storage_override: None },
+        ];
+        let key_ty = self.gc_field_ty(k);
+        fields.push(GcField {
+            name: "key".into(),
+            offset: 8,
+            ty: k.clone(),
+            storage_override: Some(key_ty),
+        });
+        if let Some(v) = v {
+            let val_ty = self.gc_field_ty(v);
+            fields.push(GcField {
+                name: "val".into(),
+                offset: 16,
+                ty: v.clone(),
+                storage_override: Some(val_ty),
+            });
+        }
+        fields
+    }
+
+    /// 任务包 #5：GC hash 容器共享的 `(array (mut anyref))` 类型索引。
+    pub fn hash_ref_array_index(&self) -> Option<u32> {
+        self.hash_ref_array_type_index
+    }
+
+    /// 任务包 #5：键/值的存储 wasm 类型（用于助手签名与字段访问）。
+    pub fn hashmap_key_storage(&self, l: &GcHashMapLayout) -> ValType {
+        self.gc_field_ty(&l.key_ty)
+    }
+    pub fn hashmap_val_storage(&self, l: &GcHashMapLayout) -> ValType {
+        self.gc_field_ty(&l.val_ty)
+    }
+    pub fn hashset_elem_storage(&self, l: &GcHashSetLayout) -> ValType {
+        self.gc_field_ty(&l.elem_ty)
+    }
+
+    pub fn gc_hashmap_rt_name(op: &str, key: &str) -> String {
+        format!("__gc_hashmap_{}${}", op, key)
+    }
+
+    pub fn gc_hashmap_rt_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for l in self.hashmap_layouts_sorted() {
+            let key = Self::hashmap_key(&l.key_ty, &l.val_ty);
+            for op in GC_HASHMAP_RT_OPS {
+                out.push(Self::gc_hashmap_rt_name(op, &key));
+            }
+        }
+        out
+    }
+
+    pub fn gc_hashset_rt_name(op: &str, elem: &str) -> String {
+        format!("__gc_hashset_{}${}", op, elem)
+    }
+
+    pub fn gc_hashset_rt_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for l in self.hashset_layouts_sorted() {
+            for op in GC_HASHSET_RT_OPS {
+                out.push(Self::gc_hashset_rt_name(op, &l.elem_name));
+            }
+        }
+        out
+    }
+
+    /// 任务包 #5：全部 GC hash 容器助手名（map 在前、set 在后，族内按类型索引）。
+    pub fn gc_hash_rt_names(&self) -> Vec<String> {
+        let mut out = self.gc_hashmap_rt_names();
+        out.extend(self.gc_hashset_rt_names());
         out
     }
 
@@ -1957,6 +2475,33 @@ impl GcTypeMap {
             // 一致）。元素非 GC ref（标量等）时沿用线性表示。
             Type::Struct(name, args) if name == "ArrayList" && args.len() == 1 => {
                 match self.gc_arraylist_type_index(ty) {
+                    Some(idx) => ValType::Ref(RefType {
+                        nullable: false,
+                        heap_type: HeapType::Concrete(idx),
+                    }),
+                    None => ty.to_wasm(),
+                }
+            }
+            // 任务包 #5（阶段 4a）：`HashMap<K,V>` / `HashSet<T_ref>` 值 =
+            // `(ref $GHashMap$K$V)` / `(ref $GHashSet$T)`（族未登记时保持线性）。
+            Type::Map(..) => match self.gc_hashmap_type_index(ty) {
+                Some(idx) => ValType::Ref(RefType {
+                    nullable: false,
+                    heap_type: HeapType::Concrete(idx),
+                }),
+                None => ty.to_wasm(),
+            },
+            Type::Struct(name, _) if name == "HashMap" => {
+                match self.gc_hashmap_type_index(ty) {
+                    Some(idx) => ValType::Ref(RefType {
+                        nullable: false,
+                        heap_type: HeapType::Concrete(idx),
+                    }),
+                    None => ty.to_wasm(),
+                }
+            }
+            Type::Struct(name, _) if name == "HashSet" => {
+                match self.gc_hashset_type_index(ty) {
                     Some(idx) => ValType::Ref(RefType {
                         nullable: false,
                         heap_type: HeapType::Concrete(idx),
@@ -2384,5 +2929,41 @@ main(): Int64 {
         assert!(map.arraylists.is_empty());
         assert!(map.gc_arraylist_ref_array_index().is_none());
         assert!(map.gc_arraylist_rt_names().is_empty());
+    }
+
+    const PKG5_SRC: &str = r#"
+func take(m: HashMap<String, Int64>, s: HashSet<String>): Unit {}
+main(): Int64 { return 0 }
+"#;
+
+    #[test]
+    fn registers_hashmap_and_hashset_ref_families() {
+        let program = crate::pipeline::parse_source(PKG5_SRC).expect("parse ok");
+        let map = GcTypeMap::build_with(&program, true, true, true);
+        let map_ty = Type::Map(Box::new(Type::String), Box::new(Type::Int64));
+        let set_ty = Type::Struct("HashSet".into(), vec![Type::String]);
+        let hm = map.gc_hashmap_layout(&map_ty).expect("HashMap<String,Int64> registered");
+        let hs = map.gc_hashset_layout(&set_ty).expect("HashSet<String> registered");
+        // 无 class、无 ArrayList：anybox=4, anyarray=5, string=6 → hash ref arr=7,
+        // 之后 (entry,map)@8,9 与 (entry,set)@10,11。
+        assert_eq!(map.string_type_index, Some(6));
+        assert_eq!(map.hash_ref_array_index(), Some(7));
+        assert_eq!(hm.entry_type_index, 8);
+        assert_eq!(hm.type_index, 9);
+        assert_eq!(hs.entry_type_index, 10);
+        assert_eq!(hs.type_index, 11);
+        assert!(matches!(map.gc_wasm_ty(&map_ty), ValType::Ref(_)));
+        assert!(matches!(map.gc_wasm_ty(&set_ty), ValType::Ref(_)));
+        assert_eq!(map.gc_hashmap_rt_names().len(), 10);
+        assert_eq!(map.gc_hashset_rt_names().len(), 8);
+    }
+
+    #[test]
+    fn no_hash_containers_when_gc_off() {
+        let program = crate::pipeline::parse_source(PKG5_SRC).expect("parse ok");
+        let map = GcTypeMap::build_with(&program, false, true, true);
+        assert!(map.hashmaps.is_empty());
+        assert!(map.hashsets.is_empty());
+        assert!(map.gc_hash_rt_names().is_empty());
     }
 }

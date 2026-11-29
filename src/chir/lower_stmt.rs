@@ -1605,6 +1605,35 @@ impl<'a> LoweringContext<'a> {
         k_ty: crate::ast::Type,
         val_ty: crate::ast::Type,
     ) -> Result<Option<CHIRStmt>, String> {
+        // 任务包 #5（阶段 4b）：GC ref 键族的下标写 → __gc_hashmap_put$K$V。
+        {
+            let map_ty = crate::ast::Type::Map(
+                Box::new(k_ty.clone()),
+                Box::new(val_ty.clone()),
+            );
+            if let Some(l) = self.gc_hm_layout(&map_ty) {
+                let Some(put_idx) = self.gc_hm_fn("put", &l) else {
+                    return Ok(None);
+                };
+                let map_wasm = self.gc_wasm_ty(&map_ty);
+                let key_wasm = self.gc_wasm_ty(&k_ty);
+                let val_wasm = self.gc_wasm_ty(&val_ty);
+                let obj = self.lower_expr(base_expr)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm);
+                let key = self.lower_expr(index)?;
+                let key = self.insert_cast_if_needed(key, key_wasm);
+                let val = self.lower_expr(value)?;
+                let val = self.insert_cast_if_needed(val, val_wasm);
+                return Ok(Some(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Call {
+                        func_idx: put_idx,
+                        args: vec![obj, key, val],
+                    },
+                    crate::ast::Type::Unit,
+                    wasm_encoder::ValType::I32,
+                ))));
+            }
+        }
         let val_wasm = val_ty.to_wasm();
         if !matches!(val_wasm, wasm_encoder::ValType::I32
             | wasm_encoder::ValType::I64
@@ -2827,6 +2856,250 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// `for ((k, v) in map)`：扫描 16 桶（桶 20 字节：[occupied:i32][key:i64][val:i64]）。
+    /// 任务包 #5：GC HashMap for-in —— 按插入序 order 表迭代（键表序）。
+    /// 仅支持 `for ((k, v) in m)` 形态（parser 生成的 `let k = var.0` 前缀）；
+    /// 直接在循环体使用元组变量的形态暂不支持（显式报错）。
+    fn lower_for_hashmap_gc(
+        &mut self,
+        var: &str,
+        map_chir: crate::chir::CHIRExpr,
+        k_ty: crate::ast::Type,
+        v_ty: crate::ast::Type,
+        l: &crate::chir::GcHashMapLayout,
+        body: &[Stmt],
+    ) -> Result<CHIRStmt, String> {
+        use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRStmt, CHIRLValue};
+        use wasm_encoder::ValType;
+        let map_ty = crate::ast::Type::Map(Box::new(k_ty.clone()), Box::new(v_ty.clone()));
+        let map_wasm = self.gc_wasm_ty(&map_ty);
+        let Some(size_idx) = self.gc_hm_fn("size", l) else {
+            return Err("缺少 __gc_hashmap_size 助手".to_string());
+        };
+        let Some(key_at) = self.gc_hm_fn("key_at", l) else {
+            return Err("缺少 __gc_hashmap_key_at 助手".to_string());
+        };
+        let Some(val_at) = self.gc_hm_fn("val_at", l) else {
+            return Err("缺少 __gc_hashmap_val_at 助手".to_string());
+        };
+        // 提取 parser 生成的 `let <name> = <var>.<i>` 前缀绑定。
+        let mut bindings: Vec<(String, usize)> = Vec::new();
+        let mut rest: Vec<Stmt> = Vec::new();
+        for st in body {
+            if let Stmt::Let {
+                pattern: crate::ast::Pattern::Binding(name),
+                value,
+                ..
+            } = st
+            {
+                if let crate::ast::Expr::TupleIndex { object, index } = value {
+                    if let crate::ast::Expr::Var(v) = object.as_ref() {
+                        if v == var {
+                            bindings.push((name.clone(), *index as usize));
+                            continue;
+                        }
+                    }
+                }
+            }
+            rest.push(st.clone());
+        }
+        if bindings.is_empty() {
+            return Err(
+                "--gc HashMap for-in 仅支持 `for ((k, v) in m)` 解构形态".to_string(),
+            );
+        }
+        let map_local =
+            self.alloc_local_typed(format!("__for_gmap_{}", var), map_wasm.clone());
+        let len_local = self.alloc_local_typed(format!("__for_gmlen_{}", var), ValType::I32);
+        let idx_local = self.alloc_local_typed(format!("__for_gmidx_{}", var), ValType::I32);
+        let l32 =
+            |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), crate::ast::Type::Int32, ValType::I32);
+        let map_get = || CHIRExpr::new(CHIRExprKind::Local(map_local), map_ty.clone(), map_wasm.clone());
+        let mut bind_locals: Vec<(u32, crate::ast::Type, u32)> = Vec::new();
+        for (name, i) in &bindings {
+            let (fi, ty) = if *i == 0 {
+                (key_at, k_ty.clone())
+            } else {
+                (val_at, v_ty.clone())
+            };
+            let wasm = self.gc_wasm_ty(&ty);
+            let local = self.alloc_local_typed(name.clone(), wasm);
+            self.local_ast_types.insert(name.clone(), ty.clone());
+            bind_locals.push((local, ty, fi));
+        }
+        let mut body_block = self.lower_loop_body_ctx(&rest)?;
+        let make_increment = || -> CHIRStmt {
+            CHIRStmt::Assign {
+                target: CHIRLValue::Local(idx_local),
+                value: CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Add,
+                        left: Box::new(l32(idx_local)),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(1),
+                            crate::ast::Type::Int32,
+                            ValType::I32,
+                        )),
+                    },
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                ),
+            }
+        };
+        patch_continue_in_block(&mut body_block, &make_increment);
+        // 绑定：k = key_at(map, idx); v = val_at(map, idx)
+        let mut bind_stmts: Vec<CHIRStmt> = Vec::new();
+        for (local, ty, fi) in bind_locals {
+            let wasm = self.gc_wasm_ty(&ty);
+            let call = CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: fi,
+                    args: vec![map_get(), l32(idx_local)],
+                },
+                ty,
+                wasm,
+            );
+            bind_stmts.push(CHIRStmt::Let { local_idx: local, value: call });
+        }
+        body_block.stmts.splice(0..0, bind_stmts);
+        body_block.stmts.push(make_increment());
+        let len_expr = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: size_idx, args: vec![map_get()] },
+                    crate::ast::Type::Int64,
+                    ValType::I64,
+                )),
+                from_ty: ValType::I64,
+                to_ty: ValType::I32,
+            },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(l32(idx_local)),
+                right: Box::new(l32(len_local)),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: map_local, value: map_chir },
+            CHIRStmt::Let { local_idx: len_local, value: len_expr },
+            CHIRStmt::Let {
+                local_idx: idx_local,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
+            },
+            CHIRStmt::While { cond, body: body_block },
+        ];
+        Ok(CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            crate::ast::Type::Unit,
+            ValType::I32,
+        )))
+    }
+
+    /// 任务包 #5：GC HashSet for-in（按插入序 order 表迭代）。
+    fn lower_for_hashset_gc(
+        &mut self,
+        var: &str,
+        set_chir: crate::chir::CHIRExpr,
+        elem_ty: crate::ast::Type,
+        l: &crate::chir::GcHashSetLayout,
+        body: &[Stmt],
+    ) -> Result<CHIRStmt, String> {
+        use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRStmt, CHIRLValue};
+        use wasm_encoder::ValType;
+        let set_ty = crate::ast::Type::Struct("HashSet".to_string(), vec![elem_ty.clone()]);
+        let set_wasm = self.gc_wasm_ty(&set_ty);
+        let Some(size_idx) = self.gc_hs_fn("size", l) else {
+            return Err("缺少 __gc_hashset_size 助手".to_string());
+        };
+        let Some(key_at) = self.gc_hs_fn("key_at", l) else {
+            return Err("缺少 __gc_hashset_key_at 助手".to_string());
+        };
+        let set_local =
+            self.alloc_local_typed(format!("__for_gset_{}", var), set_wasm.clone());
+        let len_local = self.alloc_local_typed(format!("__for_gslen_{}", var), ValType::I32);
+        let idx_local = self.alloc_local_typed(format!("__for_gsidx_{}", var), ValType::I32);
+        let elem_wasm = self.gc_wasm_ty(&elem_ty);
+        let elem_local = self.alloc_local_typed(var.to_string(), elem_wasm.clone());
+        self.local_ast_types.insert(var.to_string(), elem_ty.clone());
+        let mut body_block = self.lower_loop_body_ctx(body)?;
+        let l32 =
+            |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), crate::ast::Type::Int32, ValType::I32);
+        let set_get =
+            || CHIRExpr::new(CHIRExprKind::Local(set_local), set_ty.clone(), set_wasm.clone());
+        let make_increment = || -> CHIRStmt {
+            CHIRStmt::Assign {
+                target: CHIRLValue::Local(idx_local),
+                value: CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Add,
+                        left: Box::new(l32(idx_local)),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(1),
+                            crate::ast::Type::Int32,
+                            ValType::I32,
+                        )),
+                    },
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                ),
+            }
+        };
+        patch_continue_in_block(&mut body_block, &make_increment);
+        let call = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: key_at,
+                args: vec![set_get(), l32(idx_local)],
+            },
+            elem_ty.clone(),
+            elem_wasm,
+        );
+        body_block
+            .stmts
+            .insert(0, CHIRStmt::Let { local_idx: elem_local, value: call });
+        body_block.stmts.push(make_increment());
+        let len_expr = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: size_idx, args: vec![set_get()] },
+                    crate::ast::Type::Int64,
+                    ValType::I64,
+                )),
+                from_ty: ValType::I64,
+                to_ty: ValType::I32,
+            },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(l32(idx_local)),
+                right: Box::new(l32(len_local)),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: set_local, value: set_chir },
+            CHIRStmt::Let { local_idx: len_local, value: len_expr },
+            CHIRStmt::Let {
+                local_idx: idx_local,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
+            },
+            CHIRStmt::While { cond, body: body_block },
+        ];
+        Ok(CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            crate::ast::Type::Unit,
+            ValType::I32,
+        )))
+    }
+
     fn lower_for_hashmap(
         &mut self,
         var: &str,
@@ -2835,6 +3108,15 @@ impl<'a> LoweringContext<'a> {
         v_ty: crate::ast::Type,
         body: &[Stmt],
     ) -> Result<CHIRStmt, String> {
+        {
+            let map_ty = crate::ast::Type::Map(
+                Box::new(k_ty.clone()),
+                Box::new(v_ty.clone()),
+            );
+            if let Some(l) = self.gc_hm_layout(&map_ty) {
+                return self.lower_for_hashmap_gc(var, map_chir, k_ty, v_ty, &l, body);
+            }
+        }
         use crate::chir::{CHIRExpr, CHIRExprKind, CHIRStmt, CHIRLValue, CHIRBlock};
         use wasm_encoder::ValType;
         let map_local = self.alloc_local_typed(format!("__for_map_{}", var), ValType::I32);
@@ -3260,6 +3542,16 @@ impl<'a> LoweringContext<'a> {
         elem_ty: crate::ast::Type,
         body: &[Stmt],
     ) -> Result<CHIRStmt, String> {
+        // 任务包 #5（阶段 4b）：GC ref 元素族的 for-in。
+        {
+            let set_ty = crate::ast::Type::Struct(
+                "HashSet".to_string(),
+                vec![elem_ty.clone()],
+            );
+            if let Some(l) = self.gc_hs_layout(&set_ty) {
+                return self.lower_for_hashset_gc(var, set_chir, elem_ty, &l, body);
+            }
+        }
         use crate::chir::{CHIRExpr, CHIRExprKind, CHIRStmt, CHIRLValue, CHIRBlock};
         use wasm_encoder::ValType;
         let set_local = self.alloc_local_typed(format!("__for_set_{}", var), ValType::I32);

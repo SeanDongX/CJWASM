@@ -1701,6 +1701,21 @@ fn lower_program_with(
         }
     }
 
+    // 任务包 #5（阶段 4a）: --gc HashMap/HashSet 助手（ArrayList 助手之后，与
+    // codegen 的 GcTypeMap::gc_hash_rt_names 同序）。
+    if !gc_types.hashmaps.is_empty() || !gc_types.hashsets.is_empty() {
+        let hash_base = rt_base
+            + rt_names.len() as u32
+            + if gc_types.gc_string() { GC_STRING_HELPERS.len() as u32 } else { 0 }
+            + gc_types.gc_arraylist_rt_names().len() as u32;
+        for (k, name) in gc_types.gc_hash_rt_names().iter().enumerate() {
+            func_indices.insert(name.clone(), hash_base + k as u32);
+            if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+                eprintln!("[gc] hash-helper {} idx={}", name, hash_base + k as u32);
+            }
+        }
+    }
+
     // w74d：直接实现接口的结构体实例带 4B RTTI 头，字段偏移整体 +4。
     let struct_rtti_names = struct_rtti_names(&program.structs);
     let struct_rtti_set: HashSet<String> = struct_rtti_names.iter().cloned().collect();
