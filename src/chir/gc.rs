@@ -204,6 +204,11 @@ pub struct GcTypeMap {
     pub iface_names: HashSet<String>,
     /// 阶段 7b：接口 GC 原型开关（env `CJWASM_GC_IFACE_PROTO`，默认关）。
     pub proto_iface: bool,
+    /// 阶段 8a（接口容器 GC 化）：接口元素 GC array 类型索引，共享单一
+    /// `$GArr$Iface = (array (mut (ref null $GObject)))`（全部接口静态类型均为
+    /// `(ref null $GObject)`，故一个 array 族即可承载任意 `Array<接口>`）。
+    /// 仅在原型开启时登记；排在全部既有 GC 类型之后、`$RefArr` 之前。
+    pub iface_array_type_index: Option<u32>,
     /// 全部 GC 子类型数量（struct + array + string + any box），用于类型段 rec group 计数。
     pub gc_type_count: u32,
 }
@@ -1637,6 +1642,7 @@ impl GcTypeMap {
             object_type_index: None,
             iface_names: iface_names.clone(),
             proto_iface,
+            iface_array_type_index: None,
             gc_type_count: 0,
         };
         if !enabled {
@@ -2027,13 +2033,16 @@ impl GcTypeMap {
 
     /// 任务包 #4：登记在案的元素族数量（`ArrayList<T_ref>` 的 T 个数）。
     pub fn arraylist_extra(&self) -> u32 {
-        self.arraylists.len() as u32 + u32::from(self.ref_array_type_index.is_some())
+        self.arraylists.len() as u32
+            + u32::from(self.ref_array_type_index.is_some())
+            + u32::from(self.iface_array_type_index.is_some())
     }
 
     /// 任务包 #4：清除数组列表类型登记（不调整 `gc_type_count`）。
     fn clear_arraylist_types(&mut self) {
         self.arraylists.clear();
         self.ref_array_type_index = None;
+        self.iface_array_type_index = None;
     }
 
     /// 任务包 #4（2.1a）：在既有 GC 类型之后（重新）登记 `$RefArr` 与
@@ -2066,6 +2075,12 @@ impl GcTypeMap {
         elems.sort_by_key(type_mangle_suffix);
         elems.dedup_by(|a, b| type_mangle_suffix(a) == type_mangle_suffix(b));
         let mut next = GC_TYPE_BASE + self.gc_type_count;
+        // 阶段 8a：尾部首位保留共享接口数组 `$GArr$Iface`（原型开启时）。
+        // 与 codegen 尾段发射顺序一致（iface array → $RefArr → $GArrayList$T）。
+        if self.proto_iface && self.object_type_index.is_some() {
+            self.iface_array_type_index = Some(next);
+            next += 1;
+        }
         if !elems.is_empty() {
             let needs_ref_arr = elems.iter().any(|t| !is_any_ty(t));
             if needs_ref_arr {
@@ -2537,10 +2552,18 @@ impl GcTypeMap {
         }
         let elem = match ty {
             Type::Array(t) | Type::VArray(t, _) => t.as_ref(),
-            // 构造函数推断形态 `Struct("Array",[T])`（仅 String 元素走 GC array）。
+            // 构造函数推断形态 `Struct("Array",[T])`（仅 String / 接口元素走 GC array）。
             Type::Struct(n, a) if n == "Array" && a.len() == 1 => {
                 if matches!(a[0], Type::String) {
                     return self.string_array_type_index;
+                }
+                // 阶段 8a：`Array<接口>` → 共享 `$GArr$Iface`。
+                if self.proto_iface {
+                    if let Type::Struct(iname, iargs) = &a[0] {
+                        if iargs.is_empty() && self.iface_names.contains(iname) {
+                            return self.iface_array_type_index;
+                        }
+                    }
                 }
                 return None;
             }
@@ -2553,6 +2576,14 @@ impl GcTypeMap {
         // 阶段 6（6b-1）：Array<String> → `$GArr$Str`（元素为可空 $Str ref）。
         if matches!(elem, Type::String) {
             return self.string_array_type_index;
+        }
+        // 阶段 8a：`Array<接口>` → 共享 `$GArr$Iface`（元素为可空 $GObject ref）。
+        if self.proto_iface {
+            if let Type::Struct(n, a) = elem {
+                if a.is_empty() && self.iface_names.contains(n) {
+                    return self.iface_array_type_index;
+                }
+            }
         }
         let name = self.resolve_struct_name(elem)?;
         self.arrays.get(name).map(|a| a.type_index)
@@ -2571,6 +2602,15 @@ impl GcTypeMap {
         // 任务包 #4（2.2-2）：Option<String> = 可空 `(ref null $Str)`（None=null）。
         if matches!(inner, Type::String) {
             return self.string_type_index;
+        }
+        // 阶段 8b：Option<接口> = 可空 `(ref null $GObject)`（与接口静态类型同表示，
+        // Option 仅追加可选性；None = ref.null $GObject）。
+        if self.proto_iface {
+            if let Type::Struct(n, a) = inner {
+                if a.is_empty() && self.iface_names.contains(n) {
+                    return self.object_type_index;
+                }
+            }
         }
         self.type_of(inner)
     }
@@ -2654,6 +2694,17 @@ impl GcTypeMap {
                 if n == "Array" && a.len() == 1 && matches!(a[0], Type::String) =>
             {
                 match self.string_array_type_index {
+                    Some(idx) => ValType::Ref(RefType {
+                        nullable: false,
+                        heap_type: HeapType::Concrete(idx),
+                    }),
+                    None => ty.to_wasm(),
+                }
+            }
+            // 阶段 8a：`Array<接口>`（`Type::Array` 与构造函数推断形态
+            // `Struct("Array",[接口])`）→ `(ref $GArr$Iface)`。
+            Type::Struct(n, a) if n == "Array" && a.len() == 1 => {
+                match self.array_index_of(ty) {
                     Some(idx) => ValType::Ref(RefType {
                         nullable: false,
                         heap_type: HeapType::Concrete(idx),

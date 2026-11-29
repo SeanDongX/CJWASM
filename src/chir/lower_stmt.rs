@@ -854,6 +854,29 @@ impl<'a> LoweringContext<'a> {
                         let stmt = self.lower_for_gc_array(var, arr_chir, body)?;
                         return Ok(stmt);
                     }
+                    // 阶段 8a：`Array<接口>` 元素为 GC ref（`$GArr$Iface`），走同一
+                    // GC array 迭代（array.len/array.get）而非线性头迭代。
+                    let iface_elem = match &arr_chir.ty {
+                        crate::ast::Type::Array(e) => match &**e {
+                            crate::ast::Type::Struct(n, a) => {
+                                a.is_empty() && self.gc_types.is_iface(n)
+                            }
+                            _ => false,
+                        },
+                        crate::ast::Type::Struct(n, a) if n == "Array" && a.len() == 1 => {
+                            match &a[0] {
+                                crate::ast::Type::Struct(in2, ia) => {
+                                    ia.is_empty() && self.gc_types.is_iface(in2)
+                                }
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    if iface_elem && self.gc_types.array_index_of(&arr_chir.ty).is_some() {
+                        let stmt = self.lower_for_gc_array(var, arr_chir, body)?;
+                        return Ok(stmt);
+                    }
                     // w70b（项 1）：优先采用「实际降低结果」的类型判定数组元素宽度
                     //（zip(b) 部分应用闭包的调用运行期返回 Array<(T,R)>，但注解静态
                     // 类型为 Iterator<(T,R)>；降低结果的 ty 已在 Call 分支修正）。

@@ -1392,7 +1392,8 @@ impl CHIRCodeGen {
                 || self.gc_types.any_box_type_index.is_some()
                 || !self.gc_types.arraylists.is_empty()
                 || !self.gc_types.hashmaps.is_empty()
-                || !self.gc_types.hashsets.is_empty())
+                || !self.gc_types.hashsets.is_empty()
+                || self.gc_types.iface_array_type_index.is_some())
         {
             let mut layouts: Vec<&crate::chir::GcStructLayout> =
                 self.gc_types.structs.values().collect();
@@ -1553,8 +1554,27 @@ impl CHIRCodeGen {
             }
             // 任务包 #4（2.1a）：ArrayList<ref> 的类型，排在既有 GC 类型（含
             // String）之后，顺序与 GcTypeMap::reindex_arraylists 的索引分配一致：
-            // 先 `$RefArr = (array (mut anyref))`（存在非 Any 元素族时），再按
-            // 类型索引升序排列各 `$GArrayList$T` struct。
+            // 先 `$GArr$Iface`（原型开启时）、再 `$RefArr = (array (mut anyref))`
+            // （存在非 Any 元素族时），再按类型索引升序排列各 `$GArrayList$T` struct。
+            // 阶段 8a：`$GArr$Iface = (array (mut (ref null $GObject)))` —— 全部
+            // 接口静态类型均为 `(ref null $GObject)`，单一 array 族承载任意接口数组。
+            if self.gc_types.iface_array_type_index.is_some() {
+                let obj_idx = self.gc_types.object_type_index.unwrap_or(u32::MAX);
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            element_type: StorageType::Val(ValType::Ref(RefType {
+                                nullable: true,
+                                heap_type: HeapType::Concrete(obj_idx),
+                            })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
             if self.gc_types.ref_array_type_index.is_some() {
                 subtypes.push(SubType {
                     is_final: true,
