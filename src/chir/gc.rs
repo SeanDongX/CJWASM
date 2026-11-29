@@ -889,7 +889,10 @@ fn collect_arraylist_elems(program: &Program) -> Vec<Type> {
 /// 数值方法处理）。核心子集（toString/isEmpty/contains/startsWith/endsWith/size/
 /// 拼接/插值/==/compare）不在表内，benches/gc/strings 仍保持 GC String。
 const UNSUPPORTED_STRING_METHODS: &[&str] = &[
-    "toArray", "indexOf", "lastIndexOf", "replace", "split", "substring",
+    // 阶段 6（6b-3）：`toArray` 从保守名单移除——集合 GC 路径（HashMap/HashSet/
+    // ArrayList<String>）已实现；String 自身无 toArray。未实现处由 lowering bail
+    // 触发整程序回退（安全网兜底）。
+    "indexOf", "lastIndexOf", "replace", "split", "substring",
     "toInt64", "trim", "trimAscii", "trimStart", "trimEnd", "toAsciiLower",
     "toAsciiUpper", "padStart", "padEnd", "count", "lines", "isBlank",
     "compareTo", "join", "runes", "chars", "repeat",
