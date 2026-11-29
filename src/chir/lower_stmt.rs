@@ -845,6 +845,27 @@ impl<'a> LoweringContext<'a> {
                                     let stmt = self.lower_for_hashset(var, set_chir, elem, body)?;
                                     return Ok(stmt);
                                 }
+                            } else if Self::is_string_elem_ty(&elem)
+                                && self.func_indices.contains_key("__hashset_iter_array")
+                                && self.func_indices.contains_key("__checked_str_eq")
+                            {
+                                // w96a（NF22）：HashSet<String> 按插入序快照迭代，
+                                // 内容相等用 __checked_str_eq（对齐 cjc for-in 顺序）。
+                                let fi = self.func_indices["__hashset_iter_array"];
+                                let eq_idx = self.func_indices["__checked_str_eq"];
+                                let set_i32 = self.insert_cast_if_needed(set_chir, wasm_encoder::ValType::I32);
+                                set_ord_arr = Some(crate::chir::CHIRExpr::new(
+                                    crate::chir::CHIRExprKind::Call {
+                                        func_idx: fi,
+                                        args: vec![
+                                            set_i32,
+                                            crate::chir::CHIRExpr::int_const(4, crate::ast::Type::Int32),
+                                            crate::chir::CHIRExpr::int_const(eq_idx as i64, crate::ast::Type::Int32),
+                                        ],
+                                    },
+                                    crate::ast::Type::Array(Box::new(elem.clone())),
+                                    wasm_encoder::ValType::I32,
+                                ));
                             } else {
                                 let stmt = self.lower_for_hashset(var, set_chir, elem, body)?;
                                 return Ok(stmt);

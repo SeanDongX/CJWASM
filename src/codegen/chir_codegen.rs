@@ -9292,7 +9292,11 @@ impl CHIRCodeGen {
         let str_hash_idx = self.func_indices[RT_STR_HASH];
         let str_eq_idx = self.func_indices[RT_CHK_STR_EQ];
         // params 0=set,1=key; locals 2=cap 3=buckets 4=idx 5=entry (i32); 6=h(i64)
-        let mut f = wasm_encoder::Function::new(vec![(4, ValType::I32), (1, ValType::I64)]);
+        // w96a（NF22）：追加 12 个 i32 局部（7..18），供插入序表追加助手使用
+        // （helpers 固定占用 14..18）。
+        let mut f = wasm_encoder::Function::new(vec![
+            (4, ValType::I32), (1, ValType::I64), (12, ValType::I32),
+        ]);
         // 负载因子扩容（按内容哈希 rehash）
         f.instruction(&LocalGet(0));
         f.instruction(&Call(grow_idx));
@@ -9352,6 +9356,8 @@ impl CHIRCodeGen {
                 f.instruction(&I32Const(1));
                 f.instruction(&I32Add);
                 f.instruction(&I32Store(mem(0, 2)));
+                // w96a（NF22）：新元素追加到插入序表（cjc 迭代/ toArray/ clone 顺序）。
+                self.emit_hashset_ord_append(&mut f, true);
                 f.instruction(&Br(2));
             }
             f.instruction(&End);
@@ -9466,7 +9472,10 @@ impl CHIRCodeGen {
         let str_hash_idx = self.func_indices[RT_STR_HASH];
         let str_eq_idx = self.func_indices[RT_CHK_STR_EQ];
         // params 0=set,1=key; locals 2=cap 3=buckets 4=idx 5=probes 6=entry (i32); 7=h(i64)
-        let mut f = wasm_encoder::Function::new(vec![(5, ValType::I32), (1, ValType::I64)]);
+        // w96a（NF22）：8=ord 9=olen 10=j 11=k（插入序表压缩）。
+        let mut f = wasm_encoder::Function::new(vec![
+            (5, ValType::I32), (1, ValType::I64), (4, ValType::I32),
+        ]);
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(4, 2)));
         f.instruction(&LocalSet(2));
@@ -9522,6 +9531,88 @@ impl CHIRCodeGen {
                 f.instruction(&I32Const(1));
                 f.instruction(&I32Sub);
                 f.instruction(&I32Store(mem(0, 2)));
+                // w96a（NF22）：压缩插入序表——删除内容相等的表项并按序左移，
+                // 避免「删除后重加」留下陈旧表项导致迭代/toArray 出现重复元素。
+                // ord = set[16]; olen = set[24]
+                f.instruction(&LocalGet(0));
+                f.instruction(&I32Load(mem(16, 2)));
+                f.instruction(&LocalSet(8));
+                f.instruction(&LocalGet(0));
+                f.instruction(&I32Load(mem(24, 2)));
+                f.instruction(&LocalSet(9));
+                f.instruction(&I32Const(0));
+                f.instruction(&LocalSet(10));
+                f.instruction(&Block(wasm_encoder::BlockType::Empty));
+                f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+                {
+                    // j >= olen → 结束
+                    f.instruction(&LocalGet(10));
+                    f.instruction(&LocalGet(9));
+                    f.instruction(&I32GeU);
+                    f.instruction(&BrIf(1));
+                    // if str_eq(ord[j], key)
+                    f.instruction(&LocalGet(8));
+                    f.instruction(&LocalGet(10));
+                    f.instruction(&I32Const(8));
+                    f.instruction(&I32Mul);
+                    f.instruction(&I32Add);
+                    f.instruction(&I64Load(mem(0, 3)));
+                    f.instruction(&I32WrapI64);
+                    f.instruction(&LocalGet(1));
+                    f.instruction(&Call(str_eq_idx));
+                    f.instruction(&If(wasm_encoder::BlockType::Empty));
+                    {
+                        // k = j；ord[k] = ord[k+1]（k+1 < olen）
+                        f.instruction(&LocalGet(10));
+                        f.instruction(&LocalSet(11));
+                        f.instruction(&Block(wasm_encoder::BlockType::Empty));
+                        f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+                        f.instruction(&LocalGet(11));
+                        f.instruction(&I32Const(1));
+                        f.instruction(&I32Add);
+                        f.instruction(&LocalGet(9));
+                        f.instruction(&I32GeU);
+                        f.instruction(&BrIf(1));
+                        f.instruction(&LocalGet(8));
+                        f.instruction(&LocalGet(11));
+                        f.instruction(&I32Const(8));
+                        f.instruction(&I32Mul);
+                        f.instruction(&I32Add);
+                        f.instruction(&LocalGet(8));
+                        f.instruction(&LocalGet(11));
+                        f.instruction(&I32Const(1));
+                        f.instruction(&I32Add);
+                        f.instruction(&I32Const(8));
+                        f.instruction(&I32Mul);
+                        f.instruction(&I32Add);
+                        f.instruction(&I64Load(mem(0, 3)));
+                        f.instruction(&I64Store(mem(0, 3)));
+                        f.instruction(&LocalGet(11));
+                        f.instruction(&I32Const(1));
+                        f.instruction(&I32Add);
+                        f.instruction(&LocalSet(11));
+                        f.instruction(&Br(0));
+                        f.instruction(&End);
+                        f.instruction(&End);
+                        // olen - 1
+                        f.instruction(&LocalGet(0));
+                        f.instruction(&LocalGet(9));
+                        f.instruction(&I32Const(1));
+                        f.instruction(&I32Sub);
+                        f.instruction(&I32Store(mem(24, 2)));
+                        // 跳出外层 block（深度：0=If 1=Loop 2=Block）
+                        f.instruction(&Br(2));
+                    }
+                    f.instruction(&End);
+                    // j++
+                    f.instruction(&LocalGet(10));
+                    f.instruction(&I32Const(1));
+                    f.instruction(&I32Add);
+                    f.instruction(&LocalSet(10));
+                    f.instruction(&Br(0));
+                }
+                f.instruction(&End);
+                f.instruction(&End);
                 f.instruction(&Br(2));
             }
             f.instruction(&End);
@@ -13870,7 +13961,9 @@ impl CHIRCodeGen {
 
     /// w94a：HashSet 用户元素插入序表追加（set[16]=ord / set[20]=ocap / set[24]=olen）。
     /// 表项为 8 字节元素槽（i64）。使用 locals 14..18，调用方须声明至多 18 的 i32 局部。
-    fn emit_hashset_ord_append(&self, f: &mut wasm_encoder::Function) {
+    /// w96a（NF22）：`key_is_i32` 为真时把 i32 键（String 元素指针）零扩展为 i64 后存槽，
+    /// 供 `__hashset_add_str` 复用本助手维持 HashSet<String> 的插入序。
+    fn emit_hashset_ord_append(&self, f: &mut wasm_encoder::Function, key_is_i32: bool) {
         use wasm_encoder::Instruction::*;
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
@@ -13904,7 +13997,11 @@ impl CHIRCodeGen {
         // ord[olen] = val
         f.instruction(&LocalGet(14)); f.instruction(&LocalGet(15));
         f.instruction(&I32Const(8)); f.instruction(&I32Mul); f.instruction(&I32Add);
-        f.instruction(&LocalGet(1)); f.instruction(&I64Store(mem(0, 3)));
+        f.instruction(&LocalGet(1));
+        if key_is_i32 {
+            f.instruction(&I64ExtendI32U);
+        }
+        f.instruction(&I64Store(mem(0, 3)));
         // set[24] = olen + 1
         f.instruction(&LocalGet(0)); f.instruction(&LocalGet(15));
         f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&I32Store(mem(24, 2)));
@@ -14129,7 +14226,7 @@ impl CHIRCodeGen {
                 f.instruction(&I32Add);
                 f.instruction(&I32Store(mem(0, 2)));
                 // w94a：新元素追加到插入序表（cjc 迭代顺序）
-                self.emit_hashset_ord_append(&mut f);
+                self.emit_hashset_ord_append(&mut f, false);
                 f.instruction(&I32Const(1));
                 f.instruction(&Return);
             }
