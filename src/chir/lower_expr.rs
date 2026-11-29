@@ -4006,6 +4006,40 @@ impl<'a> LoweringContext<'a> {
                     if func_idx.is_none() {
                         resolved_method = format!("{}.{}", cls, method);
                     }
+                    // w77a：**非泛型类**上的方法级泛型模板（如 `Counter.convert<U>`）
+                    // 隐式（无显式 `<U>`）调用时，不得直接调用模板——模板的方法级
+                    // TypeParam 按 i32 占位，与实际 λ（Int64 形参/返回 i64）签名
+                    // 失配 → call_indirect type mismatch trap。此处把 func_idx 置空，
+                    // 交下方 `infer_implicit_method_inst` 由 λ 体推断 U 并解析到特化
+                    // 方法 `Counter.convert$Int64`（形参/返回按 λ 真实签名降低）。
+                    // 仅限接收者为「无类型实参、非单态化名、非泛型模板」的普通类，
+                    // 泛型类接收者已由 specialized_only / 带实参 search_starts 处理。
+                    if func_idx.is_some() && !specialized_only {
+                        let plain_non_generic = matches!(
+                            &obj_ty,
+                            crate::ast::Type::Struct(n, a)
+                                if a.is_empty()
+                                    && !n.contains('$')
+                                    && !self.class_dispatch.generic_templates.contains(n)
+                        );
+                        if plain_non_generic {
+                            let keya = format!("{}${}", resolved_method, arity);
+                            let sig_generic = self
+                                .type_ctx
+                                .functions
+                                .get(keya.as_str())
+                                .or_else(|| self.type_ctx.functions.get(resolved_method.as_str()))
+                                .map(|sig| {
+                                    sig.params.iter().skip(1).any(ty_has_type_param)
+                                        || ty_has_type_param(&sig.return_ty)
+                                })
+                                .unwrap_or(false);
+                            if sig_generic {
+                                func_idx = None;
+                                resolved_method = format!("{}.{}", cls, method);
+                            }
+                        }
+                    }
                     let mangled_method = resolved_method;
 
                     if let Some(func_idx) = func_idx {

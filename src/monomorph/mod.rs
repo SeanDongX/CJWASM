@@ -2,8 +2,8 @@
 
 use crate::ast::Type;
 use crate::ast::{
-    ClassDef, ClassMethod, EnumDef, EnumVariant, Expr, FieldDef, Function, InitDef, MatchArm,
-    Param, Pattern, Program, Stmt, StructDef,
+    AssignTarget, ClassDef, ClassMethod, EnumDef, EnumVariant, Expr, FieldDef, Function, InitDef,
+    MatchArm, Param, Pattern, Program, Stmt, StructDef,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -606,6 +606,59 @@ fn substitute_match_arm(
     }
 }
 
+/// w77b：替换赋值目标中内嵌的表达式（下标、切片、复杂对象字段等）。
+///
+/// 此前 `Assign` 只替换 value、原样保留 target：`m[K<Int64>(1)] = v` 的键构造
+/// 不会被单态化改写成 `K$Int64`，CHIR 构造回退到泛型模板名 `K`——按无 RTTI 头
+/// 的模板布局（字段 @0、无 type-id）分配，而结构体方法/`operator ==`按实例布局
+/// 读取字段 @4，导致 HashMap 查表恒不等（泛型 struct 键运行期错值）。
+/// 这里对 target 内所有表达式施加与 value 相同的代入/改名规则。
+fn substitute_assign_target(
+    target: AssignTarget,
+    subst: &HashMap<String, Type>,
+    rewrites: &RewriteMap,
+) -> AssignTarget {
+    use crate::ast::AssignTarget::*;
+    match target {
+        Var(n) => Var(n),
+        Field { object, field } => Field { object, field },
+        FieldPath { base, fields } => FieldPath { base, fields },
+        SuperField { field } => SuperField { field },
+        Index { array, index } => Index {
+            array,
+            index: Box::new(substitute_expr(*index, subst, rewrites)),
+        },
+        IndexPath { base, fields, index } => IndexPath {
+            base,
+            fields,
+            index: Box::new(substitute_expr(*index, subst, rewrites)),
+        },
+        ExprIndex { expr, index } => ExprIndex {
+            expr: Box::new(substitute_expr(*expr, subst, rewrites)),
+            index: Box::new(substitute_expr(*index, subst, rewrites)),
+        },
+        ExprField { object, field } => ExprField {
+            object: Box::new(substitute_expr(*object, subst, rewrites)),
+            field,
+        },
+        OptionalField { object, field } => OptionalField {
+            object: Box::new(substitute_expr(*object, subst, rewrites)),
+            field,
+        },
+        Slice { array, start, end } => Slice {
+            array: Box::new(substitute_expr(*array, subst, rewrites)),
+            start: Box::new(substitute_expr(*start, subst, rewrites)),
+            end: Box::new(substitute_expr(*end, subst, rewrites)),
+        },
+        Tuple(targets) => Tuple(
+            targets
+                .into_iter()
+                .map(|t| substitute_assign_target(t, subst, rewrites))
+                .collect(),
+        ),
+    }
+}
+
 fn substitute_stmt(stmt: Stmt, subst: &HashMap<String, Type>, rewrites: &RewriteMap) -> Stmt {
     use crate::ast::Stmt::*;
     match stmt {
@@ -620,7 +673,7 @@ fn substitute_stmt(stmt: Stmt, subst: &HashMap<String, Type>, rewrites: &Rewrite
             value: substitute_expr(value, subst, rewrites),
         },
         Assign { target, value } => Assign {
-            target,
+            target: substitute_assign_target(target, subst, rewrites),
             value: substitute_expr(value, subst, rewrites),
         },
         Expr(e) => Expr(substitute_expr(e, subst, rewrites)),
@@ -4195,7 +4248,7 @@ pub fn monomorphize_program(program: &mut Program) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{Expr, Param, Stmt, StructDef, Type, Visibility};
+    use crate::ast::{AssignTarget, Expr, Param, Stmt, StructDef, Type, Visibility};
 
     #[test]
     fn test_type_mangle_suffix_basic() {
@@ -4296,6 +4349,47 @@ mod tests {
                 assert_eq!(type_args, Some(vec![Type::String]));
             }
             _ => panic!("应保持 ConstructorCall"),
+        }
+    }
+
+    /// w77b：赋值目标（下标）内嵌的泛型构造同样按单态化改写表改名。
+    /// 此前 `Assign` 只替换 value，`m[K<Int64>(1)] = v` 的键构造保持模板名，
+    /// 按无 RTTI 头的模板布局构造，导致 HashMap 查表恒不等（运行期错值）。
+    #[test]
+    fn test_w77b_assign_target_ctor_substituted() {
+        let mut struct_rewrites = HashMap::new();
+        struct_rewrites.insert(
+            ("K".to_string(), vec![Type::Int64]),
+            "K$Int64".to_string(),
+        );
+        let rewrites = RewriteMap {
+            func_rewrites: HashMap::new(),
+            struct_rewrites,
+            struct_pattern_rewrites: HashMap::new(),
+            method_renames: HashMap::new(),
+        };
+        let subst = HashMap::new();
+        let stmt = Stmt::Assign {
+            target: AssignTarget::Index {
+                array: "m".to_string(),
+                index: Box::new(Expr::ConstructorCall {
+                    name: "K".to_string(),
+                    type_args: Some(vec![Type::Int64]),
+                    args: vec![Expr::Integer(1)],
+                    named_args: vec![],
+                }),
+            },
+            value: Expr::Integer(111),
+        };
+        match substitute_stmt(stmt, &subst, &rewrites) {
+            Stmt::Assign { target: AssignTarget::Index { index, .. }, .. } => match *index {
+                Expr::ConstructorCall { name, type_args, .. } => {
+                    assert_eq!(name, "K$Int64");
+                    assert_eq!(type_args, Some(vec![Type::Int64]));
+                }
+                other => panic!("下标应保持构造调用，实得 {:?}", other),
+            },
+            _ => panic!("应保持 Assign/Index"),
         }
     }
 
