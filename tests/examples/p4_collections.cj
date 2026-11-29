@@ -27,8 +27,8 @@ func testHashMapFull(): Int64 {
         result = result + 10000  // 不应执行
     }
 
-    // remove
-    let removed = map.remove(10)
+    // remove（cjc 1.0.5：返回 Option<V>，取被移除值用 getOrThrow）
+    let removed = map.remove(10).getOrThrow()
     result = result + removed  // +100
     result = result + map.size  // +2
 

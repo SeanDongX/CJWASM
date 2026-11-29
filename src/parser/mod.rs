@@ -75,6 +75,10 @@ pub struct Parser {
     /// 低于移位（4.28），应由移位解析器在移位链之后统一处理，而非在右操作数
     /// 的 postfix 阶段被吞掉（如 `c << 4 as C` 应解析为 `(c << 4) as C`）。
     suppress_shift_as: bool,
+    /// w73b（项 3）：本文件声明的枚举名。`Enum<Args>.variant(...)`（尤其小写
+    /// 变体名，如 `Type<Bool,Bool>.idPackage`）不能被折叠为静态方法 receiver，
+    /// 否则枚举变体构造落入静态方法解析（sema 报“构造函数不能作为成员调用”）。
+    enum_names: std::collections::HashSet<String>,
     /// 声明位置注解/宏收集元数据（供语义校验阶段使用；解析阶段只登记不报错）。
     attr_meta: AttrMeta,
 }
@@ -110,6 +114,7 @@ impl Parser {
             pattern_tuple_depth: 0,
             pattern_int_suffixes: Vec::new(),
             suppress_shift_as: false,
+            enum_names: std::collections::HashSet::new(),
             attr_meta: AttrMeta::default(),
         }
     }

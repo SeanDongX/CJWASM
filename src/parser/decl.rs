@@ -516,6 +516,16 @@ impl Parser {
     }
 
     pub fn parse_program(&mut self) -> Result<Program, ParseErrorAt> {
+        // w73b（项 3）：预扫描本文件声明的枚举名（供 `Enum<Args>.variant(...)`
+        // 不做静态方法 receiver 折叠——小写变体名会误入静态方法路径）。
+        self.enum_names.clear();
+        for w in self.tokens.windows(2) {
+            if matches!(w[0].1, Token::Enum) {
+                if let Token::Ident(n) = &w[1].1 {
+                    self.enum_names.insert(n.clone());
+                }
+            }
+        }
         let mut package_name = None;
         let mut imports = Vec::new();
         let mut structs = Vec::new();

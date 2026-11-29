@@ -487,6 +487,25 @@ impl TypeInferenceContext {
 
             // 方法调用
             Expr::MethodCall { object, method, args, .. } => {
+                // w73b（项 3）：`Gen<Int64>.of(7)` 这类「泛型类前缀静态方法」的
+                // 返回类型——解析到单态化方法签名（含按实参推断的方法级类型实参
+                // `of$String`），使链式 `.get()` 的 receiver 类型正确。
+                if let Expr::Call {
+                    name,
+                    type_args: Some(tas),
+                    args: ca,
+                    named_args: cn,
+                    ..
+                } = object.as_ref()
+                {
+                    if ca.is_empty() && cn.is_empty() && !tas.is_empty() {
+                        if let Some(t) =
+                            self.infer_static_prefix_method_return(name, tas, method, args)
+                        {
+                            return Ok(t);
+                        }
+                    }
+                }
                 // w60c：`Enum<T>.Variant(args)` 枚举变体构造 → 结果类型为该枚举，
                 // 使链式 `Enum<T>.Variant(...).method()` 能解析到枚举方法。
                 if let Expr::Var(en) = object.as_ref() {
@@ -960,7 +979,11 @@ impl TypeInferenceContext {
                 "size" | "count" => return Ok(Type::Int64),
                 "isEmpty" => return Ok(Type::Bool),
                 // w65d：`a.iterator()` 以数组自身为迭代器（count() 即元素数）。
-                "iterator" => return Ok(Type::Array(elem.clone())),
+                // w73b（项 2）：迭代器值改为带游标的独立对象 `Iterator<T>`
+                // （可作值保存、多次 `next()` 或再次 for-in）。
+                "iterator" => {
+                    return Ok(Type::Struct("Iterator".to_string(), vec![(**elem).clone()]))
+                }
                 "first" | "last" => return Ok(Type::Option(elem.clone())),
                 _ => {}
             }
@@ -972,6 +995,8 @@ impl TypeInferenceContext {
                 "values" => return Ok(Type::Array(v.clone())),
                 // w65d：cjc 的 HashMap.get 返回 Option<V>（此前按裸 V 推断，标签丢失）。
                 "get" => return Ok(Type::Option(v.clone())),
+                // w73b（项 1）：cjc 的 HashMap.remove 同样返回 Option<V>。
+                "remove" => return Ok(Type::Option(v.clone())),
                 "clone" => return Ok(obj_ty.clone()),
                 "toArray" => return Ok(Type::Array(v.clone())),
                 _ => {}
@@ -985,6 +1010,8 @@ impl TypeInferenceContext {
                     "values" => return Ok(Type::Array(Box::new(a[1].clone()))),
                     // w65d：get → Option<V>，clone → 同型 HashMap。
                     "get" => return Ok(Type::Option(Box::new(a[1].clone()))),
+                    // w73b（项 1）：remove → Option<V>。
+                    "remove" => return Ok(Type::Option(Box::new(a[1].clone()))),
                     "clone" => return Ok(obj_ty.clone()),
                     _ => {}
                 }
@@ -1008,6 +1035,26 @@ impl TypeInferenceContext {
                 "StringBuilder" => match method {
                     "append" => return Ok(Type::Unit),
                     "toString" => return Ok(Type::String),
+                    _ => {}
+                },
+                // w73b（项 2）：迭代器值对象 `Iterator<T>`。
+                "Iterator" if a.len() == 1 => match method {
+                    "next" => return Ok(Type::Option(Box::new(a[0].clone()))),
+                    "enumerate" => {
+                        return Ok(Type::Struct(
+                            "Enumerator".to_string(),
+                            vec![Type::Tuple(vec![Type::Int64, a[0].clone()])],
+                        ))
+                    }
+                    "count" => return Ok(Type::Int64),
+                    "iterator" => return Ok(obj_ty.clone()),
+                    _ => {}
+                },
+                // w73b（项 2）：枚举迭代器值 `Enumerator<(Int64,T)>`。
+                "Enumerator" if a.len() == 1 => match method {
+                    "next" => return Ok(Type::Option(Box::new(a[0].clone()))),
+                    "count" => return Ok(Type::Int64),
+                    "iterator" => return Ok(obj_ty.clone()),
                     _ => {}
                 },
                 _ => {}
@@ -1147,8 +1194,68 @@ impl TypeInferenceContext {
         }
     }
 
+    /// w73b（项 3）：`Type<Args>.method(args)` 静态前缀调用的返回类型。
+    /// 先查精确名（`Gen$Int64.of`），再按实参类型在方法级特化签名
+    /// （`Gen$Int64.of$String`）中唯一匹配（按返回类型去重）。
+    fn infer_static_prefix_method_return(
+        &self,
+        cls: &str,
+        tas: &[Type],
+        method: &str,
+        args: &[Expr],
+    ) -> Option<Type> {
+        let mc = crate::monomorph::mangle_name(cls, tas);
+        let exact = format!("{}.{}", mc, method);
+        let exact_arity = format!("{}${}", exact, args.len());
+        for k in [&exact_arity, &exact] {
+            if let Some(sig) = self.functions.get(k.as_str()) {
+                if !sig.params.iter().any(|p| matches!(p, Type::TypeParam(_)))
+                    && !ty_has_type_param(&sig.return_ty)
+                {
+                    return Some(sig.return_ty.clone());
+                }
+            }
+        }
+        let prefix = format!("{}.{}$", mc, method);
+        let arg_tys: Vec<Option<Type>> = args.iter().map(|a| self.infer_expr(a).ok()).collect();
+        let mut matched: Vec<Type> = Vec::new();
+        for (k, sig) in &self.functions {
+            if !k.starts_with(&prefix) {
+                continue;
+            }
+            if sig.params.len() != args.len() {
+                continue;
+            }
+            if sig.params.iter().any(|p| matches!(p, Type::TypeParam(_))) {
+                continue;
+            }
+            let ok = sig.params.iter().zip(arg_tys.iter()).all(|(p, a)| match a {
+                Some(a) => p == a,
+                None => true,
+            });
+            if ok {
+                matched.push(sig.return_ty.clone());
+            }
+        }
+        matched.dedup_by(|a, b| *a == *b);
+        if matched.len() == 1 {
+            matched.pop()
+        } else {
+            None
+        }
+    }
+
     /// 推断字段类型（查 struct_fields + class_fields，未知保守推断为 I32）
     pub fn infer_field_type(&self, obj_ty: &Type, field: &str) -> Result<Type, String> {
+        // w73b（项 4）：内建伪字段（如 `String.size`）——λ 返回类型推断须得 Int64，
+        // 否则合成函数返回 i32，与调用点 `(T)->Int64` 的间接调用签名失配。
+        // 仅限 String：Array/Map 等容器的 `size` 字段 lowering 自带宽度处理，
+        // 在此改推为 Int64 会让字段读取按 i64 宽度解码（读到高位垃圾）。
+        if let Type::String = obj_ty {
+            if field == "size" || field == "length" {
+                return Ok(Type::Int64);
+            }
+        }
         match obj_ty {
             Type::Struct(name, type_args) => {
                 let names = Self::resolve_type_names(name, type_args);
@@ -2439,5 +2546,21 @@ is_c: false,
             ctx.infer_unary_result(&UnaryOp::Not, &Type::Bool).unwrap(),
             Type::Bool
         );
+    }
+}
+
+/// w73b（项 3）：类型中是否含未绑定的 TypeParam（用于判断泛型模板签名）。
+fn ty_has_type_param(ty: &Type) -> bool {
+    match ty {
+        Type::TypeParam(_) => true,
+        Type::Array(i) | Type::Option(i) | Type::Slice(i) => ty_has_type_param(i),
+        Type::Map(k, v) | Type::Result(k, v) => ty_has_type_param(k) || ty_has_type_param(v),
+        Type::Tuple(ts) => ts.iter().any(ty_has_type_param),
+        Type::Struct(_, args) => args.iter().any(ty_has_type_param),
+        Type::Function { params, ret } => {
+            params.iter().any(ty_has_type_param)
+                || ret.as_ref().as_ref().map_or(false, ty_has_type_param)
+        }
+        _ => false,
     }
 }

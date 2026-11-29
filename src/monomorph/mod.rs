@@ -1830,6 +1830,124 @@ fn method_mangled_short(short: &str, type_args: &[Type]) -> String {
     }
 }
 
+/// w73b（项 3）：`Type<Args>.method(args)`（无显式方法类型实参）的实参类型
+/// 简单推断——用于按实参推断静态泛型方法的类型参数（如 `Gen<String>.of("hi")`
+/// 推断 `of<U>` 的 U=String）。仅处理无需局部环境即可判定的实参形态。
+fn infer_static_arg_ast_type(expr: &Expr) -> Option<Type> {
+    match expr {
+        Expr::Integer(_) => Some(Type::Int64),
+        Expr::Float(_) => Some(Type::Float64),
+        Expr::Float32(_) => Some(Type::Float32),
+        Expr::Bool(_) => Some(Type::Bool),
+        Expr::Rune(_) => Some(Type::Rune),
+        Expr::String(_) | Expr::Interpolate(_) => Some(Type::String),
+        Expr::ConstructorCall { name, type_args, .. }
+        | Expr::StructInit { name, type_args, .. } => Some(Type::Struct(
+            name.clone(),
+            type_args.clone().unwrap_or_default(),
+        )),
+        Expr::Array(elems) => elems
+            .first()
+            .and_then(infer_static_arg_ast_type)
+            .map(|t| Type::Array(Box::new(t))),
+        Expr::Some(e) => infer_static_arg_ast_type(e.as_ref()).map(|t| Type::Option(Box::new(t))),
+        Expr::Cast { target_ty, .. } => Some(target_ty.clone()),
+        _ => None,
+    }
+}
+
+/// w73b（项 3）：把泛型形参模式与具体实参类型统一，把 TypeParam 绑定到具体类型。
+fn unify_static_tp(param: &Type, actual: &Type, bindings: &mut HashMap<String, Type>) {
+    match (param, actual) {
+        (Type::TypeParam(name), ty) if !matches!(ty, Type::TypeParam(_)) => {
+            bindings.entry(name.clone()).or_insert_with(|| ty.clone());
+        }
+        (Type::Array(p), Type::Array(c)) => unify_static_tp(p, c, bindings),
+        (Type::Option(p), Type::Option(c)) => unify_static_tp(p, c, bindings),
+        (Type::Slice(p), Type::Slice(c)) => unify_static_tp(p, c, bindings),
+        (Type::Struct(pn, pa), Type::Struct(cn, ca)) if pn == cn => {
+            for (p, c) in pa.iter().zip(ca.iter()) {
+                unify_static_tp(p, c, bindings);
+            }
+        }
+        (Type::Map(pk, pv), Type::Map(ck, cv)) => {
+            unify_static_tp(pk, ck, bindings);
+            unify_static_tp(pv, cv, bindings);
+        }
+        (Type::Tuple(ps), Type::Tuple(cs)) => {
+            for (p, c) in ps.iter().zip(cs.iter()) {
+                unify_static_tp(p, c, bindings);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// w73b（项 3）：扫描 `Type<Args>.method(args)` 静态前缀调用，按实参类型推断
+/// 方法级泛型实参并收集（与显式 `method<T>` 的收集结果合并去重）。
+fn scan_implicit_static_method_calls(
+    stmts: &[Stmt],
+    program: &Program,
+    out: &mut HashSet<(String, Vec<Type>)>,
+) {
+    for s in stmts {
+        s.walk(&mut |e: &Expr| {
+            let Expr::MethodCall {
+                object,
+                method,
+                args,
+                type_args: None,
+                ..
+            } = e
+            else {
+                return;
+            };
+            let Expr::Call {
+                name,
+                type_args: Some(class_tas),
+                args: ctor_args,
+                named_args: ctor_named,
+                ..
+            } = object.as_ref()
+            else {
+                return;
+            };
+            if !ctor_args.is_empty() || !ctor_named.is_empty() || class_tas.is_empty() {
+                return;
+            }
+            let Some(cdef) = program
+                .classes
+                .iter()
+                .find(|c| &c.name == name && c.type_params.len() == class_tas.len())
+            else {
+                return;
+            };
+            let Some(m) = cdef.methods.iter().find(|m| {
+                let short = m.func.name.rsplit('.').next().unwrap_or(m.func.name.as_str());
+                short == method.as_str()
+                    && !m.func.type_params.is_empty()
+                    && m.func.params.len() == args.len()
+            }) else {
+                return;
+            };
+            let mut bindings: HashMap<String, Type> = HashMap::new();
+            for (p, a) in m.func.params.iter().zip(args.iter()) {
+                if let Some(at) = infer_static_arg_ast_type(a) {
+                    unify_static_tp(&p.ty, &at, &mut bindings);
+                }
+            }
+            let mut tas: Vec<Type> = Vec::new();
+            for tp in &m.func.type_params {
+                match bindings.get(tp) {
+                    Some(t) if !contains_type_param(t) => tas.push(t.clone()),
+                    _ => return,
+                }
+            }
+            out.insert((method.clone(), tas));
+        });
+    }
+}
+
 /// w72c：收集方法级泛型调用 `obj.method<T,...>(...)` 的具体类型实参。
 ///
 /// 仅保留能对应到某个类上「同名、同元数类型参数」泛型方法定义的实例化，避免
@@ -1838,34 +1956,42 @@ fn collect_method_insts(program: &Program) -> Vec<(String, Vec<Type>)> {
     let mut raw: HashSet<(String, Vec<Type>)> = HashSet::new();
     for f in &program.functions {
         scan_method_calls(&f.body, &mut raw);
+        scan_implicit_static_method_calls(&f.body, program, &mut raw);
     }
     for c in &program.classes {
         for m in &c.methods {
             scan_method_calls(&m.func.body, &mut raw);
+            scan_implicit_static_method_calls(&m.func.body, program, &mut raw);
         }
         if let Some(i) = &c.init {
             scan_method_calls(&i.body, &mut raw);
+            scan_implicit_static_method_calls(&i.body, program, &mut raw);
         }
         for i in &c.inits {
             scan_method_calls(&i.body, &mut raw);
+            scan_implicit_static_method_calls(&i.body, program, &mut raw);
         }
         if let Some(d) = &c.deinit {
             scan_method_calls(d, &mut raw);
+            scan_implicit_static_method_calls(d, program, &mut raw);
         }
         if let Some(s) = &c.static_init {
             scan_method_calls(s, &mut raw);
+            scan_implicit_static_method_calls(s, program, &mut raw);
         }
     }
     for it in &program.interfaces {
         for m in &it.methods {
             if let Some(b) = &m.default_body {
                 scan_method_calls(b, &mut raw);
+                scan_implicit_static_method_calls(b, program, &mut raw);
             }
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
             scan_method_calls(&m.body, &mut raw);
+            scan_implicit_static_method_calls(&m.body, program, &mut raw);
         }
     }
 

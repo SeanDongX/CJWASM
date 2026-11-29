@@ -612,15 +612,35 @@ impl<'a> LoweringContext<'a> {
                         }
                         // w72b（D3）：`for ((i, x) in arr.iterator().enumerate())`——
                         // cjc 的 `Iterator.enumerate()` 返回 `Iterator<(Int64, T)>`；
-                        // cjwasm 的 `iterator()` 即数组自身，这里按「带下标的数组迭代」
-                        // 直接构造 16B 元组元素 `(i, elem)`（Int64 @0、元素 @8）。
+                        // 数组（或其新 `iterator()`）上的 enumerate 走「带下标的数组
+                        // 迭代」直接构造 16B 元组元素 `(i, elem)`。w73b（项 2）：若
+                        // 接收者是**迭代器值变量**，则落到下方通用路径按 next() 协议
+                        // 迭代（此处只处理数组形态）。
                         if method == "enumerate" && args.is_empty() && named_args.is_empty() {
-                            let elem_ty = self
-                                .enumerate_element_type(object)
-                                .unwrap_or(crate::ast::Type::Int64);
-                            let stmt =
-                                self.lower_for_enumerate(var, object, elem_ty, body)?;
-                            return Ok(stmt);
+                            let src = if let crate::ast::Expr::MethodCall {
+                                object: inner,
+                                method: im,
+                                args: ia,
+                                named_args: ina,
+                                ..
+                            } = &**object
+                            {
+                                if im == "iterator" && ia.is_empty() && ina.is_empty() {
+                                    inner.as_ref()
+                                } else {
+                                    &**object
+                                }
+                            } else {
+                                &**object
+                            };
+                            if self.is_array_like_iterable(src) {
+                                let elem_ty = self
+                                    .enumerate_element_type(src)
+                                    .unwrap_or(crate::ast::Type::Int64);
+                                let stmt =
+                                    self.lower_for_enumerate(var, src, elem_ty, body)?;
+                                return Ok(stmt);
+                            }
                         }
                     }
                     // w54b/w56d：按可迭代对象类型确定元素类型与迭代方式：
@@ -660,6 +680,24 @@ impl<'a> LoweringContext<'a> {
                             let map_chir = self.lower_expr(iterable)?;
                             let stmt = self.lower_for_hashmap(var, map_chir, k_ty, v_ty, body)?;
                             return Ok(stmt);
+                        }
+                        // w73b（项 2）：迭代器值 for-in —— 按 next() 协议循环，
+                        // 元素为 Option 载荷（普通 T 或枚举元组 (Int64,T)）。
+                        Some(crate::ast::Type::Struct(n, _))
+                            if n == "Iterator" || n == "Enumerator" =>
+                        {
+                            let iter_ty = match &iter_ty {
+                                Some(t) => t.clone(),
+                                None => crate::ast::Type::Int64,
+                            };
+                            let it = self.lower_expr(iterable)?;
+                            // 降低结果本身是数组（如 w70b 的 zip(b) 部分应用 `z(a)` 声明为
+                            // Iterator<(T,R)> 但实际返回 Array<(T,R)>）时走默认数组迭代，
+                            // 不能按迭代器对象协议解引用。
+                            if !matches!(it.ty, crate::ast::Type::Array(_)) {
+                                let stmt = self.lower_for_iterator(var, it, iter_ty, body)?;
+                                return Ok(stmt);
+                            }
                         }
                         Some(crate::ast::Type::Struct(n, a)) if n == "HashSet" => {
                             let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
@@ -2105,6 +2143,101 @@ impl<'a> LoweringContext<'a> {
         )));
         Ok(CHIRStmt::Expr(CHIRExpr::new(
             CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            crate::ast::Type::Unit, ValType::I32,
+        )))
+    }
+
+    /// w73b（项 2）：判断 for-in 接收者是否为「数组形态」（Array/VArray/ArrayList
+    /// 字面量或变量、或 `X.iterator()` 的新迭代器），从而可走 `lower_for_enumerate`
+    /// 的直接下标迭代；迭代器值变量则走 next() 协议。
+    fn is_array_like_iterable(&self, e: &crate::ast::Expr) -> bool {
+        use crate::ast::Type as T;
+        let ty = match e {
+            crate::ast::Expr::Var(name) => self
+                .local_ast_types
+                .get(name)
+                .cloned()
+                .or_else(|| self.type_ctx.infer_expr(e).ok()),
+            _ => self.type_ctx.infer_expr(e).ok(),
+        };
+        match ty {
+            Some(T::Array(_)) | Some(T::VArray(_, _)) => true,
+            Some(T::Struct(n, _)) if n == "ArrayList" => true,
+            _ => match e {
+                crate::ast::Expr::Array(_) => true,
+                crate::ast::Expr::MethodCall { method, args, .. } => {
+                    method == "iterator" && args.is_empty()
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// w73b（项 2）：迭代器值 for-in —— `while (o = it.next()).isSome() { let x = o载荷; body }`。
+    /// Option 盒布局 `[tag:i32 @0][payload @4]`；元素按 elem_ty 宽度读回。
+    fn lower_for_iterator(
+        &mut self,
+        var: &str,
+        it: crate::chir::CHIRExpr,
+        iter_ty: crate::ast::Type,
+        body: &[Stmt],
+    ) -> Result<CHIRStmt, String> {
+        use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRStmt};
+        use wasm_encoder::ValType;
+        let elem_ty = match &iter_ty {
+            crate::ast::Type::Struct(_, a) if a.len() == 1 => a[0].clone(),
+            _ => crate::ast::Type::Int64,
+        };
+        let elem_wasm = match &elem_ty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        self.local_ast_types.insert(var.to_string(), elem_ty.clone());
+        let elem_local = self.alloc_local_typed(var.to_string(), elem_wasm);
+        let it_local = self.alloc_local_typed(format!("__for_it_{}", var), ValType::I32);
+        let o_local = self.alloc_local_typed(format!("__for_ito_{}", var), ValType::I32);
+        let o_get = || CHIRExpr::new(CHIRExprKind::Local(o_local), crate::ast::Type::Int32, ValType::I32);
+        let it_get = || CHIRExpr::new(CHIRExprKind::Local(it_local), crate::ast::Type::Int32, ValType::I32);
+        let next_expr = self.lower_iterator_next(it_get(), &iter_ty)?;
+        let tag = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 0, align: 2 },
+            crate::ast::Type::Int32, ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![CHIRStmt::Let { local_idx: o_local, value: next_expr }],
+                result: Some(Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(tag),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32,
+                        )),
+                    },
+                    crate::ast::Type::Bool, ValType::I32,
+                ))),
+            }),
+            crate::ast::Type::Bool, ValType::I32,
+        );
+        let payload_align: u32 =
+            if elem_wasm == ValType::I64 || elem_wasm == ValType::F64 { 3 } else { 2 };
+        let payload = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 4, align: payload_align },
+            elem_ty.clone(), elem_wasm,
+        );
+        let mut body_block = self.lower_stmts_to_block(body)?;
+        body_block.stmts.insert(
+            0,
+            CHIRStmt::Let { local_idx: elem_local, value: payload },
+        );
+        Ok(CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: it_local, value: it },
+                    CHIRStmt::While { cond, body: body_block },
+                ],
+                result: None,
+            }),
             crate::ast::Type::Unit, ValType::I32,
         )))
     }
