@@ -554,6 +554,15 @@ impl Parser {
             // 14.2.1(1)：宏声明只能位于宏包中，记录本文件为宏包。
             self.attr_meta.is_macro_package = true;
         }
+        // 11.1.1：`package` 可被 `public`/`internal`/`protected` 修饰。cjc 允许
+        // `public package a.b`（模块外可见）；此处先行消费 public 形式（正例
+        // 11_01_01_a10、11_01_03_06_a06 均使用 `public package`）。
+        if self.check(&Token::Public) && matches!(self.peek_at(1), Some(Token::Package)) {
+            self.advance(); // public
+            self.advance(); // package
+            let name = self.parse_package_dotted_name()?;
+            package_name = Some(name);
+        }
         // protected package 仅在紧跟 package 时才按包声明处理；
         // 否则 `protected` 是后续声明的可见性修饰符（如 protected class）
         if self.check(&Token::Protected) && matches!(self.peek_at(1), Some(Token::Package)) {
@@ -582,6 +591,12 @@ impl Parser {
                     }
                 };
                 name = format!("{}.{}", name, part);
+            }
+            // 11.1.1：根包（单段名）不能被 protected 修饰（负例 a11_01）。
+            if !name.contains('.') {
+                return self.bail(ParseError::Message(
+                    "根包不能被 protected 修饰（11.1.1）".to_string(),
+                ));
             }
             package_name = Some(name);
         } else if self.check(&Token::Package) {
@@ -918,8 +933,10 @@ impl Parser {
                         let mut vis = visibility;
                         let (is_abstract, is_sealed, is_open) = self.parse_type_modifiers(&mut vis);
                         if self.check(&Token::Interface) {
-                            // 接口只允许 public/sealed 修饰；abstract/open 仅用于 class
-                            if is_abstract || is_open {
+                            // 6.2.1.2(11)：接口可带 public/sealed 修饰；`open interface`
+                            // 亦合法（open 对接口无额外语义，官方正例 a02_aux/a11_aux
+                            // 均使用 `open interface`）。仅 `abstract interface` 非法。
+                            if is_abstract {
                                 let tok = self.advance().unwrap_or(Token::Interface);
                                 return self.bail(ParseError::UnexpectedToken(
                                     tok,
@@ -1489,6 +1506,30 @@ impl Parser {
         None
     }
 
+    /// 解析包声明后的点分路径（`package a.b.c`），返回合并后的名字。
+    /// 供带可见性修饰的包声明（如 `public package a.b`）复用。
+    fn parse_package_dotted_name(&mut self) -> Result<String, ParseErrorAt> {
+        let mut name = match self.advance_ident() {
+            Some(n) => n,
+            None => {
+                let tok = self.advance().unwrap_or(Token::Semicolon);
+                return self.bail(ParseError::UnexpectedToken(tok, "包名".to_string()));
+            }
+        };
+        while self.check(&Token::Dot) {
+            self.advance();
+            let part = match self.advance_ident() {
+                Some(n) => n,
+                None => {
+                    let tok = self.advance().unwrap_or(Token::Semicolon);
+                    return self.bail(ParseError::UnexpectedToken(tok, "包路径".to_string()));
+                }
+            };
+            name = format!("{}.{}", name, part);
+        }
+        Ok(name)
+    }
+
     /// 解析 import 语句 (cjc: import path.to.Item 或 import path.to.*)
     pub(crate) fn parse_import(&mut self) -> Result<Import, ParseErrorAt> {
         self.expect(Token::Import)?;
@@ -1594,7 +1635,23 @@ impl Parser {
                         }
                         break;
                     }
+                    // 11.1.3.4(2)：分组导入项可带别名，如
+                    // `import p1.{AuxTestA0201 as C1, f as f1}`。本编译器不做
+                    // 真实导入解析，故把原项名与别名一并登记为可引用名。
                     items.push(segs.join("."));
+                    if self.check(&Token::As) {
+                        self.advance();
+                        match self.advance() {
+                            Some(Token::Ident(alias)) => items.push(alias),
+                            Some(tok) => {
+                                return self.bail(ParseError::UnexpectedToken(
+                                    tok,
+                                    "导入别名".to_string(),
+                                ))
+                            }
+                            None => return self.bail(ParseError::UnexpectedEof),
+                        }
+                    }
 
                     if self.check(&Token::Comma) {
                         self.advance();

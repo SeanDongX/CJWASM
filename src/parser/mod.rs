@@ -783,6 +783,54 @@ mod tests {
         assert_eq!(program.functions[0].name, "test");
     }
 
+    // w92c：`public package` 包声明（11.1.1；正例 11_01_01_a10）。
+    #[test]
+    fn test_w92c_public_package() {
+        let source = "public package demo.pkg\nmain() { }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        assert_eq!(program.package_name.as_deref(), Some("demo.pkg"));
+    }
+
+    // w92c：`open interface`（6.2.1.2(11)；正例 a02_aux/a11_aux）。
+    #[test]
+    fn test_w92c_open_interface() {
+        let source = "open interface I3 {}\nclass C <: I3 {}";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        assert_eq!(program.interfaces.len(), 1);
+        assert_eq!(program.interfaces[0].name, "I3");
+    }
+
+    // w92c：分组导入别名 `import p1.{A as C, f as f1}`（11.1.3.4(2)）。
+    #[test]
+    fn test_w92c_import_group_alias() {
+        let source = "package p3\nimport p1.{AuxTestA0201 as C1, f as f1}\nmain() { }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        assert_eq!(program.imports.len(), 1);
+        let items = program.imports[0].items.as_ref().unwrap();
+        for want in ["AuxTestA0201", "C1", "f", "f1"] {
+            assert!(items.iter().any(|s| s == want), "missing item {}", want);
+        }
+    }
+
+    // w92c：根包（单段名）不能被 protected 修饰（11.1.1；负例 a11_01）。
+    #[test]
+    fn test_w92c_protected_root_package_rejected() {
+        let source = "protected package a\nmain() { }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        assert!(parser.parse_program().is_err());
+    }
+
     #[test]
     fn test_parse_struct() {
         let source = "struct Point { x: Int64, y: Int64 }";
