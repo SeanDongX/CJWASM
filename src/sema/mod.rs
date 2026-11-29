@@ -13814,15 +13814,44 @@ pub(crate) fn collect_visibility_refs(program: &Program) -> (HashSet<String>, Ha
 
     fn add_body(stmts: &[Stmt], used: &mut HashSet<String>, bound: &mut HashSet<String>) {
         collect_bindings_stmts(stmts, bound);
+        // w98b：局部变量/常量的类型标注也是类型引用（`let x: I1`）。
+        fn add_stmt_types(stmts: &[Stmt], used: &mut HashSet<String>) {
+            for s in stmts {
+                match s {
+                    Stmt::Let { ty: Some(t), .. }
+                    | Stmt::Var { ty: Some(t), .. }
+                    | Stmt::Const { ty: Some(t), .. } => add_type(t, used),
+                    Stmt::While { body, .. }
+                    | Stmt::WhileLet { body, .. }
+                    | Stmt::DoWhile { body, .. }
+                    | Stmt::For { body, .. }
+                    | Stmt::Loop { body }
+                    | Stmt::UnsafeBlock { body } => add_stmt_types(body, used),
+                    _ => {}
+                }
+            }
+        }
+        add_stmt_types(stmts, used);
         walk_stmts(stmts, &mut |e| match e {
             Expr::Var(n) => {
                 used.insert(n.clone());
             }
-            Expr::Call { name, .. } => {
+            Expr::Call { name, type_args, .. } => {
                 used.insert(name.clone());
+                if let Some(ts) = type_args {
+                    for t in ts {
+                        add_type(t, used);
+                    }
+                }
             }
-            Expr::ConstructorCall { name, .. } | Expr::StructInit { name, .. } => {
+            Expr::ConstructorCall { name, type_args, .. }
+            | Expr::StructInit { name, type_args, .. } => {
                 used.insert(name.clone());
+                if let Some(ts) = type_args {
+                    for t in ts {
+                        add_type(t, used);
+                    }
+                }
             }
             Expr::VariantConst { enum_name, .. } => {
                 used.insert(enum_name.clone());
@@ -13832,6 +13861,15 @@ pub(crate) fn collect_visibility_refs(program: &Program) -> (HashSet<String>, Ha
             }
             Expr::Cast { target_ty, .. } => add_type(target_ty, used),
             Expr::IsType { target_ty, .. } => add_type(target_ty, used),
+            // w98b：显式泛型实参 `obj.m<T>()` 中的类型名引用。
+            Expr::MethodCall {
+                type_args: Some(ts),
+                ..
+            } => {
+                for t in ts {
+                    add_type(t, used);
+                }
+            }
             Expr::Lambda { params, .. } => {
                 for (n, t) in params {
                     bound.insert(n.clone());
@@ -13935,6 +13973,38 @@ pub(crate) fn collect_visibility_refs(program: &Program) -> (HashSet<String>, Ha
     for (_, ty) in &program.type_aliases {
         add_type(ty, &mut used);
     }
+    // w98b：泛型约束上界也是类型引用（`class A<T> where T <: I1`）。
+    let mut add_constraints = |cs: &[crate::ast::TypeConstraint],
+                               used: &mut HashSet<String>| {
+        for tc in cs {
+            for b in &tc.bounds {
+                used.insert(b.clone());
+            }
+            for ts in &tc.bound_args {
+                for t in ts {
+                    add_type(t, used);
+                }
+            }
+        }
+    };
+    for f in &program.functions {
+        add_constraints(&f.constraints, &mut used);
+    }
+    for c in &program.classes {
+        add_constraints(&c.constraints, &mut used);
+    }
+    for s in &program.structs {
+        add_constraints(&s.constraints, &mut used);
+    }
+    for e in &program.enums {
+        add_constraints(&e.constraints, &mut used);
+    }
+    for it in &program.interfaces {
+        add_constraints(&it.constraints, &mut used);
+    }
+    for ext in &program.extends {
+        add_constraints(&ext.constraints, &mut used);
+    }
 
     (used, bound)
 }
@@ -13945,9 +14015,23 @@ pub(crate) fn collect_visibility_refs(program: &Program) -> (HashSet<String>, Ha
 ///   - `let v = Type(...)` / `var v = Type(...)` / `v = Type{...}` 绑定后 `v.member`；
 ///   - `Type(...).member` / `Type{...}.member` 直接链式访问。
 /// 供 pipeline 跨包成员可见性校验使用（成员默认 internal，跨包不可见）。
-pub(crate) fn collect_member_accesses(program: &Program) -> Vec<(String, String)> {
-    use crate::ast::{Expr, Pattern, Stmt};
+pub(crate) fn collect_member_accesses(
+    program: &Program,
+    known_types: &std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
+    use crate::ast::{AssignTarget, Expr, Pattern, Stmt, Type};
     use std::collections::HashMap;
+
+    // known_types 为整个编译单元（多文件）的全局类型名集合（w98b：跨包类型
+    // 声明的接收者同样要能推断；不能用单文件 Program 自身的类型名）。
+
+    fn type_name_of(ty: &Type) -> Option<String> {
+        match ty {
+            Type::Struct(n, _) => Some(n.clone()),
+            Type::Qualified(path) => path.last().cloned(),
+            _ => None,
+        }
+    }
 
     fn ctor_type(e: &Expr) -> Option<String> {
         match e {
@@ -13959,12 +14043,41 @@ pub(crate) fn collect_member_accesses(program: &Program) -> Vec<(String, String)
             _ => None,
         }
     }
-    fn collect_bindings(stmts: &[Stmt], map: &mut HashMap<String, String>) {
+
+    // w98b：接收者类型推断——局部绑定（构造链 / 类型标注）、`Type.member`
+    // 静态/限定访问（类型名作接收者）。
+    fn receiver_type(
+        object: &Expr,
+        map: &HashMap<String, String>,
+        known_types: &std::collections::HashSet<String>,
+    ) -> Option<String> {
+        match object {
+            Expr::Var(v) => map.get(v).cloned().or_else(|| {
+                if known_types.contains(v) {
+                    Some(v.clone())
+                } else {
+                    None
+                }
+            }),
+            other => ctor_type(other),
+        }
+    }
+
+    fn collect_bindings(
+        stmts: &[Stmt],
+        map: &mut HashMap<String, String>,
+        known_types: &std::collections::HashSet<String>,
+    ) {
         for s in stmts {
             match s {
-                Stmt::Let { pattern, value, .. } | Stmt::Var { pattern, value, .. } => {
+                Stmt::Let { pattern, ty, value } | Stmt::Var { pattern, ty, value } => {
                     if let Pattern::Binding(v) = pattern {
-                        if let Some(t) = ctor_type(value) {
+                        let t = ty
+                            .as_ref()
+                            .and_then(type_name_of)
+                            .or_else(|| ctor_type(value))
+                            .filter(|t| known_types.contains(t));
+                        if let Some(t) = t {
                             map.insert(v.clone(), t);
                         }
                     }
@@ -13974,66 +14087,195 @@ pub(crate) fn collect_member_accesses(program: &Program) -> Vec<(String, String)
                 | Stmt::DoWhile { body, .. }
                 | Stmt::For { body, .. }
                 | Stmt::Loop { body }
-                | Stmt::UnsafeBlock { body } => collect_bindings(body, map),
+                | Stmt::UnsafeBlock { body } => collect_bindings(body, map, known_types),
                 _ => {}
             }
         }
     }
-    fn push_access(e: &Expr, map: &HashMap<String, String>, out: &mut Vec<(String, String)>) {
+    fn push_access(
+        e: &Expr,
+        map: &HashMap<String, String>,
+        known_types: &std::collections::HashSet<String>,
+        out: &mut Vec<(String, String)>,
+    ) {
         match e {
-            Expr::MethodCall {
-                object, method, ..
-            } => {
-                let t = match object.as_ref() {
-                    Expr::Var(v) => map.get(v).cloned(),
-                    other => ctor_type(other),
-                };
-                if let Some(t) = t {
+            Expr::MethodCall { object, method, .. } => {
+                if let Some(t) = receiver_type(object, map, known_types) {
                     out.push((t, method.clone()));
                 }
             }
             Expr::Field { object, field } => {
-                let t = match object.as_ref() {
-                    Expr::Var(v) => map.get(v).cloned(),
-                    other => ctor_type(other),
-                };
-                if let Some(t) = t {
+                if let Some(t) = receiver_type(object, map, known_types) {
                     out.push((t, field.clone()));
+                }
+            }
+            // w98b：`Type.member(...)` 在本编译器中常脱糖为带点全名的普通 Call。
+            Expr::Call { name, .. } => {
+                if let Some((t, m)) = name.split_once('.') {
+                    if known_types.contains(t) {
+                        out.push((t.to_string(), m.to_string()));
+                    }
                 }
             }
             _ => {}
         }
     }
-    fn scan_body(body: &[Stmt], out: &mut Vec<(String, String)>) {
+    // w98b：赋值目标 `obj.f = v` 也是对成员 f 的访问。
+    fn push_assign_target(
+        target: &AssignTarget,
+        map: &HashMap<String, String>,
+        known_types: &std::collections::HashSet<String>,
+        out: &mut Vec<(String, String)>,
+    ) {
+        match target {
+            AssignTarget::Field { object, field } => {
+                if let Some(t) = map
+                    .get(object)
+                    .cloned()
+                    .filter(|t| known_types.contains(t))
+                {
+                    out.push((t, field.clone()));
+                }
+            }
+            AssignTarget::ExprField { object, field }
+            | AssignTarget::OptionalField { object, field } => {
+                if let Some(t) = receiver_type(object, map, known_types) {
+                    out.push((t, field.clone()));
+                }
+            }
+            AssignTarget::Tuple(items) => {
+                for t in items {
+                    push_assign_target(t, map, known_types, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn scan_body(
+        body: &[Stmt],
+        params: &[crate::ast::Param],
+        known_types: &std::collections::HashSet<String>,
+        out: &mut Vec<(String, String)>,
+    ) {
         let mut map: HashMap<String, String> = HashMap::new();
-        collect_bindings(body, &mut map);
-        walk_stmts(body, &mut |e| push_access(e, &map, out));
+        for p in params {
+            if let Some(t) = type_name_of(&p.ty) {
+                if known_types.contains(&t) {
+                    map.insert(p.name.clone(), t);
+                }
+            }
+        }
+        collect_bindings(body, &mut map, known_types);
+        walk_stmts(body, &mut |e| push_access(e, &map, known_types, out));
+        // 赋值语句的字段目标（walk_stmts 只走 target 中的表达式部分）。
+        fn walk_assigns(
+            stmts: &[Stmt],
+            map: &HashMap<String, String>,
+            known_types: &std::collections::HashSet<String>,
+            out: &mut Vec<(String, String)>,
+        ) {
+            for s in stmts {
+                match s {
+                    Stmt::Assign { target, .. } => {
+                        push_assign_target(target, map, known_types, out)
+                    }
+                    Stmt::While { body, .. }
+                    | Stmt::WhileLet { body, .. }
+                    | Stmt::DoWhile { body, .. }
+                    | Stmt::For { body, .. }
+                    | Stmt::Loop { body }
+                    | Stmt::UnsafeBlock { body } => walk_assigns(body, map, known_types, out),
+                    _ => {}
+                }
+            }
+        }
+        walk_assigns(body, &map, known_types, out);
     }
 
     let mut out: Vec<(String, String)> = Vec::new();
     for f in &program.functions {
-        scan_body(&f.body, &mut out);
+        scan_body(&f.body, &f.params, known_types, &mut out);
     }
     for c in &program.classes {
         for m in &c.methods {
-            scan_body(&m.func.body, &mut out);
+            scan_body(&m.func.body, &m.func.params, known_types, &mut out);
         }
         if let Some(init) = &c.init {
-            scan_body(&init.body, &mut out);
+            scan_body(&init.body, &init.params, known_types, &mut out);
         }
         for init in &c.inits {
-            scan_body(&init.body, &mut out);
+            scan_body(&init.body, &init.params, known_types, &mut out);
         }
     }
     for s in &program.structs {
         for init in &s.inits {
-            scan_body(&init.body, &mut out);
+            scan_body(&init.body, &init.params, known_types, &mut out);
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
-            scan_body(&m.body, &mut out);
+            scan_body(&m.body, &m.params, known_types, &mut out);
         }
+    }
+    out
+}
+
+/// w98b：收集构造点（`Type(...)` / `Type{...}`）的构造函数名与位置实参个数，
+/// 供跨包构造器可见性校验使用。普通函数调用名字也会被收集，由调用方按
+/// “是否为已知类型”过滤。返回 `(名字, 位置实参个数, 是否含命名实参)`。
+pub(crate) fn collect_constructor_calls(program: &Program) -> Vec<(String, usize, bool)> {
+    use crate::ast::Expr;
+    let mut out: Vec<(String, usize, bool)> = Vec::new();
+    let mut push = |e: &Expr, out: &mut Vec<(String, usize, bool)>| match e {
+        Expr::Call {
+            name,
+            args,
+            named_args,
+            ..
+        } => out.push((name.clone(), args.len(), !named_args.is_empty())),
+        Expr::ConstructorCall {
+            name,
+            args,
+            named_args,
+            ..
+        } => out.push((name.clone(), args.len(), !named_args.is_empty())),
+        Expr::StructInit { name, fields, .. } => {
+            out.push((name.clone(), fields.len(), false))
+        }
+        _ => {}
+    };
+    for f in &program.functions {
+        walk_stmts(&f.body, &mut |e| push(e, &mut out));
+    }
+    for c in &program.classes {
+        for m in &c.methods {
+            walk_stmts(&m.func.body, &mut |e| push(e, &mut out));
+        }
+        if let Some(init) = &c.init {
+            walk_stmts(&init.body, &mut |e| push(e, &mut out));
+        }
+        for init in &c.inits {
+            walk_stmts(&init.body, &mut |e| push(e, &mut out));
+        }
+        if let Some(b) = &c.static_init {
+            walk_stmts(b, &mut |e| push(e, &mut out));
+        }
+        if let Some(b) = &c.deinit {
+            walk_stmts(b, &mut |e| push(e, &mut out));
+        }
+    }
+    for s in &program.structs {
+        for init in &s.inits {
+            walk_stmts(&init.body, &mut |e| push(e, &mut out));
+        }
+    }
+    for ext in &program.extends {
+        for m in &ext.methods {
+            walk_stmts(&m.body, &mut |e| push(e, &mut out));
+        }
+    }
+    for cd in &program.constants {
+        walk_expr(&cd.init, &mut |e| push(e, &mut out));
     }
     out
 }
@@ -34569,6 +34811,117 @@ fn w94b_class_impl(
     Some(false)
 }
 
+/// w98c（NS8 推广）：本地接口 → 自身及所有（传递）子接口名集合。用于判定
+/// struct/enum 声明了某个子接口时是否间接实现了目标上界接口。
+fn w98c_local_iface_descendants<'a>(
+    index: &'a ProgramIndex<'_>,
+) -> HashMap<&'a str, HashSet<&'a str>> {
+    let names: Vec<&'a str> = index.interfaces.keys().copied().collect();
+    let mut out: HashMap<&'a str, HashSet<&'a str>> = HashMap::new();
+    for target in &names {
+        let mut set: HashSet<&'a str> = HashSet::new();
+        for cand in &names {
+            let mut stack: Vec<&'a str> = vec![*cand];
+            let mut seen: HashSet<&'a str> = HashSet::new();
+            while let Some(n) = stack.pop() {
+                if !seen.insert(n) {
+                    continue;
+                }
+                if n == *target {
+                    set.insert(*cand);
+                    break;
+                }
+                if let Some(def) = index.interfaces.get(n) {
+                    for p in &def.parents {
+                        stack.push(p.as_str());
+                    }
+                }
+            }
+        }
+        out.insert(*target, set);
+    }
+    out
+}
+
+/// w98c（NS8 推广）：本地 struct/enum 是否通过 `<: I` 约束（解析器记在以自身名
+/// 为 param 的 `TypeConstraint`）或 extend 块实现 `bound<req>`。
+///
+/// w94b 的调用点约束校验只覆盖 class，struct/enum 一律保守跳过；cjc 对传入未
+/// 实现上界接口的本地 struct/enum 报 `unable to infer generic argument`。这里
+/// 补齐该形态：仅当能确定时给出结论（外部接口/泛型实参/@Derive 派生返回 None）。
+fn w94b_struct_enum_impl(
+    name: &str,
+    bound: &str,
+    req: &[Type],
+    constraints: &[crate::ast::TypeConstraint],
+    ext_ifaces: &HashMap<&str, Vec<(&str, Vec<Type>)>>,
+    local_ifaces: &HashMap<&str, HashSet<&str>>,
+    is_struct: bool,
+    derives_equatable: bool,
+) -> Option<bool> {
+    // @Derive 可能派生 Hashable（AST 只记录 Equatable），无从确认。
+    if derives_equatable && bound == "Hashable" {
+        return None;
+    }
+    // 本地 struct 自动实现 ToString（与 expr_check::subtype_relation 口径一致）。
+    if is_struct && bound == "ToString" && req.is_empty() {
+        return Some(true);
+    }
+    let direct = |iface: &str, args: &[Type]| -> bool {
+        iface == bound
+            && (req.is_empty()
+                || args.is_empty()
+                || (args.len() == req.len()
+                    && args.iter().zip(req.iter()).all(|(a, b)| a == b)))
+    };
+    let mut hit = false;
+    for c in constraints {
+        if c.param != name {
+            continue;
+        }
+        for (i, b) in c.bounds.iter().enumerate() {
+            let args = c.bound_args.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+            if direct(b, args) {
+                hit = true;
+            }
+        }
+    }
+    if let Some(es) = ext_ifaces.get(name) {
+        for (iface, args) in es {
+            if direct(iface, args) {
+                hit = true;
+            }
+        }
+    }
+    if hit {
+        return Some(true);
+    }
+    // 仅对上界为本地接口、且无泛型实参的形态给出「未实现」结论；外部接口可能
+    // 存在自动实现/派生，泛型上界实参无法可靠合一，均保守放行。
+    if !local_ifaces.contains_key(bound) || !req.is_empty() {
+        return None;
+    }
+    let subsumed = |declared: &str| -> bool {
+        local_ifaces
+            .get(bound)
+            .map_or(false, |set| set.contains(declared))
+    };
+    for c in constraints {
+        if c.param != name {
+            continue;
+        }
+        if c.bounds.iter().any(|b| subsumed(b.as_str())) {
+            return Some(true);
+        }
+    }
+    if let Some(es) = ext_ifaces.get(name) {
+        if es.iter().any(|(iface, _)| subsumed(iface)) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// w94b（NS8）：泛型调用点的约束校验。
 ///
 /// 对唯一泛型自由函数的调用，取显式类型实参或由实参静态类型保守合一，得到
@@ -34576,7 +34929,7 @@ fn w94b_class_impl(
 /// `unable to infer generic argument` / `generics type arguments do not match the constraint`）。
 fn check_generic_call_constraints(
     program: &Program,
-    _index: &ProgramIndex<'_>,
+    index: &ProgramIndex<'_>,
     errors: &mut Vec<SemanticError>,
 ) {
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -34604,6 +34957,12 @@ fn check_generic_call_constraints(
 
     let classes: HashMap<&str, &crate::ast::ClassDef> =
         program.classes.iter().map(|c| (c.name.as_str(), c)).collect();
+    // w98c（NS8 推广）：struct/enum 实际类型同样参与调用点约束判定。
+    let structs: HashMap<&str, &crate::ast::StructDef> =
+        program.structs.iter().map(|s| (s.name.as_str(), s)).collect();
+    let enums: HashMap<&str, &crate::ast::EnumDef> =
+        program.enums.iter().map(|e| (e.name.as_str(), e)).collect();
+    let local_ifaces = w98c_local_iface_descendants(index);
     let mut ext_ifaces: HashMap<&str, Vec<(&str, Vec<Type>)>> = HashMap::new();
     for e in &program.extends {
         if let Some(i) = &e.interface {
@@ -34727,6 +35086,28 @@ fn check_generic_call_constraints(
                             Some(sup && w94b_req_matches(actual, &req))
                         } else if classes.contains_key(head) {
                             w94b_class_impl(head, bound_head, &req, &classes, &ext_ifaces)
+                        } else if let Some(sd) = structs.get(head) {
+                            w94b_struct_enum_impl(
+                                head,
+                                bound_head,
+                                &req,
+                                &sd.constraints,
+                                &ext_ifaces,
+                                &local_ifaces,
+                                true,
+                                false,
+                            )
+                        } else if let Some(ed) = enums.get(head) {
+                            w94b_struct_enum_impl(
+                                head,
+                                bound_head,
+                                &req,
+                                &ed.constraints,
+                                &ext_ifaces,
+                                &local_ifaces,
+                                false,
+                                ed.derives_equatable,
+                            )
                         } else {
                             None
                         };
@@ -34947,18 +35328,234 @@ fn check_array_argument_invariance(
     }
 }
 
+/// w98c（NS9 推广）：`Equatable<X>` 的实参是否指自身（无实参时保守视为自身）。
+fn w98c_equatable_self(args: &[Type], name: &str) -> bool {
+    match args {
+        [] => true,
+        [only] => match w20_type_head(only) {
+            Some(head) => head == name,
+            None => matches!(only, Type::This),
+        },
+        _ => false,
+    }
+}
+
+/// w98c（NS9 推广）：struct/enum 以自身名为 param 的 `<: I & J<..>` 约束中，
+/// 是否声明了 `Hashable` 与 `Equatable<自身>`。
+fn w98c_self_constraint_ifaces(
+    constraints: &[crate::ast::TypeConstraint],
+    name: &str,
+) -> (bool, bool) {
+    let mut hashable = false;
+    let mut equatable = false;
+    for c in constraints {
+        if c.param != name {
+            continue;
+        }
+        for (i, b) in c.bounds.iter().enumerate() {
+            if b == "Hashable" {
+                hashable = true;
+            }
+            if b == "Equatable" {
+                let args = c.bound_args.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+                if w98c_equatable_self(args, name) {
+                    equatable = true;
+                }
+            }
+        }
+    }
+    (hashable, equatable)
+}
+
+/// w98c（NS9 推广）：prelude 接口名（解析器把 `class C <: Hashable & ...` 的
+/// 第一个父类型记入 `extends`，此处用于区分接口首项与真实外部父类）。
+fn w98c_is_prelude_iface(name: &str) -> bool {
+    matches!(
+        name,
+        "Any"
+            | "ToString"
+            | "Equatable"
+            | "Comparable"
+            | "Hashable"
+            | "Iterable"
+            | "Iterator"
+            | "Collection"
+            | "Resource"
+            | "CType"
+            | "Countable"
+            | "Equal"
+            | "LessThan"
+            | "GreaterThan"
+            | "NotEqual"
+            | "Zero"
+            | "ComparableCollection"
+    )
+}
+
+/// w98c（NS9 推广）：本地用户类型（class/struct/enum）作 HashMap 键 / HashSet
+/// 元素时必须同时实现 `Hashable` 与 `Equatable<自身>`（cjc：`generics type
+/// arguments do not match the constraint of 'Class-HashMap<K, V>'`，
+/// `'...' is not a subtype of 'Interface-Equatable<...>'`）。
+///
+/// 返回 `Some(类型名)` 表示可确定缺少至少一个接口；`None` 表示已实现或无法
+/// 判定（@Derive 派生 / 外部父类 / 泛型实参依赖 / 外部类型）。仅处理无类型实参
+/// 的本地类型，泛型形态保守跳过。
+fn w98c_key_missing_hashable(ty: &Type, program: &Program, depth: usize) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    let Type::Struct(name, args) = ty else {
+        return match ty {
+            Type::Option(inner) | Type::Slice(inner) => {
+                w98c_key_missing_hashable(inner, program, depth + 1)
+            }
+            _ => None,
+        };
+    };
+    if !args.is_empty() {
+        return None;
+    }
+    let name = name.as_str();
+    let mut hashable = false;
+    let mut equatable = false;
+    let mut known = false;
+    if let Some(c) = program.classes.iter().find(|c| c.name == name) {
+        // 泛型类/带声明注解（@Derive 可能生成实现）无法静态判定。
+        if !c.type_params.is_empty() || c.has_decl_attr {
+            return None;
+        }
+        known = true;
+        let mut cur = Some(name.to_string());
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(cn) = cur {
+            if !seen.insert(cn.clone()) {
+                return None;
+            }
+            let Some(cdef) = program.classes.iter().find(|x| x.name == cn) else {
+                return None;
+            };
+            if cdef.has_decl_attr {
+                return None;
+            }
+            for (sup, sargs) in &cdef.supertype_args {
+                if sup == "Hashable" {
+                    hashable = true;
+                }
+                if sup == "Equatable" && w98c_equatable_self(sargs, &cn) {
+                    equatable = true;
+                }
+            }
+            for i in &cdef.implements {
+                if i == "Hashable" {
+                    hashable = true;
+                }
+                if i == "Equatable" {
+                    equatable = true;
+                }
+            }
+            match cdef.extends.as_deref() {
+                None => break,
+                Some(p) => {
+                    let base = p.split('<').next().unwrap_or(p).trim();
+                    if base.is_empty() || base == "Object" {
+                        break;
+                    }
+                    if program.classes.iter().any(|x| x.name == base) {
+                        cur = Some(base.to_string());
+                    } else if w98c_is_prelude_iface(base) {
+                        // 首个父类型是 prelude 接口（非父类），已在上方 supertype_args
+                        // 中计入；不存在更多类祖先。
+                        break;
+                    } else {
+                        // 外部父类/接口祖先：无法确定是否经其它途径实现该接口。
+                        return None;
+                    }
+                }
+            }
+        }
+    } else if let Some(sd) = program.structs.iter().find(|s| s.name == name) {
+        if sd.is_c || !sd.type_params.is_empty() {
+            return None;
+        }
+        known = true;
+        let (h, e) = w98c_self_constraint_ifaces(&sd.constraints, name);
+        hashable = h;
+        equatable = e;
+    } else if let Some(ed) = program.enums.iter().find(|e| e.name == name) {
+        if !ed.type_params.is_empty() {
+            return None;
+        }
+        // @Derive 只记录 Equatable，无法确认 Hashable 是否同样派生。
+        if ed.derives_equatable {
+            return None;
+        }
+        known = true;
+        let (h, e) = w98c_self_constraint_ifaces(&ed.constraints, name);
+        hashable = h;
+        equatable = e;
+    }
+    if !known {
+        return None;
+    }
+    // extend 块追加的接口同样计入。
+    for e in &program.extends {
+        let base = e
+            .target_type
+            .split('<')
+            .next()
+            .unwrap_or(e.target_type.as_str())
+            .trim();
+        if base != name {
+            continue;
+        }
+        let Some(iface) = &e.interface else { continue };
+        if iface == "Hashable" {
+            hashable = true;
+        }
+        if iface == "Equatable" && w98c_equatable_self(&e.interface_args, name) {
+            equatable = true;
+        }
+    }
+    if hashable && equatable {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 /// w94b（NS9）：登记一条容器键/元素非法诊断（去重）。
 fn w94b_report_bad_key(
     container: &str,
     key_ty: &Type,
     index: &ProgramIndex<'_>,
+    program: &Program,
     reported: &mut HashSet<String>,
     errors: &mut Vec<SemanticError>,
 ) {
+    let key = canon_type(key_ty, &[], &mut HashMap::new());
+    // w98c（NS9 推广）：本地用户类型未实现 Hashable/Equatable<自身>。
+    // 先展开类型别名（`type K = BadStruct`），再按本地类型判定。
+    let key_expanded = expand_alias_type(key_ty, index, 0);
+    if let Some(bad) = w98c_key_missing_hashable(&key_expanded, program, 0) {
+        let msg = if container == "HashSet" {
+            format!(
+                "HashSet 的元素类型 '{}'（用户类型 '{}'）未实现接口 'Hashable' 与 'Equatable<{}>'，不能作为 HashSet 的元素（9.2）",
+                key, bad, bad
+            )
+        } else {
+            format!(
+                "{} 的键类型 '{}'（用户类型 '{}'）未实现接口 'Hashable' 与 'Equatable<{}>'，不能作为 {} 的键（9.2）",
+                container, key, bad, bad, container
+            )
+        };
+        if reported.insert(msg.clone()) {
+            errors.push(SemanticError { message: msg });
+        }
+        return;
+    }
     let Some(kind) = w94b_container_key_bad(key_ty, index, 0) else {
         return;
     };
-    let key = canon_type(key_ty, &[], &mut HashMap::new());
     let msg = if container == "HashSet" {
         format!(
             "HashSet 的元素类型 '{}'（{}）未实现接口 'Hashable'，不能作为 HashSet 的元素（9.2）",
@@ -34988,10 +35585,10 @@ fn check_hashable_container_keys(
             match t {
                 Type::Struct(name, args) => {
                     if name == "HashMap" && args.len() == 2 {
-                        w94b_report_bad_key("HashMap", &args[0], index, &mut reported, errors);
+                        w94b_report_bad_key("HashMap", &args[0], index, program, &mut reported, errors);
                     }
                     if name == "HashSet" && args.len() == 1 {
-                        w94b_report_bad_key("HashSet", &args[0], index, &mut reported, errors);
+                        w94b_report_bad_key("HashSet", &args[0], index, program, &mut reported, errors);
                     }
                     for a in args {
                         stack.push(a);
@@ -35049,10 +35646,10 @@ fn check_hashable_container_keys(
             _ => return,
         };
         if name == "HashMap" && args.len() == 2 {
-            w94b_report_bad_key("HashMap", &args[0], index, &mut reported, errors);
+            w94b_report_bad_key("HashMap", &args[0], index, program, &mut reported, errors);
         }
         if name == "HashSet" && args.len() == 1 {
-            w94b_report_bad_key("HashSet", &args[0], index, &mut reported, errors);
+            w94b_report_bad_key("HashSet", &args[0], index, program, &mut reported, errors);
         }
     });
 }

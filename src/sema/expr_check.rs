@@ -3070,6 +3070,8 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         if let Some(init) = &cls.init {
             let prev_c = checker.in_const_ctx;
             checker.in_const_ctx = init.is_const;
+            // w98c(NS12 推广)：类级类型参数及其上界在构造器体内可见。
+            let saved_tp_bounds = checker.push_tp_bounds(&cls.type_params, &cls.constraints);
             // w85b（n03）：为「延迟 let 字段」在 init 体内建立 deferred_state 状态机
             // 初值（0=未赋值），使初值赋值经唯一一次校验；退出时清理以免跨类泄漏。
             let deferred_fields: Vec<String> = cls
@@ -3085,21 +3087,26 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             for n in &deferred_fields {
                 checker.deferred_state.remove(n);
             }
+            checker.active_tp_bounds = saved_tp_bounds;
             checker.in_const_ctx = prev_c;
         }
         if let Some(deinit) = &cls.deinit {
+            let saved_tp_bounds = checker.push_tp_bounds(&cls.type_params, &cls.constraints);
             checker.scopes.push(fields.clone());
             for stmt in deinit {
                 checker.check_stmt(stmt);
             }
             checker.scopes.pop();
+            checker.active_tp_bounds = saved_tp_bounds;
         }
         if let Some(si) = &cls.static_init {
+            let saved_tp_bounds = checker.push_tp_bounds(&cls.type_params, &cls.constraints);
             checker.scopes.push(static_init_fields.clone());
             for stmt in si {
                 checker.check_stmt(stmt);
             }
             checker.scopes.pop();
+            checker.active_tp_bounds = saved_tp_bounds;
         }
         for m in &cls.methods {
             if !m.func.body.is_empty() {
@@ -3113,6 +3120,11 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                 };
                 let prev_c = checker.in_const_ctx;
                 checker.in_const_ctx = m.is_const;
+                // w98c(NS12 推广)：类级 + 方法级类型参数及上界在方法体内可见。
+                let saved_class_bounds =
+                    checker.push_tp_bounds(&cls.type_params, &cls.constraints);
+                let saved_method_bounds =
+                    checker.push_tp_bounds(&m.func.type_params, &m.func.constraints);
                 // w91c(NF5)：属性 setter（脱糖 `__set_p`）的返回类型恒为 Unit。
                 // parser 未给它写返回标注，此前 ret=None 使 `return 5` 逃过
                 // check_return；cjc 报 mismatched types。这里按 Unit 检查。
@@ -3128,6 +3140,8 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                     ret,
                 );
                 checker.check_property_accessor_tail(&m.func);
+                checker.active_tp_bounds = saved_method_bounds;
+                checker.active_tp_bounds = saved_class_bounds;
                 checker.in_const_ctx = prev_c;
             }
         }
@@ -6683,6 +6697,26 @@ impl<'a> Checker<'a> {
         self.active_tp_bounds = saved_tp_bounds;
     }
 
+    /// w98c(NS12 推广)：进入泛型作用域时，把类型参数及其上界并入当前上界表，
+    /// 返回进入前的表以便退出时恢复。调用方可嵌套（类级 + 方法级）。
+    fn push_tp_bounds(
+        &mut self,
+        type_params: &[String],
+        constraints: &[crate::ast::TypeConstraint],
+    ) -> HashMap<String, Vec<String>> {
+        let saved = self.active_tp_bounds.clone();
+        for tp in type_params {
+            self.active_tp_bounds.entry(tp.clone()).or_default();
+        }
+        for c in constraints {
+            self.active_tp_bounds
+                .entry(c.param.clone())
+                .or_default()
+                .extend(c.bounds.iter().cloned());
+        }
+        saved
+    }
+
     /// 5.1.2.1(2)：局部函数形参中的非命名形参必须位于命名形参之前。
     ///
     /// 顶层/成员函数的同一规则由 `sema::check_param_list` 校验；此处补齐局部函数
@@ -6741,6 +6775,9 @@ impl<'a> Checker<'a> {
         self.cur_elem_tys.clear();
         // w97c(NS11)：容器接收者种类表同样按函数作用域重置。
         self.cur_cont_tys.clear();
+        // w98c(NS12 推广)：类型参数变量表按函数作用域重置，避免前一方法的
+        // 同名形参（`x: T`）在另一方法体的同名无类型变量上误触发。
+        self.tp_vars.clear();
         for p in params {
             // w89a(n06)：登记「变量名 → 声明类型参数名」，供无上界泛型比较判定。
             if let Type::TypeParam(tp) = &p.ty {
@@ -10804,11 +10841,12 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// w97c(NS12)：接口默认方法体内，形如 `x + x`（x 为类型参数变量）的运算
-    /// 要求类型参数的上界声明了对应运算符重载。cjc 报
-    /// `invalid binary operator '+' on type 'Generics-T' and 'Generics-T'`
-    /// （b96_n02：`interface I<T> where T <: ToString { func bad(x: T): T { x + x } }`）。
-    fn check_iface_generic_arith(
+    /// w98c(NS12 推广)：泛型自由函数、泛型类方法/构造器与接口默认方法体内，
+    /// 形如 `x + x`（x 为类型参数变量）的运算要求类型参数的上界声明了对应
+    /// 运算符重载。cjc 报 `invalid binary operator '+' on type 'Generics-T'
+    /// and 'Generics-T'`（b96_n02：接口默认体；w98c：`func f<T>(x: T): T {
+    /// x + x }` 与泛型类方法同样拒绝）。
+    fn check_generic_tp_arith(
         &mut self,
         op: &BinOp,
         left: &Expr,
@@ -10816,7 +10854,7 @@ impl<'a> Checker<'a> {
         lt: &Ty,
         rt: &Ty,
     ) {
-        if self.cur_interface.is_none() || *lt != Ty::Unknown || *rt != Ty::Unknown {
+        if *lt != Ty::Unknown || *rt != Ty::Unknown {
             return;
         }
         let (Expr::Var(l), Expr::Var(r)) = (left, right) else {
@@ -14119,13 +14157,13 @@ impl<'a> Checker<'a> {
                 {
                     return Ty::String;
                 }
-                // w97c(NS12)：接口默认方法体中类型参数上的运算需由上界提供。
-                self.check_iface_generic_arith(op, left, right, lt, rt);
+                // w97c(NS12)/w98c：类型参数上的算术运算需由上界提供。
+                self.check_generic_tp_arith(op, left, right, lt, rt);
                 self.require_same_numeric(op, lt, rt);
                 merged(lt, rt)
             }
             BinOp::Mod => {
-                self.check_iface_generic_arith(op, left, right, lt, rt);
+                self.check_generic_tp_arith(op, left, right, lt, rt);
                 self.require_same_integer(op, lt, rt);
                 merged(lt, rt)
             }
