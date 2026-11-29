@@ -198,6 +198,12 @@ pub struct GcTypeMap {
     /// rec group 的**首索引** `GC_TYPE_BASE`（wasm 要求 supertype 先于 subtype
     /// 定义，故公共根必须排在最前，class struct 起点随之后移 1）。
     pub object_type_index: Option<u32>,
+    /// 阶段 7b（接口 GC 原型）：程序中的接口名集合。`CJWASM_GC_IFACE_PROTO=1`
+    /// 时，接口静态类型 `Type::Struct(接口名, [])` 映射为 `(ref null $GObject)`，
+    /// 且 extends 指向接口的实现类可进入 GC 候选（不再强制 unsafe）。
+    pub iface_names: HashSet<String>,
+    /// 阶段 7b：接口 GC 原型开关（env `CJWASM_GC_IFACE_PROTO`，默认关）。
+    pub proto_iface: bool,
     /// 全部 GC 子类型数量（struct + array + string + any box），用于类型段 rec group 计数。
     pub gc_type_count: u32,
 }
@@ -1476,12 +1482,16 @@ impl GcTypeMap {
         // （PLAN 决策 b），接口默认方法体内的隐式 this 派发会把线性 this
         // 传给 `S.size`（期望 (ref $S)）→ 非法 wasm。此处把「extends 指向
         // 接口」的类补入 unsafe_names，与 implements 非空的类同等待遇。
+        //
+        // 阶段 7b：`CJWASM_GC_IFACE_PROTO=1` 时放开该排除——接口静态类型改走
+        // `(ref null $GObject)`，实现类可进入 GC 候选（单实现原型）。
+        let proto_iface = std::env::var("CJWASM_GC_IFACE_PROTO").is_ok();
         {
             let iface_names: HashSet<&str> =
                 program.interfaces.iter().map(|i| i.name.as_str()).collect();
             for c in &program.classes {
                 if let Some(p) = &c.extends {
-                    if iface_names.contains(p.as_str()) {
+                    if iface_names.contains(p.as_str()) && !proto_iface {
                         unsafe_names.insert(c.name.clone());
                     }
                 }
@@ -1491,16 +1501,59 @@ impl GcTypeMap {
         // 任务包 #5：同一次遍历顺带收集 HashMap/HashSet 族。
         let (hashmap_pairs, hashset_elems) = collect_map_elems(program);
         let arraylist_elems = collect_arraylist_elems(program);
-        Self::build_from_classes_with(
+        let iface_names: HashSet<String> =
+            program.interfaces.iter().map(|i| i.name.clone()).collect();
+        let mut map = Self::build_from_classes_with(
             &program.classes,
             enabled,
             &unsafe_names,
             string_gc,
             allow_any_box,
+            &iface_names,
+            proto_iface && enabled,
             arraylist_elems,
             hashmap_pairs,
             hashset_elems,
-        )
+        );
+        // 阶段 7c 安全网：接口 GC 原型要求「整程序全部接口实现类均为 GC 候选」，
+        // 否则 GC ref 与线性指针会在接口静态槽中混用 → 非法 wasm。若存在任何
+        // extends 指向接口却未进入 GC struct 的实现类，则整体关闭原型并把已进入
+        // GC 的同类实现类一并排除（退回全线性接口表示）。
+        if map.proto_iface {
+            let iface: HashSet<String> =
+                program.interfaces.iter().map(|i| i.name.clone()).collect();
+            let bad: HashSet<String> = program
+                .classes
+                .iter()
+                .filter(|c| {
+                    c.extends
+                        .as_deref()
+                        .map(|p| iface.contains(p))
+                        .unwrap_or(false)
+                        && !map.structs.contains_key(&c.name)
+                })
+                .map(|c| c.name.clone())
+                .collect();
+            if !bad.is_empty() {
+                // 连同已进 GC 的实现类一起排除，保证全线性一致。
+                let mut all_impl: HashSet<String> = program
+                    .classes
+                    .iter()
+                    .filter(|c| {
+                        c.extends
+                            .as_deref()
+                            .map(|p| iface.contains(p))
+                            .unwrap_or(false)
+                    })
+                    .map(|c| c.name.clone())
+                    .collect();
+                all_impl.extend(bad);
+                map.proto_iface = false;
+                map.iface_names.clear();
+                map.exclude(&all_impl);
+            }
+        }
+        map
     }
 
     /// 任务包 #4：显式指定 GC 子集开关构建映射（测试/工具用，绕过安全网判断）。
@@ -1519,6 +1572,8 @@ impl GcTypeMap {
             &HashSet::new(),
             string_gc,
             allow_any_box,
+            &HashSet::new(),
+            false,
             arraylist_elems,
             hashmap_pairs,
             hashset_elems,
@@ -1544,16 +1599,20 @@ impl GcTypeMap {
     /// 从类定义构建映射（不做容器分析；仅供测试/无 unsafe 信息时使用）。
     pub fn build_from_classes(classes: &[ClassDef], enabled: bool) -> Self {
         Self::build_from_classes_with(
-            classes, enabled, &HashSet::new(), true, true, Vec::new(), Vec::new(), Vec::new(),
+            classes, enabled, &HashSet::new(), true, true, &HashSet::new(), false,
+            Vec::new(), Vec::new(), Vec::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_from_classes_with(
         classes: &[ClassDef],
         enabled: bool,
         unsafe_names: &HashSet<String>,
         string_gc: bool,
         allow_any_box: bool,
+        iface_names: &HashSet<String>,
+        proto_iface: bool,
         arraylist_elems: Vec<Type>,
         hashmap_pairs: Vec<(Type, Type)>,
         hashset_elems: Vec<Type>,
@@ -1576,6 +1635,8 @@ impl GcTypeMap {
             hashsets: HashMap::new(),
             hash_ref_array_type_index: None,
             object_type_index: None,
+            iface_names: iface_names.clone(),
+            proto_iface,
             gc_type_count: 0,
         };
         if !enabled {
@@ -1667,9 +1728,23 @@ impl GcTypeMap {
         }
         // 定点：字段全部可 GC 表示的树才保留。自引用/互引用（Option<Self>、
         // Self 字段）因候选取自名字集合而天然支持。
-        fn field_ok(ty: &Type, candidates: &HashSet<String>) -> bool {
+        fn field_ok(
+            ty: &Type,
+            candidates: &HashSet<String>,
+            iface: &HashSet<String>,
+            proto: bool,
+        ) -> bool {
             if is_value_field_ty(ty) {
                 return true;
+            }
+            // 阶段 7c（接口 GC 原型）：接口类型字段存 `(ref null $GObject)`，
+            // 可 GC（实现类须同为 GC 候选；env 原型下成立）。
+            if proto {
+                if let Type::Struct(n, a) = ty {
+                    if a.is_empty() && iface.contains(n) {
+                        return true;
+                    }
+                }
             }
             // §pkg3(a)：字段声明类型 `Any` → anyref（GC `$AnyBox` 可空 ref）。
             // `Any` 盒恒注册，故含 Any 字段的类/结构体可进入 GC 候选；字段读写经
@@ -1679,7 +1754,7 @@ impl GcTypeMap {
             }
             // 先判 Option（类型注解解析出的 `Struct("Option",[T])` 也走这里）
             if let Some(inner) = option_inner(ty) {
-                return field_ok(inner, candidates);
+                return field_ok(inner, candidates, iface, proto);
             }
             // 任务包 #4（2.2-4）：`ArrayList<T_ref>` 字段是 GC struct 的可空 ref
             // 字段（`gc_field_ty`），与 `Option<ref>`/`Array<ref>` 同构——不应因
@@ -1692,19 +1767,19 @@ impl GcTypeMap {
             }
             // 任务包 #5：GC 形态的 HashMap/HashSet 字段是 GC struct 可空 ref 字段。
             if let Some((k, v)) = hashmap_kv_of(ty) {
-                let key_ok = matches!(k, Type::String) || field_ok(k, candidates);
+                let key_ok = matches!(k, Type::String) || field_ok(k, candidates, iface, proto);
                 let val_ok = is_value_field_ty(v)
                     || matches!(v, Type::Unit | Type::String)
-                    || field_ok(v, candidates)
+                    || field_ok(v, candidates, iface, proto)
                     || option_inner(v).map_or(false, |i| {
-                        matches!(i, Type::String) || field_ok(i, candidates)
+                        matches!(i, Type::String) || field_ok(i, candidates, iface, proto)
                     });
                 if key_ok && val_ok {
                     return true;
                 }
             }
             if let Some(t) = hashset_elem_of(ty) {
-                if matches!(t, Type::String) || field_ok(t, candidates) {
+                if matches!(t, Type::String) || field_ok(t, candidates, iface, proto) {
                     return true;
                 }
             }
@@ -1715,7 +1790,7 @@ impl GcTypeMap {
             match ty {
                 Type::Struct(name, _) => candidates.contains(name),
                 Type::Array(inner) | Type::VArray(inner, _) if GC4_ARRAYS => {
-                    matches!(inner.as_ref(), Type::Struct(_, _)) && field_ok(inner, candidates)
+                    matches!(inner.as_ref(), Type::Struct(_, _)) && field_ok(inner, candidates, iface, proto)
                 }
                 _ => false,
             }
@@ -1737,8 +1812,8 @@ impl GcTypeMap {
                 // w88b：成员变量参数合成字段与显式字段一起参与 GC 表示判定。
                 let member_ok = class_member_param_fields(cd)
                     .iter()
-                    .all(|(_, ty)| field_ok(ty, &candidates));
-                if !member_ok || !cd.fields.iter().all(|f| field_ok(&f.ty, &candidates)) {
+                    .all(|(_, ty)| field_ok(ty, &candidates, iface_names, proto_iface));
+                if !member_ok || !cd.fields.iter().all(|f| field_ok(&f.ty, &candidates, iface_names, proto_iface)) {
                     bad_groups.push(root);
                 }
             }
@@ -1786,6 +1861,8 @@ impl GcTypeMap {
             name: &str,
             by_name: &HashMap<&str, &ClassDef>,
             has_children: &HashSet<String>,
+            iface: &HashSet<String>,
+            proto: bool,
             cache: &mut HashMap<String, (Vec<GcField>, u32)>,
         ) -> Option<(Vec<GcField>, u32)> {
             if let Some(v) = cache.get(name) {
@@ -1810,15 +1887,23 @@ impl GcTypeMap {
                 offset = 4;
             }
             if let Some(parent) = cd.extends.as_deref() {
-                let (pf, pend) = build_layout_rec(parent, by_name, has_children, cache)?;
-                for f in pf {
-                    if f.offset == 0 && f.name == "$vtable" {
-                        continue; // 子类头已在上面加入
+                if by_name.contains_key(parent) {
+                    let (pf, pend) = build_layout_rec(parent, by_name, has_children, iface, proto, cache)?;
+                    for f in pf {
+                        if f.offset == 0 && f.name == "$vtable" {
+                            continue; // 子类头已在上面加入
+                        }
+                        fields.push(f);
                     }
-                    fields.push(f);
+                    // 与 lower.rs 的 build_class_fields 一致：父布局末尾即父字段结束
+                    offset = pend.max(offset);
+                } else if proto && iface.contains(parent) {
+                    // 阶段 7b：extends 指向接口（非类）时按根类处理（不递归父布局；
+                    // 接口不是 class struct，字段由对象自身声明）。
+                } else {
+                    // 父既非候选类也非接口（异常路径）：维持原行为，放弃登记。
+                    return None;
                 }
-                // 与 lower.rs 的 build_class_fields 一致：父布局末尾即父字段结束
-                offset = pend.max(offset);
             }
             for f in &cd.fields {
                 if fields.iter().any(|x| x.name == f.name) {
@@ -1861,6 +1946,8 @@ impl GcTypeMap {
                 name,
                 &by_name,
                 &has_children,
+                iface_names,
+                proto_iface,
                 &mut layout_cache,
             ) {
                 Some(v) => v,
@@ -2509,9 +2596,28 @@ impl GcTypeMap {
 
     /// 类型映射：登记类型 → 非空 typed ref；`Option<登记类>` → 可空 typed ref；
     /// `Array<登记类>` → 非空 array ref（G4）；其余沿用 `to_wasm()`。
+    /// 阶段 7b：名字是否为「接口静态类型」（原型开启时用于 codegen 判断根挂接）。
+    pub fn is_iface(&self, name: &str) -> bool {
+        self.proto_iface && self.iface_names.contains(name)
+    }
+
     pub fn gc_wasm_ty(&self, ty: &Type) -> ValType {
         match ty {
             Type::Unit | Type::Nothing => ValType::I32,
+            // 阶段 7b：接口静态类型 → `(ref null $GObject)`（公共根可空 ref）。
+            // 实现类（GC 后为 `(ref $Sq)`）作为其子类型可直接赋值入槽；派发经
+            // G7 ref.test 链。仅 env 原型开启时生效，默认接口仍线性 i32。
+            Type::Struct(n, a)
+                if self.proto_iface && a.is_empty() && self.iface_names.contains(n) =>
+            {
+                match self.object_type_index {
+                    Some(idx) => ValType::Ref(RefType {
+                        nullable: true,
+                        heap_type: HeapType::Concrete(idx),
+                    }),
+                    None => ty.to_wasm(),
+                }
+            }
             // §10：`Any` 值 = `(ref $AnyBox)`（GC struct 盒，非空）。
             Type::Struct(n, a) if n == "Any" && a.is_empty() => {
                 match self.any_box_type_index {

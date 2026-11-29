@@ -25543,9 +25543,59 @@ impl<'a> LoweringContext<'a> {
         distinct.sort_unstable();
         distinct.dedup();
         if distinct.len() == 1 {
-            // 所有候选解析到同一实现：直接静态调用（无需读 tag）
+            // 所有候选解析到同一实现：直接静态调用（无需读 tag）。
+            // 阶段 7b：接收者为 GC ref（接口 `(ref null $GObject)` / 基类 ref）而
+            // 实现类是更具体的类 ref 时，传参前须 `ref.cast` 到实现类，否则把
+            // `(ref $GObject)` 传给形参 `(ref $Sq)` → wasm 校验失败。
+            let mut args = call_args.clone();
+            if matches!(args[0].wasm_ty, ValType::Ref(_)) {
+                let recv_heap = match args[0].wasm_ty {
+                    ValType::Ref(rt) => Some(rt.heap_type),
+                    _ => None,
+                };
+                let mut impl_idx: Option<u32> = None;
+                for c in self.class_dispatch.all_classes.iter() {
+                    if !self.class_dispatch.is_subtype(c, static_cls) {
+                        continue;
+                    }
+                    if let Some((fi, _)) = self.resolve_class_method(c, method, arity) {
+                        if fi == distinct[0] {
+                            impl_idx = self
+                                .gc_types
+                                .type_of(&crate::ast::Type::Struct(c.clone(), vec![]));
+                            break;
+                        }
+                    }
+                }
+                if let Some(gidx) = impl_idx {
+                    if recv_heap != Some(wasm_encoder::HeapType::Concrete(gidx)) {
+                        let cand_ty = crate::ast::Type::Struct(
+                            self.class_dispatch
+                                .all_classes
+                                .iter()
+                                .find(|c| {
+                                    self.resolve_class_method(c, method, arity)
+                                        .map(|(fi, _)| fi == distinct[0])
+                                        .unwrap_or(false)
+                                })
+                                .cloned()
+                                .unwrap_or_else(|| static_cls.to_string()),
+                            vec![],
+                        );
+                        let cand_wasm = self.gc_types.gc_wasm_ty(&cand_ty);
+                        args[0] = CHIRExpr::new(
+                            CHIRExprKind::RefCast {
+                                expr: Box::new(args[0].clone()),
+                                heap_idx: gidx,
+                            },
+                            cand_ty,
+                            cand_wasm,
+                        );
+                    }
+                }
+            }
             return Some(CHIRExpr::new(
-                CHIRExprKind::Call { func_idx: distinct[0], args: call_args },
+                CHIRExprKind::Call { func_idx: distinct[0], args },
                 ret_ty, ret_wasm,
             ));
         }

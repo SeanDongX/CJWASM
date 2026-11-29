@@ -1430,7 +1430,18 @@ impl CHIRCodeGen {
                     is_final: !layout.has_subtype,
                     supertype_idx: match layout.super_type.as_ref() {
                         // 有父类：指向父 class struct（候选集内父类必已登记）。
-                        Some(p) => self.gc_types.layout(p).map(|pl| pl.type_index),
+                        // 阶段 7b：父是接口（原型）时按根类挂到 `$GObject`。
+                        Some(p) => self
+                            .gc_types
+                            .layout(p)
+                            .map(|pl| pl.type_index)
+                            .or_else(|| {
+                                if self.gc_types.is_iface(p) {
+                                    self.gc_types.object_type_index
+                                } else {
+                                    None
+                                }
+                            }),
                         // 根类（无 extends）：以公共根 `$GObject` 为 supertype，
                         // 使 `(ref $Root)` <: `(ref null $GObject)` 成立（7b/7c 依赖）。
                         None => self.gc_types.object_type_index,
