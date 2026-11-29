@@ -518,8 +518,8 @@ fn subst_pattern(pattern: CHIRPattern, param_count: u32, caller_next_local: u32)
                     crate::chir::CHIRTuplePatElem::Binding { index, local_idx: remap(local_idx), wasm_ty },
                 crate::chir::CHIRTuplePatElem::NestedBinding { path, local_idx, wasm_ty } =>
                     crate::chir::CHIRTuplePatElem::NestedBinding { path, local_idx: remap(local_idx), wasm_ty },
-                crate::chir::CHIRTuplePatElem::VariantPayload { path, local_idx, wasm_ty } =>
-                    crate::chir::CHIRTuplePatElem::VariantPayload { path, local_idx: remap(local_idx), wasm_ty },
+                crate::chir::CHIRTuplePatElem::VariantPayload { path, local_idx, wasm_ty, payload_elem } =>
+                    crate::chir::CHIRTuplePatElem::VariantPayload { path, local_idx: remap(local_idx), wasm_ty, payload_elem },
                 other => other,
             }).collect(),
         },

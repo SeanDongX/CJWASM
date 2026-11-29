@@ -12255,9 +12255,20 @@ impl CHIRCodeGen {
                             }
                             // w89a(D5/D6)：枚举变体载荷绑定——按路径取元素槽内的枚举
                             // 对象指针，再读 ptr+4 的载荷（单值载荷）。
-                            CHIRTuplePatElem::VariantPayload { path, local_idx, wasm_ty } => {
+                            // w91b(NF3)：多关联值变体（载荷为元组指针）时 payload_elem
+                            // 给元组分量下标：ptr+4 取元组指针，再读 elem*8 处分量。
+                            CHIRTuplePatElem::VariantPayload { path, local_idx, wasm_ty, payload_elem } => {
                                 emit_tuple_path_i32(path, func);
-                                emit_load_offset(*wasm_ty, 4, func);
+                                if let Some(j) = payload_elem {
+                                    func.instruction(&Instruction::I32Load(MemArg { offset: 4, align: 2, memory_index: 0 }));
+                                    if *j > 0 {
+                                        func.instruction(&Instruction::I32Const((*j * 8) as i32));
+                                        func.instruction(&Instruction::I32Add);
+                                    }
+                                    emit_load(*wasm_ty, func);
+                                } else {
+                                    emit_load_offset(*wasm_ty, 4, func);
+                                }
                                 func.instruction(&Instruction::LocalSet(*local_idx));
                             }
                             _ => {}

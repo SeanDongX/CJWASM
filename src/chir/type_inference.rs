@@ -2137,8 +2137,23 @@ impl TypeInferenceContext {
                     self.collect_locals_from_stmt(s);
                 }
             }
-            Stmt::WhileLet { pattern, body, .. } => {
-                self.collect_pattern_bindings(pattern, &Type::Int32);
+            Stmt::WhileLet { pattern, expr, body } => {
+                // w91a(g16)：while-let 的绑定名此前一律按 Int32 只登记顶层 Binding，
+                // `while (let Some(v) <- x)` 的 v 嵌在 Variant 载荷里从未入作用域——
+                // 外层局部函数/λ 捕获 v 时查不到类型，捕获被静默丢弃，λ 体内 v 落到
+                // 错误槽位（读到闭包指针）。载荷类型按被迭代 Option<T> 的 T 推断，
+                // 与 lowering 的 payload_ty 规则一致。
+                let payload_ty = match self.infer_expr(expr) {
+                    Ok(Type::Option(inner)) => (*inner).clone(),
+                    Ok(Type::Struct(n, a)) if n == "Option" && a.len() == 1 => a[0].clone(),
+                    _ => Type::Int64,
+                };
+                match pattern {
+                    Pattern::Variant { payload: Some(p), .. } => {
+                        self.collect_pattern_bindings(p, &payload_ty);
+                    }
+                    _ => self.collect_pattern_bindings(pattern, &payload_ty),
+                }
                 for s in body {
                     self.collect_locals_from_stmt(s);
                 }
@@ -2164,10 +2179,23 @@ impl TypeInferenceContext {
             Pattern::Binding(name) => {
                 self.add_local(name.clone(), ty.clone());
             }
-            Pattern::Tuple(pats) => {
+            Pattern::Tuple(pats) | Pattern::Or(pats) => {
                 for p in pats {
                     self.collect_pattern_bindings(p, ty);
                 }
+            }
+            // w91a(g16)：while-let 载荷（`Some(v)`）/结构体解构/类型测试里的绑定名
+            // 同样入作用域（此前 Variant 载荷绑定缺失，局部函数/λ 无法捕获）。
+            Pattern::Variant { payload: Some(p), .. } => {
+                self.collect_pattern_bindings(p, ty);
+            }
+            Pattern::Struct { fields, .. } => {
+                for (_, p) in fields {
+                    self.collect_pattern_bindings(p, ty);
+                }
+            }
+            Pattern::TypeTest { binding, .. } => {
+                self.add_local(binding.clone(), ty.clone());
             }
             _ => {}
         }
@@ -3246,6 +3274,31 @@ is_c: false,
         ctx.collect_locals_from_function(&func);
         assert_eq!(ctx.get_local("inner").unwrap(), &Type::Bool);
         assert!(ctx.get_local("i").is_some());
+    }
+
+    /// w91a(g16)：while-let 的 Variant 载荷绑定必须入作用域且按 Option<T> 的 T
+    /// 定类型——否则外层局部函数/λ 捕获该名时查不到类型，捕获被静默丢弃。
+    #[test]
+    fn test_w91a_whilelet_variant_payload_binding_in_scope() {
+        let mut ctx = TypeInferenceContext::new();
+        let func = make_function("test", vec![], None, vec![
+            Stmt::Var {
+                pattern: Pattern::Binding("x".into()),
+                ty: Some(Type::Option(Box::new(Type::Int64))),
+                value: Expr::Some(Box::new(Expr::Integer(1))),
+            },
+            Stmt::WhileLet {
+                pattern: Pattern::Variant {
+                    enum_name: "Option".into(),
+                    variant_name: "Some".into(),
+                    payload: Some(Box::new(Pattern::Binding("v".into()))),
+                },
+                expr: Box::new(Expr::Var("x".into())),
+                body: vec![],
+            },
+        ]);
+        ctx.collect_locals_from_function(&func);
+        assert_eq!(ctx.get_local("v").unwrap(), &Type::Int64);
     }
 
     // ─── infer_return_type_from_body ───

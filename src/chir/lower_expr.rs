@@ -321,6 +321,11 @@ pub struct LocalFuncInfo {
     pub ref_caps: std::collections::HashSet<String>,
     /// 自引用捕获名（递归局部函数），其槽存闭包对象自身指针；None 表示非递归。
     pub self_name: Option<String>,
+    /// w91a(g08)：声明形参类型（不含合成函数的 __env），供「局部函数名作为
+    /// 函数值被 λ / 嵌套局部函数捕获」时构造 Function 类型。
+    pub params: Vec<crate::ast::Type>,
+    /// w91a(g08)：显式返回类型（未标注为 None，调用点按 func_return_types 推断）。
+    pub ret: Option<crate::ast::Type>,
 }
 
 /// w90b（x05）：把类型中的扩展接口/类类型形参占位（`Struct("T", [])` 或
@@ -1018,6 +1023,74 @@ impl<'a> LoweringContext<'a> {
         })
     }
 
+    /// w91b(NF1)：if 分支尾表达式是否为 `None` 字面量（含 `{ None }` 块尾）。
+    fn branch_tail_is_none(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Block(_, Some(res)) => matches!(res.as_ref(), Expr::None),
+            Expr::None => true,
+            _ => false,
+        }
+    }
+
+    /// w91b(NF1)：if 分支尾表达式的静态类型（`{ f }` 块取块尾，否则取表达式）。
+    /// 裸函数名（`add1`）不在局部类型表，但函数签名表可解析为函数类型。
+    fn branch_tail_ty(&self, e: &Expr) -> Option<Type> {
+        let inner: &Expr = match e {
+            Expr::Block(_, Some(res)) => res.as_ref(),
+            _ => e,
+        };
+        if let Some(t) = self.expr_static_ast_ty(inner) {
+            return Some(t);
+        }
+        if let Expr::Var(n) = inner {
+            if let Some(sig) = self.type_ctx.functions.get(n) {
+                return Some(Type::Function {
+                    params: sig.params.clone(),
+                    ret: Box::new(Some(sig.return_ty.clone())),
+                });
+            }
+        }
+        None
+    }
+
+    /// w91b(NF1)：按期望类型降级 if/else 表达式（用于 `Option<函数类型>` 分支的
+    /// None/Some 采用可空指针表示）。分支块内的语句正常降级，仅尾表达式带期望。
+    fn lower_if_expected(
+        &mut self,
+        cond: &Expr,
+        then_branch: &Expr,
+        else_branch: &Option<Box<Expr>>,
+        exp: &Type,
+    ) -> Result<CHIRExpr, String> {
+        let cond_chir = self.lower_expr(cond)?;
+        let cond_chir = self.insert_cast_if_needed(cond_chir, ValType::I32);
+        let then_block = self.lower_branch_expected(then_branch, exp)?;
+        let else_block = match else_branch {
+            Some(e) => Some(self.lower_branch_expected(e, exp)?),
+            None => None,
+        };
+        Ok(CHIRExpr::new(
+            CHIRExprKind::If { cond: Box::new(cond_chir), then_block, else_block },
+            exp.clone(),
+            ValType::I32,
+        ))
+    }
+
+    fn lower_branch_expected(&mut self, expr: &Expr, exp: &Type) -> Result<crate::chir::CHIRBlock, String> {
+        if let Expr::Block(stmts, block_result) = expr {
+            let mut block = self.lower_stmts_to_block(stmts)?;
+            if let Some(result_expr) = block_result {
+                if let Some(prev) = block.result.take() {
+                    block.stmts.push(crate::chir::CHIRStmt::Expr(*prev));
+                }
+                block.result = Some(Box::new(self.lower_expr_expected(result_expr, Some(exp))?));
+            }
+            return Ok(block);
+        }
+        let chir = self.lower_expr_expected(expr, Some(exp))?;
+        Ok(crate::chir::CHIRBlock { stmts: Vec::new(), result: Some(Box::new(chir)) })
+    }
+
     /// 以“期望类型”降低表达式。
     ///
     /// 目前仅对数组字面量生效：当上下文（let/var 声明、赋值目标、函数形参、
@@ -1032,6 +1105,25 @@ impl<'a> LoweringContext<'a> {
         expr: &Expr,
         expected: Option<&Type>,
     ) -> Result<CHIRExpr, String> {
+        // w91b(NF1)：`let x: ?(A) -> R = None` —— 期望类型为 Option<函数类型> 时
+        // None 采用可空指针表示（0），而非装箱 [tag=0]（其非空指针使 x.isSome()
+        // 误判 Some，且 x?() 会把 tag 当表槽调用）。
+        if let (Expr::None, Some(Type::Option(inner))) = (expr, expected) {
+            if matches!(inner.as_ref(), Type::Function { .. }) {
+                return Ok(CHIRExpr::new(
+                    CHIRExprKind::Integer(0),
+                    Type::Option(inner.clone()),
+                    ValType::I32,
+                ));
+            }
+        }
+        // w91b(NF1)：`None`/`Some(f)` 的分支需继承 `Option<函数类型>` 期望，才能
+        // 采用可空指针表示。把期望类型下放到 if/else 各分支再降级。
+        if let (Expr::If { cond, then_branch, else_branch }, Some(exp)) = (expr, expected) {
+            if matches!(exp, Type::Option(i) if matches!(i.as_ref(), Type::Function { .. })) {
+                return self.lower_if_expected(cond, then_branch, else_branch, exp);
+            }
+        }
         if let (Expr::Array(elems), Some(Type::Array(elem))) = (expr, expected) {
             let elem_ast_ty = (**elem).clone();
             let elem_wasm = match &elem_ast_ty {
@@ -1052,11 +1144,11 @@ impl<'a> LoweringContext<'a> {
                 };
                 elements.push(self.insert_cast_if_needed(v, elem_wasm));
             }
-            return Ok(CHIRExpr::new(
+            return Ok(self.spill_array_elements(CHIRExpr::new(
                 CHIRExprKind::ArrayLiteral { elements },
                 Type::Array(Box::new(elem_ast_ty)),
                 ValType::I32,
-            ));
+            )));
         }
         // w70b（项 1）：`let z: (Iterable<T>) -> Iterator<(T,R)> = zip(b)` ——
         // 部分应用 zip(b) 作为一等函数值：构造携带 b 的真实闭包对象
@@ -5762,7 +5854,13 @@ impl<'a> LoweringContext<'a> {
                         Ok(self.insert_cast_if_needed(v, elem_wasm))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
-                CHIRExprKind::ArrayLiteral { elements }
+                // w91a（NF4）：元素含调用时先溢出到局部再构造，避免 scratch 槽被
+                // 被调方覆盖（详见 spill_array_elements）。
+                return Ok(self.spill_array_elements(CHIRExpr::new(
+                    CHIRExprKind::ArrayLiteral { elements },
+                    ty.clone(),
+                    ValType::I32,
+                )));
             }
 
             // w54b：切片表达式 `s[start..end]`（parser 产出 SliceExpr；
@@ -6754,6 +6852,30 @@ impl<'a> LoweringContext<'a> {
 
             // If 表达式
             Expr::If { cond, then_branch, else_branch } => {
+                // w91b(NF1)：`if c { f } else { None }`（f 为函数值）隐式类型是
+                // `Option<函数类型>`。以兄弟分支的静态类型推出期望，再按可空指针
+                // 表示降级两分支（None = 0，函数值 = 闭包指针），避免 None 装箱成
+                // 非空指针后被 `f?()` 当作表槽调用。
+                let opt_fn_exp: Option<Type> = {
+                    let tn = self.branch_tail_is_none(then_branch);
+                    let en = else_branch.as_ref().map_or(false, |e| self.branch_tail_is_none(e));
+                    if tn ^ en {
+                        let sib: Option<&Expr> = if tn {
+                            else_branch.as_deref()
+                        } else {
+                            Some(then_branch)
+                        };
+                        match sib.and_then(|e| self.branch_tail_ty(e)) {
+                            Some(f @ Type::Function { .. }) => Some(Type::Option(Box::new(f))),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(exp) = opt_fn_exp.as_ref() {
+                    return self.lower_if_expected(cond, then_branch, else_branch, exp);
+                }
                 let cond_chir_raw = self.lower_expr(cond)?;
                 // WASM if 指令期望 I32 条件，若类型不符则插入截断
                 let cond_chir = self.insert_cast_if_needed(cond_chir_raw, ValType::I32);
@@ -7375,6 +7497,11 @@ impl<'a> LoweringContext<'a> {
 
             // a ?? b: if option.tag == 1 then option.value else default
             Expr::NullCoalesce { option, default } => {
+                // w91b(NF1)：`f?(args) ?? default`（f: Option<函数类型>）特殊降级：
+                // 空指针取 default，否则 call_indirect 取返回值。
+                if let Some(r) = self.try_lower_optcall_nullcoalesce(option, default)? {
+                    return Ok(r);
+                }
                 let opt_chir = self.lower_expr(option)?;
                 let default_chir = self.lower_expr(default)?;
                 // 结果类型 = option 的载荷类型 T（而非 default 的类型）。
@@ -7603,6 +7730,17 @@ impl<'a> LoweringContext<'a> {
 
             // 函数值调用：callee(args) → call_indirect（w55c：闭包对象 ABI）
             Expr::Invoke { callee, args, named_args } => {
+                // w91b(NF1)：可选调用 `f?(args)`（callee 为 `Try(inner)`，inner 静态
+                // 类型 Option<函数类型>）→ 可空闭包指针。调用点须先判空：None 时抛
+                // NoneValueException（与 cjc `f?()` 空调用的语义一致），避免把空指针
+                // 当表槽 call_indirect 触发 indirect call type mismatch trap。
+                let opt_fn_callee = matches!(
+                    callee.as_ref(),
+                    Expr::Try(inner)
+                        if matches!(self.expr_static_ast_ty(inner),
+                            Some(crate::ast::Type::Option(t))
+                                if matches!(t.as_ref(), crate::ast::Type::Function { .. }))
+                );
                 // w89b：可选调用后缀 `obj?()` —— callee 为 `Try(obj)` 且 obj 是
                 // 定义了 `operator func()()` 的类实例时，语义为「obj 非空则调用
                 // op_call」；此前 Try 降低为 Nop → call_indirect 空指针 trap。
@@ -7732,11 +7870,52 @@ impl<'a> LoweringContext<'a> {
                         args: lowered_args,
                         callee: Box::new(fn_idx),
                     },
-                    call_ret_ty, call_ret_wasm,
+                    call_ret_ty.clone(), call_ret_wasm,
                 );
+                // w91b(NF1)：可选函数调用空指针守卫——ptr != 0 才 call_indirect，
+                // 否则抛 NoneValueException（置位 __exc_flag，由外层 try 体守卫接住；
+                // 不在 try 体内时按未捕获异常收尾）。
+                let result_expr = if opt_fn_callee {
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::NotEq,
+                            left: Box::new(callee_get()),
+                            right: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(0),
+                                crate::ast::Type::Int32,
+                                ValType::I32,
+                            )),
+                        },
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    );
+                    let raise = self.build_raise_exc_block_ex("", "NoneValueException", false, None);
+                    let mut else_stmts = vec![crate::chir::CHIRStmt::Expr(raise)];
+                    if self.try_body_depth == 0 {
+                        else_stmts.extend(self.exc_propagate_action());
+                    }
+                    let else_block = crate::chir::CHIRBlock {
+                        stmts: else_stmts,
+                        result: Some(Box::new(self.chir_zero(call_ret_wasm))),
+                    };
+                    CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(cond),
+                            then_block: crate::chir::CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(call)),
+                            },
+                            else_block: Some(else_block),
+                        },
+                        call_ret_ty,
+                        call_ret_wasm,
+                    )
+                } else {
+                    call
+                };
                 CHIRExprKind::Block(crate::chir::CHIRBlock {
                     stmts: vec![crate::chir::CHIRStmt::Let { local_idx: callee_local, value: callee_chir }],
-                    result: Some(Box::new(call)),
+                    result: Some(Box::new(result_expr)),
                 })
             }
 
@@ -8665,6 +8844,45 @@ impl<'a> LoweringContext<'a> {
                         stmts,
                         result: Some(Box::new(CHIRExpr::new(
                             CHIRExprKind::TupleNew { elements: locals },
+                            ty.clone(),
+                            wasm_ty,
+                        ))),
+                    }),
+                    ty,
+                    wasm_ty,
+                )
+            }
+            other => CHIRExpr::new(other, ty, wasm_ty),
+        }
+    }
+
+    /// w91a（NF4）：数组字面量元素若含函数调用，先把各元素求值溢出到独立局部
+    /// 变量，再构造 `ArrayLiteral`（元素全为 `Local` 读取）。
+    ///
+    /// `ArrayLiteral` 的代码生成把数组指针暂存在固定 scratch 内存槽；元素求值中
+    /// 若发生调用，被调方在运行期以同深度复用同一 scratch 槽（如 for-in HashMap
+    /// 降温为 `TupleNew`，其代码生成同样使用 scratch），会覆盖调用方暂存的数组
+    /// 指针 —— 后续元素写到错误基址、数组头（长度）被破坏。溢出到局部后调用与
+    /// 数组构造分离（与 w76c 的 `spill_tuple_elements` 同思路）。
+    fn spill_array_elements(&mut self, expr: CHIRExpr) -> CHIRExpr {
+        let ty = expr.ty.clone();
+        let wasm_ty = expr.wasm_ty;
+        match expr.kind {
+            CHIRExprKind::ArrayLiteral { elements } if elements.iter().any(chir_expr_contains_call) => {
+                let mut stmts: Vec<crate::chir::CHIRStmt> = Vec::new();
+                let mut locals: Vec<CHIRExpr> = Vec::new();
+                for e in elements {
+                    let w = e.wasm_ty;
+                    let et = e.ty.clone();
+                    let l = self.alloc_local_typed("__arr_e".into(), w);
+                    stmts.push(crate::chir::CHIRStmt::Let { local_idx: l, value: e });
+                    locals.push(CHIRExpr::new(CHIRExprKind::Local(l), et, w));
+                }
+                CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts,
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::ArrayLiteral { elements: locals },
                             ty.clone(),
                             wasm_ty,
                         ))),
@@ -17508,6 +17726,91 @@ impl<'a> LoweringContext<'a> {
         )))
     }
 
+    /// w91b(NF1)：`f?(args) ?? default` —— `f` 为 `Option<函数类型>` 时可空调用
+    /// 与空值合并。`f?(args)` 的语义是「f 为 Some 则调用取返回值，否则为 None」，
+    /// 与 `??` 组合即「f 为空指针则取 default，否则 call_indirect 取结果」。
+    /// 返回 Ok(None) 表示不是该形态（交回通用 `??` 处理）。
+    fn try_lower_optcall_nullcoalesce(
+        &mut self,
+        option: &Expr,
+        default: &Expr,
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::Type;
+        let Expr::Invoke { callee, args, named_args } = option else {
+            return Ok(None);
+        };
+        let Expr::Try(inner) = callee.as_ref() else {
+            return Ok(None);
+        };
+        // 仅处理 inner 静态类型为 Option<函数类型> 的形态。
+        let fn_ty = match self.expr_static_ast_ty(inner) {
+            Some(Type::Option(t)) if matches!(t.as_ref(), Type::Function { .. }) => (*t).clone(),
+            _ => return Ok(None),
+        };
+        let Type::Function { ret, .. } = fn_ty else {
+            return Ok(None);
+        };
+        let ret_ty = ret.as_ref().as_ref().cloned().unwrap_or(Type::Int64);
+        let ret_wasm = match &ret_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        // 可空闭包指针求值一次并暂存。
+        let fp = self.lower_expr(inner)?;
+        let fp = self.insert_cast_if_needed(fp, ValType::I32);
+        let fp_local = self.alloc_local_typed("__optc_fp".into(), ValType::I32);
+        let fp_get = || CHIRExpr::new(CHIRExprKind::Local(fp_local), Type::Int32, ValType::I32);
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::NotEq,
+                left: Box::new(fp_get()),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        // 调用：__env 首参 = 闭包指针，fn_idx = [fp+0]。
+        let mut lowered_args = vec![fp_get()];
+        for a in args {
+            lowered_args.push(self.lower_expr(a)?);
+        }
+        for (_, a) in named_args {
+            lowered_args.push(self.lower_expr(a)?);
+        }
+        let fn_idx = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(fp_get()), offset: 0, align: 2 },
+            Type::Int32,
+            ValType::I32,
+        );
+        let call = CHIRExpr::new(
+            CHIRExprKind::CallIndirect { type_idx: 0, args: lowered_args, callee: Box::new(fn_idx) },
+            ret_ty.clone(),
+            ret_wasm,
+        );
+        let default_chir = self.lower_expr(default)?;
+        let default_chir = self.insert_cast_if_needed(default_chir, ret_wasm);
+        let if_expr = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(call)) },
+                else_block: Some(crate::chir::CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(default_chir)),
+                }),
+            },
+            ret_ty.clone(),
+            ret_wasm,
+        );
+        Ok(Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: fp_local, value: fp }],
+                result: Some(Box::new(if_expr)),
+            }),
+            ret_ty,
+            ret_wasm,
+        )))
+    }
+
     /// w54c: 解析 Option 载荷类型。兼容 `Type::Option(inner)` 与
     /// 解析 `Option<T>` 注解得到的 `Struct("Option", [inner])`。
     fn option_payload_type(ty: &crate::ast::Type) -> Option<crate::ast::Type> {
@@ -17535,6 +17838,29 @@ impl<'a> LoweringContext<'a> {
             "isSome" | "isNone" if args.is_empty() => {
                 let obj = self.lower_expr(object)?;
                 let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                // w91b(NF1)：`Option<函数类型>` 采用可空闭包指针表示（None = 0，
+                // Some(f) = f 的闭包指针），无可读 tag 字段。isSome/isNone 改为
+                // 指针判空：ptr != 0 / ptr == 0。
+                if matches!(payload_ty, Type::Function { .. }) {
+                    let op = if method == "isSome" {
+                        crate::ast::BinOp::NotEq
+                    } else {
+                        crate::ast::BinOp::Eq
+                    };
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op,
+                            left: Box::new(obj),
+                            right: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(0),
+                                Type::Int32,
+                                ValType::I32,
+                            )),
+                        },
+                        Type::Bool,
+                        ValType::I32,
+                    )));
+                }
                 let tag = CHIRExpr::new(
                     CHIRExprKind::Load { ptr: Box::new(obj), offset: 0, align: 2 },
                     Type::Int32, ValType::I32,
@@ -18220,13 +18546,47 @@ impl<'a> LoweringContext<'a> {
 
     /// 降低 Match 分支
     fn lower_match_arm(&mut self, arm: &crate::ast::MatchArm, subject_ty: Option<&Type>, enum_hint: Option<&str>) -> Result<CHIRMatchArm, String> {
+        // w91a（NF7）：match 臂的绑定变量处于独立作用域——臂内绑定写新槽并遮蔽
+        // 外层同名局部；臂结束后恢复外层名字映射。此前 alloc_local_typed 直接把
+        // 同名绑定覆盖进 local_map，臂结束后外层 `let n` 仍指向臂绑定槽
+        // （`let n=3; match(5){case n where n>0 => ...}` 之后读 n 得 5）。
+        let mut bound: Vec<String> = Vec::new();
+        crate::chir::lower::collect_pattern_bound_names(&arm.pattern, &mut bound);
+        let mut saved: Vec<(String, Option<u32>, Option<Type>, bool)> = Vec::new();
+        for n in &bound {
+            saved.push((
+                n.clone(),
+                self.local_map.get(n.as_str()).copied(),
+                self.local_ast_types.get(n.as_str()).cloned(),
+                self.boxed_vars.contains(n.as_str()),
+            ));
+        }
         let pattern = self.lower_pattern(&arm.pattern, subject_ty, enum_hint)?;
+        // 臂内绑定槽存的是裸值（非外层堆 cell 指针），遮蔽期间取消其 boxed 标记。
+        for n in &bound {
+            self.boxed_vars.remove(n.as_str());
+        }
         let guard = if let Some(guard_expr) = &arm.guard {
             Some(self.lower_expr(guard_expr)?)
         } else {
             None
         };
         let body = self.lower_expr_to_block(&arm.body)?;
+        for (n, idx, ty, boxed) in saved {
+            match idx {
+                Some(i) => { self.local_map.insert(n.clone(), i); }
+                None => { self.local_map.remove(&n); }
+            }
+            match ty {
+                Some(t) => { self.local_ast_types.insert(n.clone(), t); }
+                None => { self.local_ast_types.remove(&n); }
+            }
+            if boxed {
+                self.boxed_vars.insert(n);
+            } else {
+                self.boxed_vars.remove(&n);
+            }
+        }
         Ok(CHIRMatchArm {
             pattern,
             guard,
@@ -18534,10 +18894,12 @@ impl<'a> LoweringContext<'a> {
                     // 元组载荷（`Rect(w, h)`）暂不绑定（仍做 tag 测试），避免错绑。
                     if has_payload {
                         if let Some(pl) = payload {
-                            if let crate::ast::Pattern::Binding(bname) = pl.as_ref() {
-                                if bname != "_" {
-                                    if let Some(pt) = ed.variant_payload(variant_name) {
-                                        let pt = self.specialize_payload_type(pt, &ed.name, et.as_ref());
+                            let spec_whole = ed
+                                .variant_payload(variant_name)
+                                .map(|pt| self.specialize_payload_type(pt, &ed.name, et.as_ref()));
+                            match pl.as_ref() {
+                                crate::ast::Pattern::Binding(bname) if bname != "_" => {
+                                    if let Some(pt) = spec_whole {
                                         if !matches!(pt, crate::ast::Type::Tuple(_)) {
                                             let wasm = match &pt {
                                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
@@ -18546,11 +18908,43 @@ impl<'a> LoweringContext<'a> {
                                             self.local_ast_types.insert(bname.clone(), pt);
                                             let local_idx = self.alloc_local_typed(bname.clone(), wasm);
                                             out.push(crate::chir::CHIRTuplePatElem::VariantPayload {
-                                                path, local_idx, wasm_ty: wasm,
+                                                path: path.clone(), local_idx, wasm_ty: wasm, payload_elem: None,
                                             });
                                         }
                                     }
                                 }
+                                // w91b(NF3)：多关联值变体（`B(x1, y1)`，载荷为元组指针）。
+                                // 逐分量绑定：payload_elem=j 让 codegen 走「对象 ptr+4 取
+                                // 元组指针，再按 j*8 读分量」。
+                                crate::ast::Pattern::Tuple(inner_pats) => {
+                                    let comp_tys: Vec<crate::ast::Type> = match &spec_whole {
+                                        Some(crate::ast::Type::Tuple(ts)) => ts.clone(),
+                                        _ => Vec::new(),
+                                    };
+                                    for (j, ip) in inner_pats.iter().enumerate() {
+                                        let crate::ast::Pattern::Binding(bname) = ip else { continue };
+                                        if bname == "_" {
+                                            continue;
+                                        }
+                                        let pt = comp_tys
+                                            .get(j)
+                                            .cloned()
+                                            .unwrap_or(crate::ast::Type::Int64);
+                                        if matches!(pt, crate::ast::Type::Tuple(_)) {
+                                            continue;
+                                        }
+                                        let wasm = match &pt {
+                                            crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                                            t => t.to_wasm(),
+                                        };
+                                        self.local_ast_types.insert(bname.clone(), pt);
+                                        let local_idx = self.alloc_local_typed(bname.clone(), wasm);
+                                        out.push(crate::chir::CHIRTuplePatElem::VariantPayload {
+                                            path: path.clone(), local_idx, wasm_ty: wasm, payload_elem: Some(j),
+                                        });
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -21914,6 +22308,80 @@ fn chir_block_may_call(b: &crate::chir::CHIRBlock) -> bool {
     }) || b.result.as_ref().map_or(false, |r| chir_expr_may_call(r))
 }
 
+/// w91a（NF4）：判定 CHIR 表达式内是否**确实**含函数调用（叶子节点一律视为
+/// 不含调用，与保守的 [`chir_expr_may_call`] 不同）。用于数组字面量的溢出判定：
+/// 只有元素真的发生调用才需要把元素先求值到独立局部（避免 scratch 槽被被调方
+/// 覆盖），纯字面量元素保持原有 ArrayLiteral 结构。
+fn chir_expr_contains_call(e: &CHIRExpr) -> bool {
+    use CHIRExprKind as K;
+    match &e.kind {
+        K::Call { .. } | K::MethodCall { .. } | K::CallIndirect { .. } => true,
+        K::Binary { left, right, .. } => {
+            chir_expr_contains_call(left) || chir_expr_contains_call(right)
+        }
+        K::Unary { expr, .. }
+        | K::Cast { expr, .. }
+        | K::Load { ptr: expr, .. }
+        | K::TupleGet { tuple: expr, .. }
+        | K::FieldGet { object: expr, .. }
+        | K::MathUnary { arg: expr, .. }
+        | K::BuiltinAbs { val: expr, .. }
+        | K::BuiltinStringIsEmpty { val: expr } => chir_expr_contains_call(expr),
+        K::Store { ptr, value, .. } | K::FieldSet { object: ptr, value, .. } => {
+            chir_expr_contains_call(ptr) || chir_expr_contains_call(value)
+        }
+        K::ArrayGet { array, index } => {
+            chir_expr_contains_call(array) || chir_expr_contains_call(index)
+        }
+        K::ArraySet { array, index, value } => {
+            chir_expr_contains_call(array)
+                || chir_expr_contains_call(index)
+                || chir_expr_contains_call(value)
+        }
+        K::ArrayNew { len, init } => {
+            chir_expr_contains_call(len) || chir_expr_contains_call(init)
+        }
+        K::ArrayLiteral { elements } | K::TupleNew { elements } => {
+            elements.iter().any(chir_expr_contains_call)
+        }
+        K::StructNew { fields, .. } => fields.iter().any(|(_, v)| chir_expr_contains_call(v)),
+        K::MathBinary { left, right, .. } | K::BuiltinCompareTo { left, right } => {
+            chir_expr_contains_call(left) || chir_expr_contains_call(right)
+        }
+        K::If { cond, then_block, else_block } => {
+            chir_expr_contains_call(cond)
+                || chir_block_contains_call(then_block)
+                || else_block.as_ref().map_or(false, chir_block_contains_call)
+        }
+        K::Match { subject, arms } => {
+            chir_expr_contains_call(subject)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().map_or(false, chir_expr_contains_call)
+                        || chir_block_contains_call(&a.body)
+                })
+        }
+        K::Block(b) => chir_block_contains_call(b),
+        K::Print { arg, .. } => arg
+            .as_ref()
+            .map_or(false, |a| chir_expr_contains_call(a)),
+        _ => false,
+    }
+}
+
+fn chir_block_contains_call(b: &crate::chir::CHIRBlock) -> bool {
+    b.stmts.iter().any(|s| match s {
+        crate::chir::CHIRStmt::Let { value, .. } => chir_expr_contains_call(value),
+        crate::chir::CHIRStmt::Assign { value, .. } => chir_expr_contains_call(value),
+        crate::chir::CHIRStmt::Expr(e) => chir_expr_contains_call(e),
+        crate::chir::CHIRStmt::Return(Some(e)) => chir_expr_contains_call(e),
+        crate::chir::CHIRStmt::While { cond, body } => {
+            chir_expr_contains_call(cond) || chir_block_contains_call(body)
+        }
+        crate::chir::CHIRStmt::Loop { body } => chir_block_contains_call(body),
+        _ => false,
+    }) || b.result.as_ref().map_or(false, |r| chir_expr_contains_call(r))
+}
+
 /// w79a（D4）：CHIR 表达式求值期间是否可能「抛出可捕获异常」（置位 __exc_flag）。
 ///
 /// 与 `chir_expr_may_call` 不同，叶子节点默认**不**抛：仅函数调用/方法调用/间接
@@ -22009,6 +22477,94 @@ mod tests {
             ),
             Type::Struct("Box".to_string(), vec![Type::String])
         );
+    }
+
+    /// w91a(NF7)：match 臂的同名绑定必须遮蔽而不污染外层局部——臂内绑定写新槽，
+    /// 臂结束后 local_map / local_ast_types 恢复为外层声明。
+    #[test]
+    fn test_w91a_match_arm_binding_restores_outer_local() {
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let outer = ctx.alloc_local_typed("n".into(), ValType::I64);
+        ctx.local_ast_types.insert("n".into(), Type::Int64);
+
+        let expr = Expr::Match {
+            expr: Box::new(Expr::Integer(5)),
+            arms: vec![
+                crate::ast::MatchArm {
+                    pattern: crate::ast::Pattern::Binding("n".into()),
+                    guard: None,
+                    body: Box::new(Expr::Var("n".into())),
+                },
+                crate::ast::MatchArm {
+                    pattern: crate::ast::Pattern::Wildcard,
+                    guard: None,
+                    body: Box::new(Expr::Integer(0)),
+                },
+            ],
+        };
+        let chir = ctx.lower_expr(&expr).unwrap();
+        // 臂内绑定确实分配了新槽（不是复用外层 n 的槽）。
+        let CHIRExprKind::Match { arms, .. } = &chir.kind else {
+            panic!("应降低为 Match");
+        };
+        match &arms[0].pattern {
+            CHIRPattern::Binding(idx) => assert_ne!(*idx, outer),
+            _ => panic!("首臂应为 Binding"),
+        }
+        // 臂结束后外层名字映射已恢复。
+        assert_eq!(ctx.get_local("n"), Some(outer));
+        assert_eq!(ctx.local_ast_types.get("n"), Some(&Type::Int64));
+    }
+
+    /// w91a(NF4)：元素含调用的数组字面量须先把元素溢出到独立局部再构造
+    ///（构造期间不再发生调用，固定 scratch 槽不会被被调方复用覆盖）。
+    #[test]
+    fn test_w91a_array_literal_spills_call_elements() {
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: 0, args: vec![] },
+            Type::Int64,
+            ValType::I64,
+        );
+        let lit = CHIRExpr::new(
+            CHIRExprKind::ArrayLiteral {
+                elements: vec![
+                    CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64),
+                    call,
+                ],
+            },
+            Type::Array(Box::new(Type::Int64)),
+            ValType::I32,
+        );
+        let out = ctx.spill_array_elements(lit);
+        let CHIRExprKind::Block(block) = out.kind else {
+            panic!("含调用元素的数组字面量应被溢出为 Block");
+        };
+        assert_eq!(block.stmts.len(), 2);
+        assert!(block.stmts.iter().all(|s| matches!(s, crate::chir::CHIRStmt::Let { .. })));
+        let result = block.result.expect("溢出院应有结果");
+        let CHIRExprKind::ArrayLiteral { elements } = result.kind else {
+            panic!("结果应为 ArrayLiteral");
+        };
+        assert!(elements.iter().all(|e| matches!(e.kind, CHIRExprKind::Local(_))));
+
+        // 无调用元素的字面量原样返回（不改变普通结构）。
+        let plain = CHIRExpr::new(
+            CHIRExprKind::ArrayLiteral {
+                elements: vec![CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)],
+            },
+            Type::Array(Box::new(Type::Int64)),
+            ValType::I32,
+        );
+        let out = ctx.spill_array_elements(plain);
+        assert!(matches!(out.kind, CHIRExprKind::ArrayLiteral { .. }));
     }
 
     #[test]
@@ -24992,11 +25548,28 @@ mod tests {
         ctx.alloc_local_typed("p".into(), ValType::I32);
 
         let chir = ctx.lower_expr(&Expr::Array(vec![Expr::Var("p".into())])).unwrap();
+        // w91a（NF4）：值拷贝 Block 内含 __alloc 调用，数组字面量整体被溢出为
+        // Block（元素先求值到局部再构造）；元素读取的是溢出局部，拷贝 Block 在
+        // 溢出院对应的 Let 里。
+        let CHIRExprKind::Block(spill) = chir.kind else {
+            panic!("含调用元素的数组字面量应溢出为 Block");
+        };
+        let spilled_stmts = spill.stmts;
+        let chir = *spill.result.expect("溢出院应有结果");
         match chir.kind {
             CHIRExprKind::ArrayLiteral { elements } => {
                 assert_eq!(elements.len(), 1);
+                let copied = match elements[0].kind {
+                    CHIRExprKind::Block(_) => true,
+                    CHIRExprKind::Local(idx) => spilled_stmts.iter().any(|s| matches!(
+                        s,
+                        crate::chir::CHIRStmt::Let { local_idx, value }
+                            if *local_idx == idx && matches!(value.kind, CHIRExprKind::Block(_))
+                    )),
+                    _ => false,
+                };
                 assert!(
-                    matches!(elements[0].kind, CHIRExprKind::Block(_)),
+                    copied,
                     "struct 数组元素应为拷贝 Block，实际 {:?}",
                     elements[0].kind
                 );

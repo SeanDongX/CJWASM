@@ -333,7 +333,10 @@ pub enum CHIRTuplePatElem {
     VariantTag { path: Vec<usize>, discriminant: i32, has_payload: bool },
     /// w89a(D5/D6)：枚举变体载荷绑定。`path` 指到元素槽，读槽内对象指针
     /// ptr+4 的载荷存入 `local_idx`（wasm_ty 为载荷真实类型）。
-    VariantPayload { path: Vec<usize>, local_idx: u32, wasm_ty: wasm_encoder::ValType },
+    /// w91b(NF3)：多关联值变体（`B(x1, y1)`，载荷为元组指针）时 `payload_elem`
+    /// 给出元组分量下标：对象指针 ptr+4 读出元组指针，再按 `payload_elem*8`
+    /// 读该分量。`None` 表示单值载荷（直接读 ptr+4）。
+    VariantPayload { path: Vec<usize>, local_idx: u32, wasm_ty: wasm_encoder::ValType, payload_elem: Option<usize> },
 }
 
 

@@ -3613,9 +3613,34 @@ pub fn monomorphize_program(program: &mut Program) {
             .collect();
         new_enums.push(EnumDef {
             visibility: def.visibility.clone(),
-            name: mangled_name,
+            name: mangled_name.clone(),
             type_params: vec![],
-            constraints: vec![],
+            // w91b(NF2)：保留枚举级 `<: I<...>>` 约束并按实例化替换泛型实参，
+            // 使单态化枚举实例进入 enum_impls（接口虚派发按枚举实现者回退）。
+            // 此前置空，泛型枚举实现接口时 describe() 解析不到实现 → 输出空串。
+            constraints: def
+                .constraints
+                .iter()
+                .map(|c| {
+                    if &c.param == name {
+                        crate::ast::TypeConstraint {
+                            param: mangled_name.clone(),
+                            bounds: c.bounds.clone(),
+                            bound_args: c
+                                .bound_args
+                                .iter()
+                                .map(|args| {
+                                    args.iter()
+                                        .map(|t| substitute_type(t, &subst))
+                                        .collect()
+                                })
+                                .collect(),
+                        }
+                    } else {
+                        c.clone()
+                    }
+                })
+                .collect(),
             variants,
             props: def.props.clone(),
             derives_equatable: def.derives_equatable,

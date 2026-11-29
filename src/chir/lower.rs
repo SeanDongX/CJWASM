@@ -75,6 +75,14 @@ pub fn lower_function(
             }
         }
     }
+    // w91a(g08)：可见局部函数名以函数值类型入作用域（在函数体 let/var 扫描之前，
+    // 使同名局部声明仍可遮蔽）。λ 体内直接调用外层局部函数 f 时据此把它作为
+    // 捕获值（闭包对象指针）解析为函数类型的局部调用（call_indirect）。
+    for (n, info) in localfn_infos {
+        if !type_ctx.locals.contains_key(n.as_str()) {
+            type_ctx.add_local(n.clone(), local_fn_ast_type(info));
+        }
+    }
     // 预扫描函数体中的 let/var 声明类型
     type_ctx.collect_locals_from_function(func);
 
@@ -905,6 +913,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let mut localfn_boxed: HashMap<String, HashSet<String>> = HashMap::new();
     // w88b：合成局部函数 → 声明点类上下文 (类名, 是否 static)。
     let mut localfn_classes: HashMap<String, (String, bool)> = HashMap::new();
+    // w91a(g08)：合成名 → 声明点外层函数名（局部函数 / λ 合成链）。
+    let mut synthetic_owner: HashMap<String, String> = HashMap::new();
     {
         let funcs_snapshot: Vec<&Function> = all_funcs.clone();
         for func in &funcs_snapshot {
@@ -924,6 +934,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 &mut localfn_boxed,
                 class_ctx.as_ref().map(|(c, s)| (c.as_str(), *s)),
                 &mut localfn_classes,
+                &mut synthetic_owner,
             );
         }
     }
@@ -988,6 +999,14 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             // 每个函数用独立的外层局部类型作用域做 λ 捕获分析；λ 合成函数还需
             // 把自身捕获名纳入作用域，使嵌套 λ 能继续捕获外层 λ 的捕获（捕获链）。
             let mut fctx = type_ctx.clone();
+            // w91a(g08)：外层（含合成链）已声明的局部函数名以函数值入作用域，
+            // 使 λ 体内直接调用外层局部函数成为可捕获的闭包对象值。
+            // 先于 collect_locals_from_function 加入，局部同名 let/var 仍可遮蔽。
+            for (n, info) in visible_local_funcs(&func.name, &localfn_infos, &synthetic_owner) {
+                if !fctx.locals.contains_key(n.as_str()) {
+                    fctx.add_local(n, local_fn_ast_type(&info));
+                }
+            }
             fctx.collect_locals_from_function(&func);
             fctx.lambda_owner_class = owner_class.clone();
             if let Some(caps) = caps_by_name.get(&func.name) {
@@ -1008,6 +1027,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             // 新发射的 λ 合成函数加入待扫描队列（其体内可能有嵌套 λ）。
             for lf in &lambda_funcs[pushed..] {
                 work.push(lf.clone());
+                // w91a(g08)：记录 λ 的声明点外层函数（并合成链），供后续嵌套 λ
+                // 的可见局部函数解析与降低时继承。
+                synthetic_owner.insert(lf.name.clone(), func.name.clone());
             }
             pushed = lambda_funcs.len();
             wi += 1;
@@ -1025,7 +1047,6 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
 
     // w58b：每个函数自己的「引用捕获装箱集」与「局部函数表」。
     let empty_set: HashSet<String> = HashSet::new();
-    let empty_infos: HashMap<String, LocalFuncInfo> = HashMap::new();
 
     // w62b：一等函数值（D4）。顶层函数名出现在「值位置」（作实参、赋给变量）时，
     // 必须与被调方期望的闭包 ABI 对齐：所有函数值统一为闭包对象指针
@@ -1943,10 +1964,17 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         let user_ifaces: std::collections::HashSet<&str> =
             program.interfaces.iter().map(|i| i.name.as_str()).collect();
         for en in &program.enums {
-            // 泛型枚举模板本身不可直接实例化；其单态化实例（monomorph 重建）
-            // 目前不继承 constraints，故仅登记非泛型枚举。
+            // w91b(NF2)：泛型枚举模板的实例未必被单态化（如仅经接口类型变量承接
+            // `let a: Describe = Box<Int64>.Empty`，构造点的类型实参未驱动特化），
+            // 但模板方法体（类型无关分支）可按枚举值调用。登记模板本身使接口类型
+            // 上的方法调用能静态回退到模板实现（此前 continue 直接跳过，describe()
+            // 解析不到实现 → 输出空串）。单态化实例（constraints 已重建）同样登记。
+            // 若已存在特化实例（`Box$Int64` 之类），跳过模板，避免候选不唯一。
             if !en.type_params.is_empty() {
-                continue;
+                let prefix = format!("{}$", en.name);
+                if program.enums.iter().any(|o| o.name.starts_with(&prefix)) {
+                    continue;
+                }
             }
             if let Some(v) = enum_ifaces.get(&en.name) {
                 for i in v {
@@ -1998,6 +2026,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             .map(|s| s.as_str());
         let lambda_base = global_lambda_offset;
         global_lambda_offset += lambda_counts[fi];
+        // w91a(g08)：λ / 嵌套局部函数继承外层已声明的局部函数表（内层优先）。
+        let func_localfns = visible_local_funcs(&func.name, &localfn_infos, &synthetic_owner);
         match lower_function(
             func,
             &type_ctx,
@@ -2027,7 +2057,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             lambda_caps_map.get(&func.name).map(|v| v.as_slice()).unwrap_or(&[]),
             localfn_refcaps.get(&func.name).unwrap_or(&empty_set),
             localfn_boxed.get(&func.name).unwrap_or(&empty_set),
-            localfn_infos.get(&func.name).unwrap_or(&empty_infos),
+            &func_localfns,
             &class_dispatch,
         ) {
             Ok(chir_func) => {
@@ -2215,6 +2245,9 @@ fn collect_local_funcs_closure(
     // 使体内裸字段/静态成员访问（`s = 3`、`t = 4`）得以解析。
     class_ctx: Option<(&str, bool)>,
     out_classes: &mut HashMap<String, (String, bool)>,
+    // w91a(g08)：合成名 → 声明点外层函数名（局部函数 / λ 合成链），用于把外层
+    // 已声明的局部函数表沿合成链传播到内层（λ / 嵌套局部函数体内可直接调用）。
+    out_owners: &mut HashMap<String, String>,
 ) {
     use crate::ast::Stmt;
     for stmt in stmts {
@@ -2226,6 +2259,7 @@ fn collect_local_funcs_closure(
                     f.name,
                     out_funcs.len()
                 );
+                out_owners.insert(synth_name.clone(), enclosing.to_string());
                 // ── 捕获分析：自由变量（相对声明点可见的外层局部）＋ 自引用 ──
                 let body_expr = crate::ast::Expr::Block(f.body.clone(), None);
                 let mut used: Vec<String> = Vec::new();
@@ -2258,6 +2292,18 @@ fn collect_local_funcs_closure(
                 }
                 let mut ref_caps: HashSet<String> = HashSet::new();
                 bound.push(f.name.clone());
+                // w91a(g08)：外层作用域中已声明的局部函数名以函数值参与本函数的
+                // 自由变量分析——`func g() { f() }` / λ 体内调用外层局部函数 f 时，
+                // 先前因 f 不在 ctx.locals 中而未捕获，调用点解析不到（Nop）。
+                let ctx_vis = {
+                    let mut c = ctx.clone();
+                    for (n, info) in visible_local_funcs(enclosing, out_infos, out_owners) {
+                        if !c.locals.contains_key(n.as_str()) {
+                            c.add_local(n, local_fn_ast_type(&info));
+                        }
+                    }
+                    c
+                };
                 for name in &used {
                     if bound.iter().any(|b| b == name) {
                         continue;
@@ -2265,7 +2311,7 @@ fn collect_local_funcs_closure(
                     if caps.iter().any(|(n, _)| n == name) {
                         continue;
                     }
-                    if let Some(ty) = ctx.locals.get(name) {
+                    if let Some(ty) = ctx_vis.locals.get(name) {
                         if mut_names.contains(name) {
                             ref_caps.insert(name.clone());
                         }
@@ -2306,6 +2352,10 @@ fn collect_local_funcs_closure(
                     caps: caps.clone(),
                     ref_caps: ref_caps.clone(),
                     self_name,
+                    // w91a(g08)：声明形参/显式返回类型，供外层 λ / 局部函数把该
+                    // 局部函数名作为函数值捕获时构造 Function 类型。
+                    params: f.params.iter().map(|p| p.ty.clone()).collect(),
+                    ret: f.return_type.clone(),
                 };
                 out_caps.insert(synth_name.clone(), caps.clone());
                 out_refcaps.insert(synth_name.clone(), ref_caps.clone());
@@ -2342,6 +2392,7 @@ fn collect_local_funcs_closure(
                     out_boxed,
                     class_ctx,
                     out_classes,
+                    out_owners,
                 );
             }
             Stmt::While { body, .. }
@@ -2362,11 +2413,44 @@ fn collect_local_funcs_closure(
                     out_boxed,
                     class_ctx,
                     out_classes,
+                    out_owners,
                 );
             }
             _ => {}
         }
     }
+}
+
+/// w91a(g08)：局部函数名作为函数值时的 AST 类型（闭包对象指针）。
+fn local_fn_ast_type(info: &LocalFuncInfo) -> Type {
+    Type::Function {
+        params: info.params.clone(),
+        ret: Box::new(info.ret.clone()),
+    }
+}
+
+/// w91a(g08)：某函数可见的局部函数表——先取自身声明层，再沿合成链（λ / 局部
+/// 函数的声明点外层）向外逐层并入外层已声明的局部函数；内层同名优先。
+fn visible_local_funcs(
+    fname: &str,
+    localfn_infos: &HashMap<String, HashMap<String, LocalFuncInfo>>,
+    owner_of: &HashMap<String, String>,
+) -> HashMap<String, LocalFuncInfo> {
+    let mut out: HashMap<String, LocalFuncInfo> = HashMap::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut cur = Some(fname.to_string());
+    while let Some(n) = cur {
+        if !seen.insert(n.clone()) {
+            break;
+        }
+        if let Some(infos) = localfn_infos.get(&n) {
+            for (k, v) in infos {
+                out.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        cur = owner_of.get(&n).cloned();
+    }
+    out
 }
 
 fn collect_lambdas_from_stmt(
@@ -2452,7 +2536,7 @@ pub(crate) fn lambda_captures(
     caps
 }
 
-fn collect_pattern_bound_names(pat: &crate::ast::Pattern, bound: &mut Vec<String>) {
+pub(crate) fn collect_pattern_bound_names(pat: &crate::ast::Pattern, bound: &mut Vec<String>) {
     use crate::ast::Pattern;
     match pat {
         Pattern::Binding(n) => bound.push(n.clone()),
