@@ -579,6 +579,9 @@ pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
         // 6.1.2.1(46)/(53)：父类没有可访问的无参构造函数时，子类构造函数
         // （以及隐式构造函数）必须能显式调用 super(...)。
         check_super_ctor_availability(cls, &index, &mut errors);
+        // w93b(NS1)：显式 super(...) 的实参个数不得超过父类构造函数的形参个数
+        // （无显式父类时父类为 Object，init 无参 → super(x) 非法）。
+        check_super_call_arity(cls, &index, &mut errors);
         check_ctor_param_order(cls, &mut errors);
         // 6.1.2.1(55)：构造函数返回前须初始化全部实例成员变量。
         check_ctor_definite_assignment(cls, &mut errors);
@@ -9283,6 +9286,53 @@ fn check_super_ctor_availability(
     }
 }
 
+/// w93b(NS1)：显式 `super(...)` 调用的位置实参个数不得超过父类构造函数可接受的
+/// 形参个数（cjc：`extra argument given for parameter list '()' in call`）。
+///
+/// 父类判定：有显式父类且可在本程序内解析时取其构造函数形参个数（多个构造函数取
+/// 最大者，含默认值的形参仍计入容量）；无显式父类时父类为 Object，其 `init` 无参，
+/// 任何 `super(x)` 均非法。父类无法解析（std/外部类型）时保守跳过。
+fn check_super_call_arity(
+    cls: &ClassDef,
+    index: &ProgramIndex<'_>,
+    errors: &mut Vec<SemanticError>,
+) {
+    let max_params: Option<usize> = match cls.extends.as_deref() {
+        // 无显式父类 → Object，init() 无参。
+        None => Some(0),
+        Some(parent_name) => index.classes.get(parent_name).map(|parent| {
+            if parent.inits.is_empty() {
+                parent.primary_ctor_params.len()
+            } else {
+                parent
+                    .inits
+                    .iter()
+                    .map(|init| init.params.iter().filter(|p| !p.is_named).count())
+                    .max()
+                    .unwrap_or(0)
+            }
+        }),
+    };
+    let Some(max_params) = max_params else {
+        return;
+    };
+    for init in &cls.inits {
+        walk_stmts(&init.body, &mut |e| {
+            if let Expr::SuperCall { method, args, named_args } = e {
+                if method == "init" && named_args.is_empty() && args.len() > max_params {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "super(...) 的实参个数 ({}) 超出父类构造函数形参个数 ({}): extra argument given for parameter list（6.1.2.1）",
+                            args.len(),
+                            max_params
+                        ),
+                    });
+                }
+            }
+        });
+    }
+}
+
 /// 6.1.2.1(48)：没有显式构造函数的非抽象类，若存在没有初始值的实例成员变量，
 /// 隐式无参构造函数无法完成初始化，属于非法声明。
 ///
@@ -10127,6 +10177,13 @@ fn check_supertype_type_arg_counts(
                 let want = parent.type_params.len();
                 if want > 0 && args.len() != want {
                     report(&format!("类 '{}' 实现接口", c.name), sup, args.len(), want);
+                }
+            } else if let Some(parent) = index.classes.get(sup.as_str()) {
+                // w93b(NS2)：类继承处的泛型实参个数也须与父类形参个数一致
+                // （`class C <: B<Int64, String>` 而 `B<T>` 只有一个形参）。
+                let want = parent.type_params.len();
+                if want > 0 && args.len() != want {
+                    report(&format!("类 '{}' 继承父类", c.name), sup, args.len(), want);
                 }
             }
         }
@@ -37288,6 +37345,44 @@ mod tests {
         }
     }
 
+
+    // w93b(NS1/NS2)：validate_program 层的类继承误接受已收紧。
+    #[test]
+    fn test_w93b_ns_class_rejects() {
+        // NS1：无父类（Object.init 无参）却 super(1)。
+        let errs = assert_invalid(
+            "class C {\n\
+             \x20   var x: Int64\n\
+             \x20   init() {\n\
+             \x20       super(1)\n\
+             \x20       x = 1\n\
+             \x20   }\n\
+             }\n\
+             main() { 0 }\n",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("super(...)")),
+            "期望 super 实参个数错误，实际: {:?}",
+            errs
+        );
+        // NS2：泛型父类特化实参个数不匹配（B<T> 给 2 个实参）。
+        let errs = assert_invalid(
+            "open class B<T> {\n\
+             \x20   init(v: T) {}\n\
+             }\n\
+             class C <: B<Int64, String> {\n\
+             \x20   init() {\n\
+             \x20       super(1)\n\
+             \x20   }\n\
+             }\n\
+             main() { 0 }\n",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("类型实参个数")),
+            "期望类型实参个数错误，实际: {:?}",
+            errs
+        );
+    }
 
     #[test]
     fn test_validate_duplicate_class_method() {

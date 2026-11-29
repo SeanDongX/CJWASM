@@ -1163,6 +1163,10 @@ struct Checker<'a> {
     self_init_ok: Vec<String>,
     /// 当前 interface 默认函数体是否为 static 成员（6.2.2.2(5)）。
     cur_iface_static: bool,
+    /// w93b(NS3)：当前函数内由 `let/var` 绑定到容器（Array/ArrayList/…）的变量名
+    /// → 元素静态类型。用于判定 `removeIf` 谓词的返回类型（cjc 要求 `(T) -> Bool`）。
+    /// 每个函数开始时清空，仅登记类型可静态确定的容器绑定。
+    cur_elem_tys: HashMap<String, Ty>,
     /// 顶层函数 / 接口函数名 → 各签名的 (参数是否命名参数, 参数是否 Array 类型) 列表。
     /// 用于 6.2.2.1(3)：命名参数必须以 `名字:` 形式传入。
     /// Array 形参可经变长实参糖吸收多余的位置实参（5.3.4），其后的命名参数
@@ -2820,6 +2824,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         owner_members,
         self_init_ok: Vec::new(),
         cur_iface_static: false,
+        cur_elem_tys: HashMap::new(),
         named_call_sigs: collect_named_call_sigs(program),
         user_parents,
         ctor_types,
@@ -6662,6 +6667,8 @@ impl<'a> Checker<'a> {
         ret: Option<Ty>,
     ) {
         let mut scope = extra.cloned().unwrap_or_default();
+        // w93b(NS3)：进入新函数体，容器元素类型表按函数作用域重置。
+        self.cur_elem_tys.clear();
         for p in params {
             // w89a(n06)：登记「变量名 → 声明类型参数名」，供无上界泛型比较判定。
             if let Type::TypeParam(tp) = &p.ty {
@@ -6744,6 +6751,12 @@ impl<'a> Checker<'a> {
         match stmt {
             Stmt::Let { pattern, ty, value } => {
                 let ann_ty = ty.as_ref().map(|t| self.ty_of_ann(t));
+                // w93b(NS3)：登记容器绑定（如 `let a = ArrayList<Int64>(...)`）的元素类型。
+                if let Pattern::Binding(bn) = pattern {
+                    if let Some(et) = self.container_elem_from(ty.as_ref(), value) {
+                        self.cur_elem_tys.insert(bn.clone(), et);
+                    }
+                }
                 if ann_ty.is_none() {
                     self.check_overloaded_func_value(value);
                 }
@@ -6830,6 +6843,12 @@ impl<'a> Checker<'a> {
             }
             Stmt::Var { pattern, ty, value } => {
                 let ann_ty = ty.as_ref().map(|t| self.ty_of_ann(t));
+                // w93b(NS3)：登记容器绑定（如 `var a = ArrayList<Int64>(...)`）的元素类型。
+                if let Pattern::Binding(bn) = pattern {
+                    if let Some(et) = self.container_elem_from(ty.as_ref(), value) {
+                        self.cur_elem_tys.insert(bn.clone(), et);
+                    }
+                }
                 if ann_ty.is_none() {
                     self.check_overloaded_func_value(value);
                 }
@@ -10979,6 +10998,42 @@ impl<'a> Checker<'a> {
         t
     }
 
+    /// w93b(NS3)：从绑定标注或初始化式恢复容器的元素静态类型。
+    /// 仅识别 Array/ArrayList/ArrayStack/LinkedList/HashSet 的显式元素类型；
+    /// 其余（用户类型、泛型未实例化等）返回 None。
+    fn container_elem_from(&self, ann: Option<&Type>, value: &Expr) -> Option<Ty> {
+        let is_container = |n: &str| {
+            matches!(n, "ArrayList" | "ArrayStack" | "LinkedList" | "HashSet" | "Array")
+        };
+        if let Some(t) = ann {
+            match t {
+                Type::Array(e) => return Some(ty_of_known(e, &self.type_names)),
+                Type::Struct(n, args) if is_container(n) => {
+                    return args.first().map(|a| ty_of_known(a, &self.type_names));
+                }
+                _ => {}
+            }
+        }
+        match value {
+            Expr::ConstructorCall { name, type_args: Some(tas), .. }
+            | Expr::Call { name, type_args: Some(tas), .. }
+                if is_container(name) && !tas.is_empty() =>
+            {
+                Some(ty_of_known(&tas[0], &self.type_names))
+            }
+            Expr::Array(es) if !es.is_empty() => Some(static_expr_ty(&es[0])),
+            _ => None,
+        }
+    }
+
+    /// w93b(NS3)：接收者为容器变量时返回其元素类型（用于 removeIf 谓词检查）。
+    fn receiver_elem_ty(&self, object: &Expr) -> Option<Ty> {
+        match object {
+            Expr::Var(n) => self.cur_elem_tys.get(n).cloned(),
+            _ => None,
+        }
+    }
+
     fn check_expr(&mut self, expr: &Expr) -> Ty {
         match expr {
             // C 互操作实参 `inout x`：静态类型取内部表达式（按值传递）。
@@ -11444,6 +11499,41 @@ impl<'a> Checker<'a> {
                 }
                 for (_, a) in named_args {
                     self.check_expr(a);
+                }
+                // w93b(NS3)：`removeIf` 谓词须返回 Bool（cjc：expected '(T) -> Bool'）。
+                // 仅当接收者为已登记元素类型的容器变量、且 λ 恰为单参时判定；以元素
+                // 类型绑定该形参后按 λ 体尾表达式推断返回类型，确定非 Bool 才报错。
+                if method == "removeIf" && args.len() == 1 && named_args.is_empty() {
+                    if let Expr::Lambda { params, body, .. } = &args[0] {
+                        if params.len() == 1 {
+                            if let Some(elem) = self.receiver_elem_ty(object) {
+                                if elem.is_definite() {
+                                    let mut scope = HashMap::new();
+                                    scope.insert(
+                                        params[0].0.clone(),
+                                        VarInfo {
+                                            ty: elem.clone(),
+                                            mutable: true,
+                                            is_const: true,
+                                            const_int: None,
+                                            explicit_bool: false,
+                                            uninit_let: false,
+                                            const_decl: false,
+                                        },
+                                    );
+                                    self.scopes.push(scope);
+                                    let ret = self.lambda_body_tail_ty(body);
+                                    self.scopes.pop();
+                                    if ret.is_definite() && ret != Ty::Bool {
+                                        self.err(format!(
+                                            "removeIf 的谓词必须返回 Bool，实际返回 {}（mismatched types，expected '(T) -> Bool'）",
+                                            ret.name()
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 // 6.2.2.1(8)：无函数体的静态接口函数不能经接口类型调用（`I.f()`）。
                 if let Expr::Var(type_name) = &**object {
@@ -12495,8 +12585,44 @@ impl<'a> Checker<'a> {
                 arg,
                 ..
             } => {
-                if let Some(a) = arg {
-                    self.check_expr(a);
+                let arg_ty = arg.as_ref().map(|a| self.check_expr(a));
+                // w93b(NS4)：显式限定枚举变体构造 `E.A(x)` 的关联值类型须与声明
+                // 匹配（cjc：`expected 'Int64', found 'Struct-String'`）。仅在
+                // 两边类型均可静态确定且不兼容时报错，泛型载荷（Unknown）放行。
+                if self.enum_names.contains(enum_name) {
+                    if let (Some(aty), Some(cands)) =
+                        (arg_ty.as_ref(), self.enum_ctor_candidates.get(variant_name.as_str()))
+                    {
+                        if let Some(sig) = cands.iter().find(|c| &c.enum_name == enum_name) {
+                            let mismatch = if sig.params.len() == 1 {
+                                sig.params[0].is_definite()
+                                    && aty.is_definite()
+                                    && !compatible(&sig.params[0], aty)
+                            } else if sig.params.len() > 1 {
+                                match aty {
+                                    Ty::Tuple(tys) if tys.len() == sig.params.len() => sig
+                                        .params
+                                        .iter()
+                                        .zip(tys.iter())
+                                        .any(|(p, a)| {
+                                            p.is_definite()
+                                                && a.is_definite()
+                                                && !compatible(p, a)
+                                        }),
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            };
+                            if mismatch {
+                                self.err(format!(
+                                    "枚举构造器 '{}' 的关联值类型不匹配（mismatched types，expected '{}'）",
+                                    variant_name,
+                                    sig.params[0].name()
+                                ));
+                            }
+                        }
+                    }
                 }
                 // 2.1.10.2(3)：`Type.Type` 形态（如 `A.A()`）解析为变体构造，
                 // 若 `Type` 是 class/struct 等非枚举类型，则实为经类型名调用构造函数。
@@ -12737,7 +12863,18 @@ impl<'a> Checker<'a> {
 
             // `Some(x)` 的类型为 Option<x>（用于可选链来源推断与条件类型判定）。
             Expr::Some(inner) => {
-                let t = self.check_expr(inner);
+                let mut t = self.check_expr(inner);
+                // w93b(NS5)：`Some(f)` 中 f 为顶层函数名时，check_expr(Var) 只返回
+                // Unknown；补取已知函数值类型，使 Option<函数> 标注的初始化可按
+                // 形参个数/类型比较（`let f: ?(Int64) -> Int64 = Some(g)` 而 g 为
+                // 双参函数应被拒绝）。
+                if t == Ty::Unknown {
+                    if let Expr::Var(name) = &**inner {
+                        if let Some(ft) = self.func_value_tys.get(name) {
+                            t = ft.clone();
+                        }
+                    }
+                }
                 Ty::Option(Box::new(t))
             }
             Expr::Ok(inner) | Expr::Err(inner) => {
@@ -14576,6 +14713,47 @@ mod tests {
         assert_ok("main() { var i = 1\n let u = (i = 5)\n let x = () != u }");
         // 泛型函数名带类型实参作值合法（类型实参在解析期丢失，此处仅确保未误伤）。
         assert_ok("func id<T>(a: T): T { a }\nmain() { let g = id<Int64>\n g }");
+    }
+
+    // w93b(NS3/NS4/NS5)：通过 check_program 验证表达式层的三处误接受已收紧。
+    #[test]
+    fn test_w93b_ns_expr_rejects() {
+        // NS3：removeIf 谓词返回非 Bool。
+        assert_err(
+            "import std.collection.*\n\
+             main() {\n\
+             \x20 let a = ArrayList<Int64>([1, 2, 3])\n\
+             \x20 a.removeIf({ x => x })\n\
+             \x20 println(a.size)\n\
+             }",
+            "removeIf",
+        );
+        // NS3 正例：谓词返回 Bool 不被误伤。
+        assert_ok(
+            "import std.collection.*\n\
+             main() {\n\
+             \x20 let a = ArrayList<Int64>([1, 2, 3])\n\
+             \x20 a.removeIf({ x => x > 1 })\n\
+             }",
+        );
+        // NS4：枚举变体载荷类型不匹配（A(Int64) 传 String）。
+        assert_err(
+            "enum E {\n  | A(Int64)\n}\nmain() { let e = E.A(\"x\")\n println(\"x\") }",
+            "关联值类型不匹配",
+        );
+        // NS4 正例：载荷类型匹配。
+        assert_ok("enum E {\n  | A(Int64)\n}\nmain() { let e = E.A(7)\n println(e) }");
+        // NS5：Some(双参函数) 赋给 ?(Int64) -> Int64。
+        assert_err(
+            "func g(x: Int64, y: Int64): Int64 { x + y }\n\
+             main() { let f: ?(Int64) -> Int64 = Some(g)\n println(0) }",
+            "类型不匹配",
+        );
+        // NS5 正例：单参函数可赋给 ?(Int64) -> Int64。
+        assert_ok(
+            "func g(x: Int64): Int64 { x }\n\
+             main() { let f: ?(Int64) -> Int64 = Some(g)\n println(0) }",
+        );
     }
 
     #[test]

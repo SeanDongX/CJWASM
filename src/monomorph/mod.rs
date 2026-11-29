@@ -3142,6 +3142,32 @@ fn expand_insts_from_method_insts(
     }
 }
 
+/// w93a(NF13)：泛型类特化时修正隐式接收者形参（`this`/`self`）的类型。
+///
+/// parser 为泛型类方法插入的 `this` 形参写作 `Struct("Box", [])`（类名不带
+/// 类型实参，见 parser/decl.rs 接收者插入）。`substitute_type` 无法从空的
+/// 实参列表恢复 T，特化方法体内的 `this` 静态类型仍是泛型模板名 `Box`，
+/// 于是函数类型字段 `f: (T,T)->Bool` 经字段类型表解析回未代入的
+/// `Function([TypeParam("T"), TypeParam("T")], Bool)`，call_indirect 实参按
+/// TypeParam→i32 插入 `i32.wrap_i64`，与函数值 thunk 的 `(i32,i64,i64)` 签名
+/// 失配（indirect call type mismatch trap）。此处把接收者类型改写为特化类名
+/// `Box$Int64`，使字段/方法解析命中特化类条目。
+fn specialize_this_param_ty(
+    param_name: &str,
+    ty: Type,
+    orig_class: &str,
+    mangled_class: &str,
+) -> Type {
+    if (param_name == "this" || param_name == "self") && orig_class != mangled_class {
+        if let Type::Struct(n, _) = &ty {
+            if n == orig_class {
+                return Type::Struct(mangled_class.to_string(), vec![]);
+            }
+        }
+    }
+    ty
+}
+
 /// w72c：从（类级已单态化的）泛型方法定义构造一个完全具体的 `ClassMethod`。
 ///
 /// `subst` 同时代入类级与（可选的）方法级类型参数；`method_args` 为方法级类型
@@ -3196,7 +3222,12 @@ fn build_specialized_class_method(
                 .iter()
                 .map(|p| Param {
                     name: p.name.clone(),
-                    ty: substitute_type(&p.ty, subst),
+                    ty: specialize_this_param_ty(
+                        &p.name,
+                        substitute_type(&p.ty, subst),
+                        orig_class,
+                        mangled_class,
+                    ),
                     default: p
                         .default
                         .as_ref()
@@ -4459,6 +4490,38 @@ mod tests {
         assert_eq!(type_mangle_suffix(&Type::Unit), "Unit");
         assert_eq!(type_mangle_suffix(&Type::String), "String");
         assert_eq!(type_mangle_suffix(&Type::Range), "Range");
+    }
+
+    /// w93a(NF13)：泛型类特化后，隐式接收者 `this` 的类型应改写为特化类名，
+    /// 使函数类型字段的静态形参类型能按具体实参（T=Int64）解析，而非停留
+    /// 在未代入的 TypeParam（→ i32 占位 → call_indirect 签名失配）。
+    #[test]
+    fn test_w93a_specialize_this_param_ty() {
+        // 泛型模板接收者：Struct("Box", []) → 特化名。
+        assert_eq!(
+            specialize_this_param_ty(
+                "this",
+                Type::Struct("Box".to_string(), vec![]),
+                "Box",
+                "Box$Int64"
+            ),
+            Type::Struct("Box$Int64".to_string(), vec![])
+        );
+        // 普通形参不受影响。
+        assert_eq!(
+            specialize_this_param_ty("a", Type::Int64, "Box", "Box$Int64"),
+            Type::Int64
+        );
+        // 非泛型类（orig == mangled）保持不变。
+        assert_eq!(
+            specialize_this_param_ty(
+                "this",
+                Type::Struct("C".to_string(), vec![]),
+                "C",
+                "C"
+            ),
+            Type::Struct("C".to_string(), vec![])
+        );
     }
 
     #[test]

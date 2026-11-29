@@ -68,9 +68,61 @@ fn ctor_inits<'a>(c: &'a crate::ast::ClassDef) -> Vec<&'a crate::ast::InitDef> {
     }
 }
 
+/// w93a(NF10)：委派实参的静态类型（仅字面量、当前 init 形参变量、以及
+/// `.size`/`.length` 这类已知返回 Int64 的属性/无参方法）。用于在多个
+/// init 重载间挑选委派目标（`this(s.size)` 应选 `init(a: Int64, ...)` 而非
+/// `init(s: String)`）。无法判定时返回 None（调用方按「未知」处理）。
+fn ctor_arg_static_ty(arg: &crate::ast::Expr, env: &[Param]) -> Option<Type> {
+    use crate::ast::Expr as E;
+    match arg {
+        E::Var(n) => env.iter().find(|p| &p.name == n).map(|p| p.ty.clone()),
+        E::Integer(_) | E::IntegerOverflow(_, _) => Some(Type::Int64),
+        E::IntegerSuffixed(_, s) => Some(s.ty()),
+        E::Float(_) => Some(Type::Float64),
+        E::Float32(_) => Some(Type::Float32),
+        E::FloatSuffixed(_, s) => Some(s.ty()),
+        E::Bool(_) => Some(Type::Bool),
+        E::String(_) | E::Interpolate(_) => Some(Type::String),
+        E::Field { object, field } if field == "size" || field == "length" => {
+            match ctor_arg_static_ty(object, env)? {
+                Type::String | Type::Array(_) | Type::Slice(_) | Type::Map(_, _) => {
+                    Some(Type::Int64)
+                }
+                // ArrayList/... 等容器以 Struct 名出现（含单态化名）。
+                Type::Struct(n, _)
+                    if n.contains("ArrayList")
+                        || n.contains("HashSet")
+                        || n.contains("HashMap") =>
+                {
+                    Some(Type::Int64)
+                }
+                _ => None,
+            }
+        }
+        E::MethodCall { object, method, args, .. }
+            if args.is_empty() && (method == "size" || method == "length") =>
+        {
+            match ctor_arg_static_ty(object, env)? {
+                Type::String | Type::Array(_) | Type::Slice(_) | Type::Map(_, _) => {
+                    Some(Type::Int64)
+                }
+                Type::Struct(n, _)
+                    if n.contains("ArrayList")
+                        || n.contains("HashSet")
+                        || n.contains("HashMap") =>
+                {
+                    Some(Type::Int64)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// w91c：委派实参（仅静态可判别的字面量）是否可能匹配形参类型。
 /// 变量/调用等未知实参一律视为可能（由候选顺序 + arity 决定）。
-fn ctor_arg_might_match(arg: &crate::ast::Expr, pty: &Type) -> bool {
+fn ctor_arg_might_match(arg: &crate::ast::Expr, pty: &Type, env: &[Param]) -> bool {
     use crate::ast::Expr as E;
     let int_like = |t: &Type| {
         matches!(
@@ -103,35 +155,76 @@ fn ctor_arg_might_match(arg: &crate::ast::Expr, pty: &Type) -> bool {
         }
         E::Bool(_) => matches!(pty, Type::Bool),
         E::String(_) | E::Interpolate(_) => matches!(pty, Type::String),
+        // w93a(NF10)：变量/字段/属性等可静态判型的表达式按真实类型过滤——
+        // `this(s.size)` 的 `s.size` 是 Int64，不应匹配 `init(s: String)`。
+        E::Var(_) | E::Field { .. } | E::MethodCall { .. } => match ctor_arg_static_ty(arg, env) {
+            Some(t) => {
+                t == *pty
+                    || (int_like(&t) && int_like(pty))
+                    || (float_like(&t) && float_like(pty))
+            }
+            None => true,
+        },
         _ => true,
     }
 }
 
-/// w91c：按实参个数 + 静态字面量类型选择委派目标构造函数。
+/// w93a(NF10)：按实参个数 + 静态字面量类型选择委派目标构造函数。
+///
+/// 目标 init 允许带默认值形参：位置实参少于目标形参表时，其余形参须由命名
+/// 实参覆盖或具备默认值（默认值由调用点 lowering 按 `func_params` 补齐，见
+/// w90b `lower_default_param_expr`）。选择优先级：精确 arity 且实参类型匹配 >
+/// 任意 arity 但位置实参类型匹配 > 精确 arity > 首个可用候选。
 fn select_ctor_init<'a>(
     inits: &[&'a crate::ast::InitDef],
     args: &[crate::ast::Expr],
     named: &[(String, crate::ast::Expr)],
+    env: &[Param],
 ) -> Option<&'a crate::ast::InitDef> {
-    let cands: Vec<&'a crate::ast::InitDef> = inits
+    let valid: Vec<&'a crate::ast::InitDef> = inits
         .iter()
         .copied()
-        .filter(|i| i.params.len() == args.len() + named.len())
-        .filter(|i| named.iter().all(|(n, _)| i.params.iter().any(|p| &p.name == n)))
+        .filter(|i| {
+            if args.len() > i.params.len() {
+                return false;
+            }
+            if !named.iter().all(|(n, _)| i.params.iter().any(|p| &p.name == n)) {
+                return false;
+            }
+            // 位置实参未覆盖的形参：须有命名实参或默认值。
+            i.params.iter().skip(args.len()).all(|p| {
+                p.default.is_some() || named.iter().any(|(n, _)| n == &p.name)
+            })
+        })
         .collect();
-    if cands.is_empty() {
+    if valid.is_empty() {
         return None;
     }
+    let positional_match = |i: &crate::ast::InitDef| {
+        args.iter()
+            .zip(i.params.iter())
+            .all(|(a, p)| ctor_arg_might_match(a, &p.ty, env))
+    };
     if named.is_empty() {
-        if let Some(exact) = cands.iter().find(|i| {
-            args.iter()
-                .zip(i.params.iter())
-                .all(|(a, p)| ctor_arg_might_match(a, &p.ty))
-        }) {
-            return Some(*exact);
+        if let Some(exact) = valid
+            .iter()
+            .copied()
+            .find(|i| i.params.len() == args.len() && positional_match(i))
+        {
+            return Some(exact);
         }
     }
-    Some(cands[0])
+    if let Some(matched) = valid.iter().copied().find(|i| positional_match(i)) {
+        return Some(matched);
+    }
+    if let Some(exact) = valid
+        .iter()
+        .copied()
+        .find(|i| i.params.len() == args.len() + named.len())
+    {
+        return Some(exact);
+    }
+    Some(valid[0])
 }
 
 /// w91c：full/tail 合成函数的完整修饰名（与注册/调用端严格一致）。
@@ -152,14 +245,24 @@ fn ctor_this_param(class: &str) -> Param {
 
 fn ctor_call_stmt(
     name: String,
+    args: Vec<crate::ast::Expr>,
+) -> crate::ast::Stmt {
+    ctor_call_stmt_named(name, args, vec![])
+}
+
+/// w93a(NF10)：带命名实参的委派调用语句。`args` 前置 `this` 接收者；
+/// `named_args` 原样携带，由调用点 lowering 按目标 init 形参表重排/补默认值。
+fn ctor_call_stmt_named(
+    name: String,
     mut args: Vec<crate::ast::Expr>,
+    named_args: Vec<(String, crate::ast::Expr)>,
 ) -> crate::ast::Stmt {
     args.insert(0, crate::ast::Expr::Var("this".to_string()));
     crate::ast::Stmt::Expr(crate::ast::Expr::Call {
         name,
         type_args: None,
         args,
-        named_args: vec![],
+        named_args,
     })
 }
 
@@ -172,7 +275,7 @@ fn ctor_call_stmt(
 /// 返回 `None` 表示委派目标无法在合成期确定（保持既有降级路径）。
 fn ctor_expand_body(
     class_name: &str,
-    _init_index: usize,
+    init_index: usize,
     body: &[crate::ast::Stmt],
     class_by_name: &HashMap<&str, &crate::ast::ClassDef>,
     model: &std::collections::HashSet<String>,
@@ -183,10 +286,6 @@ fn ctor_expand_body(
     match deleg_idx {
         Some(idx) => {
             let (is_super, args, named) = ctor_delegation_of(&body[idx])?;
-            // 命名实参委派（罕见）暂不展开，交回既有路径。
-            if !named.is_empty() {
-                return None;
-            }
             let target_class = if is_super {
                 cdef.extends.clone()?
             } else {
@@ -194,7 +293,13 @@ fn ctor_expand_body(
             };
             let tclass = class_by_name.get(target_class.as_str())?;
             let t_inits = ctor_inits(tclass);
-            let target = select_ctor_init(&t_inits, &args, &named)?;
+            // w93a(NF10)：委派实参可引用当前 init 的形参（如 `this(s.size)`），
+            // 以其形参表作为静态类型环境选择目标重载。
+            let src_params = ctor_inits(cdef)
+                .get(init_index)
+                .map(|i| i.params.clone())
+                .unwrap_or_default();
+            let target = select_ctor_init(&t_inits, &args, &named, &src_params)?;
             let target_idx = t_inits
                 .iter()
                 .position(|i| std::ptr::eq(*i, target))
@@ -204,7 +309,9 @@ fn ctor_expand_body(
             let kind = if is_super { "full" } else { "tail" };
             let key = ctor_variant_key(&target_class, kind, target_idx, &params_with_this);
             out.extend(body[..idx].iter().cloned());
-            out.push(ctor_call_stmt(key, args));
+            // 位置实参不足目标形参表时，缺失形参由调用点 lowering 依
+            // `func_params` 补默认值（w90b lower_default_param_expr）。
+            out.push(ctor_call_stmt_named(key, args, named));
             out.extend(body[idx + 1..].iter().cloned());
         }
         None => {
@@ -5652,5 +5759,144 @@ main() {\n let c = Cache<String, Int64>()\n let n = Node<String, Int64>(\"a\", 1
             let again = canon(&parse_and_lower(src));
             assert_eq!(base, again, "同一源码多次 lower 结果不一致（确定性回归）");
         }
+    }
+
+    // ── w93a：this() 委派默认参数 / 命名实参选择 ──
+
+    fn w93a_param(name: &str, ty: Type, default: Option<Expr>) -> Param {
+        Param {
+            name: name.to_string(),
+            ty,
+            default,
+            variadic: false,
+            is_named: false,
+            is_inout: false,
+        }
+    }
+
+    fn w93a_init(params: Vec<Param>, body: Vec<Stmt>) -> crate::ast::InitDef {
+        crate::ast::InitDef {
+            params,
+            body,
+            member_param_flags: vec![],
+            member_param_vis: vec![],
+            member_param_mut: vec![],
+            is_const: false,
+            visibility: Visibility::Public,
+        }
+    }
+
+    fn w93a_class(name: &str, inits: Vec<crate::ast::InitDef>) -> ClassDef {
+        ClassDef {
+            visibility: Visibility::default(),
+            name: name.to_string(),
+            type_params: vec![],
+            constraints: vec![],
+            is_abstract: false,
+            is_sealed: false,
+            is_open: false,
+            has_decl_attr: false,
+            extends: None,
+            implements: vec![],
+            supertype_args: vec![],
+            fields: vec![],
+            init: None,
+            deinit: None,
+            static_init: None,
+            methods: vec![],
+            inits,
+            primary_ctor_params: vec![],
+            primary_ctor_member_flags: vec![],
+        }
+    }
+
+    /// w93a(NF10)：位置实参少于目标形参表，但缺失形参有默认值——应选中该
+    /// 目标 init（此前按 arity 精确匹配直接落选，委派落回原始 `this(...)`
+    /// 的 Invoke 降低路径 → call_indirect 签名失配 trap）。
+    #[test]
+    fn test_w93a_select_ctor_init_fills_default_param() {
+        let target = w93a_init(
+            vec![
+                w93a_param("a", Type::Int64, None),
+                w93a_param("b", Type::Int64, Some(Expr::Integer(100))),
+            ],
+            vec![],
+        );
+        let zero = w93a_init(vec![], vec![]);
+        let inits = vec![&target, &zero];
+        let picked = select_ctor_init(&inits, &[Expr::Integer(5)], &[], &[])
+            .expect("应选中带默认值的 init(a, b = 100)");
+        assert!(std::ptr::eq(picked, &target));
+    }
+
+    /// w93a(NF10)：`this(s.size)`（s: String）应选中 `init(a: Int64, ...)`，
+    /// 而不是 arity 精确但形参类型不匹配的 `init(s: String)`（自递归 trap）。
+    #[test]
+    fn test_w93a_select_ctor_init_uses_arg_static_type() {
+        let int_init = w93a_init(
+            vec![
+                w93a_param("a", Type::Int64, None),
+                w93a_param("b", Type::Int64, Some(Expr::Integer(100))),
+            ],
+            vec![],
+        );
+        let str_init = w93a_init(vec![w93a_param("s", Type::String, None)], vec![]);
+        let inits = vec![&int_init, &str_init];
+        let env = vec![w93a_param("s", Type::String, None)];
+        let size_arg = Expr::Field {
+            object: Box::new(Expr::Var("s".to_string())),
+            field: "size".to_string(),
+        };
+        let picked = select_ctor_init(&inits, &[size_arg], &[], &env)
+            .expect("s.size 为 Int64，应选中 init(a: Int64, b = 100)");
+        assert!(std::ptr::eq(picked, &int_init));
+    }
+
+    /// w93a(NF10)：命名实参委派 `this(5, b: 200)` 展开为对目标 tail 的直接调用，
+    /// 并原样保留命名实参（由调用点补齐/重排）。
+    #[test]
+    fn test_w93a_ctor_expand_named_delegation() {
+        let target = w93a_init(
+            vec![
+                w93a_param("a", Type::Int64, None),
+                w93a_param("b", Type::Int64, Some(Expr::Integer(100))),
+            ],
+            vec![],
+        );
+        let delegating = w93a_init(
+            vec![],
+            vec![Stmt::Expr(Expr::Call {
+                name: "this".to_string(),
+                type_args: None,
+                args: vec![Expr::Integer(5)],
+                named_args: vec![("b".to_string(), Expr::Integer(200))],
+            })],
+        );
+        let c = w93a_class("C", vec![target, delegating]);
+        let mut by_name: HashMap<&str, &ClassDef> = HashMap::new();
+        by_name.insert("C", &c);
+        let model: std::collections::HashSet<String> =
+            ["C".to_string()].into_iter().collect();
+        let out = ctor_expand_body("C", 1, &c.inits[1].body, &by_name, &model)
+            .expect("命名实参委派应可展开");
+
+        let expected_key = ctor_variant_key(
+            "C",
+            "tail",
+            0,
+            &[ctor_this_param("C"), w93a_param("a", Type::Int64, None),
+              w93a_param("b", Type::Int64, Some(Expr::Integer(100)))],
+        );
+        let found = out.iter().find_map(|s| match s {
+            Stmt::Expr(Expr::Call { name, args, named_args, .. }) => {
+                Some((name.clone(), args.len(), named_args.clone()))
+            }
+            _ => None,
+        });
+        let (name, nargs, named) = found.expect("应生成委派调用语句");
+        assert_eq!(name, expected_key, "委派目标应为 init(a,b) 的 __ctor_tail");
+        assert_eq!(nargs, 2, "this + 位置实参 5");
+        assert_eq!(named.len(), 1, "命名实参 b 应保留");
+        assert_eq!(named[0].0, "b");
     }
 }

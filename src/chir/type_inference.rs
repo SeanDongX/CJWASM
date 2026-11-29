@@ -71,6 +71,16 @@ pub struct TypeInferenceContext {
     /// 结果类型，使链式调用 `Enum<T>.Variant(...).method()` 能正确解析。
     pub enum_variants: HashMap<String, std::collections::HashSet<String>>,
 
+    /// w93b(NF11)：枚举名 → 变体名 → 关联值类型（原始形式，可含类型参数）。
+    /// match 臂绑定在 `collect_locals_from_expr` 中经此解析真实载荷类型后写入
+    /// `locals`，使 λ / 局部函数的捕获分析能看到按正确类型入作用域的臂内绑定。
+    /// 此前臂绑定只在 lowering 期写入 `local_ast_types`，捕获分析（基于
+    /// `locals`）查不到类型 → 捕获被静默丢弃，λ 体裸引用该名落到错误槽位
+    /// （读到闭包指针）。
+    pub enum_payloads: HashMap<String, HashMap<String, Type>>,
+    /// w93b(NF11)：枚举名 → 泛型类型参数名（载荷类型按实参代入用）。
+    pub enum_type_params: HashMap<String, Vec<String>>,
+
     /// w67a：导入别名 → 真实类型名（`import std.collection.ArrayList as AL`
     /// 记录 `AL → ArrayList`）。解析阶段把别名的使用原样保留到 AST，此处供
     /// 类型推断/降低把别名解析回真实类型，避免容器（ArrayList/HashMap/…）
@@ -137,6 +147,8 @@ impl TypeInferenceContext {
             globals: HashMap::new(),
             global_consts: HashMap::new(),
             enum_variants: HashMap::new(),
+            enum_payloads: HashMap::new(),
+            enum_type_params: HashMap::new(),
             import_aliases: HashMap::new(),
             type_aliases: HashMap::new(),
             extend_type_args: HashMap::new(),
@@ -386,6 +398,16 @@ impl TypeInferenceContext {
             let variants: std::collections::HashSet<String> =
                 enum_def.variants.iter().map(|v| v.name.clone()).collect();
             ctx.enum_variants.insert(enum_def.name.clone(), variants);
+            // w93b(NF11)：记录变体载荷类型与泛型参数，供 match 臂绑定的类型收集。
+            let mut payloads: HashMap<String, Type> = HashMap::new();
+            for v in &enum_def.variants {
+                if let Some(p) = &v.payload {
+                    payloads.insert(v.name.clone(), p.clone());
+                }
+            }
+            ctx.enum_payloads.insert(enum_def.name.clone(), payloads);
+            ctx.enum_type_params
+                .insert(enum_def.name.clone(), enum_def.type_params.clone());
         }
 
         // Range 虚拟结构体字段（w58c：新增 step / inclusive，与 lower.rs 布局一致）
@@ -2201,6 +2223,136 @@ impl TypeInferenceContext {
         }
     }
 
+    /// w93b(NF11)：按 match 主体类型收集当前臂的绑定名与类型。
+    ///
+    /// 与 lowering 的 `specialize_payload_type` 对齐：优先按主体静态类型的枚举名
+    /// 解析变体载荷，再按枚举泛型实参代入；无法定位时回退到按变体名查找。
+    fn collect_match_bindings(&mut self, pattern: &Pattern, subject_ty: Option<&Type>) {
+        let (enum_name, args): (String, Vec<Type>) = match subject_ty {
+            Some(Type::Option(t)) => ("Option".to_string(), vec![(**t).clone()]),
+            Some(Type::Result(a, b)) => {
+                ("Result".to_string(), vec![(**a).clone(), (**b).clone()])
+            }
+            Some(Type::Struct(n, a)) => (n.clone(), a.clone()),
+            _ => (String::new(), Vec::new()),
+        };
+        self.collect_match_pattern(pattern, &enum_name, &args, subject_ty);
+    }
+
+    fn collect_match_pattern(
+        &mut self,
+        pattern: &Pattern,
+        enum_name: &str,
+        args: &[Type],
+        subject_ty: Option<&Type>,
+    ) {
+        match pattern {
+            Pattern::Variant { enum_name: pn, variant_name, payload } => {
+                let own = if !pn.is_empty() && pn != "_" { pn.as_str() } else { enum_name };
+                let payload_ty = self
+                    .enum_payload_lookup(own, variant_name, args)
+                    .or_else(|| match (own, variant_name.as_str()) {
+                        // 内建 Option/Result：合成定义的载荷可能是占位，按实参取。
+                        ("Option", "Some") => args.first().cloned(),
+                        ("Result", "Ok") => args.first().cloned(),
+                        ("Result", "Err") => args.get(1).cloned(),
+                        _ => None,
+                    });
+                if let Some(inner) = payload {
+                    let pty = payload_ty.unwrap_or(Type::Int64);
+                    self.collect_match_bindings(inner, Some(&pty));
+                }
+            }
+            Pattern::Tuple(ps) => {
+                if let Some(Type::Tuple(ts)) = subject_ty {
+                    for (i, p) in ps.iter().enumerate() {
+                        let t = ts.get(i).cloned().unwrap_or(Type::Int64);
+                        self.collect_match_pattern(p, "", &[], Some(&t));
+                    }
+                } else {
+                    for p in ps {
+                        self.collect_match_pattern(p, "", &[], subject_ty);
+                    }
+                }
+            }
+            Pattern::Or(ps) => {
+                for p in ps {
+                    self.collect_match_pattern(p, enum_name, args, subject_ty);
+                }
+            }
+            _ => {
+                let t = subject_ty.cloned().unwrap_or(Type::Int64);
+                self.collect_pattern_bindings(pattern, &t);
+            }
+        }
+    }
+
+    /// 解析枚举变体载荷类型（代入枚举泛型实参）。未命中返回 None。
+    fn enum_payload_lookup(&self, enum_name: &str, variant: &str, args: &[Type]) -> Option<Type> {
+        if let Some(vars) = self.enum_payloads.get(enum_name) {
+            if let Some(t) = vars.get(variant) {
+                let params = self
+                    .enum_type_params
+                    .get(enum_name)
+                    .cloned()
+                    .unwrap_or_default();
+                return Some(Self::subst_payload_ty(t, &params, args));
+            }
+        }
+        // 回退：按变体名在已登记枚举中查找（与 lowering 的 fallback 一致，
+        // 排序保证确定性）。
+        let mut names: Vec<&String> = self.enum_payloads.keys().collect();
+        names.sort();
+        for n in names {
+            if let Some(t) = self.enum_payloads[n].get(variant) {
+                return Some(t.clone());
+            }
+        }
+        None
+    }
+
+    /// 按枚举泛型参数代入载荷类型中的类型参数。
+    fn subst_payload_ty(ty: &Type, params: &[String], args: &[Type]) -> Type {
+        match ty {
+            Type::TypeParam(p) => {
+                if let Some(i) = params.iter().position(|x| x == p) {
+                    args.get(i).cloned().unwrap_or_else(|| ty.clone())
+                } else {
+                    ty.clone()
+                }
+            }
+            Type::Tuple(ts) => Type::Tuple(
+                ts.iter().map(|t| Self::subst_payload_ty(t, params, args)).collect(),
+            ),
+            Type::Array(t) => Type::Array(Box::new(Self::subst_payload_ty(t, params, args))),
+            Type::Option(t) => Type::Option(Box::new(Self::subst_payload_ty(t, params, args))),
+            Type::Struct(n, ts) => Type::Struct(
+                n.clone(),
+                ts.iter().map(|t| Self::subst_payload_ty(t, params, args)).collect(),
+            ),
+            Type::Function { params: fps, ret } => Type::Function {
+                params: fps
+                    .iter()
+                    .map(|t| Self::subst_payload_ty(t, params, args))
+                    .collect(),
+                ret: Box::new(
+                    ret.as_ref()
+                        .as_ref()
+                        .map(|t| Self::subst_payload_ty(t, params, args)),
+                ),
+            },
+            Type::Map(k, v) => Type::Map(
+                Box::new(Self::subst_payload_ty(k, params, args)),
+                Box::new(Self::subst_payload_ty(v, params, args)),
+            ),
+            Type::Result(a, b) => Type::Result(
+                Box::new(Self::subst_payload_ty(a, params, args)),
+                Box::new(Self::subst_payload_ty(b, params, args)),
+            ),
+            _ => ty.clone(),
+        }
+    }
+
     /// 从表达式中收集局部变量（处理 Block、If、Match 等）
     fn collect_locals_from_expr(&mut self, expr: &Expr) {
         match expr {
@@ -2218,8 +2370,13 @@ impl TypeInferenceContext {
                     self.collect_locals_from_expr(else_expr);
                 }
             }
-            Expr::Match { arms, .. } => {
+            Expr::Match { expr, arms } => {
+                // w93b(NF11)：臂内绑定按载荷真实类型入作用域，使 λ/局部函数的
+                // 捕获分析（基于 locals）能捕获 match 绑定（此前完全缺失 → 捕获
+                // 被静默丢弃，λ 体读到闭包指针）。
+                let subj_ty = self.infer_expr(expr).ok();
                 for arm in arms {
+                    self.collect_match_bindings(&arm.pattern, subj_ty.as_ref());
                     self.collect_locals_from_expr(&arm.body);
                 }
             }
@@ -3299,6 +3456,66 @@ is_c: false,
         ]);
         ctx.collect_locals_from_function(&func);
         assert_eq!(ctx.get_local("v").unwrap(), &Type::Int64);
+    }
+
+    /// w93b(NF11)：match 臂绑定（含变体载荷与元组载荷）须按真实载荷类型入作用域，
+    /// 使外层 λ/局部函数的捕获分析能捕获该名（此前完全缺失 → 捕获被静默丢弃）。
+    #[test]
+    fn test_w93b_match_arm_binding_in_scope() {
+        let mut prog = empty_program();
+        prog.enums.push(crate::ast::EnumDef {
+            visibility: Visibility::Public,
+            name: "E".into(),
+            type_params: vec![],
+            constraints: vec![],
+            variants: vec![
+                crate::ast::EnumVariant { name: "A".into(), payload: Some(Type::Int64) },
+                crate::ast::EnumVariant {
+                    name: "B".into(),
+                    payload: Some(Type::Tuple(vec![Type::Int64, Type::Int64])),
+                },
+            ],
+            props: vec![],
+            derives_equatable: false,
+        });
+        let mut ctx = TypeInferenceContext::from_program(&prog);
+        let func = make_function("test", vec![], None, vec![
+            Stmt::Var {
+                pattern: Pattern::Binding("e".into()),
+                ty: Some(Type::Struct("E".into(), vec![])),
+                value: Expr::Var("e".into()),
+            },
+            Stmt::Expr(Expr::Match {
+                expr: Box::new(Expr::Var("e".into())),
+                arms: vec![
+                    AstMatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: "E".into(),
+                            variant_name: "A".into(),
+                            payload: Some(Box::new(Pattern::Binding("x".into()))),
+                        },
+                        guard: None,
+                        body: Box::new(Expr::Integer(0)),
+                    },
+                    AstMatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: "E".into(),
+                            variant_name: "B".into(),
+                            payload: Some(Box::new(Pattern::Tuple(vec![
+                                Pattern::Binding("p".into()),
+                                Pattern::Binding("q".into()),
+                            ]))),
+                        },
+                        guard: None,
+                        body: Box::new(Expr::Integer(0)),
+                    },
+                ],
+            }),
+        ]);
+        ctx.collect_locals_from_function(&func);
+        assert_eq!(ctx.get_local("x"), Some(&Type::Int64));
+        assert_eq!(ctx.get_local("p"), Some(&Type::Int64));
+        assert_eq!(ctx.get_local("q"), Some(&Type::Int64));
     }
 
     // ─── infer_return_type_from_body ───

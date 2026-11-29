@@ -8944,6 +8944,13 @@ impl<'a> LoweringContext<'a> {
                 for e in elements {
                     let w = e.wasm_ty;
                     let et = e.ty.clone();
+                    // w93b(NF12)：元素若是「分量含调用」的元组（如枚举载荷
+                    // `Array<(String, S)>` 中第二分量调用返回带 Array 载荷的枚举），
+                    // 仅把整个元组溢出到局部仍不够——元组自身的 `TupleNew` 构造
+                    // 仍会在 scratch 暂存元组指针期间执行分量调用，被调方复用同一
+                    // scratch 槽覆盖指针，导致分量写错/丢值。先把元组分量溢出到
+                    // 独立局部（TupleNew 构造期间不再发生调用），再把整个元组溢出。
+                    let e = self.spill_tuple_elements(e);
                     let l = self.alloc_local_typed("__arr_e".into(), w);
                     stmts.push(crate::chir::CHIRStmt::Let { local_idx: l, value: e });
                     locals.push(CHIRExpr::new(CHIRExprKind::Local(l), et, w));
@@ -22929,6 +22936,55 @@ mod tests {
         );
         let out = ctx.spill_array_elements(plain);
         assert!(matches!(out.kind, CHIRExprKind::ArrayLiteral { .. }));
+    }
+
+    /// w93b(NF12)：数组元素的元组分量含调用时，除把整个元组溢出到局部外，还须先
+    /// 把元组分量溢出（否则 TupleNew 构造期间的分量调用会复用 scratch 覆盖元组指针）。
+    #[test]
+    fn test_w93b_array_tuple_element_spills_components() {
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: 0, args: vec![] },
+            Type::Int64,
+            ValType::I64,
+        );
+        let tup_ty = Type::Tuple(vec![Type::Int64, Type::Int64]);
+        let tup = CHIRExpr::new(
+            CHIRExprKind::TupleNew {
+                elements: vec![
+                    CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64),
+                    call,
+                ],
+            },
+            tup_ty.clone(),
+            ValType::I32,
+        );
+        let lit = CHIRExpr::new(
+            CHIRExprKind::ArrayLiteral { elements: vec![tup] },
+            Type::Array(Box::new(tup_ty)),
+            ValType::I32,
+        );
+        let out = ctx.spill_array_elements(lit);
+        let CHIRExprKind::Block(block) = out.kind else {
+            panic!("含调用元素（元组分量）的数组字面量应被溢出为 Block");
+        };
+        assert_eq!(block.stmts.len(), 1, "单个元组元素应溢出一条 Let");
+        let crate::chir::CHIRStmt::Let { value, .. } = &block.stmts[0] else {
+            panic!("应为 Let");
+        };
+        // 溢出值本身应是「分量先溢出、再构造 TupleNew」的 Block。
+        let CHIRExprKind::Block(tup_block) = &value.kind else {
+            panic!("元组元素应先被 spill_tuple_elements 转成 Block（分量溢出）");
+        };
+        let res = tup_block.result.as_ref().expect("元组溢出院应有结果");
+        let CHIRExprKind::TupleNew { elements } = &res.kind else {
+            panic!("结果应为 TupleNew");
+        };
+        assert!(elements.iter().all(|e| matches!(e.kind, CHIRExprKind::Local(_))));
     }
 
     #[test]
