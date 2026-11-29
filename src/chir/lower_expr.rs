@@ -2141,7 +2141,7 @@ impl<'a> LoweringContext<'a> {
                 }
             }
         }
-        let wasm_ty = match &ty {
+        let mut wasm_ty = match &ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
             t => {
                 let inferred_wasm = t.to_wasm();
@@ -3543,8 +3543,23 @@ impl<'a> LoweringContext<'a> {
                         gret_ty, gret_wasm,
                     ));
                 }
-                let mangled = format!("{}${}", name, args.len());                let mangled_plus_this = format!("{}${}", name, args.len() + 1);
-                let (func_idx_opt, needs_this) = if let Some(&idx) = self.func_indices.get(mangled.as_str()) {
+                let mangled = format!("{}${}", name, args.len());
+                let mangled_plus_this = format!("{}${}", name, args.len() + 1);
+                // w82f：同 arity 的重载（`name$arity` 有多个候选）按实参静态类型
+                // 决议，避免 func_indices 的 last-wins 让调用一律派发到后声明的重载。
+                let overload_pick = self.resolve_function_overload(&mangled, args, named_args);
+                let mut resolved_param_ast_tys: Option<Vec<crate::ast::Type>> = None;
+                let (func_idx_opt, needs_this) = if let Some((idx, params, ret)) = overload_pick {
+                    resolved_param_ast_tys = Some(params);
+                    // 覆盖 infer_expr 按 last-wins 签名推断的结果类型，使不同
+                    // 返回类型的同 arity 重载得到正确静态/运行期类型。
+                    ty = ret;
+                    wasm_ty = match &ty {
+                        crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                        t => t.to_wasm(),
+                    };
+                    (Some(idx), false)
+                } else if let Some(&idx) = self.func_indices.get(mangled.as_str()) {
                     (Some(idx), false)
                 } else if name.contains('.') {
                     if let Some(&idx) = self.func_indices.get(mangled_plus_this.as_str()) {
@@ -3747,7 +3762,7 @@ impl<'a> LoweringContext<'a> {
                 // 查询函数签名以获取参数类型，用于插入必要的类型转换
                 // 优先用与实际 arity 匹配的签名（含 this 时 arity+1）
                 let actual_arity = if needs_this { args.len() + 1 } else { args.len() };
-                let (param_tys, param_ast_tys): (Vec<ValType>, Vec<crate::ast::Type>) = {
+                let (mut param_tys, mut param_ast_tys): (Vec<ValType>, Vec<crate::ast::Type>) = {
                     let mangled_key = format!("{}${}", name, actual_arity);
                     self.type_ctx.functions
                         .get(mangled_key.as_str())
@@ -3761,6 +3776,18 @@ impl<'a> LoweringContext<'a> {
                         ))
                         .unwrap_or_default()
                 };
+                // w82f：重载决议选中的候选形参类型覆盖 name$arity 的 last-wins 签名，
+                // 使实参转换/值语义拷贝按正确重载的形参类型进行。
+                if let Some(rp) = resolved_param_ast_tys {
+                    param_ast_tys = rp;
+                    param_tys = param_ast_tys
+                        .iter()
+                        .map(|p| match p {
+                            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                            t => t.to_wasm(),
+                        })
+                        .collect();
+                }
 
                 // 如果需要隐式 this 参数（类方法调用通过 Expr::Call），前插 this
                 let mut args_chir: Vec<CHIRExpr> = Vec::new();
@@ -4214,6 +4241,21 @@ impl<'a> LoweringContext<'a> {
                             }
                         }
                     }
+                    // w82f：同类同 arity 的方法重载（`C.m$arity` 有多个候选）按
+                    // 实参静态类型决议；`this`（接收者）作为候选形参表的前导实参。
+                    let mut resolved_method_param_ast_tys: Option<Vec<crate::ast::Type>> = None;
+                    let mut resolved_method_ret: Option<crate::ast::Type> = None;
+                    if func_idx.is_some() && !resolved_method.is_empty() {
+                        let keya = format!("{}${}", resolved_method, arity);
+                        let recv_ty = self.type_ctx.infer_expr(object).ok();
+                        if let Some((idx, params, ret)) =
+                            self.resolve_overload_with_lead(&keya, &[recv_ty], args, named_args)
+                        {
+                            func_idx = Some(idx);
+                            resolved_method_param_ast_tys = Some(params);
+                            resolved_method_ret = Some(ret);
+                        }
+                    }
                     if func_idx.is_none() {
                         resolved_method = format!("{}.{}", cls, method);
                     }
@@ -4255,26 +4297,31 @@ impl<'a> LoweringContext<'a> {
 
                     if let Some(func_idx) = func_idx {
                         // 查询方法签名以获取参数 WASM 类型（含 this）
-                        let param_tys: Vec<ValType> = {
+                        let (mut param_tys, mut param_ast_tys): (Vec<ValType>, Vec<crate::ast::Type>) = {
                             let mangled_key = format!("{}${}", mangled_method, arity);
                             self.type_ctx.functions
                                 .get(mangled_key.as_str())
                                 .or_else(|| self.type_ctx.functions.get(mangled_method.as_str()))
-                                .map(|sig| sig.params.iter().map(|p| match p {
+                                .map(|sig| (
+                                    sig.params.iter().map(|p| match p {
+                                        crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                        t => t.to_wasm(),
+                                    }).collect(),
+                                    sig.params.clone(),
+                                ))
+                                .unwrap_or_default()
+                        };
+                        // w82f：重载决议选中的候选形参类型覆盖 last-wins 签名。
+                        if let Some(rp) = resolved_method_param_ast_tys.clone() {
+                            param_ast_tys = rp;
+                            param_tys = param_ast_tys
+                                .iter()
+                                .map(|p| match p {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
                                     t => t.to_wasm(),
-                                }).collect())
-                                .unwrap_or_default()
-                        };
-                        // w66b：形参 AST 类型（含 this 占位），用于「实参 → Any」装箱。
-                        let param_ast_tys: Vec<crate::ast::Type> = {
-                            let mangled_key = format!("{}${}", mangled_method, arity);
-                            self.type_ctx.functions
-                                .get(mangled_key.as_str())
-                                .or_else(|| self.type_ctx.functions.get(mangled_method.as_str()))
-                                .map(|sig| sig.params.clone())
-                                .unwrap_or_default()
-                        };
+                                })
+                                .collect();
+                        }
 
                         // receiver 作为第一个参数（this）
                         let receiver_chir = self.lower_expr(object)?;
@@ -4309,15 +4356,25 @@ impl<'a> LoweringContext<'a> {
                             call_args.push(val_chir);
                         }
 
-                        let (ret_ty, ret_wasm) = self.func_return_types.get(&mangled_method)
-                            .map(|rt| {
+                        let (ret_ty, ret_wasm) = match &resolved_method_ret {
+                            // w82f：重载决议选中的候选返回类型优先。
+                            Some(rt) => {
                                 let wt = match rt {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
                                     t => t.to_wasm(),
                                 };
                                 (rt.clone(), wt)
-                            })
-                            .unwrap_or_else(|| (ty.clone(), wasm_ty));
+                            }
+                            None => self.func_return_types.get(&mangled_method)
+                                .map(|rt| {
+                                    let wt = match rt {
+                                        crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                        t => t.to_wasm(),
+                                    };
+                                    (rt.clone(), wt)
+                                })
+                                .unwrap_or_else(|| (ty.clone(), wasm_ty)),
+                        };
                         // w62b/w71a：receiver 静态类型带具体类型实参（如 `Base<Int64>`）
                         // 时，search_starts 已把直接调用精确解析到 `Base$Int64.get`。
                         // 但若该泛型类有（特化）子类覆写此方法，仍需按运行期 type id
@@ -4325,10 +4382,15 @@ impl<'a> LoweringContext<'a> {
                         // 用**特化名** `Base$Int64` 作为派发起点，避免泛型模板 Base
                         // 污染候选集（其 type id 从不出现于任何实例）。
                         let dispatch_cls = self.dispatch_class_name(&obj_ty, &cls);
-                        if let Some(disp) = self.build_virtual_dispatch(
-                            &dispatch_cls, method, call_args.clone(), ret_ty.clone(), ret_wasm,
-                        ) {
-                            return Ok(disp);
+                        // w82f：方法重载已按静态实参类型决议到唯一实现，不能再按
+                        // 运行期 type-id 虚派发（其候选按 resolve_class_method 的
+                        // last-wins 解析，会把 `c.m(Int8(1))` 派发到后声明的重载）。
+                        if resolved_method_param_ast_tys.is_none() {
+                            if let Some(disp) = self.build_virtual_dispatch(
+                                &dispatch_cls, method, call_args.clone(), ret_ty.clone(), ret_wasm,
+                            ) {
+                                return Ok(disp);
+                            }
                         }
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Call { func_idx, args: call_args },
@@ -4477,10 +4539,23 @@ impl<'a> LoweringContext<'a> {
                     let arity = 1 + args.len() + named_args.len();
                     let mangled = format!("{}.{}", tn, method);
                     let arity_mangled = format!("{}${}", mangled, arity);
-                    let func_idx = self.func_indices.get(&arity_mangled)
-                        .or_else(|| self.func_indices.get(&mangled)).copied();
+                    // w82f：内建类型 extend 方法的同 arity 重载按静态类型决议
+                    //（receiver 作为前导 `this` 实参）。
+                    let mut resolved_ext_param_ast_tys: Option<Vec<crate::ast::Type>> = None;
+                    let mut resolved_ext_ret: Option<crate::ast::Type> = None;
+                    let func_idx = match self.resolve_overload_with_lead(
+                        &arity_mangled, &[Some(obj_ty.clone())], args, named_args,
+                    ) {
+                        Some((idx, params, ret)) => {
+                            resolved_ext_param_ast_tys = Some(params);
+                            resolved_ext_ret = Some(ret);
+                            Some(idx)
+                        }
+                        None => self.func_indices.get(&arity_mangled)
+                            .or_else(|| self.func_indices.get(&mangled)).copied(),
+                    };
                     if let Some(func_idx) = func_idx {
-                        let param_tys: Vec<ValType> = {
+                        let mut param_tys: Vec<ValType> = {
                             self.type_ctx.functions
                                 .get(arity_mangled.as_str())
                                 .or_else(|| self.type_ctx.functions.get(mangled.as_str()))
@@ -4490,6 +4565,12 @@ impl<'a> LoweringContext<'a> {
                                 }).collect())
                                 .unwrap_or_default()
                         };
+                        if let Some(rp) = &resolved_ext_param_ast_tys {
+                            param_tys = rp.iter().map(|p| match p {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                t => t.to_wasm(),
+                            }).collect();
+                        }
                         let mut recv = self.lower_expr(object)?;
                         if let Some(&target_wasm) = param_tys.first() {
                             recv = self.insert_cast_if_needed(recv, target_wasm);
@@ -4510,15 +4591,24 @@ impl<'a> LoweringContext<'a> {
                             }
                             call_args.push(v);
                         }
-                        let (ret_ty, ret_wasm) = self.func_return_types.get(&mangled)
-                            .map(|rt| {
+                        let (ret_ty, ret_wasm) = match &resolved_ext_ret {
+                            Some(rt) => {
                                 let wt = match rt {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
                                     t => t.to_wasm(),
                                 };
                                 (rt.clone(), wt)
-                            })
-                            .unwrap_or_else(|| (ty.clone(), wasm_ty));
+                            }
+                            None => self.func_return_types.get(&mangled)
+                                .map(|rt| {
+                                    let wt = match rt {
+                                        crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                        t => t.to_wasm(),
+                                    };
+                                    (rt.clone(), wt)
+                                })
+                                .unwrap_or_else(|| (ty.clone(), wasm_ty)),
+                        };
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Call { func_idx, args: call_args },
                             ret_ty, ret_wasm,
@@ -17925,6 +18015,168 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// w82f：基础类型名 → AST 类型（用于识别 `Int8(x)` 等转换构造的静态类型）。
+    fn primitive_type_from_name(name: &str) -> Option<crate::ast::Type> {
+        use crate::ast::Type as T;
+        Some(match name {
+            "Int8" => T::Int8,
+            "Int16" => T::Int16,
+            "Int32" => T::Int32,
+            "Int64" => T::Int64,
+            "IntNative" => T::IntNative,
+            "UInt8" => T::UInt8,
+            "UInt16" => T::UInt16,
+            "UInt32" => T::UInt32,
+            "UInt64" => T::UInt64,
+            "UIntNative" => T::UIntNative,
+            "Float16" => T::Float16,
+            "Float32" => T::Float32,
+            "Float64" => T::Float64,
+            "Rune" => T::Rune,
+            "Bool" => T::Bool,
+            "String" => T::String,
+            _ => return None,
+        })
+    }
+
+    /// w82f：重载决议用实参静态类型。`infer_expr` 把 `Int8(x)`/`UInt8(x)` 等
+    /// 转换构造都折叠为 `Int32`，无法区分同宽不同符号的重载；此处直接按
+    /// 转换构造的名字给出精确类型，其余退回 `arg_ast_ty`（局部/全局类型、
+    /// 字面量、表达式推断）。
+    fn overload_arg_ty(&self, a: &Expr) -> Option<crate::ast::Type> {
+        if let Expr::Call { name, args, named_args, .. } = a {
+            if !name.contains('.') && args.len() == 1 && named_args.is_empty() {
+                if let Some(t) = Self::primitive_type_from_name(name) {
+                    return Some(t);
+                }
+            }
+        }
+        self.arg_ast_ty(a)
+    }
+
+    /// w82f：形参类型 `param` 是否接受静态类型为 `arg` 的实参（隐式数值拓宽）。
+    /// 精确匹配由调用方先判；此处覆盖：Any/类型形参通配、结构与泛型形状相容、
+    /// 同符号整型拓宽、整型→浮点、`Nothing`/`Unit` 不限制。
+    fn overload_accepts(param: &crate::ast::Type, arg: &crate::ast::Type) -> bool {
+        use crate::ast::Type as T;
+        if param == arg || Self::types_compatible(param, arg) {
+            return true;
+        }
+        if Self::is_any_type(param) || matches!(param, T::TypeParam(_)) {
+            return true;
+        }
+        if matches!(arg, T::Nothing | T::Unit) || matches!(param, T::Nothing | T::Unit) {
+            return true;
+        }
+        // 语义等价的泛型实例（Struct("T",[]) 等）已知精确不匹配时不做数值放宽。
+        let int_rank = |t: &T| -> Option<(bool, u8)> {
+            Some(match t {
+                T::Int8 => (true, 1),
+                T::Int16 => (true, 2),
+                T::Int32 => (true, 3),
+                T::Int64 | T::IntNative => (true, 4),
+                T::UInt8 => (false, 1),
+                T::UInt16 => (false, 2),
+                T::UInt32 => (false, 3),
+                T::UInt64 | T::UIntNative => (false, 4),
+                _ => return None,
+            })
+        };
+        let float_rank = |t: &T| -> Option<u8> {
+            Some(match t {
+                T::Float16 => 1,
+                T::Float32 => 2,
+                T::Float64 => 3,
+                _ => return None,
+            })
+        };
+        match (int_rank(param), int_rank(arg)) {
+            (Some((ps, pr)), Some((as_, ar))) => {
+                // 同符号拓宽；或向可表示的更宽符号域拓宽（Int8→UInt16/Int16 等）。
+                ps == as_ && pr >= ar
+            }
+            _ => match (float_rank(param), int_rank(arg)) {
+                // 整型 → 浮点（cjc 允许 Int→Float 隐式转换）。
+                (Some(_), Some(_)) => true,
+                _ => match (float_rank(param), float_rank(arg)) {
+                    (Some(pr), Some(ar)) => pr >= ar,
+                    _ => false,
+                },
+            },
+        }
+    }
+
+    /// w82f：同 arity 重载按实参静态类型决议。返回 `(函数索引, 选中候选形参类型,
+    /// 返回类型)`。
+    ///
+    /// 规则：精确匹配优先，其次隐式数值拓宽；实参类型未知视为通配，全未知时取
+    /// 声明序首个；无任何候选可接受时返回 `None`（调用方保持原有 name$arity 行为）。
+    /// 平局时优先 TypeParam 形参更少的具体候选，再取声明序靠前者（确定性）。
+    fn resolve_function_overload(
+        &self,
+        key: &str,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) -> Option<(u32, Vec<crate::ast::Type>, crate::ast::Type)> {
+        self.resolve_overload_with_lead(key, &[], args, named_args)
+    }
+
+    /// w82f：`resolve_function_overload` 的通用形态。`lead` 为实参前导静态类型
+    /// （实例方法重载时传入接收者类型，与候选形参表中的首参 `this` 对齐）。
+    fn resolve_overload_with_lead(
+        &self,
+        key: &str,
+        lead: &[Option<crate::ast::Type>],
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) -> Option<(u32, Vec<crate::ast::Type>, crate::ast::Type)> {
+        let cands = self.type_ctx.function_overloads.get(key)?;
+        if cands.len() < 2 {
+            return None;
+        }
+        // 前导实参 + 位置实参 + 命名实参（与 lower 的实参拼接顺序一致）。
+        let mut arg_tys: Vec<Option<crate::ast::Type>> = lead.to_vec();
+        arg_tys.extend(args.iter().map(|a| self.overload_arg_ty(a)));
+        for (_, v) in named_args.iter() {
+            arg_tys.push(self.overload_arg_ty(v));
+        }
+        let mut best: Option<(u32, Vec<crate::ast::Type>, crate::ast::Type, i32, usize)> = None;
+        for (params, ret, idx) in cands.iter() {
+            if params.len() < arg_tys.len() {
+                continue; // 形参不足以接住全部实参
+            }
+            let mut score: i32 = 0;
+            let mut type_params = 0usize;
+            let mut acceptable = true;
+            for (i, at) in arg_tys.iter().enumerate() {
+                let pt = &params[i];
+                if matches!(pt, crate::ast::Type::TypeParam(_)) {
+                    type_params += 1;
+                }
+                match at {
+                    None => {} // 未知：通配
+                    Some(a) if pt == a => score += 2,
+                    Some(a) if Self::overload_accepts(pt, a) => score += 1,
+                    Some(_) => {
+                        acceptable = false;
+                        break;
+                    }
+                };
+            }
+            if !acceptable {
+                continue;
+            }
+            let better = match &best {
+                None => true,
+                Some((_, _, _, bs, bt)) => score > *bs || (score == *bs && type_params < *bt),
+            };
+            if better {
+                best = Some((*idx, params.clone(), ret.clone(), score, type_params));
+            }
+        }
+        best.map(|(idx, params, ret, _, _)| (idx, params, ret))
+    }
+
     /// w67b（D6）：泛型函数「隐式类型实参」调用 → 匹配唯一的单态化特化函数。
     ///
     /// 单态化把特化函数生成为 `name$T1$T2`，但 `substitute_expr` 对无显式类型
@@ -22252,6 +22504,63 @@ mod tests {
             ),
             "Wrap",
         );
+    }
+
+    #[test]
+    fn test_w82f_overload_dispatch_by_arg_types() {
+        use crate::ast::Expr as E;
+        let mk_call = |name: &str| E::Call {
+            name: name.to_string(),
+            type_args: None,
+            args: vec![E::Integer(1)],
+            named_args: vec![],
+        };
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.function_overloads.insert(
+            "f$1".to_string(),
+            vec![
+                (vec![Type::Int8], Type::Int64, 5),
+                (vec![Type::UInt8], Type::Int64, 6),
+            ],
+        );
+        // 方法重载：形参表首项为 this（接收者静态类型作为前导实参）。
+        type_ctx.function_overloads.insert(
+            "C.m$2".to_string(),
+            vec![
+                (vec![Type::Struct("C".into(), vec![]), Type::Int8], Type::Int64, 15),
+                (vec![Type::Struct("C".into(), vec![]), Type::UInt8], Type::String, 16),
+            ],
+        );
+        let fi = HashMap::new();
+        let fp = HashMap::new();
+        let so = HashMap::new();
+        let co = HashMap::new();
+        let ci = HashMap::new();
+        let ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        // 精确匹配：Int8/UInt8 转换构造分别命中各自重载（修复 last-wins 都取后者）。
+        let (idx, params, ret) = ctx
+            .resolve_function_overload("f$1", &[mk_call("Int8")], &[])
+            .expect("Int8 实参应命中 Int8 重载");
+        assert_eq!((idx, params, ret), (5, vec![Type::Int8], Type::Int64));
+        let (idx, _, _) = ctx
+            .resolve_function_overload("f$1", &[mk_call("UInt8")], &[])
+            .expect("UInt8 实参应命中 UInt8 重载");
+        assert_eq!(idx, 6);
+
+        // 无候选可接受（Int64 实参不匹配 Int8/UInt8）→ None，保持原有 last-wins 行为。
+        assert!(ctx.resolve_function_overload("f$1", &[mk_call("Int64")], &[]).is_none());
+
+        // 方法重载：接收者作为前导实参参与匹配，并返回选中的返回类型。
+        let recv = Some(Type::Struct("C".into(), vec![]));
+        let (idx, _, ret) = ctx
+            .resolve_overload_with_lead("C.m$2", &[recv.clone()], &[mk_call("UInt8")], &[])
+            .expect("UInt8 实参应命中 UInt8 方法重载");
+        assert_eq!((idx, ret), (16, Type::String));
+
+        // 隐式数值拓宽可作平局之外的次选：Int8 实参对 Int64 形参可接受。
+        assert!(LoweringContext::overload_accepts(&Type::Int64, &Type::Int8));
+        assert!(!LoweringContext::overload_accepts(&Type::UInt8, &Type::Int8));
     }
 
     #[test]

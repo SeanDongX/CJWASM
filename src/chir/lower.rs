@@ -1330,6 +1330,34 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         }
     }
 
+    // w82f：同名同 arity 的重载表（`name$arity` → 声明序候选）。`func_indices`
+    // 对同一 `name$arity` 仅保留最后声明的索引（last-wins），使 `f(Int8(1))`
+    // 与 `f(UInt8(1))` 都派发到后声明的重载。调用点据此表按实参静态类型决议。
+    // 每项为 (形参 AST 类型, 返回类型, 函数索引)，保持声明序（确定性）。
+    // 构造器（`__X_init`）不在此列——构造重载由 `find_init_overload` 处理。
+    // 仅保留出现 ≥2 次的名字，单候选调用点直接走原有 name$arity 路径。
+    {
+        let mut function_overloads: HashMap<String, Vec<(Vec<Type>, Type, u32)>> = HashMap::new();
+        for (i, func) in all_funcs.iter().enumerate() {
+            if func.name.starts_with("__") && func.name.ends_with("_init") {
+                continue;
+            }
+            let ret = func
+                .return_type
+                .clone()
+                .or_else(|| func_return_types.get(&func.name).cloned())
+                .unwrap_or(Type::Unit);
+            let key = format!("{}${}", func.name, func.params.len());
+            function_overloads.entry(key).or_default().push((
+                func.params.iter().map(|p| p.ty.clone()).collect(),
+                ret,
+                import_offset + i as u32,
+            ));
+        }
+        function_overloads.retain(|_, v| v.len() > 1);
+        type_ctx.function_overloads = function_overloads;
+    }
+
     // w56a：类名集合（区分 class/struct 值语义）、static 字段类型表（class → field
     // → type）、static 成员所在类映射（用于静态方法/静态初始化块中无前缀字段访问）。
     let class_names: std::collections::HashSet<String> = program.classes.iter()
