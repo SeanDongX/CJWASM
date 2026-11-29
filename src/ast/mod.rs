@@ -726,6 +726,9 @@ pub struct InterfaceDef {
 pub struct ExtendDef {
     /// 被扩展的类型名
     pub target_type: String,
+    /// `extend<T, ...>` 自身声明的类型形参名（无泛型形参时为空）。
+    /// w88c（D7）：单态化/隐式方法级泛型推断需要按此把目标类型实参代入。
+    pub type_params: Vec<String>,
     /// 被扩展类型的泛型实参（如 `extend Foo<T>` 的 `<T>`；无实参时为空）。
     /// 8.1(2)/8.3(1)(3)：扩展泛型类型必须提供与声明一致的泛型参数。
     pub type_args: Vec<Type>,

@@ -423,6 +423,17 @@ impl TypeInferenceContext {
             for field in &class_def.fields {
                 fields.insert(field.name.clone(), field.ty.clone());
             }
+            // w88b：类名形式主构造函数（`class C { C(public var x: Int64) {} }`）的
+            // 成员变量参数隐式定义实例字段，但 parser 不把它们放入 `cls.fields`
+            //（保持 sema 6.1.2.1(16) 的「构造函数外声明」判定）。此处按
+            // member_param_flags 合成这些字段，使方法/构造体内的裸引用可推断类型。
+            for init in class_def.init.iter().chain(class_def.inits.iter()) {
+                for (p, flag) in init.params.iter().zip(init.member_param_flags.iter()) {
+                    if *flag {
+                        fields.entry(p.name.clone()).or_insert_with(|| p.ty.clone());
+                    }
+                }
+            }
             ctx.class_fields.insert(class_def.name.clone(), fields);
             // w76b（D2）：构造实参期望类型（字段声明序 + init 形参候选）。
             Self::record_ctor_types(
@@ -521,6 +532,19 @@ impl TypeInferenceContext {
         self.locals.get(name)
     }
 
+    /// w88c（D2）：裸枚举变体名（`A` / `B(5)` 中的 `B`）→ 所属枚举名。
+    /// 枚举之间变体名通常唯一；若重名按枚举名排序取首个以保证确定性。
+    pub fn enum_name_of_variant(&self, variant: &str) -> Option<String> {
+        let mut names: Vec<&String> = self
+            .enum_variants
+            .iter()
+            .filter(|(_, vs)| vs.contains(variant))
+            .map(|(k, _)| k)
+            .collect();
+        names.sort();
+        names.first().map(|s| (*s).clone())
+    }
+
     /// 推断表达式类型
     pub fn infer_expr(&self, expr: &Expr) -> Result<Type, String> {
         match expr {
@@ -562,6 +586,11 @@ impl TypeInferenceContext {
                     || self.class_fields.contains_key(name.as_str())
                 {
                     return Ok(Type::Struct(name.clone(), vec![]));
+                }
+                // w88c（D2）：裸枚举变体作接收者（`A.label()`）→ 枚举类型，
+                // 使实例方法能按枚举派发（此前保守推断为 Int32 → 静默返回默认值）。
+                if let Some(en) = self.enum_name_of_variant(name) {
+                    return Ok(Type::Struct(en, vec![]));
                 }
                 // 未知变量保守推断为对象引用 (I32)，避免 lowering 失败
                 Ok(Type::Int32)
@@ -609,6 +638,11 @@ impl TypeInferenceContext {
                 // 按实参类型匹配 `name$Type$arity` 特化签名，取其返回类型。
                 if let Some(ret) = self.infer_specialized_call_return(&canon, args) {
                     return Ok(ret);
+                }
+                // w88c（D2）：裸枚举变体构造（`B(5)`）→ 枚举类型，使
+                // `B(5).label()` 的接收者按枚举解析（此前未知调用保守为 Int32）。
+                if let Some(en) = self.enum_name_of_variant(name) {
+                    return Ok(Type::Struct(en, vec![]));
                 }
                 // 内置函数
                 match name.as_str() {
@@ -895,7 +929,15 @@ impl TypeInferenceContext {
                             .unwrap_or(Type::Int64);
                         Ok(Type::Array(Box::new(elem_ty)))
                     }
-                    _ => Ok(Type::Struct(name.clone(), type_args.clone().unwrap_or_default())),
+                    _ => {
+                        // w88c（D2）：首字母大写的裸枚举变体构造 `B(5)` 被 parser 记为
+                        // ConstructorCall；结果类型应为所属枚举（此前 Struct("B")，
+                        // 使 `B(5).label()` 的接收者解析不到枚举方法）。
+                        if let Some(en) = self.enum_name_of_variant(&name) {
+                            return Ok(Type::Struct(en, vec![]));
+                        }
+                        Ok(Type::Struct(name.clone(), type_args.clone().unwrap_or_default()))
+                    }
                 }
             }
 

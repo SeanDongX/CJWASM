@@ -3492,9 +3492,13 @@ impl Parser {
         // w27d：记录是否为泛型扩展。`where` 约束子句只能出现在带自身类型形参的
         // 声明上（cjc: "unexpected 'where' in non-generic declaration"）。
         let has_type_params = self.check(&Token::Lt);
-        if has_type_params {
-            let _ = self.parse_type_params()?;
-        }
+        // w88c（D7）：保留 `extend<T, ...>` 自身的类型形参名，供单态化时把
+        // 目标类型实参（`Wrap<Int64>` → T=Int64）代入隐式方法级泛型推断。
+        let extend_type_params: Vec<String> = if has_type_params {
+            self.parse_type_params()?
+        } else {
+            Vec::new()
+        };
         // 扩展目标可为普通类型名或类型关键字（extend Unit / Nothing / Tuple / Array<T> ...）
         let target_type = match self.advance_type_name() {
             Some(n) => n,
@@ -3845,6 +3849,7 @@ impl Parser {
         self.expect(Token::RBrace)?;
         Ok(crate::ast::ExtendDef {
             target_type,
+            type_params: extend_type_params,
             type_args,
             interface,
             interface_args,
@@ -4769,7 +4774,7 @@ impl Parser {
                 let _ = self.parse_where_clause()?;
                 self.receiver_name = Some("this".to_string());
                 self.expect(Token::LBrace)?;
-                let body = self.parse_stmts()?;
+                let mut body = self.parse_stmts()?;
                 self.expect(Token::RBrace)?;
                 self.receiver_name = None;
                 // 6.1.2.1(24)：主构造函数不能通过 this(...) 调用自身或其它构造函数。
@@ -4778,6 +4783,40 @@ impl Parser {
                         Token::Init,
                         "主构造函数不能通过 this(...) 调用构造函数（6.1.2.1(24)）".to_string(),
                     ));
+                }
+                // w88b：类名形式主构造函数的成员变量参数（`C(public var x: Int64)`）
+                // 隐式定义实例字段，并在构造体内隐式赋值 `this.x = x`（6.1.2.1(11)）。
+                // 字段本身由 lower/类型推断侧按 member_param_flags 合成（保持
+                // `cls.fields` 不含自动字段——sema 的 6.1.2.1(16) 冲突检查依赖这一点）。
+                // 注意：成员变量参数的默认值不构成字段定义处的初始值（6.1.2.1(20)），
+                // 故这里只补构造体赋值。
+                let mut init_prefix: Vec<Stmt> = Vec::new();
+                for (i, p) in params.iter().enumerate() {
+                    if !member_param_flags.get(i).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    init_prefix.push(Stmt::Assign {
+                        target: AssignTarget::Field {
+                            object: "this".to_string(),
+                            field: p.name.clone(),
+                        },
+                        value: Expr::Var(p.name.clone()),
+                    });
+                }
+                if !init_prefix.is_empty() {
+                    // 6.1.2.1(23)/(24)：显式 super(...)/this(...) 必须是构造函数体的
+                    // 第一条语句。隐式成员变量赋值须插在其后（cjc：先父构造，再赋成员）。
+                    let mut lead = 0usize;
+                    while lead < body.len() {
+                        match &body[lead] {
+                            Stmt::Expr(Expr::SuperCall { .. }) => lead += 1,
+                            Stmt::Expr(e) if expr_calls_this_ctor(e) => lead += 1,
+                            _ => break,
+                        }
+                    }
+                    let rest = body.split_off(lead);
+                    body.extend(init_prefix);
+                    body.extend(rest);
                 }
                 let idef = crate::ast::InitDef {
                     is_const: mods.is_const,

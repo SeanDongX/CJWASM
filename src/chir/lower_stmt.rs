@@ -176,6 +176,26 @@ impl<'a> LoweringContext<'a> {
                 if let AssignTarget::Tuple(targets) = target {
                     return self.lower_tuple_assign(targets, value);
                 }
+                // w88b：通配符左值 `_ = v` —— 仅求值右值（保留副作用），不写任何槽位。
+                // 以 Unit 块承载（直接作表达式语句会残留 i64 值在 wasm 栈上）。
+                if let AssignTarget::Var(name) = target {
+                    if name == "_" {
+                        let v = self.lower_expr(value)?;
+                        let block = crate::chir::CHIRBlock {
+                            stmts: vec![CHIRStmt::Expr(v)],
+                            result: None,
+                        };
+                        return Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                            crate::chir::CHIRExprKind::Block(block),
+                            crate::ast::Type::Unit,
+                            wasm_encoder::ValType::I32,
+                        )));
+                    }
+                }
+                // w88b：`super.field = v`（父类 prop setter 或父类字段）降低。
+                if let AssignTarget::SuperField { field } = target {
+                    return self.lower_super_field_assign(field, value);
+                }
                 // w58b：对「被局部函数引用捕获」的可变变量赋值 → 写入其堆 cell。
                 if let AssignTarget::Var(name) = target {
                     if self.boxed_vars.contains(name.as_str()) {
@@ -221,6 +241,14 @@ impl<'a> LoweringContext<'a> {
                 // offset 0 是类型 id，必须走 setter。
                 if let Some(stmt) = self.try_lower_property_set(target, value)? {
                     return Ok(stmt);
+                }
+                // w88b：裸名写 mut 属性（隐式 this 或当前静态上下文）→ 调用 setter。
+                // 例：类方法内 `p = v`（自身 mut prop）、static getter 内 `p9 = 7`
+                //（另一 static mut prop）、接口默认方法内 `p1 = 1`。
+                if let AssignTarget::Var(name) = target {
+                    if let Some(stmt) = self.try_lower_implicit_property_set(name, value)? {
+                        return Ok(stmt);
+                    }
                 }
                 // 已知赋值目标的静态类型时，数组字面量按目标元素类型归一化，
                 // 使写入步长与读侧（按目标静态元素类型取步长）一致。
@@ -1255,6 +1283,101 @@ impl<'a> LoweringContext<'a> {
         Ok(stmts)
     }
 
+    /// w88b：不可反驳枚举变体模式声明（`var C(c) = C(16)`）。枚举对象的运行期
+    /// 布局为 `[disc:i32@0][payload@4]`；把载荷按声明类型读出并绑定。
+    /// 单值 Binding 直接绑定；元组载荷按 TupleGet 展开（复用元组解构）。
+    fn lower_variant_deconstruction(
+        &mut self,
+        pat: &crate::ast::Pattern,
+        src: crate::chir::CHIRExpr,
+    ) -> Result<Vec<CHIRStmt>, String> {
+        let (enum_name, variant_name, payload_pat) = match pat {
+            crate::ast::Pattern::Variant {
+                enum_name,
+                variant_name,
+                payload: Some(p),
+            } => (enum_name, variant_name, &**p),
+            _ => return Ok(vec![CHIRStmt::Expr(src)]),
+        };
+        let payload_ty = self
+            .enum_defs
+            .iter()
+            .find(|e| &e.name == enum_name)
+            .and_then(|e| e.variant_payload(variant_name).cloned())
+            .unwrap_or(crate::ast::Type::Int64);
+        let ptr_local = self.alloc_local_typed(
+            "__variant_destruct_ptr".into(),
+            wasm_encoder::ValType::I32,
+        );
+        let src = self.insert_cast_if_needed(src, wasm_encoder::ValType::I32);
+        let mut stmts = vec![CHIRStmt::Let { local_idx: ptr_local, value: src }];
+        let ptr_get = || {
+            crate::chir::CHIRExpr::new(
+                crate::chir::CHIRExprKind::Local(ptr_local),
+                crate::ast::Type::Int32,
+                wasm_encoder::ValType::I32,
+            )
+        };
+        match payload_pat {
+            crate::ast::Pattern::Binding(name) => {
+                let wasm_ty = match &payload_ty {
+                    crate::ast::Type::Unit | crate::ast::Type::Nothing => {
+                        wasm_encoder::ValType::I32
+                    }
+                    t => t.to_wasm(),
+                };
+                let align = if matches!(
+                    payload_ty,
+                    crate::ast::Type::Int64
+                        | crate::ast::Type::UInt64
+                        | crate::ast::Type::IntNative
+                        | crate::ast::Type::UIntNative
+                        | crate::ast::Type::Float64
+                ) {
+                    3u32
+                } else {
+                    2u32
+                };
+                let load = crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Load {
+                        ptr: Box::new(ptr_get()),
+                        offset: 4,
+                        align,
+                    },
+                    payload_ty.clone(),
+                    wasm_ty,
+                );
+                self.local_ast_types.insert(name.clone(), payload_ty.clone());
+                let bind_local = self.alloc_local_typed(name.clone(), wasm_ty);
+                stmts.push(CHIRStmt::Let { local_idx: bind_local, value: load });
+            }
+            crate::ast::Pattern::Tuple(pats)
+                if matches!(payload_ty, crate::ast::Type::Tuple(_)) =>
+            {
+                let tptr = self.alloc_local_typed("__variant_tuple".into(), wasm_encoder::ValType::I32);
+                let ptr_load = crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Load {
+                        ptr: Box::new(ptr_get()),
+                        offset: 4,
+                        align: 2,
+                    },
+                    crate::ast::Type::Int32,
+                    wasm_encoder::ValType::I32,
+                );
+                stmts.push(CHIRStmt::Let { local_idx: tptr, value: ptr_load });
+                let tuple_src = crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Local(tptr),
+                    payload_ty.clone(),
+                    wasm_encoder::ValType::I32,
+                );
+                let sub = self.lower_tuple_deconstruction(pats, &payload_ty, tuple_src)?;
+                stmts.extend(sub);
+            }
+            _ => {}
+        }
+        Ok(stmts)
+    }
+
     /// 元组解构：`let (a, b) = t` / `var (x, y) = f()`。
     /// 元组运行时为堆指针，元素位于 `i*8` 字节槽。展开为：
     /// 先把源存到临时指针局部，然后逐元素用 TupleGet 读出绑定到各自局部；
@@ -1410,6 +1533,44 @@ impl<'a> LoweringContext<'a> {
                 let v = args[1].clone();
                 self.lower_hashmap_index_assign(&base_expr, index, value, k, v)
             }
+            // w88c（D1）：class/struct 的 `operator []` **set 形态**（`b[0] = 7`）。
+            // 此前落原生数组下标写，把接收者对象当成数组基址写坏其头部（后续读取
+            // 抛越界 / 字段被清空）。应降级为 `obj.op_index(i, value)` 调用，保持
+            // class 引用语义（就地修改 this）。仅当存在 1 个索引 + 1 个 value 的
+            // 设置重载（arity = 1 接收者 + n 索引 + 1 值）时启用。
+            crate::ast::Type::Struct(name, _)
+                if {
+                    let extra = match index.as_ref() {
+                        crate::ast::Expr::Tuple(es) => es.len(),
+                        _ => 1,
+                    };
+                    self.resolve_class_method(name, "op_index", 1 + extra + 1).is_some()
+                } =>
+            {
+                let name = name.clone();
+                let recv = self.lower_expr(&base_expr)?;
+                let mut op_args: Vec<crate::chir::CHIRExpr> = Vec::new();
+                match index.as_ref() {
+                    crate::ast::Expr::Tuple(es) => {
+                        for e in es {
+                            op_args.push(self.lower_expr(e)?);
+                        }
+                    }
+                    _ => op_args.push(self.lower_expr(index)?),
+                }
+                op_args.push(self.lower_expr(value)?);
+                if let Some(expr) = self.lower_operator_method_multi(
+                    &name,
+                    "op_index",
+                    recv,
+                    op_args,
+                    crate::ast::Type::Unit,
+                    wasm_encoder::ValType::I32,
+                ) {
+                    return Ok(Some(CHIRStmt::Expr(expr)));
+                }
+                Ok(None)
+            }
             _ => Ok(None),
         }
     }
@@ -1527,6 +1688,8 @@ impl<'a> LoweringContext<'a> {
                 AssignTarget::Tuple(inner) => {
                     self.lower_tuple_assign_into(inner, &elem_ty, elem_expr, out)?;
                 }
+                // w88b：通配符元素 `(_, b) = ...` —— 该元组槽位丢弃，不求值目标。
+                AssignTarget::Var(n) if n == "_" => {}
                 _ => {
                     let lv = self.lower_assign_target(t)?;
                     out.push(CHIRStmt::Assign { target: lv, value: elem_expr });
@@ -1595,6 +1758,242 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Unit,
             wasm_encoder::ValType::I32,
         ))))
+    }
+
+    /// w88b：裸名写 mut 属性 —— 隐式 this（实例方法内）或当前静态上下文
+    ///（static 方法/getter/setter 内）的属性 setter 调用。返回 None 表示该名
+    /// 不是可写属性（局部变量 / static 字段 / 顶层全局 / 实例字段优先）。
+    fn try_lower_implicit_property_set(
+        &mut self,
+        name: &str,
+        value: &crate::ast::Expr,
+    ) -> Result<Option<CHIRStmt>, String> {
+        if name == "_" || name == "this" || name == "self" {
+            return Ok(None);
+        }
+        if self.get_local(name).is_some()
+            || self.type_ctx.globals.contains_key(name)
+            || self.static_field_global(name).is_some()
+        {
+            return Ok(None);
+        }
+        if let Some((cls, _)) = self.current_class.clone() {
+            if self
+                .class_field_info
+                .get(&cls)
+                .map(|m| m.contains_key(name))
+                .unwrap_or(false)
+            {
+                return Ok(None);
+            }
+        }
+        // 候选类链：实例上下文取当前类；静态上下文取 current_static_class。
+        let (owner, this_idx) = if let Some((cls, idx)) = self.current_class.clone() {
+            (Some(cls), Some(idx))
+        } else if let Some(cls) = self.current_static_class.clone() {
+            (Some(cls), None)
+        } else {
+            (None, None)
+        };
+        let owner = match owner {
+            Some(o) => o,
+            None => return Ok(None),
+        };
+        let mut chain: Vec<String> = Vec::new();
+        let mut cur = Some(owner);
+        while let Some(c) = cur {
+            if chain.contains(&c) {
+                break;
+            }
+            chain.push(c.clone());
+            cur = self.class_extends.get(&c).cloned();
+        }
+        let mut found: Option<(u32, String, usize)> = None;
+        for cls in &chain {
+            let base = format!("{}.__set_{}", cls, name);
+            // 实例属性 setter 为 (this, value)（arity 2）；接口 static 属性 setter
+            // 为 (value)（arity 1）。按此顺序探测。
+            for ar in [2usize, 1usize] {
+                let keya = format!("{}${}", base, ar);
+                if let Some(&fi) = self.func_indices.get(&keya) {
+                    found = Some((fi, base.clone(), ar));
+                    break;
+                }
+            }
+            if found.is_none() {
+                if let Some(&fi) = self.func_indices.get(&base) {
+                    found = Some((fi, base.clone(), 2));
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (func_idx, key, arity) = match found {
+            Some(f) => f,
+            None => return Ok(None),
+        };
+        let (param_tys, param_ast_tys): (Vec<wasm_encoder::ValType>, Vec<crate::ast::Type>) = {
+            let keya = format!("{}${}", key, arity);
+            self.type_ctx
+                .functions
+                .get(&keya)
+                .or_else(|| self.type_ctx.functions.get(&key))
+                .map(|sig| {
+                    (
+                        sig.params
+                            .iter()
+                            .map(|p| match p {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => {
+                                    wasm_encoder::ValType::I32
+                                }
+                                t => t.to_wasm(),
+                            })
+                            .collect(),
+                        sig.params.clone(),
+                    )
+                })
+                .unwrap_or_default()
+        };
+        // 值形参下标：arity 2 为 1（this 占 0），arity 1 为 0。
+        let val_pos = if arity >= 2 { 1 } else { 0 };
+        let recv = match this_idx {
+            Some(idx) if arity >= 2 => crate::chir::CHIRExpr::new(
+                crate::chir::CHIRExprKind::Local(idx),
+                self.current_class
+                    .clone()
+                    .map(|(c, _)| crate::ast::Type::Struct(c, vec![]))
+                    .unwrap_or(crate::ast::Type::Int32),
+                wasm_encoder::ValType::I32,
+            ),
+            _ => crate::chir::CHIRExpr::new(
+                crate::chir::CHIRExprKind::Integer(0),
+                crate::ast::Type::Int32,
+                wasm_encoder::ValType::I32,
+            ),
+        };
+        let mut val = self.lower_expr_expected(value, param_ast_tys.get(val_pos))?;
+        if let Some(pt) = param_ast_tys.get(val_pos) {
+            val = self.coerce_value_to_any(val, Some(pt));
+        }
+        if let Some(&tw) = param_tys.get(val_pos) {
+            val = self.insert_cast_if_needed(val, tw);
+        }
+        let args = if arity >= 2 { vec![recv, val] } else { vec![val] };
+        Ok(Some(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Call {
+                func_idx,
+                args,
+            },
+            crate::ast::Type::Unit,
+            wasm_encoder::ValType::I32,
+        ))))
+    }
+
+    /// w88b：`super.field = v` —— 父类 prop setter（非虚）或父类普通字段写入。
+    fn lower_super_field_assign(
+        &mut self,
+        field: &str,
+        value: &crate::ast::Expr,
+    ) -> Result<CHIRStmt, String> {
+        let (class_name, this_idx) = self
+            .current_class
+            .clone()
+            .ok_or_else(|| format!("super.{} 赋值不在实例方法上下文", field))?;
+        let parent = self
+            .class_extends
+            .get(&class_name)
+            .cloned()
+            .ok_or_else(|| format!("super.{} 赋值：类 {} 无父类", field, class_name))?;
+        let this_expr = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Local(this_idx),
+            crate::ast::Type::Struct(class_name.clone(), vec![]),
+            wasm_encoder::ValType::I32,
+        );
+        // 1) 父类（含祖先链）上的 prop setter：`P.__set_<field>(this, value)`。
+        let mut chain: Vec<String> = Vec::new();
+        let mut cur = Some(parent.clone());
+        while let Some(c) = cur {
+            if chain.contains(&c) {
+                break;
+            }
+            chain.push(c.clone());
+            cur = self.class_extends.get(&c).cloned();
+        }
+        for cls in &chain {
+            let key = format!("{}.__set_{}", cls, field);
+            let keya = format!("{}${}", key, 2);
+            if let Some(&fi) = self
+                .func_indices
+                .get(&keya)
+                .or_else(|| self.func_indices.get(&key))
+            {
+                let (param_tys, param_ast_tys): (Vec<wasm_encoder::ValType>, Vec<crate::ast::Type>) = {
+                    self.type_ctx
+                        .functions
+                        .get(&keya)
+                        .or_else(|| self.type_ctx.functions.get(&key))
+                        .map(|sig| {
+                            (
+                                sig.params
+                                    .iter()
+                                    .map(|p| match p {
+                                        crate::ast::Type::Unit | crate::ast::Type::Nothing => {
+                                            wasm_encoder::ValType::I32
+                                        }
+                                        t => t.to_wasm(),
+                                    })
+                                    .collect(),
+                                sig.params.clone(),
+                            )
+                        })
+                        .unwrap_or_default()
+                };
+                let mut val = self.lower_expr_expected(value, param_ast_tys.get(1))?;
+                if let Some(pt) = param_ast_tys.get(1) {
+                    val = self.coerce_value_to_any(val, Some(pt));
+                }
+                if let Some(&tw) = param_tys.get(1) {
+                    val = self.insert_cast_if_needed(val, tw);
+                }
+                return Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Call {
+                        func_idx: fi,
+                        args: vec![this_expr, val],
+                    },
+                    crate::ast::Type::Unit,
+                    wasm_encoder::ValType::I32,
+                )));
+            }
+        }
+        // 2) 父类普通字段：按父类布局偏移写入 this。
+        let parent_ty = crate::ast::Type::Struct(parent.clone(), vec![]);
+        let offset = self.get_field_offset(&parent_ty, field)?;
+        let field_ty = self
+            .class_field_info
+            .get(&parent)
+            .and_then(|m| m.get(field))
+            .map(|(_, t)| t.clone());
+        let mut val = self.lower_expr_expected(value, field_ty.as_ref())?;
+        if let Some(ft) = &field_ty {
+            if let crate::ast::Type::Struct(sname, _) = ft {
+                if self.is_value_struct(sname) {
+                    val = self.copy_struct_value_typed(val, ft)?;
+                }
+            }
+            let fw = match ft {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                t => t.to_wasm(),
+            };
+            val = self.insert_cast_if_needed(val, fw);
+        }
+        Ok(CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Field {
+                object: Box::new(this_expr),
+                offset,
+            },
+            value: val,
+        })
     }
 
     /// 降低赋值目标
@@ -1805,6 +2204,21 @@ impl<'a> LoweringContext<'a> {
                 let value_chir = self.lower_expr(value)?;
                 let tuple_ty = self.type_ctx.infer_expr(value).unwrap_or_else(|_| value_chir.ty.clone());
                 let multi = self.lower_tuple_deconstruction(pats, &tuple_ty, value_chir)?;
+                chir_stmts.extend(multi);
+                continue;
+            }
+            // w88b：不可反驳枚举变体模式声明展开：`var C(c) = C(16)` /
+            // `let Some(x) = ...`。此前落入普通 Var 分支（只求值源），绑定名未分配
+            // → 后续 `c++` / 读 c 报「变量未定义」。
+            if let Stmt::Let { pattern: pat @ Pattern::Variant { .. }, value, .. } = stmt {
+                let value_chir = self.lower_expr(value)?;
+                let multi = self.lower_variant_deconstruction(pat, value_chir)?;
+                chir_stmts.extend(multi);
+                continue;
+            }
+            if let Stmt::Var { pattern: pat @ Pattern::Variant { .. }, value, .. } = stmt {
+                let value_chir = self.lower_expr(value)?;
+                let multi = self.lower_variant_deconstruction(pat, value_chir)?;
                 chir_stmts.extend(multi);
                 continue;
             }
@@ -2019,11 +2433,18 @@ impl<'a> LoweringContext<'a> {
         }
         // 绑定同名局部变量 = 闭包对象指针，并登记其函数类型（供 `f(...)` 解析）。
         let fl = self.alloc_local_typed(f.name.clone(), ValType::I32);
+        // w88b：函数类型以「合成函数的实际返回类型」为准（无标注时由 lower_program
+        // 的局部函数推断装入 func_return_types；否则 Unit）。
+        let eff_ret = f
+            .return_type
+            .clone()
+            .or_else(|| self.func_return_types.get(&info.synthetic_name).cloned())
+            .unwrap_or(crate::ast::Type::Unit);
         self.local_ast_types.insert(
             f.name.clone(),
             crate::ast::Type::Function {
                 params: f.params.iter().map(|p| p.ty.clone()).collect(),
-                ret: Box::new(f.return_type.clone()),
+                ret: Box::new(Some(eff_ret)),
             },
         );
         let block = CHIRBlock { stmts, result: Some(Box::new(obj_get())) };

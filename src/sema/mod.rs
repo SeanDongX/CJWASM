@@ -69,6 +69,7 @@ pub fn analyze(program: &Program) -> SemanticContext {
                 for p in &func.params {
                     k.insert(p.name.clone(), p.ty.clone());
                 }
+                collect_body_locals(&func.body, &mut k);
                 k
             };
             if let Some(inferred) = infer_return_from_body(&func.body, &local_known) {
@@ -113,6 +114,7 @@ pub fn analyze(program: &Program) -> SemanticContext {
                     for f in &cls.fields {
                         k.insert(f.name.clone(), f.ty.clone());
                     }
+                    collect_body_locals(&m.func.body, &mut k);
                     k
                 };
                 if let Some(inferred) = infer_return_from_body(&m.func.body, &local_known) {
@@ -133,12 +135,58 @@ pub fn analyze(program: &Program) -> SemanticContext {
 
 // ─── 内部辅助函数 ────────────────────────────────────────────────────────────
 
+/// w88b：把函数体顶层（含循环/if/块）`let`/`var` 绑定名→类型并入推断作用域，
+/// 使 `var r = 0; ...; return r` 这类无标注函数可推断出返回类型（此前 known
+/// 只含形参，`return r` 推断失败 → 函数被判 Unit，调用点得空值）。
+fn collect_body_locals(stmts: &[Stmt], known: &mut HashMap<String, Type>) {
+    for s in stmts {
+        match s {
+            Stmt::Let { pattern, ty, value } | Stmt::Var { pattern, ty, value } => {
+                if let Pattern::Binding(n) = pattern {
+                    let t = ty.clone().or_else(|| infer_expr(value, known));
+                    if let Some(t) = t {
+                        known.insert(n.clone(), t);
+                    }
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::UnsafeBlock { body } => collect_body_locals(body, known),
+            Stmt::For { var, body, .. } => {
+                known.entry(var.clone()).or_insert(Type::Int64);
+                collect_body_locals(body, known);
+            }
+            Stmt::WhileLet { pattern, body, .. } => {
+                if let Pattern::Binding(n) = pattern {
+                    known.entry(n.clone()).or_insert(Type::Int64);
+                }
+                collect_body_locals(body, known);
+            }
+            Stmt::Expr(Expr::If { then_branch, else_branch, .. }) => {
+                if let Expr::Block(ss, _) = then_branch.as_ref() {
+                    collect_body_locals(ss, known);
+                }
+                if let Some(e) = else_branch {
+                    if let Expr::Block(ss, _) = e.as_ref() {
+                        collect_body_locals(ss, known);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// 从函数体推断返回类型
 ///
 /// w75b（项 1）：递归收集函数体内**全部** `return` 表达式（穿过 if/else、
 /// match、block、循环体），仅当全部返回类型一致时采用；不一致则保守放弃
 /// （避免把 Unit 函数误判为有返回值）。无显式 return 时再看末尾表达式。
-fn infer_return_from_body(body: &[Stmt], known: &HashMap<String, Type>) -> Option<Type> {
+///
+/// w88b：提升为 `pub(crate)`，供 CHIR lowering 对「无标注局部函数」推断
+/// 返回类型（sema 主流程只遍历顶层函数/类方法，局部函数不在其列）。
+pub(crate) fn infer_return_from_body(body: &[Stmt], known: &HashMap<String, Type>) -> Option<Type> {
     let mut rets: Vec<Type> = Vec::new();
     collect_return_types(body, known, &mut rets);
     if !rets.is_empty() {
@@ -25268,6 +25316,25 @@ fn check_function_name_lvalue(program: &Program, errors: &mut Vec<SemanticError>
     for c in &program.classes {
         for f in &c.fields {
             all_field_names.insert(f.name.clone());
+        }
+        // 类名形式主构造函数的成员变量参数（`protected let free: () -> Unit`）也是
+        // 字段；w88b 起 parser 在构造体隐式补 `this.free = free`，若不计入字段名，
+        // 该赋值会被下方「成员函数不能作为赋值目标」误判（同名方法存在于其它类型时）。
+        for (p, is_member) in c
+            .primary_ctor_params
+            .iter()
+            .zip(c.primary_ctor_member_flags.iter())
+        {
+            if *is_member {
+                all_field_names.insert(p.name.clone());
+            }
+        }
+        for init in &c.inits {
+            for (p, is_member) in init.params.iter().zip(init.member_param_flags.iter()) {
+                if *is_member {
+                    all_field_names.insert(p.name.clone());
+                }
+            }
         }
     }
     for s in &program.structs {

@@ -8506,6 +8506,7 @@ is_c: false,
             enums: vec![],
             extends: vec![crate::ast::ExtendDef {
                 target_type: "Point".to_string(),
+                type_params: vec![],
                 type_args: vec![],
                 interface: Some("Printable".to_string()),
                 interface_args: vec![],
