@@ -3133,9 +3133,32 @@ fn resolve_method_param_ast_tys(
     // removeIf/forEach）——元素为 GC ref（String/类）时，未标注 λ 形参默认是
     // Int64，而调用点会把元素 ref 直接传入 → λ 合成函数签名失配，运行期
     // "indirect call type mismatch"。此处把 λ 形参注入为元素类型（返回类型留空
-    // 由 λ 体推断）。**仅 --gc 生效**，默认路径产物逐字节不变。
-    // 默认路径同病修法线索：去掉 `gc_mode()` 门控即可（须同步主树默认门禁）。
-    if crate::chir::gc::gc_mode() {
+    // 由 λ 体推断）。--gc 下全部 HOF 生效；默认路径仅对「`map` 且元素为引用
+    // （String/类/容器）」生效（任务包 #4 阶段 3 新实现的 ArrayList.map，示例库
+    // 无既有调用，不改变默认路径产物字节）。
+    fn map_elem_non_scalar(t: &Type) -> bool {
+        matches!(
+            t,
+            Type::String
+                | Type::Struct(_, _)
+                | Type::Option(_)
+                | Type::Array(_)
+                | Type::VArray(_, _)
+                | Type::Slice(_)
+                | Type::Result(_, _)
+                | Type::Map(_, _)
+                | Type::Tuple(_)
+                | Type::Function { .. }
+        )
+    }
+    let map_needs_inject = args.len() == 1
+        && method == "map"
+        && match &obj_ty {
+            Type::Array(t) | Type::VArray(t, _) => map_elem_non_scalar(t),
+            Type::Struct(n, a) if n == "ArrayList" && a.len() == 1 => map_elem_non_scalar(&a[0]),
+            _ => false,
+        };
+    if crate::chir::gc::gc_mode() || map_needs_inject {
         if args.len() == 1 {
             let elem = match &obj_ty {
                 Type::Option(t) => Some((**t).clone()),

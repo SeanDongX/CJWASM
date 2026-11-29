@@ -1321,6 +1321,36 @@ impl TypeInferenceContext {
                     "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
                     "contains" | "isEmpty" => return Ok(Type::Bool),
                     "removeIf" | "sort" => return Ok(Type::Unit),
+                    // 任务包 #4 阶段 3：`list.map(λ)` → ArrayList<U>（U 为 λ 返回类型）。
+                    // 未标注时以上下文元素类型作为 λ 形参推断 λ 体返回类型。
+                    "map" => {
+                        let u = match _args.first() {
+                            Some(Expr::Lambda { params, param_annotated, return_type, body, .. }) => {
+                                if let Some(rt) = return_type {
+                                    rt.clone()
+                                } else {
+                                    let p = params
+                                        .first()
+                                        .zip(param_annotated.first())
+                                        .and_then(|((_, t), ann)| if *ann { Some(t.clone()) } else { None })
+                                        .unwrap_or_else(|| a[0].clone());
+                                    let mut sub = self.clone();
+                                    for (n, _) in params {
+                                        sub.add_local(n.clone(), p.clone());
+                                    }
+                                    sub.infer_expr(body).unwrap_or(p)
+                                }
+                            }
+                            Some(e) => match self.infer_expr(e) {
+                                Ok(Type::Function { ret, .. }) => {
+                                    ret.as_ref().clone().unwrap_or_else(|| a[0].clone())
+                                }
+                                _ => a[0].clone(),
+                            },
+                            None => a[0].clone(),
+                        };
+                        return Ok(Type::Struct("ArrayList".to_string(), vec![u]));
+                    }
                     // 任务包 #4（2.1b）：--gc 下这些方法返回真实元素类型。
                     "get" | "remove" if self.gc_mode => return Ok(a[0].clone()),
                     "first" | "last" if self.gc_mode => {

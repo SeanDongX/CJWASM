@@ -11324,6 +11324,15 @@ impl<'a> LoweringContext<'a> {
                             return Ok(Some(self.lower_array_fill_on_slice(array.as_ref(), obj_ty, start.as_ref(), end.as_ref(), &args[0])?));
                         }
                     }
+                    // 任务包 #4 阶段 3：ArrayList<T>.map(λ) → 新 ArrayList<U>。
+                    "map" if args.len() == 1
+                        && matches!(obj_ty, Type::Struct(n, _) if n == "ArrayList") =>
+                    {
+                        let elem = if let Type::Struct(_, a) = obj_ty {
+                            a.first().cloned().unwrap_or(Type::Int64)
+                        } else { Type::Int64 };
+                        return Ok(Some(self.lower_arraylist_map(object, &elem, &args[0])?));
+                    }
                     // w65d: ArrayList.removeIf(pred)
                     "removeIf" if args.len() == 1
                         && matches!(obj_ty, Type::Struct(n, _) if n == "ArrayList") =>
@@ -13306,6 +13315,10 @@ impl<'a> LoweringContext<'a> {
             "removeIf" if args.len() == 1 => {
                 Ok(Some(self.gc_al_remove_if(object, l, &args[0])?))
             }
+            // 任务包 #4 阶段 3：map 返回新 ArrayList<U>（U 按 GC/线性分别构建）。
+            "map" if args.len() == 1 => {
+                Ok(Some(self.lower_arraylist_map(object, &l.elem_ty, &args[0])?))
+            }
             "reverse" if args.is_empty() => Ok(Some(self.gc_al_reverse(object, l)?)),
             "sort" if args.is_empty() => Ok(Some(self.gc_al_sort(object, l)?)),
             "toArray" if args.is_empty() => Ok(Some(self.gc_al_to_array(object, l)?)),
@@ -14425,6 +14438,218 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(dst_get())) }),
             Type::Struct("ArrayList".to_string(), vec![elem_ty.clone()]), ValType::I32,
         )))
+    }
+
+    /// 任务包 #4 阶段 3：`list.map(λ)` → 新 `ArrayList<U>`。
+    /// 实现为 `new` + 逐元素 `λ(get(src,i))` + `append`。源/目标各自按表示选择
+    /// 助手：GC `ArrayList<T_ref>` 走 `__gc_arraylist_*`（元素 anyref），线性
+    /// `ArrayList<U>` 走 `__arraylist_new/append/get`（i64 槽）。U 为 GC ref 但该
+    /// `ArrayList<U>` 族未登记时返回 Err（需显式标注结果类型，方可进入 GcTypeMap）。
+    fn lower_arraylist_map(
+        &mut self,
+        object: &Expr,
+        src_elem: &crate::ast::Type,
+        lambda: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        // λ 形参/返回类型：形参优先注解，否则取源元素类型；返回类型由 λ 体推断
+        // （--gc 下 resolve_method_param_ast_tys 已把 λ 形参注入为元素类型）。
+        let (lam_param_ty, lam_ret_ty) = match lambda {
+            Expr::Lambda { params, param_annotated, .. } => {
+                // 只有显式注解的形参类型可用；未注解形参的 Type 只是占位，
+                // 实际取源元素类型（--gc 注入路径已按元素类型合成 λ）。
+                let p = params
+                    .first()
+                    .zip(param_annotated.first())
+                    .and_then(|((_, t), ann)| if *ann { Some(t.clone()) } else { None })
+                    .filter(|t| !matches!(t, Type::Unit | Type::Nothing | Type::TypeParam(_)))
+                    .unwrap_or_else(|| src_elem.clone());
+                let r = self
+                    .infer_lambda_ret_with_param(lambda, &p)
+                    .unwrap_or_else(|| p.clone());
+                (p, r)
+            }
+            _ => (src_elem.clone(), src_elem.clone()),
+        };
+        let lam_param_wasm = match &lam_param_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
+        let lam_ret_wasm = match &lam_ret_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
+        let src_ty = Type::Struct("ArrayList".to_string(), vec![src_elem.clone()]);
+        let out_ty = Type::Struct("ArrayList".to_string(), vec![lam_ret_ty.clone()]);
+        let src_gc = self.gc_al_layout(&src_ty);
+        let out_gc = self.gc_al_layout(&out_ty);
+        if matches!(lam_ret_wasm, ValType::Ref(_)) && out_gc.is_none() {
+            return Err(format!(
+                "ArrayList.map: 结果元素 {:?} 的 GC ArrayList 未登记（请显式标注 `ArrayList<...>` 结果类型）",
+                lam_ret_ty
+            ));
+        }
+
+        let src_val = self.lower_expr(object)?;
+        let lam_val = self.lower_expr(lambda)?;
+        let lam_val = self.insert_cast_if_needed(lam_val, ValType::I32);
+        let lam_l = self.alloc_local_typed("__alm_fn".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__alm_n".into(), ValType::I32);
+        let i_l = self.alloc_local_typed("__alm_i".into(), ValType::I32);
+        let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_l), Type::Int32, ValType::I32);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+        let fn_idx = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+            Type::Int32,
+            ValType::I32,
+        );
+
+        // 源：取长度与逐元素读取表达式。
+        let (src_init, n_init, get_elem) = if let Some(l) = &src_gc {
+            let sv = self.insert_cast_if_needed(src_val, Self::gc_al_list_valty(l));
+            let src_l = self.alloc_local_typed("__alm_src".into(), Self::gc_al_list_valty(l));
+            let src_init = CHIRStmt::Let { local_idx: src_l, value: sv };
+            let n_val = self.gc_al_size_call(self.gc_al_list_expr(src_l, l), l)?;
+            let n_i32 = CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(n_val), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32,
+                ValType::I32,
+            );
+            let n_init = CHIRStmt::Let { local_idx: n_l, value: n_i32 };
+            let mut get = self.gc_al_get_call(self.gc_al_list_expr(src_l, l), l, i_get())?;
+            get = self.insert_cast_if_needed(get, lam_param_wasm);
+            (src_init, n_init, get)
+        } else {
+            let sv = self.insert_cast_if_needed(src_val, ValType::I32);
+            let src_l = self.alloc_local_typed("__alm_src".into(), ValType::I32);
+            let src_init = CHIRStmt::Let { local_idx: src_l, value: sv };
+            let len = CHIRExpr::new(
+                CHIRExprKind::Load {
+                    ptr: Box::new(CHIRExpr::new(CHIRExprKind::Local(src_l), Type::Int32, ValType::I32)),
+                    offset: 0,
+                    align: 2,
+                },
+                Type::Int32,
+                ValType::I32,
+            );
+            let n_init = CHIRStmt::Let { local_idx: n_l, value: len };
+            let get_idx = *self
+                .func_indices
+                .get("__arraylist_get")
+                .ok_or_else(|| "ArrayList.map: 缺少 __arraylist_get".to_string())?;
+            let idx_i64 = CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(i_get()), from_ty: ValType::I32, to_ty: ValType::I64 },
+                Type::Int64,
+                ValType::I64,
+            );
+            let raw = CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: get_idx,
+                    args: vec![
+                        CHIRExpr::new(CHIRExprKind::Local(src_l), Type::Int32, ValType::I32),
+                        idx_i64,
+                    ],
+                },
+                Type::Int64,
+                ValType::I64,
+            );
+            let get = self.insert_cast_if_needed(raw, lam_param_wasm);
+            (src_init, n_init, get)
+        };
+
+        // 目标：new 空表 + append 语句 + 结果表达式。
+        let (out_new, out_l, out_valty) = if let Some(lo) = &out_gc {
+            let out_new = self.gc_al_new(lo)?;
+            let out_l = self.alloc_local_typed("__alm_out".into(), Self::gc_al_list_valty(lo));
+            (out_new, out_l, Self::gc_al_list_valty(lo))
+        } else {
+            let new_idx = *self
+                .func_indices
+                .get("__arraylist_new")
+                .ok_or_else(|| "ArrayList.map: 缺少 __arraylist_new".to_string())?;
+            let out_new = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: new_idx, args: vec![] },
+                Type::Int32,
+                ValType::I32,
+            );
+            let out_l = self.alloc_local_typed("__alm_out".into(), ValType::I32);
+            (out_new, out_l, ValType::I32)
+        };
+        let out_get = || CHIRExpr::new(CHIRExprKind::Local(out_l), out_ty.clone(), out_valty);
+
+        // λ(元素) 调用。
+        let call = CHIRExpr::new(
+            CHIRExprKind::CallIndirect {
+                type_idx: 0,
+                args: vec![lam_get(), get_elem],
+                callee: Box::new(fn_idx),
+            },
+            lam_ret_ty.clone(),
+            lam_ret_wasm,
+        );
+        // append 目标。
+        let append_expr = if let Some(lo) = &out_gc {
+            self.gc_al_append_call(out_get(), lo, call)?
+        } else {
+            let append_idx = *self
+                .func_indices
+                .get("__arraylist_append")
+                .ok_or_else(|| "ArrayList.map: 缺少 __arraylist_append".to_string())?;
+            let val = self.coerce_value_to_any(call, Some(&lam_ret_ty));
+            let slot = if matches!(lam_ret_wasm, ValType::F32 | ValType::F64) {
+                self.float_value_to_i64_slot(val)
+            } else {
+                self.insert_cast_if_needed(val, ValType::I64)
+            };
+            CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: append_idx, args: vec![out_get(), slot] },
+                Type::Unit,
+                ValType::I32,
+            )
+        };
+        let append_stmt = CHIRStmt::Expr(append_expr);
+        let out_expr = out_get();
+
+        let incr = CHIRStmt::Assign {
+            target: CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Add,
+                    left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                },
+                Type::Int32,
+                ValType::I32,
+            ),
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(i_get()),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32)),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let stmts = vec![
+            src_init,
+            CHIRStmt::Let { local_idx: lam_l, value: lam_val },
+            n_init,
+            CHIRStmt::Let { local_idx: out_l, value: out_new },
+            CHIRStmt::Let {
+                local_idx: i_l,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+            },
+            CHIRStmt::While {
+                cond,
+                body: CHIRBlock { stmts: vec![append_stmt, incr], result: None },
+            },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(out_expr)) }),
+            out_ty.clone(),
+            out_valty,
+        ))
     }
 
     /// `ArrayList<T>(collection)` / `HashSet<T>(collection)`：源为原生 Array 时逐元素插入。
