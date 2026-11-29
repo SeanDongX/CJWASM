@@ -2612,7 +2612,7 @@ fn collect_bound_names_expr(expr: &crate::ast::Expr, bound: &mut Vec<String>) {
     }
 }
 
-fn collect_used_vars_expr(expr: &crate::ast::Expr, out: &mut Vec<String>) {
+pub(crate) fn collect_used_vars_expr(expr: &crate::ast::Expr, out: &mut Vec<String>) {
     use crate::ast::Expr;
     match expr {
         Expr::Var(name) => {
@@ -3718,6 +3718,7 @@ fn synthesize_option_user_wrappers(program: &Program) -> Vec<Function> {
             args: vec![],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         let param = |n: &str| Param {
             name: n.to_string(),

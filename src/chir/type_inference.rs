@@ -83,6 +83,11 @@ pub struct TypeInferenceContext {
     /// 都走同一单态化路径。
     pub type_aliases: HashMap<String, Type>,
 
+    /// w90b（x05）：泛型扩展的目标类型名 → 其接收者位置类型实参（`extend<T>
+    /// ArrayList<T>` → `"ArrayList" → [T]`，占位为 `Struct("T", [])`）。用于在
+    /// 调用点把泛型扩展方法返回类型中残留的类型形参按接收者实参代入。
+    pub extend_type_args: HashMap<String, Vec<Type>>,
+
     /// w76b（D4）：接口的泛型类型参数名（`interface I<T>` → ["T"]）。用于按
     /// receiver 的泛型实参代入接口方法声明返回类型（`a: I<Int64>; a.f().value()`
     /// 中 `a.f()` 应推断为 `I<Int64>` 而非保守 Int64）。
@@ -134,6 +139,7 @@ impl TypeInferenceContext {
             enum_variants: HashMap::new(),
             import_aliases: HashMap::new(),
             type_aliases: HashMap::new(),
+            extend_type_args: HashMap::new(),
             type_params_of: HashMap::new(),
             iface_methods: HashMap::new(),
             ctor_param_types: HashMap::new(),
@@ -394,6 +400,12 @@ impl TypeInferenceContext {
 
         // 注册 extend 方法签名
         for ext in &program.extends {
+            // w90b（x05）：记录泛型扩展的接收者类型实参（占位形式），供调用点按
+            // 接收者实际类型实参代入扩展方法返回类型。
+            if !ext.type_args.is_empty() {
+                ctx.extend_type_args
+                    .insert(ext.target_type.clone(), ext.type_args.clone());
+            }
             for method in &ext.methods {
                 let sig = FunctionSignature {
                     name: method.name.clone(),
@@ -1180,6 +1192,49 @@ impl TypeInferenceContext {
         }
     }
 
+    /// w90b（x05）：方法返回类型仍含类型形参（泛型扩展/泛型模板方法）时，按接收者
+    /// 静态类型实参代入。以返回类型 + 方法签名（非 this 形参）中出现的类型形参名，
+    /// 按出现顺序与接收者实参一一对应；仅当个数相符时代入（方法级泛型等个数不符
+    /// 时保守保持原样）。例：`extend<T> ArrayList<T> { func secondOr(): T }`，
+    /// `ArrayList<String>.secondOr()` → String（此前返回未代入 T → println 打印指针）。
+    fn subst_ret_with_receiver(
+        &self,
+        ret: Type,
+        obj_ty: &Type,
+        base: &str,
+        method: &str,
+        arity: usize,
+    ) -> Type {
+        if !ty_has_type_param(&ret) {
+            return ret;
+        }
+        let oargs: &[Type] = match obj_ty {
+            Type::Struct(_, a) if !a.is_empty() => a.as_slice(),
+            _ => return ret,
+        };
+        let mut names: Vec<String> = Vec::new();
+        collect_tp_names_infer(&ret, &mut names);
+        let key = format!("{}.{}", base, method);
+        let key_arity = format!("{}.{}${}", base, method, arity);
+        if let Some(sig) = self
+            .functions
+            .get(&key)
+            .or_else(|| self.functions.get(&key_arity))
+        {
+            for p in sig.params.iter().skip(1) {
+                collect_tp_names_infer(p, &mut names);
+            }
+        }
+        if names.len() != oargs.len() {
+            return ret;
+        }
+        let mut subst: HashMap<String, Type> = HashMap::new();
+        for (n, a) in names.into_iter().zip(oargs.iter().cloned()) {
+            subst.insert(n, a);
+        }
+        crate::monomorph::substitute_type(&ret, &subst)
+    }
+
     /// 推断方法返回类型
     pub(crate) fn infer_method_return(&self, obj_ty: &Type, method: &str, _args: &[Expr]) -> Result<Type, String> {
         // w54c: Option<T> 内建方法（兼容 Type::Option 与 Struct("Option",[T])）
@@ -1519,7 +1574,9 @@ impl TypeInferenceContext {
             for n in &names {
                 if let Some(methods) = self.class_method_returns.get(n) {
                     if let Some(ret_ty) = methods.get(method) {
-                        return Ok(ret_ty.clone());
+                        return Ok(self.subst_ret_with_receiver(
+                            ret_ty.clone(), obj_ty, n, method, _args.len(),
+                        ));
                     }
                 }
             }
@@ -1535,7 +1592,9 @@ impl TypeInferenceContext {
                     format!("{}.{}${}", n, method, _args.len()),
                 ] {
                     if let Some(sig) = self.functions.get(&key) {
-                        return Ok(sig.return_ty.clone());
+                        return Ok(self.subst_ret_with_receiver(
+                            sig.return_ty.clone(), obj_ty, n, method, _args.len(),
+                        ));
                     }
                 }
             }
@@ -2226,6 +2285,7 @@ mod tests {
             args: vec![Expr::Integer(7)],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Option(Box::new(Type::Int64)));
     }
@@ -2246,6 +2306,7 @@ mod tests {
             }],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Option(Box::new(Type::Int64)));
     }
@@ -2483,6 +2544,7 @@ mod tests {
             object: Box::new(Expr::Var("obj".into())),
             method: "getValue".into(),
             args: vec![], type_args: None, named_args: vec![],
+            optional: false,
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Float64);
     }
@@ -2516,6 +2578,7 @@ mod tests {
             args: vec![lambda],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         assert_eq!(
             ctx.infer_expr(&expr).unwrap(),
@@ -2551,6 +2614,7 @@ mod tests {
             args: vec![lambda],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         assert_eq!(
             ctx.infer_expr(&expr).unwrap(),
@@ -2576,6 +2640,7 @@ mod tests {
             args: vec![],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::String);
     }
@@ -2588,6 +2653,7 @@ mod tests {
             object: Box::new(arr),
             method: "size".into(),
             args: vec![], type_args: None, named_args: vec![],
+            optional: false,
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Int64);
     }
@@ -2599,6 +2665,7 @@ mod tests {
             object: Box::new(Expr::Integer(42)),
             method: "toString".into(),
             args: vec![], type_args: None, named_args: vec![],
+            optional: false,
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::String);
     }
@@ -2615,6 +2682,7 @@ mod tests {
             args: vec![Expr::String("X".into())],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         assert_eq!(ctx.infer_expr(&mk("replace")).unwrap(), Type::String);
         assert_eq!(ctx.infer_expr(&mk("trim")).unwrap(), Type::String);
@@ -2637,6 +2705,7 @@ mod tests {
             args,
             type_args: None,
             named_args: named,
+            optional: false,
         };
         assert_eq!(
             ctx.infer_expr(&m("split", vec![Expr::String(",".into())], vec![])).unwrap(),
@@ -2712,6 +2781,7 @@ mod tests {
             args: vec![Expr::String("hello".into()), Expr::Integer(1)],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         assert_eq!(
             ctx.infer_expr(&expr).unwrap(),
@@ -3136,6 +3206,7 @@ is_c: false,
             args: vec![Expr::String("X".into()), Expr::String("-".into())],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         let trim = Expr::MethodCall {
             object: Box::new(Expr::String("  x  ".into())),
@@ -3143,6 +3214,7 @@ is_c: false,
             args: vec![],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         let func = make_function("test", vec![], None, vec![
             Stmt::Let { pattern: Pattern::Binding("r".into()), ty: None, value: replace },
@@ -3271,6 +3343,7 @@ is_c: false,
             args: vec![Expr::String("1".into())],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         assert_eq!(ctx.infer_expr(&mk("Int64")).unwrap(), Type::Int64);
         assert_eq!(ctx.infer_expr(&mk("Float64")).unwrap(), Type::Float64);
@@ -3342,11 +3415,38 @@ is_c: false,
             args: vec![],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         assert_eq!(
             ctx.infer_expr(&call).unwrap(),
             Type::Array(Box::new(Type::Int64))
         );
+    }
+
+    #[test]
+    fn test_w90b_subst_ret_with_receiver() {
+        // w90b（x05）：泛型扩展/模板方法返回类型仍是类型形参时，按接收者实参代入。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.functions.insert(
+            "ArrayList.secondOr".to_string(),
+            FunctionSignature {
+                name: "ArrayList.secondOr".to_string(),
+                params: vec![
+                    Type::Struct("ArrayList".to_string(), vec![Type::TypeParam("T".to_string())]),
+                    Type::TypeParam("T".to_string()),
+                ],
+                return_ty: Type::TypeParam("T".to_string()),
+            },
+        );
+        let obj = Type::Struct("ArrayList".to_string(), vec![Type::String]);
+        let ret = ctx.subst_ret_with_receiver(
+            Type::TypeParam("T".to_string()),
+            &obj,
+            "ArrayList",
+            "secondOr",
+            2,
+        );
+        assert_eq!(ret, Type::String);
     }
 
     #[test]
@@ -3420,6 +3520,7 @@ is_c: false,
                 args: vec![],
                 named_args: vec![],
                 type_args: None,
+                optional: false,
             }),
         };
         let class_names = vec!["T".to_string()];
@@ -3452,5 +3553,40 @@ pub(crate) fn ty_has_type_param(ty: &Type) -> bool {
                 || ret.as_ref().as_ref().map_or(false, ty_has_type_param)
         }
         _ => false,
+    }
+}
+
+/// w90b（x05）：按出现顺序收集类型中的类型参数名（去重）。
+fn collect_tp_names_infer(ty: &Type, out: &mut Vec<String>) {
+    match ty {
+        Type::TypeParam(n) => {
+            if !out.iter().any(|x| x == n) {
+                out.push(n.clone());
+            }
+        }
+        Type::Array(i) | Type::Option(i) | Type::Slice(i) => collect_tp_names_infer(i, out),
+        Type::Map(k, v) | Type::Result(k, v) => {
+            collect_tp_names_infer(k, out);
+            collect_tp_names_infer(v, out);
+        }
+        Type::Tuple(ts) => {
+            for t in ts {
+                collect_tp_names_infer(t, out);
+            }
+        }
+        Type::Struct(_, args) => {
+            for a in args {
+                collect_tp_names_infer(a, out);
+            }
+        }
+        Type::Function { params, ret } => {
+            for p in params {
+                collect_tp_names_infer(p, out);
+            }
+            if let Some(r) = ret.as_ref().as_ref() {
+                collect_tp_names_infer(r, out);
+            }
+        }
+        _ => {}
     }
 }

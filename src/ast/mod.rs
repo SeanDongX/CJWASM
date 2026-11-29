@@ -150,6 +150,11 @@ pub enum Expr {
         named_args: Vec<(String, Expr)>,
         /// 泛型类型参数 (如 obj.method<T, U>(args))
         type_args: Option<Vec<Type>>,
+        /// w90b(D3)：是否为可选链方法调用 `obj?.method(args)`。为 true 时
+        /// sema 要求接收者为 Option 类型（cjc：cannot use optional chaining on
+        /// non-optional value）。运行期语义与普通方法调用一致（Option 以可空
+        /// 指针表示），故 lowering/codegen 忽略此标志。
+        optional: bool,
     },
     /// super 调用：super.method(args) 或 super(args) 调用父类
     SuperCall {

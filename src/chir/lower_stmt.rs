@@ -341,7 +341,7 @@ impl<'a> LoweringContext<'a> {
                 while let Some(crate::ast::Expr::Return(inner)) = expr_opt {
                     expr_opt = inner.as_deref();
                 }
-                let chir_opt = if let Some(expr) = expr_opt {
+                let mut chir_opt = if let Some(expr) = expr_opt {
                     let ret_ast = self.return_ast_ty.clone();
                     let mut val = self.lower_expr_expected(expr, ret_ast.as_ref())?;
                     // w66b：函数返回类型为 Any 时把具体类型返回值装箱为 `[tag][payload]`。
@@ -365,6 +365,22 @@ impl<'a> LoweringContext<'a> {
                 } else {
                     None
                 };
+                // w90b（D1）：`return <expr>` 中若 expr 可能抛出，且进入本语句时已有
+                // 挂起异常（__exc_flag 置位——典型如先于 return 的 `let fn = eval(head)`
+                // 抛出后其赋值被守卫跳过、fn 保持零值），此时不得再求值 expr：陈旧
+                // 操作数可能触发二次异常（对非函数调用 `applyFn(fn, ...)` 抛
+                // “attempt to call a non-function”），覆盖 __exc_val 中的原始异常。
+                // 改为条件求值：`if (__exc_flag == 0) { <expr> } else { 0 }` 作为返回
+                // 值——异常挂起时返回零值，由调用方依据 __exc_flag 继续向外传播原始
+                // 异常。仅对自身可能抛出的返回值加守卫，纯叶子返回值无额外开销。
+                if let Some(val) = chir_opt.take() {
+                    let guarded = if crate::chir::lower_expr::chir_expr_may_raise(&val) {
+                        self.guard_raise_return_value(val)
+                    } else {
+                        val
+                    };
+                    chir_opt = Some(guarded);
+                }
                 // w59b：处于 try-finally 的延迟返回上下文时，return 改为写入
                 // 「返回值 + 返回标志」，由 finally 执行完后再真正返回。这样嵌套块
                 // （if/while 等）内的 return 也会先执行 finally（cjc 语义）。
@@ -2425,6 +2441,27 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
+    /// w90b（D1）：把可能抛出的 `return` 值表达式包装为条件求值
+    /// `if (__exc_flag == 0) { expr } else { 0 }`。进入时若已有挂起异常则直接
+    /// 取零值，避免对陈旧局部求值触发二次异常；否则正常求值。codegen 对无
+    /// else 分支的值型 If 自动补零（`emit_zero`），故无需显式构造零值。
+    fn guard_raise_return_value(&self, val: crate::chir::CHIRExpr) -> crate::chir::CHIRExpr {
+        let ty = val.ty.clone();
+        let wasm_ty = val.wasm_ty;
+        crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::If {
+                cond: Box::new(self.exc_flag_clear_cond()),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: Vec::new(),
+                    result: Some(Box::new(val)),
+                },
+                else_block: None,
+            },
+            ty,
+            wasm_ty,
+        )
+    }
+
     /// w80b：降低循环体并维护 `LoopCtx` 栈。若循环体内确有跨 try-finally 的
     /// break/continue（按需分配了挂起标志局部），则在循环体首显式清零，避免异常
     /// 路径下挂起标志残留到后续迭代。
@@ -3603,6 +3640,41 @@ mod tests {
         let chir = ctx.lower_stmt(&stmt).unwrap();
 
         assert!(matches!(chir, CHIRStmt::Return(Some(_))));
+    }
+
+    #[test]
+    fn test_w90b_return_mayraise_value_guarded() {
+        // 返回值表达式可能抛出（整除）时，须包 __exc_flag 条件求值守卫，避免
+        // 已挂起异常下以陈旧操作数二次抛异常覆盖原消息（D1）。
+        let type_ctx = TypeInferenceContext::new();
+        let func_indices = HashMap::new();
+        let func_params = HashMap::new();
+        let struct_offsets = HashMap::new();
+        let class_offsets = HashMap::new();
+        let class_field_info = HashMap::new();
+        let mut ctx = LoweringContext::new(
+            &type_ctx,
+            &func_indices,
+            &func_params,
+            &struct_offsets,
+            &class_offsets,
+            &class_field_info,
+        );
+        let stmt = Stmt::Return(Some(Expr::Binary {
+            op: crate::ast::BinOp::Div,
+            left: Box::new(Expr::Integer(10)),
+            right: Box::new(Expr::Integer(2)),
+        }));
+        let chir = ctx.lower_stmt(&stmt).unwrap();
+        match chir {
+            CHIRStmt::Return(Some(e)) => {
+                assert!(
+                    matches!(e.kind, crate::chir::CHIRExprKind::If { .. }),
+                    "可能抛出的返回值应被包为条件求值守卫"
+                );
+            }
+            _ => panic!("期望 Return(Some(..))，实际非返回语句"),
+        }
     }
 
     #[test]

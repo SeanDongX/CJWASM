@@ -5083,6 +5083,7 @@ impl CodeGen {
                     args: vec![left.as_ref().clone()],
                     named_args: vec![],
                     type_args: None,
+                    optional: false,
                 };
                 self.compile_expr(&contains_call, locals, func, loop_ctx);
                 // contains 返回值可能是 i64（HashSet/HashMap）或 i32（String），需统一到 i32 后取反
@@ -8397,12 +8398,13 @@ impl CodeGen {
                         args: all_args,
                         named_args: vec![],
                     },
-                    Expr::MethodCall { object, method, .. } => Expr::MethodCall {
+                    Expr::MethodCall { object, method, optional, .. } => Expr::MethodCall {
                         object: object.clone(),
                         method: method.clone(),
                         args: all_args,
                         named_args: vec![],
                         type_args: None,
+                        optional: *optional,
                     },
                     _ => Expr::Call {
                         name: "__trailing_closure_target".to_string(),
