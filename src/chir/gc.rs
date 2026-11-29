@@ -383,6 +383,24 @@ fn collect_arraylist_targs(
     }
 }
 
+/// 任务包 #4 阶段 3：`list.map` 的 λ 结果元素类型（语法近似）。
+/// 仅识别会落入 GC ref 表示、且 lowering 端无法从注解得到的常见形态：
+/// λ 声明返回类型、或 λ 体为字符串字面量/插值（→ String）。其余返回 None，
+/// 由 lowering 端 `gc_al_layout` 判定（未登记 ref 结果会明确报错）。
+fn map_lambda_syntactic_ret(e: &crate::ast::Expr) -> Option<Type> {
+    use crate::ast::Expr;
+    if let Expr::Lambda { return_type, body, .. } = e {
+        if let Some(rt) = return_type {
+            return Some(rt.clone());
+        }
+        return match body.as_ref() {
+            Expr::String(_) | Expr::Interpolate(_) => Some(Type::String),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// 任务包 #4：从表达式（含显式类型实参的 ArrayList 构造/字段/闭包）收集元素类型。
 fn collect_arraylist_expr(e: &crate::ast::Expr, out: &mut Vec<Type>, seen: &mut HashSet<String>) {
     use crate::ast::Expr;
@@ -397,9 +415,20 @@ fn collect_arraylist_expr(e: &crate::ast::Expr, out: &mut Vec<Type>, seen: &mut 
                 collect_arraylist_expr(a, out, seen);
             }
         }
-        Expr::MethodCall { object, args, named_args, type_args, .. } => {
+        Expr::MethodCall { object, method, args, named_args, type_args } => {
             collect_arraylist_targs(type_args, out, seen);
             collect_arraylist_expr(object, out, seen);
+            // 任务包 #4 阶段 3：`list.map(λ)` 的结果 `ArrayList<U>` 由 lowering 推断，
+            // 不出现在任何类型注解中；此处按 λ 体的**语法返回类型**补登记 GC
+            // 元素族（目前仅 String——λ 体为字符串字面量/插值）。标量结果走线性，
+            // 无需登记；类结果族通常已由源容器/其它注解登记。
+            if method == "map" && args.len() == 1 {
+                if let Some(u) = map_lambda_syntactic_ret(&args[0]) {
+                    if seen.insert(type_mangle_suffix(&u)) {
+                        out.push(u);
+                    }
+                }
+            }
             for a in args {
                 collect_arraylist_expr(a, out, seen);
             }
@@ -1272,6 +1301,34 @@ impl GcTypeMap {
             }
             cur
         }
+        // 任务包 #4 阶段 3：泛型单态化实例（名含 `$`）的字段「前置」可 GC 判定。
+        // 仅排除仍残留类型参数的字段；真正是否可迁移由下方定点 `field_ok` 决定。
+        // 这样 `Box$Any`（Any 字段 → `$AnyBox` ref）可进入候选，而模板 `Box`
+        // 因 `cd.type_params` 非空仍被排除。
+        fn mono_field_pre_ok(ty: &Type) -> bool {
+            match ty {
+                Type::TypeParam(_) => false,
+                Type::Array(t) | Type::VArray(t, _) | Type::Slice(t) | Type::Option(t) => {
+                    mono_field_pre_ok(t)
+                }
+                Type::Struct(_, args) => args.iter().all(mono_field_pre_ok),
+                Type::Result(a, b) | Type::Map(a, b) => mono_field_pre_ok(a) && mono_field_pre_ok(b),
+                Type::Tuple(ts) => ts.iter().all(mono_field_pre_ok),
+                _ => true,
+            }
+        }
+        // 任务包 #4 阶段 3：字段类型是否在任意深度提及 `Any`。
+        fn ty_mentions_any(ty: &Type) -> bool {
+            match ty {
+                Type::Struct(n, a) => (n == "Any" && a.is_empty()) || a.iter().any(ty_mentions_any),
+                Type::Array(t) | Type::VArray(t, _) | Type::Slice(t) | Type::Option(t) => {
+                    ty_mentions_any(t)
+                }
+                Type::Result(a, b) | Type::Map(a, b) => ty_mentions_any(a) || ty_mentions_any(b),
+                Type::Tuple(ts) => ts.iter().any(ty_mentions_any),
+                _ => false,
+            }
+        }
         // 每棵树的基础资格：全部成员非泛型、非接口实现、未出现在线性容器中。
         let mut group_ok: HashMap<String, bool> = HashMap::new();
         for cd in classes {
@@ -1282,10 +1339,16 @@ impl GcTypeMap {
             // 保留线性表示 —— 安全网 exclude 的一种前置强制形式。
             let ok = cd.implements.is_empty()
                 && cd.type_params.is_empty()
-                // G8c：泛型单态化产物（如 `Box$Int64`/`Stack$Int64`）不迁移——
-                // 其字段/方法布局常与泛型特化路径耦合，迁移后产生非法 wasm
-                // （generic_advanced 的 i64.extend_i32_s 类型错）。保持线性更安全。
-                && !cd.name.contains('$')
+                // G8c：泛型单态化产物（如 `Box$Int64`/`Stack$Int64`）默认不迁移——
+                // 其字段/方法布局常与泛型特化路径耦合，迁移后可能产生非法 wasm
+                // （generic_advanced 的 i64.extend_i32_s 类型错）。任务包 #4 阶段 3：
+                // **仅**放行字段全 GC 可表示且含 `Any` 字段的实例（如 `Box$Any`，
+                // Any → `$AnyBox` ref），使裸 Any 不再误触发整程序 disable_any_box。
+                // 纯值字段实例（Box$Int64 等）仍保持线性（避免上述 wasm 类型错）。
+                && (!cd.name.contains('$')
+                    || (allow_any_box
+                        && cd.fields.iter().all(|f| mono_field_pre_ok(&f.ty))
+                        && cd.fields.iter().any(|f| ty_mentions_any(&f.ty))))
                 && !unsafe_names.contains(&cd.name)
                 && root != "Exception";
             let entry = group_ok.entry(root).or_insert(true);
