@@ -4499,6 +4499,18 @@ impl<'a> LoweringContext<'a> {
                                     crate::ast::Type::Bool,
                                     ValType::I32,
                                 )
+                            } else if let Some(eq) = self.try_lower_value_eq(&expected, &actual) {
+                                // w90a（g10/g14）：Array/Tuple/Option/Range 按值比较
+                                //（此前一律 i64 强转比较堆指针 → 等价容器恒判为不等 →
+                                // checked 下误 trap 于首条容器断言）。
+                                CHIRExpr::new(
+                                    CHIRExprKind::Unary {
+                                        op: crate::ast::UnaryOp::Not,
+                                        expr: Box::new(eq),
+                                    },
+                                    crate::ast::Type::Bool,
+                                    ValType::I32,
+                                )
                             } else {
                                 let a = self.insert_cast_if_needed(expected.clone(), ValType::I64);
                                 let b = self.insert_cast_if_needed(actual.clone(), ValType::I64);
@@ -15651,6 +15663,15 @@ impl<'a> LoweringContext<'a> {
             (a @ Type::Array(_), Type::Array(_)) => a.clone(),
             (a @ Type::Tuple(_), Type::Tuple(_)) => a.clone(),
             (a @ Type::Option(_), Type::Option(_)) => a.clone(),
+            // w90a（g10/g14）：Range 按四字段（start/end/step/inclusive）值比较。
+            // 此前 Range 落到通用指针比较（`1..100:2` 与等价 Range 值地址不同 →
+            // 恒不等），使 `Assert.equals(rangeA, rangeB)` 在 checked 下误 trap。
+            (Type::Range, Type::Range) => Type::Range,
+            (Type::Range, Type::Struct(n, _)) if n == "Range" => Type::Range,
+            (Type::Struct(n, _), Type::Range) if n == "Range" => Type::Range,
+            (a @ Type::Struct(n, _), Type::Struct(m, _)) if n == "Range" && m == "Range" => {
+                a.clone()
+            }
             (a @ Type::Struct(n, _), _) if n == "Option" => {
                 if Self::option_payload_type(&right.ty).is_some() {
                     a.clone()
@@ -15670,6 +15691,7 @@ impl<'a> LoweringContext<'a> {
         match ty {
             Type::Array(elem) => self.lower_array_eq(a, b, elem),
             Type::Tuple(types) => self.lower_tuple_eq(a, b, types),
+            Type::Range => self.lower_range_eq(a, b),
             Type::Option(_) => {
                 let inner = Self::option_payload_type(ty)?;
                 self.lower_option_eq(a, b, &inner)
@@ -15678,6 +15700,7 @@ impl<'a> LoweringContext<'a> {
                 let inner = Self::option_payload_type(ty)?;
                 self.lower_option_eq(a, b, &inner)
             }
+            Type::Struct(n, _) if n == "Range" => self.lower_range_eq(a, b),
             Type::String => {
                 let idx = self.func_indices.get("__checked_str_eq").copied()?;
                 Some(CHIRExpr::new(
@@ -15718,6 +15741,44 @@ impl<'a> LoweringContext<'a> {
                 ))
             }
         }
+    }
+
+    /// w90a（g10/g14）：Range 值相等（start/end/step/inclusive 四个 i64 字段
+    /// 逐项相等）。Range 值为指向 [start@0][end@8][step@16][inclusive@24] 的
+    /// 指针；此前 ==/!= 落到指针比较，等价 Range 因地址不同恒不等。
+    fn lower_range_eq(&mut self, a: CHIRExpr, b: CHIRExpr) -> Option<CHIRExpr> {
+        use crate::ast::Type;
+        let pa = self.insert_cast_if_needed(a, ValType::I32);
+        let pb = self.insert_cast_if_needed(b, ValType::I32);
+        let field = |ptr: &CHIRExpr, off: u32| -> CHIRExpr {
+            CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(ptr.clone()), offset: off, align: 3 },
+                Type::Int64, ValType::I64,
+            )
+        };
+        let mut acc: Option<CHIRExpr> = None;
+        for off in [0u32, 8, 16, 24] {
+            let eq = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(field(&pa, off)),
+                    right: Box::new(field(&pb, off)),
+                },
+                Type::Bool, ValType::I32,
+            );
+            acc = Some(match acc {
+                None => eq,
+                Some(prev) => CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::LogicalAnd,
+                        left: Box::new(prev),
+                        right: Box::new(eq),
+                    },
+                    Type::Bool, ValType::I32,
+                ),
+            });
+        }
+        acc
     }
 
     /// w60b：Array 逐元素相等（长度不同即不等，NaN 元素按 IEEE 不等）。
