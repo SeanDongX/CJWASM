@@ -770,11 +770,40 @@ impl CHIRCodeGen {
     }
 
 
-    fn collect_call_indirect_types(&self, block: &CHIRBlock, types: &mut wasm_encoder::TypeSection) {
-        for stmt in &block.stmts {
+    /// w89b：赋值目标（左值）对象/下标表达式中的 CallIndirect 预注册。
+    fn collect_call_indirect_types_lvalue(
+        &self,
+        target: &crate::chir::CHIRLValue,
+        types: &mut wasm_encoder::TypeSection,
+    ) {
+        use crate::chir::CHIRLValue;
+        match target {
+            CHIRLValue::Field { object, .. } => {
+                self.collect_call_indirect_types_expr(object, types)
+            }
+            CHIRLValue::Index { array, index } => {
+                self.collect_call_indirect_types_expr(array, types);
+                self.collect_call_indirect_types_expr(index, types);
+            }
+            CHIRLValue::Slice { array, start, end } => {
+                self.collect_call_indirect_types_expr(array, types);
+                self.collect_call_indirect_types_expr(start, types);
+                self.collect_call_indirect_types_expr(end, types);
+            }
+            CHIRLValue::Local(_) | CHIRLValue::Global(_) => {}
+        }
+    }
+
+    fn collect_call_indirect_types(&self, block: &CHIRBlock, types: &mut wasm_encoder::TypeSection) {        for stmt in &block.stmts {
             match stmt {
                 CHIRStmt::Let { value, .. } => self.collect_call_indirect_types_expr(value, types),
-                CHIRStmt::Assign { value, .. } => self.collect_call_indirect_types_expr(value, types),
+                CHIRStmt::Assign { target, value } => {
+                    self.collect_call_indirect_types_expr(value, types);
+                    // w89b：赋值目标里的对象表达式（如 `f?(7).x = v` 的调用、
+                    // `g()[i] %= v` 的调用）同样可能含 CallIndirect，须预注册签名，
+                    // 否则发射期回退到 type 0（fd_write）造成签名失配。
+                    self.collect_call_indirect_types_lvalue(target, types);
+                }
                 CHIRStmt::Expr(e) => self.collect_call_indirect_types_expr(e, types),
                 CHIRStmt::Return(Some(e)) => self.collect_call_indirect_types_expr(e, types),
                 // w60b：循环体中的 CallIndirect 也需预注册签名（sort(by:) 的

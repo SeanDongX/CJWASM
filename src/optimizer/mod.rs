@@ -5,6 +5,13 @@ use std::ops::{Add, Div, Mul, Rem, Shl, Shr, Sub};
 
 /// 对程序做一次常量折叠（及后续可扩展的优化）。
 pub fn optimize_program(program: &mut crate::ast::Program) {
+    // w89b：无类型标注的字段/static 字段（`var x = 0` / `static let PI = 3.14`）
+    // 解析期只登记占位 `TypeParam("_")`，此前布局/读写按 I32 处理：整数字段被
+    // 截断、Float64 字段只存/读 4 字节（精度丢失）、以字段为末尾表达式的
+    // 有返回标注方法产出 i32 与签名 i64 失配（非法 wasm）。这里在优化阶段
+    // 按默认值表达式推断字段类型，供后续布局（class_field_info）与类型推断
+    // （TypeInferenceContext）统一使用。
+    infer_untyped_field_types(program);
     for func in &mut program.functions {
         optimize_function(func);
     }
@@ -21,6 +28,117 @@ pub fn optimize_program(program: &mut crate::ast::Program) {
             for stmt in deinit {
                 fold_stmt(stmt);
             }
+        }
+    }
+}
+
+/// 字段类型占位符判定（`TypeParam("_")` 为 `name = expr` 无类型标注的字段）。
+fn is_untyped_field_placeholder(ty: &crate::ast::Type) -> bool {
+    matches!(ty, crate::ast::Type::TypeParam(n) if n == "_")
+}
+
+/// w89b：按字段默认值推断无类型标注的实例/static 字段类型。
+///
+/// 多轮迭代使 `var b = a + 1`（a 在别处声明）这类引用其它字段的默认值也
+/// 能取到类型；无法推断（调用无返回签名函数等）的字段保持占位，行为不变。
+fn infer_untyped_field_types(program: &mut crate::ast::Program) {
+    use std::collections::HashMap;
+    let mut known: HashMap<String, crate::ast::Type> = HashMap::new();
+    for c in &program.classes {
+        for f in &c.fields {
+            if !is_untyped_field_placeholder(&f.ty) {
+                known.insert(f.name.clone(), f.ty.clone());
+            }
+        }
+    }
+    for s in &program.structs {
+        for f in &s.fields {
+            if !is_untyped_field_placeholder(&f.ty) {
+                known.insert(f.name.clone(), f.ty.clone());
+            }
+        }
+    }
+    // w89b：顶层函数名作**值引用**（`var fq = Some(foo)`）时的函数类型。注意不能
+    // 塞进 `known`——sema::infer_expr 对 `Call{name}` 会直接返回 `known[name]`，
+    // 把函数类型当作调用结果（曾使 getBit 重载推断出 Function 返回类型）。
+    let mut fn_types: HashMap<String, crate::ast::Type> = HashMap::new();
+    for f in &program.functions {
+        let params = f.params.iter().map(|p| p.ty.clone()).collect();
+        fn_types.insert(
+            f.name.clone(),
+            crate::ast::Type::Function {
+                params,
+                ret: Box::new(f.return_type.clone()),
+            },
+        );
+    }
+    // 字段默认值推断：先识别函数值引用/Some(函数) 形态，其余交给 sema::infer_expr。
+    fn infer_default(
+        e: &crate::ast::Expr,
+        known: &HashMap<String, crate::ast::Type>,
+        fn_types: &HashMap<String, crate::ast::Type>,
+    ) -> Option<crate::ast::Type> {
+        match e {
+            crate::ast::Expr::Var(n) => fn_types
+                .get(n)
+                .cloned()
+                .or_else(|| known.get(n).cloned()),
+            crate::ast::Expr::Some(inner) => {
+                infer_default(inner, known, fn_types)
+                    .map(|t| crate::ast::Type::Option(Box::new(t)))
+            }
+            _ => crate::sema::infer_expr(e, known),
+        }
+    }
+    for _ in 0..4 {
+        let mut changed = false;
+        // 先补齐无标注顶层函数的推断返回类型（供函数值类型 `Option<函数>` 使用）。
+        for f in &program.functions {
+            if f.return_type.is_some() {
+                continue;
+            }
+            if let Some(ret) = crate::sema::infer_return_from_body(&f.body, &known) {
+                if matches!(ret, crate::ast::Type::Unit | crate::ast::Type::Nothing) {
+                    continue;
+                }
+                let params = f.params.iter().map(|p| p.ty.clone()).collect();
+                fn_types.insert(
+                    f.name.clone(),
+                    crate::ast::Type::Function {
+                        params,
+                        ret: Box::new(Some(ret)),
+                    },
+                );
+                changed = true;
+            }
+        }
+        let mut try_infer = |fields: &mut Vec<crate::ast::FieldDef>,
+                             known: &mut HashMap<String, crate::ast::Type>,
+                             changed: &mut bool| {
+            for f in fields.iter_mut() {
+                if !is_untyped_field_placeholder(&f.ty) {
+                    continue;
+                }
+                let Some(default) = &f.default else { continue };
+                if let Some(t) = infer_default(default, known, &fn_types) {
+                    if !is_untyped_field_placeholder(&t)
+                        && !matches!(t, crate::ast::Type::Unit | crate::ast::Type::Nothing)
+                    {
+                        f.ty = t.clone();
+                        known.insert(f.name.clone(), t);
+                        *changed = true;
+                    }
+                }
+            }
+        };
+        for c in &mut program.classes {
+            try_infer(&mut c.fields, &mut known, &mut changed);
+        }
+        for s in &mut program.structs {
+            try_infer(&mut s.fields, &mut known, &mut changed);
+        }
+        if !changed {
+            break;
         }
     }
 }

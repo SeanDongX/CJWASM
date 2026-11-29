@@ -231,6 +231,14 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                 }
+                // w89b：可选调用结果字段赋值 `f?(args).field = v` /
+                // `obj.optFn?().field = v`：callee 为 `Option<函数>`，None 时
+                // cjc 语义为整条赋值不执行（不求值 RHS）。此前 callee 降低为
+                // Nop（或裸指针），生成非法/越界写。降级为：
+                //   let tmp = f; if (tmp != 0) { <invoke tmp>(args).field = v }
+                if let Some(stmt) = self.try_lower_optional_call_field_assign(target, value)? {
+                    return Ok(stmt);
+                }
                 // w54a: ArrayList / HashMap 下标写 → 运行时 set/put
                 if let Some(stmt) = self.try_lower_collection_index_assign(target, value)? {
                     return Ok(stmt);
@@ -1436,6 +1444,136 @@ impl<'a> LoweringContext<'a> {
             }
         }
         Ok(stmts)
+    }
+
+    /// w89b：可选调用结果字段赋值 `f?(args).field = v` / `obj.optFn?().field = v`。
+    ///
+    /// callee 静态类型为 `Option<函数类型>`（None 以空指针表示）。cjc 语义：None
+    /// 时整条赋值不执行（不求值 RHS）。此前 callee 的 `?` 降低为 Nop，生成非法
+    /// wasm（空指针 + 类型失配）。这里降级为：
+    ///   let tmp = <optional fn value>; if (tmp != 0) { <call>.field = v }
+    /// 调用本身复用 Invoke 降低（callee 的 `Expr::Try` 已按穿透处理）。
+    fn try_lower_optional_call_field_assign(
+        &mut self,
+        target: &AssignTarget,
+        value: &crate::ast::Expr,
+    ) -> Result<Option<CHIRStmt>, String> {
+        use crate::ast::Expr;
+        let (object, field) = match target {
+            AssignTarget::ExprField { object, field } => ((**object).clone(), field.clone()),
+            _ => return Ok(None),
+        };
+        let (inner, cargs) = match &object {
+            Expr::Invoke { callee, args, .. } => match callee.as_ref() {
+                Expr::Try(inner) => ((**inner).clone(), args.clone()),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let callee_ty = match self.expr_static_ast_ty(&inner) {
+            Some(crate::ast::Type::Option(t)) => *t,
+            _ => return Ok(None),
+        };
+        // callee 形状二选一：函数值（闭包指针）或定义了 `operator func()()` 的
+        // 类实例（`oc?()` → op_call）。
+        let fn_ret = match &callee_ty {
+            crate::ast::Type::Function { ret, .. } => ret
+                .as_ref()
+                .as_ref()
+                .cloned()
+                .unwrap_or(crate::ast::Type::Int32),
+            crate::ast::Type::Struct(cls, _) => {
+                let Some((_, key)) =
+                    self.resolve_class_method(cls, "op_call", 1 + cargs.len())
+                else {
+                    return Ok(None);
+                };
+                match self
+                    .func_return_types
+                    .get(&key)
+                    .cloned()
+                    .or_else(|| self.type_ctx.functions.get(&key).map(|s| s.return_ty.clone()))
+                {
+                    Some(t) => t,
+                    None => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+        // 仅处理结果类型为类/结构体、且字段可定位的情形。
+        if !matches!(&fn_ret, crate::ast::Type::Struct(_, _)) {
+            return Ok(None);
+        }
+        let offset = self.get_field_offset(&fn_ret, &field)?;
+        let field_ty = self
+            .type_ctx
+            .infer_field_type(&fn_ret, &field)
+            .ok()
+            .unwrap_or(crate::ast::Type::Int64);
+        let field_wasm = match &field_ty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+            t => t.to_wasm(),
+        };
+
+        // 函数值（可空缺）指针。
+        let fp = self.lower_expr(&inner)?;
+        let fp = self.insert_cast_if_needed(fp, wasm_encoder::ValType::I32);
+        let tmp = self.alloc_local_typed("__opt_call_fn".into(), wasm_encoder::ValType::I32);
+        let tmp_get = || {
+            crate::chir::CHIRExpr::new(
+                crate::chir::CHIRExprKind::Local(tmp),
+                crate::ast::Type::Int32,
+                wasm_encoder::ValType::I32,
+            )
+        };
+        let cond = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Binary {
+                op: crate::ast::BinOp::NotEq,
+                left: Box::new(tmp_get()),
+                right: Box::new(crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Integer(0),
+                    crate::ast::Type::Int32,
+                    wasm_encoder::ValType::I32,
+                )),
+            },
+            crate::ast::Type::Bool,
+            wasm_encoder::ValType::I32,
+        );
+        // 调用（Invoke 降低里的 callee 为 Try(inner)，按穿透取 tmp 值）。
+        let call = self.lower_expr(&object)?;
+        let recv = self.insert_cast_if_needed(call, wasm_encoder::ValType::I32);
+        let val = self.lower_expr(value)?;
+        let val = self.insert_cast_if_needed(val, field_wasm);
+        let assign = CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Field {
+                object: Box::new(recv),
+                offset,
+            },
+            value: val,
+        };
+        let if_expr = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![assign],
+                    result: None,
+                },
+                else_block: None,
+            },
+            crate::ast::Type::Unit,
+            wasm_encoder::ValType::I32,
+        );
+        Ok(Some(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: tmp, value: fp },
+                    CHIRStmt::Expr(if_expr),
+                ],
+                result: None,
+            }),
+            crate::ast::Type::Unit,
+            wasm_encoder::ValType::I32,
+        ))))
     }
 
     /// w54a: ArrayList[i] = v → __arraylist_set；HashMap[k] = v → __hashmap_put。

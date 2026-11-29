@@ -904,6 +904,15 @@ impl<'a> LoweringContext<'a> {
     /// w65c：构造一个静态类型为 `Option<inner>` 的 None 值（`[tag=0]`）。
     /// 供 `None` 字面量与 `Option<T>.None` 静态访问共用。
     fn lower_option_none(&mut self, inner: crate::ast::Type) -> CHIRExpr {
+        // w89b：`Option<函数类型>` 的可空指针表示：None = 0（与 Some(f) = f 指针
+        // 成对），使 `f?()` 的空指针守卫成立（此前 None 装箱为 [tag=0] 非空指针）。
+        if matches!(inner, crate::ast::Type::Function { .. }) {
+            return CHIRExpr::new(
+                CHIRExprKind::Integer(0),
+                crate::ast::Type::Option(Box::new(inner)),
+                ValType::I32,
+            );
+        }
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let tmp = self.alloc_local_typed("__opt_tmp".into(), ValType::I32);
         let tmp_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
@@ -1689,7 +1698,49 @@ impl<'a> LoweringContext<'a> {
     /// 本函数对 Var/Field/Index 链递归使用 `local_ast_types`，其余退回类型推断。
     pub(crate) fn expr_static_ast_ty(&self, e: &Expr) -> Option<Type> {
         match e {
-            Expr::Var(n) => self.var_ast_type(n),
+            Expr::Var(n) => {
+                // w89b：`super` 的静态类型为父类（`super[i]` / `super.f` 需按父类
+                // 的 op_index 布局与字段派发，而非当作原生数组基址）。
+                if n == "super" {
+                    if let Some((cls, _)) = &self.current_class {
+                        return self.class_extends.get(cls).cloned()
+                            .map(|p| Type::Struct(p, vec![]));
+                    }
+                }
+                self.var_ast_type(n)
+            }
+            Expr::MethodCall { object, method, args, .. } => {
+                let recv = self.expr_static_ast_ty(object)?;
+                if let Type::Struct(cls, _) = &recv {
+                    let dispatch_cls = self.dispatch_class_name(&recv, cls);
+                    if let Some((_, key)) =
+                        self.resolve_class_method(&dispatch_cls, method, 1 + args.len())
+                    {
+                        if let Some(t) = self.func_return_types.get(&key).cloned() {
+                            return Some(t);
+                        }
+                    }
+                }
+                self.type_ctx.infer_method_return(&recv, method, args).ok()
+            }
+            Expr::Call { name, .. } => self
+                .func_return_types
+                .get(name)
+                .cloned()
+                .or_else(|| self.type_ctx.infer_expr(e).ok()),
+            // w89b：可选调用 `f?(args)`（parser 产出 Invoke{callee: Try(..)}）与
+            // 函数值调用：结果静态类型取闭包/函数的返回类型。
+            Expr::Invoke { callee, .. } => {
+                let callee_ty = self.expr_static_ast_ty(callee)?;
+                match callee_ty {
+                    Type::Function { ret, .. } => ret.as_ref().as_ref().cloned(),
+                    _ => None,
+                }
+            }
+            Expr::Try(inner) => match self.expr_static_ast_ty(inner) {
+                Some(Type::Option(t)) => Some(*t),
+                other => other,
+            },
             Expr::Field { object, field } => {
                 let base = self.expr_static_ast_ty(object)?;
                 self.field_value_type(&base, field)
@@ -2548,6 +2599,18 @@ impl<'a> LoweringContext<'a> {
                             CHIRExprKind::Integer(v),
                             ty.clone(),
                             wasm_ty,
+                        ));
+                    }
+                }
+                // w89b：裸 `super` 作表达式（`super[i]` / `super[i] = v`）——super
+                // 与 this 指向同一对象（字段布局已扁平化），静态类型为父类。
+                if name == "super" {
+                    if let Some((cls, this_idx)) = self.current_class.clone() {
+                        let parent = self.class_extends.get(&cls).cloned().unwrap_or(cls);
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Local(this_idx),
+                            crate::ast::Type::Struct(parent, vec![]),
+                            ValType::I32,
                         ));
                     }
                 }
@@ -3802,47 +3865,49 @@ impl<'a> LoweringContext<'a> {
                 // 类型实参并生成 `show$Dog`，但调用点（无显式 type_args）名字仍是
                 // `show`，而原泛型定义已被移除 —— 此前落到「未知函数」返回 Nop，
                 // 表现为空串/0。这里按实参静态类型在已注册的特化函数中唯一匹配。
-                if let Some((key, sig)) = self.resolve_specialized_call(name, args) {
-                    if let Some(&func_idx) = self.func_indices.get(key.as_str()) {
-                        let param_ast_tys: Vec<Type> = sig.params.clone();
-                        let param_tys: Vec<ValType> = param_ast_tys.iter().map(|p| match p {
-                            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            t => t.to_wasm(),
-                        }).collect();
-                        let mut args_chir: Vec<CHIRExpr> = Vec::new();
-                        for (i, a) in args.iter().enumerate() {
-                            let mut ac = self.lower_expr_expected(a, param_ast_tys.get(i))?;
-                            if let Some(&tw) = param_tys.get(i) {
-                                ac = self.insert_cast_if_needed(ac, tw);
-                            }
-                            if let Some(pt) = param_ast_tys.get(i) {
-                                if let crate::ast::Type::Struct(sname, _) = pt {
-                                    if self.is_value_struct(sname)
-                                        && matches!(&ac.ty, crate::ast::Type::Struct(n, _) if n == sname)
-                                    {
-                                        ac = self.copy_struct_value_typed(ac, pt)?;
+                if !name.contains('$') {
+                    if let Some((key, sig)) = self.resolve_specialized_call(name, args) {
+                        if let Some(&func_idx) = self.func_indices.get(key.as_str()) {
+                            let param_ast_tys: Vec<Type> = sig.params.clone();
+                            let param_tys: Vec<ValType> = param_ast_tys.iter().map(|p| match p {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                t => t.to_wasm(),
+                            }).collect();
+                            let mut args_chir: Vec<CHIRExpr> = Vec::new();
+                            for (i, a) in args.iter().enumerate() {
+                                let mut ac = self.lower_expr_expected(a, param_ast_tys.get(i))?;
+                                if let Some(&tw) = param_tys.get(i) {
+                                    ac = self.insert_cast_if_needed(ac, tw);
+                                }
+                                if let Some(pt) = param_ast_tys.get(i) {
+                                    if let crate::ast::Type::Struct(sname, _) = pt {
+                                        if self.is_value_struct(sname)
+                                            && matches!(&ac.ty, crate::ast::Type::Struct(n, _) if n == sname)
+                                        {
+                                            ac = self.copy_struct_value_typed(ac, pt)?;
+                                        }
                                     }
                                 }
+                                args_chir.push(ac);
                             }
-                            args_chir.push(ac);
-                        }
-                        for (_, v) in named_args.iter() {
-                            let idx = args_chir.len();
-                            let mut ac = self.lower_expr_expected(v, param_ast_tys.get(idx))?;
-                            if let Some(&tw) = param_tys.get(idx) {
-                                ac = self.insert_cast_if_needed(ac, tw);
+                            for (_, v) in named_args.iter() {
+                                let idx = args_chir.len();
+                                let mut ac = self.lower_expr_expected(v, param_ast_tys.get(idx))?;
+                                if let Some(&tw) = param_tys.get(idx) {
+                                    ac = self.insert_cast_if_needed(ac, tw);
+                                }
+                                args_chir.push(ac);
                             }
-                            args_chir.push(ac);
+                            let ret_ty = sig.return_ty.clone();
+                            let ret_wasm = match &ret_ty {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                t => t.to_wasm(),
+                            };
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx, args: args_chir },
+                                ret_ty, ret_wasm,
+                            ));
                         }
-                        let ret_ty = sig.return_ty.clone();
-                        let ret_wasm = match &ret_ty {
-                            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            t => t.to_wasm(),
-                        };
-                        return Ok(CHIRExpr::new(
-                            CHIRExprKind::Call { func_idx, args: args_chir },
-                            ret_ty, ret_wasm,
-                        ));
                     }
                 }
 
@@ -4333,6 +4398,25 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
 
+                // w89b：直接调用的静态返回类型以 func_return_types 为准。此前
+                // 只用外层 ty（type_ctx.infer_expr），对单态化名（`f$String`）等
+                // 推断为 Unit，把返回指针的调用当语句丢弃（调用结果残留栈）。
+                if matches!(ty, crate::ast::Type::Unit | crate::ast::Type::Nothing)
+                    && name.contains('$')
+                {
+                    for k in [
+                        format!("{}${}", name, args.len()),
+                        name.to_string(),
+                    ] {
+                        if let Some(rt) = self.func_return_types.get(&k).cloned() {
+                            if !matches!(rt, crate::ast::Type::Unit | crate::ast::Type::Nothing) {
+                                wasm_ty = rt.to_wasm();
+                                ty = rt;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if has_raising_arg {
                     // w81c(D19)：先求值各实参到临时局部（保留抛异常），再仅当无挂起
                     // 异常时执行调用，否则返回该类型零值（调用不发生）。
@@ -4395,8 +4479,8 @@ impl<'a> LoweringContext<'a> {
                                     CHIRExprKind::Call {
                                         func_idx: eq_idx,
                                         args: vec![
-                                            self.insert_cast_if_needed(expected, ValType::I32),
-                                            self.insert_cast_if_needed(actual, ValType::I32),
+                                            self.insert_cast_if_needed(expected.clone(), ValType::I32),
+                                            self.insert_cast_if_needed(actual.clone(), ValType::I32),
                                         ],
                                     },
                                     crate::ast::Type::Bool,
@@ -4416,8 +4500,8 @@ impl<'a> LoweringContext<'a> {
                                     ValType::I32,
                                 )
                             } else {
-                                let a = self.insert_cast_if_needed(expected, ValType::I64);
-                                let b = self.insert_cast_if_needed(actual, ValType::I64);
+                                let a = self.insert_cast_if_needed(expected.clone(), ValType::I64);
+                                let b = self.insert_cast_if_needed(actual.clone(), ValType::I64);
                                 CHIRExpr::new(
                                     CHIRExprKind::Binary {
                                         op: crate::ast::BinOp::NotEq,
@@ -7012,6 +7096,17 @@ impl<'a> LoweringContext<'a> {
                 let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
                 let inner_chir = self.lower_expr(inner)?;
                 let inner_ty = inner_chir.ty.clone();
+                // w89b：`Option<函数类型>` 统一用「可空闭包指针」表示（None = 0，
+                // Some(f) = f 的闭包指针），与局部 `?(..)->T = f` 的存储一致。
+                // 此前 Some 一律装箱 [tag][payload]，使 `fq?()` 把 tag 当表槽调用
+                //（indirect call type mismatch）。函数值本身已是指针，无需再装箱。
+                if matches!(inner_ty, crate::ast::Type::Function { .. }) {
+                    return Ok(CHIRExpr::new(
+                        inner_chir.kind,
+                        crate::ast::Type::Option(Box::new(inner_ty)),
+                        ValType::I32,
+                    ));
+                }
                 let value_wasm = inner_chir.wasm_ty;
                 let value_size: i64 = if value_wasm == ValType::I64 || value_wasm == ValType::F64 { 8 } else { 4 };
                 let total_size = 4 + value_size;
@@ -7277,6 +7372,36 @@ impl<'a> LoweringContext<'a> {
 
             // 函数值调用：callee(args) → call_indirect（w55c：闭包对象 ABI）
             Expr::Invoke { callee, args, named_args } => {
+                // w89b：可选调用后缀 `obj?()` —— callee 为 `Try(obj)` 且 obj 是
+                // 定义了 `operator func()()` 的类实例时，语义为「obj 非空则调用
+                // op_call」；此前 Try 降低为 Nop → call_indirect 空指针 trap。
+                if named_args.is_empty() {
+                    if let Expr::Try(inner) = callee.as_ref() {
+                        let inner_ty = self.expr_static_ast_ty(inner).map(|t| match t {
+                            crate::ast::Type::Option(i) => *i,
+                            other => other,
+                        });
+                        if let Some(crate::ast::Type::Struct(cls, _)) = inner_ty {
+                            if self.resolve_class_method(&cls, "op_call", 1 + args.len()).is_some() {
+                                let recv = self.lower_expr(inner)?;
+                                let mut call_args = vec![recv];
+                                for a in args {
+                                    call_args.push(self.lower_expr(a)?);
+                                }
+                                let recv_ty = self.expr_static_ast_ty(inner);
+                                let ret_ty = match recv_ty {
+                                    Some(crate::ast::Type::Option(_)) => ty.clone(),
+                                    _ => ty.clone(),
+                                };
+                                if let Some(e) = self.build_virtual_dispatch(
+                                    &cls, "op_call", call_args, ret_ty, wasm_ty,
+                                ) {
+                                    return Ok(e);
+                                }
+                            }
+                        }
+                    }
+                }
                 // w67c（D14）：柯里化 `zip(b)(a)`（a、b 均为原生 Array）→
                 // 直接构造 `Array<(T, R)>`（__arr_zip 运行时助手）。此前 `zip(b)`
                 // 落到未知函数 Nop，Invoke 对其做 call_indirect 触发
@@ -7350,13 +7475,33 @@ impl<'a> LoweringContext<'a> {
                     CHIRExprKind::Load { ptr: Box::new(callee_get()), offset: 0, align: 2 },
                     crate::ast::Type::Int32, ValType::I32,
                 );
+                // w89b：call_indirect 的返回类型以 callee（闭包/函数值）静态类型
+                // 为准。外层 `ty` 对 Invoke 常退化为 Int64（如 `f?(7).x` 的
+                // Option<C> 载荷），会把返回 i32 指针的调用标注为 i64 → 非法 wasm。
+                let callee_static = match self.expr_static_ast_ty(callee) {
+                    Some(crate::ast::Type::Option(t)) => Some(*t),
+                    other => other,
+                };
+                let (call_ret_ty, call_ret_wasm) = match callee_static {
+                    Some(crate::ast::Type::Function { ret, .. }) => match *ret {
+                        Some(rt) => {
+                            let w = match &rt {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                t => t.to_wasm(),
+                            };
+                            (rt, w)
+                        }
+                        None => (crate::ast::Type::Unit, ValType::I32),
+                    },
+                    _ => (ty.clone(), wasm_ty),
+                };
                 let call = CHIRExpr::new(
                     CHIRExprKind::CallIndirect {
                         type_idx: 0,
                         args: lowered_args,
                         callee: Box::new(fn_idx),
                     },
-                    ty.clone(), wasm_ty,
+                    call_ret_ty, call_ret_wasm,
                 );
                 CHIRExprKind::Block(crate::chir::CHIRBlock {
                     stmts: vec![crate::chir::CHIRStmt::Let { local_idx: callee_local, value: callee_chir }],
@@ -7813,6 +7958,23 @@ impl<'a> LoweringContext<'a> {
             Expr::IsType { expr: subject, target_ty } => {
                 if let Some(e) = self.lower_is_type(subject, target_ty) {
                     return Ok(e);
+                }
+                CHIRExprKind::Nop
+            }
+
+            // w89b：可选调用 `f?(args)` 的 callee 部分（parser 产出
+            // Invoke{callee: Try(inner)}）。当 inner 是 Option<函数类型> 时，
+            // `f?` 在调用点表示「若为 Some 则取其函数值」，按裸函数值降低
+            //（None 为空指针，由赋值/调用点守卫处理）。其余 `expr?`（提前返回
+            // 语义）暂保持 Nop 既有行为。
+            Expr::Try(inner) => {
+                let is_opt_fn = matches!(
+                    self.expr_static_ast_ty(inner),
+                    Some(crate::ast::Type::Option(t))
+                        if matches!(t.as_ref(), crate::ast::Type::Function { .. })
+                );
+                if is_opt_fn {
+                    return self.lower_expr(inner);
                 }
                 CHIRExprKind::Nop
             }
@@ -19011,11 +19173,19 @@ impl<'a> LoweringContext<'a> {
         // 优先用 arity 修饰的 type_ctx 签名返回类型。
         let ret_of_key = |k: &str| -> Option<crate::ast::Type> {
             let keya = format!("{}${}", k, arity);
-            self.type_ctx
+            let from_ctx = self.type_ctx
                 .functions
                 .get(&keya)
-                .map(|s| s.return_ty.clone())
-                .or_else(|| self.func_return_types.get(k).cloned())
+                .map(|s| s.return_ty.clone());
+            // w89b：type_ctx 签名对「无返回标注」的方法只给 Unit（AST 未推断），
+            // 而 func_return_types 保存 sema/lowering 推断的真实返回类型。若直接
+            // 采用 Unit，`d.g()[i] = v` / `d.g().field` 这类以方法调用结果为基址的
+            // 表达式会把 i32 指针当 Unit 值丢弃（随后 insert_cast 包成全 0 Block）。
+            // 故 Unit/Nothing 时回退到推断表。
+            match from_ctx {
+                Some(t) if !matches!(t, crate::ast::Type::Unit | crate::ast::Type::Nothing) => Some(t),
+                other => self.func_return_types.get(k).cloned().or(other),
+            }
         };
         let real_ret = cands.iter()
             .find_map(|(_, _, k)| ret_of_key(k))

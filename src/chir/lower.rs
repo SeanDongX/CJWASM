@@ -90,9 +90,12 @@ pub fn lower_function(
 
     // w75b（项 1）：无返回标注的函数使用 sema 推断的返回类型（见 lower_program
     // 构建的 func_return_types 表），否则返回闭包/标量的函数会落成 Unit。
+    // w89b：优先按 `name$arity` 取（同名不同 arity 的重载各自独立推断）。
+    let arity_key = format!("{}${}", func.name, func.params.len());
     let return_ty = func
         .return_type
         .clone()
+        .or_else(|| func_return_types.get(&arity_key).cloned())
         .or_else(|| func_return_types.get(&func.name).cloned())
         .unwrap_or(crate::ast::Type::Unit);
     let return_wasm = match &return_ty {
@@ -303,10 +306,12 @@ pub fn lower_function(
         body.stmts.push(ctx.main_uncaught_guard());
     }
 
-    // 返回类型（w75b：无标注时使用 sema 推断）
+    // 返回类型（w75b：无标注时使用 sema 推断；w89b：优先按 name$arity）
+    let arity_key = format!("{}${}", func.name, func.params.len());
     let return_ty = func
         .return_type
         .clone()
+        .or_else(|| func_return_types.get(&arity_key).cloned())
         .or_else(|| func_return_types.get(&func.name).cloned())
         .unwrap_or(Type::Unit);
     let return_wasm_ty = match &return_ty {
@@ -731,6 +736,45 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                     value: def,
                 })
                 .collect();
+            // w89b：无自有 init 的子类（`class C2 <: C1 {}`）默认构造须沿继承链
+            // 执行祖先的字段初始化器（`C1.currentYear = 2023`）。cjc 顺序：子类
+            // 字段声明 → 父类字段声明 → 父类 init 体 → …（隐式 super()）。此处
+            // 收集祖先链的实例字段默认值，按父→祖父顺序追加到合成构造体。
+            let ancestor_field_inits: Vec<crate::ast::Stmt> = {
+                let class_map: std::collections::HashMap<&str, &crate::ast::ClassDef> =
+                    program.classes.iter().map(|x| (x.name.as_str(), x)).collect();
+                let mut chain: Vec<&crate::ast::ClassDef> = Vec::new();
+                let mut cur = c.extends.clone();
+                let mut guard = 0;
+                while let Some(p) = cur {
+                    if guard > 32 {
+                        break;
+                    }
+                    guard += 1;
+                    match class_map.get(p.as_str()) {
+                        Some(pd) => {
+                            chain.push(pd);
+                            cur = pd.extends.clone();
+                        }
+                        None => break,
+                    }
+                }
+                let mut stmts = Vec::new();
+                for pd in chain {
+                    for f in pd.fields.iter().filter(|f| !f.is_static) {
+                        if let Some(def) = &f.default {
+                            stmts.push(crate::ast::Stmt::Assign {
+                                target: crate::ast::AssignTarget::Field {
+                                    object: "this".to_string(),
+                                    field: f.name.clone(),
+                                },
+                                value: def.clone(),
+                            });
+                        }
+                    }
+                }
+                stmts
+            };
             let mut inits: Vec<crate::ast::InitDef> = if c.inits.is_empty() {
                 c.init.iter().cloned().collect()
             } else {
@@ -739,10 +783,11 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             // w62a：类未声明任何 init 时，若存在实例字段初始化器，则合成默认
             // 无参构造（cjc：`E()` 按声明序执行字段初始化器）。此前该类落入
             // StructNew 零初始化路径，字段初始化器整体丢失（D3/D3b）。
-            if inits.is_empty() && !field_inits.is_empty() {
+            // w89b：祖先存在字段默认值时同样需要合成（否则父类字段不初始化）。
+            if inits.is_empty() && (!field_inits.is_empty() || !ancestor_field_inits.is_empty()) {
                 inits.push(crate::ast::InitDef {
                     params: vec![],
-                    body: vec![],
+                    body: ancestor_field_inits.clone(),
                     member_param_flags: vec![],
                     member_param_vis: vec![],
                     member_param_mut: vec![],
@@ -1448,6 +1493,17 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let sema_inferred = crate::sema::analyze(program).inferred_return_types;
     let mut func_return_types: HashMap<String, crate::ast::Type> = HashMap::new();
     for func in &all_funcs {
+        // w89b：`mut prop` 的脱糖 setter（`Cls.__set_<prop>`）恒返回 Unit。
+        // sema 的按名返回类型推断会把 setter 体末尾表达式（如局部闭包）当成
+        // 返回类型，使函数签名返回函数值，语句位置调用残留 i32（非法 wasm）。
+        if func.name.contains(".__set_") && func.return_type.is_none() {
+            func_return_types.insert(func.name.clone(), crate::ast::Type::Unit);
+            func_return_types.insert(
+                format!("{}${}", func.name, func.params.len()),
+                crate::ast::Type::Unit,
+            );
+            continue;
+        }
         if let Some(ref ret_ty) = func.return_type {
             // w81c(D18)：返回类型可能是类型别名（`func f(): IntList`），展开为
             // 真实泛型实例（ArrayList<Int64>），使调用点得到正确的容器类型以分派
@@ -1457,6 +1513,94 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         } else if let Some(inferred) = sema_inferred.get(&func.name) {
             let inferred = type_ctx.expand_type_alias(inferred);
             func_return_types.insert(func.name.clone(), inferred);
+        } else {
+            // w89b：monomorph 合成的泛型实例（`f$String`）等既无标注也不在 sema
+            // 推断表中的函数，就地按函数体推断返回类型。否则调用点按 Unit 处理，
+            // 把返回指针的调用当语句丢弃（`f<String>().x = v` 生成非法 wasm）。
+            // main 保持 Unit（sema 对 main 不做返回类型推断；否则变成 i64 返回值，
+            // wasmtime 会额外打印退出码）。
+            if func.name == "main" {
+                continue;
+            }
+            let mut known = type_ctx.locals.clone();
+            for p in &func.params {
+                known.insert(p.name.clone(), p.ty.clone());
+            }
+            if let Some(cls) = method_class_map.get(&func.name) {
+                if let Some(fields) = class_field_info.get(cls.as_str()) {
+                    for (fname, (_, fty)) in fields {
+                        known.insert(fname.clone(), fty.clone());
+                    }
+                }
+            }
+            {
+                let mut lctx = type_ctx.clone();
+                lctx.collect_locals_from_function(func);
+                for (k, v) in &lctx.locals {
+                    known.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            if let Some(ret) = crate::sema::infer_return_from_body(&func.body, &known) {
+                let ret = type_ctx.expand_type_alias(&ret);
+                func_return_types.insert(func.name.clone(), ret);
+            }
+        }
+    }
+    // w89b：函数值 thunk（`__funcval_<fn>`）的返回类型继承原函数。此前 thunk 的
+    // AST return_type 为空 → 签名 Unit，而调用点按原函数返回类型做 call_indirect，
+    // 表内签名不一致 → 运行期 indirect call type mismatch。
+    for func in &all_funcs {
+        if let Some(orig) = func.name.strip_prefix("__funcval_") {
+            if let Some(t) = func_return_types.get(orig).cloned() {
+                func_return_types.insert(func.name.clone(), t.clone());
+                func_return_types.insert(format!("{}${}", func.name, func.params.len()), t);
+            }
+        }
+    }
+    // w89b：同名不同 arity 的重载（典型：`operator func[](i)` 与
+    // `operator func[](i, v!)` 共享 "op_index" 名）不能共用按名字记录的推断返回
+    // 类型，否则 getter 的 Int64 会被 setter 继承，setter 被编译成 i64 返回而
+    // 函数体无结果（非法 wasm：if 分支残留 i64）。这里为「名字重复」的函数按
+    // 各自函数体重新推断，并以 `name$arity` 记录（推断不出记 Unit）。
+    {
+        let mut name_counts: HashMap<&str, usize> = HashMap::new();
+        for func in &all_funcs {
+            *name_counts.entry(func.name.as_str()).or_default() += 1;
+        }
+        for func in &all_funcs {
+            if func.return_type.is_some() {
+                continue;
+            }
+            // w89b：仅运算符重载（`op_index` 读写等）需要按 arity 独立推断；
+            // 普通同名重载保持既有按名推断行为，避免改变其调用点类型。
+            if !func.name.contains(".op_") {
+                continue;
+            }
+            if name_counts.get(func.name.as_str()).copied().unwrap_or(0) <= 1 {
+                continue;
+            }
+            let mut known = type_ctx.locals.clone();
+            for p in &func.params {
+                known.insert(p.name.clone(), p.ty.clone());
+            }
+            if let Some(cls) = method_class_map.get(&func.name) {
+                if let Some(fields) = class_field_info.get(cls.as_str()) {
+                    for (fname, (_, fty)) in fields {
+                        known.insert(fname.clone(), fty.clone());
+                    }
+                }
+            }
+            {
+                let mut lctx = type_ctx.clone();
+                lctx.collect_locals_from_function(func);
+                for (k, v) in &lctx.locals {
+                    known.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            let ret = crate::sema::infer_return_from_body(&func.body, &known)
+                .map(|t| type_ctx.expand_type_alias(&t))
+                .unwrap_or(crate::ast::Type::Unit);
+            func_return_types.insert(format!("{}${}", func.name, func.params.len()), ret);
         }
     }
 
@@ -2802,6 +2946,85 @@ fn collect_used_vars_target(target: &crate::ast::AssignTarget, out: &mut Vec<Str
 /// 中，lambda 体内的捕获名由函数序言从 `__env + 8 + 8*i` 载入（见 `lower_function`
 /// 的 `lambda_caps` 形参）。无捕获 λ 也装箱为闭包对象（仅含 fn_idx），从而所有
 /// 函数类型值都是闭包对象指针，可直接经形参/高阶传递后统一按闭包调用。
+/// w89b：从 λ 体推断未注解形参的真实类型——找到形参作为实参出现的位置，按
+/// 被调函数的签名取对应形参的 AST 类型。仅用于占位 `TypeParam("_")` 形参。
+fn infer_lambda_param_ty_from_body(
+    body: &crate::ast::Expr,
+    pname: &str,
+    ctx: &TypeInferenceContext,
+) -> Option<Type> {
+    use crate::ast::Expr;
+    fn walk(e: &Expr, pname: &str, ctx: &TypeInferenceContext) -> Option<Type> {
+        match e {
+            Expr::Call { name, args, .. } => {
+                if let Some(ix) = args
+                    .iter()
+                    .position(|a| matches!(a, Expr::Var(n) if n == pname))
+                {
+                    let key = format!("{}${}", name, args.len());
+                    let sig = ctx
+                        .functions
+                        .get(&key)
+                        .or_else(|| ctx.functions.get(name.as_str()));
+                    if let Some(sig) = sig {
+                        if let Some(t) = sig.params.get(ix) {
+                            if !matches!(t, Type::TypeParam(_)) {
+                                return Some(t.clone());
+                            }
+                        }
+                    }
+                }
+                args.iter().find_map(|a| walk(a, pname, ctx))
+            }
+            // `a ~> b` 脱糖为 Invoke{callee: Var(a), args:[arg]}（函数值调用）。
+            Expr::Invoke { callee, args, .. } => {
+                if let Some(ix) = args
+                    .iter()
+                    .position(|a| matches!(a, Expr::Var(n) if n == pname))
+                {
+                    if let Expr::Var(fname) = callee.as_ref() {
+                        let key = format!("{}${}", fname, args.len());
+                        let key1 = format!("{}${}", fname, args.len() + 1);
+                        let sig = ctx
+                            .functions
+                            .get(&key)
+                            .or_else(|| ctx.functions.get(fname.as_str()))
+                            .or_else(|| ctx.functions.get(&key1));
+                        if let Some(sig) = sig {
+                            let pi = if sig.params.len() == args.len() + 1 { ix + 1 } else { ix };
+                            if let Some(t) = sig.params.get(pi) {
+                                if !matches!(t, Type::TypeParam(_)) {
+                                    return Some(t.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                args.iter().find_map(|a| walk(a, pname, ctx))
+            }
+            Expr::Binary { left, right, .. } => {
+                walk(left, pname, ctx).or_else(|| walk(right, pname, ctx))
+            }
+            Expr::Unary { expr, .. } => walk(expr, pname, ctx),
+            Expr::If { cond, then_branch, else_branch } => walk(cond, pname, ctx)
+                .or_else(|| walk(then_branch, pname, ctx))
+                .or_else(|| else_branch.as_ref().and_then(|b| walk(b, pname, ctx))),
+            Expr::Block(stmts, trailing) => {
+                for s in stmts {
+                    if let crate::ast::Stmt::Expr(x) = s {
+                        if let Some(t) = walk(x, pname, ctx) {
+                            return Some(t);
+                        }
+                    }
+                }
+                trailing.as_ref().and_then(|t| walk(t, pname, ctx))
+            }
+            _ => None,
+        }
+    }
+    walk(body, pname, ctx)
+}
+
 fn emit_lambda_function(
     params: &[(String, Type)],
     body: &crate::ast::Expr,
@@ -2816,6 +3039,25 @@ fn emit_lambda_function(
     let idx = *counter;
     *counter += 1;
     let lambda_name = format!("__lambda_{}", idx);
+
+    // w89b：未注解 λ 形参（占位 `TypeParam("_")`）按函数体首次用作实参的位置，
+    // 从被调函数签名推断真实类型。典型 `add5 ~> sqr` 脱糖为
+    // `{ __compose_arg => sqr(add5(__compose_arg)) }`，形参实为 Int64；此前按
+    // i32 生成合成函数，而调用点按 i64 传参 → indirect call type mismatch。
+    let inferred_params: Vec<(String, Type)> = params
+        .iter()
+        .map(|(n, t)| {
+            if matches!(t, crate::ast::Type::TypeParam(p) if p == "_") {
+                (
+                    n.clone(),
+                    infer_lambda_param_ty_from_body(body, n, ctx).unwrap_or_else(|| t.clone()),
+                )
+            } else {
+                (n.clone(), t.clone())
+            }
+        })
+        .collect();
+    let params: &[(String, Type)] = &inferred_params;
 
     let mut captures = lambda_captures(params, body, &ctx.locals);
     // w69a（D5）：λ 位于实例方法/构造函数内 → 首位捕获 this（i32 对象指针）。
