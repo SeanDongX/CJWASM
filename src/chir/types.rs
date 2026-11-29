@@ -327,6 +327,13 @@ pub enum CHIRTuplePatElem {
     NestedBinding { path: Vec<usize>, local_idx: u32, wasm_ty: wasm_encoder::ValType },
     /// w81c(D14)：嵌套元组模式内层的常量检查。`path` 含义同 [`Self::NestedBinding`]。
     NestedLiteral { path: Vec<usize>, value: i64, wasm_ty: wasm_encoder::ValType },
+    /// w89a(D5/D6)：元组元素为枚举变体判别。`path` 指到该元素槽（顶层时
+    /// `path=[i]`）。`has_payload` 为真时槽内存对象指针（读 ptr+0 的 tag 比较），
+    /// 否则槽内直接是判别值。此前该形态落入通配，令 `case (A(a), A(b))` 恒命中。
+    VariantTag { path: Vec<usize>, discriminant: i32, has_payload: bool },
+    /// w89a(D5/D6)：枚举变体载荷绑定。`path` 指到元素槽，读槽内对象指针
+    /// ptr+4 的载荷存入 `local_idx`（wasm_ty 为载荷真实类型）。
+    VariantPayload { path: Vec<usize>, local_idx: u32, wasm_ty: wasm_encoder::ValType },
 }
 
 

@@ -12198,7 +12198,8 @@ impl CHIRCodeGen {
                 CHIRPattern::Tuple { elements } => {
                     use crate::chir::CHIRTuplePatElem;
                     let has_literal = elements.iter().any(|e| matches!(e,
-                        CHIRTuplePatElem::Literal { .. } | CHIRTuplePatElem::NestedLiteral { .. }));
+                        CHIRTuplePatElem::Literal { .. } | CHIRTuplePatElem::NestedLiteral { .. }
+                        | CHIRTuplePatElem::VariantTag { .. }));
                     // w62c：`case (a, b) where a == b` —— 元组解构 pattern 的 where
                     // 守卫此前被整体忽略（命中即执行 body）。守卫求值依赖绑定后的
                     // a/b 局部，故纳入 has_condition 走统一的 if-else 链。
@@ -12221,6 +12222,13 @@ impl CHIRCodeGen {
                             // w81c(D14)：嵌套元组内层元素绑定（先按路径取内层指针）。
                             CHIRTuplePatElem::NestedBinding { path, local_idx, wasm_ty } => {
                                 emit_tuple_nested_value(path, *wasm_ty, func);
+                                func.instruction(&Instruction::LocalSet(*local_idx));
+                            }
+                            // w89a(D5/D6)：枚举变体载荷绑定——按路径取元素槽内的枚举
+                            // 对象指针，再读 ptr+4 的载荷（单值载荷）。
+                            CHIRTuplePatElem::VariantPayload { path, local_idx, wasm_ty } => {
+                                emit_tuple_path_i32(path, func);
+                                emit_load_offset(*wasm_ty, 4, func);
                                 func.instruction(&Instruction::LocalSet(*local_idx));
                             }
                             _ => {}
@@ -12264,6 +12272,18 @@ impl CHIRCodeGen {
                                 }
                                 if ci > 0 { func.instruction(&Instruction::I32And); }
                                 ci += 1;
+                            } else if let CHIRTuplePatElem::VariantTag { path, discriminant, has_payload } = e {
+                                // w89a(D5/D6)：元组元素枚举变体判别。
+                                // 含载荷枚举槽内为对象指针，读 ptr+0 的 tag；否则槽内
+                                // 直接是判别值。
+                                emit_tuple_path_i32(path, func);
+                                if *has_payload {
+                                    func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                }
+                                func.instruction(&Instruction::I32Const(*discriminant));
+                                func.instruction(&Instruction::I32Eq);
+                                if ci > 0 { func.instruction(&Instruction::I32And); }
+                                ci += 1;
                             }
                         }
                         if let Some(guard_expr) = &arm.guard {
@@ -12298,7 +12318,8 @@ impl CHIRCodeGen {
                                 CHIRPattern::Tuple { elements } => {
                                     use crate::chir::CHIRTuplePatElem;
                                     elements.iter().any(|e| matches!(e,
-                                        CHIRTuplePatElem::Literal { .. } | CHIRTuplePatElem::NestedLiteral { .. }))
+                                        CHIRTuplePatElem::Literal { .. } | CHIRTuplePatElem::NestedLiteral { .. }
+                                        | CHIRTuplePatElem::VariantTag { .. }))
                                         || prev_arm.guard.is_some()
                                 }
                                 _ => true,
@@ -14395,6 +14416,33 @@ fn emit_tuple_nested_value(path: &[usize], wasm_ty: ValType, func: &mut wasm_enc
             // 末层：读取最终值
             emit_load(wasm_ty, func);
         }
+    }
+}
+
+/// w89a(D5/D6)：按元组索引路径取元素槽内的 i32 值（枚举值：含载荷枚举为
+/// 对象指针，否则为判别值）。subject 指针存于 MATCH_SAVE(60)。
+fn emit_tuple_path_i32(path: &[usize], func: &mut wasm_encoder::Function) {
+    const MATCH_SAVE: i32 = 60;
+    func.instruction(&Instruction::I32Const(MATCH_SAVE));
+    func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+    for &idx in path {
+        if idx > 0 {
+            func.instruction(&Instruction::I32Const((idx * 8) as i32));
+            func.instruction(&Instruction::I32Add);
+        }
+        // 每层槽宽 8 字节；读低 32 位即该层指针/最终 i32 值。
+        func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+    }
+}
+
+/// w89a(D5/D6)：按类型以指定偏移加载（用于枚举变体载荷 ptr+4）。
+fn emit_load_offset(ty: ValType, offset: u64, func: &mut wasm_encoder::Function) {
+    match ty {
+        ValType::I32 => { func.instruction(&Instruction::I32Load(MemArg { offset, align: 2, memory_index: 0 })); }
+        ValType::I64 => { func.instruction(&Instruction::I64Load(MemArg { offset, align: 3, memory_index: 0 })); }
+        ValType::F32 => { func.instruction(&Instruction::F32Load(MemArg { offset, align: 2, memory_index: 0 })); }
+        ValType::F64 => { func.instruction(&Instruction::F64Load(MemArg { offset, align: 3, memory_index: 0 })); }
+        _ => {}
     }
 }
 

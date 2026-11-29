@@ -1774,6 +1774,56 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         }
     }
 
+    // w89a（D4）：枚举实现的接口（`enum E <: N`）。解析器把枚举父接口记入
+    // constraints（param = 枚举名，bounds = 接口名）。枚举值无 RTTI 头，无法按
+    // 运行期 type-id 派发；登记接口实现关系供接口类型上的方法调用以「唯一实现者
+    // 静态回退」解析。同时把接口并入枚举的 supers，使接口默认方法体内的无前缀
+    // 调用（`greet()` 内 `name()`）判定 `cls_is_interface` 并生成派发。
+    {
+        let mut enum_ifaces: HashMap<String, Vec<String>> = HashMap::new();
+        for en in &program.enums {
+            for c in &en.constraints {
+                if c.param == en.name {
+                    let v = enum_ifaces.entry(en.name.clone()).or_default();
+                    for b in &c.bounds {
+                        if !v.iter().any(|x| x == b) {
+                            v.push(b.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let mut enum_impls: Vec<(String, String)> = Vec::new();
+        // 仅登记用户声明的接口（prelude 接口如 ToString/Equatable/Hashable 由内建
+        // 类型实现，按唯一枚举实现者回退会误派发 String/Int 等内建值）。
+        let user_ifaces: std::collections::HashSet<&str> =
+            program.interfaces.iter().map(|i| i.name.as_str()).collect();
+        for en in &program.enums {
+            // 泛型枚举模板本身不可直接实例化；其单态化实例（monomorph 重建）
+            // 目前不继承 constraints，故仅登记非泛型枚举。
+            if !en.type_params.is_empty() {
+                continue;
+            }
+            if let Some(v) = enum_ifaces.get(&en.name) {
+                for i in v {
+                    if user_ifaces.contains(i.as_str()) {
+                        enum_impls.push((en.name.clone(), i.clone()));
+                    }
+                }
+            }
+        }
+        // 确定性：排序去重，避免 HashMap 迭代序影响候选选择。
+        enum_impls.sort();
+        enum_impls.dedup();
+        for (en, iface) in &enum_impls {
+            let ss = class_dispatch.supers.entry(en.clone()).or_insert_with(Vec::new);
+            if !ss.iter().any(|s| s == iface) {
+                ss.push(iface.clone());
+            }
+        }
+        class_dispatch.enum_impls = enum_impls;
+    }
+
     // 预计算每个函数中的 lambda 数量，以便正确分配全局 lambda 索引
     let mut lambda_counts: Vec<u32> = Vec::new();
     for func in &all_funcs {

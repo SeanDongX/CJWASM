@@ -88,6 +88,10 @@ pub struct ClassDispatchInfo {
     /// （`Container<Int64>`）时过滤虚派发候选，避免不同实例化的实现混入同一
     /// if-链（返回类型不一致 → 非法 wasm）。
     pub struct_supertype_args: HashMap<String, Vec<(String, Vec<crate::ast::Type>)>>,
+    /// w89a(D4)：实现接口的枚举名 → 接口名（`enum E <: N`）。枚举值无 RTTI 头，
+    /// 无法按 type-id 派发；仅当静态类型为接口且无类/结构体实现候选时，按
+    /// 「唯一实现者静态回退」解析到枚举实现。
+    pub enum_impls: Vec<(String, String)>,
     /// w72c：泛型模板类名（`class GenBox<T>` 等，type_params 非空）。这些模板本身
     /// 不可实例化，运行期对象头只会出现其单态化名（`GenBox$Int64`）的类型 id；
     /// 虚派发候选枚举必须跳过模板，否则会选中模板的「未解析类型参数」方法，
@@ -8618,8 +8622,15 @@ impl<'a> LoweringContext<'a> {
             // 实现 Hashable 的 class（对象指针键）。class 的字段布局登记在
             // class_field_offsets（与 struct 共用该表），据此放宽判定；用户
             // hashCode/op_eq 均以对象指针为 receiver，与 struct 路径一致。
+            // w89a(D6)：含载荷枚举以对象指针为键，同样走用户 hashCode/op_eq
+            //（此前未登记 → 落入通用 i64 键路径，按指针身份比较，查找恒失败）。
+            let is_enum_ptr = self
+                .enum_defs
+                .iter()
+                .any(|ed| ed.name == *n && ed.has_payload());
             if !self.struct_field_offsets.contains_key(n.as_str())
                 && !self.class_field_offsets.contains_key(n.as_str())
+                && !is_enum_ptr
             {
                 continue;
             }
@@ -17947,6 +17958,54 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// w89a(D5/D6)：元组元素位置解析枚举变体的所属枚举定义。
+    /// 优先按元素静态类型（`Type::Struct(enum, ..)`）定位，且要求该枚举确有
+    /// `variant_name`；否则按显式 `enum_name` 或「全枚举中变体名唯一」反查。
+    /// 解析失败返回 None（调用方沿用原通配/绑定行为）。
+    fn tuple_elem_enum_def(
+        &self,
+        et: Option<&Type>,
+        enum_name: &str,
+        variant_name: &str,
+        allow_global: bool,
+    ) -> Option<&crate::ast::EnumDef> {
+        if let Some(t) = et {
+            if let Some(n) = self.enum_name_of_subject(t) {
+                if let Some(ed) = self
+                    .enum_defs
+                    .iter()
+                    .find(|e| e.name == n && e.variant_index(variant_name).is_some())
+                {
+                    return Some(ed);
+                }
+            }
+        }
+        if !enum_name.is_empty() {
+            if let Some(ed) = self
+                .enum_defs
+                .iter()
+                .find(|e| e.name == enum_name && e.variant_index(variant_name).is_some())
+            {
+                return Some(ed);
+            }
+        }
+        // 仅在调用方确认该子模式确为「变体模式」时（非裸绑定）才按全局唯一变体名
+        // 反查；否则裸绑定名与变体同名时会被误判为变体判别（破坏普通绑定）。
+        if !allow_global {
+            return None;
+        }
+        let mut it = self
+            .enum_defs
+            .iter()
+            .filter(|e| e.variant_index(variant_name).is_some());
+        let first = it.next()?;
+        if it.next().is_none() {
+            Some(first)
+        } else {
+            None
+        }
+    }
+
     /// w81c(D14)：把元组 match 模式（可嵌套）展开为扁平的 `CHIRTuplePatElem`。
     /// `prefix` 为已进入的嵌套索引（空表示顶层元组）。顶层绑定/常量沿用带 `index`
     /// 的变体；嵌套层（`prefix` 非空）改用 `NestedBinding`/`NestedLiteral`，携带
@@ -17991,6 +18050,16 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
                 crate::ast::Pattern::Binding(name) => {
+                    // w89a(D5/D6)：元组元素位置上裸变体名（`case (B, B)` 的 `B`）
+                    // 不是绑定而是枚举变体判别。此前按普通绑定处理，恒命中。
+                    if let Some(ed) = self.tuple_elem_enum_def(et.as_ref(), "", name, false) {
+                        let discriminant = ed.variant_index(name).unwrap_or(0) as i32;
+                        let has_payload = ed.has_payload();
+                        out.push(crate::chir::CHIRTuplePatElem::VariantTag {
+                            path: path.clone(), discriminant, has_payload,
+                        });
+                        continue;
+                    }
                     let ty = et.unwrap_or(crate::ast::Type::Int64);
                     let wasm = match &ty {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
@@ -18002,6 +18071,46 @@ impl<'a> LoweringContext<'a> {
                         out.push(crate::chir::CHIRTuplePatElem::NestedBinding { path, local_idx, wasm_ty: wasm });
                     } else {
                         out.push(crate::chir::CHIRTuplePatElem::Binding { index: i, local_idx, wasm_ty: wasm });
+                    }
+                }
+                // w89a(D5/D6)：枚举变体子模式（`case (A(a), A(b))` 的 `A(a)`）。
+                // 旧实现落入 `_` 通配，导致该臂条件恒真（op_eq 恒 true、HashMap
+                // 键相等助手恒 true 等）。生成「槽内枚举 tag 测试 + 载荷绑定」。
+                crate::ast::Pattern::Variant { enum_name, variant_name, payload } => {
+                    let Some(ed) = self.tuple_elem_enum_def(et.as_ref(), enum_name, variant_name, true) else {
+                        if !nested {
+                            out.push(crate::chir::CHIRTuplePatElem::Wildcard);
+                        }
+                        continue;
+                    };
+                    let discriminant = ed.variant_index(variant_name).unwrap_or(0) as i32;
+                    let has_payload = ed.has_payload();
+                    out.push(crate::chir::CHIRTuplePatElem::VariantTag {
+                        path: path.clone(), discriminant, has_payload,
+                    });
+                    // 载荷绑定：仅「枚举含载荷 + 变体确有单值载荷 + 子模式为绑定名」。
+                    // 元组载荷（`Rect(w, h)`）暂不绑定（仍做 tag 测试），避免错绑。
+                    if has_payload {
+                        if let Some(pl) = payload {
+                            if let crate::ast::Pattern::Binding(bname) = pl.as_ref() {
+                                if bname != "_" {
+                                    if let Some(pt) = ed.variant_payload(variant_name) {
+                                        let pt = self.specialize_payload_type(pt, &ed.name, et.as_ref());
+                                        if !matches!(pt, crate::ast::Type::Tuple(_)) {
+                                            let wasm = match &pt {
+                                                crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                                                t => t.to_wasm(),
+                                            };
+                                            self.local_ast_types.insert(bname.clone(), pt);
+                                            let local_idx = self.alloc_local_typed(bname.clone(), wasm);
+                                            out.push(crate::chir::CHIRTuplePatElem::VariantPayload {
+                                                path, local_idx, wasm_ty: wasm,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 // w67b(D5)：元组元素类型标注模式 `(a: Int64, b: String)`。
@@ -18928,6 +19037,45 @@ impl<'a> LoweringContext<'a> {
             matches!(ret_ty, crate::ast::Type::Unit | crate::ast::Type::Nothing);
         let ret_ty = if is_unit_ret { crate::ast::Type::Unit } else { ret_ty };
         let ret_wasm = if is_unit_ret { ValType::I32 } else { ret_wasm };
+        // w89a(D4)：静态类型为接口且无类/结构体实现候选时，按「唯一枚举实现者」
+        // 静态回退到枚举实现（枚举值无 RTTI 头，无法按 type-id 派发）。仅当恰好
+        // 解析到唯一实现函数时生效；多枚举实现者无法运行期区分，维持原行为。
+        if cands.is_empty() && !self.class_dispatch.type_ids.contains_key(static_cls) {
+            let mut enum_fis: Vec<u32> = Vec::new();
+            let mut enum_key: Option<String> = None;
+            for (en, iface) in &self.class_dispatch.enum_impls {
+                if iface.as_str() == static_cls
+                    || self.class_dispatch.is_subtype(iface.as_str(), static_cls)
+                {
+                    if let Some((fi, key)) = self.resolve_class_method(en, method, arity) {
+                        if !enum_fis.contains(&fi) {
+                            enum_fis.push(fi);
+                            if enum_key.is_none() {
+                                enum_key = Some(key);
+                            }
+                        }
+                    }
+                }
+            }
+            if enum_fis.len() == 1 {
+                // 以枚举实现的真实返回类型为准（接口/无前缀调用的推断常不准，
+                // 会把 String 返回当整数插值成指针数字）。
+                let (ety, ewasm) = match enum_key.as_deref().and_then(&ret_of_key) {
+                    Some(crate::ast::Type::Unit | crate::ast::Type::Nothing) => {
+                        (crate::ast::Type::Unit, ValType::I32)
+                    }
+                    Some(t) => {
+                        let w = t.to_wasm();
+                        (t, w)
+                    }
+                    None => (ret_ty, ret_wasm),
+                };
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: enum_fis[0], args: call_args },
+                    ety, ewasm,
+                ));
+            }
+        }
         // w74d：结构体实现者候选已在上面合并进 cands；若仍为空，走下方静态回退。
         if cands.is_empty() {
             // 非层次类型（如 struct）或静态类型自身有实现：回退静态调用
