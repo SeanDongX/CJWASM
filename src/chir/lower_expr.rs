@@ -5097,13 +5097,32 @@ impl<'a> LoweringContext<'a> {
                 // 打印（D1）。布局表与本函数 get_field_offset 同源，最可靠。
                 let field_ty = self.field_type_from_layout(&obj_ty, field)
                     .unwrap_or_else(|| self.type_ctx.infer_field_type(&obj_ty, field).unwrap_or(Type::Int32));
-                let obj_target = self.gc_wasm_ty(&obj_ty);
+                // 对象是引用/指针类（Array/String/struct/类/Option/元组…）时其运行时
+                // 表示恒为 i32 指针，即便 type-inference 把对象静态类型误推成 Int64
+                // （如 `m.toArray().size` 中 toArray 返回被推成 Int64）也不该提升到
+                // i64 再在字段读取时 wrap 回 i32——那会留下 i64.extend_i32_s +
+                // i32.wrap_i64 两条冗余指令（w69d_strings 遗留）。此处按实际 CHIR
+                // 值的指针性钳制到 I32；GC typed ref 仍保持 ref 原样。
+                let base_target = self.gc_wasm_ty(&obj_ty);
+                let pointer_like = matches!(
+                    obj_chir.ty,
+                    Type::Array(_) | Type::VArray(_, _) | Type::Slice(_) | Type::Tuple(_)
+                        | Type::String | Type::Struct(..) | Type::Map(_, _) | Type::Option(_)
+                        | Type::Result(_, _) | Type::Range | Type::Function { .. }
+                        | Type::Qualified(_) | Type::This
+                );
+                let obj_target = if matches!(base_target, ValType::Ref(_)) {
+                    base_target
+                } else if pointer_like {
+                    ValType::I32
+                } else {
+                    base_target
+                };
                 let obj_chir = if matches!(obj_target, ValType::Ref(_)) {
                     obj_chir
                 } else {
                     self.insert_cast_if_needed(obj_chir, obj_target)
                 };
-
                 let field_wasm = self.gc_wasm_ty(&field_ty);
                 return Ok(CHIRExpr::new(
                     CHIRExprKind::FieldGet {
