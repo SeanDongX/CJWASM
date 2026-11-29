@@ -117,6 +117,11 @@ pub struct TypeInferenceContext {
     /// 的 last-wins 覆盖使同 arity 不同形参类型的重载在运行期一律派发到最后
     /// 一个声明（`f(Int8(1))` 与 `f(UInt8(1))` 都打印后者的值）。
     pub function_overloads: HashMap<String, Vec<(Vec<Type>, Type, u32)>>,
+
+    /// 任务包 #4（2.1b）：`--gc` 模式。为 true 时容器方法的返回类型按 GC 表示
+    /// 精确推断（ArrayList<T_ref>.get/remove/first/last → T/Option<T>）；默认路径
+    /// 保持历史保守推断（Int64），保证产物逐字节一致。
+    pub gc_mode: bool,
 }
 
 impl TypeInferenceContext {
@@ -140,6 +145,7 @@ impl TypeInferenceContext {
             ctor_field_types: HashMap::new(),
             lambda_owner_class: None,
             function_overloads: HashMap::new(),
+            gc_mode: crate::chir::gc::gc_mode(),
         }
     }
 
@@ -1272,6 +1278,11 @@ impl TypeInferenceContext {
                     "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
                     "contains" | "isEmpty" => return Ok(Type::Bool),
                     "removeIf" | "sort" => return Ok(Type::Unit),
+                    // 任务包 #4（2.1b）：--gc 下这些方法返回真实元素类型。
+                    "get" | "remove" if self.gc_mode => return Ok(a[0].clone()),
+                    "first" | "last" if self.gc_mode => {
+                        return Ok(Type::Option(Box::new(a[0].clone())))
+                    }
                     _ => {}
                 },
                 "HashSet" if a.len() == 1 => match method {
