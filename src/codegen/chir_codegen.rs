@@ -1400,6 +1400,22 @@ impl CHIRCodeGen {
             let mut subtypes: Vec<SubType> = Vec::with_capacity(
                 self.gc_types.structs.len() + self.gc_types.arrays.len() + 1,
             );
+            // 阶段 7a：公共根 `$GObject`（空非 final struct）必须排在 rec group 首位
+            // （wasm 要求 supertype 先于 subtype 定义）。全部 class struct 的根类
+            // （无 extends）以它为 supertype；接口静态类型（7c）将映射到此 ref。
+            if let Some(obj_idx) = self.gc_types.object_type_index {
+                debug_assert_eq!(obj_idx, crate::chir::GC_TYPE_BASE);
+                subtypes.push(SubType {
+                    is_final: false,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Struct(StructType {
+                            fields: [].into(),
+                        }),
+                        shared: false,
+                    },
+                });
+            }
             for layout in &layouts {
                 let fields: Vec<FieldType> = layout
                     .fields
@@ -1412,9 +1428,13 @@ impl CHIRCodeGen {
                 subtypes.push(SubType {
                     // 被继承的 supertype 不能声明 final；叶子类型保持 final（性能）。
                     is_final: !layout.has_subtype,
-                    supertype_idx: layout.super_type.as_ref().and_then(|p| {
-                        self.gc_types.layout(p).map(|pl| pl.type_index)
-                    }),
+                    supertype_idx: match layout.super_type.as_ref() {
+                        // 有父类：指向父 class struct（候选集内父类必已登记）。
+                        Some(p) => self.gc_types.layout(p).map(|pl| pl.type_index),
+                        // 根类（无 extends）：以公共根 `$GObject` 为 supertype，
+                        // 使 `(ref $Root)` <: `(ref null $GObject)` 成立（7b/7c 依赖）。
+                        None => self.gc_types.object_type_index,
+                    },
                     composite_type: CompositeType {
                         inner: CompositeInnerType::Struct(StructType {
                             fields: fields.into(),

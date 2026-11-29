@@ -23,7 +23,7 @@ pub mod optimize;
 pub use types::*;
 pub use builder::CHIRBuilder;
 pub use gc::{GcTypeMap, GcStructLayout, GcField, GcArrayLayout, GcArrayListLayout,
-    GcHashMapLayout, GcHashSetLayout,
+    GcHashMapLayout, GcHashSetLayout, GC_TYPE_BASE,
     AL_FIELD_LEN, AL_FIELD_CAP, AL_FIELD_DATA, AL_FIELD_MODCOUNT, GC_ARRAYLIST_RT_OPS,
     HM_FIELD_SIZE, HM_FIELD_CAP, HM_FIELD_DATA, HM_FIELD_MODCOUNT, HM_FIELD_ORDER,
     HM_FIELD_ORDCAP, HM_FIELD_ORDLEN, HME_FIELD_HASH, HME_FIELD_KEY, HME_FIELD_VAL,

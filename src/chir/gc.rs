@@ -193,6 +193,11 @@ pub struct GcTypeMap {
     /// 任务包 #5：Hash 容器共享的 `$GHashRefArr = (array (mut anyref))` 类型索引
     /// （存在任一 map/set 族时登记）。
     pub hash_ref_array_type_index: Option<u32>,
+    /// 阶段 7a：公共根 `$GObject`（空非 final struct）— 全部 GC class struct 的
+    /// 最终祖先。接口静态类型将映射到 `(ref null $GObject)`（7c）。始终占用
+    /// rec group 的**首索引** `GC_TYPE_BASE`（wasm 要求 supertype 先于 subtype
+    /// 定义，故公共根必须排在最前，class struct 起点随之后移 1）。
+    pub object_type_index: Option<u32>,
     /// 全部 GC 子类型数量（struct + array + string + any box），用于类型段 rec group 计数。
     pub gc_type_count: u32,
 }
@@ -1570,11 +1575,15 @@ impl GcTypeMap {
             hashmaps: HashMap::new(),
             hashsets: HashMap::new(),
             hash_ref_array_type_index: None,
+            object_type_index: None,
             gc_type_count: 0,
         };
         if !enabled {
             return map;
         }
+        // 阶段 7a：公共根 `$GObject` 占用 rec group 首索引 GC_TYPE_BASE；class struct
+        // 起点顺延 1。object_type_index 固定为首索引（supertype 必须先于 subtype）。
+        map.object_type_index = Some(GC_TYPE_BASE);
         // 有子类的类不可迁移（继承留待 G5）
         let mut has_children: HashSet<String> = HashSet::new();
         for cd in classes {
@@ -1841,7 +1850,8 @@ impl GcTypeMap {
             Some(out)
         }
         let mut layout_cache: HashMap<String, (Vec<GcField>, u32)> = HashMap::new();
-        let mut next_index = GC_TYPE_BASE;
+        // 阶段 7a：GC_TYPE_BASE 已被公共根 `$GObject` 占用，class struct 从 +1 起。
+        let mut next_index = GC_TYPE_BASE + 1;
         for name in &order {
             let cd = match by_name.get(name.as_str()) {
                 Some(cd) => *cd,
@@ -2358,7 +2368,8 @@ impl GcTypeMap {
             .map(|(n, l)| (l.type_index, n.clone()))
             .collect();
         remaining.sort();
-        let mut next = GC_TYPE_BASE;
+        // 阶段 7a：GC_TYPE_BASE 为公共根 `$GObject`，class struct 从 +1 起重排。
+        let mut next = GC_TYPE_BASE + 1;
         let mut structs = HashMap::new();
         for (_, n) in &remaining {
             let mut l = self.structs[n].clone();
@@ -2847,13 +2858,13 @@ mod tests {
             vec![field("a", 0, Type::Int64), field("b", 8, Type::Int64)],
         )];
         let map = GcTypeMap::build_from_classes(&classes, true);
-        assert_eq!(map.type_of(&Type::Struct("Cell".into(), vec![])), Some(4));
+        assert_eq!(map.type_of(&Type::Struct("Cell".into(), vec![])), Some(5));
         let ref_ty = map.gc_wasm_ty(&Type::Struct("Cell".into(), vec![]));
         assert_eq!(
             ref_ty,
             ValType::Ref(RefType {
                 nullable: false,
-                heap_type: HeapType::Concrete(4)
+                heap_type: HeapType::Concrete(5)
             })
         );
         // w66b：叶子类也带 vtable 头（offset 0），字段随之后移：a@4、b@12。
@@ -2876,8 +2887,8 @@ mod tests {
         let b = map.structs.get("Base").expect("Base registered");
         let c = map.structs.get("Child").expect("Child registered");
         // vtable 头（offset 0）+ 展平父字段 + 自身字段
-        assert_eq!(b.type_index, 4);
-        assert_eq!(c.type_index, 5);
+        assert_eq!(b.type_index, 5);
+        assert_eq!(c.type_index, 6);
         assert_eq!(c.super_type.as_deref(), Some("Base"));
         assert_eq!(b.fields.iter().map(|f| f.offset).collect::<Vec<_>>(), vec![0, 4]);
         assert_eq!(
@@ -2936,14 +2947,14 @@ main(): Int64 { return 0 }
         let aidx = map.gc_arraylist_type_index(&any_al).expect("ArrayList<Any> registered");
         // 无 class：anybox=4, anyarray=5, string=6, StrArr=7 → refarr=8,
         // Any=9, String=10（阶段 6：String 后新增 `$GArr$Str`）。
-        assert_eq!(map.any_box_type_index, Some(4));
-        assert_eq!(map.any_array_type_index, Some(5));
-        assert_eq!(map.string_type_index, Some(6));
-        assert_eq!(map.string_array_type_index, Some(7));
-        assert_eq!(map.gc_arraylist_ref_array_index(), Some(8));
-        assert_eq!(aidx, 9);
-        assert_eq!(sidx, 10);
-        assert_eq!(map.gc_type_count, 7);
+        assert_eq!(map.any_box_type_index, Some(5));
+        assert_eq!(map.any_array_type_index, Some(6));
+        assert_eq!(map.string_type_index, Some(7));
+        assert_eq!(map.string_array_type_index, Some(8));
+        assert_eq!(map.gc_arraylist_ref_array_index(), Some(9));
+        assert_eq!(aidx, 10);
+        assert_eq!(sidx, 11);
+        assert_eq!(map.gc_type_count, 8);
         // data 字段：Any 族复用 any_array；String 族用 $RefArr。
         let al = map.arraylists.get("Any").unwrap();
         assert_eq!(Some(al.data_type_index), map.any_array_type_index);
@@ -3057,13 +3068,13 @@ main(): Int64 { return 0 }
         let hs = map.gc_hashset_layout(&set_ty).expect("HashSet<String> registered");
         // 无 class、无 ArrayList：anybox=4, anyarray=5, string=6, StrArr=7 →
         // hash ref arr=8，之后 (entry,map)@9,10 与 (entry,set)@11,12。
-        assert_eq!(map.string_type_index, Some(6));
-        assert_eq!(map.string_array_type_index, Some(7));
-        assert_eq!(map.hash_ref_array_index(), Some(8));
-        assert_eq!(hm.entry_type_index, 9);
-        assert_eq!(hm.type_index, 10);
-        assert_eq!(hs.entry_type_index, 11);
-        assert_eq!(hs.type_index, 12);
+        assert_eq!(map.string_type_index, Some(7));
+        assert_eq!(map.string_array_type_index, Some(8));
+        assert_eq!(map.hash_ref_array_index(), Some(9));
+        assert_eq!(hm.entry_type_index, 10);
+        assert_eq!(hm.type_index, 11);
+        assert_eq!(hs.entry_type_index, 12);
+        assert_eq!(hs.type_index, 13);
         assert!(matches!(map.gc_wasm_ty(&map_ty), ValType::Ref(_)));
         assert!(matches!(map.gc_wasm_ty(&set_ty), ValType::Ref(_)));
         assert_eq!(map.gc_hashmap_rt_names().len(), 10);
