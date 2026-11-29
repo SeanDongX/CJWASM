@@ -8,9 +8,9 @@ func testHashMapFull(): Int64 {
     var result: Int64 = 0
 
     let map = HashMap<Int64, Int64>()
-    map.put(10, 100)
-    map.put(20, 200)
-    map.put(30, 300)
+    map.add(10, 100)
+    map.add(20, 200)
+    map.add(30, 300)
 
     // size
     result = result + map.size  // +3
@@ -20,10 +20,10 @@ func testHashMapFull(): Int64 {
     result = result + (map.get(20) ?? 0)  // +200
 
     // containsKey
-    if (map.containsKey(30) != 0) {
+    if (map.contains(30)) {
         result = result + 1  // +1
     }
-    if (map.containsKey(99) != 0) {
+    if (map.contains(99)) {
         result = result + 10000  // 不应执行
     }
 
@@ -52,10 +52,10 @@ func testHashSet(): Int64 {
     result = result + set.size  // +3
 
     // contains
-    if (set.contains(1) != 0) {
+    if (set.contains(1)) {
         result = result + 10  // +10
     }
-    if (set.contains(99) != 0) {
+    if (set.contains(99)) {
         result = result + 10000  // 不应执行
     }
 
@@ -68,9 +68,9 @@ func testHashSet(): Int64 {
 
 func testArrayListSize(): Int64 {
     let list = ArrayList<Int64>()
-    list.append(10)
-    list.append(20)
-    list.append(30)
+    list.add(10)
+    list.add(20)
+    list.add(30)
 
     return list.size  // 3
 }

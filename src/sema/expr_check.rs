@@ -1197,6 +1197,10 @@ struct Checker<'a> {
     /// → 元素静态类型。用于判定 `removeIf` 谓词的返回类型（cjc 要求 `(T) -> Bool`）。
     /// 每个函数开始时清空，仅登记类型可静态确定的容器绑定。
     cur_elem_tys: HashMap<String, Ty>,
+    /// w97c(NS11)：当前函数内绑定到内建容器（HashSet/ArrayList/HashMap）的变量名
+    /// → 容器名。用于按 cjc 1.0.5 的真实成员面拒绝不存在的成员调用
+    /// （如 `HashSet.isSubsetOf`，真名为 `subsetOf`）。每个函数开始时清空。
+    cur_cont_tys: HashMap<String, String>,
     /// 顶层函数 / 接口函数名 → 各签名的 (参数是否命名参数, 参数是否 Array 类型) 列表。
     /// 用于 6.2.2.1(3)：命名参数必须以 `名字:` 形式传入。
     /// Array 形参可经变长实参糖吸收多余的位置实参（5.3.4），其后的命名参数
@@ -2856,6 +2860,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         self_init_ok: Vec::new(),
         cur_iface_static: false,
         cur_elem_tys: HashMap::new(),
+        cur_cont_tys: HashMap::new(),
         named_call_sigs: collect_named_call_sigs(program),
         user_parents,
         ctor_types,
@@ -3150,7 +3155,30 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
     }
         for iface in &program.interfaces {
         let prev_iface = checker.cur_interface.replace(iface.name.clone());
+        // w97c(NS12)：接口默认方法体内的类型参数运算需按接口/方法的约束判定。
+        let prev_tp_bounds = std::mem::take(&mut checker.active_tp_bounds);
+        for tp in &iface.type_params {
+            checker.active_tp_bounds.entry(tp.clone()).or_default();
+        }
+        for c in &iface.constraints {
+            checker
+                .active_tp_bounds
+                .entry(c.param.clone())
+                .or_default()
+                .extend(c.bounds.iter().cloned());
+        }
         for m in &iface.methods {
+            let method_tp_bounds = checker.active_tp_bounds.clone();
+            for tp in &m.type_params {
+                checker.active_tp_bounds.entry(tp.clone()).or_default();
+            }
+            for c in &m.constraints {
+                checker
+                    .active_tp_bounds
+                    .entry(c.param.clone())
+                    .or_default()
+                    .extend(c.bounds.iter().cloned());
+            }
             let prev_static = checker.cur_iface_static;
             checker.cur_iface_static = m.is_static;
             if let Some(body) = &m.default_body {
@@ -3166,7 +3194,9 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                 checker.in_const_ctx = prev_c;
             }
             checker.cur_iface_static = prev_static;
+            checker.active_tp_bounds = method_tp_bounds;
         }
+        checker.active_tp_bounds = prev_tp_bounds;
         checker.cur_interface = prev_iface;
     }
     for ext in &program.extends {
@@ -3367,6 +3397,15 @@ fn collect_type_methods_props(
 fn collect_owner_members(program: &Program) -> HashMap<String, HashSet<String>> {
     let mut own: HashMap<String, HashSet<String>> = HashMap::new();
     let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+    // w97c(NS11) 修正：extend 块为目标类型追加的成员同样属「该类型可引用的
+    // 成员」——std 测试通过 `extend<T> HashMap<T> <: Arbitrary<T> { func
+    // arbitrary() }` 给内建容器加成员，严格方法名核验须放行。
+    for ext in &program.extends {
+        let s = own.entry(ext.target_type.clone()).or_default();
+        for m in &ext.methods {
+            add_member_and_prop_short(s, &m.name);
+        }
+    }
     for c in &program.classes {
         let mut s: HashSet<String> = c.fields.iter().map(|f| f.name.clone()).collect();
         for m in &c.methods {
@@ -6700,10 +6739,27 @@ impl<'a> Checker<'a> {
         let mut scope = extra.cloned().unwrap_or_default();
         // w93b(NS3)：进入新函数体，容器元素类型表按函数作用域重置。
         self.cur_elem_tys.clear();
+        // w97c(NS11)：容器接收者种类表同样按函数作用域重置。
+        self.cur_cont_tys.clear();
         for p in params {
             // w89a(n06)：登记「变量名 → 声明类型参数名」，供无上界泛型比较判定。
             if let Type::TypeParam(tp) = &p.ty {
                 self.tp_vars.insert(p.name.clone(), tp.clone());
+            }
+            // w97c(NS12)：解析器可能把裸类型形参记为 `Struct("T", [])`；当 T
+            // 是当前函数/接口的已知类型参数时同样登记，供类型参数运算判定。
+            if let Type::Struct(n, args) = &p.ty {
+                if args.is_empty() && self.active_tp_bounds.contains_key(n) {
+                    self.tp_vars.insert(p.name.clone(), n.clone());
+                }
+            }
+            // w97c(NS11)：登记形参的内建容器静态类型（`h: HashSet<T>` 等）。
+            if !p.variadic {
+                if let Type::Struct(name, _) = &p.ty {
+                    if let Some(kind) = container_kind_of_name(name) {
+                        self.cur_cont_tys.insert(p.name.clone(), kind.to_string());
+                    }
+                }
             }
             let ty = if p.variadic {
                 Ty::Unknown
@@ -6787,6 +6843,10 @@ impl<'a> Checker<'a> {
                 if let Pattern::Binding(bn) = pattern {
                     if let Some(et) = self.container_elem_from(ty.as_ref(), value) {
                         self.cur_elem_tys.insert(bn.clone(), et);
+                    }
+                    // w97c(NS11)：登记容器种类，供成员名核验。
+                    if let Some(kind) = self.container_kind_from(ty.as_ref(), value) {
+                        self.cur_cont_tys.insert(bn.clone(), kind.to_string());
                     }
                 }
                 if ann_ty.is_none() {
@@ -6887,6 +6947,10 @@ impl<'a> Checker<'a> {
                 if let Pattern::Binding(bn) = pattern {
                     if let Some(et) = self.container_elem_from(ty.as_ref(), value) {
                         self.cur_elem_tys.insert(bn.clone(), et);
+                    }
+                    // w97c(NS11)：登记容器种类，供成员名核验。
+                    if let Some(kind) = self.container_kind_from(ty.as_ref(), value) {
+                        self.cur_cont_tys.insert(bn.clone(), kind.to_string());
                     }
                 }
                 if ann_ty.is_none() {
@@ -10740,6 +10804,86 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w97c(NS12)：接口默认方法体内，形如 `x + x`（x 为类型参数变量）的运算
+    /// 要求类型参数的上界声明了对应运算符重载。cjc 报
+    /// `invalid binary operator '+' on type 'Generics-T' and 'Generics-T'`
+    /// （b96_n02：`interface I<T> where T <: ToString { func bad(x: T): T { x + x } }`）。
+    fn check_iface_generic_arith(
+        &mut self,
+        op: &BinOp,
+        left: &Expr,
+        right: &Expr,
+        lt: &Ty,
+        rt: &Ty,
+    ) {
+        if self.cur_interface.is_none() || *lt != Ty::Unknown || *rt != Ty::Unknown {
+            return;
+        }
+        let (Expr::Var(l), Expr::Var(r)) = (left, right) else {
+            return;
+        };
+        let (Some(tl), Some(tr)) = (self.tp_vars.get(l).cloned(), self.tp_vars.get(r).cloned())
+        else {
+            return;
+        };
+        if tl != tr {
+            return;
+        }
+        let Some(bounds) = self.active_tp_bounds.get(&tl).cloned() else {
+            return;
+        };
+        let op_name = overload_name(op);
+        if bounds.iter().any(|b| {
+            self.owner_members
+                .get(b)
+                .map_or(false, |s| s.contains(op_name))
+        }) {
+            return;
+        }
+        self.err(format!(
+            "invalid binary operator '{}' on type 'Generics-{}' and 'Generics-{}'（14.1.2(4)）",
+            bin_symbol(op),
+            tl,
+            tr
+        ));
+    }
+
+    /// w97c(NS13)：`catch (e: T)` 的 T 必须是 class 且继承自 `Exception`/`Error`。
+    /// 仅当类型可静态确定为非 Throwable（内建基元/数组/元组等）时报错；类型参数
+    /// 与未知限定名保守跳过。
+    fn check_catch_type(&mut self, t: &crate::ast::Type, seen: &mut HashSet<String>) {
+        let name = match t {
+            crate::ast::Type::Struct(n, _) => Some(n.as_str()),
+            crate::ast::Type::Qualified(parts) => parts.last().map(|s| s.as_str()),
+            // 泛型函数内 `catch (e: T)`、`T <: Exception` 情形保守放行。
+            crate::ast::Type::TypeParam(_) => return,
+            _ => None,
+        };
+        match name {
+            Some(n) => {
+                if self.is_throwable_type(n) {
+                    return;
+                }
+                if !seen.insert(n.to_string()) {
+                    return;
+                }
+                self.err(format!(
+                    "the exception catch type must be class and extends from core.Exception or core.Error: '{}'",
+                    n
+                ));
+            }
+            None => {
+                if !seen.insert(format!("{:?}", t)) {
+                    return;
+                }
+                self.err(
+                    "the exception catch type must be class and extends from core.Exception or core.Error"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     /// 名称对应的类型是否为 `Exception` / `Error`（含经继承链可达者）。
     /// std 内建异常子类（如 ArithmeticException、IndexOutOfBoundsException）
     /// 未在本地程序中定义，按其命名约定（以 Exception/Error 结尾）识别。
@@ -11145,6 +11289,71 @@ impl<'a> Checker<'a> {
             Expr::Array(es) if !es.is_empty() => Some(static_expr_ty(&es[0])),
             _ => None,
         }
+    }
+
+    /// w97c(NS11)：绑定声明的内建容器种类（注解优先，其次 `HashSet<T>(...)` 构造）。
+    fn container_kind_from(&self, ann: Option<&Type>, value: &Expr) -> Option<&'static str> {
+        if let Some(Type::Struct(n, _)) = ann {
+            if let Some(k) = container_kind_of_name(n) {
+                return Some(k);
+            }
+        }
+        match value {
+            Expr::ConstructorCall { name, .. } | Expr::Call { name, .. } => {
+                container_kind_of_name(name)
+            }
+            _ => None,
+        }
+    }
+
+    /// w97c(NS11)：接收者为内建容器变量（或直接构造调用）时返回容器名。
+    fn receiver_container_kind(&self, object: &Expr) -> Option<&'static str> {
+        match object {
+            Expr::Var(n) => self.cur_cont_tys.get(n).and_then(|k| container_kind_of_name(k)),
+            Expr::ConstructorCall { name, .. } | Expr::Call { name, .. } => {
+                container_kind_of_name(name)
+            }
+            _ => None,
+        }
+    }
+
+    /// w97c(NS11)：内建容器接收者的成员名核验（cjc 1.0.5 API 面）。
+    /// `HashSet.isSubsetOf` 等 cjc 不存在的成员按
+    /// `'X' is not a member of class 'TYPE'` 拒绝。
+    fn check_container_member_exists(&mut self, object: &Expr, method: &str) {
+        let Some(kind) = self.receiver_container_kind(object) else {
+            return;
+        };
+        // 用户在同一编译单元内定义了同名类型，或通过 extend 追加了成员：放行。
+        if self.type_names.contains(kind) {
+            return;
+        }
+        if self
+            .owner_members
+            .get(kind)
+            .map_or(false, |s| s.contains(method))
+        {
+            return;
+        }
+        // 程序级 extend 为该容器追加的成员（如 std 测试的 `extend<T> HashMap<T>
+        // <: Arbitrary<T> { func arbitrary() }`）已并入 owner_members。
+        if container_method_allowed(kind, method) {
+            return;
+        }
+        let elem = match object {
+            Expr::Var(n) => self.cur_elem_tys.get(n).cloned(),
+            _ => None,
+        };
+        let display = match (kind, elem) {
+            ("HashMap", Some(t)) => format!("HashMap<{}, ...>", t.name()),
+            ("HashMap", None) => "HashMap<...>".to_string(),
+            (k, Some(t)) => format!("{}<{}>", k, t.name()),
+            (k, None) => format!("{}<...>", k),
+        };
+        self.err(format!(
+            "'{}' is not a member of class '{}'",
+            method, display
+        ));
     }
 
     /// w93b(NS3)：接收者为容器变量时返回其元素类型（用于 removeIf 谓词检查）。
@@ -11621,6 +11830,9 @@ impl<'a> Checker<'a> {
                 for (_, a) in named_args {
                     self.check_expr(a);
                 }
+                // w97c(NS11)：内建容器接收者的成员名按 cjc 1.0.5 真实 API 面核验
+                // （`HashSet.isSubsetOf` 等不存在的成员拒绝，真名 `subsetOf`）。
+                self.check_container_member_exists(object, method);
                 // w93b(NS3)：`removeIf` 谓词须返回 Bool（cjc：expected '(T) -> Bool'）。
                 // 仅当接收者为已登记元素类型的容器变量、且 λ 恰为单参时判定；以元素
                 // 类型绑定该形参后按 λ 体尾表达式推断返回类型，确定非 Bool 才报错。
@@ -13149,10 +13361,28 @@ impl<'a> Checker<'a> {
                 resources,
                 body,
                 catch_var,
+                catch_type,
+                catch_types,
                 catch_body,
+                catch_clauses,
                 finally_body,
-                ..
             } => {
+                // w97c(NS13)：catch 参数类型必须是 Throwable（class 且继承自
+                // core.Exception / core.Error）。cjc：`the exception catch type
+                // must be class and extends from core.Exception or core.Error`
+                // （b96_n07 `catch (e: Int64)`）。
+                let mut seen_catch_tys: HashSet<String> = HashSet::new();
+                if let Some(t) = catch_type {
+                    self.check_catch_type(t, &mut seen_catch_tys);
+                }
+                for t in catch_types {
+                    self.check_catch_type(t, &mut seen_catch_tys);
+                }
+                for clause in catch_clauses {
+                    for t in &clause.types {
+                        self.check_catch_type(t, &mut seen_catch_tys);
+                    }
+                }
                 self.scopes.push(HashMap::new());
                 for (n, e) in resources {
                     let ty = self.check_expr(e);
@@ -13889,10 +14119,13 @@ impl<'a> Checker<'a> {
                 {
                     return Ty::String;
                 }
+                // w97c(NS12)：接口默认方法体中类型参数上的运算需由上界提供。
+                self.check_iface_generic_arith(op, left, right, lt, rt);
                 self.require_same_numeric(op, lt, rt);
                 merged(lt, rt)
             }
             BinOp::Mod => {
+                self.check_iface_generic_arith(op, left, right, lt, rt);
                 self.require_same_integer(op, lt, rt);
                 merged(lt, rt)
             }
@@ -14762,6 +14995,91 @@ fn bind_pattern_unknown_mut(
         }
         _ => {}
     }
+}
+
+/// w97c(NS11)：内建容器名识别（仅 HashSet/ArrayList/HashMap）。
+fn container_kind_of_name(name: &str) -> Option<&'static str> {
+    match name {
+        "HashSet" => Some("HashSet"),
+        "ArrayList" => Some("ArrayList"),
+        "HashMap" => Some("HashMap"),
+        _ => None,
+    }
+}
+
+/// w97c(NS11)：cjc 1.0.5 中 HashSet/ArrayList/HashMap 的 public 成员面。
+///
+/// 来源：std.collection 1.0.5 API（类声明 + 继承接口 Collection/Iterable/
+/// Set/ReadOnlySet/List/ReadOnlyList/Map/ReadOnlyMap/EquatableCollection）。
+/// 属性（size/iterator/first/last 等）在 AST 中可能以方法调用形态出现，一并放行。
+fn container_method_allowed(kind: &str, method: &str) -> bool {
+    let list: &[&str] = match kind {
+        "HashSet" => &[
+            "add",
+            "capacity",
+            "clear",
+            "clone",
+            "contains",
+            "isEmpty",
+            "iterator",
+            "remove",
+            "removeIf",
+            "reserve",
+            "retain",
+            "size",
+            "subsetOf",
+            "toArray",
+            "toString",
+        ],
+        "ArrayList" => &[
+            "add",
+            "capacity",
+            "clear",
+            "clone",
+            "contains",
+            "first",
+            "get",
+            "getRawArray",
+            "isEmpty",
+            "iterator",
+            "last",
+            "of",
+            "remove",
+            "removeIf",
+            "reserve",
+            "reverse",
+            "size",
+            "slice",
+            "sort",
+            "sortBy",
+            "sortDescending",
+            "toArray",
+            "toString",
+        ],
+        "HashMap" => &[
+            "add",
+            "addIfAbsent",
+            "capacity",
+            "clear",
+            "clone",
+            "contains",
+            "entryView",
+            "get",
+            "isEmpty",
+            "iterator",
+            "keys",
+            "remove",
+            "removeIf",
+            "replace",
+            "reserve",
+            "size",
+            "toArray",
+            "toString",
+            "values",
+        ],
+        _ => return true,
+    };
+    list.contains(&method)
 }
 
 #[cfg(test)]
@@ -18510,5 +18828,46 @@ mod tests {
             "struct Pt <: Equatable<Pt> {\n var x: Int64\n init(x: Int64) { this.x = x }\n public operator func ==(o: Pt): Bool { return x == o.x }\n public operator func !=(o: Pt): Bool { return x != o.x }\n}\nmain() { let p = [Pt(1)]\n println(p.contains(Pt(1))) }",
         );
         assert_ok("main() { let a = [1, 2]\n println(a.indexOf(2).isSome()) }");
+    }
+
+    // w97c(NS11)：HashSet.isSubsetOf 不是 cjc 1.0.5 的成员（真名 subsetOf）。
+    #[test]
+    fn test_w97c_hset_is_subset_of_rejected() {
+        assert_err(
+            "import std.collection.*\nmain() { let s = HashSet<String>([\"a\"])\n let t = HashSet<String>([\"a\"])\n println(s.isSubsetOf(t)) }",
+            "is not a member of class 'HashSet<String>'",
+        );
+        assert_err(
+            "import std.collection.*\nmain() { let a = HashSet<Int64>([1])\n let b = HashSet<Int64>([1])\n println(a.isSubsetOf(b)) }",
+            "is not a member of class 'HashSet<Int64>'",
+        );
+        // 真名 subsetOf 放行。
+        assert_ok(
+            "import std.collection.*\nmain() { let s = HashSet<String>([\"a\"])\n let t = HashSet<String>([\"a\"])\n println(s.subsetOf(t)) }",
+        );
+    }
+
+    // w97c(NS12)：接口默认方法体中的类型参数运算超出约束（b96_n02）。
+    #[test]
+    fn test_w97c_iface_default_generic_arith_rejected() {
+        assert_err(
+            "interface I<T> where T <: ToString {\n func bad(x: T): T { return x + x }\n}\nmain() { 0 }",
+            "invalid binary operator '+' on type 'Generics-T'",
+        );
+        // 上界接口声明了 operator + 时放行。
+        assert_ok(
+            "interface IAdd<T> {\n operator func +(rhs: T): T\n}\ninterface I<T> where T <: IAdd<T> {\n func good(x: T): T { return x + x }\n}\nmain() { 0 }",
+        );
+    }
+
+    // w97c(NS13)：catch 参数类型必须是 Exception/Error 的子类（b96_n07）。
+    #[test]
+    fn test_w97c_catch_non_throwable_rejected() {
+        assert_err(
+            "main() { try { throw Exception(\"boom\") } catch (e: Int64) { println(e) } }",
+            "the exception catch type must be class and extends from core.Exception or core.Error",
+        );
+        assert_ok("main() { try { throw Exception(\"boom\") } catch (e: Exception) { println(e) } }");
+        assert_ok("class E <: Exception {\n init() { super(\"e\") }\n}\nmain() { try { throw E() } catch (e: E) { println(e) } }");
     }
 }

@@ -678,8 +678,10 @@ impl<'a> LoweringContext<'a> {
     /// w57a：新增位置实参静态类型过滤（同 arity 不同形参类型的重载如
     /// `init(a: Int64, b: String)` 与 `init(x: String, y: Int64)` 必须按类型区分），
     /// 并按（名字, 类型）去重候选（此前仅按名字去重会丢掉同名不同类型的重载）。
-    /// 优先精确 arity（位置数 + 命名数 == 形参数），其次要求所有命名实参都能在
-    /// 形参名中找到且位置实参类型与形参相容，最后取形参数最多者。找不到返回 None。
+    /// 仅保留「本次调用可合法完成」的候选：未被位置实参覆盖的形参须有命名实参
+    /// 或默认值（w97b NFB3）。优先精确 arity（位置数 + 命名数 == 形参数），其次
+    /// 要求所有命名实参都能在形参名中找到且位置实参类型与形参相容，最后取形参
+    /// 数最多者。找不到返回 None。
     fn find_init_overload(
         &self,
         class_name: &str,
@@ -719,6 +721,14 @@ impl<'a> LoweringContext<'a> {
             .filter(|p| {
                 p.len() >= positional
                     && named.iter().all(|n| p.iter().any(|pp| &pp.name == n))
+                    // w97b(NFB3)：未被位置实参覆盖的形参须由命名实参或默认值供给；
+                    // 否则该 init 不能被本次调用选中（官方语义：缺省实参只能落在
+                    // 带默认值的形参上）。此前仅按 arity 取最大候选，`D7()` 会误选
+                    // `init(x, y)`（y 零填充）而非 `init(x!: Int64 = 5)`，委派转发
+                    // 拿到 0。
+                    && (positional.min(p.len())..p.len()).all(|i| {
+                        p[i].default.is_some() || named.iter().any(|n| n == &p[i].name)
+                    })
                     && (0..positional.min(arg_types.len()))
                         .all(|i| compat(&p[i], &arg_types[i]))
             })
@@ -26502,6 +26512,40 @@ mod tests {
         ).expect("应找到 (String,Int64) 重载");
         assert_eq!(p2[0].name, "x");
         assert_eq!(p2[1].name, "y");
+    }
+
+    // w97b(NFB3)：零实参调用须选择「剩余形参均可缺省」的 init，而非形参数
+    // 更多但含必填形参的重载。此前后者被选中并以零填充，委派转发默认值读到 0。
+    #[test]
+    fn test_find_init_overload_prefers_defaulted() {
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new();
+        let mk = |name: &str, ty: crate::ast::Type, default: Option<crate::ast::Expr>|
+            crate::ast::Param {
+                name: name.to_string(),
+                ty,
+                default,
+                variadic: false,
+                is_named: false,
+                is_inout: false,
+            };
+        let mut fp: HashMap<String, Vec<crate::ast::Param>> = HashMap::new();
+        fp.insert(
+            "__D_init$1$Int64".to_string(),
+            vec![mk("x", Type::Int64, Some(crate::ast::Expr::Integer(5)))],
+        );
+        fp.insert(
+            "__D_init$2$Int64$Int64".to_string(),
+            vec![mk("x", Type::Int64, None), mk("y", Type::Int64, None)],
+        );
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let p = ctx.find_init_overload("D", 0, &[], &[])
+            .expect("零实参应选中带默认值的 init");
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].name, "x");
+        assert!(p[0].default.is_some());
     }
 
     // w57a：struct 嵌套值语义字段深拷贝——copy_struct_value 在浅拷贝后应追加一段

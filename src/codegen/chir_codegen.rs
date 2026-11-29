@@ -9198,12 +9198,150 @@ impl CHIRCodeGen {
         f
     }
 
+    /// w97a（NFB1）：开放寻址（线性探测）删除的「后向簇重排」。
+    ///
+    /// 直接清 occupied 会在探测链中间留下空槽，使后续本应探测越过该槽的键
+    /// 不可达（cjc `contains` 为 true 而 cjwasm 为 false）。此处按标准
+    /// backward-shift deletion：从空洞 hole 之后沿簇前进，把「home 槽不在
+    /// 环区间 (hole, j] 内」的条目依次后移入空洞，最终在空洞处清 occupied=0。
+    /// 维持「任一键从其 home 槽到自身槽位之间无空槽」的不变式，contains/grow
+    /// 等既有探测逻辑无需改动。
+    ///
+    /// 约定（调用方提供局部编号）：cap 为桶数、entries 为桶数组、hole 为被删
+    /// 槽位（进入时其 occupied 仍为 1，助手负责最终清零）；addr/j/addr_j/k 为
+    /// i32 暂存；val_i64 保存条目键值；str_hash 为 Some((__str_hash 索引, h_i64
+    /// 局部)) 时按字符串内容哈希，None 时按 i64 值 `v ^ (v>>32)` 哈希。
+    fn emit_hashset_backshift_delete(
+        f: &mut wasm_encoder::Function,
+        cap: u32,
+        entries: u32,
+        hole: u32,
+        addr: u32,
+        j: u32,
+        addr_j: u32,
+        k: u32,
+        val_i64: u32,
+        str_hash: Option<(u32, u32)>,
+    ) {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // j = hole
+        f.instruction(&LocalGet(hole));
+        f.instruction(&LocalSet(j));
+        f.instruction(&Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+        {
+            // j = (j + 1) % cap
+            f.instruction(&LocalGet(j));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Add);
+            f.instruction(&LocalGet(cap));
+            f.instruction(&I32RemU);
+            f.instruction(&LocalSet(j));
+            // addr_j = entries + j*12
+            f.instruction(&LocalGet(entries));
+            f.instruction(&LocalGet(j));
+            f.instruction(&I32Const(12));
+            f.instruction(&I32Mul);
+            f.instruction(&I32Add);
+            f.instruction(&LocalSet(addr_j));
+            // 空槽 → 结束
+            f.instruction(&LocalGet(addr_j));
+            f.instruction(&I32Load(mem(8, 2)));
+            f.instruction(&I32Eqz);
+            f.instruction(&BrIf(1));
+            // val = i64load(addr_j)
+            f.instruction(&LocalGet(addr_j));
+            f.instruction(&I64Load(mem(0, 3)));
+            f.instruction(&LocalSet(val_i64));
+            // k = (hash(val) & 0x7fffffff) % cap
+            if let Some((h_fn, h_tmp)) = str_hash {
+                f.instruction(&LocalGet(val_i64));
+                f.instruction(&I32WrapI64);
+                f.instruction(&Call(h_fn));
+                f.instruction(&LocalSet(h_tmp));
+                f.instruction(&LocalGet(h_tmp));
+                f.instruction(&LocalGet(h_tmp));
+            } else {
+                f.instruction(&LocalGet(val_i64));
+                f.instruction(&LocalGet(val_i64));
+            }
+            f.instruction(&I64Const(32));
+            f.instruction(&I64ShrU);
+            f.instruction(&I64Xor);
+            f.instruction(&I32WrapI64);
+            f.instruction(&I32Const(0x7fffffff));
+            f.instruction(&I32And);
+            f.instruction(&LocalGet(cap));
+            f.instruction(&I32RemU);
+            f.instruction(&LocalSet(k));
+            // 是否后移：(j>hole && (k<=hole || k>j)) || (j<hole && (k<=hole && k>j))
+            f.instruction(&LocalGet(j));
+            f.instruction(&LocalGet(hole));
+            f.instruction(&I32GtU);
+            f.instruction(&LocalGet(k));
+            f.instruction(&LocalGet(hole));
+            f.instruction(&I32LeU);
+            f.instruction(&LocalGet(k));
+            f.instruction(&LocalGet(j));
+            f.instruction(&I32GtU);
+            f.instruction(&I32Or);
+            f.instruction(&I32And);
+            f.instruction(&LocalGet(j));
+            f.instruction(&LocalGet(hole));
+            f.instruction(&I32LtU);
+            f.instruction(&LocalGet(k));
+            f.instruction(&LocalGet(hole));
+            f.instruction(&I32LeU);
+            f.instruction(&LocalGet(k));
+            f.instruction(&LocalGet(j));
+            f.instruction(&I32GtU);
+            f.instruction(&I32And);
+            f.instruction(&I32And);
+            f.instruction(&I32Or);
+            f.instruction(&If(wasm_encoder::BlockType::Empty));
+            {
+                // addr = entries + hole*12；条目 j → hole
+                f.instruction(&LocalGet(entries));
+                f.instruction(&LocalGet(hole));
+                f.instruction(&I32Const(12));
+                f.instruction(&I32Mul);
+                f.instruction(&I32Add);
+                f.instruction(&LocalSet(addr));
+                f.instruction(&LocalGet(addr));
+                f.instruction(&LocalGet(val_i64));
+                f.instruction(&I64Store(mem(0, 3)));
+                f.instruction(&LocalGet(addr));
+                f.instruction(&I32Const(1));
+                f.instruction(&I32Store(mem(8, 2)));
+                // hole = j
+                f.instruction(&LocalGet(j));
+                f.instruction(&LocalSet(hole));
+            }
+            f.instruction(&End);
+            f.instruction(&Br(0));
+        }
+        f.instruction(&End);
+        f.instruction(&End);
+        // 清最终空洞 occupied = 0
+        f.instruction(&LocalGet(entries));
+        f.instruction(&LocalGet(hole));
+        f.instruction(&I32Const(12));
+        f.instruction(&I32Mul);
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(addr));
+        f.instruction(&LocalGet(addr));
+        f.instruction(&I32Const(0));
+        f.instruction(&I32Store(mem(8, 2)));
+    }
+
     /// __hashset_remove(set: i32, val: i64)：12 字节条目 [val:i64 @0][occupied:i32 @8]。
     fn emit_hashset_remove(&self) -> wasm_encoder::Function {
         use wasm_encoder::Instruction::*;
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
-        // params 0=set,1=val; locals 2=cap,3=entries,4=idx,5=probes,6=addr (i32)
-        let mut f = wasm_encoder::Function::new(vec![(5, ValType::I32)]);
+        // params 0=set,1=val; locals 2=cap,3=entries,4=idx/hole,5=probes,6=addr (i32)
+        // w97a（NFB1）：7=j 8=addr_j 9=k(home) (i32)，10=entry_val (i64)。
+        let mut f = wasm_encoder::Function::new(vec![(8, ValType::I32), (1, ValType::I64)]);
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(4, 2)));
         f.instruction(&LocalSet(2)); // cap
@@ -9244,16 +9382,15 @@ impl CHIRCodeGen {
             f.instruction(&I32Load(mem(8, 2)));
             f.instruction(&I32Eqz);
             f.instruction(&BrIf(1));
-            // val == param → clear occupied, size--, return
+            // val == param → 后向簇重排删除，size--，return
             f.instruction(&LocalGet(6));
             f.instruction(&I64Load(mem(0, 3)));
             f.instruction(&LocalGet(1));
             f.instruction(&I64Eq);
             f.instruction(&If(wasm_encoder::BlockType::Empty));
             {
-                f.instruction(&LocalGet(6));
-                f.instruction(&I32Const(0));
-                f.instruction(&I32Store(mem(8, 2)));
+                // w97a（NFB1）：hole=4（idx），用后向簇重排维护探测链。
+                Self::emit_hashset_backshift_delete(&mut f, 2, 3, 4, 6, 7, 8, 9, 10, None);
                 f.instruction(&LocalGet(0));
                 f.instruction(&LocalGet(0));
                 f.instruction(&I32Load(mem(0, 2)));
@@ -9473,8 +9610,10 @@ impl CHIRCodeGen {
         let str_eq_idx = self.func_indices[RT_CHK_STR_EQ];
         // params 0=set,1=key; locals 2=cap 3=buckets 4=idx 5=probes 6=entry (i32); 7=h(i64)
         // w96a（NF22）：8=ord 9=olen 10=j 11=k（插入序表压缩）。
+        // w97a（NFB1）：12=j 13=addr_j 14=home (i32)，15=entry_val 16=h_tmp (i64)。
         let mut f = wasm_encoder::Function::new(vec![
             (5, ValType::I32), (1, ValType::I64), (4, ValType::I32),
+            (3, ValType::I32), (2, ValType::I64),
         ]);
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(4, 2)));
@@ -9522,9 +9661,10 @@ impl CHIRCodeGen {
             f.instruction(&Call(str_eq_idx));
             f.instruction(&If(wasm_encoder::BlockType::Empty));
             {
-                f.instruction(&LocalGet(6));
-                f.instruction(&I32Const(0));
-                f.instruction(&I32Store(mem(8, 2)));
+                // w97a（NFB1）：hole=4（idx），后向簇重排维护探测链（str 版本按内容哈希）。
+                Self::emit_hashset_backshift_delete(
+                    &mut f, 2, 3, 4, 6, 12, 13, 14, 15, Some((str_hash_idx, 16)),
+                );
                 f.instruction(&LocalGet(0));
                 f.instruction(&LocalGet(0));
                 f.instruction(&I32Load(mem(0, 2)));
@@ -12737,6 +12877,16 @@ impl CHIRCodeGen {
                             func.instruction(&Instruction::I32Eq);
                         }
                     };
+                    }
+                    // w97b(NFB2)：字面量臂此前从不发射 arm.guard——`case 0 | 2 where cond`
+                    // 恒走命中分支。字面量命中后短路求值守卫（仅命中时求值，与枚举
+                    // 变体/类型测试臂一致），结果与命中条件按逻辑与合并。
+                    if let Some(guard_expr) = &arm.guard {
+                        func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                        self.emit_guard_cond(guard_expr, func);
+                        func.instruction(&Instruction::Else);
+                        func.instruction(&Instruction::I32Const(0));
+                        func.instruction(&Instruction::End);
                     }
                     func.instruction(&Instruction::If(block_ty));
                     self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
@@ -16264,6 +16414,27 @@ mod tests {
         assert_eq!(
             gen.static_global_indices.get("__static_C_s").map(|&(i, _)| i),
             Some(5)
+        );
+    }
+
+    #[test]
+    fn test_w97a_backshift_delete_encodes() {
+        // w97a（NFB1）：后向簇重排删除助手应产生可编码的非平凡指令流。
+        // 局部编号采用 i64 remove 布局：cap=2 entries=3 hole=4 addr=6
+        // j=7 addr_j=8 k(home)=9 val_i64=10。
+        let mut f = wasm_encoder::Function::new([
+            (8u32, ValType::I32),
+            (1u32, ValType::I64),
+        ]);
+        CHIRCodeGen::emit_hashset_backshift_delete(
+            &mut f, 2, 3, 4, 6, 7, 8, 9, 10, None,
+        );
+        let mut bytes = Vec::new();
+        <wasm_encoder::Function as wasm_encoder::Encode>::encode(&f, &mut bytes);
+        assert!(
+            bytes.len() > 32,
+            "backshift body should be non-trivial, got {} bytes",
+            bytes.len()
         );
     }
 }

@@ -1115,6 +1115,25 @@ impl TypeInferenceContext {
                 }
             }
 
+            // w97a（NFB4）：`opt ?? default` 的结果类型为 Option 载荷 T
+            //（与 lower_expr 的 NullCoalesce result_ty 计算一致）。此前落入
+            // 兜底 Int32，使以 `??` 结果为接收者的方法派发把 String 当标量：
+            // `(m.get(k) ?? "").toRuneArray()` / `.toAsciiUpper()` / `.contains()`
+            // 无法分派，产出垃圾（size 恰好走通用长度路径而侥幸通过）。
+            Expr::NullCoalesce { option, default } => {
+                let payload = match self.infer_expr(option) {
+                    Ok(Type::Option(inner)) => Some(*inner),
+                    Ok(Type::Struct(n, a)) if n == "Option" && a.len() == 1 => {
+                        Some(a[0].clone())
+                    }
+                    _ => None,
+                };
+                match payload {
+                    Some(t) => Ok(t),
+                    None => self.infer_expr(default),
+                }
+            }
+
             // 其他表达式：保守推断为对象引用 (I32)
             _ => Ok(Type::Int32),
         }
@@ -3858,5 +3877,42 @@ fn collect_tp_names_infer(ty: &Type, out: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests_w97a {
+    use super::*;
+
+    #[test]
+    fn test_w97a_infer_null_coalesce_payload() {
+        // w97a（NFB4）：`Option<T> ?? default` 的结果类型是 Option 载荷 T，
+        // 使以 ?? 结果为接收者的方法派发能识别真实静态类型（此前兜底 Int32，
+        // 令 `(m.get(k) ?? "").toRuneArray()` 等字符串方法无法分派）。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.add_local("o".into(), Type::Option(Box::new(Type::String)));
+        let expr = Expr::NullCoalesce {
+            option: Box::new(Expr::Var("o".into())),
+            default: Box::new(Expr::String("x".into())),
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::String);
+    }
+
+    #[test]
+    fn test_w97a_infer_null_coalesce_nested_option() {
+        // 嵌套 Option：`Option<Option<Int64>> ?? _` 结果为 Option<Int64>。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.add_local(
+            "o".into(),
+            Type::Option(Box::new(Type::Option(Box::new(Type::Int64)))),
+        );
+        let expr = Expr::NullCoalesce {
+            option: Box::new(Expr::Var("o".into())),
+            default: Box::new(Expr::Integer(0)),
+        };
+        assert_eq!(
+            ctx.infer_expr(&expr).unwrap(),
+            Type::Option(Box::new(Type::Int64))
+        );
     }
 }
