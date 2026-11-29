@@ -31,11 +31,23 @@ fn assert_valid_wasm(wasm: &[u8]) {
     assert_eq!(&wasm[4..8], [1, 0, 0, 0], "bad wasm version");
 }
 
+/// w78b（项 1）：这些用例的递归下降（monomorph/lower/drop）在 debug 模式默认 2MB
+/// 线程栈下会溢出。将用例放到 32MB 栈的线程中运行并 join，使默认 `cargo test` 全过。
+fn run_with_big_stack<F: FnOnce() + Send + 'static>(f: F) {
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(f)
+        .expect("spawn big-stack test thread")
+        .join()
+        .expect("big-stack test thread panicked");
+}
+
 /// D7：`Any = Option<...>` 后的 `case x: Option<...>` 必须降为
 /// `TypeTest{ test: Tag(ANY_TAG_OBJECT=200), binding_wasm_ty: I32 }`，
 /// 绑定盒载荷（Option 盒引用）。此前该模式退化为恒匹配 Binding（载荷丢失）。
 #[test]
 fn test_w74b_any_option_type_pattern_binds_box_ref() {
+    run_with_big_stack(|| {
     let src = r#"
 main() {
     let a: Any = Option<Option<Int64>>.Some(Option<Int64>.Some(42))
@@ -55,6 +67,7 @@ main() {
         dbg.contains(&format!("Tag({})", cjwasm::chir::ANY_TAG_OBJECT)),
         "Option 类型模式应以 Tag(ANY_TAG_OBJECT) 判别（盒 tag 200）"
     );
+    });
 }
 
 /// D4：实现 Hashable 的 class 作 HashMap 键的完整流水线可编译为合法 WASM
@@ -62,6 +75,7 @@ main() {
 /// 该程序同时覆盖 put/get/contains/size + 重复键更新。
 #[test]
 fn test_w74b_class_key_compiles() {
+    run_with_big_stack(|| {
     let src = r#"
 import std.collection.*
 class K <: Hashable & Equatable<K> {
@@ -84,6 +98,7 @@ main() {
 "#;
     let (_chir, wasm) = lower_and_generate(src);
     assert_valid_wasm(&wasm);
+    });
 }
 
 /// D5：`HashMap<Option<Int64>, Int64>` 的完整流水线（None + Some 键、put/get/
@@ -91,6 +106,7 @@ main() {
 /// 同序发射（RT_NAMES/lower.rs 镜像/RT_PARAM_TYPES 三表一致）。
 #[test]
 fn test_w74b_option_key_compiles() {
+    run_with_big_stack(|| {
     let src = r#"
 import std.collection.*
 main() {
@@ -106,4 +122,5 @@ main() {
 "#;
     let (_chir, wasm) = lower_and_generate(src);
     assert_valid_wasm(&wasm);
+    });
 }

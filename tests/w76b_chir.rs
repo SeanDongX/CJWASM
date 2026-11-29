@@ -33,9 +33,21 @@ fn assert_valid_wasm(wasm: &[u8]) {
     assert_eq!(&wasm[4..8], [1, 0, 0, 0], "bad wasm version");
 }
 
+/// w78b（项 1）：用例的递归下降在 debug 模式默认 2MB 线程栈下会溢出。
+/// 将用例放到 32MB 栈的线程中运行并 join，使默认 `cargo test` 全过。
+fn run_with_big_stack<F: FnOnce() + Send + 'static>(f: F) {
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(f)
+        .expect("spawn big-stack test thread")
+        .join()
+        .expect("big-stack test thread panicked");
+}
+
 /// D4：泛型接口默认方法按实现类型特化为 `Owner.method`，返回类型代入 T。
 #[test]
 fn test_w76b_generic_iface_default_methods_specialized() {
+    run_with_big_stack(|| {
     let src = r#"
 interface I<T> {
     func f(x: T): T
@@ -74,11 +86,13 @@ main() {
     assert_eq!(inc_twice.params.last().map(|p| p.ty.clone()), Some(Type::Int64));
     let wrap_twice = find("WrapS.twice");
     assert_eq!(wrap_twice.params.last().map(|p| p.ty.clone()), Some(Type::String));
+    });
 }
 
 /// D2：泛型 struct 字段闭包的 λ 合成签名按字段函数类型（T 已代入）生成。
 #[test]
 fn test_w76b_generic_struct_closure_field_lambda_signature() {
+    run_with_big_stack(|| {
     let src = r#"
 struct Holder<T> {
     let fn: (T) -> T
@@ -112,11 +126,13 @@ main() {
         lambdas.iter().map(|f| (&f.name, &f.return_ty)).collect::<Vec<_>>());
     assert!(has_sig(&Type::String), "缺少 (String)->String 的 λ 合成");
     assert!(has_sig(&Type::Bool), "缺少 (Bool)->Bool 的 λ 合成");
+    });
 }
 
 /// D6：`Any as 内建类型` 推断为 Option<T>；`Box<Any>` 构造可编译为合法 wasm。
 #[test]
 fn test_w76b_any_cast_infers_option_and_boxing_compiles() {
+    run_with_big_stack(|| {
     let src = r#"
 class Box<T> {
     let v: T
@@ -148,4 +164,5 @@ main() {
     // 完整流水线可编译为合法 wasm。
     let (_chir, wasm) = lower_and_generate(src);
     assert_valid_wasm(&wasm);
+    });
 }

@@ -1280,8 +1280,19 @@ impl TypeInferenceContext {
                             .iter()
                             .find(|(ps, _)| ps.len() == _args.len())
                             .or_else(|| cands.first());
-                        if let Some((_, ret)) = picked {
-                            return Ok(Self::subst_named_params(ret, tps, args));
+                        if let Some((ps, decl_ret)) = picked {
+                            let ret = Self::subst_named_params(decl_ret, tps, args);
+                            // w77a：类级实参代入后仍含方法级 TypeParam（如
+                            // `map<U>: Box<U>`）时，按 λ 实参推断 U 并代入，
+                            // 使链式 `b.map{...}.map{...}` 的外层 receiver 类型正确。
+                            if ty_has_type_param(&ret) {
+                                if let Some(r) = self.infer_iface_method_ret(
+                                    ps, decl_ret, tps, args, _args,
+                                ) {
+                                    return Ok(r);
+                                }
+                            }
+                            return Ok(ret);
                         }
                     }
                 }
@@ -1462,6 +1473,101 @@ impl TypeInferenceContext {
             )
         };
         is_int(param) && is_int(arg)
+    }
+
+    /// w77a：收集类型中出现的类型参数名（首次出现顺序，去重）。用于接口方法级
+    /// 泛型返回（`func map<U>(f: (T) -> U): Box<U>`）的类型实参推断。
+    fn collect_type_param_names_into(ty: &Type, out: &mut Vec<String>) {
+        match ty {
+            Type::TypeParam(n) => {
+                if !out.iter().any(|x| x == n) {
+                    out.push(n.clone());
+                }
+            }
+            Type::Array(t) | Type::VArray(t, _) | Type::Option(t) | Type::Slice(t) => {
+                Self::collect_type_param_names_into(t, out)
+            }
+            Type::Result(a, b) | Type::Map(a, b) => {
+                Self::collect_type_param_names_into(a, out);
+                Self::collect_type_param_names_into(b, out);
+            }
+            Type::Struct(_, a) | Type::Tuple(a) => {
+                for t in a {
+                    Self::collect_type_param_names_into(t, out);
+                }
+            }
+            Type::Function { params, ret } => {
+                for p in params {
+                    Self::collect_type_param_names_into(p, out);
+                }
+                if let Some(r) = ret.as_ref().as_ref() {
+                    Self::collect_type_param_names_into(r, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// w77a：接口方法级泛型返回的类型实参推断。
+    ///
+    /// `b.map { s => s.size }`（`b: Box<String>`）的接口声明返回 `Box<U>`
+    /// （U 为方法级类型参数）。此前 iface_methods 只代入接收者的类级实参
+    /// （T=String），返回仍含未绑定 `U`；当该结果再作为链式调用的 receiver
+    /// （`b.map{...}.map{...}`）时，外层方法按 `Box<U>` 解析失败，静默返回空。
+    /// 这里按 λ 实参的返回类型推断并代入方法级 U，得到 `Box<Int64>`。
+    fn infer_iface_method_ret(
+        &self,
+        decl_params: &[Type],
+        decl_ret: &Type,
+        class_names: &[String],
+        class_vals: &[Type],
+        args_expr: &[Expr],
+    ) -> Option<Type> {
+        let sig_params: Vec<Type> = decl_params
+            .iter()
+            .map(|p| Self::subst_named_params(p, class_names, class_vals))
+            .collect();
+        let ret_sub = Self::subst_named_params(decl_ret, class_names, class_vals);
+        let mut order: Vec<String> = Vec::new();
+        for p in &sig_params {
+            Self::collect_type_param_names_into(p, &mut order);
+        }
+        Self::collect_type_param_names_into(&ret_sub, &mut order);
+        if order.is_empty() {
+            return None;
+        }
+        let mut mb: HashMap<String, Type> = HashMap::new();
+        for (i, e) in args_expr.iter().enumerate() {
+            let Some(pt) = sig_params.get(i) else { break };
+            if let (
+                Type::Function { params: fps, ret: fret },
+                Expr::Lambda { params: lps, body, .. },
+            ) = (pt, e)
+            {
+                let mut sub = self.clone();
+                for ((pname, _), ft) in lps.iter().zip(fps.iter()) {
+                    sub.add_local(pname.clone(), ft.clone());
+                }
+                if let Ok(bt) = sub.infer_expr(body) {
+                    if let Some(Type::TypeParam(m)) = fret.as_ref().as_ref() {
+                        if !ty_has_type_param(&bt)
+                            && !matches!(bt, Type::Unit | Type::Nothing)
+                        {
+                            mb.insert(m.clone(), bt);
+                        }
+                    }
+                }
+            }
+        }
+        if !order.iter().all(|m| mb.contains_key(m)) {
+            return None;
+        }
+        let vals: Vec<Type> = order.iter().map(|m| mb[m].clone()).collect();
+        let ret = Self::subst_named_params(&ret_sub, &order, &vals);
+        if ty_has_type_param(&ret) {
+            return None;
+        }
+        Some(ret)
     }
 
     /// w76b（D4）：按名字把类型形参替换为给定实参（递归进容器/函数类型）。
@@ -2909,6 +3015,44 @@ is_c: false,
         assert_eq!(
             ctx.infer_unary_result(&UnaryOp::Not, &Type::Bool).unwrap(),
             Type::Bool
+        );
+    }
+
+    #[test]
+    fn test_w77a_iface_method_level_generic_return() {
+        // w77a：接口 `func map<U>(f: (T) -> U): Box<U>` 的接收者为 `Box<String>`，
+        // λ `{ s => s.size }` 应推断 U=Int64，返回 `Box<Int64>`（而非含未绑定 U）。
+        let ctx = TypeInferenceContext::new();
+        let decl_params = vec![Type::Function {
+            params: vec![Type::TypeParam("T".into())],
+            ret: Box::new(Some(Type::TypeParam("U".into()))),
+        }];
+        let decl_ret = Type::Struct("Box".into(), vec![Type::TypeParam("U".into())]);
+        let lambda = Expr::Lambda {
+            params: vec![("s".to_string(), Type::Int64)],
+            param_annotated: vec![false],
+            return_type: None,
+            body: Box::new(Expr::MethodCall {
+                object: Box::new(Expr::Var("s".into())),
+                method: "size".into(),
+                args: vec![],
+                named_args: vec![],
+                type_args: None,
+            }),
+        };
+        let class_names = vec!["T".to_string()];
+        let class_vals = vec![Type::String];
+        let got = ctx.infer_iface_method_ret(
+            &decl_params,
+            &decl_ret,
+            &class_names,
+            &class_vals,
+            std::slice::from_ref(&lambda),
+        );
+        assert_eq!(
+            got,
+            Some(Type::Struct("Box".into(), vec![Type::Int64])),
+            "U must be inferred from lambda body as Int64"
         );
     }
 }
