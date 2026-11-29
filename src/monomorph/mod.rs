@@ -112,7 +112,7 @@ fn sorted_insts(insts: &HashSet<(String, Vec<Type>)>) -> Vec<(String, Vec<Type>)
 }
 
 /// 在类型中替换 TypeParam
-fn substitute_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
+pub(crate) fn substitute_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
     match ty {
         Type::TypeParam(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
         // w58c：部分 AST 路径把单大写字母类型参数解析成无实参的 Struct("T")，
@@ -1879,12 +1879,27 @@ impl AstWalk for Expr {
                 left.walk(f);
                 right.walk(f);
             }
-            Call { args, .. } => args.iter().for_each(|a| a.walk(f)),
-            MethodCall { object, args, .. } => {
+            // w84b(D1)：具名实参同样可能携带函数值/λ（如 `sort(xs, by: cmpP)`），
+            // 遗漏会使被值引用的顶层函数不生成 `__funcval_*` thunk，比较器入口
+            // 按未初始化指针调用 → indirect call type mismatch。
+            Call { args, named_args, .. } => {
+                args.iter().for_each(|a| a.walk(f));
+                named_args.iter().for_each(|(_, a)| a.walk(f));
+            }
+            MethodCall { object, args, named_args, .. } => {
                 object.walk(f);
                 args.iter().for_each(|a| a.walk(f));
+                named_args.iter().for_each(|(_, a)| a.walk(f));
             }
-            SuperCall { args, .. } => args.iter().for_each(|a| a.walk(f)),
+            Invoke { callee, args, named_args } => {
+                callee.walk(f);
+                args.iter().for_each(|a| a.walk(f));
+                named_args.iter().for_each(|(_, a)| a.walk(f));
+            }
+            SuperCall { args, named_args, .. } => {
+                args.iter().for_each(|a| a.walk(f));
+                named_args.iter().for_each(|(_, a)| a.walk(f));
+            }
             If {
                 cond,
                 then_branch,
@@ -1939,7 +1954,10 @@ impl AstWalk for Expr {
                     v.walk(f);
                 }
             }
-            ConstructorCall { args, .. } => args.iter().for_each(|a| a.walk(f)),
+            ConstructorCall { args, named_args, .. } => {
+                args.iter().for_each(|a| a.walk(f));
+                named_args.iter().for_each(|(_, a)| a.walk(f));
+            }
             Field { object, .. } => object.walk(f),
             Range { start, end, .. } => {
                 start.walk(f);
@@ -2219,7 +2237,7 @@ fn scan_method_calls(stmts: &[Stmt], out: &mut HashSet<(String, Vec<Type>)>) {
 }
 
 /// w72c：方法级类型实参 → 方法短名修饰后缀（`map` + [Int64] → `map$Int64`）。
-fn method_mangled_short(short: &str, type_args: &[Type]) -> String {
+pub(crate) fn method_mangled_short(short: &str, type_args: &[Type]) -> String {
     if type_args.is_empty() {
         short.to_string()
     } else {
@@ -6074,5 +6092,25 @@ is_c: false,
             "implicit nested map instance {} must be generated",
             spec_name
         );
+    }
+
+    #[test]
+    fn test_w84b_astwalk_visits_named_args() {
+        // w84b(D1)：具名实参中的函数值引用必须被 AstWalk 访问，否则
+        // `sort(xs, by: cmpP)` 不会生成 __funcval_cmpP thunk（比较器入口 trap）。
+        let expr = Expr::Call {
+            name: "sort".to_string(),
+            type_args: None,
+            args: vec![Expr::Var("xs".to_string())],
+            named_args: vec![("by".to_string(), Expr::Var("cmpP".to_string()))],
+        };
+        let mut seen = Vec::new();
+        expr.walk(&mut |e: &Expr| {
+            if let Expr::Var(n) = e {
+                seen.push(n.clone());
+            }
+        });
+        assert!(seen.iter().any(|n| n == "cmpP"), "named arg 中的函数引用未被访问");
+        assert!(seen.iter().any(|n| n == "xs"));
     }
 }

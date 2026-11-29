@@ -2987,7 +2987,11 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                         mutable: f.is_mut || deferred_let,
                         const_int: None,
                         explicit_bool: false,
-                        uninit_let: false,
+                        // w85b（n03）：无默认初始化器的实例 let 字段属于「延迟赋值」，
+                        // 必须在 init 内恰好赋值一次；标记 uninit_let 使其赋值经
+                        // deferred_state 状态机（与局部延迟 let 同规则），从而拒绝
+                        // init 内直线第二次赋值，同时保留 if/else 逐分支初始化正例。
+                        uninit_let: deferred_let,
                         const_decl: false,
                     },
                 )
@@ -3018,7 +3022,21 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         if let Some(init) = &cls.init {
             let prev_c = checker.in_const_ctx;
             checker.in_const_ctx = init.is_const;
+            // w85b（n03）：为「延迟 let 字段」在 init 体内建立 deferred_state 状态机
+            // 初值（0=未赋值），使初值赋值经唯一一次校验；退出时清理以免跨类泄漏。
+            let deferred_fields: Vec<String> = cls
+                .fields
+                .iter()
+                .filter(|f| !f.is_mut && !f.is_static && f.default.is_none())
+                .map(|f| f.name.clone())
+                .collect();
+            for n in &deferred_fields {
+                checker.deferred_state.insert(n.clone(), 0);
+            }
             checker.check_params_body_extra(&init.params, &init.body, Some(&ctor_fields), None);
+            for n in &deferred_fields {
+                checker.deferred_state.remove(n);
+            }
             checker.in_const_ctx = prev_c;
         }
         if let Some(deinit) = &cls.deinit {
@@ -5586,6 +5604,7 @@ fn is_builtin_free_call_name(name: &str) -> bool {
             | "ceil"
             | "trunc"
             | "nearest"
+            | "round"
             | "abs"
             | "neg"
             | "copysign"
@@ -7994,6 +8013,7 @@ impl<'a> Checker<'a> {
                 }
                 self.check_field_target(object, field);
                 self.check_instance_field_target(object, field);
+                self.mark_this_field_assigned(object, field);
             }
             AssignTarget::FieldPath { base, fields } => {
                 if self.strict_scope
@@ -8005,6 +8025,7 @@ impl<'a> Checker<'a> {
                 if fields.len() == 1 {
                     self.check_field_target(base, &fields[0]);
                     self.check_instance_field_target(base, &fields[0]);
+                    self.mark_this_field_assigned(base, &fields[0]);
                 }
             }
             // 16.1(14)：const 实例的所有成员（含成员数组/值数组的元素）均为 const，
@@ -9151,6 +9172,27 @@ impl<'a> Checker<'a> {
         false
     }
 
+    /// w85b（n03 续）：`this.<延迟 let 字段> = v` 是该字段在 init 内的初值赋值，须推进
+    /// deferred_state（与裸名局部赋值同一状态机：条件分支内记 2、循环体内记 1、直线
+    /// 再次赋值报错），否则后续裸名 `tagName`（隐式 this）读取会被判「初值赋值前被读取」。
+    fn mark_this_field_assigned(&mut self, object: &str, field: &str) {
+        if object != "this" || !self.deferred_state.contains_key(field) {
+            return;
+        }
+        let state = self.deferred_state.get(field).copied().unwrap_or(0);
+        if self.cond_depth > 0 {
+            if self.loop_depth == 0 {
+                self.deferred_state.insert(field.to_string(), 2);
+            } else if state == 0 {
+                self.deferred_state.insert(field.to_string(), 1);
+            }
+        } else if state >= 1 {
+            self.err(format!("不可变变量 '{}' 不能被重新赋值", field));
+        } else {
+            self.deferred_state.insert(field.to_string(), 2);
+        }
+    }
+
     fn check_field_target(&mut self, object: &str, field: &str) {
         // 2.2.1(4)：数组长度固定，`arr.size` 只读。
         if field == "size" {
@@ -9832,7 +9874,7 @@ impl<'a> Checker<'a> {
                 | "releaseArrayRawData"
                 | "acquireCStringRawPtr"
                 | "readCString"
-                | "sqrt" | "floor" | "ceil" | "trunc" | "nearest" | "abs" | "copysign"
+                | "sqrt" | "floor" | "ceil" | "trunc" | "nearest" | "round" | "abs" | "copysign"
                 | "neg" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp"
                 | "log" | "ln" | "log2" | "log10" | "pow" | "fmin" | "fmax" | "cbrt"
                 | "collectArray" | "println" | "print" | "panic" | "toString" | "sort"
@@ -10969,7 +11011,7 @@ impl<'a> Checker<'a> {
                     "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32",
                     "UInt64", "Float16", "Float32", "Float64", "Bool", "Rune", "String",
                     "Unit", "BigInt", "BigDecimal", "sqrt", "floor", "ceil", "trunc",
-                    "nearest", "abs", "copysign", "neg", "sin", "cos", "tan", "asin",
+                    "nearest", "round", "abs", "copysign", "neg", "sin", "cos", "tan", "asin",
                     "acos", "atan", "exp", "log", "ln", "log2", "log10", "pow", "fmin",
                     "fmax", "cbrt", "collectArray", "println", "print", "panic",
                     "toString", "sort", "now", "exit", "sleep", "random", "line",

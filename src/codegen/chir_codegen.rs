@@ -74,6 +74,8 @@ const RT_MATH_TAN: &str = "tan";
 const RT_MATH_EXP: &str = "exp";
 const RT_MATH_LOG: &str = "log";
 const RT_MATH_POW: &str = "pow";
+/// w85b（D10）：双参 atan2(y, x)，四象限反正切（追加于 RT_NAMES 尾部）。
+const RT_MATH_ATAN2: &str = "atan2";
 const RT_I64_TO_STR: &str = "__i64_to_str";
 const RT_F64_INT_STR: &str = "__f64_int_str";
 const RT_BOOL_TO_STR: &str = "__bool_to_str";
@@ -163,6 +165,9 @@ const RT_ARRAYLIST_NEW: &str = "__arraylist_new";
 const RT_ARRAYLIST_APPEND: &str = "__arraylist_append";
 const RT_ARRAYLIST_GET: &str = "__arraylist_get";
 const RT_ARRAYLIST_SET: &str = "__arraylist_set";
+// w86a（项 2）：checked 模式下带越界检查的 ArrayList 下标读/写。
+const RT_ARRAYLIST_GET_CHK: &str = "__arraylist_get_chk";
+const RT_ARRAYLIST_SET_CHK: &str = "__arraylist_set_chk";
 const RT_ARRAYLIST_REMOVE: &str = "__arraylist_remove";
 const RT_ARRAYLIST_SIZE: &str = "__arraylist_size";
 const RT_HASHMAP_NEW: &str = "__hashmap_new";
@@ -335,6 +340,10 @@ const RT_NAMES: &[&str] = &[
     RT_OPTION_HASH_STR, RT_OPTION_EQ_STR, RT_OPTION_HASH_PTR, RT_OPTION_EQ_PTR,
     // w78b（项 2）：String.hashCode() 的 wyhash 内容哈希（追加于末尾；lower.rs 镜像须同步）
     RT_STR_WYHASH,
+    // w85b（D10）：std.math.atan2 四象限反正切（追加于末尾；lower.rs 镜像须同步）
+    RT_MATH_ATAN2,
+    // w86a（项 2）：checked 模式 ArrayList 越界检查读/写（追加于末尾；lower.rs 镜像须同步）
+    RT_ARRAYLIST_GET_CHK, RT_ARRAYLIST_SET_CHK,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -955,6 +964,9 @@ impl CHIRCodeGen {
             "OverflowException", "IndexOutOfBoundsException", "ArithmeticException",
             "NegativeArraySizeException", "ConcurrentModificationException", "Exception",
             "The length of the array is ", ", but the index is ", ".",
+            // w86a（项 2）：ArrayList 越界异常动态消息片段（对齐 cjc 1.0.5）。
+            "index: ", ", size: ",
+            " cannot be less than 0 or greater than the arraylist size: ",
             // w62c：std.convert parse 的 IllegalArgumentException 类型名与各消息
             "IllegalArgumentException",
             "The string is empty.", "The value part is empty.",
@@ -1251,6 +1263,11 @@ impl CHIRCodeGen {
             (RT_OPTION_EQ_PTR, vec![ValType::I32, ValType::I32]),
             // w78b（项 2）：String.hashCode() 的 wyhash 内容哈希
             (RT_STR_WYHASH, vec![ValType::I32]),
+            // w85b（D10）：std.math.atan2(y, x)
+            (RT_MATH_ATAN2, vec![ValType::F64, ValType::F64]),
+            // w86a（项 2）：checked 模式 ArrayList 越界检查读/写
+            (RT_ARRAYLIST_GET_CHK, vec![ValType::I32, ValType::I64]),
+            (RT_ARRAYLIST_SET_CHK, vec![ValType::I32, ValType::I64, ValType::I64]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -2239,6 +2256,20 @@ impl CHIRCodeGen {
         // 保持与 RT_NAMES / 发射顺序一致。
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
+        // w85b（D10）: atan2: (f64, f64) → f64
+        // 同步 #14：--gc 下类型段前置 gc_type_extra 个 GC 类型，须用
+        // self.type_index(types)（= types.len()+gc_type_extra）；裸 types.len()
+        // 会让 atan2 签名索引错位（hello 等所有 --gc 模块 wasmtime 拒绝）。
+        let ty_atan2 = self.type_index(types);
+        types.ty().function(vec![ValType::F64, ValType::F64], vec![ValType::F64]);
+        functions.function(ty_atan2);
+        rt_type_indices.push(ty_atan2);
+        // w86a（项 2）: __arraylist_get_chk: (i32,i64)→i64；
+        // __arraylist_set_chk: (i32,i64,i64)→()（复用既有类型索引）
+        functions.function(ty_i32i64_i64);
+        rt_type_indices.push(ty_i32i64_i64);
+        functions.function(ty_i32i64i64_void);
+        rt_type_indices.push(ty_i32i64i64_void);
         // ── G8: --gc String → wasm array i8 运行时助手（追加在 RT_NAMES 之后、
         // 即 w72a/w74b/w75b/w78b 之后；顺序须与 lowering 镜像一致）。仅启用 GC 时
         // 注册；默认路径完全不引入。──
@@ -2304,6 +2335,7 @@ impl CHIRCodeGen {
                 rt_type_indices.push(ty);
             }
         }
+
         rt_type_indices
     }
 
@@ -2520,12 +2552,18 @@ impl CHIRCodeGen {
         // w78b（项 2）：String.hashCode() 的 wyhash 内容哈希（RT_NAMES 末尾成员，
         // 须在所有 GC 额外助手之前发射）
         codes.function(&Self::build_rt_str_wyhash());
+        // w85b（D10）：std.math.atan2 四象限反正切（顺序须与 RT_NAMES 一致）
+        codes.function(&Self::build_rt_math_atan2());
+        // w86a（项 2）：checked 模式 ArrayList 越界检查读/写（顺序须与 RT_NAMES 一致）
+        codes.function(&self.build_rt_arraylist_get_chk());
+        codes.function(&self.build_rt_arraylist_set_chk());
         // ── G8: --gc String → wasm array i8 运行时助手（追加在 RT_NAMES 及
         // w72a/w74b/w75b/w78b 之后；gc 关时不发射任何函数）──
         self.emit_gc_string_helpers(codes);
         // ── 任务包 #4（2.1a）：--gc ArrayList<ref> 助手（GC String 助手之后，
         // 与名字/类型登记同序；未登记元素族时不发射）──
         self.emit_gc_arraylist_helpers(codes);
+
     }
 
     /// G8：生成 `--gc` String（wasm array i8）运行时助手（12 个）。默认路径（gc 关）
@@ -5075,6 +5113,214 @@ impl CHIRCodeGen {
             f.instruction(&Instruction::Call(exp_idx)); // exp(exp * log(base))
         }
         f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// w85b（D10）：atan2(y, x) 四象限反正切。
+    ///
+    /// cjc 规则：标准四象限 atan2。实现策略（浮点精度须令探针 `Int64(x*1e6)`
+    /// 截断与 cjc 逐位一致）：
+    /// 1. x==0：y>0 → π/2；y<0 → -π/2；y==0 → 0。
+    /// 2. 否则 z=y/x，对 |z| 做分段缩减到 |c|≤tan(π/8) 后用泰勒级数：
+    ///    - |z|>1：b=1/|z|、base2=π/2、s2=-1（atan(a)=π/2-atan(1/a)）；
+    ///    - 否则 b=|z|、base2=0、s2=+1。
+    ///    - b>tan(π/8)：c=(b-1)/(b+1)、base1=π/4（atan(b)=π/4+atan((b-1)/(b+1))）；
+    ///    - 否则 c=b、base1=0。
+    ///    - atan(|z|)=base2+s2*(base1+taylor(c))，taylor(c)=c-c³/3+c⁵/5-…（16 项）。
+    ///    atan(z)=sign(z)*atan(|z|)。
+    /// 3. x<0：按 y 符号平移 ±π。
+    fn build_rt_math_atan2() -> wasm_encoder::Function {
+        const TAN_PI_8: f64 = 0.41421356237309503; // tan(π/8)
+        const PI: f64 = std::f64::consts::PI;
+        const PI_2: f64 = std::f64::consts::FRAC_PI_2;
+        const PI_4: f64 = std::f64::consts::FRAC_PI_4;
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::F64), // 2: z = y/x
+            (1, ValType::F64), // 3: a = |z|
+            (1, ValType::F64), // 4: b（缩减到 (0,1]）
+            (1, ValType::F64), // 5: base2（0 或 π/2）
+            (1, ValType::F64), // 6: s2（+1 或 -1）
+            (1, ValType::F64), // 7: c（泰勒实参，|c|≤tan(π/8)）
+            (1, ValType::F64), // 8: base1（0 或 π/4）
+            (1, ValType::F64), // 9: c_sq
+            (1, ValType::F64), // 10: term
+            (1, ValType::F64), // 11: sum
+            (1, ValType::F64), // 12: denom
+            (1, ValType::F64), // 13: sign(z)
+            (1, ValType::F64), // 14: atan_z
+            (1, ValType::F64), // 15: result
+        ]);
+        // result = 0
+        f.instruction(&Instruction::F64Const(0.0));
+        f.instruction(&Instruction::LocalSet(15));
+        // if x == 0 { ... } else { ... }
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::F64Const(0.0));
+        f.instruction(&Instruction::F64Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        {
+            // x==0：y>0 → π/2；y<0 → -π/2；否则 0（result 已初始化为 0）。
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::F64Const(0.0));
+            f.instruction(&Instruction::F64Gt);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            {
+                f.instruction(&Instruction::F64Const(PI_2));
+                f.instruction(&Instruction::LocalSet(15));
+            }
+            f.instruction(&Instruction::Else);
+            {
+                f.instruction(&Instruction::LocalGet(0));
+                f.instruction(&Instruction::F64Const(0.0));
+                f.instruction(&Instruction::F64Lt);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                {
+                    f.instruction(&Instruction::F64Const(-PI_2));
+                    f.instruction(&Instruction::LocalSet(15));
+                }
+                f.instruction(&Instruction::End);
+            }
+            f.instruction(&Instruction::End);
+        }
+        f.instruction(&Instruction::Else);
+        {
+            // z = y / x
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::F64Div);
+            f.instruction(&Instruction::LocalSet(2));
+            // sign = z < 0 ? -1 : 1
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::F64Const(0.0));
+            f.instruction(&Instruction::F64Lt);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::F64)));
+            f.instruction(&Instruction::F64Const(-1.0));
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::F64Const(1.0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::LocalSet(13));
+            // a = |z|
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::F64Abs);
+            f.instruction(&Instruction::LocalSet(3));
+            // 默认 b=a, base2=0, s2=1
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::LocalSet(4));
+            f.instruction(&Instruction::F64Const(0.0));
+            f.instruction(&Instruction::LocalSet(5));
+            f.instruction(&Instruction::F64Const(1.0));
+            f.instruction(&Instruction::LocalSet(6));
+            // if a > 1 { b=1/a; base2=π/2; s2=-1 }
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::F64Const(1.0));
+            f.instruction(&Instruction::F64Gt);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            {
+                f.instruction(&Instruction::F64Const(1.0));
+                f.instruction(&Instruction::LocalGet(3));
+                f.instruction(&Instruction::F64Div);
+                f.instruction(&Instruction::LocalSet(4));
+                f.instruction(&Instruction::F64Const(PI_2));
+                f.instruction(&Instruction::LocalSet(5));
+                f.instruction(&Instruction::F64Const(-1.0));
+                f.instruction(&Instruction::LocalSet(6));
+            }
+            f.instruction(&Instruction::End);
+            // 默认 c=b, base1=0
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::LocalSet(7));
+            f.instruction(&Instruction::F64Const(0.0));
+            f.instruction(&Instruction::LocalSet(8));
+            // if b > tan(π/8) { c=(b-1)/(b+1); base1=π/4 }
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::F64Const(TAN_PI_8));
+            f.instruction(&Instruction::F64Gt);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            {
+                f.instruction(&Instruction::LocalGet(4));
+                f.instruction(&Instruction::F64Const(1.0));
+                f.instruction(&Instruction::F64Sub);
+                f.instruction(&Instruction::LocalGet(4));
+                f.instruction(&Instruction::F64Const(1.0));
+                f.instruction(&Instruction::F64Add);
+                f.instruction(&Instruction::F64Div);
+                f.instruction(&Instruction::LocalSet(7));
+                f.instruction(&Instruction::F64Const(PI_4));
+                f.instruction(&Instruction::LocalSet(8));
+            }
+            f.instruction(&Instruction::End);
+            // 泰勒：term=c, sum=c, c_sq=c*c, denom=3
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::LocalSet(10));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::LocalSet(11));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::F64Mul);
+            f.instruction(&Instruction::LocalSet(9));
+            f.instruction(&Instruction::F64Const(3.0));
+            f.instruction(&Instruction::LocalSet(12));
+            for _ in 0..16 {
+                // term = -term * c_sq
+                f.instruction(&Instruction::LocalGet(10));
+                f.instruction(&Instruction::F64Neg);
+                f.instruction(&Instruction::LocalGet(9));
+                f.instruction(&Instruction::F64Mul);
+                f.instruction(&Instruction::LocalSet(10));
+                // sum += term / denom
+                f.instruction(&Instruction::LocalGet(11));
+                f.instruction(&Instruction::LocalGet(10));
+                f.instruction(&Instruction::LocalGet(12));
+                f.instruction(&Instruction::F64Div);
+                f.instruction(&Instruction::F64Add);
+                f.instruction(&Instruction::LocalSet(11));
+                // denom += 2
+                f.instruction(&Instruction::LocalGet(12));
+                f.instruction(&Instruction::F64Const(2.0));
+                f.instruction(&Instruction::F64Add);
+                f.instruction(&Instruction::LocalSet(12));
+            }
+            // atan_z = sign * (base2 + s2*(base1 + sum))
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::LocalGet(11));
+            f.instruction(&Instruction::F64Add);
+            f.instruction(&Instruction::F64Mul);
+            f.instruction(&Instruction::F64Add);
+            f.instruction(&Instruction::LocalGet(13));
+            f.instruction(&Instruction::F64Mul);
+            f.instruction(&Instruction::LocalSet(14));
+            // if x < 0 { y>=0 → atan_z+π ; 否则 atan_z-π } else { result=atan_z }
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::F64Const(0.0));
+            f.instruction(&Instruction::F64Lt);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            {
+                f.instruction(&Instruction::LocalGet(0));
+                f.instruction(&Instruction::F64Const(0.0));
+                f.instruction(&Instruction::F64Ge);
+                f.instruction(&Instruction::If(BlockType::Result(ValType::F64)));
+                f.instruction(&Instruction::LocalGet(14));
+                f.instruction(&Instruction::F64Const(PI));
+                f.instruction(&Instruction::F64Add);
+                f.instruction(&Instruction::Else);
+                f.instruction(&Instruction::LocalGet(14));
+                f.instruction(&Instruction::F64Const(PI));
+                f.instruction(&Instruction::F64Sub);
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::LocalSet(15));
+            }
+            f.instruction(&Instruction::Else);
+            {
+                f.instruction(&Instruction::LocalGet(14));
+                f.instruction(&Instruction::LocalSet(15));
+            }
+            f.instruction(&Instruction::End);
+        }
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(15));
         f.instruction(&Instruction::End);
         f
     }
@@ -8900,6 +9146,143 @@ impl CHIRCodeGen {
         f
     }
 
+    /// w86a（项 2）：`__arraylist_get_chk(arr: i32, idx: i64) -> i64`。
+    /// checked 模式下 ArrayList 下标读。越界（idx < 0 或 idx >= size）抛可捕获
+    /// IndexOutOfBoundsException，消息逐字节对齐 cjc 1.0.5：`index: {idx}, size: {size}`。
+    /// 未越界时按 8 字节槽读取原始 i64（浮点元素由 lowering 侧按位重解释）。
+    fn build_rt_arraylist_get_chk(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
+        let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
+        let prefix = self.string_addresses.get("index: ").copied().unwrap_or(0) as i32;
+        let mid = self.string_addresses.get(", size: ").copied().unwrap_or(0) as i32;
+        // locals: 2=exc i32, 3=size i64, 4=msg i32
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32), (1, ValType::I64), (1, ValType::I32),
+        ]);
+        // size = (load(arr+0) & 0x7fffffff) as u32 → i64
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&LocalSet(3));
+        // bad = idx < 0 || idx >= size
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Const(0));
+        f.instruction(&I64LtS);
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I64GeS);
+        f.instruction(&I32Or);
+        f.instruction(&If(BlockType::Empty));
+        {
+            // msg = "index: " + str(idx) + ", size: " + str(size)
+            f.instruction(&I32Const(prefix));
+            f.instruction(&LocalSet(4));
+            f.instruction(&LocalGet(4));
+            f.instruction(&LocalGet(1));
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(4));
+            f.instruction(&LocalGet(4));
+            f.instruction(&I32Const(mid));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(4));
+            f.instruction(&LocalGet(4));
+            f.instruction(&LocalGet(3));
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(4));
+            self.emit_raise_exc_msg_local(&mut f, 2, 4, "IndexOutOfBoundsException", Some(ValType::I64));
+        }
+        f.instruction(&End);
+        // data[idx]（8 字节槽）
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32WrapI64);
+        f.instruction(&I32Const(8));
+        f.instruction(&I32Mul);
+        f.instruction(&I32Add);
+        f.instruction(&I64Load(mem(0, 3)));
+        f.instruction(&End);
+        f
+    }
+
+    /// w86a（项 2）：`__arraylist_set_chk(arr: i32, idx: i64, val: i64)`。
+    /// checked 模式下 ArrayList 下标写；越界同 `__arraylist_get_chk` 抛可捕获异常。
+    fn build_rt_arraylist_set_chk(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
+        let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
+        let prefix = self.string_addresses.get("index: ").copied().unwrap_or(0) as i32;
+        // cjc 1.0.5 的 ArrayList 写越界消息与读不同：
+        // `index: {idx} cannot be less than 0 or greater than the arraylist size: {size}.`
+        let mid = self
+            .string_addresses
+            .get(" cannot be less than 0 or greater than the arraylist size: ")
+            .copied()
+            .unwrap_or(0) as i32;
+        let dot = self.string_addresses.get(".").copied().unwrap_or(0) as i32;
+        // params: 0=arr, 1=idx i64, 2=val i64; locals: 3=exc i32, 4=size i64, 5=msg i32
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32), (1, ValType::I64), (1, ValType::I32),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Const(0));
+        f.instruction(&I64LtS);
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64GeS);
+        f.instruction(&I32Or);
+        f.instruction(&If(BlockType::Empty));
+        {
+            f.instruction(&I32Const(prefix));
+            f.instruction(&LocalSet(5));
+            f.instruction(&LocalGet(5));
+            f.instruction(&LocalGet(1));
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(5));
+            f.instruction(&LocalGet(5));
+            f.instruction(&I32Const(mid));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(5));
+            f.instruction(&LocalGet(5));
+            f.instruction(&LocalGet(4));
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(5));
+            f.instruction(&LocalGet(5));
+            f.instruction(&I32Const(dot));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(5));
+            self.emit_raise_exc_msg_local(&mut f, 3, 5, "IndexOutOfBoundsException", None);
+        }
+        f.instruction(&End);
+        // data[idx] = val
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32WrapI64);
+        f.instruction(&I32Const(8));
+        f.instruction(&I32Mul);
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I64Store(mem(0, 3)));
+        f.instruction(&End);
+        f
+    }
+
     fn emit_arraylist_set(&self) -> wasm_encoder::Function {
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let mut f = wasm_encoder::Function::new(vec![]);
@@ -11747,6 +12130,41 @@ impl CHIRCodeGen {
                     } else {
                         func.instruction(&Instruction::I32ShrU);
                     }
+                } else if matches!(op, BinOp::Div | BinOp::Mod)
+                    && Self::is_unsigned_int_ty(&expr.ty)
+                    && matches!(operand_ty, ValType::I32 | ValType::I64)
+                {
+                    // w84a（D-U64-1）：无符号整数的除法/取模必须用 div_u/rem_u。
+                    // 此前统一发 div_s/rem_s，UInt64.Max（i64 位模式 -1）做
+                    // `/`、`%` 得 0 / -1（打印回 18446744073709551615）。
+                    let is_div = matches!(op, BinOp::Div);
+                    if operand_ty == ValType::I64 {
+                        func.instruction(if is_div { &Instruction::I64DivU } else { &Instruction::I64RemU });
+                    } else {
+                        func.instruction(if is_div { &Instruction::I32DivU } else { &Instruction::I32RemU });
+                    }
+                } else if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq)
+                    && (Self::is_unsigned_int_ty(&left.ty) || Self::is_unsigned_int_ty(&right.ty))
+                    && matches!(operand_ty, ValType::I32 | ValType::I64)
+                {
+                    // w86a：无符号整数有序比较必须用 lt_u/le_u/gt_u/ge_u。此前统一发
+                    // *_s，最高位置位时（如 UInt64.Max > 5）按有符号数比较得反值。
+                    // 仅当任一操作数为无符号整数时启用；结果仍为 I32 布尔。
+                    if operand_ty == ValType::I64 {
+                        func.instruction(match op {
+                            BinOp::Lt => &Instruction::I64LtU,
+                            BinOp::LtEq => &Instruction::I64LeU,
+                            BinOp::Gt => &Instruction::I64GtU,
+                            _ => &Instruction::I64GeU,
+                        });
+                    } else {
+                        func.instruction(match op {
+                            BinOp::Lt => &Instruction::I32LtU,
+                            BinOp::LtEq => &Instruction::I32LeU,
+                            BinOp::Gt => &Instruction::I32GtU,
+                            _ => &Instruction::I32GeU,
+                        });
+                    }
                 } else {
                     self.emit_binary_op(op, operand_ty, func);
                 }
@@ -12421,6 +12839,13 @@ impl CHIRCodeGen {
                         self.emit_expr(right, func);
                         func.instruction(&Instruction::Call(idx));
                     }
+                    // w85b（D10）：atan2(y, x) —— 运行时助手做象限选择 + 反正切。
+                    "atan2" => {
+                        let idx = self.func_indices[RT_MATH_ATAN2];
+                        self.emit_expr(left, func);
+                        self.emit_expr(right, func);
+                        func.instruction(&Instruction::Call(idx));
+                    }
                     _ => {
                         self.emit_expr(left, func);
                         self.emit_expr(right, func);
@@ -12780,15 +13205,30 @@ impl CHIRCodeGen {
                 if index.wasm_ty == ValType::I64 {
                     func.instruction(&Instruction::I32WrapI64);
                 }
-                let elem_size = wasm_ty_bytes(value.wasm_ty) as i32;
+                // w85a(D14)：写侧步长/宽度必须与读侧（ArrayGet 按数组静态元素类型
+                // 取 wasm_ty_bytes(elem)）一致。此前按 value.wasm_ty 取步长，把 Int64
+                // 值写入 Array<UInt8>/Array<Int32>（4 字节槽）时按 8 字节跨步，导致
+                // `arr[i]=v` 越界清零相邻字节 / 中间索引丢写。目标数组静态类型为
+                // Array(elem) 时以 elem 为准，否则（如内置辅助以 Int32 指针局部承载
+                // 数组）回退 value 类型，保持既有行为。
+                let elem_wasm = match &array.ty {
+                    Type::Array(e) => match &**e {
+                        Type::Unit | Type::Nothing => ValType::I32,
+                        t => t.to_wasm(),
+                    },
+                    _ => value.wasm_ty,
+                };
+                let elem_size = wasm_ty_bytes(elem_wasm) as i32;
                 func.instruction(&Instruction::I32Const(elem_size));
                 func.instruction(&Instruction::I32Mul);
                 func.instruction(&Instruction::I32Add);
                 self.emit_expr(value, func);
                 if !self.expr_produces_wasm_value_ctx(value) {
-                    emit_zero(value.wasm_ty, func);
+                    emit_zero(elem_wasm, func);
+                } else if value.wasm_ty != elem_wasm {
+                    self.emit_cast(value.wasm_ty, elem_wasm, func);
                 }
-                emit_store(value.wasm_ty, func);
+                emit_store(elem_wasm, func);
                 self.expr_scratch_exit();
                 // ArraySet is Unit — no value produced
             }
@@ -13137,15 +13577,30 @@ impl CHIRCodeGen {
                 } else if index.wasm_ty == ValType::I64 {
                     func.instruction(&Instruction::I32WrapI64);
                 }
-                let elem_size = wasm_ty_bytes(value.wasm_ty) as i32;
+                // w85a(D14)：写侧步长/宽度必须与读侧（ArrayGet 按数组静态元素类型
+                // 取 wasm_ty_bytes(elem)）一致。此前按 value.wasm_ty 取步长，把 Int64
+                // 值写入 Array<UInt8>/Array<Int32>（4 字节槽）时按 8 字节跨步，导致
+                // `arr[i]=v` 越界清零相邻字节 / 中间索引丢写。目标数组静态类型为
+                // Array(elem) 时以 elem 为准，否则（如内置辅助以 Int32 指针局部承载
+                // 数组）回退 value 类型，保持既有行为。
+                let elem_wasm = match &array.ty {
+                    Type::Array(e) => match &**e {
+                        Type::Unit | Type::Nothing => ValType::I32,
+                        t => t.to_wasm(),
+                    },
+                    _ => value.wasm_ty,
+                };
+                let elem_size = wasm_ty_bytes(elem_wasm) as i32;
                 func.instruction(&Instruction::I32Const(elem_size));
                 func.instruction(&Instruction::I32Mul);
                 func.instruction(&Instruction::I32Add);
                 self.emit_expr(value, func);
                 if !self.expr_produces_wasm_value_ctx(value) {
-                    emit_zero(value.wasm_ty, func);
+                    emit_zero(elem_wasm, func);
+                } else if value.wasm_ty != elem_wasm {
+                    self.emit_cast(value.wasm_ty, elem_wasm, func);
                 }
-                emit_store(value.wasm_ty, func);
+                emit_store(elem_wasm, func);
                 self.expr_scratch_exit();
             }
             CHIRLValue::Slice { array, start, end } => {

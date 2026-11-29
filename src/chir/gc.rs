@@ -1127,6 +1127,23 @@ impl GcTypeMap {
         if std::env::var("CJWASM_GC_DEBUG").is_ok() {
             eprintln!("[gc] string_gc={}", string_gc);
         }
+        // 同步 #14（w85b）：接口实现类必须保持线性。解析器把 `class S <: I`
+        // 的首个超类型记入 extends（而非 implements），故 `cd.implements`
+        // 为空会让 gc.rs 误把 S 迁移到 GC ref；而接口值整体仍走线性 i32
+        // （PLAN 决策 b），接口默认方法体内的隐式 this 派发会把线性 this
+        // 传给 `S.size`（期望 (ref $S)）→ 非法 wasm。此处把「extends 指向
+        // 接口」的类补入 unsafe_names，与 implements 非空的类同等待遇。
+        {
+            let iface_names: HashSet<&str> =
+                program.interfaces.iter().map(|i| i.name.as_str()).collect();
+            for c in &program.classes {
+                if let Some(p) = &c.extends {
+                    if iface_names.contains(p.as_str()) {
+                        unsafe_names.insert(c.name.clone());
+                    }
+                }
+            }
+        }
         // 任务包 #4（2.1a）：扫描程序中的 `ArrayList<T>` 元素类型，供类型段登记。
         let arraylist_elems = collect_arraylist_elems(program);
         Self::build_from_classes_with(

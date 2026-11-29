@@ -628,7 +628,13 @@ impl TypeInferenceContext {
                     | "sin" | "cos" | "exp" | "log" | "pow" => Ok(Type::Float64),
                     // 整数类型转换构造函数 → 对应整数类型
                     "Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" => Ok(Type::Int32),
-                    "Int64" | "UInt64" | "IntNative" | "UIntNative" => Ok(Type::Int64),
+                    "Int64" | "IntNative" => Ok(Type::Int64),
+                    // w84a（D-U64-2）：`UInt64(x)`/`UIntNative(x)` 构造结果的静态
+                    // 类型必须保留无符号性，否则其参与的 `* / %` 按有符号处理——
+                    // `UInt64(4294967295) * UInt64(4294967295)` 的合法积被按
+                    // 有符号上限误判溢出（抛 OverflowException）。
+                    "UInt64" => Ok(Type::UInt64),
+                    "UIntNative" => Ok(Type::UIntNative),
                     // w69c：`Rune(Int64)` 构造 → Rune（此前落入未知返回 Int32，
                     // 使 `Rune(98).toString()` 按整数打印 98 而非字符 'b'）。
                     "Rune" if args.len() == 1 => Ok(Type::Rune),
@@ -683,6 +689,23 @@ impl TypeInferenceContext {
                             self.infer_static_prefix_method_return(name, tas, method, args)
                         {
                             return Ok(t);
+                        }
+                    }
+                }
+                // w84b(D5)：`Option<T>.Some(v)` / `Option<T>.None` 静态构造的
+                // 返回类型。parser 把 `Option<T>.Some(v)` 折叠为
+                // MethodCall{object: Var("Option"), method: "Some"}；此前按未知名
+                // 方法回落 Int64，使 λ 体 `{ x => Option<Int64>.Some(x+1) }` 的
+                // 合成函数被声明为 i64 返回（实际返回 Option 指针 → call_indirect
+                // 签名失配），且链式 Option 方法 receiver 类型丢失。
+                if let Expr::Var(n) = object.as_ref() {
+                    if n == "Option" {
+                        if method == "Some" && args.len() == 1 {
+                            let inner = self.infer_expr(&args[0])?;
+                            return Ok(Type::Option(Box::new(inner)));
+                        }
+                        if method == "None" && args.is_empty() {
+                            return Ok(Type::Option(Box::new(Type::Nothing)));
                         }
                     }
                 }
@@ -861,7 +884,11 @@ impl TypeInferenceContext {
                     // 结果类型记为 Int32，与 Expr::Call 分支约定一致；此前落入
                     // `_ => Struct("UInt8")`，使 `UInt8(UInt32(r'f'))` 结果被当指针。
                     "Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" => return Ok(Type::Int32),
-                    "Int64" | "UInt64" => return Ok(Type::Int64),
+                    "Int64" => return Ok(Type::Int64),
+                    // w84a（D-U64-2）：同 Expr::Call 分支——保留 UInt64/UIntNative
+                    // 的无符号静态类型，供溢出判定与无符号 div/rem 分派使用。
+                    "UInt64" => return Ok(Type::UInt64),
+                    "UIntNative" => return Ok(Type::UIntNative),
                     "Array" => {
                         let elem_ty = type_args.as_ref()
                             .and_then(|ta| ta.first().cloned())
@@ -1118,7 +1145,7 @@ impl TypeInferenceContext {
     }
 
     /// 推断方法返回类型
-    fn infer_method_return(&self, obj_ty: &Type, method: &str, _args: &[Expr]) -> Result<Type, String> {
+    pub(crate) fn infer_method_return(&self, obj_ty: &Type, method: &str, _args: &[Expr]) -> Result<Type, String> {
         // w54c: Option<T> 内建方法（兼容 Type::Option 与 Struct("Option",[T])）
         if let Some(inner) = Self::option_payload_type(obj_ty) {
             match method {
@@ -1152,6 +1179,22 @@ impl TypeInferenceContext {
                     return Ok(Type::Option(Box::new(inner)));
                 }
                 _ => {}
+            }
+        }
+        // w84b(D3/D4)：集合的 Option 返回方法——ArrayStack.peek/remove、LinkedList
+        // .removeFirst/removeLast。此前按未知方法回落 Int64，使链式
+        // `st.peek().getOrThrow()` / `st.remove().isNone()` 的 receiver 类型错误、
+        // Option 内建方法无法派发（静默 0）。
+        if _args.is_empty() {
+            if let Type::Struct(n, a) = obj_ty {
+                let elem = a.first().cloned().unwrap_or(Type::Int64);
+                let is_opt_ret = (n == "ArrayStack"
+                    && matches!(method, "peek" | "remove" | "pop"))
+                    || (n == "LinkedList"
+                        && matches!(method, "removeFirst" | "removeLast"));
+                if is_opt_ret {
+                    return Ok(Type::Option(Box::new(elem)));
+                }
             }
         }
         // w81a(D8)：std.overflow 的 checked 运算（checkedAdd/Sub/Mul/Div/Mod/Pow）
@@ -2132,6 +2175,26 @@ mod tests {
     }
 
     #[test]
+    fn test_w84b_infer_option_some_static() {
+        // w84b(D5)：`Option<Int64>.Some(v)` 静态构造推断为 Option<载荷类型>。
+        // 此前按未知方法回落 Int64，使 λ 体返回 Option 的合成函数签名错误。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.add_local("x".into(), Type::Int64);
+        let expr = Expr::MethodCall {
+            object: Box::new(Expr::Var("Option".into())),
+            method: "Some".to_string(),
+            args: vec![Expr::Binary {
+                op: BinOp::Add,
+                left: Box::new(Expr::Var("x".into())),
+                right: Box::new(Expr::Integer(1)),
+            }],
+            named_args: vec![],
+            type_args: None,
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Option(Box::new(Type::Int64)));
+    }
+
+    #[test]
     fn test_w65c_infer_float_suffixed() {
         // 带后缀的浮点字面量按后缀推断（此前落到兜底 Int64，令浮点除法误走整数检查）。
         let ctx = TypeInferenceContext::new();
@@ -3084,6 +3147,32 @@ is_c: false,
         };
         assert_eq!(ctx.infer_expr(&mk("Int64")).unwrap(), Type::Int64);
         assert_eq!(ctx.infer_expr(&mk("Float64")).unwrap(), Type::Float64);
+    }
+
+    // ─── w84a: UInt64/UIntNative 构造保留无符号静态类型（D-U64-2） ───
+
+    #[test]
+    fn test_w84a_uint64_ctor_keeps_unsigned_type() {
+        // `UInt64(x)` 曾推断为 Int64，使其参与的 `*`/`/`/`%` 走有符号路径
+        // （合法乘积被按有符号上限误判溢出）。两种 AST 形态都要保留无符号类型。
+        let ctx = TypeInferenceContext::new();
+        let ctor = |n: &str| Expr::ConstructorCall {
+            name: n.to_string(),
+            type_args: None,
+            args: vec![Expr::Integer(1)],
+            named_args: vec![],
+        };
+        assert_eq!(ctx.infer_expr(&ctor("UInt64")).unwrap(), Type::UInt64);
+        assert_eq!(ctx.infer_expr(&ctor("UIntNative")).unwrap(), Type::UIntNative);
+        assert_eq!(ctx.infer_expr(&ctor("Int64")).unwrap(), Type::Int64);
+
+        let call = Expr::Call {
+            name: "UInt64".to_string(),
+            type_args: None,
+            args: vec![Expr::Integer(1)],
+            named_args: vec![],
+        };
+        assert_eq!(ctx.infer_expr(&call).unwrap(), Type::UInt64);
     }
 
     // ─── w67a: 导入别名解析回真实类型名（D17） ───
