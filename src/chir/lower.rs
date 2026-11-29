@@ -1059,6 +1059,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__option_hash_i64", "__option_eq_i64",
         // w75b（项 3）: Option<String> 按内容 / Option<class> 按对象指针（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__option_hash_str", "__option_eq_str", "__option_hash_ptr", "__option_eq_ptr",
+        // w78b（项 2）: String.hashCode() 的 wyhash 内容哈希（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__str_wyhash",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);

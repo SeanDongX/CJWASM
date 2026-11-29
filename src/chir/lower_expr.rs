@@ -8296,6 +8296,12 @@ impl<'a> LoweringContext<'a> {
                             )));
                         }
                     }
+                    // w78b（项 2）：整数 hashCode() 即其自身（cjc 1.0.5：5.hashCode()==5）。
+                    "hashCode" if args.is_empty() => {
+                        let inner = self.lower_expr(object)?;
+                        let inner = self.insert_cast_if_needed(inner, ValType::I64);
+                        return Ok(Some(CHIRExpr::new(inner.kind, Type::Int64, ValType::I64)));
+                    }
                     _ => {}
                 }
             }
@@ -8365,6 +8371,17 @@ impl<'a> LoweringContext<'a> {
                         let inner = self.lower_expr(object)?;
                         let inner = self.insert_cast_if_needed(inner, ValType::I32);
                         return Ok(Some(CHIRExpr::new(inner.kind, Type::String, ValType::I32)));
+                    }
+                    // w78b（项 2）：String.hashCode() = 与 cjc 一致的 wyhash 内容哈希。
+                    "hashCode" if args.is_empty() => {
+                        if let Some(&func_idx) = self.func_indices.get("__str_wyhash") {
+                            let inner = self.lower_expr(object)?;
+                            let inner = self.insert_cast_if_needed(inner, ValType::I32);
+                            return Ok(Some(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx, args: vec![inner] },
+                                Type::Int64, ValType::I64,
+                            )));
+                        }
                     }
                     "toInt64" => {
                         let inner = self.lower_expr(object)?;

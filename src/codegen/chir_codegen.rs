@@ -130,6 +130,9 @@ const RT_OPTION_HASH_STR: &str = "__option_hash_str";
 const RT_OPTION_EQ_STR: &str = "__option_eq_str";
 const RT_OPTION_HASH_PTR: &str = "__option_hash_ptr";
 const RT_OPTION_EQ_PTR: &str = "__option_eq_ptr";
+// w78b（项 2）：String.hashCode() —— 与 cjc 1.0.5 一致的 wyhash（seed=0，secret 为
+// 标准 _wyp[4]），对 UTF-8 字节求 64 位哈希。
+const RT_STR_WYHASH: &str = "__str_wyhash";
 // w54c: 无符号 i64 → 字符串（UInt64/UIntNative 打印）
 const RT_U64_TO_STR: &str = "__u64_to_str";
 // w54b: String API / 迭代 / 插值余项（追加于末尾，保持既有助手索引稳定）
@@ -295,6 +298,8 @@ const RT_NAMES: &[&str] = &[
     // w75b（项 3）：Option<String> 按内容、Option<class> 按对象指针作 HashMap 键
     // 的哈希/相等（追加于末尾；lower.rs 镜像须同步）
     RT_OPTION_HASH_STR, RT_OPTION_EQ_STR, RT_OPTION_HASH_PTR, RT_OPTION_EQ_PTR,
+    // w78b（项 2）：String.hashCode() 的 wyhash 内容哈希（追加于末尾；lower.rs 镜像须同步）
+    RT_STR_WYHASH,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1091,6 +1096,8 @@ impl CHIRCodeGen {
             (RT_OPTION_EQ_STR, vec![ValType::I32, ValType::I32]),
             (RT_OPTION_HASH_PTR, vec![ValType::I32]),
             (RT_OPTION_EQ_PTR, vec![ValType::I32, ValType::I32]),
+            // w78b（项 2）：String.hashCode() 的 wyhash 内容哈希
+            (RT_STR_WYHASH, vec![ValType::I32]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -1818,6 +1825,9 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_i32_i64);
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
+        // w78b（项 2）: __str_wyhash: (i32) → i64（复用 ty_i32_i64）
+        functions.function(ty_i32_i64);
+        rt_type_indices.push(ty_i32_i64);
         rt_type_indices
     }
 
@@ -2031,6 +2041,8 @@ impl CHIRCodeGen {
         codes.function(&self.build_rt_option_eq_str(self.func_indices[RT_CHK_STR_EQ]));
         codes.function(&Self::build_rt_option_hash_ptr());
         codes.function(&Self::build_rt_option_eq_ptr());
+        // w78b（项 2）：String.hashCode() 的 wyhash 内容哈希
+        codes.function(&Self::build_rt_str_wyhash());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -9152,6 +9164,348 @@ impl CHIRCodeGen {
     // String 布局：[len:i32 @0][bytes @4]。__str_hash 对字节做 FNV-1a 64 位哈希，
     // 使"等内容不同实例"的键落到同一桶；桶遍历用 __checked_str_eq 做内容比较，
     // 键槽保存的是 String 指针（i64.extend_i32_u）。
+
+    /// __str_wyhash(str: i32) -> i64：与 cjc 1.0.5 String.hashCode() 一致的
+    /// wyhash（seed=0，标准 `_wyp[4]` secret），对 String 的 UTF-8 字节求 64 位哈希。
+    /// String 布局 `[len:i32 @0][bytes @4]`。
+    fn build_rt_str_wyhash() -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        const W0: i64 = 0xa0761d6478bd642fu64 as i64;
+        const W1: i64 = 0xe7037ed1a0b428dbu64 as i64;
+        const W2: i64 = 0x8ebc6af09c88c6e3u64 as i64;
+        const W3: i64 = 0x589965cc75374cc3u64 as i64;
+        // 参数 0 = str(i32)。I32 局部：1=len,2=i,3=p,4=addr。
+        // I64 局部：5=S,6=a,7=b,8=see1,9=see2,10..18=mulmix 暂存,19=u,20=v。
+        let (l_len, l_i, l_p, l_addr) = (1u32, 2u32, 3u32, 4u32);
+        let (s, a, b, see1, see2) = (5u32, 6u32, 7u32, 8u32, 9u32);
+        let scratch: [u32; 9] = [10, 11, 12, 13, 14, 15, 16, 17, 18];
+        let (u, v) = (19u32, 20u32);
+        let mut f = wasm_encoder::Function::new(vec![(4, ValType::I32), (16, ValType::I64)]);
+        // len = i32.load(str + 0)
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalSet(l_len));
+        // S = mulmix(W0, W1)（seed=0）
+        f.instruction(&I64Const(W0));
+        f.instruction(&LocalSet(u));
+        f.instruction(&I64Const(W1));
+        f.instruction(&LocalSet(v));
+        Self::emit_wyhash_mulmix(&mut f, u, v, s, &scratch);
+        // if len == 0 { return S }
+        f.instruction(&LocalGet(l_len));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(s));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // len<=3 ? ... : len==4 ? ... : len<=7 ? ... : len<=16 ? ... : big
+        f.instruction(&LocalGet(l_len));
+        f.instruction(&I32Const(3));
+        f.instruction(&I32LeU);
+        f.instruction(&If(BlockType::Empty));
+        // a = b[0]<<16 | b[len/2]<<8 | b[len-1]; b = 0
+        Self::emit_wyhash_addr(&mut f, 4, l_addr);
+        f.instruction(&I64Const(0));
+        f.instruction(&LocalSet(a));
+        f.instruction(&LocalGet(l_addr));
+        f.instruction(&I32Load8U(mem(0, 0)));
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&I64Const(16));
+        f.instruction(&I64Shl);
+        f.instruction(&LocalSet(u));
+        f.instruction(&LocalGet(a));
+        f.instruction(&LocalGet(u));
+        f.instruction(&I64Or);
+        f.instruction(&LocalSet(a));
+        f.instruction(&LocalGet(l_addr));
+        f.instruction(&LocalGet(l_len));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32ShrU);
+        f.instruction(&I32Add);
+        f.instruction(&I32Load8U(mem(0, 0)));
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&I64Const(8));
+        f.instruction(&I64Shl);
+        f.instruction(&LocalSet(u));
+        f.instruction(&LocalGet(a));
+        f.instruction(&LocalGet(u));
+        f.instruction(&I64Or);
+        f.instruction(&LocalSet(a));
+        f.instruction(&LocalGet(l_addr));
+        f.instruction(&LocalGet(l_len));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&I32Add);
+        f.instruction(&I32Load8U(mem(0, 0)));
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&LocalSet(u));
+        f.instruction(&LocalGet(a));
+        f.instruction(&LocalGet(u));
+        f.instruction(&I64Or);
+        f.instruction(&LocalSet(a));
+        f.instruction(&I64Const(0));
+        f.instruction(&LocalSet(b));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(l_len));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Eq);
+        f.instruction(&If(BlockType::Empty));
+        // len == 4: a = be32(str+4); b = a
+        Self::emit_wyhash_addr(&mut f, 4, l_addr);
+        Self::emit_wyhash_be(&mut f, l_addr, 0, a, 4);
+        f.instruction(&LocalGet(a));
+        f.instruction(&LocalSet(b));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(l_len));
+        f.instruction(&I32Const(7));
+        f.instruction(&I32LeU);
+        f.instruction(&If(BlockType::Empty));
+        // 5..7: a = be32(str+4); b = be32(str+4+len-4)
+        Self::emit_wyhash_addr(&mut f, 4, l_addr);
+        Self::emit_wyhash_be(&mut f, l_addr, 0, a, 4);
+        Self::emit_wyhash_addr(&mut f, 4, l_addr);
+        f.instruction(&LocalGet(l_addr));
+        f.instruction(&LocalGet(l_len));
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(-4));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(l_addr));
+        Self::emit_wyhash_be(&mut f, l_addr, 0, b, 4);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(l_len));
+        f.instruction(&I32Const(16));
+        f.instruction(&I32LeU);
+        f.instruction(&If(BlockType::Empty));
+        // 8..16: a = be64(str+4); b = be64(str+4+len-8)
+        Self::emit_wyhash_addr(&mut f, 4, l_addr);
+        Self::emit_wyhash_be(&mut f, l_addr, 0, a, 8);
+        Self::emit_wyhash_addr(&mut f, 4, l_addr);
+        f.instruction(&LocalGet(l_addr));
+        f.instruction(&LocalGet(l_len));
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(-8));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(l_addr));
+        Self::emit_wyhash_be(&mut f, l_addr, 0, b, 8);
+        f.instruction(&Else);
+        // len >= 17：i = len; p = 0
+        f.instruction(&LocalGet(l_len));
+        f.instruction(&LocalSet(l_i));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(l_p));
+        // if i > 48 { see1 = see2 = S; do { ... } while i > 48; S ^= see1 ^ see2 }
+        f.instruction(&LocalGet(l_i));
+        f.instruction(&I32Const(48));
+        f.instruction(&I32GtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(s));
+        f.instruction(&LocalSet(see1));
+        f.instruction(&LocalGet(s));
+        f.instruction(&LocalSet(see2));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        Self::emit_wyhash_addr(&mut f, 4, l_addr);
+        f.instruction(&LocalGet(l_addr));
+        f.instruction(&LocalGet(l_p));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(l_addr));
+        Self::emit_wyhash_be(&mut f, l_addr, 0, u, 8);
+        f.instruction(&LocalGet(u));
+        f.instruction(&I64Const(W1));
+        f.instruction(&I64Xor);
+        f.instruction(&LocalSet(u));
+        Self::emit_wyhash_be(&mut f, l_addr, 8, v, 8);
+        f.instruction(&LocalGet(v));
+        f.instruction(&LocalGet(s));
+        f.instruction(&I64Xor);
+        f.instruction(&LocalSet(v));
+        Self::emit_wyhash_mulmix(&mut f, u, v, s, &scratch);
+        Self::emit_wyhash_be(&mut f, l_addr, 16, u, 8);
+        f.instruction(&LocalGet(u));
+        f.instruction(&I64Const(W2));
+        f.instruction(&I64Xor);
+        f.instruction(&LocalSet(u));
+        Self::emit_wyhash_be(&mut f, l_addr, 24, v, 8);
+        f.instruction(&LocalGet(v));
+        f.instruction(&LocalGet(see1));
+        f.instruction(&I64Xor);
+        f.instruction(&LocalSet(v));
+        Self::emit_wyhash_mulmix(&mut f, u, v, see1, &scratch);
+        Self::emit_wyhash_be(&mut f, l_addr, 32, u, 8);
+        f.instruction(&LocalGet(u));
+        f.instruction(&I64Const(W3));
+        f.instruction(&I64Xor);
+        f.instruction(&LocalSet(u));
+        Self::emit_wyhash_be(&mut f, l_addr, 40, v, 8);
+        f.instruction(&LocalGet(v));
+        f.instruction(&LocalGet(see2));
+        f.instruction(&I64Xor);
+        f.instruction(&LocalSet(v));
+        Self::emit_wyhash_mulmix(&mut f, u, v, see2, &scratch);
+        f.instruction(&LocalGet(l_p));
+        f.instruction(&I32Const(48));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(l_p));
+        f.instruction(&LocalGet(l_i));
+        f.instruction(&I32Const(48));
+        f.instruction(&I32Sub);
+        f.instruction(&LocalSet(l_i));
+        f.instruction(&LocalGet(l_i));
+        f.instruction(&I32Const(48));
+        f.instruction(&I32GtU);
+        f.instruction(&BrIf(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(s));
+        f.instruction(&LocalGet(see1));
+        f.instruction(&I64Xor);
+        f.instruction(&LocalGet(see2));
+        f.instruction(&I64Xor);
+        f.instruction(&LocalSet(s));
+        f.instruction(&End);
+        // while i > 16 { S = mulmix(be64(addr)^W1, be64(addr+8)^S); i-=16; p+=16 }
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(l_i));
+        f.instruction(&I32Const(16));
+        f.instruction(&I32GtU);
+        f.instruction(&I32Eqz);
+        f.instruction(&BrIf(1));
+        Self::emit_wyhash_addr(&mut f, 4, l_addr);
+        f.instruction(&LocalGet(l_addr));
+        f.instruction(&LocalGet(l_p));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(l_addr));
+        Self::emit_wyhash_be(&mut f, l_addr, 0, u, 8);
+        f.instruction(&LocalGet(u));
+        f.instruction(&I64Const(W1));
+        f.instruction(&I64Xor);
+        f.instruction(&LocalSet(u));
+        Self::emit_wyhash_be(&mut f, l_addr, 8, v, 8);
+        f.instruction(&LocalGet(v));
+        f.instruction(&LocalGet(s));
+        f.instruction(&I64Xor);
+        f.instruction(&LocalSet(v));
+        Self::emit_wyhash_mulmix(&mut f, u, v, s, &scratch);
+        f.instruction(&LocalGet(l_i));
+        f.instruction(&I32Const(16));
+        f.instruction(&I32Sub);
+        f.instruction(&LocalSet(l_i));
+        f.instruction(&LocalGet(l_p));
+        f.instruction(&I32Const(16));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(l_p));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // addr = str + 4 + p + i；a = be64(addr-16); b = be64(addr-8)
+        Self::emit_wyhash_addr(&mut f, 4, l_addr);
+        f.instruction(&LocalGet(l_addr));
+        f.instruction(&LocalGet(l_p));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(l_i));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(l_addr));
+        Self::emit_wyhash_be(&mut f, l_addr, -16, a, 8);
+        Self::emit_wyhash_be(&mut f, l_addr, -8, b, 8);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        // 最终混合：mulmix( b ^ S ^ W1, a ^ len ^ W0 ^ W1 )
+        f.instruction(&LocalGet(b));
+        f.instruction(&LocalGet(s));
+        f.instruction(&I64Xor);
+        f.instruction(&I64Const(W1));
+        f.instruction(&I64Xor);
+        f.instruction(&LocalSet(u));
+        f.instruction(&LocalGet(a));
+        f.instruction(&LocalGet(l_len));
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&I64Xor);
+        f.instruction(&I64Const(W0));
+        f.instruction(&I64Xor);
+        f.instruction(&I64Const(W1));
+        f.instruction(&I64Xor);
+        f.instruction(&LocalSet(v));
+        Self::emit_wyhash_mulmix(&mut f, u, v, s, &scratch);
+        f.instruction(&LocalGet(s));
+        f.instruction(&End);
+        f
+    }
+
+    /// 计算 `addr = str + delta`（str 为参数 0）；delta 为常量，out 为 I32 局部。
+    fn emit_wyhash_addr(f: &mut wasm_encoder::Function, delta: i32, out: u32) {
+        use wasm_encoder::Instruction::*;
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(delta));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(out));
+    }
+
+    /// 从 `addr + off` 起按大端读取 n 字节（n=4/8），结果写入 out 局部（I64）。
+    fn emit_wyhash_be(f: &mut wasm_encoder::Function, addr: u32, off: i32, out: u32, n: u32) {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        for j in 0..n {
+            f.instruction(&LocalGet(addr));
+            let d = off + j as i32;
+            if d != 0 {
+                f.instruction(&I32Const(d));
+                f.instruction(&I32Add);
+            }
+            f.instruction(&I32Load8U(mem(0, 0)));
+            f.instruction(&I64ExtendI32U);
+            let shift = (n - 1 - j) * 8;
+            if shift != 0 {
+                f.instruction(&I64Const(shift as i64));
+                f.instruction(&I64Shl);
+            }
+            if j != 0 {
+                f.instruction(&I64Or);
+            }
+        }
+        f.instruction(&LocalSet(out));
+    }
+
+    /// mulmix(u,v) = lo64(u*v) ^ hi64(u*v)，结果写入 out。scratch 为 9 个暂存 I64 局部。
+    fn emit_wyhash_mulmix(
+        f: &mut wasm_encoder::Function,
+        u: u32,
+        v: u32,
+        out: u32,
+        scratch: &[u32; 9],
+    ) {
+        use wasm_encoder::Instruction::*;
+        let [su0, su1, sv0, sv1, sp0, sp1, sp2, sp3, smid] = *scratch;
+        f.instruction(&LocalGet(u)); f.instruction(&I64Const(0xffffffff)); f.instruction(&I64And); f.instruction(&LocalSet(su0));
+        f.instruction(&LocalGet(u)); f.instruction(&I64Const(32)); f.instruction(&I64ShrU); f.instruction(&LocalSet(su1));
+        f.instruction(&LocalGet(v)); f.instruction(&I64Const(0xffffffff)); f.instruction(&I64And); f.instruction(&LocalSet(sv0));
+        f.instruction(&LocalGet(v)); f.instruction(&I64Const(32)); f.instruction(&I64ShrU); f.instruction(&LocalSet(sv1));
+        f.instruction(&LocalGet(su0)); f.instruction(&LocalGet(sv0)); f.instruction(&I64Mul); f.instruction(&LocalSet(sp0));
+        f.instruction(&LocalGet(su0)); f.instruction(&LocalGet(sv1)); f.instruction(&I64Mul); f.instruction(&LocalSet(sp1));
+        f.instruction(&LocalGet(su1)); f.instruction(&LocalGet(sv0)); f.instruction(&I64Mul); f.instruction(&LocalSet(sp2));
+        f.instruction(&LocalGet(su1)); f.instruction(&LocalGet(sv1)); f.instruction(&I64Mul); f.instruction(&LocalSet(sp3));
+        // smid = (sp0>>32) + (sp1 & 0xffffffff) + (sp2 & 0xffffffff)
+        f.instruction(&LocalGet(sp0)); f.instruction(&I64Const(32)); f.instruction(&I64ShrU);
+        f.instruction(&LocalGet(sp1)); f.instruction(&I64Const(0xffffffff)); f.instruction(&I64And);
+        f.instruction(&I64Add);
+        f.instruction(&LocalGet(sp2)); f.instruction(&I64Const(0xffffffff)); f.instruction(&I64And);
+        f.instruction(&I64Add);
+        f.instruction(&LocalSet(smid));
+        // lo = (sp0 & 0xffffffff) | (smid << 32)
+        f.instruction(&LocalGet(sp0)); f.instruction(&I64Const(0xffffffff)); f.instruction(&I64And);
+        f.instruction(&LocalGet(smid)); f.instruction(&I64Const(32)); f.instruction(&I64Shl);
+        f.instruction(&I64Or);
+        // hi = sp3 + (sp1>>32) + (sp2>>32) + (smid>>32)
+        f.instruction(&LocalGet(sp3));
+        f.instruction(&LocalGet(sp1)); f.instruction(&I64Const(32)); f.instruction(&I64ShrU); f.instruction(&I64Add);
+        f.instruction(&LocalGet(sp2)); f.instruction(&I64Const(32)); f.instruction(&I64ShrU); f.instruction(&I64Add);
+        f.instruction(&LocalGet(smid)); f.instruction(&I64Const(32)); f.instruction(&I64ShrU); f.instruction(&I64Add);
+        f.instruction(&I64Xor);
+        f.instruction(&LocalSet(out));
+    }
 
     /// __str_hash(str: i32) -> i64：FNV-1a 64 位内容哈希。
     fn build_rt_str_hash() -> wasm_encoder::Function {

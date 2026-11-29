@@ -1021,20 +1021,77 @@ impl<'a> LoweringContext<'a> {
 
                 // Bind payload variable from pattern
                 if let Pattern::Variant { payload: Some(ref payload_pat), .. } = pattern {
-                    if let Pattern::Binding(ref name) = **payload_pat {
-                        let bind_local = self.alloc_local_typed(name.clone(), wasm_encoder::ValType::I64);
-                        let val_load = crate::chir::CHIRExpr::new(
-                            crate::chir::CHIRExprKind::Load {
-                                ptr: Box::new(crate::chir::CHIRExpr::new(
-                                    crate::chir::CHIRExprKind::Local(ptr_local),
-                                    crate::ast::Type::Int32, wasm_encoder::ValType::I32,
-                                )),
-                                offset: 4, align: 3,
-                            },
-                            crate::ast::Type::Int64, wasm_encoder::ValType::I64,
-                        );
-                        loop_stmts.push(crate::chir::CHIRStmt::Let { local_idx: bind_local, value: val_load });
-                        self.local_ast_types.insert(name.clone(), crate::ast::Type::Int64);
+                    // 载荷静态类型（由 Option 推断类型给出），供元组解构绑定使用。
+                    let payload_ty = match &expr_chir.ty {
+                        crate::ast::Type::Option(inner) => (**inner).clone(),
+                        crate::ast::Type::Struct(n, a) if n == "Option" && a.len() == 1 => a[0].clone(),
+                        _ => crate::ast::Type::Int64,
+                    };
+                    match &**payload_pat {
+                        Pattern::Binding(ref name) => {
+                            let payload_wasm = match &payload_ty {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                                t => t.to_wasm(),
+                            };
+                            let bind_local = self.alloc_local_typed(name.clone(), payload_wasm);
+                            let val_load = crate::chir::CHIRExpr::new(
+                                crate::chir::CHIRExprKind::Load {
+                                    ptr: Box::new(crate::chir::CHIRExpr::new(
+                                        crate::chir::CHIRExprKind::Local(ptr_local),
+                                        crate::ast::Type::Int32, wasm_encoder::ValType::I32,
+                                    )),
+                                    offset: 4, align: 3,
+                                },
+                                payload_ty.clone(), payload_wasm,
+                            );
+                            loop_stmts.push(crate::chir::CHIRStmt::Let { local_idx: bind_local, value: val_load });
+                            self.local_ast_types.insert(name.clone(), payload_ty.clone());
+                        }
+                        // w78b（项 4）：`while (let Some((i, x)) <- it.next())` —— 载荷为
+                        // 元组指针（Option 偏移 4），按 TupleGet 逐元素解构绑定。
+                        Pattern::Tuple(pats) if matches!(payload_ty, crate::ast::Type::Tuple(_)) => {
+                            let elem_types = match &payload_ty {
+                                crate::ast::Type::Tuple(ts) => ts.clone(),
+                                _ => Vec::new(),
+                            };
+                            let tuple_ptr =
+                                self.alloc_local_typed("__wl_tuple".into(), wasm_encoder::ValType::I32);
+                            let ptr_load = crate::chir::CHIRExpr::new(
+                                crate::chir::CHIRExprKind::Load {
+                                    ptr: Box::new(crate::chir::CHIRExpr::new(
+                                        crate::chir::CHIRExprKind::Local(ptr_local),
+                                        crate::ast::Type::Int32, wasm_encoder::ValType::I32,
+                                    )),
+                                    offset: 4, align: 2,
+                                },
+                                crate::ast::Type::Int32, wasm_encoder::ValType::I32,
+                            );
+                            loop_stmts.push(crate::chir::CHIRStmt::Let { local_idx: tuple_ptr, value: ptr_load });
+                            for (i, p) in pats.iter().enumerate() {
+                                let elem_ty = elem_types.get(i).cloned().unwrap_or(crate::ast::Type::Int64);
+                                let elem_wasm = match &elem_ty {
+                                    crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                                    t => t.to_wasm(),
+                                };
+                                if let Pattern::Binding(ref name) = p {
+                                    let get = crate::chir::CHIRExpr::new(
+                                        crate::chir::CHIRExprKind::TupleGet {
+                                            tuple: Box::new(crate::chir::CHIRExpr::new(
+                                                crate::chir::CHIRExprKind::Local(tuple_ptr),
+                                                crate::ast::Type::Tuple(elem_types.clone()),
+                                                wasm_encoder::ValType::I32,
+                                            )),
+                                            index: i,
+                                        },
+                                        elem_ty.clone(), elem_wasm,
+                                    );
+                                    let bind_local = self.alloc_local_typed(name.clone(), elem_wasm);
+                                    loop_stmts.push(crate::chir::CHIRStmt::Let { local_idx: bind_local, value: get });
+                                    self.local_ast_types.insert(name.clone(), elem_ty.clone());
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 } else if let Pattern::Binding(ref name) = pattern {
                     let bind_local = self.alloc_local_typed(name.clone(), wasm_encoder::ValType::I64);
