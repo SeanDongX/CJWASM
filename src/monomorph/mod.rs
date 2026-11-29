@@ -169,17 +169,34 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             let concrete_tas: Option<Vec<Type>> = ta_opt.as_ref().map(|tas| {
                 tas.iter().map(|t| substitute_type(t, subst)).collect()
             });
-            let new_name = match concrete_tas.as_ref() {
-                Option::Some(tas) => rewrites
+            // w72b（D4）：泛型类前缀的静态方法 receiver `Gen<Int64>.of<...>`——
+            // parser 折叠为 `Call{name:"Gen", type_args:[Int64], args:[]}`。此处
+            // 保留未被函数重写表命中的类型实参，供 CHIR lowering 解析到单态化
+            // 类 `Gen$Int64.of`（否则类型实参丢失，只能落到泛型模板方法）。
+            // 泛型函数调用命中 func_rewrites 时仍清空 type_args（行为不变）。
+            let (new_name, new_type_args) = match concrete_tas.as_ref() {
+                Option::Some(tas) => match rewrites
                     .func_rewrites
                     .get(&(name.clone(), tas.clone()))
                     .cloned()
-                    .unwrap_or(name),
-                Option::None => name,
+                {
+                    Option::Some(rw) => (rw, Option::None),
+                    // 泛型类/结构前缀（receiver 形态）：保留类型实参，交给
+                    // CHIR lowering 解析为 `Name$Args.method`。
+                    Option::None
+                        if rewrites
+                            .struct_rewrites
+                            .contains_key(&(name.clone(), tas.clone())) =>
+                    {
+                        (name, Option::Some(tas.clone()))
+                    }
+                    Option::None => (name, Option::None),
+                },
+                Option::None => (name, Option::None),
             };
             Call {
                 name: new_name,
-                type_args: Option::None,
+                type_args: new_type_args,
                 args: args
                     .into_iter()
                     .map(|a| substitute_expr(a, subst, rewrites))
@@ -265,20 +282,36 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             args,
             named_args,
             type_args,
-        } => MethodCall {
-            object: Box::new(substitute_expr(*object, subst, rewrites)),
-            method,
-            args: args
-                .into_iter()
-                .map(|a| substitute_expr(a, subst, rewrites))
-                .collect(),
-            named_args: named_args
-                .into_iter()
-                .map(|(n, e)| (n, substitute_expr(e, subst, rewrites)))
-                .collect(),
-            type_args: type_args
-                .map(|ta| ta.into_iter().map(|t| substitute_type(&t, subst)).collect()),
-        },
+        } => {
+            // w72c：先代入类型参数，再按方法级实例化改名 `map<Int64>` → `map$Int64`
+            // 并清空 type_args（下游 lowering 以方法名解析特化函数）。
+            let type_args: Option<Vec<Type>> = type_args
+                .map(|ta| ta.into_iter().map(|t| substitute_type(&t, subst)).collect());
+            let (method, type_args) = match type_args {
+                Option::Some(ref tas)
+                    if !tas.is_empty() && !tas.iter().any(contains_type_param) =>
+                {
+                    match rewrites.method_renames.get(&(method.clone(), tas.clone())) {
+                        Option::Some(mangled) => (mangled.clone(), Option::None),
+                        Option::None => (method, Option::Some(tas.clone())),
+                    }
+                }
+                other => (method, other),
+            };
+            MethodCall {
+                object: Box::new(substitute_expr(*object, subst, rewrites)),
+                method,
+                args: args
+                    .into_iter()
+                    .map(|a| substitute_expr(a, subst, rewrites))
+                    .collect(),
+                named_args: named_args
+                    .into_iter()
+                    .map(|(n, e)| (n, substitute_expr(e, subst, rewrites)))
+                    .collect(),
+                type_args,
+            }
+        }
         SuperCall {
             method,
             args,
@@ -692,6 +725,9 @@ struct RewriteMap {
     func_rewrites: HashMap<(String, Vec<Type>), String>,
     struct_rewrites: HashMap<(String, Vec<Type>), String>,
     struct_pattern_rewrites: HashMap<String, String>,
+    /// w72c：方法级泛型实例化。键为 (方法短名, 方法级类型实参)，值为修饰后的方法
+    /// 短名（如 `map$Int64`）。仅用于调用点 `obj.method<T>(...)` 的方法名改写。
+    method_renames: HashMap<(String, Vec<Type>), String>,
 }
 
 /// 收集所有需要的泛型实例化
@@ -756,6 +792,14 @@ fn collect_instantiations(
                     if let Option::Some(n) = gf.get(name) {
                         if *n == tas.len() {
                             fi.insert((name.clone(), tas.clone()));
+                        }
+                    }
+                    // w72b（D4）：`Gen<Args>.of<...>(...)` 折叠的 Call 作为静态
+                    // 方法 receiver 必须驱动泛型类实例化（否则 `Gen$Args.of` /
+                    // `Gen$Args` 不生成，调用落到泛型模板）。
+                    if let Option::Some(n) = gc.get(name) {
+                        if *n == tas.len() {
+                            ci.insert((name.clone(), tas.clone()));
                         }
                     }
                 }
@@ -1146,6 +1190,7 @@ fn collect_instantiations(
             func_rewrites: HashMap::new(),
             struct_rewrites: HashMap::new(),
             struct_pattern_rewrites: HashMap::new(),
+            method_renames: HashMap::new(),
         };
         for _round in 0..64 {
             let before = func_insts.len() + struct_insts.len()
@@ -1754,13 +1799,399 @@ fn check_constraints(
     violations
 }
 
+/// w72c：扫描 stmt 中 `obj.method<T,...>(...)` 的显式泛型方法调用，收集具体
+/// 类型实参（不含类型参数者）到 `out`。
+fn scan_method_calls(stmts: &[Stmt], out: &mut HashSet<(String, Vec<Type>)>) {
+    for s in stmts {
+        s.walk(&mut |e: &Expr| {
+            if let Expr::MethodCall { method, type_args: Some(tas), .. } = e {
+                if !tas.is_empty() && !tas.iter().any(contains_type_param) {
+                    out.insert((method.clone(), tas.clone()));
+                }
+            }
+        });
+    }
+}
+
+/// w72c：方法级类型实参 → 方法短名修饰后缀（`map` + [Int64] → `map$Int64`）。
+fn method_mangled_short(short: &str, type_args: &[Type]) -> String {
+    if type_args.is_empty() {
+        short.to_string()
+    } else {
+        format!(
+            "{}${}",
+            short,
+            type_args
+                .iter()
+                .map(type_mangle_suffix)
+                .collect::<Vec<_>>()
+                .join("$")
+        )
+    }
+}
+
+/// w72c：收集方法级泛型调用 `obj.method<T,...>(...)` 的具体类型实参。
+///
+/// 仅保留能对应到某个类上「同名、同元数类型参数」泛型方法定义的实例化，避免
+/// 误改内建/非泛型方法调用。返回按修饰名稳定排序去重后的 (方法短名, 类型实参)。
+fn collect_method_insts(program: &Program) -> Vec<(String, Vec<Type>)> {
+    let mut raw: HashSet<(String, Vec<Type>)> = HashSet::new();
+    for f in &program.functions {
+        scan_method_calls(&f.body, &mut raw);
+    }
+    for c in &program.classes {
+        for m in &c.methods {
+            scan_method_calls(&m.func.body, &mut raw);
+        }
+        if let Some(i) = &c.init {
+            scan_method_calls(&i.body, &mut raw);
+        }
+        for i in &c.inits {
+            scan_method_calls(&i.body, &mut raw);
+        }
+        if let Some(d) = &c.deinit {
+            scan_method_calls(d, &mut raw);
+        }
+        if let Some(s) = &c.static_init {
+            scan_method_calls(s, &mut raw);
+        }
+    }
+    for it in &program.interfaces {
+        for m in &it.methods {
+            if let Some(b) = &m.default_body {
+                scan_method_calls(b, &mut raw);
+            }
+        }
+    }
+    for ext in &program.extends {
+        for m in &ext.methods {
+            scan_method_calls(&m.body, &mut raw);
+        }
+    }
+
+    let mut out: Vec<(String, Vec<Type>)> = raw
+        .into_iter()
+        .filter(|(mname, margs)| {
+            program.classes.iter().any(|c| {
+                c.methods.iter().any(|m| {
+                    let short = m.func.name.rsplit('.').next().unwrap_or(m.func.name.as_str());
+                    !m.func.type_params.is_empty()
+                        && short == mname.as_str()
+                        && m.func.type_params.len() == margs.len()
+                })
+            })
+        })
+        .collect();
+    out.sort_by_cached_key(|(n, args)| method_mangled_short(n, args));
+    out
+}
+
+/// w72c：以方法级泛型实例化为种子，把「代入方法类型实参后新出现的」泛型类/
+/// 结构体/枚举实例补入集合（迭代到不动点）。类级类型参数保持不变（仍为
+/// TypeParam），含类型参数的类型跳过，避免产生伪实例。
+fn expand_insts_from_method_insts(
+    program: &Program,
+    method_insts: &[(String, Vec<Type>)],
+    struct_insts: &mut HashSet<(String, Vec<Type>)>,
+    enum_insts: &mut HashSet<(String, Vec<Type>)>,
+    class_insts: &mut HashSet<(String, Vec<Type>)>,
+) {
+    let gs: HashMap<String, usize> = program
+        .structs
+        .iter()
+        .filter(|s| !s.type_params.is_empty())
+        .map(|s| (s.name.clone(), s.type_params.len()))
+        .collect();
+    let ge: HashMap<String, usize> = program
+        .enums
+        .iter()
+        .filter(|e| !e.type_params.is_empty())
+        .map(|e| (e.name.clone(), e.type_params.len()))
+        .collect();
+    let gc: HashMap<String, usize> = program
+        .classes
+        .iter()
+        .filter(|c| !c.type_params.is_empty())
+        .map(|c| (c.name.clone(), c.type_params.len()))
+        .collect();
+
+    fn collect_ty(
+        ty: &Type,
+        gs: &HashMap<String, usize>,
+        ge: &HashMap<String, usize>,
+        gc: &HashMap<String, usize>,
+        si: &mut HashSet<(String, Vec<Type>)>,
+        ei: &mut HashSet<(String, Vec<Type>)>,
+        ci: &mut HashSet<(String, Vec<Type>)>,
+    ) {
+        match ty {
+            Type::Struct(name, args) if !args.is_empty() => {
+                if !args.iter().any(contains_type_param) {
+                    if gs.get(name) == Some(&args.len()) {
+                        si.insert((name.clone(), args.clone()));
+                    }
+                    if ge.get(name) == Some(&args.len()) {
+                        ei.insert((name.clone(), args.clone()));
+                    }
+                    if gc.get(name) == Some(&args.len()) {
+                        ci.insert((name.clone(), args.clone()));
+                    }
+                }
+                for a in args {
+                    collect_ty(a, gs, ge, gc, si, ei, ci);
+                }
+            }
+            Type::Array(i) | Type::Option(i) | Type::Slice(i) => {
+                collect_ty(i, gs, ge, gc, si, ei, ci)
+            }
+            Type::Map(k, v) => {
+                collect_ty(k, gs, ge, gc, si, ei, ci);
+                collect_ty(v, gs, ge, gc, si, ei, ci);
+            }
+            Type::Result(a, b) => {
+                collect_ty(a, gs, ge, gc, si, ei, ci);
+                collect_ty(b, gs, ge, gc, si, ei, ci);
+            }
+            Type::Tuple(ts) => {
+                for t in ts {
+                    collect_ty(t, gs, ge, gc, si, ei, ci);
+                }
+            }
+            Type::Function { params, ret } => {
+                for p in params {
+                    collect_ty(p, gs, ge, gc, si, ei, ci);
+                }
+                if let Some(r) = ret.as_ref() {
+                    collect_ty(r, gs, ge, gc, si, ei, ci);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let empty = RewriteMap {
+        func_rewrites: HashMap::new(),
+        struct_rewrites: HashMap::new(),
+        struct_pattern_rewrites: HashMap::new(),
+        method_renames: HashMap::new(),
+    };
+
+    for _round in 0..32 {
+        let before = struct_insts.len() + enum_insts.len() + class_insts.len();
+        for (mname, margs) in method_insts {
+            for c in &program.classes {
+                for m in &c.methods {
+                    let short = m.func.name.rsplit('.').next().unwrap_or(m.func.name.as_str());
+                    if short != mname.as_str() || m.func.type_params.len() != margs.len() {
+                        continue;
+                    }
+                    let subst: HashMap<String, Type> = m
+                        .func
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(margs.iter().cloned())
+                        .collect();
+                    for p in &m.func.params {
+                        collect_ty(
+                            &substitute_type(&p.ty, &subst),
+                            &gs, &ge, &gc, struct_insts, enum_insts, class_insts,
+                        );
+                    }
+                    if let Some(r) = &m.func.return_type {
+                        collect_ty(
+                            &substitute_type(r, &subst),
+                            &gs, &ge, &gc, struct_insts, enum_insts, class_insts,
+                        );
+                    }
+                    let body_sub: Vec<Stmt> = m
+                        .func
+                        .body
+                        .iter()
+                        .cloned()
+                        .map(|s| substitute_stmt(s, &subst, &empty))
+                        .collect();
+                    for s in &body_sub {
+                        s.walk(&mut |e: &Expr| match e {
+                            Expr::ConstructorCall { name, type_args: Some(tas), .. }
+                            | Expr::StructInit { name, type_args: Some(tas), .. }
+                            | Expr::Call { name, type_args: Some(tas), .. } => {
+                                if !tas.is_empty() && !tas.iter().any(contains_type_param) {
+                                    if gs.get(name) == Some(&tas.len()) {
+                                        struct_insts.insert((name.clone(), tas.clone()));
+                                    }
+                                    if ge.get(name) == Some(&tas.len()) {
+                                        enum_insts.insert((name.clone(), tas.clone()));
+                                    }
+                                    if gc.get(name) == Some(&tas.len()) {
+                                        class_insts.insert((name.clone(), tas.clone()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        });
+                    }
+                }
+            }
+        }
+        if struct_insts.len() + enum_insts.len() + class_insts.len() == before {
+            break;
+        }
+    }
+}
+
+/// w72c：从（类级已单态化的）泛型方法定义构造一个完全具体的 `ClassMethod`。
+///
+/// `subst` 同时代入类级与（可选的）方法级类型参数；`method_args` 为方法级类型
+/// 实参（None 表示不追加方法名后缀）。`orig_class`/`mangled_class` 用于把方法名
+/// 前缀替换为单态化类名。
+fn build_specialized_class_method(
+    m: &ClassMethod,
+    subst: &HashMap<String, Type>,
+    orig_class: &str,
+    mangled_class: &str,
+    method_args: Option<&[Type]>,
+    rewrites: &RewriteMap,
+) -> ClassMethod {
+    let mut method_name = if m.func.name.starts_with(&format!("{}.", orig_class)) {
+        m.func.name.replacen(orig_class, mangled_class, 1)
+    } else {
+        m.func.name.clone()
+    };
+    if let Some(args) = method_args {
+        let short = method_name
+            .rsplit('.')
+            .next()
+            .unwrap_or(method_name.as_str())
+            .to_string();
+        let suffix = method_mangled_short(&short, args);
+        method_name = match method_name.rfind('.') {
+            Some(pos) => format!("{}.{}", &method_name[..pos], suffix),
+            None => suffix,
+        };
+    }
+    ClassMethod {
+        override_: m.override_,
+        has_override_kw: m.has_override_kw,
+        is_static: m.is_static,
+        is_open: m.is_open,
+        is_abstract: m.is_abstract,
+        has_body: m.has_body,
+        is_prop_mut: m.is_prop_mut,
+        is_const: m.is_const,
+        func: Function {
+            is_unsafe: false,
+            is_mut: false,
+            is_c_func: false,
+            is_const: false,
+            visibility: m.func.visibility.clone(),
+            name: method_name,
+            type_params: vec![],
+            constraints: vec![],
+            params: m
+                .func
+                .params
+                .iter()
+                .map(|p| Param {
+                    name: p.name.clone(),
+                    ty: substitute_type(&p.ty, subst),
+                    default: p
+                        .default
+                        .as_ref()
+                        .map(|d| substitute_expr(d.clone(), subst, rewrites)),
+                    variadic: p.variadic,
+                    is_named: p.is_named,
+                    is_inout: p.is_inout,
+                })
+                .collect(),
+            return_type: m.func.return_type.as_ref().map(|t| substitute_type(t, subst)),
+            throws: m.func.throws.clone(),
+            body: m
+                .func
+                .body
+                .iter()
+                .cloned()
+                .map(|s| substitute_stmt(s, subst, rewrites))
+                .collect(),
+            extern_import: None,
+        },
+    }
+}
+
+/// w72c：就地特化一个「非泛型类」上的方法级泛型方法（`class C { func f<U>() }`）。
+/// 每个匹配的方法级实例化生成一个 `C.f$U`；原泛型方法保留（供同类中以「未显式
+/// 类型实参」调用时按旧行为解析）。无匹配实例化时仅保留原样。
+fn specialize_class_generic_methods(
+    class: &mut ClassDef,
+    method_insts: &[(String, Vec<Type>)],
+    rewrites: &RewriteMap,
+) {
+    if class.methods.iter().all(|m| m.func.type_params.is_empty()) {
+        return;
+    }
+    let class_name = class.name.clone();
+    let old = std::mem::take(&mut class.methods);
+    let mut out: Vec<ClassMethod> = Vec::with_capacity(old.len());
+    for m in old {
+        if !m.func.type_params.is_empty() {
+            let short = m
+                .func
+                .name
+                .rsplit('.')
+                .next()
+                .unwrap_or(m.func.name.as_str())
+                .to_string();
+            let mut matches: Vec<&Vec<Type>> = method_insts
+                .iter()
+                .filter(|(n, ta)| n == &short && ta.len() == m.func.type_params.len())
+                .map(|(_, ta)| ta)
+                .collect();
+            matches.sort_by_cached_key(|ta| {
+                ta.iter().map(type_mangle_suffix).collect::<Vec<_>>().join("$")
+            });
+            for margs in matches {
+                let subst: HashMap<String, Type> =
+                    m.func.type_params.iter().cloned().zip(margs.iter().cloned()).collect();
+                out.push(build_specialized_class_method(
+                    &m,
+                    &subst,
+                    &class_name,
+                    &class_name,
+                    Some(margs),
+                    rewrites,
+                ));
+            }
+        }
+        // 保留原泛型方法：非泛型类上的 free-U 方法在同类中以「未显式类型实参」
+        // 调用时仍可（旧行为）解析到它；显式 `obj.m<T>(...)` 已改名为 `m$T`。
+        out.push(m);
+    }
+    class.methods = out;
+}
+
 /// 对程序执行单态化
 pub fn monomorphize_program(program: &mut Program) {
-    let (func_insts, struct_insts, enum_insts, mut class_insts) = collect_instantiations(program);
+    let (func_insts, mut struct_insts, mut enum_insts, mut class_insts) =
+        collect_instantiations(program);
 
     // w60c：补全泛型继承链的父类实例化（B<Int64> 触发 A<Int64>），使父类方法得
     // 以按具体类型实参特化，避免子类特化方法体内解析到泛型父方法导致的类型错配。
     expand_class_super_insts(program, &mut class_insts);
+
+    // w72c：方法级泛型（`func map<U>`）的实例化。先收集 `obj.map<T>(...)` 的显式
+    // 类型实参，再补全「代入方法类型实参后新出现的」泛型类/结构体/枚举实例（如
+    // `GenBox<U>` 在 U=String 时引出 `GenBox<String>`），保证特化方法体内构造的
+    // 泛型类有对应单态化版本。
+    let method_insts = collect_method_insts(program);
+    if !method_insts.is_empty() {
+        expand_insts_from_method_insts(
+            program,
+            &method_insts,
+            &mut struct_insts,
+            &mut enum_insts,
+            &mut class_insts,
+        );
+    }
 
     // w64c：实例集合的迭代顺序受随机哈希种子影响。所有会生成程序节点
     // （结构体/枚举/类/函数）或影响其发射顺序的遍历都改用按单态化名稳定排序的
@@ -1870,10 +2301,17 @@ pub fn monomorphize_program(program: &mut Program) {
         func_rewrites.insert((name.clone(), type_args.clone()), mangled);
     }
 
+    // w72c：方法级泛型调用点改名表 (短名, 类型实参) -> 修饰短名（如 map$Int64）。
+    let mut method_renames: HashMap<(String, Vec<Type>), String> = HashMap::new();
+    for (mname, margs) in &method_insts {
+        method_renames.insert((mname.clone(), margs.clone()), method_mangled_short(mname, margs));
+    }
+
     let rewrites = RewriteMap {
         func_rewrites,
         struct_rewrites: struct_rewrites.clone(),
         struct_pattern_rewrites,
+        method_renames,
     };
 
     let mut new_structs = Vec::new();
@@ -2061,68 +2499,60 @@ pub fn monomorphize_program(program: &mut Program) {
                 decl_kw: true,
             })
             .collect();
-        let methods: Vec<ClassMethod> = def
-            .methods
-            .iter()
-            .map(|m| {
-                // 替换方法名中的类名：OrigName.method → MangledName.method
-                let method_name = if m.func.name.starts_with(&format!("{}.", name)) {
-                    m.func.name.replacen(name, &mangled_name, 1)
-                } else {
-                    m.func.name.clone()
-                };
-                ClassMethod {
-                    override_: m.override_,
-                    has_override_kw: m.has_override_kw,
-                    is_static: m.is_static,
-                    is_open: m.is_open,
-                    is_abstract: m.is_abstract,
-                    has_body: m.has_body,
-                    is_prop_mut: m.is_prop_mut,
-                    is_const: m.is_const,
-                    func: Function {
-                        is_unsafe: false,
-                        is_mut: false,
-                        is_c_func: false,
-                        is_const: false,
-                        visibility: m.func.visibility.clone(),
-                        name: method_name,
-                        type_params: vec![],
-                        constraints: vec![],
-                        params: m
-                            .func
-                            .params
-                            .iter()
-                            .map(|p| Param {
-                                name: p.name.clone(),
-                                ty: substitute_type(&p.ty, &subst),
-                                default: p
-                                    .default
-                                    .as_ref()
-                                    .map(|d| substitute_expr(d.clone(), &subst, &rewrites)),
-                                variadic: p.variadic,
-                                is_named: p.is_named,
-                                is_inout: p.is_inout,
-                            })
-                            .collect(),
-                        return_type: m
-                            .func
-                            .return_type
-                            .as_ref()
-                            .map(|t| substitute_type(t, &subst)),
-                        throws: m.func.throws.clone(),
-                        body: m
-                            .func
-                            .body
-                            .iter()
-                            .cloned()
-                            .map(|s| substitute_stmt(s, &subst, &rewrites))
-                            .collect(),
-                        extern_import: None,
-                    },
+        // w72c：类级类型参数代入后，方法级泛型（`func map<U>`）按收集到的
+        // 方法级类型实参逐一生成本次特化类的具体方法（`GenBox$Int64.map$Int64`）。
+        // 若某泛型方法无任何方法级实例化，退回原行为（丢弃 type_params）。
+        let methods: Vec<ClassMethod> = {
+            let mut out: Vec<ClassMethod> = Vec::with_capacity(def.methods.len());
+            for m in &def.methods {
+                let mut handled = false;
+                if !m.func.type_params.is_empty() {
+                    let short = m
+                        .func
+                        .name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(m.func.name.as_str())
+                        .to_string();
+                    let mut matches: Vec<&Vec<Type>> = method_insts
+                        .iter()
+                        .filter(|(n, ta)| {
+                            n == &short && ta.len() == m.func.type_params.len()
+                        })
+                        .map(|(_, ta)| ta)
+                        .collect();
+                    matches.sort_by_cached_key(|ta| {
+                        ta.iter().map(type_mangle_suffix).collect::<Vec<_>>().join("$")
+                    });
+                    for margs in matches {
+                        let mut msubst = subst.clone();
+                        for (tp, ta) in m.func.type_params.iter().zip(margs.iter()) {
+                            msubst.insert(tp.clone(), ta.clone());
+                        }
+                        out.push(build_specialized_class_method(
+                            m,
+                            &msubst,
+                            name,
+                            &mangled_name,
+                            Some(margs),
+                            &rewrites,
+                        ));
+                        handled = true;
+                    }
                 }
-            })
-            .collect();
+                if !handled {
+                    out.push(build_specialized_class_method(
+                        m,
+                        &subst,
+                        name,
+                        &mangled_name,
+                        None,
+                        &rewrites,
+                    ));
+                }
+            }
+            out
+        };
         let init = def.init.as_ref().map(|i| InitDef {
             is_const: false,
             visibility: i.visibility.clone(),
@@ -2221,6 +2651,15 @@ pub fn monomorphize_program(program: &mut Program) {
             primary_ctor_params: vec![],
             primary_ctor_member_flags: vec![],
         });
+    }
+    // w72c：非泛型类上的方法级泛型方法（`class C { func f<U>() }`）就地特化。
+    // 泛型类在上一循环中已随类级实例化处理，此处仅处理 type_params 为空的类。
+    if !method_insts.is_empty() {
+        for c in program.classes.iter_mut() {
+            if c.type_params.is_empty() {
+                specialize_class_generic_methods(c, &method_insts, &rewrites);
+            }
+        }
     }
     program.classes.append(&mut new_classes);
 
@@ -2480,6 +2919,48 @@ pub fn monomorphize_program(program: &mut Program) {
         }
         func.body = new_body;
     }
+
+    // w72c：类/扩展方法体内的显式泛型方法调用改名。非泛型类的普通方法不经过
+    // 类级特化流程，故在此统一改名（仅改方法调用，不动构造/函数调用，避免对
+    // 既有已完成 lowering 布局的二次改写；对已特化方法体重复代入是幂等的）。
+    if !rewrites.method_renames.is_empty() {
+        let method_only = RewriteMap {
+            func_rewrites: HashMap::new(),
+            struct_rewrites: HashMap::new(),
+            struct_pattern_rewrites: HashMap::new(),
+            method_renames: rewrites.method_renames.clone(),
+        };
+        let empty = HashMap::new();
+        let sub_body = |body: &mut Vec<Stmt>| {
+            let taken = std::mem::take(body);
+            *body = taken
+                .into_iter()
+                .map(|s| substitute_stmt(s, &empty, &method_only))
+                .collect();
+        };
+        for c in program.classes.iter_mut() {
+            for m in c.methods.iter_mut() {
+                sub_body(&mut m.func.body);
+            }
+            if let Some(i) = c.init.as_mut() {
+                sub_body(&mut i.body);
+            }
+            for i in c.inits.iter_mut() {
+                sub_body(&mut i.body);
+            }
+            if let Some(d) = c.deinit.as_mut() {
+                sub_body(d);
+            }
+            if let Some(s) = c.static_init.as_mut() {
+                sub_body(s);
+            }
+        }
+        for ext in program.extends.iter_mut() {
+            for m in ext.methods.iter_mut() {
+                sub_body(&mut m.body);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2568,6 +3049,7 @@ mod tests {
             func_rewrites: HashMap::new(),
             struct_rewrites,
             struct_pattern_rewrites: HashMap::new(),
+            method_renames: HashMap::new(),
         };
         let mut subst = HashMap::new();
         subst.insert("T".to_string(), Type::String);
@@ -3814,5 +4296,179 @@ is_c: false,
         let cell_str = mangle_name("Cell", &[Type::String]);
         assert!(program.structs.iter().any(|s| s.name == cell_i64));
         assert!(program.structs.iter().any(|s| s.name == cell_str));
+    }
+
+    #[test]
+    fn test_w72c_generic_method_specialization() {
+        // w72c：泛型方法 `map<U>` 按调用点类型实参单态化为 `GenBox$Int64.map$Int64`，
+        // 签名/返回类型代入 U；原 free-U 泛型方法不保留；调用点方法名改写并清空
+        // type_args。
+        let map_method = crate::ast::ClassMethod {
+            override_: false,
+            has_override_kw: false,
+            is_static: false,
+            is_open: false,
+            is_abstract: false,
+            has_body: true,
+            is_prop_mut: false,
+            is_const: false,
+            func: Function {
+                is_unsafe: false,
+                is_mut: false,
+                is_c_func: false,
+                is_const: false,
+                visibility: Visibility::Public,
+                name: "GenBox.map".to_string(),
+                type_params: vec!["U".to_string()],
+                constraints: vec![],
+                params: vec![
+                    crate::ast::Param {
+                        name: "this".to_string(),
+                        ty: Type::Struct("GenBox".to_string(), vec![Type::TypeParam("T".into())]),
+                        default: None,
+                        variadic: false,
+                        is_named: false,
+                        is_inout: false,
+                    },
+                    crate::ast::Param {
+                        name: "f".to_string(),
+                        ty: Type::Function {
+                            params: vec![Type::TypeParam("T".into())],
+                            ret: Box::new(Some(Type::TypeParam("U".into()))),
+                        },
+                        default: None,
+                        variadic: false,
+                        is_named: false,
+                        is_inout: false,
+                    },
+                ],
+                return_type: Some(Type::Struct(
+                    "GenBox".to_string(),
+                    vec![Type::TypeParam("U".into())],
+                )),
+                throws: None,
+                body: vec![Stmt::Return(Some(Expr::ConstructorCall {
+                    name: "GenBox".to_string(),
+                    type_args: Some(vec![Type::TypeParam("U".into())]),
+                    args: vec![],
+                    named_args: vec![],
+                }))],
+                extern_import: None,
+            },
+        };
+        let mut program = Program {
+            attr_meta: Default::default(),
+            package_name: None,
+            imports: vec![],
+            structs: vec![],
+            interfaces: vec![],
+            classes: vec![ClassDef {
+                visibility: Visibility::default(),
+                name: "GenBox".to_string(),
+                type_params: vec!["T".to_string()],
+                constraints: vec![],
+                is_abstract: false,
+                is_sealed: false,
+                is_open: false,
+                has_decl_attr: false,
+                extends: None,
+                implements: vec![],
+                supertype_args: vec![],
+                fields: vec![],
+                init: None,
+                deinit: None,
+                static_init: None,
+                methods: vec![map_method],
+                inits: vec![],
+                primary_ctor_params: vec![],
+                primary_ctor_member_flags: vec![],
+            }],
+            enums: vec![],
+            functions: vec![Function {
+                is_unsafe: false,
+                is_mut: false,
+                is_c_func: false,
+                is_const: false,
+                visibility: Visibility::default(),
+                name: "main".to_string(),
+                type_params: vec![],
+                constraints: vec![],
+                params: vec![],
+                return_type: Some(Type::Int64),
+                throws: None,
+                body: vec![
+                    Stmt::Let {
+                        pattern: crate::ast::Pattern::Binding("b".to_string()),
+                        ty: Some(Type::Struct("GenBox".to_string(), vec![Type::Int64])),
+                        value: Expr::ConstructorCall {
+                            name: "GenBox".to_string(),
+                            type_args: Some(vec![Type::Int64]),
+                            args: vec![Expr::Integer(10)],
+                            named_args: vec![],
+                        },
+                    },
+                    Stmt::Let {
+                        pattern: crate::ast::Pattern::Binding("c".to_string()),
+                        ty: None,
+                        value: Expr::MethodCall {
+                            object: Box::new(Expr::Var("b".to_string())),
+                            method: "map".to_string(),
+                            args: vec![Expr::Lambda {
+                                params: vec![("x".to_string(), Type::Int64)],
+                                param_annotated: vec![true],
+                                return_type: None,
+                                body: Box::new(Expr::Var("x".to_string())),
+                            }],
+                            named_args: vec![],
+                            type_args: Some(vec![Type::Int64]),
+                        },
+                    },
+                    Stmt::Return(Some(Expr::Integer(0))),
+                ],
+                extern_import: None,
+            }],
+            extends: vec![],
+            type_aliases: vec![],
+            constants: vec![],
+        };
+        monomorphize_program(&mut program);
+
+        let genbox_i64 = mangle_name("GenBox", &[Type::Int64]);
+        let cls = program
+            .classes
+            .iter()
+            .find(|c| c.name == genbox_i64)
+            .expect("expected specialized class GenBox$Int64");
+        let spec_name = format!("{}.map$Int64", genbox_i64);
+        let spec = cls
+            .methods
+            .iter()
+            .find(|m| m.func.name == spec_name)
+            .expect("expected specialized method GenBox$Int64.map$Int64");
+        assert!(spec.func.type_params.is_empty(), "type params must be substituted");
+        assert_eq!(
+            spec.func.return_type,
+            Some(Type::Struct("GenBox".to_string(), vec![Type::Int64])),
+            "return type Box<U> must be substituted to Box<Int64>"
+        );
+        // free-U 泛型方法原形不应残留（否则 lowering 生成非法 wasm）
+        assert!(
+            !cls.methods.iter().any(|m| m.func.name == format!("{}.map", genbox_i64)),
+            "generic free-U method must not remain"
+        );
+
+        // 调用点改写为 map$Int64 且清空 type_args
+        let main = program.functions.iter().find(|f| f.name == "main").unwrap();
+        let mut found = false;
+        for s in &main.body {
+            s.walk(&mut |e: &Expr| {
+                if let Expr::MethodCall { method, type_args, .. } = e {
+                    if method == "map$Int64" && type_args.is_none() {
+                        found = true;
+                    }
+                }
+            });
+        }
+        assert!(found, "call site must be rewritten to map$Int64");
     }
 }

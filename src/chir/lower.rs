@@ -836,6 +836,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__zip_curried",
         // w70b（项 3）: HashMap.toArray() 插入序元组数组（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__hashmap_to_array",
+        // w72a（D5）: HashMap 以 Hashable struct 为键的 put/get/contains/remove（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__hashmap_put_struct", "__hashmap_get_struct", "__hashmap_contains_struct", "__hashmap_remove_struct",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -1127,6 +1129,15 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // 普通数据、未实现任何接口且无子类）obj+0 读到 0 时不会与任何真实类 id
         // 碰撞，避免 `case p: I` 对非实现类误判（接口模式 D2）。
         class_dispatch.type_ids.insert(c.name.clone(), (i + 1) as u32);
+        // w72c：泛型模板类（type_params 非空）不可实例化，运行期不会出现其
+        // 类型 id；记录之，供虚派发候选枚举跳过（D1）。
+        if !c.type_params.is_empty() {
+            class_dispatch.generic_templates.insert(c.name.clone());
+        }
+        // w72c：记录父类型泛型实参，供按 `Box<String>` 等静态类型实参过滤候选。
+        class_dispatch
+            .supertype_args
+            .insert(c.name.clone(), c.supertype_args.clone());
         let mut ss: Vec<String> = Vec::new();
         if let Some(p) = &c.extends {
             ss.push(p.clone());
