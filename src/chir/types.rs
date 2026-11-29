@@ -389,6 +389,23 @@ pub enum CHIRAnyTest {
     /// §10（A3）：`--gc` Any GC 盒的类实例判别——`ref.test (ref null $heap_idx)`
     /// 作用于盒 `v_ref` 载荷；绑定为 `ref.cast` 后的 typed ref。
     GcClass { heap_idx: u32 },
+    /// 阶段 10a：`--gc` Any GC 盒承载**接口值**——接口静态表示为
+    /// `(ref null $GObject)`（proto_iface），入盒载荷即 `$GObject` ref。
+    /// 判别 = 对载荷依次 `ref.test` 各（传递）实现类，任一命中即 `true`
+    /// （接口无独立运行期类型，wasm 无交叉类型测试；实现类集合在 lowering
+    /// 期由 class_dispatch 静态确定）。绑定 = `ref.cast $GObject`（非空）。
+    GcInterface {
+        /// 接口的全部 GC 表示实现类 heap 索引（去重）。
+        heap_indices: Vec<u32>,
+        /// 接口静态表示的目标 heap 索引（`$GObject`），绑定 cast 目标。
+        cast_idx: u32,
+    },
+    /// 阶段 10a：选择子本身是接口静态表示的 GC ref（`(ref null $GObject)`，
+    /// 非 Any 盒）时的直接判别——对选择子依次 `ref.test` 各实现类。
+    DirectInterface {
+        heap_indices: Vec<u32>,
+        cast_idx: u32,
+    },
     /// §10（A3 安全网）：GC 盒 payload 是**线性**类指针（i32）——`v_i32` 取出指针后
     /// 读 obj+0 RTTI type-id，命中 `accepted_ids` 之一。
     GcLinearClass { accepted_ids: Vec<i32> },

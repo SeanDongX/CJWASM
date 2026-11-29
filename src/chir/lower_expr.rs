@@ -9027,12 +9027,24 @@ impl<'a> LoweringContext<'a> {
                 }
                 let opt_chir = self.lower_expr(option)?;
                 let default_chir = self.lower_expr(default)?;
-                // G3：Option<类> 的可空 ref 表示 → ref.is_null 分派。
+                // G3：Option<类>/Option<接口> 的可空 ref 表示 → ref.is_null 分派。
                 if matches!(opt_chir.wasm_ty, ValType::Ref(_)) {
                     let inner_ty = crate::chir::gc::option_inner(&opt_chir.ty)
                         .cloned()
                         .unwrap_or_else(|| default_chir.ty.clone());
-                    let result_wasm = default_chir.wasm_ty;
+                    // 阶段 10a：结果 wasm 类型取载荷类型自身的 GC 表示（可空 ref），
+                    // 而非 default 表达式的类型——default 可能是子类/实现类（如
+                    // `(any as Shape) ?? Sq(0)`，default= Sq ref），若沿用其非空
+                    // 具体 ref 类型，else 分支的 RefAsNonNull($GObject) 与之不符。
+                    let inner_is_gc = self.gc_types.type_of(&inner_ty).is_some()
+                        || (self.gc_types.proto_iface
+                            && matches!(&inner_ty, crate::ast::Type::Struct(n, _)
+                                if self.gc_types.iface_names.contains(n)));
+                    let result_wasm = if inner_is_gc {
+                        self.gc_types.gc_wasm_ty(&inner_ty)
+                    } else {
+                        default_chir.wasm_ty
+                    };
                     let opt_wasm = opt_chir.wasm_ty;
                     let opt_ast = opt_chir.ty.clone();
                     let local = self.alloc_local_typed("__nc_ref".into(), opt_wasm);
@@ -24942,7 +24954,17 @@ impl<'a> LoweringContext<'a> {
                     crate::chir::CHIRAnyTest::Gc { .. }
                     | crate::chir::CHIRAnyTest::GcClass { .. }
                     | crate::chir::CHIRAnyTest::GcLinearClass { .. }
+                    | crate::chir::CHIRAnyTest::GcInterface { .. }
                         if is_any_subject => Some((test, w)),
+                    // 阶段 10a：直接接口 GC ref 主体 → 直接 ref.test 各实现类。
+                    crate::chir::CHIRAnyTest::GcInterface { heap_indices, cast_idx }
+                        if subject_is_class_like && subject_is_gc_ref =>
+                    {
+                        Some((
+                            crate::chir::CHIRAnyTest::DirectInterface { heap_indices, cast_idx },
+                            w,
+                        ))
+                    }
                     // §10：直接 GC 类 ref 主体（`match (a: Animal) { case d: Dog }`）
                     // 用 ref.test/ref.cast，不经 Any 盒。
                     crate::chir::CHIRAnyTest::GcClass { heap_idx }
@@ -25115,6 +25137,30 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Qualified(parts) => parts.last()?.clone(),
             _ => return None,
         };
+        // 阶段 10a：接口目标。接口 GC 原型开启时，接口静态表示为
+        // `(ref null $GObject)`，Any 盒 Ref 载荷即实现类对象 ref——wasm 无交叉
+        // 类型测试，故按「全部（传递）实现类 ref.test 任一命中」判别；绑定
+        // cast 到 $GObject（接口静态表示）。proto 关闭时接口仍是线性 i32，
+        // 落到下方 GcLinearClass（读 obj+0 RTTI）。
+        if self.gc_types.proto_iface && self.gc_types.iface_names.contains(&cls) {
+            if let Some(obj_idx) = self.gc_types.object_type_index {
+                let mut heap_indices: Vec<u32> = Vec::new();
+                for c in &self.class_dispatch.all_classes {
+                    if self.class_dispatch.is_subtype(c, &cls) {
+                        let cty = crate::ast::Type::Struct(c.clone(), vec![]);
+                        if let Some(idx) = self.gc_types.type_of(&cty) {
+                            heap_indices.push(idx);
+                        }
+                    }
+                }
+                heap_indices.sort_unstable();
+                heap_indices.dedup();
+                return Some((
+                    CHIRAnyTest::GcInterface { heap_indices, cast_idx: obj_idx },
+                    ref_null(obj_idx, true),
+                ));
+            }
+        }
         if !self.is_known_class_type(&cls) {
             return None;
         }
@@ -26681,6 +26727,57 @@ impl<'a> LoweringContext<'a> {
         // 天然表达继承链（Derived is Base ⇔ ref.test 成功），无需读线性头。
         // 复用上方已降低的 subj（compat 的 Any 盒分支已提前降低，避免二次副作用）。
         if matches!(subj.wasm_ty, ValType::Ref(_)) {
+            // 阶段 10a：接口目标 + 接口 GC 原型开启 → 主体 $GObject ref 对全部
+            // 实现类 ref.test 任一命中（wasm 无交叉类型；实现类集合静态可定）。
+            if self.gc_types.proto_iface && self.gc_types.iface_names.contains(&target_cls) {
+                if self.gc_types.object_type_index.is_some() {
+                    let mut heap_indices: Vec<u32> = Vec::new();
+                    for c in &self.class_dispatch.all_classes {
+                        if self.class_dispatch.is_subtype(c, &target_cls) {
+                            let cty = crate::ast::Type::Struct(c.clone(), vec![]);
+                            if let Some(idx) = self.gc_types.type_of(&cty) {
+                                heap_indices.push(idx);
+                            }
+                        }
+                    }
+                    heap_indices.sort_unstable();
+                    heap_indices.dedup();
+                    let wasm = subj.wasm_ty;
+                    let ty_clone = subj.ty.clone();
+                    let tmp = self.alloc_local_typed("__is_iface".into(), wasm);
+                    let recv = || CHIRExpr::new(CHIRExprKind::Local(tmp), ty_clone.clone(), wasm);
+                    let cond = if heap_indices.is_empty() {
+                        CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Bool, ValType::I32)
+                    } else {
+                        let mut acc: Option<CHIRExpr> = None;
+                        for idx in &heap_indices {
+                            let c = CHIRExpr::new(
+                                CHIRExprKind::RefTest { expr: Box::new(recv()), heap_idx: *idx },
+                                crate::ast::Type::Bool, ValType::I32,
+                            );
+                            acc = Some(match acc {
+                                None => c,
+                                Some(prev) => CHIRExpr::new(
+                                    CHIRExprKind::Binary {
+                                        op: crate::ast::BinOp::LogicalOr,
+                                        left: Box::new(prev),
+                                        right: Box::new(c),
+                                    },
+                                    crate::ast::Type::Bool, ValType::I32,
+                                ),
+                            });
+                        }
+                        acc.unwrap()
+                    };
+                    return Some(CHIRExpr::new(
+                        CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: subj }],
+                            result: Some(Box::new(cond)),
+                        }),
+                        crate::ast::Type::Bool, ValType::I32,
+                    ));
+                }
+            }
             return Some(match self.gc_types.type_of(target) {
                 Some(target_idx) => CHIRExpr::new(
                     CHIRExprKind::RefTest { expr: Box::new(subj), heap_idx: target_idx },
@@ -26883,6 +26980,28 @@ impl<'a> LoweringContext<'a> {
                 CHIRExprKind::RefTest { expr: Box::new(box_get()), heap_idx: *heap_idx },
                 bool_ty.clone(), ValType::I32,
             ),
+            // 阶段 10a：接口 → 盒 Ref 载荷对全部实现类 ref.test 任一命中。
+            CHIRAnyTest::GcInterface { heap_indices, .. } => {
+                if heap_indices.is_empty() {
+                    zero()
+                } else {
+                    let mut acc: Option<CHIRExpr> = None;
+                    for idx in heap_indices {
+                        let c = CHIRExpr::new(
+                            CHIRExprKind::RefTest {
+                                expr: Box::new(payload(AnyBoxFamily::Ref)),
+                                heap_idx: *idx,
+                            },
+                            bool_ty.clone(), ValType::I32,
+                        );
+                        acc = Some(match acc {
+                            None => c,
+                            Some(prev) => or(prev, c),
+                        });
+                    }
+                    acc.unwrap()
+                }
+            }
             _ => zero(),
         };
         let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: subj.clone() }];
@@ -27134,6 +27253,43 @@ impl<'a> LoweringContext<'a> {
                     CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalAnd, left: Box::new(tag_ok), right: Box::new(ids) },
                     bool_ty, ValType::I32);
                 Some(self.build_linear_any_option(tmp, boxed, cond, payload, 2u32, target))
+            }
+            CHIRAnyTest::GcInterface { heap_indices, cast_idx } => {
+                // 阶段 10a：Any → 接口。盒 Ref 载荷对全部实现类 ref.test 任一命中；
+                // 命中则 ref.cast $GObject（接口静态表示），否则 null。
+                // Option<接口> 的 GC 表示 = 可空 `(ref null $GObject)`。
+                let anyref = bget(
+                    AnyBoxFamily::Ref, None, any_ty.clone(), AnyBoxFamily::Ref.wasm_ty());
+                let cond = if heap_indices.is_empty() {
+                    int(0)
+                } else {
+                    let or = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalOr, left: Box::new(a), right: Box::new(b) },
+                        bool_ty.clone(), ValType::I32);
+                    let mut acc: Option<CHIRExpr> = None;
+                    for idx in &heap_indices {
+                        let c = CHIRExpr::new(
+                            CHIRExprKind::RefTest { expr: Box::new(anyref.clone()), heap_idx: *idx },
+                            bool_ty.clone(), ValType::I32);
+                        acc = Some(match acc { None => c, Some(prev) => or(prev, c) });
+                    }
+                    acc.unwrap()
+                };
+                let nonnull = ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(cast_idx) });
+                let null_ty = ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(cast_idx) });
+                let then_v = bget(AnyBoxFamily::Ref, Some((cast_idx, false)), target.clone(), nonnull);
+                let else_v = CHIRExpr::new(CHIRExprKind::RefNull(cast_idx), target.clone(), null_ty);
+                let if_e = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then_v)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(else_v)) }),
+                    },
+                    Type::Option(Box::new(target.clone())), null_ty);
+                let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: boxed }];
+                Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(if_e)) }),
+                    Type::Option(Box::new(target.clone())), null_ty))
             }
             _ => None,
         }

@@ -15580,6 +15580,26 @@ impl CHIRCodeGen {
                                         me.emit_cast(got, *binding_wasm_ty, f);
                                     }
                                 }
+                                CHIRAnyTest::GcInterface { cast_idx, .. } => {
+                                    // 阶段 10a：接口绑定 = 盒 Ref 载荷 ref.cast $GObject。
+                                    emit_payload(f, subject, F::Ref, Some((*cast_idx, false)), me);
+                                    let got = ValType::Ref(wasm_encoder::RefType {
+                                        nullable: false, heap_type: HeapType::Concrete(*cast_idx),
+                                    });
+                                    if got != *binding_wasm_ty {
+                                        me.emit_cast(got, *binding_wasm_ty, f);
+                                    }
+                                }
+                                CHIRAnyTest::DirectInterface { cast_idx, .. } => {
+                                    me.emit_expr(subject, f);
+                                    f.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(*cast_idx)));
+                                    let got = ValType::Ref(wasm_encoder::RefType {
+                                        nullable: false, heap_type: HeapType::Concrete(*cast_idx),
+                                    });
+                                    if got != *binding_wasm_ty {
+                                        me.emit_cast(got, *binding_wasm_ty, f);
+                                    }
+                                }
                                 CHIRAnyTest::GcLinearClass { .. } => {
                                     emit_payload(f, subject, F::I32, None, me);
                                     let got = ValType::I32;
@@ -15612,6 +15632,31 @@ impl CHIRCodeGen {
                         CHIRAnyTest::GcClass { heap_idx } => {
                             emit_payload(func, subject, F::Ref, None, self);
                             func.instruction(&Instruction::RefTestNullable(HeapType::Concrete(*heap_idx)));
+                        }
+                        CHIRAnyTest::GcInterface { heap_indices, .. } => {
+                            // 阶段 10a：Ref 载荷对全部实现类 ref.test 任一命中。
+                            if heap_indices.is_empty() {
+                                func.instruction(&Instruction::I32Const(0));
+                            } else {
+                                for (k, idx) in heap_indices.iter().enumerate() {
+                                    emit_payload(func, subject, F::Ref, None, self);
+                                    func.instruction(&Instruction::RefTestNullable(HeapType::Concrete(*idx)));
+                                    if k > 0 { func.instruction(&Instruction::I32Or); }
+                                }
+                            }
+                        }
+                        CHIRAnyTest::DirectInterface { heap_indices, .. } => {
+                            if heap_indices.is_empty() {
+                                self.emit_expr(subject, func);
+                                func.instruction(&Instruction::Drop);
+                                func.instruction(&Instruction::I32Const(0));
+                            } else {
+                                for (k, idx) in heap_indices.iter().enumerate() {
+                                    self.emit_expr(subject, func);
+                                    func.instruction(&Instruction::RefTestNullable(HeapType::Concrete(*idx)));
+                                    if k > 0 { func.instruction(&Instruction::I32Or); }
+                                }
+                            }
                         }
                         CHIRAnyTest::GcLinearClass { accepted_ids } => {
                             if accepted_ids.is_empty() {
