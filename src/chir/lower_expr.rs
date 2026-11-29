@@ -6640,6 +6640,28 @@ impl<'a> LoweringContext<'a> {
                 }
 
                 // w65d: Array.first / Array.last → Option<elem>。
+                if field == "first" || field == "last" {
+                    // 阶段 6（6b-1）：构造函数推断形态 `Struct("Array",[T])`。
+                    if self.gc_types.enabled {
+                        if let crate::ast::Type::Struct(n, a) = &obj_ty {
+                            if n == "Array" && a.len() == 1 && matches!(a[0], crate::ast::Type::String) {
+                                return Ok(self.lower_array_first_last(object, &a[0], field == "first")?);
+                            }
+                        }
+                    }
+                }
+                // 阶段 6（6b-1）：`Struct("Array",[T])` 形态的 `.size`（GC array）。
+                if (field == "size" || field == "length")
+                    && matches!(&obj_ty, crate::ast::Type::Struct(n, a)
+                        if n == "Array" && a.len() == 1 && matches!(a[0], crate::ast::Type::String))
+                    && self.gc_types.array_index_of(&obj_ty).is_some()
+                {
+                    let obj_chir = self.lower_expr(object)?;
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::ArrayLen(Box::new(obj_chir)),
+                        crate::ast::Type::Int64, ValType::I64,
+                    ));
+                }
                 if let crate::ast::Type::Array(elem) = &obj_ty {
                     if field == "first" || field == "last" {
                         let is_first = field == "first";
@@ -7589,6 +7611,23 @@ impl<'a> LoweringContext<'a> {
                             .and_then(|ta| ta.first().cloned())
                             .unwrap_or(crate::ast::Type::Int64),
                     };
+                    // 阶段 6（6b-1）：`Array<String>` → 长度 0 的 array.new_default。
+                    if (matches!(&ty, crate::ast::Type::Array(e) if matches!(**e, crate::ast::Type::String))
+                        || matches!(&ty, crate::ast::Type::Struct(n, a)
+                            if n == "Array" && a.len() == 1 && matches!(a[0], crate::ast::Type::String)))
+                        && self.gc_types.array_index_of(&ty).is_some()
+                    {
+                        let arr_wasm = self.gc_wasm_ty(&ty);
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::ArrayNewDefault(Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(0),
+                                crate::ast::Type::Int32,
+                                ValType::I32,
+                            ))),
+                            ty.clone(),
+                            arr_wasm,
+                        ));
+                    }
                     let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
                     let ptr_local = self.alloc_local_typed("__arr0_ptr".into(), ValType::I32);
                     let ptr_get = || CHIRExpr::new(
@@ -9124,6 +9163,16 @@ impl<'a> LoweringContext<'a> {
                         if name == "zip" && bargs.len() == 1 && bn.is_empty() {
                             let ta = self.type_ctx.infer_expr(&args[0]).unwrap_or(Type::Int64);
                             let tb = self.type_ctx.infer_expr(&bargs[0]).unwrap_or(Type::Int64);
+                            // 阶段 6（6b-1）：`__arr_zip` 是线性数组助手；元组元素
+                            // 若含 GC 串 ref（`zip(Array<String>)`）会写入线性槽 →
+                            // bail 触发安全网整程序回退线性 String。
+                            if self.gc_types.array_index_of(&ta).is_some()
+                                || self.gc_types.array_index_of(&tb).is_some()
+                            {
+                                return Err(
+                                    "zip 不支持 GC array（回退线性 String）".into()
+                                );
+                            }
                             if let (Type::Array(ae), Type::Array(be)) = (&ta, &tb) {
                                 if let Some(&fi) = self.func_indices.get("__arr_zip") {
                                     let (_, esa) = Self::array_elem_kind(ae);
@@ -12173,6 +12222,24 @@ impl<'a> LoweringContext<'a> {
                 if matches!(obj_ty, Type::Array(_)) && self.gc_types.enabled {
                     if let Some(result) = self.try_lower_array_method(object, obj_ty, method, args)? {
                         return Ok(Some(result));
+                    }
+                }
+                // 阶段 6（6b-1）：GC array（如 `Array<String>` 的 `$GArr$Str`）只支持
+                // 结构性的 array.new/get/set 类操作；其余方法依赖线性头/槽布局。
+                // 对这些方法 bail → G8b 安全网整程序回退线性 String 后重降，保证正确性。
+                if (matches!(obj_ty, Type::Array(e) if matches!(**e, Type::String))
+                    || matches!(obj_ty, Type::Struct(n, a)
+                        if n == "Array" && a.len() == 1 && matches!(a[0], Type::String)))
+                    && self.gc_types.array_index_of(obj_ty).is_some()
+                {
+                    let supported = matches!(
+                        method,
+                        "contains" | "indexOf" | "clone" | "concat" | "reverse" | "fill"
+                    ) || (method == "slice" && args.len() == 2);                    if !supported {
+                        return Err(format!(
+                            "GC array 暂不支持方法 '{}'（回退线性 String）",
+                            method
+                        ));
                     }
                 }
                 match method {
@@ -17618,6 +17685,79 @@ impl<'a> LoweringContext<'a> {
     /// Array.first / Array.last → Option<elem>（空数组为 None）。
     fn lower_array_first_last(&mut self, object: &Expr, elem_ty: &crate::ast::Type, is_first: bool) -> Result<CHIRExpr, String> {
         use crate::ast::Type;
+        // 阶段 6（6b-1）：GC array（`Array<String>` 的 `$GArr$Str`）→
+        // array.len/array.get，Option<String> 用可空 `$Str` ref（None = ref.null）。
+        if matches!(elem_ty, Type::String) {
+            let obj_ty = self.expr_static_ast_ty(object)
+                .or_else(|| self.type_ctx.infer_expr(object).ok());
+            if let Some(t) = &obj_ty {
+                if self.gc_types.array_index_of(t).is_some() {
+                    if let Some(sidx) = self.gc_types.string_type_index {
+                        let obj = self.lower_expr(object)?;
+                        let arr_wasm = obj.wasm_ty;
+                        let arr_l = self.alloc_local_typed("__alf_gc".into(), arr_wasm);
+                        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), t.clone(), arr_wasm);
+                        let len_i32 = CHIRExpr::new(
+                            CHIRExprKind::ArrayLen(Box::new(arr_get())),
+                            Type::Int32, ValType::I32,
+                        );
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Gt,
+                                left: Box::new(len_i32.clone()),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                            },
+                            Type::Bool, ValType::I32,
+                        );
+                        let idx_i64 = if is_first {
+                            CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)
+                        } else {
+                            CHIRExpr::new(
+                                CHIRExprKind::Cast {
+                                    expr: Box::new(CHIRExpr::new(
+                                        CHIRExprKind::Binary {
+                                            op: crate::ast::BinOp::Sub,
+                                            left: Box::new(len_i32),
+                                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                                        },
+                                        Type::Int32, ValType::I32,
+                                    )),
+                                    from_ty: ValType::I32, to_ty: ValType::I64,
+                                },
+                                Type::Int64, ValType::I64,
+                            )
+                        };
+                        let opt_ty = Type::Option(Box::new(Type::String));
+                        let opt_wasm = ValType::Ref(wasm_encoder::RefType {
+                            nullable: true,
+                            heap_type: wasm_encoder::HeapType::Concrete(sidx),
+                        });
+                        // 元素存储为 `(ref null $Str)`，array.get 直接得到可空 ref，
+                        // 与 Option<String> 的 GC 表示一致（Some=非空 ref，None=null）。
+                        let some = CHIRExpr::new(
+                            CHIRExprKind::ArrayGet { array: Box::new(arr_get()), index: Box::new(idx_i64) },
+                            Type::String,
+                            opt_wasm,
+                        );
+                        let none = CHIRExpr::new(CHIRExprKind::RefNull(sidx), opt_ty.clone(), opt_wasm);
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: arr_l, value: obj }],
+                                result: Some(Box::new(CHIRExpr::new(
+                                    CHIRExprKind::If {
+                                        cond: Box::new(cond),
+                                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(some)) },
+                                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(none)) }),
+                                    },
+                                    opt_ty, opt_wasm,
+                                ))),
+                            }),
+                            Type::Option(Box::new(Type::String)), opt_wasm,
+                        ));
+                    }
+                }
+            }
+        }
         let elem_wasm = match elem_ty {
             Type::Unit | Type::Nothing => ValType::I32,
             t => t.to_wasm(),

@@ -843,6 +843,17 @@ impl<'a> LoweringContext<'a> {
                     // let __arr = arr; let __idx = 0; let __len = arr.length;
                     // while (__idx < __len) { let elem = arr[__idx]; body; __idx++ }
                     let arr_chir = self.lower_expr(iterable)?;
+                    // 阶段 6（6b-1）：`Array<String>`（`$GArr$Str`）以
+                    // array.len / array.get 迭代（线性头布局不适用）。class/Any
+                    // 的 GC array 保持既有线性迭代路径（阶段 6 范围外）。
+                    if (matches!(&arr_chir.ty, crate::ast::Type::Array(e) if matches!(**e, crate::ast::Type::String))
+                        || matches!(&arr_chir.ty, crate::ast::Type::Struct(n, a)
+                            if n == "Array" && a.len() == 1 && matches!(a[0], crate::ast::Type::String)))
+                        && self.gc_types.array_index_of(&arr_chir.ty).is_some()
+                    {
+                        let stmt = self.lower_for_gc_array(var, arr_chir, body)?;
+                        return Ok(stmt);
+                    }
                     // w70b（项 1）：优先采用「实际降低结果」的类型判定数组元素宽度
                     //（zip(b) 部分应用闭包的调用运行期返回 Array<(T,R)>，但注解静态
                     // 类型为 Iterator<(T,R)>；降低结果的 ty 已在 Call 分支修正）。
@@ -2590,6 +2601,15 @@ impl<'a> LoweringContext<'a> {
     /// 取零值，避免对陈旧局部求值触发二次异常；否则正常求值。codegen 对无
     /// else 分支的值型 If 自动补零（`emit_zero`），故无需显式构造零值。
     fn guard_raise_return_value(&self, val: crate::chir::CHIRExpr) -> crate::chir::CHIRExpr {
+        // 阶段 6（6b-1）：非空 GC array ref（如 `Array<String>` 的 `$GArr$Str`）
+        // 没有可默认化的「零值」——If 缺 else 时 struct.new_default 对 array 类型
+        // 非法。异常挂起时直接跳过求值有二次异常风险，但对返回 ref 的函数改为
+        // 不守卫（调用方仍按 __exc_flag 继续传播原始异常）。
+        if matches!(val.wasm_ty, wasm_encoder::ValType::Ref(rt) if !rt.nullable)
+            && self.gc_types.array_index_of(&val.ty).is_some()
+        {
+            return val;
+        }
         let ty = val.ty.clone();
         let wasm_ty = val.wasm_ty;
         crate::chir::CHIRExpr::new(
@@ -3963,6 +3983,121 @@ impl<'a> LoweringContext<'a> {
     /// 任务包 #4（2.1b）：`for (x in list)`，list 为 GC `ArrayList<T_ref>`：
     /// `let __list = list; let __n = size(__list); let i=0;
     ///  while (i<__n) { let x = get(__list, i); body; i++ }`。
+    /// 阶段 6（6b-1）：GC array 的 for-in 迭代（`array.len` + `array.get`）。
+    /// 目前用于 `Array<String>`（`$GArr$Str`），亦适用于 class/Any 的 GC array。
+    fn lower_for_gc_array(
+        &mut self,
+        var: &str,
+        arr_chir: crate::chir::CHIRExpr,
+        body: &[Stmt],
+    ) -> Result<CHIRStmt, String> {
+        use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRLValue, CHIRStmt};
+        use wasm_encoder::ValType;
+        let (elem_ty, arr_ty, arr_valty) = match &arr_chir.ty {
+            crate::ast::Type::Array(e) => (
+                (**e).clone(),
+                arr_chir.ty.clone(),
+                arr_chir.wasm_ty,
+            ),
+            // 构造函数推断形态 `Struct("Array",[T])`。
+            crate::ast::Type::Struct(n, a) if n == "Array" && a.len() == 1 => (
+                a[0].clone(),
+                crate::ast::Type::Array(Box::new(a[0].clone())),
+                arr_chir.wasm_ty,
+            ),
+            _ => (crate::ast::Type::Int64, arr_chir.ty.clone(), arr_chir.wasm_ty),
+        };
+        let elem_valty = match &elem_ty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
+        let arr_l = self.alloc_local_typed(format!("__for_ga_{}", var), arr_valty);
+        let n_l = self.alloc_local_typed(format!("__for_gn_{}", var), ValType::I32);
+        let i_l = self.alloc_local_typed(format!("__for_gi_{}", var), ValType::I32);
+        let elem_l = self.alloc_local_typed(var.to_string(), elem_valty);
+        self.local_ast_types.insert(var.to_string(), elem_ty.clone());
+
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), crate::ast::Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), crate::ast::Type::Int32, ValType::I32);
+        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), arr_ty.clone(), arr_valty);
+
+        let mut body_block = self.lower_loop_body_ctx(body)?;
+        let make_increment = || -> CHIRStmt {
+            CHIRStmt::Assign {
+                target: CHIRLValue::Local(i_l),
+                value: CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Add,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32)),
+                    },
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                ),
+            }
+        };
+        patch_continue_in_block(&mut body_block, &make_increment);
+
+        let elem_v = CHIRExpr::new(
+            CHIRExprKind::ArrayGet {
+                array: Box::new(arr_get()),
+                index: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(i_get()),
+                        from_ty: ValType::I32,
+                        to_ty: ValType::I64,
+                    },
+                    crate::ast::Type::Int64,
+                    ValType::I64,
+                )),
+            },
+            elem_ty.clone(),
+            elem_valty,
+        );
+        body_block.stmts.insert(0, CHIRStmt::Let { local_idx: elem_l, value: elem_v });
+        body_block.stmts.push(make_increment());
+
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(i_get()),
+                right: Box::new(n_get()),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let len_expr = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(CHIRExpr::new(
+                    CHIRExprKind::ArrayLen(Box::new(arr_get())),
+                    crate::ast::Type::Int64,
+                    ValType::I64,
+                )),
+                from_ty: ValType::I64,
+                to_ty: ValType::I32,
+            },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let {
+                local_idx: arr_l,
+                value: self.insert_cast_if_needed(arr_chir, arr_valty),
+            },
+            CHIRStmt::Let { local_idx: n_l, value: len_expr },
+            CHIRStmt::Let {
+                local_idx: i_l,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
+            },
+            CHIRStmt::While { cond, body: body_block },
+        ];
+        Ok(CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            crate::ast::Type::Unit,
+            ValType::I32,
+        )))
+    }
+
     fn lower_for_gc_arraylist(
         &mut self,
         var: &str,

@@ -1496,6 +1496,25 @@ impl CHIRCodeGen {
                         shared: false,
                     },
                 });
+                // 阶段 6（6b-1）：`$GArr$Str = (array (mut (ref null $Str)))`，
+                // 紧跟 String 类型之后（与 GcTypeMap 的索引分配同序）。
+                if let Some(si) = self.gc_types.string_type_index {
+                    let _ = si;
+                    subtypes.push(SubType {
+                        is_final: true,
+                        supertype_idx: None,
+                        composite_type: CompositeType {
+                            inner: CompositeInnerType::Array(ArrayType(FieldType {
+                                element_type: StorageType::Val(ValType::Ref(RefType {
+                                    nullable: true,
+                                    heap_type: HeapType::Concrete(si),
+                                })),
+                                mutable: true,
+                            })),
+                            shared: false,
+                        },
+                    });
+                }
             }
             // 任务包 #4（2.1a）：ArrayList<ref> 的类型，排在既有 GC 类型（含
             // String）之后，顺序与 GcTypeMap::reindex_arraylists 的索引分配一致：
@@ -13364,7 +13383,7 @@ impl CHIRCodeGen {
         if let Some(result) = &block.result {
             if !self.expr_produces_wasm_value_ctx(result) {
                 self.emit_expr(result, func);
-                emit_zero(expected_ty, func);
+                emit_zero_gc(expected_ty, &self.gc_types, func);
             } else {
                 self.emit_expr(result, func);
                 if result.wasm_ty != expected_ty {
@@ -13372,7 +13391,7 @@ impl CHIRCodeGen {
                 }
             }
         } else {
-            emit_zero(expected_ty, func);
+            emit_zero_gc(expected_ty, &self.gc_types, func);
         }
     }
 
@@ -13905,7 +13924,7 @@ impl CHIRCodeGen {
                 } else if !matches!(block_type, BlockType::Empty) {
                     // 有返回类型但缺少 else 分支：补零值，保持栈平衡
                     func.instruction(&Instruction::Else);
-                    emit_zero(expr.wasm_ty, func);
+                    emit_zero_gc(expr.wasm_ty, &self.gc_types, func);
                 }
                 func.instruction(&Instruction::End);
                 // 退出 if 块，恢复 break 深度
@@ -17775,6 +17794,32 @@ fn emit_zero(ty: ValType, func: &mut wasm_encoder::Function) {
         }
         _ => {}
     }
+}
+
+/// 阶段 6（6b-1）：GC 感知的零值——非空 concrete ref 需按类型种类给默认值：
+/// struct → `struct.new_default`；array（`$Str`/`$GArr$Str`/class array/Any array）
+/// → `array.new_default 0`（空数组；String 即空串）。否则沿用 [`emit_zero`]。
+fn emit_zero_gc(
+    ty: ValType,
+    gc: &crate::chir::GcTypeMap,
+    func: &mut wasm_encoder::Function,
+) {
+    if let ValType::Ref(rt) = ty {
+        if !rt.nullable {
+            if let wasm_encoder::HeapType::Concrete(idx) = rt.heap_type {
+                let is_array = gc.string_type_index == Some(idx)
+                    || gc.string_array_type_index == Some(idx)
+                    || gc.any_array_type_index == Some(idx)
+                    || gc.arrays.values().any(|a| a.type_index == idx);
+                if is_array {
+                    func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::ArrayNewDefault(idx));
+                    return;
+                }
+            }
+        }
+    }
+    emit_zero(ty, func);
 }
 
 /// 生成 load 指令

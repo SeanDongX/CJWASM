@@ -157,6 +157,10 @@ pub struct GcTypeMap {
     /// G8：String 的 GC array 类型索引 `(array (mut i8))`。`--gc` 下 String 值
     /// 表示为 `(ref null $Str)`；None 表示回退线性（未启用 GC）。
     pub string_type_index: Option<u32>,
+    /// 阶段 6（6b-1）：`Array<String>` 的 GC array 类型索引
+    /// `$GArr$Str = (array (mut (ref null $Str)))`，紧跟在 String 类型之后。
+    /// None 表示 String 未走 GC 或 `--gc` 未启用。
+    pub string_array_type_index: Option<u32>,
     /// §10（A1）：`Any` 装箱盒的 GC struct 类型索引。
     /// 布局：`{ tag:i32, v_i32:i32, v_i64:i64, v_f32:f32, v_f64:f64, v_ref:anyref }`
     /// （字段顺序固定，见 [`ANY_BOX_FIELD_*`]）。None 表示 `--gc` 未启用、未注册，
@@ -1078,7 +1082,20 @@ pub fn hashset_elem_of(ty: &Type) -> Option<&Type> {
     }
 }
 
+/// 阶段 6（6b-1）：`Array<String>` / `VArray<String, _>`（直接元素为 String）。
+/// 兼容类型注解的 `Type::Array` 形态与构造函数推断的 `Struct("Array",[T])` 形态。
+fn string_array_shaped(ty: &Type) -> bool {
+    matches!(ty, Type::Array(t) | Type::VArray(t, _) if matches!(**t, Type::String))
+        || matches!(ty, Type::Struct(n, a)
+            if n == "Array" && a.len() == 1 && matches!(a[0], Type::String))
+}
+
 fn is_linear_container_of_string(ty: &Type) -> bool {
+    // 阶段 6（6b-1）：`Array<String>` / `VArray<String,_>` 已是 GC array-of-ref
+    // （`$GArr$Str`），不再属于「线性容器承载 String」。
+    if string_array_shaped(ty) {
+        return false;
+    }
     // 任务包 #4（2.1b）：`ArrayList<T_ref>` 的元素存于 GC array（`$GArrayList$T`），
     // 不再属于「线性容器承载 String」——否则整程序 String 被回退线性、数组列表
     // 类型无从登记。仅豁免 GC ref 形态元素（标量/其它容器仍按线性判断）。
@@ -1124,6 +1141,11 @@ fn is_linear_container_of_string(ty: &Type) -> bool {
 /// `ArrayList<T_ref>` 字段是 GC struct 的可空 ref 字段（`gc_field_ty`），
 /// 不再把 String 拉回线性；其余仍按 [`type_contains_string`] 判断。
 fn type_forces_string_fallback(ty: &Type) -> bool {
+    // 阶段 6（6b-1）：Array<String> 为 GC array ref，可进入 GC struct 字段/
+    // 局部/参数/返回；若落入线性槽（值 struct 字段等），ref 泄漏安全网兜底。
+    if string_array_shaped(ty) {
+        return false;
+    }
     if let Type::Struct(n, args) = ty {
         if n == "ArrayList" && args.len() == 1 && arraylist_elem_gc_shaped(&args[0]) {
             return false;
@@ -1533,6 +1555,7 @@ impl GcTypeMap {
             structs: HashMap::new(),
             arrays: HashMap::new(),
             string_type_index: None,
+            string_array_type_index: None,
             any_box_type_index: None,
             any_array_type_index: None,
             arraylists: HashMap::new(),
@@ -1672,6 +1695,10 @@ impl GcTypeMap {
                 if matches!(t, Type::String) || field_ok(t, candidates) {
                     return true;
                 }
+            }
+            // 阶段 6（6b-1）：`Array<String>` 字段 = `(ref null $GArr$Str)` 槽。
+            if string_array_shaped(ty) {
+                return true;
             }
             match ty {
                 Type::Struct(name, _) => candidates.contains(name),
@@ -1884,6 +1911,10 @@ impl GcTypeMap {
         // G8b：String 安全网触发时保持线性（不登记 string 类型）。
         if string_gc {
             map.string_type_index = Some(next_index);
+            next_index += 1;
+            // 阶段 6（6b-1）：`$GArr$Str = (array (mut (ref null $Str)))`，
+            // 紧跟在 String 之后登记（exclude/disable_* 保持同一相对位置）。
+            map.string_array_type_index = Some(next_index);
             next_index += 1;
         }
         map.gc_type_count = next_index - GC_TYPE_BASE;
@@ -2375,8 +2406,12 @@ impl GcTypeMap {
             self.any_array_type_index = None;
         }
         // G8：String array 排在全部 struct/array 之后重新紧凑分配。
+        self.string_array_type_index = None;
         if self.string_type_index.is_some() {
             self.string_type_index = Some(next);
+            next += 1;
+            // 阶段 6（6b-1）：`$GArr$Str` 紧跟 String。
+            self.string_array_type_index = Some(next);
             next += 1;
         }
         self.gc_type_count = next - GC_TYPE_BASE;
@@ -2401,11 +2436,22 @@ impl GcTypeMap {
         }
         let elem = match ty {
             Type::Array(t) | Type::VArray(t, _) => t.as_ref(),
+            // 构造函数推断形态 `Struct("Array",[T])`（仅 String 元素走 GC array）。
+            Type::Struct(n, a) if n == "Array" && a.len() == 1 => {
+                if matches!(a[0], Type::String) {
+                    return self.string_array_type_index;
+                }
+                return None;
+            }
             _ => return None,
         };
         // §10（item3）：Array<Any> → 元素为可空 Any 盒 ref 的 wasm array。
         if matches!(elem, Type::Struct(n, a) if n == "Any" && a.is_empty()) {
             return self.any_array_type_index;
+        }
+        // 阶段 6（6b-1）：Array<String> → `$GArr$Str`（元素为可空 $Str ref）。
+        if matches!(elem, Type::String) {
+            return self.string_array_type_index;
         }
         let name = self.resolve_struct_name(elem)?;
         self.arrays.get(name).map(|a| a.type_index)
@@ -2470,6 +2516,31 @@ impl GcTypeMap {
                 }),
                 None => ty.to_wasm(),
             },
+            // 阶段 6（6b-1）：`Array<String>` → `(ref $GArr$Str)`，
+            // `$GArr$Str = (array (mut (ref null $Str)))`。
+            Type::Array(inner) | Type::VArray(inner, _)
+                if matches!(**inner, Type::String) =>
+            {
+                match self.string_array_type_index {
+                    Some(idx) => ValType::Ref(RefType {
+                        nullable: false,
+                        heap_type: HeapType::Concrete(idx),
+                    }),
+                    None => ty.to_wasm(),
+                }
+            }
+            // 构造函数推断形态 `Struct("Array",[String])` → 同上。
+            Type::Struct(n, a)
+                if n == "Array" && a.len() == 1 && matches!(a[0], Type::String) =>
+            {
+                match self.string_array_type_index {
+                    Some(idx) => ValType::Ref(RefType {
+                        nullable: false,
+                        heap_type: HeapType::Concrete(idx),
+                    }),
+                    None => ty.to_wasm(),
+                }
+            }
             // 任务包 #4（2.1b）：`ArrayList<T_ref>` 值 = `(ref $GArrayList$T)`
             // （局部声明在 codegen 降级为可空、读取处补 ref.as_non_null，与类 ref
             // 一致）。元素非 GC ref（标量等）时沿用线性表示。
@@ -2586,9 +2657,19 @@ impl GcTypeMap {
                     *s -= 1;
                 }
             }
+            if let Some(s) = self.string_array_type_index.as_mut() {
+                if *s > idx {
+                    *s -= 1;
+                }
+            }
             // Array<Any> 依赖 Any 盒：一并移除，String 再整体减一。
             if let Some(ai) = arr_idx {
                 if let Some(s) = self.string_type_index.as_mut() {
+                    if *s > ai {
+                        *s -= 1;
+                    }
+                }
+                if let Some(s) = self.string_array_type_index.as_mut() {
                     if *s > ai {
                         *s -= 1;
                     }
@@ -2674,7 +2755,10 @@ impl GcTypeMap {
     pub fn disable_string(&mut self) {
         if self.string_type_index.is_some() {
             self.string_type_index = None;
-            self.gc_type_count = self.gc_type_count.saturating_sub(1);
+            // 阶段 6（6b-1）：`$GArr$Str` 与 String 同生共死。
+            let extra = u32::from(self.string_array_type_index.is_some());
+            self.string_array_type_index = None;
+            self.gc_type_count = self.gc_type_count.saturating_sub(1 + extra);
         }
         // 任务包 #4：String 回退后 String 元素族不再可 GC，重排数组列表尾部。
         self.reindex_arraylists();
@@ -2847,14 +2931,16 @@ main(): Int64 { return 0 }
         let any_al = al_ty(Type::Struct("Any".into(), vec![]));
         let sidx = map.gc_arraylist_type_index(&string_al).expect("ArrayList<String> registered");
         let aidx = map.gc_arraylist_type_index(&any_al).expect("ArrayList<Any> registered");
-        // 无 class：anybox=4, anyarray=5, string=6 → refarr=7, Any=8, String=9。
+        // 无 class：anybox=4, anyarray=5, string=6, StrArr=7 → refarr=8,
+        // Any=9, String=10（阶段 6：String 后新增 `$GArr$Str`）。
         assert_eq!(map.any_box_type_index, Some(4));
         assert_eq!(map.any_array_type_index, Some(5));
         assert_eq!(map.string_type_index, Some(6));
-        assert_eq!(map.gc_arraylist_ref_array_index(), Some(7));
-        assert_eq!(aidx, 8);
-        assert_eq!(sidx, 9);
-        assert_eq!(map.gc_type_count, 6);
+        assert_eq!(map.string_array_type_index, Some(7));
+        assert_eq!(map.gc_arraylist_ref_array_index(), Some(8));
+        assert_eq!(aidx, 9);
+        assert_eq!(sidx, 10);
+        assert_eq!(map.gc_type_count, 7);
         // data 字段：Any 族复用 any_array；String 族用 $RefArr。
         let al = map.arraylists.get("Any").unwrap();
         assert_eq!(Some(al.data_type_index), map.any_array_type_index);
@@ -2923,6 +3009,28 @@ main(): Int64 {
     }
 
     #[test]
+    fn registers_string_array_after_string() {
+        // 阶段 6（6b-1）：Array<String> → `$GArr$Str`，紧跟 String 类型。
+        let src = r#"
+main(): Int64 {
+    let a: Array<String> = ["x", "y"]
+    return a.size
+}"#;
+        let program = crate::pipeline::parse_source(src).expect("parse ok");
+        let map = GcTypeMap::build_with(&program, true, true, true);
+        let sidx = map.string_type_index.expect("string registered");
+        assert_eq!(map.string_array_type_index, Some(sidx + 1));
+        let arr_ty = Type::Array(Box::new(Type::String));
+        assert_eq!(map.array_index_of(&arr_ty), Some(sidx + 1));
+        assert!(matches!(map.gc_wasm_ty(&arr_ty), ValType::Ref(_)));
+        // String 回退时 StrArr 一并消失。
+        let mut m2 = map.clone();
+        m2.disable_string();
+        assert!(m2.string_array_type_index.is_none());
+        assert!(m2.array_index_of(&arr_ty).is_none());
+    }
+
+    #[test]
     fn no_arraylist_types_when_gc_off() {
         let program = crate::pipeline::parse_source(PKG4_SRC).expect("parse ok");
         let map = GcTypeMap::build_with(&program, false, true, true);
@@ -2944,14 +3052,15 @@ main(): Int64 { return 0 }
         let set_ty = Type::Struct("HashSet".into(), vec![Type::String]);
         let hm = map.gc_hashmap_layout(&map_ty).expect("HashMap<String,Int64> registered");
         let hs = map.gc_hashset_layout(&set_ty).expect("HashSet<String> registered");
-        // 无 class、无 ArrayList：anybox=4, anyarray=5, string=6 → hash ref arr=7,
-        // 之后 (entry,map)@8,9 与 (entry,set)@10,11。
+        // 无 class、无 ArrayList：anybox=4, anyarray=5, string=6, StrArr=7 →
+        // hash ref arr=8，之后 (entry,map)@9,10 与 (entry,set)@11,12。
         assert_eq!(map.string_type_index, Some(6));
-        assert_eq!(map.hash_ref_array_index(), Some(7));
-        assert_eq!(hm.entry_type_index, 8);
-        assert_eq!(hm.type_index, 9);
-        assert_eq!(hs.entry_type_index, 10);
-        assert_eq!(hs.type_index, 11);
+        assert_eq!(map.string_array_type_index, Some(7));
+        assert_eq!(map.hash_ref_array_index(), Some(8));
+        assert_eq!(hm.entry_type_index, 9);
+        assert_eq!(hm.type_index, 10);
+        assert_eq!(hs.entry_type_index, 11);
+        assert_eq!(hs.type_index, 12);
         assert!(matches!(map.gc_wasm_ty(&map_ty), ValType::Ref(_)));
         assert!(matches!(map.gc_wasm_ty(&set_ty), ValType::Ref(_)));
         assert_eq!(map.gc_hashmap_rt_names().len(), 10);
