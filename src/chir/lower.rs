@@ -155,6 +155,16 @@ fn ctor_arg_might_match(arg: &crate::ast::Expr, pty: &Type, env: &[Param]) -> bo
         }
         E::Bool(_) => matches!(pty, Type::Bool),
         E::String(_) | E::Interpolate(_) => matches!(pty, Type::String),
+        // w95b(NF16)：数组/元组/闭包字面量按构造形状过滤。此前数组字面量落
+        // `_ => true`，使 `this([10, 20])` 在「精确 arity」优先下误选 1 参
+        // `init(s: String)`，两个委派 init 因此执行了错误目标的 init 体（默认值
+        // 看似交叉污染，实为委派目标选错）。
+        E::Array(_) => matches!(
+            pty,
+            Type::Array(_) | Type::VArray(_, _) | Type::Slice(_) | Type::TypeParam(_) | Type::This
+        ),
+        E::Tuple(_) => matches!(pty, Type::Tuple(_) | Type::TypeParam(_) | Type::This),
+        E::Lambda { .. } => matches!(pty, Type::Function { .. } | Type::TypeParam(_) | Type::This),
         // w93a(NF10)：变量/字段/属性等可静态判型的表达式按真实类型过滤——
         // `this(s.size)` 的 `s.size` 是 Int64，不应匹配 `init(s: String)`。
         E::Var(_) | E::Field { .. } | E::MethodCall { .. } => match ctor_arg_static_ty(arg, env) {
@@ -1761,6 +1771,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__option_hash_f64", "__option_eq_f64",
         // w94a：HashSet 用户元素插入序快照（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__hashset_iter_array",
+        // w95a：HashSet<String> 内容哈希辅助（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__hashset_grow_str", "__hashset_add_str", "__hashset_contains_str", "__hashset_remove_str",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -3121,6 +3133,14 @@ fn collect_lambdas_from_stmt(
         Stmt::Return(Some(e)) => collect_lambdas_from_expr(e, counter, out, caps_out, ctx),
         Stmt::While { cond, body, .. } => {
             collect_lambdas_from_expr(cond, counter, out, caps_out, ctx);
+            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+        }
+        // w95c(NF18)：while-let 体此前没有收集分支，落到 `_ => {}`，体内 λ 未
+        // 预注册（lambda_counts 少计、emit 缺失 __lambda_N）→ 创建点 func_idx 回落 0
+        // → call_indirect 类型失配 trap。顺序须与 lowering 一致：先条件表达式，
+        // 再体语句（lower_stmt 先 lower expr 再逐条 lower body）。
+        Stmt::WhileLet { expr, body, .. } => {
+            collect_lambdas_from_expr(expr, counter, out, caps_out, ctx);
             for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
         }
         Stmt::DoWhile { body, cond } => {
@@ -5895,6 +5915,42 @@ main() {\n let c = Cache<String, Int64>()\n let n = Node<String, Int64>(\"a\", 1
         let picked = select_ctor_init(&inits, &[size_arg], &[], &env)
             .expect("s.size 为 Int64，应选中 init(a: Int64, b = 100)");
         assert!(std::ptr::eq(picked, &int_init));
+    }
+
+    /// w95b(NF16)：`this([10, 20])`（数组字面量实参）不得因「精确 arity」误选
+    /// 1 参 `init(s: String)`；数组字面量按形状只匹配 Array/切片/类型参数形参，
+    /// 应回落到带默认值的 `init(xs: Array<Int64>, ...)`。
+    #[test]
+    fn test_w95b_select_ctor_init_array_literal_skips_string_init() {
+        let arr_ty = Type::Array(Box::new(Type::Int64));
+        let target = w93a_init(
+            vec![
+                w93a_param("xs", arr_ty, None),
+                w93a_param("n", Type::Int64, Some(Expr::Integer(2))),
+                w93a_param("tag", Type::String, Some(Expr::String("n2".to_string()))),
+            ],
+            vec![],
+        );
+        let str_init = w93a_init(vec![w93a_param("s", Type::String, None)], vec![]);
+        let inits = vec![&target, &str_init];
+        let arr_arg = Expr::Array(vec![Expr::Integer(10), Expr::Integer(20)]);
+        let picked = select_ctor_init(&inits, &[arr_arg], &[], &[])
+            .expect("数组字面量实参应选中 init(xs: Array<Int64>, ...)");
+        assert!(
+            std::ptr::eq(picked, &target),
+            "数组字面量不得匹配 init(s: String)"
+        );
+        // 形状过滤的单点断言：数组字面量对 String 形参不匹配，对 Array 形参匹配。
+        assert!(!ctor_arg_might_match(
+            &Expr::Array(vec![Expr::Integer(1)]),
+            &Type::String,
+            &[]
+        ));
+        assert!(ctor_arg_might_match(
+            &Expr::Array(vec![Expr::Integer(1)]),
+            &Type::Array(Box::new(Type::Int64)),
+            &[]
+        ));
     }
 
     /// w93a(NF10)：命名实参委派 `this(5, b: 200)` 展开为对目标 tail 的直接调用，

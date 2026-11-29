@@ -1187,13 +1187,20 @@ impl<'a> LoweringContext<'a> {
                                 t => t.to_wasm(),
                             };
                             let bind_local = self.alloc_local_typed(name.clone(), payload_wasm);
+                            // w95c(NF18)：对齐宽度须与载荷宽度一致。此前恒取 3 对
+                            // i64/f64 合法，但载荷为枚举/对象指针（i32）时 `i32.load`
+                            // align=3 超过自然对齐 2 → 生成非法 wasm。i64/f64 仍取 3。
+                            let payload_align = match payload_wasm {
+                                wasm_encoder::ValType::I64 | wasm_encoder::ValType::F64 => 3u32,
+                                _ => 2u32,
+                            };
                             let val_load = crate::chir::CHIRExpr::new(
                                 crate::chir::CHIRExprKind::Load {
                                     ptr: Box::new(crate::chir::CHIRExpr::new(
                                         crate::chir::CHIRExprKind::Local(ptr_local),
                                         crate::ast::Type::Int32, wasm_encoder::ValType::I32,
                                     )),
-                                    offset: 4, align: 3,
+                                    offset: 4, align: payload_align,
                                 },
                                 payload_ty.clone(), payload_wasm,
                             );
