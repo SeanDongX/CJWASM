@@ -3129,6 +3129,40 @@ fn resolve_method_param_ast_tys(
 ) -> Option<Vec<Type>> {
     let arity = args.len() + 1;
     let obj_ty = ctx.infer_expr(object).ok()?;
+    // 任务包 #4（2.2-3）：Option/ArrayList/Array 的 HOF（map/filter/flatMap/
+    // removeIf/forEach）——元素为 GC ref（String/类）时，未标注 λ 形参默认是
+    // Int64，而调用点会把元素 ref 直接传入 → λ 合成函数签名失配，运行期
+    // "indirect call type mismatch"。此处把 λ 形参注入为元素类型（返回类型留空
+    // 由 λ 体推断）。**仅 --gc 生效**，默认路径产物逐字节不变。
+    // 默认路径同病修法线索：去掉 `gc_mode()` 门控即可（须同步主树默认门禁）。
+    if crate::chir::gc::gc_mode() {
+        if args.len() == 1 {
+            let elem = match &obj_ty {
+                Type::Option(t) => Some((**t).clone()),
+                Type::Struct(n, a) if n == "Option" && a.len() == 1 => Some(a[0].clone()),
+                Type::Struct(n, a)
+                    if (n == "ArrayList" || n == "ArrayStack" || n == "LinkedList")
+                        && a.len() == 1 =>
+                {
+                    Some(a[0].clone())
+                }
+                Type::Array(t) | Type::VArray(t, _) => Some((**t).clone()),
+                _ => None,
+            };
+            if let Some(elem) = elem {
+                if matches!(
+                    method,
+                    "map" | "filter" | "flatMap" | "removeIf" | "forEach"
+                ) {
+                    let lam_ty = Type::Function {
+                        params: vec![elem.clone()],
+                        ret: Box::new(None),
+                    };
+                    return Some(vec![Type::Option(Box::new(elem)), lam_ty]);
+                }
+            }
+        }
+    }
     let (base, tas) = match &obj_ty {
         Type::Struct(n, a) => (n.clone(), a.clone()),
         _ => return None,

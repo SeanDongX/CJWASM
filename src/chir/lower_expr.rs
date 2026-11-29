@@ -885,12 +885,14 @@ impl<'a> LoweringContext<'a> {
     /// w65c：构造一个静态类型为 `Option<inner>` 的 None 值（`[tag=0]`）。
     /// 供 `None` 字面量与 `Option<T>.None` 静态访问共用。
     fn lower_option_none(&mut self, inner: crate::ast::Type) -> CHIRExpr {
-        // §10（item3）：Option<Any> = 可空 Any 盒 ref；None = ref.null $AnyBox。
-        if Self::is_any_type(&inner) {
-            if let Some(idx) = self.gc_types.any_box_index() {
+        // §10（item3）/任务包 #4（2.2-2）：Option<ref>（Any 盒/String/类）=
+        // 可空 typed ref；None = ref.null $T。统一按 option_heap_index 分派。
+        let opt_ty = crate::ast::Type::Option(Box::new(inner.clone()));
+        if let ValType::Ref(rt) = self.gc_wasm_ty(&opt_ty) {
+            if let wasm_encoder::HeapType::Concrete(idx) = rt.heap_type {
                 return CHIRExpr::new(
                     CHIRExprKind::RefNull(idx),
-                    crate::ast::Type::Option(Box::new(inner)),
+                    opt_ty,
                     ValType::Ref(wasm_encoder::RefType {
                         nullable: true,
                         heap_type: wasm_encoder::HeapType::Concrete(idx),
@@ -19691,6 +19693,27 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// 任务包 #4（2.2-3）：以「元素类型」为 λ 形参推断 λ 体返回类型——镜像
+    /// `emit_lambda_function` 在 λ 形参被注入元素类型后的返回推断，使调用点
+    /// call_indirect 的结果类型与合成 λ 函数一致。显式返回注解优先。
+    fn infer_lambda_ret_with_param(
+        &self,
+        lam: &Expr,
+        param_ty: &crate::ast::Type,
+    ) -> Option<crate::ast::Type> {
+        if let Expr::Lambda { params, return_type, body, .. } = lam {
+            if let Some(rt) = return_type {
+                return Some(rt.clone());
+            }
+            let mut sub = self.type_ctx.clone();
+            for (n, _) in params {
+                sub.add_local(n.clone(), param_ty.clone());
+            }
+            return sub.infer_expr(body).ok();
+        }
+        None
+    }
+
     /// w54c: 降低 Option<T> 的内建方法 isSome / isNone / map。
     /// 返回 Ok(None) 表示不是已处理的方法（交回通用分派）。
     fn try_lower_option_method(
@@ -19741,6 +19764,61 @@ impl<'a> LoweringContext<'a> {
             // 依赖前序 map 折叠后静态类型仍携带 Option<T>。
             "getOrDefault" if args.len() == 1 => {
                 let obj = self.lower_expr(object)?;
+                // 任务包 #4（2.2-2）：Option<ref>（可空 typed ref）——Some → 非空
+                // ref 直接返回；None → 求值默认闭包 λ()。此前按线性盒强转 i32，
+                // 对 ref 选项是非法 wasm。
+                if let ValType::Ref(obj_rt) = obj.wasm_ty {
+                    let payload_wasm = self.gc_wasm_ty(payload_ty);
+                    let opt_ast = Type::Option(Box::new(payload_ty.clone()));
+                    let nonnull = ValType::Ref(wasm_encoder::RefType {
+                        nullable: false,
+                        heap_type: obj_rt.heap_type,
+                    });
+                    let src_local = self.alloc_local_typed("__opt_god_ref".into(), obj.wasm_ty);
+                    let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_local), opt_ast.clone(), obj.wasm_ty);
+                    let lam = self.lower_expr(&args[0])?;
+                    let lam_local = self.alloc_local_typed("__opt_god_fn".into(), ValType::I32);
+                    let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_local), Type::Int32, ValType::I32);
+                    let fn_idx = CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                        Type::Int32, ValType::I32,
+                    );
+                    let default_call = CHIRExpr::new(
+                        CHIRExprKind::CallIndirect {
+                            type_idx: 0,
+                            args: vec![lam_get()],
+                            callee: Box::new(fn_idx),
+                        },
+                        payload_ty.clone(), payload_wasm,
+                    );
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(src_get())),
+                        Type::Bool, ValType::I32,
+                    );
+                    let then_block = CHIRBlock { stmts: vec![], result: Some(Box::new(default_call)) };
+                    let some = CHIRExpr::new(
+                        CHIRExprKind::RefAsNonNull(Box::new(src_get())),
+                        payload_ty.clone(), nonnull,
+                    );
+                    let else_block = CHIRBlock { stmts: vec![], result: Some(Box::new(some)) };
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Block(CHIRBlock {
+                            stmts: vec![
+                                CHIRStmt::Let { local_idx: src_local, value: obj },
+                                CHIRStmt::Let { local_idx: lam_local, value: lam },
+                            ],
+                            result: Some(Box::new(CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(cond),
+                                    then_block,
+                                    else_block: Some(else_block),
+                                },
+                                payload_ty.clone(), payload_wasm,
+                            ))),
+                        }),
+                        payload_ty.clone(), payload_wasm,
+                    )));
+                }
                 let obj = self.insert_cast_if_needed(obj, ValType::I32);
                 let src_local = self.alloc_local_typed("__opt_god_src".into(), ValType::I32);
                 let lam = self.lower_expr(&args[0])?;
@@ -19938,6 +20016,150 @@ impl<'a> LoweringContext<'a> {
             // map(λ)：Some(v) → Some(λ(v))；None → None（λ 不调用）
             "map" if args.len() == 1 => {
                 let opt = self.lower_expr(object)?;
+                // 任务包 #4（2.2-2）：Option<ref> 的 map —— None(null)→null；
+                // Some→λ(非空载荷)。λ 返回 ref 时结果仍是可空 ref；λ 返回标量时
+                // 结果退回线性 Option 盒（两种表示按 λ 返回类型分别构造）。
+                if let ValType::Ref(opt_rt) = opt.wasm_ty {
+                    // λ 形参 = 载荷类型（与 2.2-3 的合成函数注入一致）；返回类型
+                    // 以载荷类型为形参推断 λ 体（镜像 emit_lambda_function）。
+                    let lam_ret_ty = self
+                        .infer_lambda_ret_with_param(&args[0], payload_ty)
+                        .unwrap_or(payload_ty.clone());
+                    let opt_ast = Type::Option(Box::new(payload_ty.clone()));
+                    let opt_wasm = opt.wasm_ty;
+                    let src_local = self.alloc_local_typed("__opt_map_ref".into(), opt_wasm);
+                    let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_local), opt_ast.clone(), opt_wasm);
+                    let lam = self.lower_expr(&args[0])?;
+                    let lam_local = self.alloc_local_typed("__opt_map_fn".into(), ValType::I32);
+                    let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_local), Type::Int32, ValType::I32);
+                    let fn_idx = CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                        Type::Int32, ValType::I32,
+                    );
+                    let payload_arg = CHIRExpr::new(
+                        CHIRExprKind::RefAsNonNull(Box::new(src_get())),
+                        payload_ty.clone(), self.gc_wasm_ty(payload_ty),
+                    );
+                    let ret_wasm = self.gc_wasm_ty(&lam_ret_ty);
+                    let call = CHIRExpr::new(
+                        CHIRExprKind::CallIndirect {
+                            type_idx: 0,
+                            args: vec![lam_get(), payload_arg],
+                            callee: Box::new(fn_idx),
+                        },
+                        lam_ret_ty.clone(), ret_wasm,
+                    );
+                    if matches!(ret_wasm, ValType::Ref(_)) {
+                        // λ 返回 ref → 结果 Option<ret> = 可空 ref。
+                        let res_ast = Type::Option(Box::new(lam_ret_ty.clone()));
+                        let res_wasm = self.gc_wasm_ty(&res_ast);
+                        let heap = match res_wasm {
+                            ValType::Ref(rt) => match rt.heap_type {
+                                wasm_encoder::HeapType::Concrete(h) => h,
+                                _ => return Err("Option.map: 非具体 heap 类型".into()),
+                            },
+                            _ => return Err("Option.map: 结果非 ref".into()),
+                        };
+                        let nul = CHIRExpr::new(CHIRExprKind::RefNull(heap), res_ast.clone(), res_wasm);
+                        let outer = CHIRExpr::new(
+                            CHIRExprKind::If {
+                                cond: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::RefIsNull(Box::new(src_get())),
+                                    Type::Bool, ValType::I32,
+                                )),
+                                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(nul)) },
+                                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(call)) }),
+                            },
+                            res_ast.clone(), res_wasm,
+                        );
+                        return Ok(Some(CHIRExpr::new(
+                            CHIRExprKind::Block(CHIRBlock {
+                                stmts: vec![
+                                    CHIRStmt::Let { local_idx: src_local, value: opt },
+                                    CHIRStmt::Let { local_idx: lam_local, value: lam },
+                                ],
+                                result: Some(Box::new(outer)),
+                            }),
+                            res_ast, res_wasm,
+                        )));
+                    }
+                    // λ 返回标量 → 线性 Option 盒（tag@0 + payload@4）。
+                    let res_ast = Type::Option(Box::new(lam_ret_ty.clone()));
+                    let wide = ret_wasm == ValType::I64 || ret_wasm == ValType::F64;
+                    let ret_align: u32 = if wide { 3 } else { 2 };
+                    let total: i64 = 4 + if wide { 8 } else { 4 };
+                    let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+                    let res_local = self.alloc_local_typed("__opt_map_dst".into(), ValType::I32);
+                    let dst_get = || CHIRExpr::new(CHIRExprKind::Local(res_local), Type::Int32, ValType::I32);
+                    let stmts = vec![
+                        CHIRStmt::Let { local_idx: src_local, value: opt },
+                        CHIRStmt::Let { local_idx: lam_local, value: lam },
+                        CHIRStmt::Let {
+                            local_idx: res_local,
+                            value: CHIRExpr::new(
+                                CHIRExprKind::Call {
+                                    func_idx: alloc_idx,
+                                    args: vec![CHIRExpr::new(CHIRExprKind::Integer(total), Type::Int32, ValType::I32)],
+                                },
+                                Type::Int32, ValType::I32,
+                            ),
+                        },
+                        // 默认 None：tag=0。
+                        CHIRStmt::Expr(CHIRExpr::new(
+                            CHIRExprKind::Store {
+                                ptr: Box::new(dst_get()),
+                                value: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                                offset: 0, align: 2,
+                            },
+                            Type::Unit, ValType::I32,
+                        )),
+                        // Some：非空源 → 写 tag=1 与 λ 结果。
+                        CHIRStmt::Expr(CHIRExpr::new(
+                            CHIRExprKind::If {
+                                cond: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Unary {
+                                        op: crate::ast::UnaryOp::Not,
+                                        expr: Box::new(CHIRExpr::new(
+                                            CHIRExprKind::RefIsNull(Box::new(src_get())),
+                                            Type::Bool, ValType::I32,
+                                        )),
+                                    },
+                                    Type::Bool, ValType::I32,
+                                )),
+                                then_block: CHIRBlock {
+                                    stmts: vec![
+                                        CHIRStmt::Expr(CHIRExpr::new(
+                                            CHIRExprKind::Store {
+                                                ptr: Box::new(dst_get()),
+                                                value: Box::new(call),
+                                                offset: 4, align: ret_align,
+                                            },
+                                            Type::Unit, ValType::I32,
+                                        )),
+                                        CHIRStmt::Expr(CHIRExpr::new(
+                                            CHIRExprKind::Store {
+                                                ptr: Box::new(dst_get()),
+                                                value: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                                                offset: 0, align: 2,
+                                            },
+                                            Type::Unit, ValType::I32,
+                                        )),
+                                    ],
+                                    result: None,
+                                },
+                                else_block: None,
+                            },
+                            Type::Unit, ValType::I32,
+                        )),
+                    ];
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Block(CHIRBlock {
+                            stmts,
+                            result: Some(Box::new(dst_get())),
+                        }),
+                        res_ast, ValType::I32,
+                    )));
+                }
                 let opt = self.insert_cast_if_needed(opt, ValType::I32);
                 let opt_local = self.alloc_local_typed("__opt_map_src".into(), ValType::I32);
                 let lambda_chir = self.lower_expr(&args[0])?;
@@ -20117,6 +20339,69 @@ impl<'a> LoweringContext<'a> {
             // Option（打印为空、isSome=false）。
             "filter" if args.len() == 1 => {
                 let opt = self.lower_expr(object)?;
+                // 任务包 #4（2.2-2）：Option<ref> 的 filter —— None(null)→null；
+                // Some→谓词(非空载荷) 为真则保留原 ref，否则 null。结果仍是可空 ref。
+                if let ValType::Ref(opt_rt) = opt.wasm_ty {
+                    let opt_ast = Type::Option(Box::new(payload_ty.clone()));
+                    let opt_wasm = opt.wasm_ty;
+                    let src_local = self.alloc_local_typed("__opt_flt_ref".into(), opt_wasm);
+                    let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_local), opt_ast.clone(), opt_wasm);
+                    let lam = self.lower_expr(&args[0])?;
+                    let lam_local = self.alloc_local_typed("__opt_flt_fn".into(), ValType::I32);
+                    let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_local), Type::Int32, ValType::I32);
+                    let fn_idx = CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                        Type::Int32, ValType::I32,
+                    );
+                    let payload_arg = CHIRExpr::new(
+                        CHIRExprKind::RefAsNonNull(Box::new(src_get())),
+                        payload_ty.clone(), self.gc_wasm_ty(&payload_ty),
+                    );
+                    let pred = CHIRExpr::new(
+                        CHIRExprKind::CallIndirect {
+                            type_idx: 0,
+                            args: vec![lam_get(), payload_arg],
+                            callee: Box::new(fn_idx),
+                        },
+                        Type::Bool, ValType::I32,
+                    );
+                    let nul = CHIRExpr::new(
+                        CHIRExprKind::RefNull(match opt_rt.heap_type {
+                            wasm_encoder::HeapType::Concrete(h) => h,
+                            _ => return Err("Option filter: 非具体 heap 类型".into()),
+                        }),
+                        opt_ast.clone(), opt_wasm,
+                    );
+                    let keep_if = CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(pred),
+                            then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(src_get())) },
+                            else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(nul.clone())) }),
+                        },
+                        opt_ast.clone(), opt_wasm,
+                    );
+                    let outer = CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(CHIRExpr::new(
+                                CHIRExprKind::RefIsNull(Box::new(src_get())),
+                                Type::Bool, ValType::I32,
+                            )),
+                            then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(nul)) },
+                            else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(keep_if)) }),
+                        },
+                        opt_ast.clone(), opt_wasm,
+                    );
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Block(CHIRBlock {
+                            stmts: vec![
+                                CHIRStmt::Let { local_idx: src_local, value: opt },
+                                CHIRStmt::Let { local_idx: lam_local, value: lam },
+                            ],
+                            result: Some(Box::new(outer)),
+                        }),
+                        opt_ast, opt_wasm,
+                    )));
+                }
                 let opt = self.insert_cast_if_needed(opt, ValType::I32);
                 let opt_local = self.alloc_local_typed("__opt_flt_src".into(), ValType::I32);
                 let lambda_chir = self.lower_expr(&args[0])?;
@@ -20249,6 +20534,69 @@ impl<'a> LoweringContext<'a> {
             // w60b: flatMap(λ)：Some(v) → λ(v)（λ 返回 Option<U>）；None → None。
             "flatMap" if args.len() == 1 => {
                 let opt = self.lower_expr(object)?;
+                // 任务包 #4（2.2-2）：Option<ref>.flatMap —— None(null)→null；
+                // Some→λ(非空载荷)（λ 返回 Option<U>）。仅当 λ 返回 Option<ref>
+                // 时走可空 ref 路径（标量 Option 仍为线性盒，罕见，交回线性）。
+                if matches!(opt.wasm_ty, ValType::Ref(_)) {
+                    let lam_ret_ty = self
+                        .infer_lambda_ret_with_param(&args[0], payload_ty)
+                        .unwrap_or(Type::Option(Box::new(payload_ty.clone())));
+                    let res_wasm = self.gc_wasm_ty(&lam_ret_ty);
+                    if matches!(res_wasm, ValType::Ref(_)) {
+                        let opt_ast = Type::Option(Box::new(payload_ty.clone()));
+                        let opt_wasm = opt.wasm_ty;
+                        let src_local = self.alloc_local_typed("__opt_fm_ref".into(), opt_wasm);
+                        let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_local), opt_ast.clone(), opt_wasm);
+                        let lam = self.lower_expr(&args[0])?;
+                        let lam_local = self.alloc_local_typed("__opt_fm_fn".into(), ValType::I32);
+                        let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_local), Type::Int32, ValType::I32);
+                        let fn_idx = CHIRExpr::new(
+                            CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                            Type::Int32, ValType::I32,
+                        );
+                        let payload_arg = CHIRExpr::new(
+                            CHIRExprKind::RefAsNonNull(Box::new(src_get())),
+                            payload_ty.clone(), self.gc_wasm_ty(payload_ty),
+                        );
+                        let call = CHIRExpr::new(
+                            CHIRExprKind::CallIndirect {
+                                type_idx: 0,
+                                args: vec![lam_get(), payload_arg],
+                                callee: Box::new(fn_idx),
+                            },
+                            lam_ret_ty.clone(), res_wasm,
+                        );
+                        let heap = match res_wasm {
+                            ValType::Ref(rt) => match rt.heap_type {
+                                wasm_encoder::HeapType::Concrete(h) => h,
+                                _ => return Err("Option.flatMap: 非具体 heap 类型".into()),
+                            },
+                            _ => unreachable!(),
+                        };
+                        let nul = CHIRExpr::new(CHIRExprKind::RefNull(heap), lam_ret_ty.clone(), res_wasm);
+                        let outer = CHIRExpr::new(
+                            CHIRExprKind::If {
+                                cond: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::RefIsNull(Box::new(src_get())),
+                                    Type::Bool, ValType::I32,
+                                )),
+                                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(nul)) },
+                                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(call)) }),
+                            },
+                            lam_ret_ty.clone(), res_wasm,
+                        );
+                        return Ok(Some(CHIRExpr::new(
+                            CHIRExprKind::Block(CHIRBlock {
+                                stmts: vec![
+                                    CHIRStmt::Let { local_idx: src_local, value: opt },
+                                    CHIRStmt::Let { local_idx: lam_local, value: lam },
+                                ],
+                                result: Some(Box::new(outer)),
+                            }),
+                            lam_ret_ty, res_wasm,
+                        )));
+                    }
+                }
                 let opt = self.insert_cast_if_needed(opt, ValType::I32);
                 let opt_local = self.alloc_local_typed("__opt_fm_src".into(), ValType::I32);
                 let lambda_chir = self.lower_expr(&args[0])?;

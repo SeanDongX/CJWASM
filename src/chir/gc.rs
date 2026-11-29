@@ -801,6 +801,17 @@ pub fn type_contains_string(ty: &Type) -> bool {
 /// 裸 `String` 之外、在任意深度包含 String 的类型都属于「线性容器承载 String」
 /// （`Array<String>`/`Result<_,String>`/`Option<String>`/tuple/函数签名……）——
 /// 其线性布局存 i32，无法承载 GC String ref。裸 `String` 本身可由 ref 表示。
+/// 任务包 #4（2.2-2）：`Option<T>` 是否为 GC 可空 ref 形态（T 为 String/类/Any
+/// 等 GC ref）。是则 `Option<String>` 不再算「线性容器承载 String」。
+fn option_gc_shaped(ty: &Type) -> bool {
+    let inner = match ty {
+        Type::Option(t) => &**t,
+        Type::Struct(n, a) if n == "Option" && a.len() == 1 => &a[0],
+        _ => return false,
+    };
+    arraylist_elem_gc_shaped(inner)
+}
+
 fn is_linear_container_of_string(ty: &Type) -> bool {
     // 任务包 #4（2.1b）：`ArrayList<T_ref>` 的元素存于 GC array（`$GArrayList$T`），
     // 不再属于「线性容器承载 String」——否则整程序 String 被回退线性、数组列表
@@ -809,6 +820,11 @@ fn is_linear_container_of_string(ty: &Type) -> bool {
         if n == "ArrayList" && args.len() == 1 && arraylist_elem_gc_shaped(&args[0]) {
             return false;
         }
+    }
+    // 任务包 #4（2.2-2）：`Option<String>` 已是可空 typed ref（None=null），
+    // 不再因 String 载荷触发整程序 String 回退。
+    if option_gc_shaped(ty) {
+        return false;
     }
     !matches!(ty, Type::String)
         && type_contains_string(ty)
@@ -834,6 +850,10 @@ fn type_forces_string_fallback(ty: &Type) -> bool {
         if n == "ArrayList" && args.len() == 1 && arraylist_elem_gc_shaped(&args[0]) {
             return false;
         }
+    }
+    // 任务包 #4（2.2-2）：`Option<String>` 字段/局部是 GC 可空 ref 字段，豁免。
+    if option_gc_shaped(ty) {
+        return false;
     }
     type_contains_string(ty)
 }
@@ -1777,6 +1797,10 @@ impl GcTypeMap {
         // §10（item3）：Option<Any> = 可空 Any 盒 ref（None = ref.null $AnyBox）。
         if matches!(inner, Type::Struct(n, a) if n == "Any" && a.is_empty()) {
             return self.any_box_type_index;
+        }
+        // 任务包 #4（2.2-2）：Option<String> = 可空 `(ref null $Str)`（None=null）。
+        if matches!(inner, Type::String) {
+            return self.string_type_index;
         }
         self.type_of(inner)
     }
