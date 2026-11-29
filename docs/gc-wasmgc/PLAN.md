@@ -398,3 +398,71 @@ thunk，成本另立阶段（建议 G7 与 `is/as` 一起做）。
 
 **安全网**：CHIR 线性容器扫描命中某类时，`GcTypeMap::exclude` 会连带移除其
 全部子类并**紧凑重排** struct/array 类型索引，避免 rec group 索引空洞。
+
+## 10. Any 装箱 anyref 方案（设计稿，暂不实施）
+
+> 目标：把 `--gc` 下 `Any` 的装箱盒从“线性 i32 指针 + `[tag][payload]`”迁到
+> 真正的 wasm GC struct 盒，使 `is`/`as`/`case x: T` 用 `ref.test` + `ref.cast`
+> 判型与绑定，消除线性盒里 ref 载荷（String/Option/实例 ref）被当作 i32
+> 指针存放的泄漏面（现由 G8b / w65a 安全网按类型回退线性规避）。默认路径
+> 不变（仍线性盒），改动全部 `--gc` 门控。
+
+### 10.1 现状与缺口
+- `CHIRAnyTest` 现为三类：`Tag(tag)`（内建标量按 `ANY_TAG_*` 数值）、
+  `Class { accepted_ids, subject_is_box }`（按线性对象头 type-id 集合或盒 tag
+  判别）、`Boxing`（装箱解引用）。`Any` 盒在线性内存里是 `[tag:i32 @0][载荷]`。
+- `--gc` 下若载荷是 GC `ref`（String 数组 ref、Option 盒 ref、迁移后的 class
+  ref），线性盒只能存 i32，ref↔i32 需要 `ref.as_non_null`/`i32.wrap` 等不合法
+  或需 `externref`/`anyref` 中转——这正是 G8b、w65a 安全网要回避的。
+- 迁移后 class 实例是 typed ref，`Class` 判别读 `object+0` 的线性 type-id 在
+  GC 表示下不存在（GC 布局首字段是 `$vtable` 伪字段，运行期无值）。
+
+### 10.2 盒类型族（GC struct）
+为装箱载荷按“表示宽度 + 引用性”生成少量 GC struct 类型，集中登记到
+`GcTypeMap`（与 `GcStructLayout` / `GcArrayLayout` 同一 rec group 之前）：
+- `$AnyBoxRef  = struct { tag: i32, v: anyref }` —— 引用类载荷（String 数组 ref、
+  迁移 class/struct 的 ref、Option 盒 ref）。`anyref` 承载任意 GC ref，`ref.test`
+  时再窄化。
+- `$AnyBoxI64  = struct { tag: i32, v: i64 }`、`$AnyBoxF64 = struct { tag: i32,
+  v: f64 }`、`$AnyBoxI32 = struct { tag: i32, v: i32 }` —— 标量载荷按宽度分族。
+- `$AnyBoxVoid = struct { tag: i32 }` —— Unit/占位。
+盒创建（lowering 的 Any 装箱点）由 `struct.new $AnyBox*` + 字段 `struct.set`
+产生 typed ref；盒类型索引与 `GcTypeMap` 的 struct/array 同序分配，保证
+lowering 与 codegen 两端一致（沿用 w74d 的“两端同序表”教训）。
+
+### 10.3 判型：ref.test / ref.cast
+- 标量：`CHIRAnyTest::Tag(tag)` → `ref.test $AnyBoxI64|$AnyBoxF64|...` 之一（或
+  用盒 `tag` 字段 `struct.get` + `i32.eq`，二选一；ref.test 免字段读且可同时窄化
+  宽度族）。取 `i32.eq` 方案时可保留 `Tag` 语义零改动，仅把盒改为 GC struct。
+- 引用类：`CHIRAnyTest::Class { accepted_ids }` → 对每个候选 GC 类型生成
+  `(ref.test $BoxRef) && (ref.cast $BoxRef).v -> ref.test $CandT` 的合取，
+  或更直接：`ref.test (ref $CandT)` 作用在 `(ref.cast $AnyBoxRef).v` 上。候选集
+  = 现有 `accepted_ids`（class 子类型 + w74d 线性 struct 的 10001+），但 GC 表示
+  下改用 wasm type index（class 层级靠 subtype 判定；线性 struct 仍未迁移 →
+  该分支走安全网回退线性）。
+- 绑定：类型模式 `case x: T` 命中后用 `ref.cast` 得 typed ref，CHIR 绑定值类型
+  由 `ValType::I32`（线性指针）改为 `ValType::Ref(...)`（GC ref），下游 `println`
+  文本化 / 方法调用直接吃 typed ref，不再 `i32.load` 解引用。
+
+### 10.4 与 struct RTTI 头（w74d）的边界
+- w74d 的 4B RTTI 头与 10001+ type-id 是**线性** struct 的表示（`--gc` 下 struct
+  仍线性，见 §9 接口决策 b）。anyref 方案只覆盖已迁移 GC 表示的 class 与引用
+  载荷；线性 struct 的 `is`/`as` 继续走“读线性头 + 10001+ 比较”。
+- 判型统一入口按“值静态类型是否已 GC 迁移”分流：迁移类型 → `ref.test`；
+  线性 struct / 非迁移类型 → 线性头判别。两条路径在 lowering 端已可按
+  `gc_types.resolve_struct_name`/`type_of` 判定，避免运行期混用 ref 与 i32。
+
+### 10.5 安全网与门控
+- 若某装箱类型的载荷仍含**线性容器**（未迁移 Array、线性 struct 字段等），
+  该类型回退**线性盒**——与 G8b String 安全网同型：`GcTypeMap` 标记该类型
+  不可 anyref 化，装箱点走线性 `[tag][payload]`，`is/as` 走线性头判别。
+- 默认路径（无 `--gc`）完全不引入 §10.2 的盒类型与 ref.test，逐字节不变。
+- `--gc` 门：新增任何 ref.test/cast 前先跑 97/98 examples 输出一致 + 确定性
+  sha256 + 默认逐字节一致三闸，与本同步的门禁同口径。
+
+### 10.6 分阶段建议
+- A1：登记 `$AnyBox*` 盒类型族 + 装箱点改 `struct.new`（先只改标量盒，验证
+  输出不变）；A2：`Tag` 判型改 `struct.get tag`+`i32.eq`；A3：引用类 `Class`
+  判型改 `ref.test`/`ref.cast` 并切换绑定 ValType；A4：安全网 + 全面回归。
+每阶段以“`--gc` 输出与默认逐字节一致 + 确定性 + 默认路径不变”为收口条件。
+
