@@ -331,6 +331,48 @@ pub fn lower_function(
     })
 }
 
+/// w74d：直接实现至少一个接口的（可实例化）结构体名（确定性排序）。
+///
+/// 解析器把结构体的 `<: I1 & I2` 记入 constraints（param = 结构体名，bounds =
+/// 接口名）；泛型结构体的单态化实例（`Wrap$Int64`）的 constraints 由单态化保留
+/// 并替换泛型实参，未保留时回退到基模板 `Wrap` 的接口约束。这些结构体实例带
+/// 4B RTTI 头（独立 type-id 命名空间，从 10001 起），使经接口类型调用时可与类
+/// 一样按运行期 type-id 派发。lowering 与 codegen 必须使用本函数以保证 type-id
+/// 与字段布局一致。
+pub fn struct_rtti_names(structs: &[crate::ast::StructDef]) -> Vec<String> {
+    let mut ifaces: HashMap<String, Vec<String>> = HashMap::new();
+    for s in structs {
+        for c in &s.constraints {
+            if c.param == s.name {
+                let v = ifaces.entry(s.name.clone()).or_default();
+                for b in &c.bounds {
+                    if !v.iter().any(|x| x == b) {
+                        v.push(b.clone());
+                    }
+                }
+            }
+        }
+    }
+    let lookup = |name: &str| -> Vec<String> {
+        if let Some(v) = ifaces.get(name) {
+            return v.clone();
+        }
+        if let Some(base) = name.split('$').next() {
+            return ifaces.get(base).cloned().unwrap_or_default();
+        }
+        Vec::new()
+    };
+    let mut names: Vec<String> = structs
+        .iter()
+        .filter(|s| s.type_params.is_empty())
+        .filter(|s| !lookup(&s.name).is_empty())
+        .map(|s| s.name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// 降低程序
 pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // w58a：若程序未自定义 `Exception` 类，注入合成基类
@@ -1257,6 +1299,10 @@ fn lower_program_with(
         "__zip_curried",
         // w70b（项 3）: HashMap.toArray() 插入序元组数组（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__hashmap_to_array",
+        // w72a（D5）: HashMap 以 Hashable struct 为键的 put/get/contains/remove（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__hashmap_put_struct", "__hashmap_get_struct", "__hashmap_contains_struct", "__hashmap_remove_struct",
+        // w74b（D5）: Option<i64 载荷> 作 HashMap 键的哈希/相等（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__option_hash_i64", "__option_eq_i64",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -1274,11 +1320,15 @@ fn lower_program_with(
         }
     }
 
+    // w74d：直接实现接口的结构体实例带 4B RTTI 头，字段偏移整体 +4。
+    let struct_rtti_names = struct_rtti_names(&program.structs);
+    let struct_rtti_set: HashSet<String> = struct_rtti_names.iter().cloned().collect();
+
     // 构建结构体字段偏移表
     let mut struct_field_offsets = HashMap::new();
     for struct_def in &program.structs {
         let mut offsets = HashMap::new();
-        let mut offset = 0u32;
+        let mut offset = if struct_rtti_set.contains(&struct_def.name) { 4u32 } else { 0u32 };
         for field in &struct_def.fields {
             offsets.insert(field.name.clone(), offset);
             offset += field.ty.size() as u32;
@@ -1303,7 +1353,7 @@ fn lower_program_with(
     for struct_def in &program.structs {
         let mut offsets = HashMap::new();
         let mut info = HashMap::new();
-        let mut offset = 0u32;
+        let mut offset = if struct_rtti_set.contains(&struct_def.name) { 4u32 } else { 0u32 };
         for field in &struct_def.fields {
             offsets.insert(field.name.clone(), offset);
             info.insert(field.name.clone(), (offset, field.ty.clone()));
@@ -1560,6 +1610,15 @@ fn lower_program_with(
         // 普通数据、未实现任何接口且无子类）obj+0 读到 0 时不会与任何真实类 id
         // 碰撞，避免 `case p: I` 对非实现类误判（接口模式 D2）。
         class_dispatch.type_ids.insert(c.name.clone(), (i + 1) as u32);
+        // w72c：泛型模板类（type_params 非空）不可实例化，运行期不会出现其
+        // 类型 id；记录之，供虚派发候选枚举跳过（D1）。
+        if !c.type_params.is_empty() {
+            class_dispatch.generic_templates.insert(c.name.clone());
+        }
+        // w72c：记录父类型泛型实参，供按 `Box<String>` 等静态类型实参过滤候选。
+        class_dispatch
+            .supertype_args
+            .insert(c.name.clone(), c.supertype_args.clone());
         let mut ss: Vec<String> = Vec::new();
         if let Some(p) = &c.extends {
             ss.push(p.clone());
@@ -1633,6 +1692,27 @@ fn lower_program_with(
         struct_impls.sort();
         struct_impls.dedup();
         class_dispatch.struct_impls = struct_impls;
+        // w74d：为直接实现接口的结构体分配独立 type-id 命名空间（10001 起，
+        // 与 1 起的 class type-id 不冲突）。编号顺序与 codegen 端一致，均取
+        // struct_rtti_names 的确定性排序。
+        for (i, n) in struct_rtti_names.iter().enumerate() {
+            class_dispatch.struct_type_ids.insert(n.clone(), 10001 + i as u32);
+        }
+        // w74d：结构体 → 实现接口的泛型实参，供虚派发按静态类型实参过滤候选
+        // （`Container<Int64>` 只应命中 `Wrap$Int64` 一类实现）。
+        for s in &program.structs {
+            let mut v: Vec<(String, Vec<Type>)> = Vec::new();
+            for c in &s.constraints {
+                if c.param == s.name {
+                    for (bi, b) in c.bounds.iter().enumerate() {
+                        v.push((b.clone(), c.bound_args.get(bi).cloned().unwrap_or_default()));
+                    }
+                }
+            }
+            if !v.is_empty() {
+                class_dispatch.struct_supertype_args.insert(s.name.clone(), v);
+            }
+        }
     }
 
     // 预计算每个函数中的 lambda 数量，以便正确分配全局 lambda 索引
@@ -2498,6 +2578,13 @@ fn collect_call_args_with_ctor_hint(
     } else {
         None
     };
+    // w73b（项 4）：被调函数（含单态化后名字）的形参类型，用于给 λ 实参注入
+    // 未标注的参数/返回类型（如 `mape<String,Int64>("abcd", { s => s.size })`）。
+    let expected_params: Option<Vec<Type>> = ctx
+        .functions
+        .get(format!("{}${}", name, args.len()).as_str())
+        .or_else(|| ctx.functions.get(name))
+        .map(|sig| sig.params.clone());
     for (i, a) in args.iter().enumerate() {
         if i == 1 {
             if let (Some(elem_ty), Expr::Lambda { params, return_type, body, .. }) =
@@ -2508,8 +2595,82 @@ fn collect_call_args_with_ctor_hint(
                 continue;
             }
         }
-        collect_lambdas_from_expr(a, counter, out, caps_out, ctx);
+        collect_lambdas_from_expr_expected(
+            a,
+            expected_params.as_ref().and_then(|v| v.get(i)),
+            counter,
+            out,
+            caps_out,
+            ctx,
+        );
     }
+}
+
+/// w73b（项 4）：λ 期望类型驱动的收集——把期望函数类型的形参/返回类型注入
+/// 未标注的 λ 形参后发射合成函数，使 `__lambda_N` 的 wasm 签名与调用点
+/// call_indirect 一致（否则 i64/i32 或返回宽度失配 → "indirect call type
+/// mismatch" trap）。非 λ 或期望不是函数类型时退回普通收集。
+fn collect_lambdas_from_expr_expected(
+    expr: &crate::ast::Expr,
+    expected: Option<&Type>,
+    counter: &mut u32,
+    out: &mut Vec<Function>,
+    caps_out: &mut Vec<(String, Vec<(String, Type)>)>,
+    ctx: &TypeInferenceContext,
+) {
+    use crate::ast::Expr;
+    if let (
+        Expr::Lambda { params, param_annotated, return_type, body },
+        Some(Type::Function { params: ep, ret }),
+    ) = (expr, expected)
+    {
+        let mut injected = params.clone();
+        for (i, (_, ty)) in injected.iter_mut().enumerate() {
+            if !param_annotated.get(i).copied().unwrap_or(false) {
+                if let Some(pt) = ep.get(i) {
+                    *ty = pt.clone();
+                }
+            }
+        }
+        let explicit = return_type
+            .clone()
+            .or_else(|| ret.as_ref().as_ref().cloned());
+        emit_lambda_function(&injected, body, explicit, None, counter, out, caps_out, ctx);
+        return;
+    }
+    collect_lambdas_from_expr(expr, counter, out, caps_out, ctx);
+}
+
+/// w73b（项 4）：解析实例方法的形参 AST 类型（含 this，故实参 i 对应 i+1）。
+/// 与 lowering 的解析一致：先按 receiver 单态化名查 `Cls$Args.method[ $arity]`，
+/// 再回退原名。
+fn resolve_method_param_ast_tys(
+    ctx: &TypeInferenceContext,
+    object: &crate::ast::Expr,
+    method: &str,
+    arity: usize,
+) -> Option<Vec<Type>> {
+    let obj_ty = ctx.infer_expr(object).ok()?;
+    let (base, tas) = match &obj_ty {
+        Type::Struct(n, a) => (n.clone(), a.clone()),
+        _ => return None,
+    };
+    let mut starts: Vec<String> = Vec::new();
+    if !tas.is_empty() {
+        starts.push(crate::monomorph::mangle_name(&base, &tas));
+    }
+    starts.push(base);
+    for start in starts {
+        let m = format!("{}.{}", start, method);
+        if let Some(sig) = ctx
+            .functions
+            .get(format!("{}${}", m, arity).as_str())
+            .or_else(|| ctx.functions.get(m.as_str()))
+        {
+            return Some(sig.params.clone());
+        }
+    }
+    None
 }
 
 fn collect_lambdas_from_expr(
@@ -2549,10 +2710,30 @@ fn collect_lambdas_from_expr(
                 collect_lambdas_from_expr(e, counter, out, caps_out, ctx);
             }
         }
-        Expr::MethodCall { object, args, named_args, .. } => {
+        Expr::MethodCall { object, method, args, named_args, .. } => {
             collect_lambdas_from_expr(object, counter, out, caps_out, ctx);
-            for a in args { collect_lambdas_from_expr(a, counter, out, caps_out, ctx); }
-            for (_, e) in named_args { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+            // w73b（项 4）：按实例化方法签名给 λ 实参注入期望参数类型
+            //（`d.map<Int64>({ s => s.size })` 中 s 应为 String）。
+            let expected = resolve_method_param_ast_tys(
+                ctx,
+                object,
+                method,
+                args.len() + named_args.len() + 1,
+            );
+            for (i, a) in args.iter().enumerate() {
+                collect_lambdas_from_expr_expected(
+                    a,
+                    expected.as_ref().and_then(|v| v.get(i + 1)),
+                    counter, out, caps_out, ctx,
+                );
+            }
+            for (j, (_, e)) in named_args.iter().enumerate() {
+                collect_lambdas_from_expr_expected(
+                    e,
+                    expected.as_ref().and_then(|v| v.get(1 + args.len() + j)),
+                    counter, out, caps_out, ctx,
+                );
+            }
         }
         // w69a（D7）：`f(args)` 的任意被调用者（parser 把变量调用记为 Invoke）。
         // 先扫描被调用者再扫描实参，与 lowering 的求值顺序一致。
@@ -3792,5 +3973,48 @@ mod tests {
         assert!(names.contains(&"Wrap$Int64.get"), "泛型 struct 方法应单态化: {names:?}");
         assert!(names.contains(&"Wrap$Int64.size"), "泛型 struct 方法应单态化: {names:?}");
         assert!(names.contains(&"apply$Int64"), "泛型 apply 应推断特化为 apply$Int64: {names:?}");
+    }
+
+    #[test]
+    fn test_w74d_struct_rtti_names() {
+        // w74d：直接实现接口的 struct（含单态化实例名）进入 RTTI 头集合；
+        // 未实现接口的 struct 不进入。确定性排序。
+        let src = "interface I { func f(): Int64 }\n\
+             struct A <: I { let x: Int64\n init(x: Int64) { this.x = x }\n public func f(): Int64 { return x } }\n\
+             struct B { let y: Int64\n init(y: Int64) { this.y = y } }\n\
+             struct W<T> <: I { let v: T\n init(v: T) { this.v = v }\n public func f(): Int64 { return 1 } }\n\
+             main(): Int64 {\n let w = W<Int64>(7)\n println(w.f())\n return 0\n}";
+        let tokens: Vec<_> = crate::lexer::Lexer::new(src)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("词法应成功");
+        let mut parser = crate::parser::Parser::new(tokens);
+        let mut program = parser.parse_program().expect("语法应成功");
+        crate::monomorph::monomorphize_program(&mut program);
+        let names = struct_rtti_names(&program.structs);
+        assert!(names.contains(&"A".to_string()), "A 应带 RTTI 头: {names:?}");
+        assert!(names.contains(&"W$Int64".to_string()), "W$Int64 应带 RTTI 头: {names:?}");
+        assert!(!names.contains(&"B".to_string()), "B 未实现接口，不应带 RTTI 头: {names:?}");
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "RTTI 名集合应确定性排序");
+    }
+
+    #[test]
+    fn test_w74d_struct_iface_field_offset_shift() {
+        // w74d：实现接口的 struct 字段偏移整体 +4（RTTI 头）；未实现接口的
+        // struct 保持从 0 起。
+        let src = "interface I { func f(): Int64 }\n\
+             struct A <: I { var x: Int64\n var y: Int64\n init(x: Int64, y: Int64) { this.x = x; this.y = y }\n public func f(): Int64 { return x + y } }\n\
+             struct B { var x: Int64\n var y: Int64\n init(x: Int64, y: Int64) { this.x = x; this.y = y }\n public func g(): Int64 { return x + y } }\n\
+             main(): Int64 { return A(1, 2).f() + B(3, 4).g() }";
+        let p = parse_and_lower(src);
+        let fa = p.functions.iter().find(|f| f.name == "A.f").expect("A.f 应存在");
+        let dbg = format!("{:?}", fa);
+        assert!(dbg.contains("offset: 4"), "A.x 偏移应为 4（RTTI 头）: {dbg}");
+        assert!(dbg.contains("offset: 12"), "A.y 偏移应为 12（RTTI 头）: {dbg}");
+        let fb = p.functions.iter().find(|f| f.name == "B.g").expect("B.g 应存在");
+        let dbg_b = format!("{:?}", fb);
+        assert!(dbg_b.contains("offset: 0"), "B.x 偏移应为 0（无 RTTI 头）: {dbg_b}");
+        assert!(dbg_b.contains("offset: 8"), "B.y 偏移应为 8（无 RTTI 头）: {dbg_b}");
     }
 }

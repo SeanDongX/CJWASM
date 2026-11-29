@@ -8985,6 +8985,17 @@ fn check_private_ctor_access(program: &Program, errors: &mut Vec<SemanticError>)
                     parent: Option<&str>,
                     errors: &mut Vec<SemanticError>| {
         walk_stmts(stmts, &mut |e| match e {
+            // w73b（项 3）：`Cls<Args>.staticMethod(...)` 的 parser 折叠 receiver
+            // `Call{name, type_args:Some(non-empty), args:[]}` 是类型前缀，不是
+            // 构造调用，不得按 private 构造函数拦截。
+            Expr::Call {
+                name,
+                type_args: Some(tas),
+                args,
+                ..
+            } if args.is_empty() && !tas.is_empty() => {
+                let _ = name;
+            }
             Expr::Call { name, .. } | Expr::ConstructorCall { name, .. } => {
                 if all_private.contains(name.as_str()) && cur != Some(name.as_str()) {
                     errors.push(SemanticError {

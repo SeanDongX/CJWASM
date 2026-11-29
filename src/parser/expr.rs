@@ -2457,7 +2457,20 @@ impl Parser {
                             // 枚举变体与 `Option<Args>.None`（后者已在上方特判）。
                             if self.peek() == Some(&Token::Dot)
                                 && matches!(self.peek_at(1), Some(Token::Ident(_)))
-                                && matches!(self.peek_at(2), Some(Token::Lt))
+                                && {
+                                    // w73b（项 3）：除 `.member<...>` 外，`.member(`（方法名
+                                    // 后直接左括号、无显式类型实参）也须折叠。仅限小写开头
+                                    // 的方法名，避免误伤 `Box2<Int64>.Has(3)` 这类大写枚举
+                                    // 变体构造（其依赖 object 仍是 Var）。
+                                    let lower_member = matches!(
+                                        self.peek_at(1),
+                                        Some(Token::Ident(m))
+                                            if m.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
+                                    );
+                                    matches!(self.peek_at(2), Some(Token::Lt))
+                                        || (lower_member && matches!(self.peek_at(2), Some(Token::LParen)))
+                                }
+                                && !self.enum_names.contains(name.as_str())
                             {
                                 if let Some(tas) = type_args.clone() {
                                     if !tas.is_empty() {
