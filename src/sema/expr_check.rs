@@ -1174,6 +1174,12 @@ struct Checker<'a> {
     active_tp_bounds: HashMap<String, Vec<String>>,
     /// w89a(n06)：变量名 → 其声明类型为类型参数时的参数名（`a: T` → "a" → "T"）。
     tp_vars: HashMap<String, String>,
+    /// w96c：变量名 → 声明处显式标注的**未知/导入**命名类型头名（如 `let n: Node = ..`
+    /// 中的 "Node"；仅当该名不在本地 `type_names` 中时登记）。用于判定
+    /// `match (n)` 在类/接口选择子上是否缺少兜底模式：cjc 1.0.5 对
+    /// class/interface 选择子要求 `_`/绑定/覆盖静态类型的类型测试，纯子类型
+    /// 类型测试枚举（sealed 类亦然）不算穷尽。窄口径，避免误伤本地类型。
+    imported_ann_vars: HashMap<String, String>,
     /// 正在检查“成员访问接收者”（`X.f` / `X.m()` 中的 X）时的深度计数。
     /// 该上下文下大写首字母名可能是命名空间/类型限定（如 `LibC.mallocCString`），
     /// 不能仅凭“未知大写名”判为未定义，故在 `strict_allow_name` 中放行。
@@ -2844,6 +2850,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         strict_scope,
         active_tp_bounds: HashMap::new(),
         tp_vars: HashMap::new(),
+        imported_ann_vars: HashMap::new(),
         strict_member_obj_depth: 0,
         owner_members,
         self_init_ok: Vec::new(),
@@ -6775,6 +6782,7 @@ impl<'a> Checker<'a> {
         match stmt {
             Stmt::Let { pattern, ty, value } => {
                 let ann_ty = ty.as_ref().map(|t| self.ty_of_ann(t));
+                self.record_imported_ann(pattern, ty.as_ref());
                 // w93b(NS3)：登记容器绑定（如 `let a = ArrayList<Int64>(...)`）的元素类型。
                 if let Pattern::Binding(bn) = pattern {
                     if let Some(et) = self.container_elem_from(ty.as_ref(), value) {
@@ -6874,6 +6882,7 @@ impl<'a> Checker<'a> {
             }
             Stmt::Var { pattern, ty, value } => {
                 let ann_ty = ty.as_ref().map(|t| self.ty_of_ann(t));
+                self.record_imported_ann(pattern, ty.as_ref());
                 // w93b(NS3)：登记容器绑定（如 `var a = ArrayList<Int64>(...)`）的元素类型。
                 if let Pattern::Binding(bn) = pattern {
                     if let Some(et) = self.container_elem_from(ty.as_ref(), value) {
@@ -9130,6 +9139,60 @@ impl<'a> Checker<'a> {
             self.err(
                 "match 表达式未穷尽整型选择子：缺少 case _（4.4(14)/4.4(22)）".to_string(),
             );
+        }
+    }
+
+    /// w96c：`match` 选择子为 class/interface 类型时，cjc 1.0.5 要求存在兜底
+    /// 模式（`_` / 变量绑定）或覆盖选择子静态类型的类型测试；仅枚举子类型
+    /// （即使 sealed 类的全部子类型）不算穷尽。
+    ///
+    /// 窄口径（避免误伤）：仅当选择子是**带显式导入/未知类型标注的局部变量**
+    /// （`imported_ann_vars` 有登记）、其当前静态类型未知、全部臂均为无守卫的
+    /// 类型测试、且没有任何臂的类型头名等于该标注类型时报告。
+    fn check_imported_class_match_exhaustive(&mut self, selector: &Expr, arms: &[MatchArm]) {
+        if arms.is_empty() {
+            return;
+        }
+        let Expr::Var(v) = selector else {
+            return;
+        };
+        let Some(ann) = self.imported_ann_vars.get(v).cloned() else {
+            return;
+        };
+        // 选择子当前静态类型须未知：已知 enum / 内建 / 本地类型由其它规则判定。
+        if !matches!(self.lookup(v).map(|x| x.ty.clone()), Some(Ty::Unknown)) {
+            return;
+        }
+        // 必须全部为无守卫类型测试；出现 `_` / 绑定 / 常量 / 枚举模式即视为
+        // 已有兜底或交由其它穷尽性规则判定。
+        let mut covered = false;
+        for arm in arms {
+            if arm.guard.is_some() {
+                return;
+            }
+            let Pattern::TypeTest { ty, .. } = &arm.pattern else {
+                return;
+            };
+            if type_head_name(ty).as_deref() == Some(ann.as_str()) {
+                covered = true;
+            }
+        }
+        if !covered {
+            self.err(format!(
+                "match 表达式未穷尽：选择子类型 '{}' 需要兜底模式 `_` 或覆盖该类型的类型测试（4.4(14)）",
+                ann
+            ));
+        }
+    }
+
+    /// w96c：登记 `let/var x: T` 中 T 为**导入/未知**命名类型时的标注头名
+    /// （见 `imported_ann_vars`）。仅登记不在本地 `type_names` 中的
+    /// `Type::Struct` 头名；本地类型由既有规则判定。
+    fn record_imported_ann(&mut self, pattern: &Pattern, ty: Option<&Type>) {
+        if let (Pattern::Binding(name), Some(Type::Struct(head, _))) = (pattern, ty) {
+            if !self.type_names.contains(head) {
+                self.imported_ann_vars.insert(name.clone(), head.clone());
+            }
         }
     }
 
@@ -12817,6 +12880,9 @@ impl<'a> Checker<'a> {
                 self.check_enum_match_exhaustive(arms, &sel_ty);
                 // 4.4(14)/4.4(22)：整型 match 穷尽性。
                 self.check_int_match_exhaustive(expr, &sel_ty, arms);
+                // w96c：class/interface 选择子的兜底要求（cjc 1.0.5：sealed 枚举
+                // 子类型全列亦不算穷尽，必须有 `_`/绑定/覆盖静态类型的类型测试）。
+                self.check_imported_class_match_exhaustive(expr, arms);
                 result
             }
 
@@ -18258,6 +18324,43 @@ mod tests {
         assert_ok(
             "enum E { | A(Int64) | B(Int64, Int64) }\n\
              main() { match(B(1, 2)) { case B(x, y) => true; case A(z) => false } }\n",
+        );
+    }
+
+    // w96c：class/interface 选择子的穷尽性兜底要求（导入类型窄口径）。
+    #[test]
+    fn test_w96c_imported_class_match_needs_catch_all() {
+        // 导入类型的 class 选择子：仅列子类型类型测试、无覆盖静态类型的类型测试
+        // 或兜底 → cjc 1.0.5 判为未穷尽（sealed 类全列子类型亦不例外）。
+        assert_err(
+            "import std.collection.*\n\
+             main() {\n\
+             \x20   let xs: ArrayList<Int64> = ArrayList<Int64>()\n\
+             \x20   match (xs) { case _: Int64 => 1 }\n\
+             }\n",
+            "未穷尽",
+        );
+        // 覆盖静态类型的类型测试（头名与标注一致）→ 放行。
+        assert_ok(
+            "import std.collection.*\n\
+             main() {\n\
+             \x20   let xs: ArrayList<Int64> = ArrayList<Int64>()\n\
+             \x20   match (xs) { case _: ArrayList<Int64> => 1 }\n\
+             }\n",
+        );
+        // 兜底 wildcard → 放行。
+        assert_ok(
+            "import std.collection.*\n\
+             main() {\n\
+             \x20   let xs: ArrayList<Int64> = ArrayList<Int64>()\n\
+             \x20   match (xs) { case _: Int64 => 1; case _ => 2 }\n\
+             }\n",
+        );
+        // 本地 sealed 类不受本规则影响（本地类型走既有判定）。
+        assert_ok(
+            "sealed abstract class N {}\n\
+             class A <: N {}\n\
+             main() { let n: N = A(); match (n) { case _: A => 1; case _ => 2 } }\n",
         );
     }
 
