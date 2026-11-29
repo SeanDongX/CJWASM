@@ -778,7 +778,7 @@ impl CHIRCodeGen {
 
     fn collect_call_indirect_types_expr(&self, expr: &CHIRExpr, types: &mut wasm_encoder::TypeSection) {
         match &expr.kind {
-            CHIRExprKind::CallIndirect { args, .. } => {
+            CHIRExprKind::CallIndirect { args, callee, .. } => {
                 let params: Vec<ValType> = args.iter().map(|a| a.wasm_ty).collect();
                 let results = if matches!(expr.ty, Type::Unit | Type::Nothing) {
                     vec![]
@@ -792,6 +792,15 @@ impl CHIRCodeGen {
                     types.ty().function(params, results);
                     map.insert(key, idx);
                 }
+                drop(map);
+                // w76a（D1）：实参/被调者中可能嵌套 CallIndirect（如
+                // `add(zero, f(val))` 的 f(val)）。此前只登记外层调用签名，
+                // 内层未预登记 → 发射期 find_or_create 无法再扩 type 段，
+                // 回退到 type 0（fd_write）造成签名失配（expected i32, found i64）。
+                for a in args {
+                    self.collect_call_indirect_types_expr(a, types);
+                }
+                self.collect_call_indirect_types_expr(callee, types);
             }
             CHIRExprKind::If { cond, then_block, else_block } => {
                 self.collect_call_indirect_types_expr(cond, types);
@@ -7365,7 +7374,7 @@ impl CHIRCodeGen {
     }
 
     // ─── 集合运行时函数 ─────────────────────────────────────────────────────
-    // ArrayList 布局: [len: i32][cap: i32][data_ptr: i32] (12 bytes), data: [elem0: i64]...
+    // ArrayList 布局: [len: i32][cap: i32][data_ptr: i32][modCount: i32] (16 bytes), data: [elem0: i64]...
     // HashMap 布局: [size: i32][cap: i32][buckets_ptr: i32] (12 bytes), bucket: [occupied: i32][key: i64][val: i64] (20 bytes)
     // HashSet 布局: [size: i32][cap: i32][entries_ptr: i32] (12 bytes), entry: [val: i64][occupied: i32] (12 bytes)
 
@@ -7373,7 +7382,7 @@ impl CHIRCodeGen {
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let alloc_idx = self.func_indices[RT_ALLOC];
         let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32), (1, ValType::I32)]);
-        f.instruction(&Instruction::I32Const(12));
+        f.instruction(&Instruction::I32Const(16));
         f.instruction(&Instruction::Call(alloc_idx));
         f.instruction(&Instruction::LocalSet(0));
         f.instruction(&Instruction::I32Const(64));
@@ -7388,6 +7397,10 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::I32Store(mem(8, 2)));
+        // w76c（D9）：modCount@12 初值 0（迭代器并发修改检测用）。
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Store(mem(12, 2)));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::End);
         f
@@ -7472,6 +7485,13 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::I32Const(1));
         f.instruction(&Instruction::I32Add);
         f.instruction(&Instruction::I32Store(mem(0, 2)));
+        // w76c（D9）：结构修改 modCount++（迭代期间并发修改检测）。
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Load(mem(12, 2)));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I32Store(mem(12, 2)));
         f.instruction(&Instruction::End);
         f
     }
@@ -7565,6 +7585,13 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::I32Const(1));
         f.instruction(&Instruction::I32Sub);
         f.instruction(&Instruction::I32Store(mem(0, 2)));
+        // w76c（D9）：结构修改 modCount++（迭代期间并发修改检测）。
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Load(mem(12, 2)));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I32Store(mem(12, 2)));
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::End);
         f
@@ -9722,7 +9749,10 @@ impl CHIRCodeGen {
             | CHIRExprKind::BuiltinAbs { .. } | CHIRExprKind::BuiltinCompareTo { .. }
             | CHIRExprKind::BuiltinStringIsEmpty { .. }
             | CHIRExprKind::MathUnary { .. } | CHIRExprKind::MathBinary { .. }
-            | CHIRExprKind::CallIndirect { .. }
+            // w76c（D10）：CallIndirect 不再无条件视为产出值——闭包可返回 Unit
+            //（如 `(Int64)->Unit` 的 λ），此时间接调用签名无结果，若在此补 Drop
+            // 会得到「drop on empty stack」的非法 wasm。是否产出值改由
+            // expr_produces_wasm_value_ctx 依据 CallIndirect 的 ty 字段判定。
         )
     }
 
@@ -10327,7 +10357,14 @@ impl CHIRCodeGen {
                                 }
                             }
                             (_, ValType::I64) => {
-                                if *newline { RT_PRINTLN_I64 } else { RT_PRINT_I64 }
+                                // w76c（D9）：fd=2（异常栈/ eprintln）整型须写 stderr：
+                                // 先转字符串再走 __rt_eprint*_str。
+                                if *fd == 2 {
+                                    if let Some(&sidx) = self.func_indices.get(RT_I64_TO_STR) {
+                                        func.instruction(&Instruction::Call(sidx));
+                                    }
+                                    if *newline { RT_EPRINTLN_STR } else { RT_EPRINT_STR }
+                                } else if *newline { RT_PRINTLN_I64 } else { RT_PRINT_I64 }
                             }
                             (_, ValType::F64) => {
                                 // Float64：转换为 cjc 风格的定点字符串（6 位小数）后按字符串输出
@@ -10354,7 +10391,13 @@ impl CHIRCodeGen {
                             _ => {
                                 // I32 整型：扩展到 I64 后使用 i64 版本
                                 func.instruction(&Instruction::I64ExtendI32S);
-                                if *newline { RT_PRINTLN_I64 } else { RT_PRINT_I64 }
+                                // w76c（D9）：fd=2 走 stderr（先转字符串）。
+                                if *fd == 2 {
+                                    if let Some(&sidx) = self.func_indices.get(RT_I64_TO_STR) {
+                                        func.instruction(&Instruction::Call(sidx));
+                                    }
+                                    if *newline { RT_EPRINTLN_STR } else { RT_EPRINT_STR }
+                                } else if *newline { RT_PRINTLN_I64 } else { RT_PRINT_I64 }
                             }
                         };
                         if let Some(&idx) = self.func_indices.get(rt_name) {
@@ -10736,6 +10779,23 @@ impl CHIRCodeGen {
         }
     }
 
+    /// w76a（D1）：语句/void 上下文是否需要 Drop 表达式结果。
+    ///
+    /// `expr_kind_always_produces_value` 把 CallIndirect 列为“总是产生值”，但当其
+    /// 静态类型为 Unit/Nothing（函数值形参无返回值，如 `(T) -> Unit`）时，
+    /// call_indirect 的签名已被生成为无结果（见 collect/emit 的 `results`），
+    /// 再 Drop 会得到 `type mismatch in drop, expected [any] but got []` —— 整模块
+    /// 不可 validate。此处对 Unit 型 CallIndirect 不 Drop；其余 kind 维持既有判定。
+    fn expr_result_needs_drop(&self, expr: &CHIRExpr) -> bool {
+        if matches!(expr.ty, Type::Unit | Type::Nothing)
+            && matches!(expr.kind, CHIRExprKind::CallIndirect { .. })
+        {
+            return false;
+        }
+        self.expr_produces_wasm_value_ctx(expr)
+            || Self::expr_kind_always_produces_value(&expr.kind)
+    }
+
     /// void 上下文表达式 emit：结果会被丢弃，If 始终用 Empty block type
     fn emit_expr_void(&self, expr: &CHIRExpr, func: &mut wasm_encoder::Function) {
         match &expr.kind {
@@ -10771,9 +10831,7 @@ impl CHIRCodeGen {
                 self.emit_expr(expr, func);
                 // expr_produces_wasm_value_ctx 对 Unit 类型返回 false，
                 // 但某些表达式（Binary、Match 等）总是产生 WASM 值
-                if self.expr_produces_wasm_value_ctx(expr)
-                    || Self::expr_kind_always_produces_value(&expr.kind)
-                {
+                if self.expr_result_needs_drop(expr) {
                     func.instruction(&Instruction::Drop);
                 }
             }
@@ -10822,9 +10880,7 @@ impl CHIRCodeGen {
 
             CHIRStmt::Expr(expr) => {
                 self.emit_expr(expr, func);
-                if self.expr_produces_wasm_value_ctx(expr)
-                    || Self::expr_kind_always_produces_value(&expr.kind)
-                {
+                if self.expr_result_needs_drop(expr) {
                     func.instruction(&Instruction::Drop);
                 }
             }

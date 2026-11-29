@@ -222,7 +222,14 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                     .struct_rewrites
                     .get(&(name.clone(), tas.clone()))
                     .cloned()
-                    .map(|n| (n, Option::None))
+                    // w76a（D1/D5）：特化名命中的同时**保留**具体类型实参
+                    // （`Wrap<Int64>(..)` → 名字 `Wrap$Int64` + 实参 `[Int64]`）。
+                    // 此前清空实参，使绑定变量的静态类型退化为 `Struct("Wrap$Int64",[])`：
+                    // 方法解析（按特化名查不到方法级泛型 `map$String` 时）失去类级
+                    // 类型实参，`infer_implicit_method_inst` 无法代入 T，隐式方法级
+                    // 泛型调用落回 Nop；且失败的调用其 λ 未降低 → 全局 λ 编号错位 →
+                    // 后续把错误签名的闭包送进 call_indirect（trap/非法 wasm）。
+                    .map(|n| (n, concrete_tas.clone()))
                     .unwrap_or_else(|| (name.clone(), concrete_tas.clone())),
                 Option::None => (name, concrete_tas),
             };
@@ -250,7 +257,8 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                     .struct_rewrites
                     .get(&(name.clone(), tas.clone()))
                     .cloned()
-                    .map(|n| (n, Option::None))
+                    // w76a：同 StructInit，保留具体类型实参以维持静态类型信息。
+                    .map(|n| (n, concrete_tas.clone()))
                     .unwrap_or_else(|| (name.clone(), concrete_tas.clone())),
                 Option::None => (name, concrete_tas),
             };
@@ -730,6 +738,46 @@ struct RewriteMap {
     method_renames: HashMap<(String, Vec<Type>), String>,
 }
 
+/// w76b（D4）：把泛型接口默认方法（形参/返回/体）按实现实参特化。
+///
+/// 供 CHIR lowering 为每个「实现泛型接口的类/struct」合成 `C.method` 默认方法
+/// （cjc 语义：默认方法体经实现类实例调用，T 已代入）。无显式调用名改写，
+/// 故使用空 RewriteMap。
+pub(crate) fn specialize_interface_method(
+    params: &[Param],
+    return_type: &Option<Type>,
+    body: &[Stmt],
+    subst: &HashMap<String, Type>,
+) -> (Vec<Param>, Option<Type>, Vec<Stmt>) {
+    let rewrites = RewriteMap {
+        func_rewrites: HashMap::new(),
+        struct_rewrites: HashMap::new(),
+        struct_pattern_rewrites: HashMap::new(),
+        method_renames: HashMap::new(),
+    };
+    let params: Vec<Param> = params
+        .iter()
+        .map(|p| Param {
+            name: p.name.clone(),
+            ty: substitute_type(&p.ty, subst),
+            default: p
+                .default
+                .as_ref()
+                .map(|d| substitute_expr(d.clone(), subst, &rewrites)),
+            variadic: p.variadic,
+            is_named: p.is_named,
+            is_inout: p.is_inout,
+        })
+        .collect();
+    let return_type = return_type.as_ref().map(|t| substitute_type(t, subst));
+    let body: Vec<Stmt> = body
+        .iter()
+        .cloned()
+        .map(|s| substitute_stmt(s, subst, &rewrites))
+        .collect();
+    (params, return_type, body)
+}
+
 /// 收集所有需要的泛型实例化
 fn collect_instantiations(
     program: &Program,
@@ -789,14 +837,18 @@ fn collect_instantiations(
                 name, type_args, ..
             } => {
                 if let Option::Some(tas) = type_args.as_ref() {
+                    // w76a（D1）：类型实参含未绑定 TypeParam 的调用不是合法实例
+                    // （如泛型模板方法体内的 `wrap<U>(out)`）；收集它会生成
+                    // `Wrap$U` 之类伪单态化类，其方法返回类型残留 TypeParam，
+                    // 在虚派发 / 隐式实例推断中污染候选（返回 `Wrap<U>`）。
+                    if tas.iter().any(contains_type_param) {
+                        return;
+                    }
                     if let Option::Some(n) = gf.get(name) {
                         if *n == tas.len() {
                             fi.insert((name.clone(), tas.clone()));
                         }
                     }
-                    // w72b（D4）：`Gen<Args>.of<...>(...)` 折叠的 Call 作为静态
-                    // 方法 receiver 必须驱动泛型类实例化（否则 `Gen$Args.of` /
-                    // `Gen$Args` 不生成，调用落到泛型模板）。
                     if let Option::Some(n) = gc.get(name) {
                         if *n == tas.len() {
                             ci.insert((name.clone(), tas.clone()));
@@ -808,6 +860,9 @@ fn collect_instantiations(
                 name, type_args, ..
             } => {
                 if let Option::Some(tas) = type_args.as_ref() {
+                    if tas.iter().any(contains_type_param) {
+                        return;
+                    }
                     if let Option::Some(n) = gs.get(name) {
                         if *n == tas.len() {
                             si.insert((name.clone(), tas.clone()));
@@ -825,6 +880,9 @@ fn collect_instantiations(
                 name, type_args, ..
             } => {
                 if let Option::Some(tas) = type_args.as_ref() {
+                    if tas.iter().any(contains_type_param) {
+                        return;
+                    }
                     if let Option::Some(n) = gs.get(name) {
                         if *n == tas.len() {
                             si.insert((name.clone(), tas.clone()));
@@ -852,6 +910,9 @@ fn collect_instantiations(
                 enum_name, type_args, ..
             } => {
                 if let Option::Some(tas) = type_args.as_ref() {
+                    if tas.iter().any(contains_type_param) {
+                        return;
+                    }
                     if let Option::Some(n) = ge.get(enum_name) {
                         if *n == tas.len() {
                             ei.insert((enum_name.clone(), tas.clone()));
@@ -875,6 +936,12 @@ fn collect_instantiations(
     ) {
         match ty {
             Type::Struct(name, args) if !args.is_empty() => {
+                // w76a（D1）：含未绑定 TypeParam 的类型注解不是合法实例（如泛型模板
+                // 方法签名 `Wrap<U>` 中的 `Wrap<U>`），跳过以免生成 `Wrap$U` 伪类，
+                // 其方法返回类型残留 TypeParam 污染虚派发候选集。
+                if args.iter().any(contains_type_param) {
+                    return;
+                }
                 if let Some(n) = gs.get(name) {
                     if *n == args.len() {
                         si.insert((name.clone(), args.clone()));
@@ -1332,12 +1399,6 @@ fn collect_instantiations(
     // 后扫描其签名与函数体，迭代到不动点。函数实例集合有限，另设迭代上限防御
     // 病态自嵌套实例化。
     {
-        let empty_rewrites = RewriteMap {
-            func_rewrites: HashMap::new(),
-            struct_rewrites: HashMap::new(),
-            struct_pattern_rewrites: HashMap::new(),
-            method_renames: HashMap::new(),
-        };
         for _round in 0..64 {
             let before = func_insts.len() + struct_insts.len()
                 + enum_insts.len() + class_insts.len();
@@ -1382,16 +1443,70 @@ fn collect_instantiations(
                         &mut class_insts,
                     );
                 }
-                // 函数体：先整体代入类型实参，再收集调用/构造点携带的类型实参。
-                let body_sub: Vec<Stmt> = def
-                    .body
-                    .iter()
-                    .cloned()
-                    .map(|s| substitute_stmt(s, &subst, &empty_rewrites))
-                    .collect();
+                // 函数体：遍历原始函数体，对调用/构造点的显式类型实参先代入种子
+                // 实例的具体类型再收集（w76a D5/D1）。
+                //
+                // 此前先把整个函数体经 `substitute_stmt(.., empty_rewrites)` 代入：
+                // 空重写表使 `substitute_expr` 的 Call 分支在查表未命中时**清空**
+                // 类型实参（`b<T>(x)` → `b(x)`），于是泛型转发链中的下一次调用
+                // `b<Float64>` 无法被 visit_expr 收集为新实例，b$Float64 永不生成，
+                // 调用点落到泛型模板 b$T（TypeParam 按 i32 占位）——
+                // Float64 被 `i32.trunc_f64_s` 截断（D5）或 i32/f64 栈类型不符（D1）。
+                // 改为在闭包内对携带类型实参的变体即时代入类型，不动其余结构。
                 let mut visit = |e: &Expr| {
+                    let promoted: Option<Expr> = match e {
+                        Expr::Call {
+                            name,
+                            type_args: Option::Some(tas),
+                            ..
+                        } => Option::Some(Expr::Call {
+                            name: name.clone(),
+                            type_args: Option::Some(
+                                tas.iter().map(|t| substitute_type(t, &subst)).collect(),
+                            ),
+                            args: Vec::new(),
+                            named_args: Vec::new(),
+                        }),
+                        Expr::StructInit {
+                            name,
+                            type_args: Option::Some(tas),
+                            ..
+                        } => Option::Some(Expr::StructInit {
+                            name: name.clone(),
+                            type_args: Option::Some(
+                                tas.iter().map(|t| substitute_type(t, &subst)).collect(),
+                            ),
+                            fields: Vec::new(),
+                        }),
+                        Expr::ConstructorCall {
+                            name,
+                            type_args: Option::Some(tas),
+                            ..
+                        } => Option::Some(Expr::ConstructorCall {
+                            name: name.clone(),
+                            type_args: Option::Some(
+                                tas.iter().map(|t| substitute_type(t, &subst)).collect(),
+                            ),
+                            args: Vec::new(),
+                            named_args: Vec::new(),
+                        }),
+                        Expr::VariantConst {
+                            enum_name,
+                            type_args: Option::Some(tas),
+                            ..
+                        } => Option::Some(Expr::VariantConst {
+                            enum_name: enum_name.clone(),
+                            variant_name: String::new(),
+                            arg: Option::None,
+                            type_args: Option::Some(
+                                tas.iter().map(|t| substitute_type(t, &subst)).collect(),
+                            ),
+                        }),
+                        _ => Option::None,
+                    };
+                    let target: &Expr = promoted.as_ref().unwrap_or(e);
                     visit_expr(
-                        e,
+                        target,
                         &generic_functions,
                         &generic_structs,
                         &generic_enums,
@@ -1402,7 +1517,7 @@ fn collect_instantiations(
                         &mut class_insts,
                     )
                 };
-                for stmt in &body_sub {
+                for stmt in &def.body {
                     stmt.walk(&mut visit);
                 }
             }
@@ -2271,13 +2386,19 @@ fn scan_body_lambda_calls(
                 }
                 for m in &c.methods {
                     let short = m.func.name.rsplit('.').next().unwrap_or(m.func.name.as_str());
+                    // w76a（D1）：实例方法签名含隐式 this（首个形参），实参索引需
+                    // 偏移 1。此前按 `params.len() == args.len()` 比较，类方法永远
+                    // 少一（this）而匹配失败 —— 隐式方法级泛型（无显式 `<U>`）的
+                    // λ 实参实例（如 `Wrap$Int64.map$String`）从不生成，调用点回退
+                    // 到泛型模板 `Wrap$Int64.map`（U 未代入）→ 错误签名/值损坏。
                     if short == method.as_str()
                         && !m.func.type_params.is_empty()
-                        && m.func.params.len() == args.len()
+                        && m.func.params.len() == args.len() + 1
                     {
                         if let Some(tas) = infer_lambda_tas(
+                            program,
                             &c.type_params, &recv_args, &m.func.params,
-                            &m.func.type_params, args, &locals, ctx,
+                            &m.func.type_params, args, &locals, ctx, 1,
                         ) {
                             out.insert((method.clone(), tas));
                         }
@@ -2291,11 +2412,14 @@ fn scan_body_lambda_calls(
                 for m in &it.methods {
                     if m.name == *method
                         && !m.type_params.is_empty()
-                        && m.params.len() == args.len()
+                        && m.params.len() >= args.len()
+                        && m.params.len() <= args.len() + 1
                     {
+                        let off = m.params.len() - args.len();
                         if let Some(tas) = infer_lambda_tas(
+                            program,
                             &it.type_params, &recv_args, &m.params,
-                            &m.type_params, args, &locals, ctx,
+                            &m.type_params, args, &locals, ctx, off,
                         ) {
                             out.insert((method.clone(), tas));
                         }
@@ -2306,8 +2430,171 @@ fn scan_body_lambda_calls(
     }
 }
 
+/// w76a（D2）：AST 级「深度」表达式类型推断（仅用于方法级泛型 λ 实参绑定）。
+///
+/// `type_inference` 在单态化前只能看到方法模板（返回 `Box<U>` 含 TypeParam），
+/// 嵌套隐式泛型 λ 体（`{ x => Box<Int64>(x).map { y => y * 10 } }`）的返回类型因此
+/// 无法确定，方法级类型实参不收集（`map$Box_Int64` 不生成 → 嵌套调用 trap）。
+/// 这里在 AST 上递归：对 MethodCall 取接收者类型代入类级类型参数，由内层 λ 体
+/// 推断方法级类型参数，再代入方法返回类型，从而得到 `Box<Int64>` 这样的具体类型。
+/// 内建类型方法的返回类型（仅 λ 体推断所需的最小子集；参数类型不参与）。
+fn builtin_method_return_ty(recv: &Type, method: &str) -> Option<Type> {
+    match recv {
+        Type::String => match method {
+            "size" => Some(Type::Int64),
+            "toRuneArray" => Some(Type::Array(Box::new(Type::Rune))),
+            "toArray" => Some(Type::Array(Box::new(Type::UInt8))),
+            "toString" | "trimAscii" | "toAsciiUpper" | "toAsciiLower" | "clone" => Some(Type::String),
+            "isEmpty" | "startsWith" | "endsWith" | "contains" | "isAscii" | "isUtf8" => Some(Type::Bool),
+            _ => Some(Type::Int64),
+        },
+        Type::Array(_) => match method {
+            "size" => Some(Type::Int64),
+            "isEmpty" => Some(Type::Bool),
+            "clone" => Some(recv.clone()),
+            _ => Some(Type::Int64),
+        },
+        Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16
+        | Type::UInt32 | Type::UInt64 | Type::Float32 | Type::Float64 | Type::Bool | Type::Rune => {
+            match method {
+                "toString" => Some(Type::String),
+                _ => Some(recv.clone()),
+            }
+        }
+        _ => Option::None,
+    }
+}
+
+fn deep_expr_ast_ty(
+    e: &Expr,
+    locals: &HashMap<String, Type>,
+    program: &Program,
+) -> Option<Type> {
+    use crate::ast::Expr as E;
+    match e {
+        E::Var(n) => locals.get(n).cloned(),
+        E::Integer(_) | E::IntegerSuffixed(..) | E::IntegerOverflow(..) => Option::Some(Type::Int64),
+        E::Float(_) | E::FloatSuffixed(..) => Option::Some(Type::Float64),
+        E::Float32(_) => Option::Some(Type::Float32),
+        E::Bool(_) => Option::Some(Type::Bool),
+        E::Rune(_) => Option::Some(Type::Rune),
+        E::String(_) | E::Interpolate(_) => Option::Some(Type::String),
+        E::Cast { target_ty, .. } => Option::Some(target_ty.clone()),
+        E::Some(inner) => {
+            deep_expr_ast_ty(inner, locals, program).map(|t| Type::Option(Box::new(t)))
+        }
+        E::Array(elems) => elems
+            .first()
+            .and_then(|x| deep_expr_ast_ty(x, locals, program))
+            .map(|t| Type::Array(Box::new(t))),
+        E::Binary { op, left, right } => {
+            let l = deep_expr_ast_ty(left, locals, program)?;
+            let r = deep_expr_ast_ty(right, locals, program)?;
+            let res = match op {
+                crate::ast::BinOp::Eq
+                | crate::ast::BinOp::NotEq
+                | crate::ast::BinOp::Lt
+                | crate::ast::BinOp::LtEq
+                | crate::ast::BinOp::Gt
+                | crate::ast::BinOp::GtEq
+                | crate::ast::BinOp::LogicalAnd
+                | crate::ast::BinOp::LogicalOr => Type::Bool,
+                _ => l,
+            };
+            if contains_type_param(&r) {
+                Option::None
+            } else {
+                Option::Some(res)
+            }
+        }
+        E::Unary { expr, .. } => deep_expr_ast_ty(expr, locals, program),
+        E::ConstructorCall { name, type_args, .. } | E::StructInit { name, type_args, .. } => {
+            match type_args {
+                Option::Some(tas) if !tas.iter().any(contains_type_param) => {
+                    Option::Some(Type::Struct(name.clone(), tas.clone()))
+                }
+                _ => Option::None,
+            }
+        }
+        E::MethodCall { object, method, args, type_args, named_args } => {
+            if !named_args.is_empty() {
+                return Option::None;
+            }
+            let recv = deep_expr_ast_ty(object, locals, program)?;
+            let (base, rargs) = match recv {
+                Type::Struct(n, a) => (n, a),
+                // 内建接收者（String/Int64/Array 等）的方法：按 cjc 签名给出返回类型，
+                // 供 λ 体推断（如 `b.map { s => s.size }` 的 U=Int64）。
+                _ => return builtin_method_return_ty(&recv, method),
+            };
+            let c = program.classes.iter().find(|c| c.name == base)?;
+            let m = c.methods.iter().find(|m| {
+                let short = m.func.name.rsplit('.').next().unwrap_or(m.func.name.as_str());
+                short == method.as_str() && m.func.params.len() == args.len() + 1
+            })?;
+            let mut cb: HashMap<std::string::String, Type> = HashMap::new();
+            if c.type_params.len() == rargs.len() {
+                for (tp, a) in c.type_params.iter().zip(rargs.iter()) {
+                    cb.insert(tp.clone(), a.clone());
+                }
+            }
+            let mut mb: HashMap<std::string::String, Type> = HashMap::new();
+            for (p, a) in m.func.params.iter().skip(1).zip(args.iter()) {
+                let pty = substitute_type(&p.ty, &cb);
+                match (&pty, a) {
+                    (
+                        Type::Function { params: fps, ret },
+                        E::Lambda { params: lps, body, .. },
+                    ) => {
+                        let mut sub_locals = locals.clone();
+                        for ((n, _), ft) in lps.iter().zip(fps.iter()) {
+                            sub_locals.insert(n.clone(), ft.clone());
+                        }
+                        if let Option::Some(bt) = deep_expr_ast_ty(body, &sub_locals, program) {
+                            if let Option::Some(Type::TypeParam(mn)) = ret.as_ref().as_ref() {
+                                if !contains_type_param(&bt) {
+                                    mb.insert(mn.clone(), bt);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Option::Some(at) = deep_expr_ast_ty(a, locals, program) {
+                            unify_static_tp(&pty, &at, &mut mb);
+                        }
+                    }
+                }
+            }
+            let mtas: Vec<Type> = match type_args {
+                Option::Some(tas) if !tas.iter().any(contains_type_param) => tas.clone(),
+                _ => m
+                    .func
+                    .type_params
+                    .iter()
+                    .map(|tp| mb.get(tp).cloned())
+                    .collect::<Option<Vec<_>>>()?,
+            };
+            if mtas.len() != m.func.type_params.len() {
+                return Option::None;
+            }
+            let mut all = cb;
+            for (tp, ta) in m.func.type_params.iter().zip(mtas.iter()) {
+                all.insert(tp.clone(), ta.clone());
+            }
+            let ret = substitute_type(m.func.return_type.as_ref()?, &all);
+            if contains_type_param(&ret) {
+                Option::None
+            } else {
+                Option::Some(ret)
+            }
+        }
+        _ => Option::None,
+    }
+}
+
 /// w75b（项 4）：由类级实参代入 + λ 体类型推断，绑定方法级类型参数。
 fn infer_lambda_tas(
+    program: &Program,
     class_tps: &[String],
     recv_args: &[Type],
     params: &[Param],
@@ -2315,6 +2602,7 @@ fn infer_lambda_tas(
     args: &[Expr],
     locals: &HashMap<String, Type>,
     ctx: &crate::chir::type_inference::TypeInferenceContext,
+    arg_offset: usize,
 ) -> Option<Vec<Type>> {
     if method_tps.is_empty() {
         return None;
@@ -2326,18 +2614,29 @@ fn infer_lambda_tas(
         }
     }
     let mut mb: HashMap<String, Type> = HashMap::new();
-    for (p, a) in params.iter().zip(args.iter()) {
+    // w76a：arg_offset 跳过隐式 this —— 类实例方法 params[0]=this，实参从 1 起。
+    for (p, a) in params.iter().skip(arg_offset).zip(args.iter()) {
         let pty = substitute_type(&p.ty, &cb);
         match (&pty, a) {
             (Type::Function { params: fps, ret }, Expr::Lambda { params: lps, body, .. }) => {
                 let mut sub = ctx.clone();
+                let mut sub_locals: HashMap<String, Type> = locals.clone();
                 for ((n, _), ft) in lps.iter().zip(fps.iter()) {
                     sub.add_local(n.clone(), ft.clone());
+                    sub_locals.insert(n.clone(), ft.clone());
                 }
                 for (k, v) in locals {
                     sub.add_local(k.clone(), v.clone());
                 }
-                if let Ok(bt) = sub.infer_expr(body) {
+                // w76a（D2）：嵌套隐式泛型 λ 体（内层 `map<...>`）在单态化前
+                // type_inference 只能得到含 TypeParam 的模板返回，故回退到 AST 深度
+                // 推断（deep_expr_ast_ty）得到具体类型（如 `Box<Int64>`）。
+                let bt = sub
+                    .infer_expr(body)
+                    .ok()
+                    .filter(|t| !contains_type_param(t))
+                    .or_else(|| deep_expr_ast_ty(body, &sub_locals, program));
+                if let Some(bt) = bt {
                     if let Some(Type::TypeParam(m)) = ret.as_ref().as_ref() {
                         if !contains_type_param(&bt)
                             && !matches!(bt, Type::Unit | Type::Nothing)
@@ -2348,7 +2647,9 @@ fn infer_lambda_tas(
                 }
             }
             _ => {
-                if let Some(at) = infer_static_arg_ast_type(a) {
+                if let Some(at) = infer_static_arg_ast_type(a)
+                    .or_else(|| deep_expr_ast_ty(a, locals, program))
+                {
                     unify_static_tp(&pty, &at, &mut mb);
                 }
             }
@@ -3034,8 +3335,55 @@ pub fn monomorphize_program(program: &mut Program) {
                 })
                 .collect(),
             fields,
-            inits: def.inits.clone(),
-            primary_ctor_params: def.primary_ctor_params.clone(),
+            // w76b（D2）：init 形参/默认值/体同样代入类型实参。此前原样克隆，
+            // 使 `Holder$Bool` 的 init 形参仍为 `T`，构造点无法取得 λ 字段的
+            // 具体函数类型（`(Bool)->Bool`），λ 合成签名退回 Int64 → trap。
+            inits: def
+                .inits
+                .iter()
+                .map(|i| InitDef {
+                    is_const: i.is_const,
+                    visibility: i.visibility.clone(),
+                    params: i
+                        .params
+                        .iter()
+                        .map(|p| Param {
+                            name: p.name.clone(),
+                            ty: substitute_type(&p.ty, &subst),
+                            default: p.default.as_ref().map(|d| {
+                                substitute_expr(d.clone(), &subst, &rewrites)
+                            }),
+                            variadic: p.variadic,
+                            is_named: p.is_named,
+                            is_inout: p.is_inout,
+                        })
+                        .collect(),
+                    body: i
+                        .body
+                        .iter()
+                        .cloned()
+                        .map(|s| substitute_stmt(s, &subst, &rewrites))
+                        .collect(),
+                    member_param_flags: i.member_param_flags.clone(),
+                    member_param_vis: i.member_param_vis.clone(),
+                    member_param_mut: i.member_param_mut.clone(),
+                })
+                .collect(),
+            primary_ctor_params: def
+                .primary_ctor_params
+                .iter()
+                .map(|p| Param {
+                    name: p.name.clone(),
+                    ty: substitute_type(&p.ty, &subst),
+                    default: p
+                        .default
+                        .as_ref()
+                        .map(|d| substitute_expr(d.clone(), &subst, &rewrites)),
+                    variadic: p.variadic,
+                    is_named: p.is_named,
+                    is_inout: p.is_inout,
+                })
+                .collect(),
             primary_ctor_member_flags: def.primary_ctor_member_flags.clone(),
             has_primary_ctor: def.has_primary_ctor,
             primary_ctor_visibility: def.primary_ctor_visibility.clone(),
@@ -3943,7 +4291,9 @@ mod tests {
         match substitute_expr(expr, &subst, &rewrites) {
             Expr::ConstructorCall { name, type_args, .. } => {
                 assert_eq!(name, "Box$String");
-                assert!(type_args.is_none());
+                // w76a：特化名的同时保留代入后的具体类型实参（供静态类型解析
+                // 泛型接收者的类级实参，见 D1/D5），不再清空为 None。
+                assert_eq!(type_args, Some(vec![Type::String]));
             }
             _ => panic!("应保持 ConstructorCall"),
         }
@@ -5447,5 +5797,188 @@ is_c: false,
             });
         }
         assert!(found, "call site must be rewritten to map$Int64");
+    }
+
+    #[test]
+    fn test_w76a_nested_implicit_generic_method_instantiation() {
+        // w76a（D2）：无显式 `<U>` 的嵌套隐式泛型调用
+        // `b.map { x => GenBox<Int64>(x).map { y => y * 10 } }` 必须由 λ 体
+        // （AST 深度推断）得出 U = GenBox<Int64>，生成
+        // `GenBox$Int64.map$Box_Int64` 与嵌套类实例 `GenBox$Box_Int64` ；
+        // 否则 lowering 无从解析内层特化方法（→ 泛型模板 / trap）。
+        let map_method = crate::ast::ClassMethod {
+            override_: false,
+            has_override_kw: false,
+            is_static: false,
+            is_open: false,
+            is_abstract: false,
+            has_body: true,
+            is_prop_mut: false,
+            is_const: false,
+            func: Function {
+                is_unsafe: false,
+                is_mut: false,
+                is_c_func: false,
+                is_const: false,
+                visibility: Visibility::Public,
+                name: "GenBox.map".to_string(),
+                type_params: vec!["U".to_string()],
+                constraints: vec![],
+                params: vec![
+                    crate::ast::Param {
+                        name: "this".to_string(),
+                        ty: Type::Struct("GenBox".to_string(), vec![Type::TypeParam("T".into())]),
+                        default: None,
+                        variadic: false,
+                        is_named: false,
+                        is_inout: false,
+                    },
+                    crate::ast::Param {
+                        name: "f".to_string(),
+                        ty: Type::Function {
+                            params: vec![Type::TypeParam("T".into())],
+                            ret: Box::new(Some(Type::TypeParam("U".into()))),
+                        },
+                        default: None,
+                        variadic: false,
+                        is_named: false,
+                        is_inout: false,
+                    },
+                ],
+                return_type: Some(Type::Struct(
+                    "GenBox".to_string(),
+                    vec![Type::TypeParam("U".into())],
+                )),
+                throws: None,
+                body: vec![Stmt::Return(Some(Expr::ConstructorCall {
+                    name: "GenBox".to_string(),
+                    type_args: Some(vec![Type::TypeParam("U".into())]),
+                    args: vec![],
+                    named_args: vec![],
+                }))],
+                extern_import: None,
+            },
+        };
+        let mut program = Program {
+            attr_meta: Default::default(),
+            package_name: None,
+            imports: vec![],
+            structs: vec![],
+            interfaces: vec![],
+            classes: vec![ClassDef {
+                visibility: Visibility::default(),
+                name: "GenBox".to_string(),
+                type_params: vec!["T".to_string()],
+                constraints: vec![],
+                is_abstract: false,
+                is_sealed: false,
+                is_open: false,
+                has_decl_attr: false,
+                extends: None,
+                implements: vec![],
+                supertype_args: vec![],
+                fields: vec![],
+                init: None,
+                deinit: None,
+                static_init: None,
+                methods: vec![map_method],
+                inits: vec![],
+                primary_ctor_params: vec![],
+                primary_ctor_member_flags: vec![],
+            }],
+            enums: vec![],
+            functions: vec![Function {
+                is_unsafe: false,
+                is_mut: false,
+                is_c_func: false,
+                is_const: false,
+                visibility: Visibility::default(),
+                name: "main".to_string(),
+                type_params: vec![],
+                constraints: vec![],
+                params: vec![],
+                return_type: Some(Type::Int64),
+                throws: None,
+                body: vec![
+                    Stmt::Let {
+                        pattern: crate::ast::Pattern::Binding("b".to_string()),
+                        ty: Some(Type::Struct("GenBox".to_string(), vec![Type::Int64])),
+                        value: Expr::ConstructorCall {
+                            name: "GenBox".to_string(),
+                            type_args: Some(vec![Type::Int64]),
+                            args: vec![Expr::Integer(10)],
+                            named_args: vec![],
+                        },
+                    },
+                    Stmt::Let {
+                        pattern: crate::ast::Pattern::Binding("c".to_string()),
+                        ty: None,
+                        value: Expr::MethodCall {
+                            object: Box::new(Expr::Var("b".to_string())),
+                            method: "map".to_string(),
+                            args: vec![Expr::Lambda {
+                                params: vec![("x".to_string(), Type::TypeParam("T".into()))],
+                                param_annotated: vec![false],
+                                return_type: None,
+                                body: Box::new(Expr::MethodCall {
+                                    object: Box::new(Expr::ConstructorCall {
+                                        name: "GenBox".to_string(),
+                                        type_args: Some(vec![Type::Int64]),
+                                        args: vec![Expr::Var("x".to_string())],
+                                        named_args: vec![],
+                                    }),
+                                    method: "map".to_string(),
+                                    args: vec![Expr::Lambda {
+                                        params: vec![("y".to_string(), Type::TypeParam("U".into()))],
+                                        param_annotated: vec![false],
+                                        return_type: None,
+                                        body: Box::new(Expr::Binary {
+                                            op: crate::ast::BinOp::Mul,
+                                            left: Box::new(Expr::Var("y".to_string())),
+                                            right: Box::new(Expr::Integer(10)),
+                                        }),
+                                    }],
+                                    named_args: vec![],
+                                    type_args: None,
+                                }),
+                            }],
+                            named_args: vec![],
+                            type_args: None,
+                        },
+                    },
+                    Stmt::Return(Some(Expr::Integer(0))),
+                ],
+                extern_import: None,
+            }],
+            extends: vec![],
+            type_aliases: vec![],
+            constants: vec![],
+        };
+        monomorphize_program(&mut program);
+        let genbox_i64 = mangle_name("GenBox", &[Type::Int64]);
+        let nested_cls = mangle_name(
+            "GenBox",
+            &[Type::Struct("GenBox".to_string(), vec![Type::Int64])],
+        );
+        assert!(
+            program.classes.iter().any(|c| c.name == nested_cls),
+            "nested class instance {} must be generated",
+            nested_cls
+        );
+        let cls = program
+            .classes
+            .iter()
+            .find(|c| c.name == genbox_i64)
+            .expect("expected specialized class GenBox$Int64");
+        let spec_name = format!(
+            "{}.map${}",
+            genbox_i64,
+            type_mangle_suffix(&Type::Struct("GenBox".to_string(), vec![Type::Int64]))
+        );
+        assert!(
+            cls.methods.iter().any(|m| m.func.name == spec_name),
+            "implicit nested map instance {} must be generated",
+            spec_name
+        );
     }
 }

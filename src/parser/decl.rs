@@ -1920,6 +1920,11 @@ impl Parser {
                 bound_args,
             });
         }
+        // cjc 兼容: `struct K<T> <: H where T <: ToString` — where 子句可位于父类型列表之后
+        if self.check(&Token::Where) {
+            let where_after_super = self.parse_where_clause()?;
+            constraints.extend(where_after_super);
+        }
         self.expect(Token::LBrace)?;
         let mut fields = Vec::new();
         let mut methods = Vec::new();

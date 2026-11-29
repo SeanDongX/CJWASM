@@ -77,6 +77,30 @@ pub struct TypeInferenceContext {
     /// 别名实例被当作普通泛型结构体、按错误布局访问（D17）。
     pub import_aliases: HashMap<String, String>,
 
+    /// w76b（D4）：接口的泛型类型参数名（`interface I<T>` → ["T"]）。用于按
+    /// receiver 的泛型实参代入接口方法声明返回类型（`a: I<Int64>; a.f().value()`
+    /// 中 `a.f()` 应推断为 `I<Int64>` 而非保守 Int64）。
+    pub type_params_of: HashMap<String, Vec<String>>,
+
+    /// w76b（D4）：接口方法声明签名（接口名 → 方法名 → [(形参类型, 返回类型)]）。
+    /// 单独存放（不并入 `functions`），避免泛型接口模板方法污染
+    /// `resolve_method_param_ast_tys` 的单态化实例解析（`b.map { s => s.size }`
+    /// 必须命中 `GenBox$String.map$Int64` 的 (String)->Int64 而非 `Box.map` 的
+    /// 未代入 (T)->U，否则 λ 合成签名失配 trap）。
+    pub iface_methods: HashMap<String, HashMap<String, Vec<(Vec<Type>, Type)>>>,
+
+    /// w76b（D2）：构造调用（struct/class init）的候选形参类型列表，按单态化后
+    /// 类型名索引。用于 λ 实参收集时注入未标注形参/返回类型——构造 call 不经过
+    /// `__X_init` 函数（struct 无 init 函数、class init 在 lowering 期合成），
+    /// `functions` 表查不到签名，λ 形参退回默认 Int64，与 `(T)->T` 字段的
+    /// call_indirect 签名失配（indirect call type mismatch）。
+    pub ctor_param_types: HashMap<String, Vec<Vec<Type>>>,
+
+    /// w76b（D2）：构造调用的字段类型（按字段声明顺序，非 static），作为无
+    /// init 参数签名时的回退（`struct S<T> { let f: (T)->T; ... }` 的位置实参
+    /// 与字段一一对应）。
+    pub ctor_field_types: HashMap<String, Vec<Type>>,
+
     /// w69a：扫描某个函数（尤其类方法）中的 λ 时，λ 所处的类上下文。用于
     /// λ 合成时捕获 `this`（D5）以及按类字段/方法推断 λ 的返回类型。
     pub lambda_owner_class: Option<String>,
@@ -96,7 +120,41 @@ impl TypeInferenceContext {
             global_consts: HashMap::new(),
             enum_variants: HashMap::new(),
             import_aliases: HashMap::new(),
+            type_params_of: HashMap::new(),
+            iface_methods: HashMap::new(),
+            ctor_param_types: HashMap::new(),
+            ctor_field_types: HashMap::new(),
             lambda_owner_class: None,
+        }
+    }
+
+    /// w76b（D2）：记录构造调用的期望实参类型，供 `collect_call_args_with_ctor_hint`
+    /// 给未标注的 λ 形参注入 `(T)->T` 等字段/init 形参类型。
+    ///
+    /// 记录两份：`ctor_param_types`（init 形参候选，按 arity 选）与
+    /// `ctor_field_types`（非 static 字段声明序，作无 init 签名时的回退）。
+    fn record_ctor_types(
+        ctx: &mut TypeInferenceContext,
+        name: &str,
+        fields: &[crate::ast::FieldDef],
+        init_candidates: Vec<&Vec<crate::ast::Param>>,
+        primary: &[crate::ast::Param],
+    ) {
+        let field_tys: Vec<Type> = fields
+            .iter()
+            .filter(|f| !f.is_static)
+            .map(|f| f.ty.clone())
+            .collect();
+        ctx.ctor_field_types.insert(name.to_string(), field_tys);
+        let mut cands: Vec<Vec<Type>> = init_candidates
+            .into_iter()
+            .map(|ps| ps.iter().map(|p| p.ty.clone()).collect())
+            .collect();
+        if cands.is_empty() && !primary.is_empty() {
+            cands.push(primary.iter().map(|p| p.ty.clone()).collect());
+        }
+        if !cands.is_empty() {
+            ctx.ctor_param_types.insert(name.to_string(), cands);
         }
     }
 
@@ -240,6 +298,14 @@ impl TypeInferenceContext {
                 fields.insert(field.name.clone(), field.ty.clone());
             }
             ctx.struct_fields.insert(struct_def.name.clone(), fields);
+            // w76b（D2）：构造实参期望类型（字段声明序 + init 形参候选）。
+            Self::record_ctor_types(
+                &mut ctx,
+                &struct_def.name,
+                &struct_def.fields,
+                struct_def.inits.iter().map(|i| &i.params).collect(),
+                &struct_def.primary_ctor_params,
+            );
         }
 
         // w60c：枚举名 → 变体名集合（用于枚举变体构造的类型推断）
@@ -291,6 +357,19 @@ impl TypeInferenceContext {
                 fields.insert(field.name.clone(), field.ty.clone());
             }
             ctx.class_fields.insert(class_def.name.clone(), fields);
+            // w76b（D2）：构造实参期望类型（字段声明序 + init 形参候选）。
+            Self::record_ctor_types(
+                &mut ctx,
+                &class_def.name,
+                &class_def.fields,
+                class_def
+                    .init
+                    .iter()
+                    .map(|i| &i.params)
+                    .chain(class_def.inits.iter().map(|i| &i.params))
+                    .collect(),
+                &class_def.primary_ctor_params,
+            );
 
             let mut method_returns = HashMap::new();
             for method in &class_def.methods {
@@ -311,6 +390,25 @@ impl TypeInferenceContext {
                 ctx.functions.entry(full_name.clone()).or_insert(sig);
             }
             ctx.class_method_returns.insert(class_def.name.clone(), method_returns);
+        }
+
+        // w76b（D4）：接口方法声明签名 + 泛型类型参数名。接口 receiver 上的链式
+        // 调用（`a: I<Int64>; a.f().value()`）此前在 infer_method_return 中无
+        // 声明可查，保守返回 Int64，使外层 `.value()` 无法解析（输出 Empty）。
+        // 单独存入 iface_methods（不并入 functions）。
+        for it in &program.interfaces {
+            ctx.type_params_of
+                .insert(it.name.clone(), it.type_params.clone());
+            let entry = ctx.iface_methods.entry(it.name.clone()).or_default();
+            for m in &it.methods {
+                if m.is_static {
+                    continue;
+                }
+                entry.entry(m.name.clone()).or_default().push((
+                    m.params.iter().map(|p| p.ty.clone()).collect(),
+                    m.return_type.clone().unwrap_or(Type::Unit),
+                ));
+            }
         }
 
         // 继承合并：将父类字段 + 方法签名传播到子类（多轮直到稳定）
@@ -788,8 +886,13 @@ impl TypeInferenceContext {
                     }
                 }
                 match self.infer_expr(callee) {
+                    // w76a（D1）：函数类型未标注返回值（ret = None）表示 Unit，而非
+                    // Int64。此前回退 Int64 使 `f: (T) -> Unit; f(x)` 的结果被当作
+                    // 有值：语句级 lowering 在 call_indirect 后追加 `drop`，而间接
+                    // 调用类型实为无返回值 → 生成不可 validate 的 wasm
+                    // （type mismatch in drop / nothing on stack）。
                     Ok(Type::Function { ret, .. }) => {
-                        Ok(ret.as_ref().as_ref().cloned().unwrap_or(Type::Int64))
+                        Ok(ret.as_ref().as_ref().cloned().unwrap_or(Type::Unit))
                     }
                     _ => Ok(Type::Int64),
                 }
@@ -799,6 +902,43 @@ impl TypeInferenceContext {
             // 此前落入兜底 Int32，使块体 lambda（`{ x => let y = x+1; y*2 }`）
             // 的返回类型被推断为 Int32 而实际计算为 Int64（D8）。
             Expr::Block(..) => self.infer_block_result_ty(expr),
+
+            // w76b（D6）：`e as T`（e 为 Any）——lowering（lower_as_cast）把它建模为
+            // Option<T>（类型判别失败为 None）。此前兜底 Int32，使
+            // `(a as Int64).getOrThrow()` 的 receiver 不被识别为 Option，按标量
+            // 兜底生成 → 载荷恒 0。仅对 Any 源 + 内建/已知用户类型目标返回
+            // Option<T>；其余保持原保守行为（Int32）。
+            Expr::Cast { expr: inner, target_ty } => {
+                let any_src = matches!(
+                    self.infer_expr(inner),
+                    Ok(Type::Struct(ref n, ref a)) if n == "Any" && a.is_empty()
+                );
+                let builtin_target = matches!(
+                    target_ty,
+                    Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntNative
+                        | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+                        | Type::UIntNative | Type::Float32 | Type::Float64 | Type::Bool
+                        | Type::Rune | Type::String
+                );
+                let user_type = match target_ty {
+                    Type::Struct(n, _) if n != "Any" => {
+                        self.class_fields.contains_key(n)
+                            || self.struct_fields.contains_key(n)
+                            || self.type_params_of.contains_key(n)
+                    }
+                    Type::Qualified(parts) => parts.last().map_or(false, |n| {
+                        self.class_fields.contains_key(n)
+                            || self.struct_fields.contains_key(n)
+                            || self.type_params_of.contains_key(n)
+                    }),
+                    _ => false,
+                };
+                if any_src && (builtin_target || user_type) {
+                    Ok(Type::Option(Box::new(target_ty.clone())))
+                } else {
+                    Ok(Type::Int32)
+                }
+            }
 
             // 其他表达式：保守推断为对象引用 (I32)
             _ => Ok(Type::Int32),
@@ -1115,6 +1255,39 @@ impl TypeInferenceContext {
             }
         }
 
+        // w76a（D1/D5）：隐式方法级泛型实例的返回类型
+        //（`Wrap<Int64>.map { x => "s" }` → 特化方法 `Wrap$Int64.map$String`，
+        // 返回 `Wrap<String>`）。方法级泛化的实例名带 `$U` 后缀，class_method_returns
+        // 的 `map` 只是含 TypeParam 的模板返回（`Wrap<U>`）——若直接返回它，
+        // `let ws = w.map { ... }` / 链式 `w.map{...}.each{...}` 的静态类型丢失
+        // 具体 U，后续 λ 形参按 Int64 生成（i64），与调用点 String 期望（i32）
+        // 失配 → call_indirect trap / 值损坏。故在模板查询之前先尝试具体实例。
+        if let Type::Struct(n, a) = obj_ty {
+            let r = self.infer_implicit_generic_method_return(n, a, method, _args);
+            if let Some(ret) = r {
+                return Ok(ret);
+            }
+        }
+
+        // w76b（D4）：接口 receiver 上的方法返回类型（优先于通用函数表查询——
+        // 否则会命中接口声明的未代入 TypeParam 返回）。按 receiver 的泛型实参
+        // 代入；`a.f().value()`（a: I<Int64>）的中间 receiver 由此推断为 I<Int64>。
+        if let Type::Struct(n, args) = obj_ty {
+            if let Some(tps) = self.type_params_of.get(n) {
+                if let Some(methods) = self.iface_methods.get(n) {
+                    if let Some(cands) = methods.get(method) {
+                        let picked = cands
+                            .iter()
+                            .find(|(ps, _)| ps.len() == _args.len())
+                            .or_else(|| cands.first());
+                        if let Some((_, ret)) = picked {
+                            return Ok(Self::subst_named_params(ret, tps, args));
+                        }
+                    }
+                }
+            }
+        }
+
         // 优先查找用户定义的类方法真实返回类型
         if !obj_type_name.is_empty() {
             // w62b：泛型类 receiver（如 `Box<String>`）优先按单态化名
@@ -1177,6 +1350,169 @@ impl TypeInferenceContext {
             "toString" => Ok(Type::String),
             // 默认返回 Int64（保守推断，避免 empty-stack 错误）
             _ => Ok(Type::Int64),
+        }
+    }
+
+    /// w76a：按「接收者类名 + 方法短名 + 实参个数 + λ 体返回类型」在已生成的
+    /// 单态化方法实例（`Cls$Args.method$Inst`）中唯一匹配，取其真实返回类型。
+    /// 仅当返回类型不含类型参数、非 Unit、且所有匹配实例返回类型一致时采用，
+    /// 避免误配到不同类型的同名方法。
+    fn infer_implicit_generic_method_return(
+        &self,
+        base: &str,
+        type_args: &[Type],
+        method: &str,
+        args_expr: &[Expr],
+    ) -> Option<Type> {
+        if method.contains('$') {
+            return None;
+        }
+        // 接收者类名可能已是单态化名（`Wrap$Int64`），也可能是基名+实参
+        // （`Wrap`+[String]，来自函数签名返回类型）。两种都接受。
+        let mut accepted: Vec<String> = vec![base.to_string()];
+        if !base.contains('$') && !type_args.is_empty() {
+            accepted.push(crate::monomorph::mangle_name(base, type_args));
+        }
+        let mut cands: Vec<(String, Type)> = Vec::new();
+        for (k, sig) in self.functions.iter() {
+            let Some(dot) = k.find('.') else { continue };
+            if k[dot + 1..].contains('.') {
+                continue;
+            }
+            let cls = &k[..dot];
+            let mpart = &k[dot + 1..];
+            let short = mpart.split('$').next().unwrap_or(mpart);
+            if short != method
+                || !accepted.iter().any(|c| c == cls)
+                || sig.params.len() != args_expr.len() + 1
+            {
+                continue;
+            }
+            if ty_has_type_param(&sig.return_ty)
+                || matches!(sig.return_ty, Type::Unit | Type::Nothing)
+            {
+                continue;
+            }
+            // 逐实参校验：λ 体推断类型须等于形参函数类型的返回类型；其余按
+            // 形参类型与推断类型一致（推断失败则不校验该实参）。
+            let mut ok = true;
+            for (i, e) in args_expr.iter().enumerate() {
+                let Some(pt) = sig.params.get(i + 1) else {
+                    ok = false;
+                    break;
+                };
+                match (pt, e) {
+                    (
+                        Type::Function { params: fps, ret },
+                        Expr::Lambda { params: lps, body, .. },
+                    ) => {
+                        let mut sub = self.clone();
+                        for ((pname, _), ft) in lps.iter().zip(fps.iter()) {
+                            sub.add_local(pname.clone(), ft.clone());
+                        }
+                        let want = match ret.as_ref().as_ref() {
+                            Some(t) => t.clone(),
+                            None => Type::Unit,
+                        };
+                        match sub.infer_expr(body) {
+                            Ok(bt) if bt == want => {}
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Ok(at) = self.infer_expr(e) {
+                            if !ty_has_type_param(&at) && !Self::types_compatible_infer(pt, &at) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if ok {
+                cands.push((k.clone(), sig.return_ty.clone()));
+            }
+        }
+        cands.sort_by(|a, b| a.0.cmp(&b.0));
+        let first = cands.first()?.1.clone();
+        if cands.iter().all(|(_, r)| *r == first) {
+            Some(first)
+        } else {
+            None
+        }
+    }
+
+    /// 宽松类型兼容：相等、整型族互兼容、或形参为 TypeParam（未知）。
+    fn types_compatible_infer(param: &Type, arg: &Type) -> bool {
+        if param == arg {
+            return true;
+        }
+        if matches!(param, Type::TypeParam(_)) || matches!(arg, Type::TypeParam(_)) {
+            return true;
+        }
+        let is_int = |t: &Type| {
+            matches!(
+                t,
+                Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntNative
+                    | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::UIntNative
+                    | Type::Rune
+            )
+        };
+        is_int(param) && is_int(arg)
+    }
+
+    /// w76b（D4）：按名字把类型形参替换为给定实参（递归进容器/函数类型）。
+    fn subst_named_params(ty: &Type, names: &[String], vals: &[Type]) -> Type {
+        if names.is_empty() {
+            return ty.clone();
+        }
+        match ty {
+            Type::TypeParam(n) => names
+                .iter()
+                .position(|x| x == n)
+                .and_then(|i| vals.get(i).cloned())
+                .unwrap_or_else(|| ty.clone()),
+            // 部分 AST 路径把泛型参数解析为无实参的 `Struct("T")` 而非
+            // TypeParam("T")（与 monomorph::substitute_type 同规则）。
+            Type::Struct(n, a) if a.is_empty() && names.iter().any(|x| x == n) => names
+                .iter()
+                .position(|x| x == n)
+                .and_then(|i| vals.get(i).cloned())
+                .unwrap_or_else(|| ty.clone()),
+            Type::Array(t) => Type::Array(Box::new(Self::subst_named_params(t, names, vals))),
+            Type::VArray(t, n) => Type::VArray(Box::new(Self::subst_named_params(t, names, vals)), *n),
+            Type::Option(t) => Type::Option(Box::new(Self::subst_named_params(t, names, vals))),
+            Type::Slice(t) => Type::Slice(Box::new(Self::subst_named_params(t, names, vals))),
+            Type::Result(a, b) => Type::Result(
+                Box::new(Self::subst_named_params(a, names, vals)),
+                Box::new(Self::subst_named_params(b, names, vals)),
+            ),
+            Type::Map(k, v) => Type::Map(
+                Box::new(Self::subst_named_params(k, names, vals)),
+                Box::new(Self::subst_named_params(v, names, vals)),
+            ),
+            Type::Struct(n, a) => Type::Struct(
+                n.clone(),
+                a.iter().map(|t| Self::subst_named_params(t, names, vals)).collect(),
+            ),
+            Type::Tuple(a) => Type::Tuple(
+                a.iter().map(|t| Self::subst_named_params(t, names, vals)).collect(),
+            ),
+            Type::Function { params, ret } => Type::Function {
+                params: params
+                    .iter()
+                    .map(|t| Self::subst_named_params(t, names, vals))
+                    .collect(),
+                ret: Box::new(
+                    ret.as_ref()
+                        .as_ref()
+                        .map(|t| Self::subst_named_params(t, names, vals)),
+                ),
+            },
+            _ => ty.clone(),
         }
     }
 
@@ -2578,7 +2914,7 @@ is_c: false,
 }
 
 /// w73b（项 3）：类型中是否含未绑定的 TypeParam（用于判断泛型模板签名）。
-fn ty_has_type_param(ty: &Type) -> bool {
+pub(crate) fn ty_has_type_param(ty: &Type) -> bool {
     match ty {
         Type::TypeParam(_) => true,
         Type::Array(i) | Type::Option(i) | Type::Slice(i) => ty_has_type_param(i),

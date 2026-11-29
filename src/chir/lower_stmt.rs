@@ -2531,6 +2531,9 @@ impl<'a> LoweringContext<'a> {
         let len_local = self.alloc_local_typed(format!("__for_llen_{}", var), ValType::I32);
         let data_local = self.alloc_local_typed(format!("__for_ldata_{}", var), ValType::I32);
         let idx_local = self.alloc_local_typed(format!("__for_lidx_{}", var), ValType::I32);
+        // w76c（D9）：迭代开始时快照 modCount@12，迭代期间变化 → 并发修改异常。
+        let mod_local = self.alloc_local_typed(format!("__for_lmod_{}", var), ValType::I32);
+        let line_local = self.alloc_local_typed(format!("__for_lline_{}", var), ValType::I32);
         let elem_wasm = match &elem_ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
             t => t.to_wasm(),
@@ -2579,6 +2582,33 @@ impl<'a> LoweringContext<'a> {
         body_block.stmts.insert(0, elem_let);
         body_block.stmts.push(make_increment());
 
+        // w76c（D9）：每轮迭代前校验 modCount 未变化（对应 cjc 迭代器 next() 的
+        // checkVersion）。检测到 add/remove/insert 等结构修改即抛
+        // ConcurrentModificationException，避免静默读到错值。
+        let mod_changed = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::NotEq,
+                left: Box::new(load32(l32(list_local), 12)),
+                right: Box::new(l32(mod_local)),
+            },
+            crate::ast::Type::Bool, ValType::I32,
+        );
+        let raise = self.build_raise_exc_block_ex(
+            "", "ConcurrentModificationException", true, Some(line_local),
+        );
+        let mut then_stmts = vec![CHIRStmt::Expr(raise)];
+        if self.try_body_depth == 0 {
+            then_stmts.extend(self.exc_propagate_action());
+        }
+        body_block.stmts.insert(0, CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(mod_changed),
+                then_block: CHIRBlock { stmts: then_stmts, result: None },
+                else_block: None,
+            },
+            crate::ast::Type::Unit, ValType::I32,
+        )));
+
         let while_body = body_block;
         let cond = CHIRExpr::new(
             CHIRExprKind::Binary {
@@ -2590,8 +2620,13 @@ impl<'a> LoweringContext<'a> {
         );
         let stmts = vec![
             CHIRStmt::Let { local_idx: list_local, value: self.insert_cast_if_needed(list_chir, ValType::I32) },
+            CHIRStmt::Let {
+                local_idx: line_local,
+                value: CHIRExpr::new(CHIRExprKind::Global("__exc_line".into()), crate::ast::Type::Int32, ValType::I32),
+            },
             CHIRStmt::Let { local_idx: len_local, value: load32(l32(list_local), 0) },
             CHIRStmt::Let { local_idx: data_local, value: load32(l32(list_local), 8) },
+            CHIRStmt::Let { local_idx: mod_local, value: load32(l32(list_local), 12) },
             CHIRStmt::Let { local_idx: idx_local, value: i32c(0) },
             CHIRStmt::While { cond, body: while_body },
         ];

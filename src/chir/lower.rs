@@ -2,7 +2,7 @@
 
 use crate::ast::{Function, Param, Program, Type};
 use crate::chir::{CHIRFunction, CHIRProgram, CHIRParam};
-use crate::chir::type_inference::TypeInferenceContext;
+use crate::chir::type_inference::{ty_has_type_param, TypeInferenceContext};
 use crate::chir::lower_expr::{ClassDispatchInfo, LocalFuncInfo, LoweringContext};
 use std::collections::{HashMap, HashSet};
 
@@ -327,6 +327,28 @@ pub fn lower_function(
 
 /// w74d：直接实现至少一个接口的（可实例化）结构体名（确定性排序）。
 ///
+/// w76b（D4）：接口实现的泛型实参是否仍含未代入的类型形参（泛型模板定义）。
+/// 此类实例不可实例化，跳过默认方法特化合成。
+fn iface_arg_contains_type_param(ty: &Type) -> bool {
+    match ty {
+        Type::TypeParam(_) | Type::This => true,
+        Type::Array(t) | Type::VArray(t, _) | Type::Option(t) | Type::Slice(t) => {
+            iface_arg_contains_type_param(t)
+        }
+        Type::Struct(_, args) | Type::Tuple(args) => {
+            args.iter().any(iface_arg_contains_type_param)
+        }
+        Type::Map(k, v) => {
+            iface_arg_contains_type_param(k) || iface_arg_contains_type_param(v)
+        }
+        Type::Function { params, ret } => {
+            params.iter().any(iface_arg_contains_type_param)
+                || ret.as_ref().as_ref().map_or(false, iface_arg_contains_type_param)
+        }
+        _ => false,
+    }
+}
+
 /// 解析器把结构体的 `<: I1 & I2` 记入 constraints（param = 结构体名，bounds =
 /// 接口名）；泛型结构体的单态化实例（`Wrap$Int64`）的 constraints 由单态化保留
 /// 并替换泛型实参，未保留时回退到基模板 `Wrap` 的接口约束。这些结构体实例带
@@ -394,7 +416,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         &synthesized
     };
     // 构建类型推断上下文
-    let type_ctx = TypeInferenceContext::from_program(program);
+    let mut type_ctx = TypeInferenceContext::from_program(program);
 
     // 构建函数索引表（偏移 4 跳过 WASI 导入：fd_write=0, proc_exit=1, clock_time_get=2, random_get=3）
     // 同名不同参数的函数（重载）使用 "name$arity" 修饰名，优先精确匹配
@@ -447,6 +469,140 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         })
         .collect();
     all_funcs.extend(interface_default_funcs.iter());
+
+    // w76b（D4）：泛型接口默认方法按实现类型特化。`interface I<T> { func twice(x:T):T
+    // { return f(f(x)) } }` 的默认体依赖 T 的具体类型（返回宽度、隐式 this 调用
+    // 的派发），而上面的 interface_default_funcs 只处理非泛型接口。这里对每个
+    // 「直接实现某泛型接口 I<Args>」的类/struct，合成 `Owner.method`（this 为
+    // Owner，T→Args 代入形参/返回/体）。resolve_class_method(Owner, method) 优先
+    // 命中它；接口类型引用上的调用经虚派发按候选类解析到各自的特化默认体。
+    let generic_iface_default_funcs: Vec<Function> = {
+        let mut insts: Vec<(String, Vec<Type>, String)> = Vec::new();
+        for c in &program.classes {
+            for (n, args) in &c.supertype_args {
+                if args.iter().any(iface_arg_contains_type_param) {
+                    continue;
+                }
+                if program.interfaces.iter().any(|i| {
+                    &i.name == n && !i.type_params.is_empty() && i.type_params.len() == args.len()
+                }) {
+                    insts.push((n.clone(), args.clone(), c.name.clone()));
+                }
+            }
+        }
+        for s in &program.structs {
+            for cst in &s.constraints {
+                if cst.param != s.name {
+                    continue;
+                }
+                for (bi, b) in cst.bounds.iter().enumerate() {
+                    let args = cst.bound_args.get(bi).cloned().unwrap_or_default();
+                    if args.iter().any(iface_arg_contains_type_param) {
+                        continue;
+                    }
+                    if program.interfaces.iter().any(|i| {
+                        &i.name == b && !i.type_params.is_empty() && i.type_params.len() == args.len()
+                    }) {
+                        insts.push((b.clone(), args, s.name.clone()));
+                    }
+                }
+            }
+        }
+        insts.sort_by(|a, b| {
+            (a.2.as_str(), a.0.as_str())
+                .cmp(&(b.2.as_str(), b.0.as_str()))
+                .then_with(|| {
+                    let ka: Vec<String> = a.1.iter().map(|t| crate::monomorph::mangle_name("", std::slice::from_ref(t))).collect();
+                    let kb: Vec<String> = b.1.iter().map(|t| crate::monomorph::mangle_name("", std::slice::from_ref(t))).collect();
+                    ka.cmp(&kb)
+                })
+        });
+        insts.dedup();
+        let mut synthesized: Vec<Function> = Vec::new();
+        for (iname, args, owner) in insts {
+            let it = match program
+                .interfaces
+                .iter()
+                .find(|i| i.name == iname && i.type_params.len() == args.len())
+            {
+                Some(i) => i,
+                None => continue,
+            };
+            let subst: HashMap<String, Type> = it
+                .type_params
+                .iter()
+                .cloned()
+                .zip(args.iter().cloned())
+                .collect();
+            for m in &it.methods {
+                if m.is_static || m.default_body.is_none() || !m.type_params.is_empty() {
+                    continue;
+                }
+                let fname = format!("{}.{}", owner, m.name);
+                // 实现方显式覆写默认方法时以覆写为准。
+                let overridden = program.functions.iter().any(|f| f.name == fname)
+                    || program.classes.iter().any(|c| {
+                        c.name == owner && c.methods.iter().any(|mm| mm.func.name == fname)
+                    });
+                if overridden {
+                    continue;
+                }
+                let (params, return_type, body) = crate::monomorph::specialize_interface_method(
+                    &m.params,
+                    &m.return_type,
+                    m.default_body.as_ref().unwrap(),
+                    &subst,
+                );
+                let mut fparams = Vec::with_capacity(params.len() + 1);
+                fparams.push(Param {
+                    name: "this".to_string(),
+                    ty: Type::Struct(owner.clone(), vec![]),
+                    default: None,
+                    variadic: false,
+                    is_named: false,
+                    is_inout: false,
+                });
+                fparams.extend(params);
+                synthesized.push(Function {
+                    is_unsafe: false,
+                    is_mut: false,
+                    is_c_func: false,
+                    is_const: m.is_const,
+                    visibility: crate::ast::Visibility::Public,
+                    name: fname,
+                    type_params: vec![],
+                    constraints: vec![],
+                    params: fparams,
+                    return_type,
+                    throws: None,
+                    body,
+                    extern_import: None,
+                });
+            }
+        }
+        synthesized
+    };
+    // 默认方法特化函数的签名/返回类型入推断表，使显式调用（`i.twice(5)`）与
+    // 隐式 this 调用（`thrice` 体内 `twice(x)`）都按代入后的返回类型推断。
+    for f in &generic_iface_default_funcs {
+        let sig = crate::chir::type_inference::FunctionSignature {
+            name: f.name.clone(),
+            params: f.params.iter().map(|p| p.ty.clone()).collect(),
+            return_ty: f.return_type.clone().unwrap_or(Type::Unit),
+        };
+        type_ctx
+            .functions
+            .insert(format!("{}${}", f.name, f.params.len()), sig.clone());
+        type_ctx.functions.entry(f.name.clone()).or_insert(sig);
+        if let Some((owner, short)) = f.name.rsplit_once('.') {
+            type_ctx
+                .class_method_returns
+                .entry(owner.to_string())
+                .or_default()
+                .insert(short.to_string(), f.return_type.clone().unwrap_or(Type::Unit));
+        }
+    }
+    all_funcs.extend(generic_iface_default_funcs.iter());
 
     // 为每个类的每个构造函数生成 __ClassName_init 函数（重载共存，按 arity
     // 修饰名区分）。w56a：字段初始化器（`var x: Int64 = 7`）必须在构造时先于
@@ -2171,11 +2327,48 @@ fn collect_call_args_with_ctor_hint(
     };
     // w73b（项 4）：被调函数（含单态化后名字）的形参类型，用于给 λ 实参注入
     // 未标注的参数/返回类型（如 `mape<String,Int64>("abcd", { s => s.size })`）。
-    let expected_params: Option<Vec<Type>> = ctx
+    let mut expected_params: Option<Vec<Type>> = ctx
         .functions
         .get(format!("{}${}", name, args.len()).as_str())
         .or_else(|| ctx.functions.get(name))
         .map(|sig| sig.params.clone());
+    // w76b（D2）：构造调用（struct/class）没有 `__X_init` 函数签名（struct 无
+    // init 函数、class init 在 lowering 期合成），`functions` 表查不到期望形参，
+    // λ 形参退回默认 Int64 —— `Holder<String>({ s => s + s }, "")` 的 λ 合成为
+    // (i64)->i64，与字段 `(T)->T` 特化后的 call_indirect (i32)->i32 失配 trap。
+    // 回退到构造实参类型表：优先 init 形参候选（arity 精确），再按非 static
+    // 字段声明序（位置实参与字段一一对应）。
+    if expected_params.is_none() {
+        let base = ctx.canon_name(name);
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(tas) = type_args {
+            if !tas.is_empty() {
+                keys.push(crate::monomorph::mangle_name(&base, tas));
+            }
+        }
+        keys.push(base.clone());
+        if base.as_str() != name {
+            keys.push(name.to_string());
+        }
+        'params: for k in &keys {
+            if let Some(cands) = ctx.ctor_param_types.get(k) {
+                if let Some(c) = cands.iter().find(|c| c.len() == args.len()) {
+                    expected_params = Some(c.clone());
+                    break 'params;
+                }
+            }
+        }
+        if expected_params.is_none() {
+            for k in &keys {
+                if let Some(fts) = ctx.ctor_field_types.get(k) {
+                    if !fts.is_empty() {
+                        expected_params = Some(fts.clone());
+                        break;
+                    }
+                }
+            }
+        }
+    }
     for (i, a) in args.iter().enumerate() {
         if i == 1 {
             if let (Some(elem_ty), Expr::Lambda { params, return_type, body, .. }) =
@@ -2261,7 +2454,15 @@ fn resolve_method_param_ast_tys(
             .get(format!("{}${}", m, arity).as_str())
             .or_else(|| ctx.functions.get(m.as_str()))
         {
-            return Some(sig.params.clone());
+            // w76a（D1）：命中的若是**未代入方法级类型实参的模板**（形参/返回含
+            // TypeParam，如 `Wrap$Int64.map$2` 的 `(T)->U`），不能用来给 λ 注入
+            // 形参类型（会得到 TypeParam → 生成 i64/i32 失配的 λ）。跳过，
+            // 交由下方「隐式方法级泛型实例」按 λ 体类型选出具体实例。
+            if !sig.params.iter().any(ty_has_type_param)
+                && !ty_has_type_param(&sig.return_ty)
+            {
+                return Some(sig.params.clone());
+            }
         }
     }
     // 隐式方法级泛型实例：按类名后缀（单态化类型实参）与 λ 体返回类型筛选。
