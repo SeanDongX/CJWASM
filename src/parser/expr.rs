@@ -949,6 +949,7 @@ impl Parser {
                             args,
                             named_args,
                             type_args: None,
+                            optional: true,
                         };
                     } else if self.check(&Token::Lt) {
                         // obj?.method<T> — 可选链方法带显式类型实参
@@ -963,6 +964,7 @@ impl Parser {
                                 args,
                                 named_args,
                                 type_args,
+                                optional: true,
                             };
                         } else {
                             expr = Expr::OptionalChain {
@@ -1027,6 +1029,7 @@ impl Parser {
                             args,
                             named_args,
                             type_args: None,
+                            optional: false,
                         };
                     } else if self.check(&Token::Lt) && self.looks_like_generic_method_call() {
                         // 泛型方法调用 obj.method<T>(args)
@@ -1050,6 +1053,7 @@ impl Parser {
                                 args,
                                 named_args,
                                 type_args: Some(types),
+                                optional: false,
                             };
                         } else if self.check(&Token::LBrace) {
                             // obj.method<T> { ... } — 泛型方法调用 + 尾随闭包，
@@ -1069,6 +1073,7 @@ impl Parser {
                                 args: vec![closure],
                                 named_args: vec![],
                                 type_args: Some(types),
+                                optional: false,
                             };
                         } else {
                             // 泛型方法引用：obj.method<T>（无调用括号）
@@ -1079,6 +1084,7 @@ impl Parser {
                                 args: vec![],
                                 named_args: vec![],
                                 type_args: Some(types),
+                                optional: false,
                             };
                         }
                     } else {
@@ -1319,6 +1325,7 @@ impl Parser {
                             args,
                             named_args: _,
                             type_args,
+                            optional,
                         } => {
                             let mut all_args = args;
                             all_args.push(closure);
@@ -1328,6 +1335,7 @@ impl Parser {
                                 args: all_args,
                                 named_args: vec![],
                                 type_args,
+                                optional,
                             }
                         }
                         Expr::Field {
@@ -1339,6 +1347,7 @@ impl Parser {
                             args: vec![closure],
                             named_args: vec![],
                             type_args: None,
+                            optional: false,
                         },
                         Expr::OptionalChain { object, field, .. } => Expr::MethodCall {
                             object,
@@ -1346,6 +1355,7 @@ impl Parser {
                             args: vec![closure],
                             named_args: vec![],
                             type_args: None,
+                            optional: true,
                         },
                         Expr::Var(func_name) => Expr::Call {
                             name: func_name,
@@ -3535,6 +3545,7 @@ impl Parser {
                             args,
                             named_args,
                             type_args: None,
+                            optional: false,
                         };
                     } else {
                         expr = Expr::Field {
@@ -3582,6 +3593,7 @@ impl Parser {
                             args,
                             named_args,
                             type_args: None,
+                            optional: true,
                         };
                     } else {
                         expr = Expr::OptionalChain {

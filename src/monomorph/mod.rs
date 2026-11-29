@@ -290,6 +290,7 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             args,
             named_args,
             type_args,
+            optional,
         } => {
             // w72c：先代入类型参数，再按方法级实例化改名 `map<Int64>` → `map$Int64`
             // 并清空 type_args（下游 lowering 以方法名解析特化函数）。
@@ -318,6 +319,7 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                     .map(|(n, e)| (n, substitute_expr(e, subst, rewrites)))
                     .collect(),
                 type_args,
+                optional,
             }
         }
         SuperCall {
@@ -2637,7 +2639,7 @@ fn deep_expr_ast_ty(
                 _ => Option::None,
             }
         }
-        E::MethodCall { object, method, args, type_args, named_args } => {
+        E::MethodCall { object, method, args, type_args, named_args, .. } => {
             if !named_args.is_empty() {
                 return Option::None;
             }
@@ -5395,6 +5397,7 @@ is_c: false,
                         args: vec![],
                         named_args: vec![],
                         type_args: None,
+                        optional: false,
                     })),
                 ],
                 extern_import: None,
@@ -6003,6 +6006,7 @@ is_c: false,
                             }],
                             named_args: vec![],
                             type_args: Some(vec![Type::Int64]),
+                            optional: false,
                         },
                     },
                     Stmt::Return(Some(Expr::Integer(0))),
@@ -6195,10 +6199,12 @@ is_c: false,
                                     }],
                                     named_args: vec![],
                                     type_args: None,
+                                    optional: false,
                                 }),
                             }],
                             named_args: vec![],
                             type_args: None,
+                            optional: false,
                         },
                     },
                     Stmt::Return(Some(Expr::Integer(0))),

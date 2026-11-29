@@ -667,6 +667,9 @@ pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
     check_extend_any_interface(program, &mut errors);
     // 6.2.3(1)：接口只能继承接口。
     check_interface_parent_kinds(program, &index, &mut errors);
+    // w90b（D2）：泛型接口继承/类实现/扩展实现处，类型实参个数须与接口形参个数一致
+    // （cjc：type argument's number does not match type parameter's number）。
+    check_supertype_type_arg_counts(program, &index, &mut errors);
     for iface in &program.interfaces {
         check_interface(iface, &index, &mut errors);
     }
@@ -10076,6 +10079,70 @@ fn check_interface_parent_kinds(
                         iface.name, base
                     ),
                 });
+            }
+        }
+    }
+}
+
+/// w90b（D2）：校验泛型接口被继承/实现时提供的类型实参个数与接口形参个数一致。
+///
+/// 覆盖三处：接口继承（`interface H<T,U> <: G<T,U>`，G 只有 1 个形参）、类实现的
+/// 接口（`supertype_args`）、扩展实现的接口（`ExtendDef::interface_args`）。仅在
+/// 父/被实现接口可在本地解析且确为泛型（形参个数 > 0）时判定；外部/prelude 接口
+/// 与无法解析者保守放行。合法的「泛型类向泛型接口传递形参」（`class C<T> <: I<T>`）
+/// 个数一致，不受影响。
+fn check_supertype_type_arg_counts(
+    program: &Program,
+    index: &ProgramIndex<'_>,
+    errors: &mut Vec<SemanticError>,
+) {
+    let mut report = |ctx: &str, sup: &str, given: usize, want: usize| {
+        errors.push(SemanticError {
+            message: format!(
+                "{} '{}' 时类型实参个数 ({}) 与形参个数 ({}) 不匹配（type argument's number does not match type parameter's number）",
+                ctx, sup, given, want
+            ),
+        });
+    };
+    for iface in &program.interfaces {
+        for ty in &iface.parent_types {
+            if let Type::Struct(pname, args) = ty {
+                if let Some(parent) = index.interfaces.get(pname.as_str()) {
+                    let want = parent.type_params.len();
+                    if want > 0 && args.len() != want {
+                        report(
+                            &format!("接口 '{}' 继承", iface.name),
+                            pname,
+                            args.len(),
+                            want,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for c in &program.classes {
+        for (sup, args) in &c.supertype_args {
+            if let Some(parent) = index.interfaces.get(sup.as_str()) {
+                let want = parent.type_params.len();
+                if want > 0 && args.len() != want {
+                    report(&format!("类 '{}' 实现接口", c.name), sup, args.len(), want);
+                }
+            }
+        }
+    }
+    for ext in &program.extends {
+        if let Some(iname) = &ext.interface {
+            if let Some(parent) = index.interfaces.get(iname.as_str()) {
+                let want = parent.type_params.len();
+                if want > 0 && ext.interface_args.len() != want {
+                    report(
+                        &format!("扩展 '{}' 实现接口", ext.target_type),
+                        iname,
+                        ext.interface_args.len(),
+                        want,
+                    );
+                }
             }
         }
     }

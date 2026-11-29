@@ -614,7 +614,7 @@ fn collect_arraylist_expr(e: &crate::ast::Expr, out: &mut Vec<Type>, seen: &mut 
                 collect_arraylist_expr(a, out, seen);
             }
         }
-        Expr::MethodCall { object, method, args, named_args, type_args } => {
+        Expr::MethodCall { object, method, args, named_args, type_args, .. } => {
             collect_arraylist_targs(type_args, out, seen);
             collect_arraylist_expr(object, out, seen);
             // 任务包 #4 阶段 3：`list.map(λ)` 的结果 `ArrayList<U>` 由 lowering 推断，
@@ -894,7 +894,7 @@ const UNSUPPORTED_STRING_METHODS: &[&str] = &[
 fn expr_has_unsupported_string_op(expr: &crate::ast::Expr) -> bool {
     use crate::ast::Expr;
     match expr {
-        Expr::MethodCall { object, method, args, named_args, type_args } => {
+        Expr::MethodCall { object, method, args, named_args, type_args, .. } => {
             if UNSUPPORTED_STRING_METHODS.contains(&method.as_str()) {
                 return true;
             }

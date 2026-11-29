@@ -268,6 +268,12 @@ pub struct LoweringContext<'a> {
     /// 运算符（数组下标等）求值前刷新运行期 `__exc_line`，抵消表达式中间调用的
     /// 函数对 `__exc_line` 的覆盖（内层函数返回后其行号残留）。
     pub current_stmt_line: usize,
+
+    /// w90b（D4）：调用点求值默认参数表达式期间，注入前序形参的静态类型覆盖。
+    /// `type_ctx` 属于当前（调用方）函数，不含被调函数的形参名；该表仅在对
+    /// 默认值表达式求值时非空，供 `infer_expr` 叠加到临时克隆的推断上下文，
+    /// 使默认值表达式中引用的前序形参按真实形参类型推断。
+    pub default_param_ty_overlay: HashMap<String, crate::ast::Type>,
 }
 
 /// w59b：一层 try-finally 的延迟返回上下文。
@@ -321,6 +327,48 @@ pub struct LocalFuncInfo {
     pub self_name: Option<String>,
 }
 
+/// w90b（x05）：把类型中的扩展接口/类类型形参占位（`Struct("T", [])` 或
+/// `TypeParam("T")`，名字出现在 `subst` 中）替换为具体类型；其余结构保持。
+fn subst_extend_placeholders(
+    ty: &crate::ast::Type,
+    subst: &HashMap<String, crate::ast::Type>,
+) -> crate::ast::Type {
+    use crate::ast::Type;
+    match ty {
+        Type::TypeParam(n) => subst.get(n).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Struct(n, args) if args.is_empty() => {
+            subst.get(n).cloned().unwrap_or_else(|| ty.clone())
+        }
+        Type::Struct(n, args) => Type::Struct(
+            n.clone(),
+            args.iter()
+                .map(|a| subst_extend_placeholders(a, subst))
+                .collect(),
+        ),
+        Type::Array(i) => Type::Array(Box::new(subst_extend_placeholders(i, subst))),
+        Type::Option(i) => Type::Option(Box::new(subst_extend_placeholders(i, subst))),
+        Type::Slice(i) => Type::Slice(Box::new(subst_extend_placeholders(i, subst))),
+        Type::Tuple(ts) => Type::Tuple(
+            ts.iter().map(|t| subst_extend_placeholders(t, subst)).collect(),
+        ),
+        Type::Map(k, v) => Type::Map(
+            Box::new(subst_extend_placeholders(k, subst)),
+            Box::new(subst_extend_placeholders(v, subst)),
+        ),
+        Type::Result(k, v) => Type::Result(
+            Box::new(subst_extend_placeholders(k, subst)),
+            Box::new(subst_extend_placeholders(v, subst)),
+        ),
+        Type::Function { params, ret } => Type::Function {
+            params: params.iter().map(|p| subst_extend_placeholders(p, subst)).collect(),
+            ret: Box::new(
+                ret.as_ref().as_ref().map(|r| subst_extend_placeholders(r, subst)),
+            ),
+        },
+        _ => ty.clone(),
+    }
+}
+
 impl<'a> LoweringContext<'a> {
     /// 创建新的降低上下文
     pub fn new(
@@ -369,6 +417,7 @@ impl<'a> LoweringContext<'a> {
             loop_ctx: Vec::new(),
             pending_body_lines: None,
             current_stmt_line: 0,
+            default_param_ty_overlay: HashMap::new(),
         }
     }
 
@@ -1098,6 +1147,127 @@ impl<'a> LoweringContext<'a> {
             return self.lower_expr(&lam);
         }
         self.lower_expr(expr)
+    }
+
+    /// w90b（D4）：在调用点求值默认参数表达式，并按 cjc 语义把「已绑定前序
+    /// 形参」暴露给默认值表达式（如 `func f(a: Int64, b!: Int64 = a + 1)`，
+    /// 位置调用 `f(10)` 时 `b` 的默认值 `a + 1` 须读到实参 `a=10`，而非对
+    /// 调用方不存在的符号求值得到垃圾值）。
+    ///
+    /// 仅当默认值表达式确实引用某个前序形参名时才为该实参暂存临时局部（避免
+    /// 影响不引用形参的常规默认参数调用）：把 `args_chir[j]` 改写为
+    /// `{ let tmp = <arg_j>; tmp }`（仍在位置 j 处求值一次），并将 `tmp` 登记到
+    /// `local_map` + `local_ast_types` + 类型推断覆盖表，供默认值表达式读取。
+    /// 返回默认值 CHIR，并恢复所有临时登记。
+    fn lower_default_param_expr(
+        &mut self,
+        default_expr: &crate::ast::Expr,
+        param_defs: &[crate::ast::Param],
+        args_chir: &mut [CHIRExpr],
+    ) -> Result<CHIRExpr, String> {
+        let mut used: Vec<String> = Vec::new();
+        crate::chir::lower::collect_used_vars_expr(default_expr, &mut used);
+        // 现场：名字 → (旧 local_map 槽, 旧 local_ast_types 类型)
+        let mut saved: Vec<(String, Option<u32>, Option<crate::ast::Type>)> = Vec::new();
+        let mut overlay: HashMap<String, crate::ast::Type> = HashMap::new();
+        let limit = args_chir.len().min(param_defs.len());
+        for j in 0..limit {
+            let p = &param_defs[j];
+            if !used.iter().any(|u| u == &p.name) {
+                continue;
+            }
+            let wasm_ty = args_chir[j].wasm_ty;
+            let ty = args_chir[j].ty.clone();
+            let tmp = self.alloc_local_typed(format!("__defarg_{}", p.name), wasm_ty);
+            let val = std::mem::replace(
+                &mut args_chir[j],
+                CHIRExpr::new(CHIRExprKind::Local(tmp), ty.clone(), wasm_ty),
+            );
+            // 在实参 j 的原位置求值一次并暂存到 tmp。
+            args_chir[j] = CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: val }],
+                    result: Some(Box::new(CHIRExpr::new(
+                        CHIRExprKind::Local(tmp),
+                        ty.clone(),
+                        wasm_ty,
+                    ))),
+                }),
+                ty,
+                wasm_ty,
+            );
+            let prev_slot = self.local_map.insert(p.name.clone(), tmp);
+            let prev_ty = self.local_ast_types.insert(p.name.clone(), p.ty.clone());
+            saved.push((p.name.clone(), prev_slot, prev_ty));
+            overlay.insert(p.name.clone(), p.ty.clone());
+        }
+        // 注入类型覆盖，求值默认值表达式，再恢复现场。
+        let prev_overlay = std::mem::replace(&mut self.default_param_ty_overlay, overlay);
+        let result = self.lower_expr(default_expr);
+        self.default_param_ty_overlay = prev_overlay;
+        for (name, prev_slot, prev_ty) in saved {
+            match prev_slot {
+                Some(s) => {
+                    self.local_map.insert(name.clone(), s);
+                }
+                None => {
+                    self.local_map.remove(&name);
+                }
+            }
+            match prev_ty {
+                Some(t) => {
+                    self.local_ast_types.insert(name.clone(), t);
+                }
+                None => {
+                    self.local_ast_types.remove(&name);
+                }
+            }
+        }
+        result
+    }
+
+    /// w90b（x05）：泛型扩展方法（如 `extend<T> ArrayList<T> { func secondOr(): T }`）
+    /// 在未单态化的模板上解析时，其返回类型仍是未代入的类型形参（parser 记为
+    /// `Struct("T", [])` 占位），被当作 i32/i64 打印（`println(s.secondOr(default:
+    /// "none"))` 打出指针数值）。调用点已知接收者静态类型 `Struct(base, [实参...])`；
+    /// 依据 `type_ctx.extend_type_args[base]`（扩展声明的接收者类型实参，含占位名）
+    /// 与接收者实参逐位对应建立替换，代入返回类型中的占位/类型形参。
+    fn substitute_generic_extend_ret(
+        &self,
+        obj_ty: &crate::ast::Type,
+        _method_key: &str,
+        ret: crate::ast::Type,
+    ) -> crate::ast::Type {
+        let oargs: &[crate::ast::Type] = match obj_ty {
+            crate::ast::Type::Struct(_, a) if !a.is_empty() => a.as_slice(),
+            _ => return ret,
+        };
+        let base = match obj_ty {
+            crate::ast::Type::Struct(n, _) => n.as_str(),
+            _ => return ret,
+        };
+        let Some(decl_args) = self.type_ctx.extend_type_args.get(base) else {
+            return ret;
+        };
+        if decl_args.len() != oargs.len() {
+            return ret;
+        }
+        let mut subst: HashMap<String, crate::ast::Type> = HashMap::new();
+        for (d, o) in decl_args.iter().zip(oargs.iter()) {
+            match d {
+                crate::ast::Type::Struct(n, a) if a.is_empty() => {
+                    subst.insert(n.clone(), o.clone());
+                }
+                crate::ast::Type::TypeParam(n) => {
+                    subst.insert(n.clone(), o.clone());
+                }
+                _ => {}
+            }
+        }
+        if subst.is_empty() {
+            return ret;
+        }
+        subst_extend_placeholders(&ret, &subst)
     }
 
     /// w70b（项 1）：把 `zip(b)` 的部分应用降低为闭包对象。
@@ -3288,7 +3458,18 @@ impl<'a> LoweringContext<'a> {
             _ => {}
         }
         // 先推断类型
-        let mut ty = self.type_ctx.infer_expr(expr)?;
+        // w90b（D4）：默认值表达式求值期间，把前序形参类型叠加到临时克隆的推断
+        // 上下文（调用方 type_ctx 不含被调形参名），使 `b = a + 1` 中 `a` 按真实
+        // 形参类型推断而非保守 Int32（否则 Int64 运算被截断为 i32）。
+        let mut ty = if self.default_param_ty_overlay.is_empty() {
+            self.type_ctx.infer_expr(expr)?
+        } else {
+            let mut overlay_ctx = self.type_ctx.clone();
+            for (n, t) in &self.default_param_ty_overlay {
+                overlay_ctx.locals.insert(n.clone(), t.clone());
+            }
+            overlay_ctx.infer_expr(expr)?
+        };
         // 局部变量的静态类型：w57b 起以 lowering 阶段记录的「当前绑定类型」
         // (local_ast_types) 为准，但仅当它与该变量实际分配的 wasm 槽类型一致时
         // 采用。这样同一函数内多个 for 循环复用同名循环变量、元素类型不同
@@ -3713,6 +3894,7 @@ impl<'a> LoweringContext<'a> {
                     args: vec![left.as_ref().clone()],
                     named_args: vec![],
                     type_args: None,
+                    optional: false,
                 };
                 let contains_chir = self.lower_expr(&contains_call)?;
                 return Ok(CHIRExpr::new(
@@ -5291,8 +5473,8 @@ impl<'a> LoweringContext<'a> {
                             let arg_chir = if let Some(val_expr) = named_val {
                                 self.lower_expr_expected(val_expr, Some(&param_def.ty))?
                             } else if let Some(default_expr) = &param_def.default {
-                                // 使用参数的默认值
-                                self.lower_expr(default_expr)?
+                                // 使用参数的默认值（w90b D4：前序形参绑定到实参值）
+                                self.lower_default_param_expr(default_expr, param_defs, &mut args_chir)?
                             } else {
                                 // 无默认值：生成对应类型零值
                                 let wt = param_def.ty.to_wasm();
@@ -5335,7 +5517,8 @@ impl<'a> LoweringContext<'a> {
                                 let arg_chir = if let Some(val_expr) = named_val {
                                     self.lower_expr(val_expr)?
                                 } else if let Some(default_expr) = &param_def.default {
-                                    self.lower_expr(default_expr)?
+                                    // w90b D4：前序形参绑定到已求值实参
+                                    self.lower_default_param_expr(default_expr, param_defs, &mut args_chir)?
                                 } else {
                                     let wt = param_def.ty.to_wasm();
                                     let sub_ty = match wt {
@@ -5454,6 +5637,18 @@ impl<'a> LoweringContext<'a> {
                                             crate::ast::Type::Int32,
                                             ValType::I32,
                                         )),
+                                    },
+                                    crate::ast::Type::Bool,
+                                    ValType::I32,
+                                )
+                            } else if let Some(eq) = self.try_lower_value_eq(&expected, &actual) {
+                                // w90a（g10/g14）：Array/Tuple/Option/Range 按值比较
+                                //（此前一律 i64 强转比较堆指针 → 等价容器恒判为不等 →
+                                // checked 下误 trap 于首条容器断言）。
+                                CHIRExpr::new(
+                                    CHIRExprKind::Unary {
+                                        op: crate::ast::UnaryOp::Not,
+                                        expr: Box::new(eq),
                                     },
                                     crate::ast::Type::Bool,
                                     ValType::I32,
@@ -5858,6 +6053,19 @@ impl<'a> LoweringContext<'a> {
                                 })
                                 .unwrap_or_else(|| (ty.clone(), wasm_ty)),
                         };
+                        // w90b（x05）：泛型扩展方法模板返回类型中残留的类型形参按
+                        // 接收者实参代入（`ArrayList<String>` 上的 `T` → String），
+                        // 使调用点静态类型正确（否则 println 按整数打印指针）。
+                        let (ret_ty, ret_wasm) = {
+                            let rt = self.substitute_generic_extend_ret(
+                                &obj_ty, &mangled_method, ret_ty,
+                            );
+                            let wt = match &rt {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                t => t.to_wasm(),
+                            };
+                            (rt, wt)
+                        };
                         // w62b/w71a：receiver 静态类型带具体类型实参（如 `Base<Int64>`）
                         // 时，search_starts 已把直接调用精确解析到 `Base$Int64.get`。
                         // 但若该泛型类有（特化）子类覆写此方法，仍需按运行期 type id
@@ -5872,6 +6080,28 @@ impl<'a> LoweringContext<'a> {
                             if let Some(disp) = self.build_virtual_dispatch(
                                 &dispatch_cls, method, call_args.clone(), ret_ty.clone(), ret_wasm,
                             ) {
+                                // w90b（x05）：模板方法虚派发按未代入的占位返回类型
+                                // （如 i64）构造；调用点已按接收者实参代入具体返回类型
+                                // （String/i32）时，转换派发结果为目标类型。
+                                let mut disp = disp;
+                                if self.is_placeholder_ret_ty(&disp.ty)
+                                    && !self.is_placeholder_ret_ty(&ret_ty)
+                                {
+                                    if disp.wasm_ty != ret_wasm {
+                                        let from_ty = disp.wasm_ty;
+                                        disp = CHIRExpr::new(
+                                            CHIRExprKind::Cast {
+                                                expr: Box::new(disp),
+                                                from_ty,
+                                                to_ty: ret_wasm,
+                                            },
+                                            ret_ty.clone(),
+                                            ret_wasm,
+                                        );
+                                    } else {
+                                        disp.ty = ret_ty.clone();
+                                    }
+                                }
                                 return Ok(disp);
                             }
                         }
@@ -7872,7 +8102,8 @@ impl<'a> LoweringContext<'a> {
                             pos += 1;
                             self.lower_expr_expected(a, Some(&p.ty))?
                         } else if let Some(def) = &p.default {
-                            self.lower_expr(def)?
+                            // w90b D4：构造参数默认值同样按已绑定前序形参求值
+                            self.lower_default_param_expr(def, params, &mut out)?
                         } else {
                             let sub_ty = match target_wasm {
                                 ValType::I64 => crate::ast::Type::Int64,
@@ -20033,6 +20264,15 @@ impl<'a> LoweringContext<'a> {
             (a @ Type::Array(_), Type::Array(_)) => a.clone(),
             (a @ Type::Tuple(_), Type::Tuple(_)) => a.clone(),
             (a @ Type::Option(_), Type::Option(_)) => a.clone(),
+            // w90a（g10/g14）：Range 按四字段（start/end/step/inclusive）值比较。
+            // 此前 Range 落到通用指针比较（`1..100:2` 与等价 Range 值地址不同 →
+            // 恒不等），使 `Assert.equals(rangeA, rangeB)` 在 checked 下误 trap。
+            (Type::Range, Type::Range) => Type::Range,
+            (Type::Range, Type::Struct(n, _)) if n == "Range" => Type::Range,
+            (Type::Struct(n, _), Type::Range) if n == "Range" => Type::Range,
+            (a @ Type::Struct(n, _), Type::Struct(m, _)) if n == "Range" && m == "Range" => {
+                a.clone()
+            }
             (a @ Type::Struct(n, _), _) if n == "Option" => {
                 if Self::option_payload_type(&right.ty).is_some() {
                     a.clone()
@@ -20052,6 +20292,7 @@ impl<'a> LoweringContext<'a> {
         match ty {
             Type::Array(elem) => self.lower_array_eq(a, b, elem),
             Type::Tuple(types) => self.lower_tuple_eq(a, b, types),
+            Type::Range => self.lower_range_eq(a, b),
             Type::Option(_) => {
                 let inner = Self::option_payload_type(ty)?;
                 self.lower_option_eq(a, b, &inner)
@@ -20060,6 +20301,7 @@ impl<'a> LoweringContext<'a> {
                 let inner = Self::option_payload_type(ty)?;
                 self.lower_option_eq(a, b, &inner)
             }
+            Type::Struct(n, _) if n == "Range" => self.lower_range_eq(a, b),
             Type::String => {
                 let idx = self.func_indices.get("__checked_str_eq").copied()?;
                 Some(CHIRExpr::new(
@@ -20100,6 +20342,44 @@ impl<'a> LoweringContext<'a> {
                 ))
             }
         }
+    }
+
+    /// w90a（g10/g14）：Range 值相等（start/end/step/inclusive 四个 i64 字段
+    /// 逐项相等）。Range 值为指向 [start@0][end@8][step@16][inclusive@24] 的
+    /// 指针；此前 ==/!= 落到指针比较，等价 Range 因地址不同恒不等。
+    fn lower_range_eq(&mut self, a: CHIRExpr, b: CHIRExpr) -> Option<CHIRExpr> {
+        use crate::ast::Type;
+        let pa = self.insert_cast_if_needed(a, ValType::I32);
+        let pb = self.insert_cast_if_needed(b, ValType::I32);
+        let field = |ptr: &CHIRExpr, off: u32| -> CHIRExpr {
+            CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(ptr.clone()), offset: off, align: 3 },
+                Type::Int64, ValType::I64,
+            )
+        };
+        let mut acc: Option<CHIRExpr> = None;
+        for off in [0u32, 8, 16, 24] {
+            let eq = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(field(&pa, off)),
+                    right: Box::new(field(&pb, off)),
+                },
+                Type::Bool, ValType::I32,
+            );
+            acc = Some(match acc {
+                None => eq,
+                Some(prev) => CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::LogicalAnd,
+                        left: Box::new(prev),
+                        right: Box::new(eq),
+                    },
+                    Type::Bool, ValType::I32,
+                ),
+            });
+        }
+        acc
     }
 
     /// w60b：Array 逐元素相等（长度不同即不等，NaN 元素按 IEEE 不等）。
@@ -23981,6 +24261,26 @@ impl<'a> LoweringContext<'a> {
     /// 实现），以对象头部 type id 为条件生成 if-链，对每个具体类调用其最近覆写
     /// 的实现；否则退化为单一静态调用。`call_args[0]` 为接收者。返回 None 表示
     /// 无法解析（交回调用者的回退路径）。
+    /// w90b（x05）：返回类型是否为未代入的扩展/泛型类型形参占位——
+    /// `TypeParam` 或裸 `Struct(name, [])` 且 name 属于某泛型扩展的接收者类型实参
+    /// 占位名（`extend<T> ArrayList<T>` → T）。
+    fn is_placeholder_ret_ty(&self, t: &crate::ast::Type) -> bool {
+        match t {
+            crate::ast::Type::TypeParam(_) => true,
+            crate::ast::Type::Struct(n, a) if a.is_empty() => self
+                .type_ctx
+                .extend_type_args
+                .values()
+                .flatten()
+                .any(|d| match d {
+                    crate::ast::Type::Struct(dn, da) if da.is_empty() => dn == n,
+                    crate::ast::Type::TypeParam(dn) => dn == n,
+                    _ => false,
+                }),
+            _ => false,
+        }
+    }
+
     fn build_virtual_dispatch(
         &mut self,
         static_cls: &str,
@@ -27353,6 +27653,27 @@ mod tests {
     }
 
     #[test]
+    fn test_w90b_subst_extend_placeholders() {
+        // w90b（x05）：扩展类型形参占位（Struct("T", [])）按替换表代入具体类型。
+        let mut subst = HashMap::new();
+        subst.insert("T".to_string(), Type::String);
+        assert_eq!(
+            subst_extend_placeholders(&Type::Struct("T".to_string(), vec![]), &subst),
+            Type::String
+        );
+        assert_eq!(
+            subst_extend_placeholders(
+                &Type::Struct(
+                    "Box".to_string(),
+                    vec![Type::Struct("T".to_string(), vec![])],
+                ),
+                &subst,
+            ),
+            Type::Struct("Box".to_string(), vec![Type::String])
+        );
+    }
+
+    #[test]
     fn test_lower_integer() {
         let type_ctx = TypeInferenceContext::new();
         let func_indices = HashMap::new();
@@ -27830,6 +28151,7 @@ mod tests {
             args: vec![Expr::String("world".into())],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         let chir = ctx.lower_expr(&one_arg).unwrap();
         assert_eq!(chir.ty, Type::Option(Box::new(Type::Int64)));
@@ -27850,6 +28172,7 @@ mod tests {
             args: vec![Expr::String("o".into()), Expr::Integer(5)],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         let chir = ctx.lower_expr(&two_arg).unwrap();
         assert_eq!(chir.ty, Type::Option(Box::new(Type::Int64)));
@@ -27877,6 +28200,7 @@ mod tests {
             args: vec![Expr::Integer(20)],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         assert_eq!(chir.ty, Type::Option(Box::new(Type::Int64)));
@@ -27909,6 +28233,7 @@ mod tests {
             args: vec![Expr::Integer(1)],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         assert_eq!(chir.ty, Type::Bool);
@@ -27942,6 +28267,7 @@ mod tests {
             args: vec![Expr::Integer(1), Expr::Integer(2)],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         assert_eq!(chir.ty, Type::Array(Box::new(Type::Int64)));
@@ -27969,6 +28295,7 @@ mod tests {
             args: vec![],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         let chir = ctx.lower_expr(&some_call("isSome")).unwrap();
         assert_eq!(chir.ty, Type::Bool);
@@ -28068,6 +28395,7 @@ mod tests {
             args: vec![Expr::Integer(7)],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         assert!(matches!(
@@ -28146,6 +28474,7 @@ mod tests {
             args: vec![lambda],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         let CHIRExprKind::Block(block) = chir.kind else {
@@ -28178,6 +28507,7 @@ mod tests {
             args: vec![Expr::Integer(1)],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         assert!(matches!(chir.ty, crate::ast::Type::Struct(ref n, _) if n == "Ordering"),
@@ -28492,6 +28822,7 @@ mod tests {
             object: Box::new(Expr::Var("obj".into())),
             method: "doSomething".into(),
             args: vec![], type_args: None, named_args: vec![],
+            optional: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         // MethodCall without known func_idx falls back
@@ -28618,6 +28949,7 @@ mod tests {
             args: vec![],
             type_args: None,
             named_args: vec![],
+            optional: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         assert!(matches!(chir.kind, CHIRExprKind::Call { func_idx: 10, .. }));
@@ -29042,6 +29374,7 @@ mod tests {
             args: vec![],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         let chir = ctx.lower_expr(&is_some).unwrap();
         assert!(matches!(chir.ty, Type::Bool));
@@ -29054,6 +29387,7 @@ mod tests {
             args: vec![],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         let chir = ctx.lower_expr(&is_none).unwrap();
         assert!(matches!(chir.ty, Type::Bool));
@@ -29083,6 +29417,7 @@ mod tests {
             args: vec![lambda],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         let chir = ctx.lower_expr(&map).unwrap();
         // map 返回 Option<Int64>（λ 返回类型为 Int64）
@@ -29311,6 +29646,7 @@ mod tests {
             args: vec![Expr::Integer(1)],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         assert_eq!(chir.ty, Type::Option(Box::new(Type::Int64)));
@@ -29345,6 +29681,7 @@ mod tests {
             args: vec![Expr::String("k".into())],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         assert_eq!(
             ctx.option_builtin_result_ty(&get),
@@ -29357,6 +29694,7 @@ mod tests {
             args: vec![],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         assert_eq!(
             ctx.option_builtin_result_ty(&throw),
@@ -29480,6 +29818,7 @@ mod tests {
             args: vec![Expr::Integer(1)],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         assert_eq!(chir.ty, Type::Option(Box::new(Type::Int64)),
@@ -29513,6 +29852,7 @@ mod tests {
             args: vec![Expr::Integer(1)],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         assert_eq!(chir.ty, Type::Option(Box::new(Type::Int64)));
@@ -29882,6 +30222,7 @@ mod tests {
             args: vec![Expr::Integer(4)],
             named_args: vec![],
             type_args: Some(vec![crate::ast::Type::Int64]),
+            optional: false,
         };
         let lam = Expr::Lambda {
             params: vec![("v".to_string(), crate::ast::Type::Int64)],
@@ -29895,6 +30236,7 @@ mod tests {
             args: vec![lam],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         assert_eq!(ctx.option_head_inner_type(&map), Some(crate::ast::Type::Int64));
     }
@@ -30634,6 +30976,7 @@ mod tests {
             args: vec![],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         assert_eq!(ctx.chained_receiver_ty(&clone_call), Some(al.clone()));
         let to_array = Expr::MethodCall {
@@ -30642,6 +30985,7 @@ mod tests {
             args: vec![],
             named_args: vec![],
             type_args: None,
+            optional: false,
         };
         assert_eq!(
             ctx.chained_receiver_ty(&to_array),

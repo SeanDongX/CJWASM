@@ -11265,10 +11265,20 @@ impl<'a> Checker<'a> {
                 args,
                 named_args,
                 type_args,
+                optional,
             } => {
                 self.strict_member_obj_depth += 1;
                 let obj_ty = self.check_expr(object);
                 self.strict_member_obj_depth -= 1;
+                // w90b（D3）：可选链方法调用 `obj?.m(args)`（解析器保留 optional
+                // 标志）要求接收者为 Option 类型。对确定非 Option 的接收者（含
+                // class/struct 实例）使用 `?.` 非法（4.13.4(9)）；未知类型保守放行。
+                if *optional && obj_ty.is_definite() && !matches!(&obj_ty, Ty::Option(_)) {
+                    self.err(format!(
+                        "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                        obj_ty.name()
+                    ));
+                }
                 // 2.1.11.2：枚举构造值上调用构造器（`A(0).B(..)`）非法。
                 self.check_enum_ctor_member(object, method);
                 // 4.13.4(6)：`s?.field()` / `s?.field{}` 中若 field 是 **Option 类型
