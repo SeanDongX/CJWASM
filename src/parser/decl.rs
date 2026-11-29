@@ -2607,7 +2607,9 @@ impl Parser {
                 ));
             }
             fields.push(FieldDef { is_const: field_is_const, is_static: mods.is_static,
-                visibility: mods.visibility.clone().unwrap_or(crate::ast::Visibility::Public),
+                // 2.1.10.4(8)：无可见性修饰符的 struct 成员仅本包（含 struct 内部）
+                // 可见，默认 internal。w98b：原默认 Public 会让跨包可见性校验漏检。
+                visibility: mods.visibility.clone().unwrap_or(crate::ast::Visibility::Internal),
                 name: field_name,
                 ty,
                 default,

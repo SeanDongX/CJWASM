@@ -192,3 +192,180 @@ fn w95b_ns10_generic_type_arg_count() {
         messages(&ok)
     );
 }
+
+/// w98c(NS12 推广)：泛型自由函数与泛型类方法体内，无约束类型参数上的算术
+/// 运算被拒绝；上界声明了运算符或参数为具体类型时放行。
+#[test]
+fn w98c_ns12_generic_arithmetic_generalized() {
+    let bad_fn = parse(
+        "func f<T>(x: T): T {\n    return x + x\n}\n\
+         main() { println(f(1)) }\n",
+    );
+    assert!(
+        has(&messages(&bad_fn), "invalid binary operator"),
+        "泛型自由函数体内无约束 T 的 + 应被拒绝: {:?}",
+        messages(&bad_fn)
+    );
+
+    let bad_method = parse(
+        "class C<T> {\n    init() {}\n    func twice(x: T): T {\n        return x + x\n    }\n}\n\
+         main() { println(\"x\") }\n",
+    );
+    assert!(
+        has(&messages(&bad_method), "invalid binary operator"),
+        "泛型类方法体内无约束 T 的 + 应被拒绝: {:?}",
+        messages(&bad_method)
+    );
+
+    let bad_iface = parse(
+        "interface I<T> where T <: ToString {\n    func bad(x: T): T {\n        return x + x\n    }\n}\n\
+         main() { println(\"x\") }\n",
+    );
+    assert!(
+        has(&messages(&bad_iface), "invalid binary operator"),
+        "上界未声明 + 的接口默认体应被拒绝: {:?}",
+        messages(&bad_iface)
+    );
+
+    let ok = parse(
+        "interface Addable<T> {\n    operator func +(rhs: T): T\n}\n\
+         func f<T>(x: T) where T <: Addable<T> {\n    let y = x + x\n}\n\
+         func g(x: Int64): Int64 {\n    return x + x\n}\n\
+         main() { println(g(2)) }\n",
+    );
+    assert!(
+        !has(&messages(&ok), "invalid binary operator"),
+        "上界声明 + 或具体类型参数不应误报: {:?}",
+        messages(&ok)
+    );
+}
+
+/// w98c(NS9 推广)：用户自定义 class/struct 未实现 Hashable 与 Equatable<自身>
+/// 时不能作 HashMap 键 / HashSet 元素；已实现者与泛型用户类型放行。
+#[test]
+fn w98c_ns9_user_key_hashable() {
+    let bad_struct = parse(
+        "import std.collection.*\n\
+         struct S {\n    let v: Int64\n    init(v: Int64) { this.v = v }\n}\n\
+         main() {\n    let m = HashMap<S, Int64>()\n    println(m.size)\n}\n",
+    );
+    assert!(
+        has(&messages(&bad_struct), "Hashable"),
+        "未实现 Hashable 的 struct 作键应被拒绝: {:?}",
+        messages(&bad_struct)
+    );
+
+    let bad_hash_only = parse(
+        "import std.collection.*\n\
+         class S <: Hashable {\n    init() {}\n    public func hashCode(): Int64 { return 1 }\n}\n\
+         main() {\n    let m = HashMap<S, Int64>()\n    println(m.size)\n}\n",
+    );
+    assert!(
+        has(&messages(&bad_hash_only), "Hashable"),
+        "仅实现 Hashable（缺 Equatable）的 class 作键应被拒绝: {:?}",
+        messages(&bad_hash_only)
+    );
+
+    let ok_struct = parse(
+        "import std.collection.*\n\
+         struct S <: Hashable & Equatable<S> {\n    let v: Int64\n    init(v: Int64) { this.v = v }\n\
+        public func hashCode(): Int64 { return v }\n    public operator func ==(o: S): Bool { return v == o.v }\n}\n\
+         main() {\n    let m = HashMap<S, Int64>()\n    println(m.size)\n}\n",
+    );
+    assert!(
+        !has(&messages(&ok_struct), "Hashable"),
+        "显式实现 Hashable/Equatable 的 struct 不应误报: {:?}",
+        messages(&ok_struct)
+    );
+
+    let ok_enum = parse(
+        "import std.collection.*\n\
+         enum E <: Hashable & Equatable<E> {\n    | A\n    | B\n\
+        public func hashCode(): Int64 { return 1 }\n    public operator func ==(o: E): Bool { return true }\n}\n\
+         main() {\n    let m = HashMap<E, Int64>()\n    println(m.size)\n}\n",
+    );
+    assert!(
+        !has(&messages(&ok_enum), "Hashable"),
+        "显式实现 Hashable/Equatable 的 enum 不应误报: {:?}",
+        messages(&ok_enum)
+    );
+
+    let ok_generic = parse(
+        "import std.collection.*\n\
+         struct K<T> <: Hashable & Equatable<K<T>> where T <: Hashable & Equatable<T> {\n\
+            let v: T\n    init(v: T) { this.v = v }\n}\n\
+         main() {\n    let m = HashMap<K<Int64>, Int64>()\n    println(m.size)\n}\n",
+    );
+    assert!(
+        !has(&messages(&ok_generic), "Hashable"),
+        "泛型用户键保守放行: {:?}",
+        messages(&ok_generic)
+    );
+}
+
+/// w98c(NS8 推广)：本地 struct/enum 实际类型未实现 `where` 上界时拒绝；通过
+/// `<: I` / extend / 接口继承实现时放行。
+#[test]
+fn w98c_ns8_struct_enum_call_constraint() {
+    let bad_struct = parse(
+        "interface I {\n    func f(): Int64\n}\n\
+         struct S {\n    let n: Int64\n    init(n: Int64) { this.n = n }\n}\n\
+         func g<T>(x: T): Int64 where T <: I {\n    return 0\n}\n\
+         main() { println(g(S(1))) }\n",
+    );
+    assert!(
+        has(&messages(&bad_struct), "不满足约束"),
+        "未实现 I 的 struct 作约束实参应被拒绝: {:?}",
+        messages(&bad_struct)
+    );
+
+    let bad_enum = parse(
+        "interface I {\n    func f(): Int64\n}\n\
+         enum E {\n    | A\n    | B\n}\n\
+         func g<T>(x: T): Int64 where T <: I {\n    return 0\n}\n\
+         main() {\n    let e: E = A\n    println(g(e))\n}\n",
+    );
+    assert!(
+        has(&messages(&bad_enum), "不满足约束"),
+        "未实现 I 的 enum 作约束实参应被拒绝: {:?}",
+        messages(&bad_enum)
+    );
+
+    let ok_direct = parse(
+        "interface I {\n    func f(): Int64\n}\n\
+         struct S <: I {\n    let n: Int64\n    init(n: Int64) { this.n = n }\n\
+        public func f(): Int64 { return n }\n}\n\
+         func g<T>(x: T): Int64 where T <: I {\n    return 0\n}\n\
+         main() { println(g(S(1))) }\n",
+    );
+    assert!(
+        !has(&messages(&ok_direct), "不满足约束"),
+        "`<: I` 实现的 struct 不应误报: {:?}",
+        messages(&ok_direct)
+    );
+
+    let ok_extend_parent = parse(
+        "interface I {\n    func f(): Int64\n}\n\
+         interface J <: I {\n}\n\
+         struct S {\n    let n: Int64\n    init(n: Int64) { this.n = n }\n}\n\
+         extend S <: J {\n    public func f(): Int64 { return n }\n}\n\
+         func g<T>(x: T): Int64 where T <: I {\n    return 0\n}\n\
+         main() { println(g(S(1))) }\n",
+    );
+    assert!(
+        !has(&messages(&ok_extend_parent), "不满足约束"),
+        "经子接口 J <: I 间接实现的 struct 不应误报: {:?}",
+        messages(&ok_extend_parent)
+    );
+
+    let ok_tostring = parse(
+        "struct S {\n    let n: Int64\n    init(n: Int64) { this.n = n }\n}\n\
+         func g<T>(x: T): String where T <: ToString {\n    return \"x\"\n}\n\
+         main() { println(g(S(1))) }\n",
+    );
+    assert!(
+        !has(&messages(&ok_tostring), "不满足约束"),
+        "struct 自动实现 ToString，不应误报: {:?}",
+        messages(&ok_tostring)
+    );
+}
