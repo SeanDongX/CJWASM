@@ -1725,6 +1725,8 @@ fn lower_program_with(
         "__gc_eprint_str", "__gc_eprintln_str",
         // §pkg3(d)：String.hashCode() 的 GC array-i8 内容哈希（须与 codegen 同序末尾）
         "__gc_str_wyhash",
+        // 阶段 6（6b-2）：GC 串→线性串桥（须与 codegen GC_STRING_RT 同序末尾）
+        "__gc_str_to_linear",
     ];
     if gc_types.gc_string() {
         let gc_base = rt_base + rt_names.len() as u32;

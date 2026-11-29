@@ -8348,7 +8348,18 @@ impl<'a> LoweringContext<'a> {
                 let val_info: Option<(Type, ValType)> = clauses.last()
                     .and_then(|(_, _, b)| b.last())
                     .and_then(|s| stmt_value_ty(self.type_ctx, s))
-                    .or_else(|| body.last().and_then(|s| stmt_value_ty(self.type_ctx, s)));
+                    .or_else(|| body.last().and_then(|s| stmt_value_ty(self.type_ctx, s)))
+                    .map(|(t, w)| {
+                        // 阶段 6（6b-2）：--gc 下 String（以及 GC 表示类型）的 try
+                        // 结果局部须用 GC ref 类型，否则 GC 串写入 i32 局部非法。
+                        if self.gc_types.enabled {
+                            let gw = self.gc_wasm_ty(&t);
+                            if matches!(gw, ValType::Ref(_)) {
+                                return (t, gw);
+                            }
+                        }
+                        (t, w)
+                    });
                 let result_local: Option<(u32, Type, ValType)> = val_info.as_ref().map(|(t, w)| {
                     let idx = self.alloc_local_typed("__try_val".into(), *w);
                     (idx, t.clone(), *w)
@@ -8365,10 +8376,12 @@ impl<'a> LoweringContext<'a> {
 
                 // 结果局部初值 0（未抛异常且 try 无值/未走到末尾时保持 0）
                 if let Some((rl, rty, rw)) = &result_local {
-                    stmts.push(crate::chir::CHIRStmt::Let {
-                        local_idx: *rl,
-                        value: CHIRExpr::new(CHIRExprKind::Integer(0), rty.clone(), *rw),
-                    });
+                    let init = if matches!(rw, ValType::Ref(_)) {
+                        self.gc_val_zero(rty).unwrap_or_else(|| self.chir_zero(ValType::I32))
+                    } else {
+                        CHIRExpr::new(CHIRExprKind::Integer(0), rty.clone(), *rw)
+                    };
+                    stmts.push(crate::chir::CHIRStmt::Let { local_idx: *rl, value: init });
                 }
 
                 // 注意：不在 try 入口清除全局异常标志。正常进入时本就为 0；若在此前
@@ -9088,9 +9101,17 @@ impl<'a> LoweringContext<'a> {
                         value: obj_get(),
                     },
                     // w60a：类型名（字面量）与消息（对象 message 字段，沿用 offset 4）。
+                    // 阶段 6（6b-2）：--gc 下字面量是 GC 串，桥接为线性串存储。
                     crate::chir::CHIRStmt::Assign {
                         target: crate::chir::CHIRLValue::Global("__exc_name".into()),
-                        value: CHIRExpr::new(CHIRExprKind::String(type_name), Type::String, ValType::I32),
+                        value: {
+                            let raw = CHIRExpr::new(
+                                CHIRExprKind::String(type_name),
+                                Type::String,
+                                self.str_val_ty(),
+                            );
+                            self.gc_str_to_linear(raw)
+                        },
                     },
                     crate::chir::CHIRStmt::Assign {
                         target: crate::chir::CHIRLValue::Global("__exc_msg".into()),
@@ -24383,6 +24404,33 @@ impl<'a> LoweringContext<'a> {
             ValType::I64 => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int64, ValType::I64),
             ValType::F32 => CHIRExpr::new(CHIRExprKind::Float32(0.0), crate::ast::Type::Float32, ValType::F32),
             ValType::F64 => CHIRExpr::new(CHIRExprKind::Float(0.0), crate::ast::Type::Float64, ValType::F64),
+            // 阶段 6（6b-2）：GC ref 零值必须是 `ref.null`（i32 0 在 ref 槽非法）。
+            ValType::Ref(rt) => {
+                let hidx = match rt.heap_type {
+                    wasm_encoder::HeapType::Concrete(i) => i,
+                    _ => return CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
+                };
+                let ty = match rt.heap_type {
+                    wasm_encoder::HeapType::Concrete(i)
+                        if self.gc_types.string_type_index == Some(i) =>
+                    {
+                        crate::ast::Type::String
+                    }
+                    wasm_encoder::HeapType::Concrete(i) => self
+                        .gc_types
+                        .structs
+                        .iter()
+                        .find(|(_, l)| l.type_index == i)
+                        .map(|(n, _)| crate::ast::Type::Struct(n.clone(), vec![]))
+                        .unwrap_or(crate::ast::Type::Int32),
+                    _ => crate::ast::Type::Int32,
+                };
+                CHIRExpr::new(
+                    CHIRExprKind::RefNull(hidx),
+                    ty,
+                    ValType::Ref(wasm_encoder::RefType { nullable: true, heap_type: rt.heap_type }),
+                )
+            }
             _ => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
         }
     }
@@ -24391,7 +24439,12 @@ impl<'a> LoweringContext<'a> {
     fn gc_val_zero(&self, ty: &crate::ast::Type) -> Option<CHIRExpr> {
         let opt = crate::ast::Type::Option(Box::new(ty.clone()));
         let idx = self.gc_types.option_heap_index(&opt)?;
-        let wasm = self.gc_wasm_ty(&opt);
+        // 可空 ref 的零值（ref.null）；wasm 类型须是可空形式，`Option<T>` 的
+        // `gc_wasm_ty` 不单独处理，故显式构造可空 typed ref。
+        let wasm = ValType::Ref(wasm_encoder::RefType {
+            nullable: true,
+            heap_type: wasm_encoder::HeapType::Concrete(idx),
+        });
         Some(CHIRExpr::new(CHIRExprKind::RefNull(idx), ty.clone(), wasm))
     }
 
@@ -26932,6 +26985,21 @@ impl<'a> LoweringContext<'a> {
     /// - `std_frames`：置 `__exc_std_frames=1`（未捕获打印时附带 cjc std 内部帧，
     ///   用于 ConcurrentModificationException）；
     /// - `frame_line_local`：覆盖 `__exc_frame_line`（D15 需要 for 语句行号）。
+    /// 阶段 6（6b-2）：GC 串 → 线性串指针（`[len][utf8]`）。--gc 下异常机制、
+    /// 线性类字段与系统调用边界仍以线性串表示；非 GC 串时退化为 I32 转换。
+    pub(crate) fn gc_str_to_linear(&mut self, value: CHIRExpr) -> CHIRExpr {
+        if self.gc_string() {
+            if let Some(&fi) = self.func_indices.get("__gc_str_to_linear") {
+                return CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![value] },
+                    crate::ast::Type::String,
+                    ValType::I32,
+                );
+            }
+        }
+        self.insert_cast_if_needed(value, ValType::I32)
+    }
+
     pub(crate) fn build_raise_exc_block_ex(
         &mut self,
         msg: &str,
@@ -26957,6 +27025,20 @@ impl<'a> LoweringContext<'a> {
             .or_else(|| self.class_dispatch.type_ids.get("Exception"))
             .copied()
             .unwrap_or(0) as i64;
+        // 阶段 6（6b-2）：异常消息/类型名在线性异常机制中以线性串指针承载；
+        // --gc 下把 GC 串经 `__gc_str_to_linear` 桥接（修复未捕获打印的乱码）。
+        let msg_lin = if self.gc_string() {
+            let s = CHIRExpr::new(CHIRExprKind::String(msg.to_string()), Type::String, self.str_val_ty());
+            self.gc_str_to_linear(s)
+        } else {
+            CHIRExpr::new(CHIRExprKind::String(msg.to_string()), Type::String, ValType::I32)
+        };
+        let name_lin = if self.gc_string() {
+            let s = CHIRExpr::new(CHIRExprKind::String(type_name.to_string()), Type::String, self.str_val_ty());
+            self.gc_str_to_linear(s)
+        } else {
+            CHIRExpr::new(CHIRExprKind::String(type_name.to_string()), Type::String, ValType::I32)
+        };
         let stmts = vec![
             // w60a：快照抛出时刻源码行。
             crate::chir::CHIRStmt::Assign {
@@ -26975,7 +27057,7 @@ impl<'a> LoweringContext<'a> {
             crate::chir::CHIRStmt::Expr(CHIRExpr::new(
                 CHIRExprKind::Store {
                     ptr: Box::new(p_get()),
-                    value: Box::new(CHIRExpr::new(CHIRExprKind::String(msg.to_string()), Type::String, ValType::I32)),
+                    value: Box::new(msg_lin.clone()),
                     offset: 4, align: 2,
                 },
                 Type::Unit, ValType::I32,
@@ -26988,11 +27070,11 @@ impl<'a> LoweringContext<'a> {
             // 兼容用户 throw 的类实例）。__exc_msg 用消息字符串字面量地址。
             crate::chir::CHIRStmt::Assign {
                 target: crate::chir::CHIRLValue::Global("__exc_name".into()),
-                value: CHIRExpr::new(CHIRExprKind::String(type_name.to_string()), Type::String, ValType::I32),
+                value: name_lin,
             },
             crate::chir::CHIRStmt::Assign {
                 target: crate::chir::CHIRLValue::Global("__exc_msg".into()),
-                value: CHIRExpr::new(CHIRExprKind::String(msg.to_string()), Type::String, ValType::I32),
+                value: msg_lin,
             },
             self.exc_flag_set_stmt(1),
         ];
@@ -27048,6 +27130,16 @@ impl<'a> LoweringContext<'a> {
     /// 返回当前函数默认值返回语句（用于未捕获异常跨函数传播）。
     fn default_return_stmt(&self) -> crate::chir::CHIRStmt {
         match self.return_wasm_ty {
+            // 阶段 6（6b-2）：GC ref 返回值零值须为 `ref.null`（chir_zero 只产出
+            // i32 0，--gc 下乘 String/类返回会生成非法 wasm）。
+            Some(w) if matches!(w, ValType::Ref(_)) => {
+                let z = self
+                    .return_ast_ty
+                    .as_ref()
+                    .and_then(|t| self.gc_val_zero(t))
+                    .unwrap_or_else(|| self.chir_zero(w));
+                crate::chir::CHIRStmt::Return(Some(z))
+            }
             Some(w) => crate::chir::CHIRStmt::Return(Some(self.chir_zero(w))),
             None => crate::chir::CHIRStmt::Return(None),
         }
@@ -27092,7 +27184,10 @@ impl<'a> LoweringContext<'a> {
                 Type::Unit, ValType::I32,
             ))
         };
-        let lit = |s: &str| CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, ValType::I32);
+        // 阶段 6（6b-2）：--gc 下字符串字面量是 GC 串 ref（此前硬编码 i32
+        // 使未捕获打印把 i32 当 GC 串解码 → 乱码/空引用 trap）。
+        let str_ty = self.str_val_ty();
+        let lit = |s: &str| CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, str_ty.clone());
         let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
         let func_name = self.current_func_name.clone().unwrap_or_else(|| "main".to_string());
         let path = crate::chir::srcmap::source_path();
@@ -27113,8 +27208,25 @@ impl<'a> LoweringContext<'a> {
         // g_str 用于把全局持有的字符串指针按字符串打印。
         let exc_val = || CHIRExpr::new(CHIRExprKind::Global("__exc_val".into()), Type::Int32, ValType::I32);
         let exc_msg = || CHIRExpr::new(CHIRExprKind::Global("__exc_msg".into()), Type::Int32, ValType::I32);
-        let exc_name_str = || CHIRExpr::new(CHIRExprKind::Global("__exc_name".into()), Type::String, ValType::I32);
-        let exc_msg_str = || CHIRExpr::new(CHIRExprKind::Global("__exc_msg".into()), Type::String, ValType::I32);
+        // 全局持有线性串指针；--gc 下打印前经 `__gc_linear_to_str` 转为 GC 串。
+        let str_ty2 = self.str_val_ty();
+        let gc_s = self.gc_string();
+        let lin2str_idx = self.func_indices.get("__gc_linear_to_str").copied();
+        let relinear = move |raw: CHIRExpr| -> CHIRExpr {
+            if gc_s {
+                if let Some(fi) = lin2str_idx {
+                    return CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: fi, args: vec![raw] },
+                        Type::String, str_ty2.clone(),
+                    );
+                }
+            }
+            raw
+        };
+        let exc_name_raw = || CHIRExpr::new(CHIRExprKind::Global("__exc_name".into()), Type::String, ValType::I32);
+        let exc_msg_raw = || CHIRExpr::new(CHIRExprKind::Global("__exc_msg".into()), Type::String, ValType::I32);
+        let exc_name_str = || relinear(exc_name_raw());
+        let exc_msg_str = || relinear(exc_msg_raw());
         let has_val = CHIRExpr::new(
             CHIRExprKind::Binary {
                 op: crate::ast::BinOp::NotEq,
@@ -27338,9 +27450,9 @@ impl<'a> LoweringContext<'a> {
                                 Type::Unit, ValType::I32,
                             )),
                             print(Some(Box::new(lit("\t at "))), false),
-                            print(Some(Box::new(CHIRExpr::new(
+                            print(Some(Box::new(relinear(CHIRExpr::new(
                                 CHIRExprKind::Local(nm_l), Type::String, ValType::I32,
-                            ))), false),
+                            )))), false),
                             print(Some(Box::new(lit(&format!("({}:", path)))), false),
                             print(Some(Box::new(lget(ln_l))), false),
                             print(Some(Box::new(lit(")\n"))), false),

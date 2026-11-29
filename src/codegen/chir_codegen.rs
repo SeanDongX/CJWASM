@@ -220,6 +220,9 @@ const RT_GC_EPRINTLN_STR: &str = "__gc_eprintln_str";   // (ref) -> ()  fd=2
 // §pkg3(d)：String.hashCode() 在 --gc 下的内容哈希——把 GC array-i8 拷到线性
 // scratch 后复用 `__str_wyhash`，保证与默认路径逐位一致（(ref) -> i64）。
 const RT_GC_STR_WYHASH: &str = "__gc_str_wyhash";       // (ref) -> i64
+/// 阶段 6（6b-2）：GC 串 → 线性串桥（`(ref null $Str) -> i32`，返回
+/// `[len][utf8]` 线性串指针，供异常消息/系统调用边界）。null 视为空串。
+const RT_GC_STR_TO_LINEAR: &str = "__gc_str_to_linear"; // (ref) -> i32
 /// G8：`--gc` String 助手名字列表（顺序即登记/发射顺序）。长度即 `extra_gc_rt`
 /// 中 String 部分的条数——**不再硬编码 12**，避免名字/计数漂移（同步 #11 教训）。
 const GC_STRING_RT: &[&str] = &[
@@ -235,6 +238,7 @@ const GC_STRING_RT: &[&str] = &[
     RT_GC_EPRINT_STR,
     RT_GC_EPRINTLN_STR,
     RT_GC_STR_WYHASH,
+    RT_GC_STR_TO_LINEAR,
 ];
 /// w61a：异常抛出时的调用栈快照复制（无参，读写模块级全局）。
 const RT_EXC_SNAPSHOT: &str = "__exc_snapshot";
@@ -2461,6 +2465,12 @@ impl CHIRCodeGen {
             types.ty().function(vec![s2], vec![ValType::I64]);
             functions.function(ty_s_i64);
             rt_type_indices.push(ty_s_i64);
+            // 阶段 6（6b-2）：__gc_str_to_linear: [s] -> i32（GC 串→线性串桥）。
+            let s3: ValType = self.gc_types.string_val_ty();
+            let ty_s_i32 = self.type_index(types);
+            types.ty().function(vec![s3], vec![ValType::I32]);
+            functions.function(ty_s_i32);
+            rt_type_indices.push(ty_s_i32);
         }
         // 任务包 #4（2.1a）：ArrayList<ref> 助手函数类型。每个已登记元素族按
         // GC_ARRAYLIST_RT_OPS 顺序发射 9 个，须与名字登记/函数体发射同序。
@@ -2800,6 +2810,8 @@ impl CHIRCodeGen {
         // §pkg3(d)：String.hashCode()（GC array-i8 → 线性 scratch → __str_wyhash）。
         let wyhash_idx = self.func_indices[RT_STR_WYHASH];
         codes.function(&self.build_gc_str_wyhash(alloc_idx, wyhash_idx));
+        // 阶段 6（6b-2）：GC 串→线性串桥（顺序与 GC_STRING_RT 末尾一致）。
+        codes.function(&self.build_gc_str_to_linear(alloc_idx));
     }
 
     fn gc_str_idx(&self) -> u32 {
@@ -4808,6 +4820,77 @@ impl CHIRCodeGen {
         // 避免 GC 串直写与标量缓冲写交织导致输出乱序（与 --gc 合入前的直写
         // 序列内容/顺序一致，且与默认模式逐字节对齐）。stderr 直写。
         self.emit_print_write(fd, &mut f);
+        f.instruction(&End);
+        f
+    }
+
+    /// 阶段 6（6b-2）：`__gc_str_to_linear(ref null str) -> i32` —— 把 GC array-i8
+    /// 拷贝为线性 `[len@0][bytes@4]` 串指针；null 视为空串。用于异常消息与
+    /// 系统调用边界（异常机制/线性类字段仍以线性串指针表示）。
+    fn build_gc_str_to_linear(&self, alloc_idx: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // param 0 = ref; locals 1=len, 2=ptr, 3=i
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+        ]);
+        // null → 空串：[len=0][]
+        f.instruction(&LocalGet(0));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(4));
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(0));
+        f.instruction(&I32Store(Self::mem(0, 2)));
+        f.instruction(&LocalGet(2));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // len = array.len(str)
+        f.instruction(&LocalGet(0));
+        f.instruction(&RefAsNonNull);
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(1));
+        // ptr = __alloc(4 + len)
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(2));
+        // store len at ptr
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Store(Self::mem(0, 2)));
+        // copy loop
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(3));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&RefAsNonNull);
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32Store8(Self::mem(0, 0)));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(2));
         f.instruction(&End);
         f
     }
@@ -13967,6 +14050,20 @@ impl CHIRCodeGen {
                 }
                 func.instruction(&Instruction::I32Const(*field_offset as i32));
                 func.instruction(&Instruction::I32Add);
+                // 阶段 6（6b-2）：线性类（异常对象等）中声明为 String 的字段在
+                // 线性布局里是 i32 串指针；表达式语义是 GC 串 → 读取后桥接。
+                if let ValType::Ref(rt) = expr.wasm_ty {
+                    if self.gc_types.gc_string()
+                        && rt.heap_type
+                            == wasm_encoder::HeapType::Concrete(self.gc_str_idx())
+                    {
+                        func.instruction(&Instruction::I32Load(Self::mem(0, 2)));
+                        if let Some(&fi) = self.func_indices.get(RT_GC_LINEAR_TO_STR) {
+                            func.instruction(&Instruction::Call(fi));
+                        }
+                        return;
+                    }
+                }
                 emit_load(expr.wasm_ty, func);
             }
 
@@ -14549,9 +14646,23 @@ impl CHIRCodeGen {
                 }
                 self.emit_expr(value, func);
                 if !self.expr_produces_wasm_value_ctx(value) {
-                    emit_zero(value.wasm_ty, func);
+                    emit_zero_gc(value.wasm_ty, &self.gc_types, func);
                 }
-                emit_store(value.wasm_ty, func);
+                // 阶段 6（6b-2）：线性类（异常对象等）的 String 字段是 i32 串指针；
+                // GC 串值写入前经 `__gc_str_to_linear` 桥接。
+                let mut store_ty = value.wasm_ty;
+                if let ValType::Ref(rt) = value.wasm_ty {
+                    if self.gc_types.gc_string()
+                        && rt.heap_type
+                            == wasm_encoder::HeapType::Concrete(self.gc_str_idx())
+                    {
+                        if let Some(&fi) = self.func_indices.get(RT_GC_STR_TO_LINEAR) {
+                            func.instruction(&Instruction::Call(fi));
+                        }
+                        store_ty = ValType::I32;
+                    }
+                }
+                emit_store(store_ty, func);
                 // FieldSet is Unit — no value produced
             }
 
@@ -14940,9 +15051,22 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::I32Add);
                 self.emit_expr(value, func);
                 if !self.expr_produces_wasm_value_ctx(value) {
-                    emit_zero(value.wasm_ty, func);
+                    emit_zero_gc(value.wasm_ty, &self.gc_types, func);
                 }
-                emit_store(value.wasm_ty, func);
+                // 阶段 6（6b-2）：线性类 String 字段写 → GC 串经线性串桥。
+                let mut store_ty = value.wasm_ty;
+                if let ValType::Ref(rt) = value.wasm_ty {
+                    if self.gc_types.gc_string()
+                        && rt.heap_type
+                            == wasm_encoder::HeapType::Concrete(self.gc_str_idx())
+                    {
+                        if let Some(&fi) = self.func_indices.get(RT_GC_STR_TO_LINEAR) {
+                            func.instruction(&Instruction::Call(fi));
+                        }
+                        store_ty = ValType::I32;
+                    }
+                }
+                emit_store(store_ty, func);
             }
             CHIRLValue::Global(name) => {
                 // w56a：静态字段写 → 模块级 wasm 全局槽。
@@ -16105,6 +16229,17 @@ impl CHIRCodeGen {
                 if frm.nullable && !to.nullable && frm.heap_type == to.heap_type =>
             {
                 func.instruction(&Instruction::RefAsNonNull);
+            }
+            // 阶段 6（6b-2）：GC 串 ref → 线性 i32 槽（异常对象 message 字段、
+            // 线性类字段等）→ `__gc_str_to_linear` 桥接为线性串指针。
+            (ValType::Ref(frm), ValType::I32)
+                if self.gc_types.gc_string()
+                    && frm.heap_type
+                        == wasm_encoder::HeapType::Concrete(self.gc_str_idx()) =>
+            {
+                if let Some(&fi) = self.func_indices.get(RT_GC_STR_TO_LINEAR) {
+                    func.instruction(&Instruction::Call(fi));
+                }
             }
             _ => {} // 相同类型不需要指令
         }
