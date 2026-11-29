@@ -579,6 +579,110 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                     extern_import: None,
                 });
             }
+            // w85b（D8）：接口方法级泛型默认方法（`func show<U>(x: U)`）——上面的
+            // 循环跳过 `!m.type_params.is_empty()`，且 monomorph 的 collect_method_insts
+            // 只收集 MethodCall/类方法，不收裸 `Expr::Call{show<Int64>}`，故泛型
+            // 默认体（如 `describe` 内 `show<Int64>(...)`）从无特化实例，调用降级为
+            // 空串。这里扫描该接口各默认体中「显式类型实参调用其方法级泛型默认方法」
+            // 的 U 值，为该 owner 合成 `{owner}.{method}$U`（首参 this + 代入后形参）。
+            {
+                use crate::monomorph::AstWalk;
+                let mut uses: Vec<(String, Vec<Type>)> = Vec::new();
+                for bm in &it.methods {
+                    if let Some(b) = &bm.default_body {
+                        for st in b {
+                            st.walk(&mut |e: &crate::ast::Expr| {
+                            if let crate::ast::Expr::Call { name, type_args: Some(tas), .. } = e {
+                                if let Some(gm) = it.methods.iter().find(|mm| {
+                                    mm.name == *name
+                                        && !mm.type_params.is_empty()
+                                        && mm.type_params.len() == tas.len()
+                                }) {
+                                    let concrete: Vec<Type> = tas
+                                        .iter()
+                                        .map(|t| crate::monomorph::substitute_type(t, &subst))
+                                        .collect();
+                                    if !concrete.iter().any(iface_arg_contains_type_param) {
+                                        uses.push((gm.name.clone(), concrete));
+                                    }
+                                }
+                            }
+                        });
+                        }
+                    }
+                }
+                uses.sort_by_cached_key(|(n, a)| {
+                    let mut k = n.clone();
+                    for t in a {
+                        k.push('$');
+                        k.push_str(&crate::monomorph::mangle_name("", std::slice::from_ref(t)));
+                    }
+                    k
+                });
+                uses.dedup();
+                for (mname, uargs) in uses {
+                    let gm = match it.methods.iter().find(|mm| {
+                        mm.name == mname
+                            && !mm.type_params.is_empty()
+                            && mm.type_params.len() == uargs.len()
+                    }) {
+                        Some(m) => m,
+                        None => continue,
+                    };
+                    if gm.is_static || gm.default_body.is_none() {
+                        continue;
+                    }
+                    let fname = format!(
+                        "{}.{}",
+                        owner,
+                        crate::monomorph::method_mangled_short(&gm.name, &uargs)
+                    );
+                    let overridden = program.functions.iter().any(|f| f.name == fname)
+                        || program.classes.iter().any(|c| {
+                            c.name == owner
+                                && c.methods.iter().any(|mm| mm.func.name == fname)
+                        });
+                    if overridden {
+                        continue;
+                    }
+                    let mut subst2 = subst.clone();
+                    for (tp, ta) in gm.type_params.iter().zip(uargs.iter()) {
+                        subst2.insert(tp.clone(), ta.clone());
+                    }
+                    let (params, return_type, body) =
+                        crate::monomorph::specialize_interface_method(
+                            &gm.params,
+                            &gm.return_type,
+                            gm.default_body.as_ref().unwrap(),
+                            &subst2,
+                        );
+                    let mut fparams = Vec::with_capacity(params.len() + 1);
+                    fparams.push(Param {
+                        name: "this".to_string(),
+                        ty: Type::Struct(owner.clone(), vec![]),
+                        default: None,
+                        variadic: false,
+                        is_named: false,
+                        is_inout: false,
+                    });
+                    fparams.extend(params);
+                    synthesized.push(Function {
+                        is_unsafe: false,
+                        is_mut: false,
+                        is_c_func: false,
+                        is_const: gm.is_const,
+                        visibility: crate::ast::Visibility::Public,
+                        name: fname,
+                        type_params: vec![],
+                        constraints: vec![],
+                        params: fparams,
+                        return_type,
+                        throws: None,
+                        body,
+                        extern_import: None,
+                    });
+                }
+            }
         }
         synthesized
     };
@@ -1067,6 +1171,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__option_hash_str", "__option_eq_str", "__option_hash_ptr", "__option_eq_ptr",
         // w78b（项 2）: String.hashCode() 的 wyhash 内容哈希（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__str_wyhash",
+        // w85b（D10）: std.math.atan2 四象限反正切（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "atan2",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);

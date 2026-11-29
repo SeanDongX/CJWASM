@@ -72,6 +72,8 @@ const RT_MATH_TAN: &str = "tan";
 const RT_MATH_EXP: &str = "exp";
 const RT_MATH_LOG: &str = "log";
 const RT_MATH_POW: &str = "pow";
+/// w85b（D10）：双参 atan2(y, x)，四象限反正切（追加于 RT_NAMES 尾部）。
+const RT_MATH_ATAN2: &str = "atan2";
 const RT_I64_TO_STR: &str = "__i64_to_str";
 const RT_F64_INT_STR: &str = "__f64_int_str";
 const RT_BOOL_TO_STR: &str = "__bool_to_str";
@@ -302,6 +304,8 @@ const RT_NAMES: &[&str] = &[
     RT_OPTION_HASH_STR, RT_OPTION_EQ_STR, RT_OPTION_HASH_PTR, RT_OPTION_EQ_PTR,
     // w78b（项 2）：String.hashCode() 的 wyhash 内容哈希（追加于末尾；lower.rs 镜像须同步）
     RT_STR_WYHASH,
+    // w85b（D10）：std.math.atan2 四象限反正切（追加于末尾；lower.rs 镜像须同步）
+    RT_MATH_ATAN2,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1100,6 +1104,8 @@ impl CHIRCodeGen {
             (RT_OPTION_EQ_PTR, vec![ValType::I32, ValType::I32]),
             // w78b（项 2）：String.hashCode() 的 wyhash 内容哈希
             (RT_STR_WYHASH, vec![ValType::I32]),
+            // w85b（D10）：std.math.atan2(y, x)
+            (RT_MATH_ATAN2, vec![ValType::F64, ValType::F64]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -1831,6 +1837,11 @@ impl CHIRCodeGen {
         // w78b（项 2）: __str_wyhash: (i32) → i64（复用 ty_i32_i64）
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
+        // w85b（D10）: atan2: (f64, f64) → f64
+        let ty_atan2 = types.len();
+        types.ty().function(vec![ValType::F64, ValType::F64], vec![ValType::F64]);
+        functions.function(ty_atan2);
+        rt_type_indices.push(ty_atan2);
         rt_type_indices
     }
 
@@ -2046,6 +2057,8 @@ impl CHIRCodeGen {
         codes.function(&Self::build_rt_option_eq_ptr());
         // w78b（项 2）：String.hashCode() 的 wyhash 内容哈希
         codes.function(&Self::build_rt_str_wyhash());
+        // w85b（D10）：std.math.atan2 四象限反正切（顺序须与 RT_NAMES 一致）
+        codes.function(&Self::build_rt_math_atan2());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -3705,6 +3718,214 @@ impl CHIRCodeGen {
             f.instruction(&Instruction::Call(exp_idx)); // exp(exp * log(base))
         }
         f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// w85b（D10）：atan2(y, x) 四象限反正切。
+    ///
+    /// cjc 规则：标准四象限 atan2。实现策略（浮点精度须令探针 `Int64(x*1e6)`
+    /// 截断与 cjc 逐位一致）：
+    /// 1. x==0：y>0 → π/2；y<0 → -π/2；y==0 → 0。
+    /// 2. 否则 z=y/x，对 |z| 做分段缩减到 |c|≤tan(π/8) 后用泰勒级数：
+    ///    - |z|>1：b=1/|z|、base2=π/2、s2=-1（atan(a)=π/2-atan(1/a)）；
+    ///    - 否则 b=|z|、base2=0、s2=+1。
+    ///    - b>tan(π/8)：c=(b-1)/(b+1)、base1=π/4（atan(b)=π/4+atan((b-1)/(b+1))）；
+    ///    - 否则 c=b、base1=0。
+    ///    - atan(|z|)=base2+s2*(base1+taylor(c))，taylor(c)=c-c³/3+c⁵/5-…（16 项）。
+    ///    atan(z)=sign(z)*atan(|z|)。
+    /// 3. x<0：按 y 符号平移 ±π。
+    fn build_rt_math_atan2() -> wasm_encoder::Function {
+        const TAN_PI_8: f64 = 0.41421356237309503; // tan(π/8)
+        const PI: f64 = std::f64::consts::PI;
+        const PI_2: f64 = std::f64::consts::FRAC_PI_2;
+        const PI_4: f64 = std::f64::consts::FRAC_PI_4;
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::F64), // 2: z = y/x
+            (1, ValType::F64), // 3: a = |z|
+            (1, ValType::F64), // 4: b（缩减到 (0,1]）
+            (1, ValType::F64), // 5: base2（0 或 π/2）
+            (1, ValType::F64), // 6: s2（+1 或 -1）
+            (1, ValType::F64), // 7: c（泰勒实参，|c|≤tan(π/8)）
+            (1, ValType::F64), // 8: base1（0 或 π/4）
+            (1, ValType::F64), // 9: c_sq
+            (1, ValType::F64), // 10: term
+            (1, ValType::F64), // 11: sum
+            (1, ValType::F64), // 12: denom
+            (1, ValType::F64), // 13: sign(z)
+            (1, ValType::F64), // 14: atan_z
+            (1, ValType::F64), // 15: result
+        ]);
+        // result = 0
+        f.instruction(&Instruction::F64Const(0.0));
+        f.instruction(&Instruction::LocalSet(15));
+        // if x == 0 { ... } else { ... }
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::F64Const(0.0));
+        f.instruction(&Instruction::F64Eq);
+        f.instruction(&Instruction::If(BlockType::Empty));
+        {
+            // x==0：y>0 → π/2；y<0 → -π/2；否则 0（result 已初始化为 0）。
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::F64Const(0.0));
+            f.instruction(&Instruction::F64Gt);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            {
+                f.instruction(&Instruction::F64Const(PI_2));
+                f.instruction(&Instruction::LocalSet(15));
+            }
+            f.instruction(&Instruction::Else);
+            {
+                f.instruction(&Instruction::LocalGet(0));
+                f.instruction(&Instruction::F64Const(0.0));
+                f.instruction(&Instruction::F64Lt);
+                f.instruction(&Instruction::If(BlockType::Empty));
+                {
+                    f.instruction(&Instruction::F64Const(-PI_2));
+                    f.instruction(&Instruction::LocalSet(15));
+                }
+                f.instruction(&Instruction::End);
+            }
+            f.instruction(&Instruction::End);
+        }
+        f.instruction(&Instruction::Else);
+        {
+            // z = y / x
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::F64Div);
+            f.instruction(&Instruction::LocalSet(2));
+            // sign = z < 0 ? -1 : 1
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::F64Const(0.0));
+            f.instruction(&Instruction::F64Lt);
+            f.instruction(&Instruction::If(BlockType::Result(ValType::F64)));
+            f.instruction(&Instruction::F64Const(-1.0));
+            f.instruction(&Instruction::Else);
+            f.instruction(&Instruction::F64Const(1.0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::LocalSet(13));
+            // a = |z|
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::F64Abs);
+            f.instruction(&Instruction::LocalSet(3));
+            // 默认 b=a, base2=0, s2=1
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::LocalSet(4));
+            f.instruction(&Instruction::F64Const(0.0));
+            f.instruction(&Instruction::LocalSet(5));
+            f.instruction(&Instruction::F64Const(1.0));
+            f.instruction(&Instruction::LocalSet(6));
+            // if a > 1 { b=1/a; base2=π/2; s2=-1 }
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::F64Const(1.0));
+            f.instruction(&Instruction::F64Gt);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            {
+                f.instruction(&Instruction::F64Const(1.0));
+                f.instruction(&Instruction::LocalGet(3));
+                f.instruction(&Instruction::F64Div);
+                f.instruction(&Instruction::LocalSet(4));
+                f.instruction(&Instruction::F64Const(PI_2));
+                f.instruction(&Instruction::LocalSet(5));
+                f.instruction(&Instruction::F64Const(-1.0));
+                f.instruction(&Instruction::LocalSet(6));
+            }
+            f.instruction(&Instruction::End);
+            // 默认 c=b, base1=0
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::LocalSet(7));
+            f.instruction(&Instruction::F64Const(0.0));
+            f.instruction(&Instruction::LocalSet(8));
+            // if b > tan(π/8) { c=(b-1)/(b+1); base1=π/4 }
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::F64Const(TAN_PI_8));
+            f.instruction(&Instruction::F64Gt);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            {
+                f.instruction(&Instruction::LocalGet(4));
+                f.instruction(&Instruction::F64Const(1.0));
+                f.instruction(&Instruction::F64Sub);
+                f.instruction(&Instruction::LocalGet(4));
+                f.instruction(&Instruction::F64Const(1.0));
+                f.instruction(&Instruction::F64Add);
+                f.instruction(&Instruction::F64Div);
+                f.instruction(&Instruction::LocalSet(7));
+                f.instruction(&Instruction::F64Const(PI_4));
+                f.instruction(&Instruction::LocalSet(8));
+            }
+            f.instruction(&Instruction::End);
+            // 泰勒：term=c, sum=c, c_sq=c*c, denom=3
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::LocalSet(10));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::LocalSet(11));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::F64Mul);
+            f.instruction(&Instruction::LocalSet(9));
+            f.instruction(&Instruction::F64Const(3.0));
+            f.instruction(&Instruction::LocalSet(12));
+            for _ in 0..16 {
+                // term = -term * c_sq
+                f.instruction(&Instruction::LocalGet(10));
+                f.instruction(&Instruction::F64Neg);
+                f.instruction(&Instruction::LocalGet(9));
+                f.instruction(&Instruction::F64Mul);
+                f.instruction(&Instruction::LocalSet(10));
+                // sum += term / denom
+                f.instruction(&Instruction::LocalGet(11));
+                f.instruction(&Instruction::LocalGet(10));
+                f.instruction(&Instruction::LocalGet(12));
+                f.instruction(&Instruction::F64Div);
+                f.instruction(&Instruction::F64Add);
+                f.instruction(&Instruction::LocalSet(11));
+                // denom += 2
+                f.instruction(&Instruction::LocalGet(12));
+                f.instruction(&Instruction::F64Const(2.0));
+                f.instruction(&Instruction::F64Add);
+                f.instruction(&Instruction::LocalSet(12));
+            }
+            // atan_z = sign * (base2 + s2*(base1 + sum))
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::LocalGet(8));
+            f.instruction(&Instruction::LocalGet(11));
+            f.instruction(&Instruction::F64Add);
+            f.instruction(&Instruction::F64Mul);
+            f.instruction(&Instruction::F64Add);
+            f.instruction(&Instruction::LocalGet(13));
+            f.instruction(&Instruction::F64Mul);
+            f.instruction(&Instruction::LocalSet(14));
+            // if x < 0 { y>=0 → atan_z+π ; 否则 atan_z-π } else { result=atan_z }
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::F64Const(0.0));
+            f.instruction(&Instruction::F64Lt);
+            f.instruction(&Instruction::If(BlockType::Empty));
+            {
+                f.instruction(&Instruction::LocalGet(0));
+                f.instruction(&Instruction::F64Const(0.0));
+                f.instruction(&Instruction::F64Ge);
+                f.instruction(&Instruction::If(BlockType::Result(ValType::F64)));
+                f.instruction(&Instruction::LocalGet(14));
+                f.instruction(&Instruction::F64Const(PI));
+                f.instruction(&Instruction::F64Add);
+                f.instruction(&Instruction::Else);
+                f.instruction(&Instruction::LocalGet(14));
+                f.instruction(&Instruction::F64Const(PI));
+                f.instruction(&Instruction::F64Sub);
+                f.instruction(&Instruction::End);
+                f.instruction(&Instruction::LocalSet(15));
+            }
+            f.instruction(&Instruction::Else);
+            {
+                f.instruction(&Instruction::LocalGet(14));
+                f.instruction(&Instruction::LocalSet(15));
+            }
+            f.instruction(&Instruction::End);
+        }
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(15));
         f.instruction(&Instruction::End);
         f
     }
@@ -10816,6 +11037,13 @@ impl CHIRCodeGen {
                 match op.as_str() {
                     "pow" => {
                         let idx = self.func_indices["pow"];
+                        self.emit_expr(left, func);
+                        self.emit_expr(right, func);
+                        func.instruction(&Instruction::Call(idx));
+                    }
+                    // w85b（D10）：atan2(y, x) —— 运行时助手做象限选择 + 反正切。
+                    "atan2" => {
+                        let idx = self.func_indices[RT_MATH_ATAN2];
                         self.emit_expr(left, func);
                         self.emit_expr(right, func);
                         func.instruction(&Instruction::Call(idx));

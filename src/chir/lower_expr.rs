@@ -3318,6 +3318,20 @@ impl<'a> LoweringContext<'a> {
                             crate::ast::Type::Float64, ValType::F64,
                         ));
                     }
+                    // w85b（D10）：std.math.atan2(y, x) 双参四象限反正切——此前完全
+                    // 未降低（落入未知函数路径返回 0 桩）。与 sqrt 等一致，仅在无同名
+                    // 用户函数时按内置处理；实参统一升为 f64。
+                    "atan2" if args.len() == 2
+                        && !self.func_indices.contains_key("atan2$2") => {
+                        let a = self.lower_expr(&args[0])?;
+                        let a = self.insert_cast_if_needed(a, ValType::F64);
+                        let b = self.lower_expr(&args[1])?;
+                        let b = self.insert_cast_if_needed(b, ValType::F64);
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::MathBinary { op: "atan2".into(), left: Box::new(a), right: Box::new(b) },
+                            crate::ast::Type::Float64, ValType::F64,
+                        ));
+                    }
                     // w68b（项 8）：自由函数 `flatten(x)`（std.collection）——
                     // Array<Array<T>> 直接拼接；ArrayList<Array<T>> 先 toArray 再拼接。
                     "flatten" if args.len() == 1 => {
@@ -3742,6 +3756,30 @@ impl<'a> LoweringContext<'a> {
                         // 需按实现该接口的类走 type-id 虚派发（i01 D2）。
                         if let Some((cls, this_idx)) = self.current_class.clone() {
                             let arity = args.len() + 1;
+                            // w85b（D8）：无前缀调用「方法级泛型默认方法」——接口
+                            // 默认体 describe 内 `show<Int64>(x)` 经 substitute 后
+                            // 显式类型实参丢失，只剩 `show(x)`；为 owner 合成的特化
+                            // 默认方法名为 `{cls}.{name}$U`（首参 this）。仅在没有同名
+                            // 直接方法时按实参类型唯一匹配，以隐式 this 直接调用。
+                            if self.resolve_class_method(&cls, name, arity).is_none() {
+                                if let Some((gidx, gret, gwasm)) =
+                                    self.resolve_implicit_generic_method(&cls, name, args)
+                                {
+                                    let recv = CHIRExpr::new(
+                                        CHIRExprKind::Local(this_idx),
+                                        crate::ast::Type::Struct(cls.clone(), vec![]),
+                                        ValType::I32,
+                                    );
+                                    let mut call_args = vec![recv];
+                                    for a in args {
+                                        call_args.push(self.lower_expr(a)?);
+                                    }
+                                    return Ok(CHIRExpr::new(
+                                        CHIRExprKind::Call { func_idx: gidx, args: call_args },
+                                        gret, gwasm,
+                                    ));
+                                }
+                            }
                             let has_direct = self.resolve_class_method(&cls, name, arity).is_some();
                             let cls_is_interface = !self.class_dispatch.type_ids.contains_key(&cls)
                                 && self.class_dispatch.supers.values()
@@ -6800,11 +6838,22 @@ impl<'a> LoweringContext<'a> {
             Expr::Err(inner) => {
                 let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
                 let inner_chir = self.lower_expr(inner)?;
+                // w85b（D9）：载荷宽度决定 alloc 大小与存储对齐。此前硬编码 alloc 8
+                // （tag 4 + 4 字节指针），当 Err 载荷为 8 字节（Int64/Float64，如用户
+                // 枚举 `Res<T>{Err(Int64)}`）时，i64 载荷自 offset 4 起写满 8 字节，
+                // 越界 4 字节进入相邻堆内存；邻接分配使载荷高位被污染，守卫比较
+                // （`c > 10`）读到 `(邻接值<<32)|payload` 恒为真（同一插值内两次调用
+                // 均命中 bigerr）。与 Expr::Ok 一致按 inner 的 wasm 宽度取 4+value_size。
+                let value_wasm = inner_chir.wasm_ty;
+                let value_size: i64 =
+                    if value_wasm == ValType::I64 || value_wasm == ValType::F64 { 8 } else { 4 };
+                let total_size = 4 + value_size;
+                let store_align: u32 = if value_size == 8 { 3 } else { 2 };
                 let tmp = self.alloc_local_typed("__res_tmp".into(), ValType::I32);
                 let tmp_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
                 let alloc_call = CHIRExpr::new(
                     CHIRExprKind::Call { func_idx: alloc_idx, args: vec![
-                        CHIRExpr::new(CHIRExprKind::Integer(8), crate::ast::Type::Int32, ValType::I32)
+                        CHIRExpr::new(CHIRExprKind::Integer(total_size), crate::ast::Type::Int32, ValType::I32)
                     ] },
                     crate::ast::Type::Int32, ValType::I32,
                 );
@@ -6816,7 +6865,7 @@ impl<'a> LoweringContext<'a> {
                         crate::ast::Type::Unit, ValType::I32,
                     )),
                     crate::chir::CHIRStmt::Expr(CHIRExpr::new(
-                        CHIRExprKind::Store { ptr: Box::new(tmp_get()), value: Box::new(inner_chir), offset: 4, align: 2 },
+                        CHIRExprKind::Store { ptr: Box::new(tmp_get()), value: Box::new(inner_chir), offset: 4, align: store_align },
                         crate::ast::Type::Unit, ValType::I32,
                     )),
                 ];
@@ -18649,6 +18698,77 @@ impl<'a> LoweringContext<'a> {
         found
     }
 
+    /// w85b（D8）：隐式 this 调用「方法级泛型默认方法」的解析。
+    ///
+    /// 接口默认体（如 `describe`）内 `show<Int64>(x)` 经 `substitute_stmt`
+    /// 后显式类型实参被丢弃，只剩 `show(x)`；而为该 owner 合成的特化默认方法
+    /// 名为 `{cls}.{name}$U`（首参 this）。这里按实参静态类型在 `{cls}.{name}$…`
+    /// 候选中唯一匹配（跳过 this），供默认方法体内无前缀调用解析到特化实例。
+    fn resolve_implicit_generic_method(
+        &self,
+        cls: &str,
+        name: &str,
+        args: &[Expr],
+    ) -> Option<(u32, crate::ast::Type, ValType)> {
+        let prefix = format!("{}.{}$", cls, name);
+        let arg_tys: Vec<crate::ast::Type> =
+            args.iter().map(|a| self.arg_ast_ty(a)).collect::<Option<Vec<_>>>()?;
+        // 收集特化名（去 arity 修饰后唯一基名），按名字稳定排序去重。
+        let mut cand: Vec<(String, u32)> = Vec::new();
+        for (key, &idx) in self.func_indices.iter() {
+            let base = Self::strip_arity_suffix(key);
+            if base.len() <= prefix.len() || !base.starts_with(&prefix) {
+                continue;
+            }
+            cand.push((base.to_string(), idx));
+        }
+        cand.sort_by(|a, b| a.0.cmp(&b.0));
+        cand.dedup_by(|a, b| a.0 == b.0);
+        let mut found: Option<(u32, crate::ast::Type, ValType)> = None;
+        for (base, idx) in cand {
+            let sig = match self
+                .type_ctx
+                .functions
+                .get(&base)
+                .or_else(|| self.type_ctx.functions.get(&format!("{}${}", base, args.len() + 1)))
+            {
+                Some(s) => s,
+                None => continue,
+            };
+            // 首参为 this（Struct(cls)），其余与实参逐一兼容。
+            if sig.params.len() != arg_tys.len() + 1 {
+                continue;
+            }
+            if !matches!(sig.params.first(), Some(crate::ast::Type::Struct(n, _)) if n == cls) {
+                continue;
+            }
+            if !sig
+                .params
+                .iter()
+                .skip(1)
+                .zip(arg_tys.iter())
+                .all(|(p, a)| Self::types_compatible(p, a))
+            {
+                continue;
+            }
+            let ret = self
+                .func_return_types
+                .get(&base)
+                .cloned()
+                .unwrap_or_else(|| sig.return_ty.clone());
+            let ret_wasm = match &ret {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                t => t.to_wasm(),
+            };
+            if found.is_some() {
+                // 多个不同特化都匹配：放弃，避免误选。
+                return None;
+            }
+            found = Some((idx, ret, ret_wasm));
+        }
+        found
+    }
+
     /// w56b：运算符重载（`+`/`==`/`<`/`[]` 等）。`opname` 为 `op_add` 等。
     fn lower_operator_method(
         &mut self,
@@ -22421,6 +22541,55 @@ mod tests {
         let chir = ctx.lower_expr(&pow).unwrap();
         assert_eq!(chir.wasm_ty, ValType::F64);
         assert!(matches!(&chir.kind, CHIRExprKind::MathBinary { op, .. } if op == "pow"));
+    }
+
+    #[test]
+    fn test_w85b_lower_atan2_builtin() {
+        // w85b（D10）：双参 atan2 须降低为 MathBinary{op:"atan2"}（此前落到未知
+        // 函数返回 0 桩），结果类型 Float64。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let atan2 = Expr::Call {
+            name: "atan2".into(),
+            type_args: None,
+            args: vec![Expr::Float(1.0), Expr::Float(-1.0)],
+            named_args: vec![],
+        };
+        let chir = ctx.lower_expr(&atan2).unwrap();
+        assert_eq!(chir.wasm_ty, ValType::F64);
+        assert!(matches!(chir.ty, Type::Float64));
+        assert!(matches!(&chir.kind, CHIRExprKind::MathBinary { op, .. } if op == "atan2"));
+    }
+
+    #[test]
+    fn test_w85b_err_alloc_payload_width() {
+        // w85b（D9）：Expr::Err 的堆对象大小须按载荷宽度取 4+value_size。此前硬编码
+        // 8 字节，Int64 载荷（8 字节）自 offset 4 起写满 8 字节越界 4 字节，邻接
+        // 堆内存污染载荷高位，使 enum where 守卫比较读到错误值。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let err = Expr::Err(Box::new(Expr::Integer(5)));
+        let chir = ctx.lower_expr(&err).unwrap();
+        let block = match &chir.kind {
+            CHIRExprKind::Block(b) => b,
+            other => panic!("期望 Block，实得 {:?}", other),
+        };
+        match &block.stmts[0] {
+            crate::chir::CHIRStmt::Let { value, .. } => match &value.kind {
+                CHIRExprKind::Call { args, .. } => {
+                    assert!(matches!(&args[0].kind, CHIRExprKind::Integer(12)),
+                        "Err(Int64) alloc 大小应为 4+8=12");
+                }
+                other => panic!("期望 __alloc Call，实得 {:?}", other),
+            },
+            other => panic!("期望 Let，实得 {:?}", other),
+        }
     }
 
     #[test]

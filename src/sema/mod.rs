@@ -36796,6 +36796,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_w85b_init_let_field_reassign_rejected() {
+        // w85b（n03）：init 内对无默认初始化器的 let 字段直线重复赋值须拒绝。
+        let errs = assert_invalid(
+            "class C {\n\
+             \x20   let x: Int64\n\
+             \x20   init() { x = 1; x = 2 }\n\
+             }\n\
+             main() { let c = C(); println(c.x) }\n",
+        );
+        assert!(errs.iter().any(|e| e.to_string().contains("不能被重新赋值")),
+            "应报告 let 字段重新赋值，实得 {:?}", errs);
+    }
+
+    #[test]
+    fn test_w85b_init_let_field_conditional_ok() {
+        // w85b（n03）：if/else 逐分支各赋值一次（延迟 let 条件初始化）仍合法。
+        assert_valid(
+            "class C {\n\
+             \x20   let x: Int64\n\
+             \x20   init(v: Int64) { if (v > 0) { x = 1 } else { x = 2 } }\n\
+             \x20   func get(): Int64 { return x }\n\
+             }\n\
+             main() { println(C(5).get()) }\n",
+        );
+    }
+
 
     #[test]
     fn test_validate_legal_overload_not_rejected() {

@@ -112,7 +112,7 @@ fn sorted_insts(insts: &HashSet<(String, Vec<Type>)>) -> Vec<(String, Vec<Type>)
 }
 
 /// 在类型中替换 TypeParam
-fn substitute_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
+pub(crate) fn substitute_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
     match ty {
         Type::TypeParam(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
         // w58c：部分 AST 路径把单大写字母类型参数解析成无实参的 Struct("T")，
@@ -2237,7 +2237,7 @@ fn scan_method_calls(stmts: &[Stmt], out: &mut HashSet<(String, Vec<Type>)>) {
 }
 
 /// w72c：方法级类型实参 → 方法短名修饰后缀（`map` + [Int64] → `map$Int64`）。
-fn method_mangled_short(short: &str, type_args: &[Type]) -> String {
+pub(crate) fn method_mangled_short(short: &str, type_args: &[Type]) -> String {
     if type_args.is_empty() {
         short.to_string()
     } else {
