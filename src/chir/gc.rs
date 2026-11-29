@@ -1499,6 +1499,26 @@ impl GcTypeMap {
         //     经 implements 多超类型引入接口的实现类（后者无法进入 GC 候选，与 ref
         //     槽混用会致非法 wasm）。下方 7c 安全网再收紧为「全部 extends 实现类均为
         //     GC 候选」才真正生效，否则整体退回线性。
+        // 阶段 9c（强制线性安全网）：struct / 枚举实现接口者无法进入 GC struct
+        // （值类型 / 无 RTTI 头）。若同程序另有 class 实现同一接口并走 GC ref 槽，
+        // 二者混用 → 非法 wasm（实测 `expected (ref null $type), found i32`）。故只要
+        // 存在任何 struct/枚举实现接口，即关闭原型走全线性（struct/枚举实现者在强制
+        // 线性下已实测输出正确）。
+        let iface_set: HashSet<&str> =
+            program.interfaces.iter().map(|i| i.name.as_str()).collect();
+        let impl_via_constraint = |name: &str, cons: &[crate::ast::TypeConstraint]| {
+            cons.iter().any(|c| {
+                c.param == name && c.bounds.iter().any(|b| iface_set.contains(b.as_str()))
+            })
+        };
+        let struct_enum_impl_iface = program
+            .structs
+            .iter()
+            .any(|sd| impl_via_constraint(&sd.name, &sd.constraints))
+            || program
+                .enums
+                .iter()
+                .any(|ed| impl_via_constraint(&ed.name, &ed.constraints));
         let proto_iface = match std::env::var("CJWASM_GC_IFACE_PROTO").ok().as_deref() {
             Some("0") | Some("false") | Some("off") => false,
             Some(_) => true,
@@ -1522,6 +1542,7 @@ impl GcTypeMap {
                     .iter()
                     .any(|i| i.methods.iter().any(|m| m.default_body.is_some()));
                 any_extends_impl && !any_multi_impl && !has_default_method_iface
+                    && !struct_enum_impl_iface
             }
         };
         if std::env::var("CJWASM_GC_DEBUG").is_ok() {
@@ -1575,7 +1596,7 @@ impl GcTypeMap {
                 })
                 .map(|c| c.name.clone())
                 .collect();
-            if !bad.is_empty() {
+            if !bad.is_empty() || struct_enum_impl_iface {
                 // 连同已进 GC 的实现类一起排除，保证全线性一致。
                 let mut all_impl: HashSet<String> = program
                     .classes
