@@ -397,12 +397,24 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             return Ok(chir);
         }
         // G6：整体回退该类及其子类，并紧凑重排剩余类型索引。
+        // G8/--gc 补强：String ref 被写入线性槽（典型：`Any` 线性盒
+        // `[tag][payload]` 装载 String）时，wasm 会因 ref→i32 存储类型不符而
+        // 非法。此处与类安全网同构：整程序 String 回退线性后重降一次。
+        if bad.remove(STRING_REF_LEAK) {
+            if gc_types.gc_string() {
+                gc_types.disable_string();
+                continue;
+            }
+        }
         gc_types.exclude(&bad);
     }
     lower_program_with(program, &type_ctx, &gc_types)
 }
 
 /// 收集 CHIR 中「出现在线性容器类型里的已登记类」。
+/// 哨兵：某 String ref 被写入线性槽（`Any` 线性盒等）。非类名，触发 String 回退。
+const STRING_REF_LEAK: &str = "\u{0}__gc_string_ref_leak";
+
 fn collect_chir_unsafe(
     block: &crate::chir::CHIRBlock,
     map: &GcTypeMap,
@@ -569,6 +581,12 @@ fn collect_chir_expr(
             scan(ptr, out); scan(value, out);
             // Store 恒写线性内存：ref 值流入即违反 R2 → 该类回退。
             collect_ref_class_in_expr(value, map, out);
+            // String ref 写入线性槽（如 Any 线性盒 payload）→ String 回退。
+            if matches!(value.wasm_ty, ValType::Ref(_))
+                && matches!(value.ty, Type::String)
+            {
+                out.insert(STRING_REF_LEAK.to_string());
+            }
         }
         K::If { cond, then_block, else_block } => {
             scan(cond, out);
@@ -586,6 +604,10 @@ fn collect_chir_expr(
             // 线性槽；回溯内层 ref 类并回退。
             if matches!(from_ty, ValType::Ref(_)) && !matches!(to_ty, ValType::Ref(_)) {
                 collect_ref_class_in_expr(expr, map, out);
+                // String ref 被强转为线性 i32（Any 盒）→ String 回退。
+                if matches!(expr.ty, Type::String) {
+                    out.insert(STRING_REF_LEAK.to_string());
+                }
             }
         }
         K::ArrayNew { len, init } => { scan(len, out); scan(init, out); }
