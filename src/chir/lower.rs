@@ -1534,6 +1534,9 @@ fn lower_program_with(
             + if gc_types.gc_string() { GC_STRING_HELPERS.len() as u32 } else { 0 };
         for (k, name) in gc_types.gc_arraylist_rt_names().iter().enumerate() {
             func_indices.insert(name.clone(), al_base + k as u32);
+            if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+                eprintln!("[gc] al-helper {} idx={}", name, al_base + k as u32);
+            }
         }
     }
 
