@@ -958,7 +958,9 @@ impl TypeInferenceContext {
                 "trimAscii" | "toAsciiLower" | "toAsciiUpper"
                 | "padStart" | "padEnd" => return Ok(Type::String),
                 "split" | "lines" => return Ok(Type::Array(Box::new(Type::String))),
-                "count" => return Ok(Type::Int64),
+                // w75b（项 4）：String.size() 返回 Int64（此前缺项落 Int32 兜底，
+                // 使 `s => s.size` 的 λ 返回类型被误判，方法级类型实参推断失败）。
+                "size" | "count" => return Ok(Type::Int64),
                 // compare 返回 Ordering 枚举（LT/EQ/GT），与 cjc 一致
                 "compare" => return Ok(Type::Struct("Ordering".to_string(), vec![])),
                 "toInt64" => return Ok(Type::Int64),

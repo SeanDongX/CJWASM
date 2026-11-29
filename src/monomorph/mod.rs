@@ -1051,6 +1051,84 @@ fn collect_instantiations(
         }
     }
 
+    // w75b（项 5）：类/结构体/extend/接口默认体的方法体（含构造函数、static_init、
+    // deinit）中出现的泛型构造/调用实参同样要收集。此前只扫描顶层函数体，使
+    // `class A { static func make() { PublicGeneric<Float32>(1.5) } }` 的
+    // `PublicGeneric<Float32>` 实例不生成，构造落回泛型模板（Float32 载荷被按
+    // Int64 处理 → 输出 1）。迭代到不动点（方法体内可能引出新的泛型实例）。
+    loop {
+        let before = func_insts.len() + struct_insts.len()
+            + enum_insts.len() + class_insts.len();
+        {
+            let mut scan = |stmts: &[Stmt],
+                            fi: &mut HashSet<(String, Vec<Type>)>,
+                            si: &mut HashSet<(String, Vec<Type>)>,
+                            ei: &mut HashSet<(String, Vec<Type>)>,
+                            ci: &mut HashSet<(String, Vec<Type>)>| {
+                for stmt in stmts {
+                    let mut visit = |e: &Expr| {
+                        visit_expr(
+                            e,
+                            &generic_functions,
+                            &generic_structs,
+                            &generic_enums,
+                            &generic_classes,
+                            fi, si, ei, ci,
+                        )
+                    };
+                    stmt.walk(&mut visit);
+                }
+            };
+            for c in &program.classes {
+                for m in &c.methods {
+                    scan(&m.func.body, &mut func_insts, &mut struct_insts,
+                         &mut enum_insts, &mut class_insts);
+                }
+                if let Some(i) = &c.init {
+                    scan(&i.body, &mut func_insts, &mut struct_insts,
+                         &mut enum_insts, &mut class_insts);
+                }
+                for i in &c.inits {
+                    scan(&i.body, &mut func_insts, &mut struct_insts,
+                         &mut enum_insts, &mut class_insts);
+                }
+                if let Some(d) = &c.deinit {
+                    scan(d, &mut func_insts, &mut struct_insts,
+                         &mut enum_insts, &mut class_insts);
+                }
+                if let Some(s) = &c.static_init {
+                    scan(s, &mut func_insts, &mut struct_insts,
+                         &mut enum_insts, &mut class_insts);
+                }
+            }
+            for s in &program.structs {
+                for i in &s.inits {
+                    scan(&i.body, &mut func_insts, &mut struct_insts,
+                         &mut enum_insts, &mut class_insts);
+                }
+            }
+            for e in &program.extends {
+                for m in &e.methods {
+                    scan(&m.body, &mut func_insts, &mut struct_insts,
+                         &mut enum_insts, &mut class_insts);
+                }
+            }
+            for it in &program.interfaces {
+                for m in &it.methods {
+                    if let Some(b) = &m.default_body {
+                        scan(b, &mut func_insts, &mut struct_insts,
+                             &mut enum_insts, &mut class_insts);
+                    }
+                }
+            }
+        }
+        let after = func_insts.len() + struct_insts.len()
+            + enum_insts.len() + class_insts.len();
+        if after == before {
+            break;
+        }
+    }
+
     // P3.1: 从无显式 type_args 的调用点推断泛型函数实例化
 
     /// 类型统一：将 pattern 中的 TypeParam 绑定到 concrete 中的具体类型
@@ -2107,6 +2185,229 @@ fn scan_implicit_static_method_calls(
     }
 }
 
+/// w75b（项 4）：收集「实例方法隐式方法级类型实参」调用——实参为 λ 且方法
+/// 泛型（如 `b.map { s => s.size }`）。由接收者静态类型获得类级实参代入 λ
+/// 形参类型，再用 `TypeInferenceContext` 推断 λ 体返回类型，绑定方法级类型
+/// 参数（如 `U = Int64`）。
+fn collect_implicit_lambda_method_insts(program: &Program) -> HashSet<(String, Vec<Type>)> {
+    use crate::chir::type_inference::TypeInferenceContext;
+    let ctx = TypeInferenceContext::from_program(program);
+    let mut out: HashSet<(String, Vec<Type>)> = HashSet::new();
+    for f in &program.functions {
+        scan_body_lambda_calls(program, &ctx, &f.params, &f.body, &mut out);
+    }
+    for c in &program.classes {
+        for m in &c.methods {
+            scan_body_lambda_calls(program, &ctx, &m.func.params, &m.func.body, &mut out);
+        }
+        if let Some(i) = &c.init {
+            scan_body_lambda_calls(program, &ctx, &i.params, &i.body, &mut out);
+        }
+        for i in &c.inits {
+            scan_body_lambda_calls(program, &ctx, &i.params, &i.body, &mut out);
+        }
+        if let Some(d) = &c.deinit {
+            scan_body_lambda_calls(program, &ctx, &[], d, &mut out);
+        }
+        if let Some(s) = &c.static_init {
+            scan_body_lambda_calls(program, &ctx, &[], s, &mut out);
+        }
+    }
+    for it in &program.interfaces {
+        for m in &it.methods {
+            if let Some(b) = &m.default_body {
+                scan_body_lambda_calls(program, &ctx, &m.params, b, &mut out);
+            }
+        }
+    }
+    for e in &program.extends {
+        for m in &e.methods {
+            scan_body_lambda_calls(program, &ctx, &m.params, &m.body, &mut out);
+        }
+    }
+    out
+}
+
+/// w75b（项 4）：扫描函数体中的「隐式方法级泛型 + λ 实参」调用。
+fn scan_body_lambda_calls(
+    program: &Program,
+    ctx: &crate::chir::type_inference::TypeInferenceContext,
+    params: &[Param],
+    body: &[Stmt],
+    out: &mut HashSet<(String, Vec<Type>)>,
+) {
+    if body.is_empty() {
+        return;
+    }
+    let mut locals: HashMap<String, Type> = HashMap::new();
+    for p in params {
+        if !matches!(p.ty, Type::TypeParam(_)) {
+            locals.insert(p.name.clone(), p.ty.clone());
+        }
+    }
+    collect_annot_locals(body, &mut locals);
+    for s in body {
+        s.walk(&mut |e: &Expr| {
+            let Expr::MethodCall {
+                object,
+                method,
+                args,
+                named_args,
+                type_args: None,
+                ..
+            } = e
+            else {
+                return;
+            };
+            if !named_args.is_empty() {
+                return;
+            }
+            let Some(Type::Struct(recv_base, recv_args)) = infer_ast_ty(object, &locals) else {
+                return;
+            };
+            for c in &program.classes {
+                if c.name != recv_base {
+                    continue;
+                }
+                for m in &c.methods {
+                    let short = m.func.name.rsplit('.').next().unwrap_or(m.func.name.as_str());
+                    if short == method.as_str()
+                        && !m.func.type_params.is_empty()
+                        && m.func.params.len() == args.len()
+                    {
+                        if let Some(tas) = infer_lambda_tas(
+                            &c.type_params, &recv_args, &m.func.params,
+                            &m.func.type_params, args, &locals, ctx,
+                        ) {
+                            out.insert((method.clone(), tas));
+                        }
+                    }
+                }
+            }
+            for it in &program.interfaces {
+                if it.name != recv_base {
+                    continue;
+                }
+                for m in &it.methods {
+                    if m.name == *method
+                        && !m.type_params.is_empty()
+                        && m.params.len() == args.len()
+                    {
+                        if let Some(tas) = infer_lambda_tas(
+                            &it.type_params, &recv_args, &m.params,
+                            &m.type_params, args, &locals, ctx,
+                        ) {
+                            out.insert((method.clone(), tas));
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// w75b（项 4）：由类级实参代入 + λ 体类型推断，绑定方法级类型参数。
+fn infer_lambda_tas(
+    class_tps: &[String],
+    recv_args: &[Type],
+    params: &[Param],
+    method_tps: &[String],
+    args: &[Expr],
+    locals: &HashMap<String, Type>,
+    ctx: &crate::chir::type_inference::TypeInferenceContext,
+) -> Option<Vec<Type>> {
+    if method_tps.is_empty() {
+        return None;
+    }
+    let mut cb: HashMap<String, Type> = HashMap::new();
+    if class_tps.len() == recv_args.len() {
+        for (tp, a) in class_tps.iter().zip(recv_args.iter()) {
+            cb.insert(tp.clone(), a.clone());
+        }
+    }
+    let mut mb: HashMap<String, Type> = HashMap::new();
+    for (p, a) in params.iter().zip(args.iter()) {
+        let pty = substitute_type(&p.ty, &cb);
+        match (&pty, a) {
+            (Type::Function { params: fps, ret }, Expr::Lambda { params: lps, body, .. }) => {
+                let mut sub = ctx.clone();
+                for ((n, _), ft) in lps.iter().zip(fps.iter()) {
+                    sub.add_local(n.clone(), ft.clone());
+                }
+                for (k, v) in locals {
+                    sub.add_local(k.clone(), v.clone());
+                }
+                if let Ok(bt) = sub.infer_expr(body) {
+                    if let Some(Type::TypeParam(m)) = ret.as_ref().as_ref() {
+                        if !contains_type_param(&bt)
+                            && !matches!(bt, Type::Unit | Type::Nothing)
+                        {
+                            mb.insert(m.clone(), bt);
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let Some(at) = infer_static_arg_ast_type(a) {
+                    unify_static_tp(&pty, &at, &mut mb);
+                }
+            }
+        }
+    }
+    let tas: Option<Vec<Type>> =
+        method_tps.iter().map(|tp| mb.get(tp).cloned()).collect();
+    tas.filter(|v| !v.is_empty())
+}
+
+/// w75b（项 4）：从 AST 表达式读取静态类型（局部变量注解 / 构造 / 强制转换）。
+fn infer_ast_ty(e: &Expr, locals: &HashMap<String, Type>) -> Option<Type> {
+    match e {
+        Expr::Var(n) => locals.get(n).cloned(),
+        Expr::ConstructorCall { name, type_args, .. }
+        | Expr::StructInit { name, type_args, .. } => Some(Type::Struct(
+            name.clone(),
+            type_args.clone().unwrap_or_default(),
+        )),
+        Expr::Call { name, type_args: Some(tas), args, named_args, .. }
+            if args.is_empty() && named_args.is_empty() =>
+        {
+            Some(Type::Struct(name.clone(), tas.clone()))
+        }
+        Expr::Cast { target_ty, .. } => Some(target_ty.clone()),
+        _ => None,
+    }
+}
+
+/// w75b（项 4）：收集函数体内带类型注解/可推断的局部绑定类型。
+fn collect_annot_locals(stmts: &[Stmt], locals: &mut HashMap<String, Type>) {
+    for s in stmts {
+        match s {
+            Stmt::Let { pattern, ty, value } | Stmt::Var { pattern, ty, value } => {
+                let t = ty.clone().or_else(|| infer_ast_ty(value, locals));
+                if let Some(t) = t {
+                    if !matches!(t, Type::TypeParam(_)) {
+                        if let Pattern::Binding(n) = pattern {
+                            locals.insert(n.clone(), t);
+                        }
+                    }
+                }
+            }
+            Stmt::Const { name, ty, value, .. } => {
+                if let Some(t) = ty.clone().or_else(|| infer_ast_ty(value, locals)) {
+                    locals.insert(name.clone(), t);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::WhileLet { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::UnsafeBlock { body } => collect_annot_locals(body, locals),
+            _ => {}
+        }
+    }
+}
+
 /// w72c：收集方法级泛型调用 `obj.method<T,...>(...)` 的具体类型实参。
 ///
 /// 仅保留能对应到某个类上「同名、同元数类型参数」泛型方法定义的实例化，避免
@@ -2153,6 +2454,10 @@ fn collect_method_insts(program: &Program) -> Vec<(String, Vec<Type>)> {
             scan_implicit_static_method_calls(&m.body, program, &mut raw);
         }
     }
+    // w75b（项 4）：`b.map { s => s.size }` —— 实例方法泛型实参由 λ 体返回类型推断
+    // （无显式 `<U>`）。收集到的 (方法短名, 类型实参) 使 monomorph 生成
+    // `GenBox$String.map$Int64` 等特化方法，调用点方可解析到它。
+    raw.extend(collect_implicit_lambda_method_insts(program));
 
     let mut out: Vec<(String, Vec<Type>)> = raw
         .into_iter()
@@ -3450,6 +3755,52 @@ pub fn monomorphize_program(program: &mut Program) {
         func.body = new_body;
     }
 
+    // w75b（项 5）：非泛型类/扩展方法体内的泛型构造/调用按单态化重写表改名
+    // （`PublicGeneric<Float32>(1.5)` → `PublicGeneric$Float32(1.5)`）。此前这些
+    // 成员体只做方法调用改名（下方 method_only 段），构造仍指向泛型模板名，
+    // 使载荷按未实例化类型处理（Float32 被截断为 Int64）。对已特化的泛型实例
+    // 方法体重复代入是幂等的（名字已修饰、type_args 已清空）。
+    {
+        let empty = HashMap::new();
+        let sub_body = |body: &mut Vec<Stmt>| {
+            let taken = std::mem::take(body);
+            *body = taken
+                .into_iter()
+                .map(|s| substitute_stmt(s, &empty, &rewrites))
+                .collect();
+        };
+        for c in program.classes.iter_mut() {
+            if !c.type_params.is_empty() {
+                continue;
+            }
+            for m in c.methods.iter_mut() {
+                sub_body(&mut m.func.body);
+            }
+            if let Some(i) = c.init.as_mut() {
+                sub_body(&mut i.body);
+            }
+            for i in c.inits.iter_mut() {
+                sub_body(&mut i.body);
+            }
+            if let Some(d) = c.deinit.as_mut() {
+                sub_body(d);
+            }
+            if let Some(s) = c.static_init.as_mut() {
+                sub_body(s);
+            }
+            for f in c.fields.iter_mut() {
+                if let Some(d) = f.default.take() {
+                    f.default = Some(substitute_expr(d, &empty, &rewrites));
+                }
+            }
+        }
+        for ext in program.extends.iter_mut() {
+            for m in ext.methods.iter_mut() {
+                sub_body(&mut m.body);
+            }
+        }
+    }
+
     // w72c：类/扩展方法体内的显式泛型方法调用改名。非泛型类的普通方法不经过
     // 类级特化流程，故在此统一改名（仅改方法调用，不动构造/函数调用，避免对
     // 既有已完成 lowering 布局的二次改写；对已特化方法体重复代入是幂等的）。
@@ -3615,6 +3966,69 @@ mod tests {
         };
         monomorphize_program(&mut program);
         assert!(program.functions.is_empty());
+    }
+
+    /// 解析源码为 Program（测试辅助）。
+    fn parse_program_w75b(src: &str) -> Program {
+        let lexer = crate::lexer::Lexer::new(src);
+        let tokens: Result<Vec<_>, _> = lexer.collect();
+        let tokens = tokens.expect("词法分析应成功");
+        crate::parser::Parser::new(tokens)
+            .with_source(src)
+            .parse_program()
+            .expect("语法分析应成功")
+    }
+
+    /// w75b（项 4/5）：非泛型类方法体内的泛型构造驱动实例化并改名；泛型方法的
+    /// 隐式类型实参（λ 体推断）生成 `map$Int64` 特化。
+    #[test]
+    fn test_w75b_class_body_ctor_and_implicit_method_args() {
+        let mut program = parse_program_w75b(
+            "class PublicGeneric<T> {\n\
+                 let v: T\n\
+                 init(v: T) { this.v = v }\n\
+                 func get(): T { return v }\n\
+             }\n\
+             class Maker {\n\
+                 static func make(): PublicGeneric<Float32> {\n\
+                     return PublicGeneric<Float32>(1.5)\n\
+                 }\n\
+             }\n\
+             interface Box<T> {\n\
+                 func get(): T\n\
+                 func map<U>(f: (T) -> U): Box<U>\n\
+             }\n\
+             class GenBox<T> <: Box<T> {\n\
+                 let v: T\n\
+                 init(v: T) { this.v = v }\n\
+                 public func get(): T { return v }\n\
+                 public func map<U>(f: (T) -> U): Box<U> {\n\
+                     return GenBox<U>(f(v))\n\
+                 }\n\
+             }\n\
+             func useIt(b: Box<String>) {\n\
+                 let n = b.map { s => s.size }\n\
+                 println(n)\n\
+             }\n\
+             main() { useIt(GenBox<String>(\"a\")) }\n",
+        );
+        monomorphize_program(&mut program);
+        let names: Vec<String> = program.classes.iter().map(|c| c.name.clone()).collect();
+        // 项 5：类静态方法体内的构造实例被收集并生成特化类
+        assert!(names.contains(&"PublicGeneric$Float32".to_string()), "classes={:?}", names);
+        // 项 5：该构造已在方法体内改名（否则构造落回泛型模板）
+        let maker = program.classes.iter().find(|c| c.name == "Maker").expect("Maker 缺失");
+        let body = format!("{:?}", maker.methods[0].func.body);
+        assert!(body.contains("PublicGeneric$Float32"), "body={}", body);
+        // 项 4：λ 体推断出的 map$Int64 特化方法已生成
+        let gb = program.classes.iter().find(|c| c.name == "GenBox$String").expect("GenBox$String 缺失");
+        assert!(
+            gb.methods.iter().any(|m| {
+                m.func.name.rsplit('.').next().unwrap_or("") == "map$Int64"
+            }),
+            "methods={:?}",
+            gb.methods.iter().map(|m| m.func.name.clone()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

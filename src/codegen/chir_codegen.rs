@@ -124,6 +124,12 @@ const RT_HASHMAP_REMOVE_STRUCT: &str = "__hashmap_remove_struct";
 // call_indirect 派发到 __option_eq_i64；put 的桶选择用 __option_hash_i64）。
 const RT_OPTION_HASH_I64: &str = "__option_hash_i64";
 const RT_OPTION_EQ_I64: &str = "__option_eq_i64";
+// w75b（项 3）：Option<String> 键按字符串内容哈希/相等；Option<class> 键按
+// 对象指针（载荷即对象指针）哈希/相等。
+const RT_OPTION_HASH_STR: &str = "__option_hash_str";
+const RT_OPTION_EQ_STR: &str = "__option_eq_str";
+const RT_OPTION_HASH_PTR: &str = "__option_hash_ptr";
+const RT_OPTION_EQ_PTR: &str = "__option_eq_ptr";
 // w54c: 无符号 i64 → 字符串（UInt64/UIntNative 打印）
 const RT_U64_TO_STR: &str = "__u64_to_str";
 // w54b: String API / 迭代 / 插值余项（追加于末尾，保持既有助手索引稳定）
@@ -286,6 +292,9 @@ const RT_NAMES: &[&str] = &[
     RT_HASHMAP_PUT_STRUCT, RT_HASHMAP_GET_STRUCT, RT_HASHMAP_CONTAINS_STRUCT, RT_HASHMAP_REMOVE_STRUCT,
     // w74b（D5）：Option<i64 载荷> 作 HashMap 键的哈希/相等（追加于末尾；lower.rs 镜像须同步）
     RT_OPTION_HASH_I64, RT_OPTION_EQ_I64,
+    // w75b（项 3）：Option<String> 按内容、Option<class> 按对象指针作 HashMap 键
+    // 的哈希/相等（追加于末尾；lower.rs 镜像须同步）
+    RT_OPTION_HASH_STR, RT_OPTION_EQ_STR, RT_OPTION_HASH_PTR, RT_OPTION_EQ_PTR,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1068,6 +1077,11 @@ impl CHIRCodeGen {
             // w74b（D5）：Option 键助手
             (RT_OPTION_HASH_I64, vec![ValType::I32]),
             (RT_OPTION_EQ_I64, vec![ValType::I32, ValType::I32]),
+            // w75b（项 3）：Option<String>/Option<class> 键助手
+            (RT_OPTION_HASH_STR, vec![ValType::I32]),
+            (RT_OPTION_EQ_STR, vec![ValType::I32, ValType::I32]),
+            (RT_OPTION_HASH_PTR, vec![ValType::I32]),
+            (RT_OPTION_EQ_PTR, vec![ValType::I32, ValType::I32]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -1785,6 +1799,16 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_i32_i64);
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
+        // w75b（项 3）: __option_hash_str/__option_hash_ptr: (i32) → i64；
+        // __option_eq_str/__option_eq_ptr: (i32, i32) → i32（复用同一类型索引）
+        functions.function(ty_i32_i64);
+        rt_type_indices.push(ty_i32_i64);
+        functions.function(ty_i32i32_i32);
+        rt_type_indices.push(ty_i32i32_i32);
+        functions.function(ty_i32_i64);
+        rt_type_indices.push(ty_i32_i64);
+        functions.function(ty_i32i32_i32);
+        rt_type_indices.push(ty_i32i32_i32);
         rt_type_indices
     }
 
@@ -1993,6 +2017,11 @@ impl CHIRCodeGen {
         // w74b（D5）: Option 键哈希/相等助手（顺序须与 RT_NAMES 一致）
         codes.function(&self.build_rt_option_hash_i64());
         codes.function(&self.build_rt_option_eq_i64());
+        // w75b（项 3）: Option<String> 内容 / Option<class> 指针键助手
+        codes.function(&self.build_rt_option_hash_str(self.func_indices[RT_STR_HASH]));
+        codes.function(&self.build_rt_option_eq_str(self.func_indices[RT_CHK_STR_EQ]));
+        codes.function(&Self::build_rt_option_hash_ptr());
+        codes.function(&Self::build_rt_option_eq_ptr());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -12859,6 +12888,95 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(0)); f.instruction(&I64Load(mem(4, 3)));
         f.instruction(&LocalGet(1)); f.instruction(&I64Load(mem(4, 3)));
         f.instruction(&I64Eq);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// w75b（项 3）：`__option_hash_str(opt: i32) -> i64` —— Option<String> 键。
+    /// None（tag==0）固定哈希 0；Some(s) 对载荷字符串（offset 4 的指针）调用
+    /// `__str_hash` 做内容哈希。
+    fn build_rt_option_hash_str(&self, str_hash_idx: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // param 0=opt
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(0, 2))); f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I64)));
+        f.instruction(&I64Const(0));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&Call(str_hash_idx));
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// w75b（项 3）：`__option_eq_str(a: i32, b: i32) -> i32` —— Option<String> 键的
+    /// 相等：tag 不同不等；同为 None 相等；同为 Some 按字符串内容比较。
+    fn build_rt_option_eq_str(&self, str_eq_idx: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // params 0=a,1=b
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalGet(1)); f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Ne);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&I32Const(0));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(0, 2))); f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&I32Const(1));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&LocalGet(1)); f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&Call(str_eq_idx));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// w75b（项 3）：`__option_hash_ptr(opt: i32) -> i64` —— Option<class> 键。
+    /// None 固定哈希 0；Some(obj) 以对象指针值（零扩展 i64）作哈希（等值对象同址）。
+    fn build_rt_option_hash_ptr() -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // param 0=opt
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(0, 2))); f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I64)));
+        f.instruction(&I64Const(0));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// w75b（项 3）：`__option_eq_ptr(a: i32, b: i32) -> i32` —— Option<class> 键的
+    /// 相等：tag 不同不等；同为 None 相等；同为 Some 比较对象指针。
+    fn build_rt_option_eq_ptr() -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // params 0=a,1=b
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalGet(1)); f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Ne);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&I32Const(0));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(0, 2))); f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&I32Const(1));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&LocalGet(1)); f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&I32Eq);
         f.instruction(&End);
         f.instruction(&End);
         f.instruction(&End);

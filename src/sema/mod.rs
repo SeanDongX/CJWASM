@@ -52,10 +52,23 @@ pub fn analyze(program: &Program) -> SemanticContext {
                 || !func.type_params.is_empty()
                 || func.body.is_empty()
                 || known.contains_key(&func.name)
+                // w75b：入口 main 不参与推断——cjc 的 `main()` 入口契约为 Unit
+                // （`return 0` 被丢弃），推断为 Int64 会改变入口 ABI（wasmtime
+                // 回显返回值），破坏既有示例/确定性基线。
+                || func.name == "main"
             {
                 continue;
             }
-            if let Some(inferred) = infer_return_from_body(&func.body, &known) {
+            // w75b（项 1）：形参入推断作用域，使 `return { b => a + b }`
+            // 这类引用形参/闭合变量的 return 表达式可推断出返回类型。
+            let local_known = {
+                let mut k = known.clone();
+                for p in &func.params {
+                    k.insert(p.name.clone(), p.ty.clone());
+                }
+                k
+            };
+            if let Some(inferred) = infer_return_from_body(&func.body, &local_known) {
                 known.insert(func.name.clone(), inferred.clone());
                 ctx.inferred_return_types.insert(func.name.clone(), inferred);
                 changed = true;
@@ -85,7 +98,21 @@ pub fn analyze(program: &Program) -> SemanticContext {
                 {
                     continue;
                 }
-                if let Some(inferred) = infer_return_from_body(&m.func.body, &known) {
+                // w75b（项 1）：方法作用域内形参、this/self 与实例字段入推断作用域。
+                let local_known = {
+                    let mut k = known.clone();
+                    for p in &m.func.params {
+                        k.insert(p.name.clone(), p.ty.clone());
+                    }
+                    let cls_ty = Type::Struct(cls.name.clone(), vec![]);
+                    k.insert("this".to_string(), cls_ty.clone());
+                    k.insert("self".to_string(), cls_ty);
+                    for f in &cls.fields {
+                        k.insert(f.name.clone(), f.ty.clone());
+                    }
+                    k
+                };
+                if let Some(inferred) = infer_return_from_body(&m.func.body, &local_known) {
                     known.insert(m.func.name.clone(), inferred.clone());
                     ctx.inferred_return_types.insert(m.func.name.clone(), inferred);
                     changed = true;
@@ -104,12 +131,19 @@ pub fn analyze(program: &Program) -> SemanticContext {
 // ─── 内部辅助函数 ────────────────────────────────────────────────────────────
 
 /// 从函数体推断返回类型
+///
+/// w75b（项 1）：递归收集函数体内**全部** `return` 表达式（穿过 if/else、
+/// match、block、循环体），仅当全部返回类型一致时采用；不一致则保守放弃
+/// （避免把 Unit 函数误判为有返回值）。无显式 return 时再看末尾表达式。
 fn infer_return_from_body(body: &[Stmt], known: &HashMap<String, Type>) -> Option<Type> {
-    // 先扫描显式 return 语句
-    for stmt in body {
-        if let Some(ty) = scan_stmt_for_return(stmt, known) {
-            return Some(ty);
+    let mut rets: Vec<Type> = Vec::new();
+    collect_return_types(body, known, &mut rets);
+    if !rets.is_empty() {
+        let first = rets[0].clone();
+        if rets.iter().all(|t| *t == first) {
+            return Some(first);
         }
+        return None;
     }
     // 再检查末尾表达式语句
     if let Some(Stmt::Expr(last_expr)) = body.last() {
@@ -118,38 +152,69 @@ fn infer_return_from_body(body: &[Stmt], known: &HashMap<String, Type>) -> Optio
     None
 }
 
-/// 递归扫描语句，寻找 return 语句的类型
-fn scan_stmt_for_return(stmt: &Stmt, known: &HashMap<String, Type>) -> Option<Type> {
+/// 递归收集语句序列中的 return 表达式类型（w75b）。
+fn collect_return_types(stmts: &[Stmt], known: &HashMap<String, Type>, out: &mut Vec<Type>) {
+    for stmt in stmts {
+        collect_return_types_stmt(stmt, known, out);
+    }
+}
+
+/// 收集单条语句中的 return 表达式类型（w75b）。
+fn collect_return_types_stmt(stmt: &Stmt, known: &HashMap<String, Type>, out: &mut Vec<Type>) {
     match stmt {
-        Stmt::Return(Some(expr)) => infer_expr(expr, known),
-        Stmt::Expr(expr) => {
-            // 只有 if/match/block 才可能是末尾值；其他表达式不作为 return 源
-            match expr {
-                Expr::If { then_branch, .. } => infer_expr(then_branch, known),
-                Expr::Match { arms, .. } => {
-                    for arm in arms {
-                        if let Some(ty) = infer_expr(&arm.body, known) {
-                            return Some(ty);
-                        }
-                    }
-                    None
-                }
-                Expr::Block(stmts, trailing) => {
-                    if let Some(tr) = trailing {
-                        return infer_expr(tr, known);
-                    }
-                    for s in stmts.iter().rev() {
-                        if let Some(ty) = scan_stmt_for_return(s, known) {
-                            return Some(ty);
-                        }
-                    }
-                    None
-                }
-                _ => None,
+        Stmt::Return(Some(expr)) => {
+            if let Some(t) = infer_expr(expr, known) {
+                out.push(t);
             }
         }
-        _ => None,
+        // return（无值）不参与返回类型推断。
+        Stmt::Return(None) => {}
+        Stmt::Expr(expr) => collect_return_types_expr(expr, known, out),
+        // 循环体中的 return 同样决定函数返回类型。
+        Stmt::While { body, .. }
+        | Stmt::WhileLet { body, .. }
+        | Stmt::DoWhile { body, .. }
+        | Stmt::For { body, .. }
+        | Stmt::Loop { body } => collect_return_types(body, known, out),
+        _ => {}
     }
+}
+
+/// 收集表达式内嵌语句中的 return 表达式类型（w75b）。
+///
+/// 不进入嵌套 lambda（其 return 属于 lambda 自身）。
+fn collect_return_types_expr(expr: &Expr, known: &HashMap<String, Type>, out: &mut Vec<Type>) {
+    match expr {
+        Expr::If { then_branch, else_branch, .. }
+        | Expr::IfLet { then_branch, else_branch, .. } => {
+            collect_return_types_expr(then_branch, known, out);
+            if let Some(e) = else_branch {
+                collect_return_types_expr(e, known, out);
+            }
+        }
+        Expr::Block(stmts, trailing) => {
+            collect_return_types(stmts, known, out);
+            if let Some(tr) = trailing {
+                collect_return_types_expr(tr, known, out);
+            }
+        }
+        Expr::Match { arms, .. } => {
+            for arm in arms {
+                collect_return_types_expr(&arm.body, known, out);
+            }
+        }
+        Expr::Try(inner) => collect_return_types_expr(inner, known, out),
+        // 嵌套 lambda 的 return 不属于外层函数。
+        Expr::Lambda { .. } => {}
+        _ => {}
+    }
+}
+
+/// 递归扫描语句，寻找 return 语句的类型（w75b：基于递归收集器，取第一个）。
+fn scan_stmt_for_return(stmt: &Stmt, known: &HashMap<String, Type>) -> Option<Type> {
+    let mut rets: Vec<Type> = Vec::new();
+    collect_return_types_stmt(stmt, known, &mut rets);
+    rets.into_iter().next()
 }
 
 /// 从表达式推断 AST 类型（不依赖 CodeGen 状态，纯静态推断）
@@ -282,10 +347,20 @@ pub fn infer_expr(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
         Expr::Lambda {
             params,
             return_type,
+            body,
             ..
         } => {
             let param_types: Vec<Type> = params.iter().map(|(_, t)| t.clone()).collect();
-            let ret = return_type.clone();
+            // w75b（项 1）：无显式返回标注的 lambda，返回类型由 lambda 体推断
+            // （形参入作用域），使 `return { b => a + b }` 的函数类型为
+            // `(Int64) -> Int64` 而非 `(Int64) -> Unit`。
+            let ret = return_type.clone().or_else(|| {
+                let mut inner = known.clone();
+                for (n, t) in params {
+                    inner.insert(n.clone(), t.clone());
+                }
+                infer_expr(body, &inner)
+            });
             Some(Type::Function {
                 params: param_types,
                 ret: Box::new(ret),
@@ -35838,8 +35913,37 @@ mod tests {
     }
 
 
-    // ─── validate_program: 语义校验 ─────────────────────────────────────────
+    /// w75b（项 1）：无返回标注函数的返回类型推断——闭包取函数类型（返回类型由
+    /// λ 体推断）、if/else 各分支 return 一致时采用该类型、末尾表达式作返回值。
+    #[test]
+    fn test_analyze_w75b_unannotated_returns() {
+        let program = program_of(
+            "func add2(a: Int64) { return { b => a + b } }\n\
+             func sign(x: Int64) { if (x > 0) { return \"pos\" } else { return \"neg\" } }\n\
+             func lastD(x: Int64) { x * 2 }\n\
+             main() {}\n",
+        );
+        let ctx = analyze(&program);
+        assert_eq!(
+            ctx.inferred_return_types.get("sign"),
+            Some(&Type::String),
+            "if/else 分支 return 应推断 String"
+        );
+        assert_eq!(
+            ctx.inferred_return_types.get("lastD"),
+            Some(&Type::Int64),
+            "末尾表达式应推断 Int64"
+        );
+        match ctx.inferred_return_types.get("add2") {
+            Some(Type::Function { params, ret }) => {
+                assert_eq!(params, &vec![Type::Int64]);
+                assert_eq!(ret.as_ref().as_ref(), Some(&Type::Int64));
+            }
+            other => panic!("add2 应推断为 (Int64) -> Int64，实际 {:?}", other),
+        }
+    }
 
+    // ─── validate_program: 语义校验 ─────────────────────────────────────────
     /// 直接走 lexer + parser 得到 AST（不经过 pipeline 的校验），便于测试 validate_program。
     fn program_of(source: &str) -> Program {
         let lexer = crate::lexer::Lexer::new(source);

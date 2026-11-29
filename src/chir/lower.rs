@@ -88,7 +88,13 @@ pub fn lower_function(
         }
     }
 
-    let return_ty = func.return_type.clone().unwrap_or(crate::ast::Type::Unit);
+    // w75b（项 1）：无返回标注的函数使用 sema 推断的返回类型（见 lower_program
+    // 构建的 func_return_types 表），否则返回闭包/标量的函数会落成 Unit。
+    let return_ty = func
+        .return_type
+        .clone()
+        .or_else(|| func_return_types.get(&func.name).cloned())
+        .unwrap_or(crate::ast::Type::Unit);
     let return_wasm = match &return_ty {
         crate::ast::Type::Unit | crate::ast::Type::Nothing => None,
         t => Some(t.to_wasm()),
@@ -297,8 +303,12 @@ pub fn lower_function(
         body.stmts.push(ctx.main_uncaught_guard());
     }
 
-    // 返回类型
-    let return_ty = func.return_type.clone().unwrap_or(Type::Unit);
+    // 返回类型（w75b：无标注时使用 sema 推断）
+    let return_ty = func
+        .return_type
+        .clone()
+        .or_else(|| func_return_types.get(&func.name).cloned())
+        .unwrap_or(Type::Unit);
     let return_wasm_ty = match &return_ty {
         Type::Unit | Type::Nothing => wasm_encoder::ValType::I32, // 占位，Unit 函数无返回值
         t => t.to_wasm(),
@@ -785,6 +795,15 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         all_funcs.extend(funcval_thunks_owned.iter());
     }
 
+    // w75b（项 3）：`Option<C>`（C 为实现了 Hashable/Equatable 的类）作 HashMap
+    // 键时，cjc 1.0.5 实测语义是把哈希/相等**委托给 C 的 hashCode/operator ==**
+    // （不同实例只要 hashCode/== 相等即同键），而非按对象指针。为把该语义接入
+    // 既有「键槽 + 哈希 + call_indirect 相等」的 struct 键路径，为每个非泛型
+    // Equatable 类合成两个薄包装：解包 Option 载荷后转调用户方法。
+    // （未被用作 Option 键时这些函数为死代码，不影响语义。）
+    let option_wrappers_owned = synthesize_option_user_wrappers(program);
+    all_funcs.extend(option_wrappers_owned.iter());
+
     for (i, func) in all_funcs.iter().enumerate() {
         let idx = import_offset + i as u32;
         // 修饰名（按参数数量）：精确匹配重载版本
@@ -882,6 +901,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__hashmap_put_struct", "__hashmap_get_struct", "__hashmap_contains_struct", "__hashmap_remove_struct",
         // w74b（D5）: Option<i64 载荷> 作 HashMap 键的哈希/相等（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__option_hash_i64", "__option_eq_i64",
+        // w75b（项 3）: Option<String> 按内容 / Option<class> 按对象指针（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__option_hash_str", "__option_eq_str", "__option_hash_ptr", "__option_eq_ptr",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -1125,10 +1146,18 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     }
 
     // 构建函数返回类型表
+    //
+    // w75b（项 1）：sema 预分析推断无返回标注函数/方法的返回类型（由 return
+    // 表达式/末尾表达式推断；无 return 则 Unit）。CHIR 此前只读显式标注，
+    // 使「返回闭包/标量」的无标注函数在签名与调用点都落成 Unit。此处把
+    // 推断结果并入同一张表，lower_function 与本表的所有消费者共用。
+    let sema_inferred = crate::sema::analyze(program).inferred_return_types;
     let mut func_return_types: HashMap<String, crate::ast::Type> = HashMap::new();
     for func in &all_funcs {
         if let Some(ref ret_ty) = func.return_type {
             func_return_types.insert(func.name.clone(), ret_ty.clone());
+        } else if let Some(inferred) = sema_inferred.get(&func.name) {
+            func_return_types.insert(func.name.clone(), inferred.clone());
         }
     }
 
@@ -1186,6 +1215,10 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         class_dispatch
             .supertype_args
             .insert(c.name.clone(), c.supertype_args.clone());
+        // w75b（项 4）：记录类级类型参数名（声明顺序），供方法模板签名代入。
+        class_dispatch
+            .class_type_params
+            .insert(c.name.clone(), c.type_params.clone());
         let mut ss: Vec<String> = Vec::new();
         if let Some(p) = &c.extends {
             ss.push(p.clone());
@@ -1214,6 +1247,10 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // 以接口名为 key 插入其父接口，供 is_subtype/resolve_class_method 沿链上溯。
     for it in &program.interfaces {
         let e = class_dispatch.supers.entry(it.name.clone()).or_insert_with(Vec::new);
+        // w75b（项 4）：接口类型参数名同样登记，供方法模板签名代入。
+        class_dispatch
+            .class_type_params
+            .insert(it.name.clone(), it.type_params.clone());
         for p in &it.parents {
             if !e.iter().any(|s| s == p) {
                 e.push(p.clone());
@@ -1334,7 +1371,11 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             Err(_e) => {
                 // 生成空函数占位，避免索引错位
                 let empty_body = crate::chir::CHIRBlock { stmts: vec![], result: None };
-                let return_ty = func.return_type.clone().unwrap_or(Type::Unit);
+                let return_ty = func
+                    .return_type
+                    .clone()
+                    .or_else(|| func_return_types.get(&func.name).cloned())
+                    .unwrap_or(Type::Unit);
                 let return_wasm_ty = match &return_ty {
                     Type::Unit | Type::Nothing => wasm_encoder::ValType::I32,
                     t => t.to_wasm(),
@@ -2191,15 +2232,18 @@ fn collect_lambdas_from_expr_expected(
     collect_lambdas_from_expr(expr, counter, out, caps_out, ctx);
 }
 
-/// w73b（项 4）：解析实例方法的形参 AST 类型（含 this，故实参 i 对应 i+1）。
-/// 与 lowering 的解析一致：先按 receiver 单态化名查 `Cls$Args.method[ $arity]`，
-/// 再回退原名。
+/// w73b（项 4）/ w75b（项 4）：解析实例方法的形参 AST 类型（含 this，故实参 i
+/// 对应 i+1）。先按 receiver 单态化名查 `Cls$Args.method[ $arity]`，再回退原名；
+/// 均缺失时（隐式方法级泛型 `b.map { s => s.size }`）扫描已生成的单态化方法
+/// 实例（`GenBox$String.map$Int64`），以 λ 体返回类型与形参函数类型的一致性
+/// 选定实例，返回其形参类型，使 λ 合成函数获得正确的形参/返回签名。
 fn resolve_method_param_ast_tys(
     ctx: &TypeInferenceContext,
     object: &crate::ast::Expr,
     method: &str,
-    arity: usize,
+    args: &[crate::ast::Expr],
 ) -> Option<Vec<Type>> {
+    let arity = args.len() + 1;
     let obj_ty = ctx.infer_expr(object).ok()?;
     let (base, tas) = match &obj_ty {
         Type::Struct(n, a) => (n.clone(), a.clone()),
@@ -2209,8 +2253,8 @@ fn resolve_method_param_ast_tys(
     if !tas.is_empty() {
         starts.push(crate::monomorph::mangle_name(&base, &tas));
     }
-    starts.push(base);
-    for start in starts {
+    starts.push(base.clone());
+    for start in &starts {
         let m = format!("{}.{}", start, method);
         if let Some(sig) = ctx
             .functions
@@ -2218,6 +2262,80 @@ fn resolve_method_param_ast_tys(
             .or_else(|| ctx.functions.get(m.as_str()))
         {
             return Some(sig.params.clone());
+        }
+    }
+    // 隐式方法级泛型实例：按类名后缀（单态化类型实参）与 λ 体返回类型筛选。
+    let suffix: Option<String> = if tas.is_empty() {
+        None
+    } else {
+        Some(
+            crate::monomorph::mangle_name(&base, &tas)
+                .splitn(2, '$')
+                .nth(1)
+                .unwrap_or("")
+                .to_string(),
+        )
+    };
+    let mut hits: Vec<Vec<Type>> = Vec::new();
+    for (key, sig) in ctx.functions.iter() {
+        let Some(dot) = key.rfind('.') else { continue };
+        let cls = &key[..dot];
+        let mpart = &key[dot + 1..];
+        let short = mpart.split('$').next().unwrap_or(mpart);
+        if short != method || key.split('.').count() != 2 {
+            continue;
+        }
+        // 候选实现类：同名基类，或单态化名 `Cls$<T>` 且其后缀与 receiver 的
+        // 类型实参一致（接口的实现类名不带接口前缀，故按后缀匹配）。
+        let cls_ok = cls == base
+            || match (&suffix, cls.rfind('$')) {
+                (Some(sfx), Some(pos)) => &cls[pos + 1..] == sfx.as_str(),
+                _ => false,
+            };
+        if !cls_ok {
+            continue;
+        }
+        if sig.params.len() != arity {
+            continue;
+        }
+        let Some(Type::Function { params: fps, ret }) = sig.params.get(1) else {
+            continue;
+        };
+        let Some(rt) = ret.as_ref().as_ref() else { continue };
+        if matches!(rt, Type::TypeParam(_))
+            || fps.iter().any(|t| matches!(t, Type::TypeParam(_)))
+        {
+            continue;
+        }
+        // 用 λ 体返回类型验证该实例：全部 λ 实参体类型须等于形参返回类型。
+        let mut ok = true;
+        for (i, a) in args.iter().enumerate() {
+            let Some(Type::Function { params: fp, .. }) = sig.params.get(i + 1) else {
+                ok = false;
+                break;
+            };
+            if let crate::ast::Expr::Lambda { params: lps, body, .. } = a {
+                let mut sub = ctx.clone();
+                for ((n, _), ft) in lps.iter().zip(fp.iter()) {
+                    sub.add_local(n.clone(), ft.clone());
+                }
+                match sub.infer_expr(body) {
+                    Ok(bt) if bt == *rt => {}
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            hits.push(sig.params.clone());
+        }
+    }
+    // 仅当全部匹配一致时采用，避免不同类/实例的同名方法误配。
+    if let Some(first) = hits.first() {
+        if hits.iter().all(|h| h == first) {
+            return Some(first.clone());
         }
     }
     None
@@ -2268,7 +2386,7 @@ fn collect_lambdas_from_expr(
                 ctx,
                 object,
                 method,
-                args.len() + named_args.len() + 1,
+                args,
             );
             for (i, a) in args.iter().enumerate() {
                 collect_lambdas_from_expr_expected(
@@ -2414,6 +2532,103 @@ fn type_uses_exception(t: &Type) -> bool {
 /// w58a：程序是否使用异常（用于按需合成 Exception 基类，避免影响无关程序）。
 /// 检测：类继承/实现 Exception、函数/字段参数返回类型提及 Exception、
 /// 任意 `throw`、`Exception(...)` 构造、catch 类型为 Exception。
+/// w75b（项 3）：为「实现 Hashable/Equatable 的非泛型类」合成 `Option<C>` 键的
+/// 哈希/相等包装函数：
+///   `__option_hash_user_C(a: Option<C>): Int64` —— None → 0；Some(x) → x.hashCode()
+///   `__option_eq_user_C(a: Option<C>, b: Option<C>): Bool` —— tag 不同 → false；
+///     均 None → true；均 Some → a.getOrThrow() == b.getOrThrow()
+///
+/// cjc 1.0.5 实测：`Option<C>`（C: Hashable & Equatable）作 HashMap 键时，哈希/
+/// 相等委托给 C 的 `hashCode`/`operator ==`（不同实例只要用户判定相等即同键），
+/// 而非按对象指针。包装函数复用既有「键槽 + 哈希 + call_indirect 相等」的
+/// struct 键路径。未被用作 Option 键时这些函数为死代码，不影响语义。
+fn synthesize_option_user_wrappers(program: &Program) -> Vec<Function> {
+    use crate::ast::{BinOp, Expr, Stmt};
+    let mut out = Vec::new();
+    for c in &program.classes {
+        if !c.type_params.is_empty() {
+            continue;
+        }
+        let has_hash = c.methods.iter().any(|m| m.func.name == format!("{}.hashCode", c.name));
+        let has_eq = c.methods.iter().any(|m| m.func.name == format!("{}.op_eq", c.name));
+        if !(has_hash && has_eq) {
+            continue;
+        }
+        let cls_ty = Type::Struct(c.name.clone(), vec![]);
+        let opt_ty = Type::Option(Box::new(cls_ty));
+        let var = |n: &str| Expr::Var(n.to_string());
+        let method = |obj: Expr, m: &str| Expr::MethodCall {
+            object: Box::new(obj),
+            method: m.to_string(),
+            args: vec![],
+            named_args: vec![],
+            type_args: None,
+        };
+        let param = |n: &str| Param {
+            name: n.to_string(),
+            ty: opt_ty.clone(),
+            default: None,
+            variadic: false,
+            is_named: false,
+            is_inout: false,
+        };
+        let ret_if = |cond: Expr, value: Expr| {
+            Stmt::Expr(Expr::If {
+                cond: Box::new(cond),
+                then_branch: Box::new(Expr::Block(vec![Stmt::Return(Some(value))], None)),
+                else_branch: None,
+            })
+        };
+        // hash body: if a.isNone() { return 0 } ; return a.getOrThrow().hashCode()
+        let hash_body = vec![
+            ret_if(method(var("a"), "isNone"), Expr::Integer(0)),
+            Stmt::Return(Some(method(method(var("a"), "getOrThrow"), "hashCode"))),
+        ];
+        out.push(Function {
+            is_unsafe: false,
+            is_mut: false,
+            is_c_func: false,
+            is_const: false,
+            visibility: crate::ast::Visibility::Public,
+            name: format!("__option_hash_user_{}", c.name),
+            type_params: vec![],
+            constraints: vec![],
+            params: vec![param("a")],
+            return_type: Some(Type::Int64),
+            throws: None,
+            body: hash_body,
+            extern_import: None,
+        });
+        // eq body: if a.isNone() { return b.isNone() } ; if b.isNone() { return false }
+        //          ; return a.getOrThrow() == b.getOrThrow()
+        let eq_body = vec![
+            ret_if(method(var("a"), "isNone"), method(var("b"), "isNone")),
+            ret_if(method(var("b"), "isNone"), Expr::Bool(false)),
+            Stmt::Return(Some(Expr::Binary {
+                op: BinOp::Eq,
+                left: Box::new(method(var("a"), "getOrThrow")),
+                right: Box::new(method(var("b"), "getOrThrow")),
+            })),
+        ];
+        out.push(Function {
+            is_unsafe: false,
+            is_mut: false,
+            is_c_func: false,
+            is_const: false,
+            visibility: crate::ast::Visibility::Public,
+            name: format!("__option_eq_user_{}", c.name),
+            type_params: vec![],
+            constraints: vec![],
+            params: vec![param("a"), param("b")],
+            return_type: Some(Type::Bool),
+            throws: None,
+            body: eq_body,
+            extern_import: None,
+        });
+    }
+    out
+}
+
 pub(crate) fn program_uses_exception(program: &Program) -> bool {
     use crate::ast::Stmt;
     for c in &program.classes {
