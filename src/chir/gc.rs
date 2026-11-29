@@ -29,6 +29,9 @@ pub struct GcField {
     /// 线性布局下的字节偏移（沿用现有 lowering 的字段偏移语义）
     pub offset: u32,
     pub ty: Type,
+    /// §10：显式指定字段的 wasm 存储类型（覆盖 `ty` 的推导）。用于 `Any` 盒的
+    /// `v_ref: anyref` 载荷字段——AST 类型系统没有 anyref 表示。
+    pub storage_override: Option<ValType>,
 }
 
 /// 单个类/结构体的 GC 布局。
@@ -68,9 +71,25 @@ pub struct GcTypeMap {
     /// G8：String 的 GC array 类型索引 `(array (mut i8))`。`--gc` 下 String 值
     /// 表示为 `(ref null $Str)`；None 表示回退线性（未启用 GC）。
     pub string_type_index: Option<u32>,
-    /// 全部 GC 子类型数量（struct + array + string），用于类型段 rec group 计数。
+    /// §10（A1）：`Any` 装箱盒的 GC struct 类型索引。
+    /// 布局：`{ tag:i32, v_i32:i32, v_i64:i64, v_f32:f32, v_f64:f64, v_ref:anyref }`
+    /// （字段顺序固定，见 [`ANY_BOX_FIELD_*`]）。None 表示 `--gc` 未启用、未注册，
+    /// 或安全网已把 `Any` 回退为线性 `[tag][payload]` 盒。
+    pub any_box_type_index: Option<u32>,
+    /// 全部 GC 子类型数量（struct + array + string + any box），用于类型段 rec group 计数。
     pub gc_type_count: u32,
 }
+
+/// §10：`Any` 盒 GC struct 的字段索引（顺序即声明顺序）。
+pub const ANY_BOX_FIELD_TAG: u32 = 0;
+pub const ANY_BOX_FIELD_I32: u32 = 1;
+pub const ANY_BOX_FIELD_I64: u32 = 2;
+pub const ANY_BOX_FIELD_F32: u32 = 3;
+pub const ANY_BOX_FIELD_F64: u32 = 4;
+pub const ANY_BOX_FIELD_REF: u32 = 5;
+
+/// §10：`Any` 盒 GC struct 的字段数。
+pub const ANY_BOX_FIELD_COUNT: u32 = 6;
 
 /// 取 `Option<T>` 的内层类型（兼容 `Type::Option(T)` 与类型注解解析出的
 /// `Type::Struct("Option", [T])` 两种形态）。
@@ -695,6 +714,7 @@ impl GcTypeMap {
             structs: HashMap::new(),
             arrays: HashMap::new(),
             string_type_index: None,
+            any_box_type_index: None,
             gc_type_count: 0,
         };
         if !enabled {
@@ -846,6 +866,7 @@ impl GcTypeMap {
                     name: "$vtable".to_string(),
                     offset: 0,
                     ty: Type::Int32,
+                    storage_override: None,
                 });
                 offset = 4;
             }
@@ -868,6 +889,7 @@ impl GcTypeMap {
                     name: f.name.clone(),
                     offset,
                     ty: f.ty.clone(),
+                    storage_override: None,
                 });
                 offset += f.ty.size();
             }
@@ -915,6 +937,11 @@ impl GcTypeMap {
             );
             next_index += 1;
         }
+        // §10（A1）：`Any` 装箱盒的 GC struct 类型，排在全部 class struct 之后、
+        // array 之前。codegen 类型段按同序发射（class structs → Any 盒 → arrays
+        // → String），保证两端索引一致。
+        map.any_box_type_index = Some(next_index);
+        next_index += 1;
         let struct_count = next_index - GC_TYPE_BASE;
         if GC4_ARRAYS {
             for name in &order {
@@ -946,7 +973,7 @@ impl GcTypeMap {
     /// struct supertype 悬空）。移除后重新紧凑分配类型索引（struct 在前、
     /// array 在后），保证 lowering 与 codegen 两端索引一致。
     pub fn exclude(&mut self, bad: &HashSet<String>) {
-        if bad.is_empty() || self.structs.is_empty() {
+        if bad.is_empty() {
             return;
         }
         let mut remove = bad.clone();
@@ -989,6 +1016,14 @@ impl GcTypeMap {
             .collect();
         for (n, l) in structs.iter_mut() {
             l.has_subtype = subtype_names.contains(n);
+        }
+        // §10（A4）：`Any` 盒安全网——`bad` 含哨兵 `"Any"` 时整程序回退线性盒；
+        // 否则保留盒类型并紧凑重排到 class struct 之后、array 之前。
+        if self.any_box_type_index.is_some() && !remove.contains("Any") {
+            self.any_box_type_index = Some(next);
+            next += 1;
+        } else {
+            self.any_box_type_index = None;
         }
         let mut remaining_arrays: Vec<(u32, String)> = self
             .arrays
@@ -1073,6 +1108,16 @@ impl GcTypeMap {
     pub fn gc_wasm_ty(&self, ty: &Type) -> ValType {
         match ty {
             Type::Unit | Type::Nothing => ValType::I32,
+            // §10：`Any` 值 = `(ref $AnyBox)`（GC struct 盒，非空）。
+            Type::Struct(n, a) if n == "Any" && a.is_empty() => {
+                match self.any_box_type_index {
+                    Some(idx) => ValType::Ref(RefType {
+                        nullable: false,
+                        heap_type: HeapType::Concrete(idx),
+                    }),
+                    None => ty.to_wasm(),
+                }
+            }
             // G8：String → `(ref null $Str)`（str 为 `(array (mut i8))`）。
             Type::String => match self.string_type_index {
                 Some(idx) => ValType::Ref(RefType {
@@ -1135,6 +1180,62 @@ impl GcTypeMap {
     /// G8：`--gc` 下 String 是否为 GC array 表示。
     pub fn gc_string(&self) -> bool {
         self.string_type_index.is_some()
+    }
+
+    /// §10：`Any` 盒 GC struct 类型索引（`--gc` 且未回退时）。
+    pub fn any_box_index(&self) -> Option<u32> {
+        self.any_box_type_index
+    }
+
+    /// §10（A4）：安全网——整程序把 `Any` 回退为线性 `[tag][payload]` 盒。
+    /// 盒类型在 class struct 之后、array 之前，移除后需把 array/String 索引整体减一，
+    /// 保证 lowering 与 codegen 两端仍按同序分配。
+    pub fn disable_any_box(&mut self) {
+        if let Some(idx) = self.any_box_type_index.take() {
+            for a in self.arrays.values_mut() {
+                if a.type_index > idx {
+                    a.type_index -= 1;
+                }
+            }
+            if let Some(s) = self.string_type_index.as_mut() {
+                if *s > idx {
+                    *s -= 1;
+                }
+            }
+            self.gc_type_count = self.gc_type_count.saturating_sub(1);
+        }
+    }
+
+    /// §10.2：`Any` 盒 GC struct 的字段列表（codegen 类型段发射用）。
+    ///
+    /// 布局固定为 `{ tag:i32, v_i32:i32, v_i64:i64, v_f32:f32, v_f64:f64, v_ref:anyref }`，
+    /// 字段索引见 [`ANY_BOX_FIELD_*`]。载荷按值的**实际 wasm 槽类型**择字段存放，
+    /// 故标量/线性指针/GC ref 共用同一盒类型（无需按宽度分族 + struct 子类型）。
+    pub fn any_box_fields(&self) -> Vec<GcField> {
+        let anyref = ValType::Ref(RefType { nullable: true, heap_type: HeapType::ANY });
+        let f = |name: &str, offset: u32, ty: Type, storage_override: Option<ValType>| GcField {
+            name: name.to_string(),
+            offset,
+            ty,
+            storage_override,
+        };
+        vec![
+            f("tag", 0, Type::Int32, None),
+            f("v_i32", 4, Type::Int32, None),
+            f("v_i64", 8, Type::Int64, None),
+            f("v_f32", 16, Type::Float32, None),
+            f("v_f64", 20, Type::Float64, None),
+            f("v_ref", 28, Type::Unit, Some(anyref)),
+        ]
+    }
+
+    /// 单个 GC struct 字段的 wasm 存储类型：优先使用显式覆盖（`anyref` 等），
+    /// 否则按 AST 类型推导（ref 字段一律可空存储）。
+    pub fn gc_field_storage_ty(&self, f: &GcField) -> ValType {
+        match f.storage_override {
+            Some(v) => v,
+            None => self.gc_field_ty(&f.ty),
+        }
     }
 
     /// G8b：String 安全网二级回退——遇到非核心 String 方法等 lowering 错误时，

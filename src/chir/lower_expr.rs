@@ -1145,6 +1145,10 @@ impl<'a> LoweringContext<'a> {
     /// tag 为内建类型 id（见 `any_builtin_tag`）；引用/类值统一为
     /// `ANY_TAG_OBJECT`，payload 存放对象指针。
     pub fn box_value_to_any(&mut self, value: CHIRExpr) -> CHIRExpr {
+        // §10（A1）：`--gc` 下装箱为 GC struct 盒（载荷按实际 wasm 槽类型择族）。
+        if let Some(box_idx) = self.gc_types.any_box_index() {
+            return self.box_value_to_any_gc(value, box_idx);
+        }
         let src_ty = value.ty.clone();
         let (tag, val_wasm) = match Self::any_builtin_tag(&src_ty) {
             Some(t) => {
@@ -1186,6 +1190,37 @@ impl<'a> LoweringContext<'a> {
         CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(tmp_get())) }),
             crate::ast::Type::Struct("Any".to_string(), vec![]), ValType::I32,
+        )
+    }
+
+    /// §10（A1）：`--gc` 装箱——`struct.new_default $AnyBox` + `struct.set` tag/载荷。
+    /// 载荷族由值的**实际 wasm 槽类型**决定（i32/i64/f32/f64/ref）；tag 仍按
+    /// `any_builtin_tag`，引用类（class/Option/String-ref）统一 `ANY_TAG_OBJECT`
+    /// 之外的 String 保留 tag 16，便于 A2/A3 判型。
+    fn box_value_to_any_gc(&mut self, value: CHIRExpr, box_idx: u32) -> CHIRExpr {
+        use wasm_encoder::{HeapType, RefType};
+        let tag = Self::any_builtin_tag(&value.ty).unwrap_or(crate::chir::ANY_TAG_OBJECT);
+        let family = match value.wasm_ty {
+            ValType::I64 => crate::chir::AnyBoxFamily::I64,
+            ValType::F32 => crate::chir::AnyBoxFamily::F32,
+            ValType::F64 => crate::chir::AnyBoxFamily::F64,
+            ValType::Ref(_) => crate::chir::AnyBoxFamily::Ref,
+            _ => crate::chir::AnyBoxFamily::I32,
+        };
+        let box_ty = ValType::Ref(RefType {
+            nullable: false,
+            heap_type: HeapType::Concrete(box_idx),
+        });
+        let tmp = self.alloc_local_typed("__any_box".into(), box_ty);
+        CHIRExpr::new(
+            CHIRExprKind::AnyBoxNew {
+                tag,
+                family,
+                value: Some(Box::new(value)),
+                tmp_local: tmp,
+            },
+            crate::ast::Type::Struct("Any".to_string(), vec![]),
+            box_ty,
         )
     }
 
@@ -16308,12 +16343,37 @@ impl<'a> LoweringContext<'a> {
                             .unwrap_or(false),
                         _ => false,
                     };
+                // 主体类是否为已迁移 GC typed ref（决定直接 ref.test 还是线性 RTTI）。
+                let subject_is_gc_ref = subject_ty
+                    .and_then(|t| self.gc_types.type_of(t))
+                    .is_some();
                 let resolved = self.any_test_for_type(ty).and_then(|(test, w)| match test {
                     crate::chir::CHIRAnyTest::Class { accepted_ids, .. } if is_any_subject => {
                         Some((crate::chir::CHIRAnyTest::Class { accepted_ids, subject_is_box: true }, w))
                     }
                     crate::chir::CHIRAnyTest::Class { accepted_ids, .. } if subject_is_class_like => {
                         Some((crate::chir::CHIRAnyTest::Class { accepted_ids, subject_is_box: false }, w))
+                    }
+                    // §10：Any 盒 GC 判别仅在 subject 确为 Any 盒时使用。
+                    crate::chir::CHIRAnyTest::Gc { .. }
+                    | crate::chir::CHIRAnyTest::GcClass { .. }
+                    | crate::chir::CHIRAnyTest::GcLinearClass { .. }
+                        if is_any_subject => Some((test, w)),
+                    // §10：直接 GC 类 ref 主体（`match (a: Animal) { case d: Dog }`）
+                    // 用 ref.test/ref.cast，不经 Any 盒。
+                    crate::chir::CHIRAnyTest::GcClass { heap_idx }
+                        if subject_is_class_like && subject_is_gc_ref =>
+                    {
+                        Some((crate::chir::CHIRAnyTest::DirectClass { heap_idx }, w))
+                    }
+                    // §10：线性类 ref 主体 + 线性目标类 → 沿用线性 RTTI 判别。
+                    crate::chir::CHIRAnyTest::GcLinearClass { accepted_ids }
+                        if subject_is_class_like =>
+                    {
+                        Some((
+                            crate::chir::CHIRAnyTest::Class { accepted_ids, subject_is_box: false },
+                            w,
+                        ))
                     }
                     _ if is_any_subject => Some((test, w)),
                     _ => None,
@@ -16354,6 +16414,10 @@ impl<'a> LoweringContext<'a> {
     /// 返回 None 表示该类型暂不支持运行期判别（调用方退化为恒匹配）。
     fn any_test_for_type(&self, ty: &Type) -> Option<(crate::chir::CHIRAnyTest, wasm_encoder::ValType)> {
         use crate::chir::CHIRAnyTest;
+        // §10（A2/A3）：`--gc` GC 盒路径。
+        if self.gc_types.any_box_index().is_some() {
+            return self.gc_any_test_for_type(ty);
+        }
         if let Some(tag) = Self::any_builtin_tag(ty) {
             let w = match tag {
                 4 | 5 | 9 | 10 => wasm_encoder::ValType::I64,
@@ -16400,6 +16464,98 @@ impl<'a> LoweringContext<'a> {
         accepted_ids.sort_unstable();
         accepted_ids.dedup();
         Some((CHIRAnyTest::Class { accepted_ids, subject_is_box: true }, wasm_encoder::ValType::I32))
+    }
+
+    /// §10（A2/A3）：`--gc` Any GC 盒的类型判别方式与绑定值 wasm 槽类型。
+    fn gc_any_test_for_type(&self, ty: &Type) -> Option<(crate::chir::CHIRAnyTest, wasm_encoder::ValType)> {
+        use crate::chir::{AnyBoxFamily, CHIRAnyTest};
+        use wasm_encoder::{HeapType, RefType, ValType};
+        let ref_null = |idx: u32, nullable: bool| ValType::Ref(RefType {
+            nullable,
+            heap_type: HeapType::Concrete(idx),
+        });
+        if let Some(tag) = Self::any_builtin_tag(ty) {
+            // String：GC 下按 ref 载荷读；否则线性 i32 载荷。
+            if tag == 16 {
+                if let Some(sidx) = self.gc_types.string_type_index {
+                    return Some((
+                        CHIRAnyTest::Gc {
+                            tag,
+                            family: AnyBoxFamily::Ref,
+                            bind_cast: Some((sidx, false)),
+                        },
+                        ref_null(sidx, false),
+                    ));
+                }
+                return Some((
+                    CHIRAnyTest::Gc { tag, family: AnyBoxFamily::I32, bind_cast: None },
+                    ValType::I32,
+                ));
+            }
+            let (family, w) = match tag {
+                4 | 5 | 9 | 10 => (AnyBoxFamily::I64, ValType::I64),
+                11 | 12 => (AnyBoxFamily::F32, ValType::F32),
+                13 => (AnyBoxFamily::F64, ValType::F64),
+                _ => (AnyBoxFamily::I32, ValType::I32),
+            };
+            return Some((CHIRAnyTest::Gc { tag, family, bind_cast: None }, w));
+        }
+        let is_option = match ty {
+            crate::ast::Type::Option(_) => true,
+            crate::ast::Type::Struct(n, _) => n == "Option",
+            _ => false,
+        };
+        if is_option {
+            // Option<GC 类> = 可空 typed ref（Ref 载荷）；Option<线性> = i32 指针。
+            if let Some(idx) = self.gc_types.option_heap_index(ty) {
+                return Some((
+                    CHIRAnyTest::Gc {
+                        tag: crate::chir::ANY_TAG_OBJECT,
+                        family: AnyBoxFamily::Ref,
+                        bind_cast: Some((idx, true)),
+                    },
+                    ref_null(idx, true),
+                ));
+            }
+            return Some((
+                CHIRAnyTest::Gc {
+                    tag: crate::chir::ANY_TAG_OBJECT,
+                    family: AnyBoxFamily::I32,
+                    bind_cast: None,
+                },
+                ValType::I32,
+            ));
+        }
+        let cls = match ty {
+            crate::ast::Type::Struct(n, _) => n.clone(),
+            crate::ast::Type::Qualified(parts) => parts.last()?.clone(),
+            _ => return None,
+        };
+        if !self.is_known_class_type(&cls) {
+            return None;
+        }
+        // 已迁移 GC 表示的目标类 → ref.test/ref.cast（wasm 子类型天然表达继承链）。
+        if let Some(idx) = self.gc_types.type_of(ty) {
+            return Some((CHIRAnyTest::GcClass { heap_idx: idx }, ref_null(idx, false)));
+        }
+        // 线性类/接口/struct → 取盒 i32 载荷（对象指针）后读 obj+0 RTTI type-id。
+        let mut accepted_ids: Vec<i32> = self.class_dispatch.all_classes.iter().enumerate()
+            .filter(|(_, c)| self.class_dispatch.is_subtype(c, &cls))
+            .map(|(i, _)| (i as i32) + 1)
+            .collect();
+        if let Some(&sid) = self.class_dispatch.struct_type_ids.get(&cls) {
+            accepted_ids.push(sid as i32);
+        }
+        for (s, iface) in &self.class_dispatch.struct_impls {
+            if iface == &cls || self.class_dispatch.is_subtype(iface, &cls) {
+                if let Some(&sid) = self.class_dispatch.struct_type_ids.get(s) {
+                    accepted_ids.push(sid as i32);
+                }
+            }
+        }
+        accepted_ids.sort_unstable();
+        accepted_ids.dedup();
+        Some((CHIRAnyTest::GcLinearClass { accepted_ids }, ValType::I32))
     }
 
     /// v65（D3）：`Any` 的 AST 类型表示（`Any` 经类型解析为无参 Struct）。

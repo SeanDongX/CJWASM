@@ -422,7 +422,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 return Err(e);
             }
         };
-        if gc_types.structs.is_empty() {
+        if gc_types.structs.is_empty() && gc_types.any_box_index().is_none() {
             return Ok(chir);
         }
         let mut bad: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -448,6 +448,13 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 continue;
             }
         }
+        // §10（A4）：Any GC 盒 ref 泄漏进线性槽 → 回退线性 Any 盒。
+        if bad.remove(ANY_REF_LEAK) {
+            if gc_types.any_box_index().is_some() {
+                gc_types.disable_any_box();
+                continue;
+            }
+        }
         gc_types.exclude(&bad);
     }
     lower_program_with(program, &type_ctx, &gc_types)
@@ -456,6 +463,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
 /// 收集 CHIR 中「出现在线性容器类型里的已登记类」。
 /// 哨兵：某 String ref 被写入线性槽（`Any` 线性盒等）。非类名，触发 String 回退。
 const STRING_REF_LEAK: &str = "\u{0}__gc_string_ref_leak";
+/// §10（A4）：`Any` GC 盒 ref 被写入线性槽（线性内存 Store/全局/字段/数组、ref→i32
+/// 强转）→ 整程序 `Any` 回退为线性盒。
+const ANY_REF_LEAK: &str = "\u{0}__gc_any_ref_leak";
 
 fn collect_chir_unsafe(
     block: &crate::chir::CHIRBlock,
@@ -691,7 +701,10 @@ fn collect_chir_expr(
 fn ref_class_names(ty: &Type, map: &GcTypeMap, out: &mut std::collections::HashSet<String>) {
     match ty {
         Type::Struct(name, args) => {
-            if map.structs.contains_key(name) {
+            // §10（A4）：Any GC 盒 ref 进入线性槽 → 触发线性回退。
+            if name == "Any" && args.is_empty() && map.any_box_index().is_some() {
+                out.insert(ANY_REF_LEAK.to_string());
+            } else if map.structs.contains_key(name) {
                 out.insert(name.clone());
             } else if name == "Option" && args.len() == 1 {
                 ref_class_names(&args[0], map, out);

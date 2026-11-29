@@ -759,6 +759,12 @@ impl CHIRCodeGen {
             CHIRExprKind::StructNew { fields, .. } => {
                 for (_, v) in fields { self.collect_strings_from_expr(v); }
             }
+            // §10：Any 盒载荷中的字符串字面量也需 intern（否则读数据段偏移 0）。
+            CHIRExprKind::AnyBoxNew { value, .. } => {
+                if let Some(v) = value { self.collect_strings_from_expr(v); }
+            }
+            CHIRExprKind::AnyBoxTag(b) => self.collect_strings_from_expr(b),
+            CHIRExprKind::AnyBoxGet { box_ref, .. } => self.collect_strings_from_expr(box_ref),
             CHIRExprKind::Store { ptr, value, .. } => {
                 self.collect_strings_from_expr(ptr);
                 self.collect_strings_from_expr(value);
@@ -1191,20 +1197,22 @@ impl CHIRCodeGen {
         // 一个索引 → 记录 gc_type_extra=N-1，后续索引统一用 type_index()。
         self.gc_type_extra = 0;
         if self.gc
-            && (!self.gc_types.structs.is_empty() || self.gc_types.string_type_index.is_some())
+            && (!self.gc_types.structs.is_empty()
+                || self.gc_types.string_type_index.is_some()
+                || self.gc_types.any_box_type_index.is_some())
         {
             let mut layouts: Vec<&crate::chir::GcStructLayout> =
                 self.gc_types.structs.values().collect();
             layouts.sort_by_key(|l| l.type_index);
             let mut subtypes: Vec<SubType> = Vec::with_capacity(
-                self.gc_types.structs.len() + self.gc_types.arrays.len(),
+                self.gc_types.structs.len() + self.gc_types.arrays.len() + 1,
             );
             for layout in &layouts {
                 let fields: Vec<FieldType> = layout
                     .fields
                     .iter()
                     .map(|f| FieldType {
-                        element_type: StorageType::Val(self.gc_types.gc_field_ty(&f.ty)),
+                        element_type: StorageType::Val(self.gc_types.gc_field_storage_ty(f)),
                         mutable: true,
                     })
                     .collect();
@@ -1214,6 +1222,28 @@ impl CHIRCodeGen {
                     supertype_idx: layout.super_type.as_ref().and_then(|p| {
                         self.gc_types.layout(p).map(|pl| pl.type_index)
                     }),
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Struct(StructType {
+                            fields: fields.into(),
+                        }),
+                        shared: false,
+                    },
+                });
+            }
+            // §10：`Any` 盒 GC struct（排在 class struct 之后、array 之前）。
+            if self.gc_types.any_box_type_index.is_some() {
+                let fields: Vec<FieldType> = self
+                    .gc_types
+                    .any_box_fields()
+                    .iter()
+                    .map(|f| FieldType {
+                        element_type: StorageType::Val(self.gc_types.gc_field_storage_ty(f)),
+                        mutable: true,
+                    })
+                    .collect();
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
                     composite_type: CompositeType {
                         inner: CompositeInnerType::Struct(StructType {
                             fields: fields.into(),
@@ -10907,6 +10937,70 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(*heap_idx)));
             }
 
+            // §10（A1）：Any GC struct 盒。
+            CHIRExprKind::AnyBoxNew { tag, family, value, tmp_local } => {
+                use crate::chir::AnyBoxFamily as F;
+                let box_idx = self.gc_types.any_box_index().unwrap_or(u32::MAX);
+                let field = match family {
+                    F::I32 => crate::chir::ANY_BOX_FIELD_I32,
+                    F::I64 => crate::chir::ANY_BOX_FIELD_I64,
+                    F::F32 => crate::chir::ANY_BOX_FIELD_F32,
+                    F::F64 => crate::chir::ANY_BOX_FIELD_F64,
+                    F::Ref => crate::chir::ANY_BOX_FIELD_REF,
+                };
+                func.instruction(&Instruction::StructNewDefault(box_idx));
+                func.instruction(&Instruction::LocalSet(*tmp_local));
+                func.instruction(&Instruction::LocalGet(*tmp_local));
+                func.instruction(&Instruction::I32Const(*tag));
+                func.instruction(&Instruction::StructSet {
+                    struct_type_index: box_idx,
+                    field_index: crate::chir::ANY_BOX_FIELD_TAG,
+                });
+                if let Some(v) = value {
+                    func.instruction(&Instruction::LocalGet(*tmp_local));
+                    self.emit_expr(v, func);
+                    func.instruction(&Instruction::StructSet {
+                        struct_type_index: box_idx,
+                        field_index: field,
+                    });
+                }
+                func.instruction(&Instruction::LocalGet(*tmp_local));
+            }
+            CHIRExprKind::AnyBoxTag(box_ref) => {
+                let box_idx = self.gc_types.any_box_index().unwrap_or(u32::MAX);
+                self.emit_expr(box_ref, func);
+                func.instruction(&Instruction::RefAsNonNull);
+                func.instruction(&Instruction::StructGet {
+                    struct_type_index: box_idx,
+                    field_index: crate::chir::ANY_BOX_FIELD_TAG,
+                });
+            }
+            CHIRExprKind::AnyBoxGet { box_ref, family, cast } => {
+                use crate::chir::AnyBoxFamily as F;
+                let box_idx = self.gc_types.any_box_index().unwrap_or(u32::MAX);
+                let field = match family {
+                    F::I32 => crate::chir::ANY_BOX_FIELD_I32,
+                    F::I64 => crate::chir::ANY_BOX_FIELD_I64,
+                    F::F32 => crate::chir::ANY_BOX_FIELD_F32,
+                    F::F64 => crate::chir::ANY_BOX_FIELD_F64,
+                    F::Ref => crate::chir::ANY_BOX_FIELD_REF,
+                };
+                self.emit_expr(box_ref, func);
+                func.instruction(&Instruction::RefAsNonNull);
+                func.instruction(&Instruction::StructGet {
+                    struct_type_index: box_idx,
+                    field_index: field,
+                });
+                if let Some((heap_idx, nullable)) = cast {
+                    let op = if *nullable {
+                        Instruction::RefCastNullable(HeapType::Concrete(*heap_idx))
+                    } else {
+                        Instruction::RefCastNonNull(HeapType::Concrete(*heap_idx))
+                    };
+                    func.instruction(&op);
+                }
+            }
+
             // G4：wasm array 基础操作
             CHIRExprKind::ArrayNewDefault(len) => {
                 let type_idx = self.gc_types.array_index_of(&expr.ty).unwrap_or(u32::MAX);
@@ -12144,8 +12238,136 @@ impl CHIRCodeGen {
                     }
                     opened += 1;
                 }
+                CHIRPattern::TypeTest { binding, binding_wasm_ty, test } => {
+                    // §10（A2/A3）：subject 为 `(ref $AnyBox)` GC 盒。
+                    use crate::chir::{AnyBoxFamily as F, CHIRAnyTest};
+                    let box_idx = self.gc_types.any_box_index().unwrap_or(u32::MAX);
+                    let emit_box_tag = |f: &mut wasm_encoder::Function, s: &CHIRExpr, me: &Self| {
+                        me.emit_expr(s, f);
+                        f.instruction(&Instruction::RefAsNonNull);
+                        f.instruction(&Instruction::StructGet {
+                            struct_type_index: box_idx,
+                            field_index: crate::chir::ANY_BOX_FIELD_TAG,
+                        });
+                    };
+                    let emit_payload = |f: &mut wasm_encoder::Function, s: &CHIRExpr, fam: F, cast: Option<(u32, bool)>, me: &Self| {
+                        let field = match fam {
+                            F::I32 => crate::chir::ANY_BOX_FIELD_I32,
+                            F::I64 => crate::chir::ANY_BOX_FIELD_I64,
+                            F::F32 => crate::chir::ANY_BOX_FIELD_F32,
+                            F::F64 => crate::chir::ANY_BOX_FIELD_F64,
+                            F::Ref => crate::chir::ANY_BOX_FIELD_REF,
+                        };
+                        me.emit_expr(s, f);
+                        f.instruction(&Instruction::RefAsNonNull);
+                        f.instruction(&Instruction::StructGet { struct_type_index: box_idx, field_index: field });
+                        if let Some((idx, nullable)) = cast {
+                            let op = if nullable {
+                                Instruction::RefCastNullable(HeapType::Concrete(idx))
+                            } else {
+                                Instruction::RefCastNonNull(HeapType::Concrete(idx))
+                            };
+                            f.instruction(&op);
+                        }
+                    };
+                    // 先绑定（仅在命中分支内使用，与线性路径一致）。
+                    let bind = |f: &mut wasm_encoder::Function, me: &Self| {
+                        if let Some(local_idx) = binding {
+                            match test {
+                                CHIRAnyTest::Gc { family, bind_cast, .. } => {
+                                    emit_payload(f, subject, *family, *bind_cast, me);
+                                    let got = bind_cast.map(|(i, n)| ValType::Ref(wasm_encoder::RefType {
+                                        nullable: n, heap_type: HeapType::Concrete(i),
+                                    })).unwrap_or_else(|| family.wasm_ty());
+                                    if got != *binding_wasm_ty {
+                                        me.emit_cast(got, *binding_wasm_ty, f);
+                                    }
+                                }
+                                CHIRAnyTest::GcClass { heap_idx } => {
+                                    emit_payload(f, subject, F::Ref, Some((*heap_idx, false)), me);
+                                    let got = ValType::Ref(wasm_encoder::RefType {
+                                        nullable: false, heap_type: HeapType::Concrete(*heap_idx),
+                                    });
+                                    if got != *binding_wasm_ty {
+                                        me.emit_cast(got, *binding_wasm_ty, f);
+                                    }
+                                }
+                                CHIRAnyTest::GcLinearClass { .. } => {
+                                    emit_payload(f, subject, F::I32, None, me);
+                                    let got = ValType::I32;
+                                    if got != *binding_wasm_ty {
+                                        me.emit_cast(got, *binding_wasm_ty, f);
+                                    }
+                                }
+                                CHIRAnyTest::DirectClass { heap_idx } => {
+                                    me.emit_expr(subject, f);
+                                    f.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(*heap_idx)));
+                                    let got = ValType::Ref(wasm_encoder::RefType {
+                                        nullable: false, heap_type: HeapType::Concrete(*heap_idx),
+                                    });
+                                    if got != *binding_wasm_ty {
+                                        me.emit_cast(got, *binding_wasm_ty, f);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            f.instruction(&Instruction::LocalSet(*local_idx));
+                        }
+                    };
+                    // 判别条件。
+                    match test {
+                        CHIRAnyTest::Gc { tag, .. } => {
+                            emit_box_tag(func, subject, self);
+                            func.instruction(&Instruction::I32Const(*tag));
+                            func.instruction(&Instruction::I32Eq);
+                        }
+                        CHIRAnyTest::GcClass { heap_idx } => {
+                            emit_payload(func, subject, F::Ref, None, self);
+                            func.instruction(&Instruction::RefTestNullable(HeapType::Concrete(*heap_idx)));
+                        }
+                        CHIRAnyTest::GcLinearClass { accepted_ids } => {
+                            if accepted_ids.is_empty() {
+                                func.instruction(&Instruction::I32Const(0));
+                            } else {
+                                for (k, id) in accepted_ids.iter().enumerate() {
+                                    emit_payload(func, subject, F::I32, None, self);
+                                    func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                    func.instruction(&Instruction::I32Const(*id));
+                                    func.instruction(&Instruction::I32Eq);
+                                    if k > 0 { func.instruction(&Instruction::I32Or); }
+                                }
+                            }
+                        }
+                        CHIRAnyTest::DirectClass { heap_idx } => {
+                            self.emit_expr(subject, func);
+                            func.instruction(&Instruction::RefTestNullable(HeapType::Concrete(*heap_idx)));
+                        }
+                        _ => { func.instruction(&Instruction::I32Const(1)); }
+                    }
+                    // 守卫：仅在判别命中后求值（守卫可能解引用绑定值），故把绑定
+                    // 与守卫一起放进「cond ? (bind; guard) : 0」的值块中。
+                    if let Some(guard_expr) = &arm.guard {
+                        func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                        bind(func, self);
+                        self.emit_guard_cond(guard_expr, func);
+                        func.instruction(&Instruction::Else);
+                        func.instruction(&Instruction::I32Const(0));
+                        func.instruction(&Instruction::End);
+                    }
+                    func.instruction(&Instruction::If(block_ty));
+                    // 无守卫时在命中分支内绑定后执行 body。
+                    if arm.guard.is_none() {
+                        bind(func, self);
+                    }
+                    self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
+                    func.instruction(&Instruction::Else);
+                    if is_last {
+                        emit_zero(result_ty, func);
+                    }
+                    opened += 1;
+                }
                 _ => {
-                    // 其它模式不适用于 GC Option；按通配处理。
+                    // 其它模式不适用于 GC ref；按通配处理。
                     self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, false, func);
                     for _ in 0..opened {
                         func.instruction(&Instruction::End);
@@ -12330,6 +12552,7 @@ impl CHIRCodeGen {
                     let subject_is_box = match test {
                         crate::chir::CHIRAnyTest::Tag(_) => true,
                         crate::chir::CHIRAnyTest::Class { subject_is_box, .. } => *subject_is_box,
+                        _ => false,
                     };
                     if let Some(local_idx) = binding {
                         func.instruction(&Instruction::I32Const(MATCH_SAVE));
@@ -12419,6 +12642,9 @@ impl CHIRCodeGen {
                                 }
                             }
                         }
+                        // GC 盒判别（Gc/GcClass/GcLinearClass）不会出现在线性 subject
+                        // 路径（any_box 已回退）；兜底为恒不匹配以免误判。
+                        _ => { func.instruction(&Instruction::I32Const(0)); }
                     }
                     func.instruction(&Instruction::If(block_ty));
                     self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
@@ -14568,6 +14794,15 @@ fn collect_locals_from_expr(expr: &CHIRExpr, param_count: u32, out: &mut Vec<(u3
         CHIRExprKind::Print { arg, .. } => {
             if let Some(a) = arg {
                 collect_locals_from_expr(a, param_count, out);
+            }
+        }
+        // §10：Any 盒构造的暂存局部（`LocalSet` 写入，需声明类型）。
+        CHIRExprKind::AnyBoxNew { tmp_local, value, .. } => {
+            if *tmp_local >= param_count {
+                out.push((*tmp_local, expr.wasm_ty));
+            }
+            if let Some(v) = value {
+                collect_locals_from_expr(v, param_count, out);
             }
         }
         _ => {}

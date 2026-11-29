@@ -91,8 +91,7 @@ pub enum CHIRExprKind {
 
     // WasmGC typed ref 基础操作（G3）
     /// 可空 ref 的 null，参数为具体 heap type 索引（`ref.null $T`）。
-    RefNull(u32),
-    /// `ref.is_null`（结果 i32）。
+    RefNull(u32),    /// `ref.is_null`（结果 i32）。
     RefIsNull(Box<CHIRExpr>),
     /// `ref.as_non_null`（可空 ref → 非空 ref）。
     RefAsNonNull(Box<CHIRExpr>),
@@ -103,6 +102,27 @@ pub enum CHIRExprKind {
     RefTest { expr: Box<CHIRExpr>, heap_idx: u32 },
     /// G7：`ref.cast (ref $T)`。`as` 的 GC 路径成功分支，向下转型到目标类。
     RefCast { expr: Box<CHIRExpr>, heap_idx: u32 },
+
+    // §10：`Any` 装箱盒的 GC struct 操作（`--gc` 路径）。
+    /// `struct.new_default $AnyBox` + `struct.set` 各字段，返回盒 ref。
+    /// `value` 为 None 表示仅写 tag（Unit/占位）。
+    AnyBoxNew {
+        tag: i32,
+        family: AnyBoxFamily,
+        value: Option<Box<CHIRExpr>>,
+        /// 盒 ref 暂存局部（lowering 分配，类型为 `(ref $AnyBox)`）。
+        tmp_local: u32,
+    },
+    /// `struct.get $AnyBox 0` → 盒 tag（i32）。
+    AnyBoxTag(Box<CHIRExpr>),
+    /// `struct.get $AnyBox <family field>` → 载荷（按族的 wasm 类型）。
+    AnyBoxGet {
+        box_ref: Box<CHIRExpr>,
+        family: AnyBoxFamily,
+        /// Ref 族：读取 `v_ref`（anyref）后可选的 `ref.cast` 目标
+        /// `(heap_idx, nullable)`；None 表示保留 anyref。
+        cast: Option<(u32, bool)>,
+    },
 
     // WasmGC array（G4）
     /// `array.new_default $A`（长度取自参数，元素为默认值/空 ref）。
@@ -316,6 +336,33 @@ pub struct NestedTagCheck {
     pub discriminant: i32,
 }
 
+/// §10：`Any` 盒载荷族（对应 GC struct 的载荷字段与 wasm 槽类型）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnyBoxFamily {
+    I32,
+    I64,
+    F32,
+    F64,
+    Ref,
+}
+
+impl AnyBoxFamily {
+    /// 该族的 wasm 值类型（Ref 族读出的中间类型为 anyref）。
+    pub fn wasm_ty(self) -> wasm_encoder::ValType {
+        use wasm_encoder::{HeapType, RefType, ValType};
+        match self {
+            AnyBoxFamily::I32 => ValType::I32,
+            AnyBoxFamily::I64 => ValType::I64,
+            AnyBoxFamily::F32 => ValType::F32,
+            AnyBoxFamily::F64 => ValType::F64,
+            AnyBoxFamily::Ref => ValType::Ref(RefType {
+                nullable: true,
+                heap_type: HeapType::ANY,
+            }),
+        }
+    }
+}
+
 /// v65：`case n: T` 类型模式对 Any 盒的判别方式。
 #[derive(Debug, Clone)]
 pub enum CHIRAnyTest {
@@ -331,6 +378,22 @@ pub enum CHIRAnyTest {
         accepted_ids: Vec<i32>,
         subject_is_box: bool,
     },
+    /// §10（A2）：`--gc` Any GC 盒的按 tag 判别。选择子是 `(ref $AnyBox)`。
+    /// 判别 `struct.get tag == tag`；绑定按 `family` 读对应载荷字段，
+    /// `bind_cast` 为 Ref 族可选的 `ref.cast` 目标 `(heap_idx, nullable)`。
+    Gc {
+        tag: i32,
+        family: AnyBoxFamily,
+        bind_cast: Option<(u32, bool)>,
+    },
+    /// §10（A3）：`--gc` Any GC 盒的类实例判别——`ref.test (ref null $heap_idx)`
+    /// 作用于盒 `v_ref` 载荷；绑定为 `ref.cast` 后的 typed ref。
+    GcClass { heap_idx: u32 },
+    /// §10（A3 安全网）：GC 盒 payload 是**线性**类指针（i32）——`v_i32` 取出指针后
+    /// 读 obj+0 RTTI type-id，命中 `accepted_ids` 之一。
+    GcLinearClass { accepted_ids: Vec<i32> },
+    /// §10：选择子本身是 GC typed ref（非 Any 盒）时的直接 `ref.test`/`ref.cast`。
+    DirectClass { heap_idx: u32 },
 }
 
 /// Any 盒中类实例的 tag（其余内建 tag 见 lower_expr 的 `any_builtin_tag`）。

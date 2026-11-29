@@ -22,6 +22,8 @@ pub mod optimize;
 
 pub use types::*;
 pub use builder::CHIRBuilder;
-pub use gc::{GcTypeMap, GcStructLayout, GcField, GcArrayLayout};
+pub use gc::{GcTypeMap, GcStructLayout, GcField, GcArrayLayout,
+    ANY_BOX_FIELD_TAG, ANY_BOX_FIELD_I32, ANY_BOX_FIELD_I64, ANY_BOX_FIELD_F32,
+    ANY_BOX_FIELD_F64, ANY_BOX_FIELD_REF, ANY_BOX_FIELD_COUNT};
 pub use type_inference::TypeInferenceContext;
 pub use lower::{lower_program, lower_function};
