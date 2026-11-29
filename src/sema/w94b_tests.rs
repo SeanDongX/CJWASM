@@ -157,3 +157,38 @@ fn w94b_ns9_hashable_container_keys() {
         messages(&ok)
     );
 }
+
+/// w95b(NS10)：泛型类型使用处的类型实参个数须与形参一致。
+/// `ArrayList<Int64, Int64>`（构造调用与显式标注两处）应被拒绝，正确个数放行。
+#[test]
+fn w95b_ns10_generic_type_arg_count() {
+    let bad_call = parse(
+        "import std.collection.*\n\
+         main() {\n    let a = ArrayList<Int64, Int64>()\n    println(a.size)\n}\n",
+    );
+    assert!(
+        has(&messages(&bad_call), "实参个数"),
+        "ArrayList<Int64, Int64>() 应被拒绝: {:?}",
+        messages(&bad_call)
+    );
+
+    let bad_ann = parse(
+        "import std.collection.*\n\
+         main() {\n    let a: HashMap<Int64> = HashMap<Int64>()\n    println(a.size)\n}\n",
+    );
+    assert!(
+        has(&messages(&bad_ann), "实参个数"),
+        "HashMap<Int64> 标注应被拒绝: {:?}",
+        messages(&bad_ann)
+    );
+
+    let ok = parse(
+        "import std.collection.*\n\
+         main() {\n    let a = ArrayList<Int64>()\n    let m = HashMap<String, Int64>()\n    let s = HashSet<Int64>()\n    println(a.size + m.size + s.size)\n}\n",
+    );
+    assert!(
+        !has(&messages(&ok), "实参个数"),
+        "正确个数的预置泛型容器应放行: {:?}",
+        messages(&ok)
+    );
+}

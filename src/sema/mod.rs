@@ -675,6 +675,10 @@ pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
     // w90b（D2）：泛型接口继承/类实现/扩展实现处，类型实参个数须与接口形参个数一致
     // （cjc：type argument's number does not match type parameter's number）。
     check_supertype_type_arg_counts(program, &index, &mut errors);
+    // w95b（NS10）：泛型类型的使用处（字段/形参/返回/局部标注/构造调用类型实参）
+    // 同样须让类型实参个数与声明的形参个数一致（cjc：`ArrayList<Int64, Int64>`
+    // 报 type argument's number does not match type parameter's number）。
+    check_generic_type_use_arg_counts(program, &mut errors);
     for iface in &program.interfaces {
         check_interface(iface, &index, &mut errors);
     }
@@ -10211,6 +10215,70 @@ fn check_supertype_type_arg_counts(
             }
         }
     }
+}
+
+/// w95b（NS10）：泛型类型使用处的类型实参个数校验。
+///
+/// 覆盖程序内所有类型出现位置（经 [`for_each_type_in_program`]：字段/形参/返回/
+/// 局部与构造调用的类型实参等）及构造/结构体初始化表达式。仅校验**预置/标准库
+/// 泛型容器**（ArrayList/HashMap/HashSet/Option/Range）——用户声明的泛型类型
+/// 个数不符已由既有规则（2.1.10.5(5) 等）在声明/解析位置检出，此处不重复判定，
+/// 避免把内部推导出的中间类型（如带单个 tuple 实参的形态）误报。显式写了类型
+/// 实参（`args` 非空）但个数不符即报错（`ArrayList<Int64, Int64>`）；裸写泛型名
+/// （零实参）交由既有「泛型类型必须带类型实参」检查。
+fn check_generic_type_use_arg_counts(program: &Program, errors: &mut Vec<SemanticError>) {
+    let mut arity: HashMap<String, usize> = HashMap::new();
+    for (name, n) in [
+        ("ArrayList", 1usize),
+        ("HashSet", 1),
+        ("HashMap", 2),
+        ("Option", 1),
+        ("Range", 1),
+    ] {
+        arity.insert(name.to_string(), n);
+    }
+    let mut reported: HashSet<String> = HashSet::new();
+    for_each_type_in_program(program, &mut |ty| {
+        if let Type::Struct(name, args) = ty {
+            if args.is_empty() {
+                return;
+            }
+            if let Some(&want) = arity.get(name.as_str()) {
+                if args.len() != want && reported.insert(name.clone()) {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "类型 '{}' 的实参个数 ({}) 与形参个数 ({}) 不匹配（type argument's number does not match type parameter's number）",
+                            name,
+                            args.len(),
+                            want
+                        ),
+                    });
+                }
+            }
+        }
+    });
+    // 构造调用/结构体初始化处的类型实参（`ArrayList<Int64, Int64>()`）在 AST 中
+    // 以「实参类型列表」存储（不含类型头名），类型位置遍历无法还原聚合名，故再
+    // 按表达式节点名单独校验个数。
+    for_each_program_expr(program, &mut |e| {
+        let (name, targs) = match e {
+            Expr::ConstructorCall { name, type_args: Some(a), .. }
+            | Expr::StructInit { name, type_args: Some(a), .. } => (name, a),
+            _ => return,
+        };
+        if let Some(&want) = arity.get(name.as_str()) {
+            if targs.len() != want && reported.insert(name.clone()) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "类型 '{}' 的实参个数 ({}) 与形参个数 ({}) 不匹配（type argument's number does not match type parameter's number）",
+                        name,
+                        targs.len(),
+                        want
+                    ),
+                });
+            }
+        }
+    });
 }
 
 /// 按出现顺序收集类型中出现的类型参数名（去重）。
