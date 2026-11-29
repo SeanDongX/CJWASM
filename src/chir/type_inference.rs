@@ -680,6 +680,23 @@ impl TypeInferenceContext {
                         }
                     }
                 }
+                // w84b(D5)：`Option<T>.Some(v)` / `Option<T>.None` 静态构造的
+                // 返回类型。parser 把 `Option<T>.Some(v)` 折叠为
+                // MethodCall{object: Var("Option"), method: "Some"}；此前按未知名
+                // 方法回落 Int64，使 λ 体 `{ x => Option<Int64>.Some(x+1) }` 的
+                // 合成函数被声明为 i64 返回（实际返回 Option 指针 → call_indirect
+                // 签名失配），且链式 Option 方法 receiver 类型丢失。
+                if let Expr::Var(n) = object.as_ref() {
+                    if n == "Option" {
+                        if method == "Some" && args.len() == 1 {
+                            let inner = self.infer_expr(&args[0])?;
+                            return Ok(Type::Option(Box::new(inner)));
+                        }
+                        if method == "None" && args.is_empty() {
+                            return Ok(Type::Option(Box::new(Type::Nothing)));
+                        }
+                    }
+                }
                 // w60c：`Enum<T>.Variant(args)` 枚举变体构造 → 结果类型为该枚举，
                 // 使链式 `Enum<T>.Variant(...).method()` 能解析到枚举方法。
                 if let Expr::Var(en) = object.as_ref() {
@@ -1146,6 +1163,22 @@ impl TypeInferenceContext {
                     return Ok(Type::Option(Box::new(inner)));
                 }
                 _ => {}
+            }
+        }
+        // w84b(D3/D4)：集合的 Option 返回方法——ArrayStack.peek/remove、LinkedList
+        // .removeFirst/removeLast。此前按未知方法回落 Int64，使链式
+        // `st.peek().getOrThrow()` / `st.remove().isNone()` 的 receiver 类型错误、
+        // Option 内建方法无法派发（静默 0）。
+        if _args.is_empty() {
+            if let Type::Struct(n, a) = obj_ty {
+                let elem = a.first().cloned().unwrap_or(Type::Int64);
+                let is_opt_ret = (n == "ArrayStack"
+                    && matches!(method, "peek" | "remove" | "pop"))
+                    || (n == "LinkedList"
+                        && matches!(method, "removeFirst" | "removeLast"));
+                if is_opt_ret {
+                    return Ok(Type::Option(Box::new(elem)));
+                }
             }
         }
         // w81a(D8)：std.overflow 的 checked 运算（checkedAdd/Sub/Mul/Div/Mod/Pow）
@@ -2114,6 +2147,26 @@ mod tests {
             object: Box::new(Expr::Integer(5)),
             method: "checkedAdd".to_string(),
             args: vec![Expr::Integer(7)],
+            named_args: vec![],
+            type_args: None,
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Option(Box::new(Type::Int64)));
+    }
+
+    #[test]
+    fn test_w84b_infer_option_some_static() {
+        // w84b(D5)：`Option<Int64>.Some(v)` 静态构造推断为 Option<载荷类型>。
+        // 此前按未知方法回落 Int64，使 λ 体返回 Option 的合成函数签名错误。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.add_local("x".into(), Type::Int64);
+        let expr = Expr::MethodCall {
+            object: Box::new(Expr::Var("Option".into())),
+            method: "Some".to_string(),
+            args: vec![Expr::Binary {
+                op: BinOp::Add,
+                left: Box::new(Expr::Var("x".into())),
+                right: Box::new(Expr::Integer(1)),
+            }],
             named_args: vec![],
             type_args: None,
         };

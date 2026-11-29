@@ -162,7 +162,8 @@ main() {
     stack.push(1)
     stack.push(2)
     stack.push(3)
-    @Assert(stack.peek(), 3)
+    // w84b: cjc 的 ArrayStack.peek 返回 Option<T>（此前误当裸值）。
+    @Assert(stack.peek().getOrThrow(), 3)
 
     // #68-#69: HashMap/HashSet — 运行时函数已注册，调用验证不崩溃
     let map = HashMap()

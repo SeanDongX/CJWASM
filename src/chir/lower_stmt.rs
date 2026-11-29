@@ -757,7 +757,12 @@ impl<'a> LoweringContext<'a> {
                             let stmt = self.lower_for_hashset(var, set_chir, elem, body)?;
                             return Ok(stmt);
                         }
-                        Some(crate::ast::Type::Struct(n, a)) if n == "ArrayList" => {
+                        // w84b(D3/D4)：LinkedList/ArrayStack 以 ArrayList 运行时布局
+                        // 表示（len@0、data_ptr@8、i64 槽），按同一路径迭代；此前
+                        // 落入原生数组迭代，把头部/指针字段当作元素读出垃圾。
+                        Some(crate::ast::Type::Struct(n, a))
+                            if n == "ArrayList" || n == "LinkedList" || n == "ArrayStack" =>
+                        {
                             let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
                             let list_chir = self.lower_expr(iterable)?;
                             let stmt = self.lower_for_arraylist(var, list_chir, elem, body)?;
