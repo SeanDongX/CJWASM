@@ -3595,7 +3595,8 @@ impl Parser {
                 "非泛型扩展声明不允许 `where` 约束子句（8.3）".to_string(),
             ));
         }
-        let _ = self.parse_where_clause()?;
+        // w91c(NF6)：保留扩展声明的 where 约束（供 sema 判定扩展成员存在性）。
+        let extend_constraints = self.parse_where_clause()?;
         // 兜底: 接口名或 where 中 Bound 后的 <T> 若未消费，此处消费（避免 Lt 期望 LBrace）
         if self.check(&Token::Lt) {
             self.advance();
@@ -3850,6 +3851,7 @@ impl Parser {
         Ok(crate::ast::ExtendDef {
             target_type,
             type_params: extend_type_params,
+            constraints: extend_constraints,
             type_args,
             interface,
             interface_args,

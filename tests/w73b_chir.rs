@@ -24,6 +24,7 @@ fn method_call(obj: &str, method: &str, args: Vec<Expr>) -> Expr {
         args,
         named_args: vec![],
         type_args: None,
+        optional: false,
     }
 }
 
