@@ -375,7 +375,13 @@ impl Parser {
             }
             Some(Token::Return) => {
                 self.advance();
-                if self.check(&Token::RBrace) || self.check(&Token::Semicolon) {
+                // 裸 `return`（无表达式）在 match 分支体中会直接遇到下一 `case`/`,`/`}`，
+                // 与 parse_stmts_until_case_or_rbrace 的终止集一致，均视为无返回值返回。
+                if self.check(&Token::RBrace)
+                    || self.check(&Token::Semicolon)
+                    || self.check(&Token::Case)
+                    || self.check(&Token::Comma)
+                {
                     Ok(Stmt::Return(None))
                 } else {
                     let expr = self.parse_expr()?;

@@ -5212,7 +5212,16 @@ fn collect_constraint_parents(program: &Program) -> HashMap<String, Vec<String>>
         m.insert(cls.name.clone(), ps);
     }
     for st in &program.structs {
-        m.insert(st.name.clone(), Vec::new());
+        // `struct V <: I<V>` / `struct V <: I1 & I2` 由解析器记录为以结构体名为
+        // param 的约束（与 enum 一致），此处须一并收集，否则 struct 实现的接口
+        // （含运算符接口 Addable/Comparable 等）在泛型约束满足检查中被视为「未实现」。
+        let ps: Vec<String> = st
+            .constraints
+            .iter()
+            .filter(|c| c.param == st.name)
+            .flat_map(|c| c.bounds.iter().cloned())
+            .collect();
+        m.insert(st.name.clone(), ps);
     }
     for e in &program.enums {
         let ps: Vec<String> = e
