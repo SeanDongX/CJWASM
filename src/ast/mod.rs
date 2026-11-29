@@ -734,6 +734,9 @@ pub struct ExtendDef {
     /// `extend<T, ...>` 自身声明的类型形参名（无泛型形参时为空）。
     /// w88c（D7）：单态化/隐式方法级泛型推断需要按此把目标类型实参代入。
     pub type_params: Vec<String>,
+    /// `where` 约束子句（如 `extend<T> Array<T> where T <: I`）。
+    /// w91c(NF6)：约束不满足时扩展成员不参与重载决议（sema 判定使用）。
+    pub constraints: Vec<TypeConstraint>,
     /// 被扩展类型的泛型实参（如 `extend Foo<T>` 的 `<T>`；无实参时为空）。
     /// 8.1(2)/8.3(1)(3)：扩展泛型类型必须提供与声明一致的泛型参数。
     pub type_args: Vec<Type>,

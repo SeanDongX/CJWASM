@@ -704,6 +704,11 @@ impl<'a> LoweringContext<'a> {
                 Some(a) => Self::init_ty_compatible(&param.ty, a),
             }
         };
+        // w91c：同 arity 多个候选都「相容」时（如 `A(1)` 对 `init(a: Int64)` 与
+        // `init(a: Float64)`——浮点形参也接受整型实参），须优先精确类型匹配，
+        // 且候选顺序确定化（此前遍历 func_params 的 HashMap 顺序 + max_by_key
+        // 取最后一个最大值 → 选择随表容量/重排变化，`A(1)` 可能误选 Float64 重载）。
+        candidates.sort_by_key(|p| crate::chir::lower::init_mangled_name(&init_name, p));
         candidates.into_iter()
             .filter(|p| {
                 p.len() >= positional
@@ -711,7 +716,15 @@ impl<'a> LoweringContext<'a> {
                     && (0..positional.min(arg_types.len()))
                         .all(|i| compat(&p[i], &arg_types[i]))
             })
-            .max_by_key(|p| (p.len() == positional + named.len(), p.len()))
+            .max_by_key(|p| {
+                let exact = (0..positional.min(arg_types.len()))
+                    .filter(|&i| match &arg_types[i] {
+                        Some(a) => p[i].ty == *a,
+                        None => false,
+                    })
+                    .count();
+                (exact, p.len() == positional + named.len(), p.len())
+            })
     }
 
     /// w57a：init 形参类型 `param` 是否接受静态类型为 `arg` 的实参。
@@ -4689,6 +4702,18 @@ impl<'a> LoweringContext<'a> {
                                 ty = rt;
                                 break;
                             }
+                        }
+                    }
+                }
+                // w91c：三态构造模型的委派函数（`C.__ctor_full`/`C.__ctor_tail`）
+                // 返回 Unit；`infer_expr` 按大写类名首字母会把调用误判为 Struct，
+                // 语句位置据此生成 Drop 而函数实际无返回值（栈失配/非法 wasm）。
+                // 以 func_return_types 的完整修饰名项（Unit）归正静态类型。
+                if name.contains(".__ctor_full") || name.contains(".__ctor_tail") {
+                    if let Some(rt) = self.func_return_types.get(name.as_str()) {
+                        if matches!(rt, crate::ast::Type::Unit | crate::ast::Type::Nothing) {
+                            ty = crate::ast::Type::Unit;
+                            wasm_ty = ValType::I32;
                         }
                     }
                 }
@@ -11978,6 +12003,15 @@ impl<'a> LoweringContext<'a> {
                             )));
                         }
                     }
+                    // w91c：HashMap.removeIf(pred) —— 删除 pred(k,v) 为真的条目。
+                    // 用户 struct 键（自定义 hash/eq）暂不走此路径（保守降级）。
+                    "removeIf" if args.len() == 1 && !key_is_struct => {
+                        if let Some(e) = self.lower_hashmap_remove_if(
+                            object, &**k, &**v, &args[0],
+                        )? {
+                            return Ok(Some(e));
+                        }
+                    }
                     "size" if args.is_empty() => {
                         if let Some(&func_idx) = self.func_indices.get("__hashmap_size") {
                             let obj = self.lower_expr(object)?;
@@ -13769,6 +13803,264 @@ impl<'a> LoweringContext<'a> {
             opt_ty,
             ValType::I32,
         ))
+    }
+
+    /// w91c：`HashMap.removeIf(pred)` —— cjc 语义为「删除 pred(k,v) 为真的条目」
+    /// （实测：保留谓词为假者）。此前 Map 分支无此方法，调用落到未知方法 Nop，
+    /// 恒不删除任何条目；(k,v) λ 形参类型也未按 K/V 注入，个别情况 call_indirect
+    /// 签名失配。实现：先取键快照（`__hashmap_keys`），逐键取值得 (k,v) 调用
+    /// 谓词，为真则 `__hashmap_remove(_str)` 删除该键。
+    fn lower_hashmap_remove_if(
+        &mut self,
+        object: &Expr,
+        k_ty: &crate::ast::Type,
+        v_ty: &crate::ast::Type,
+        pred: &Expr,
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::Type;
+        let key_is_str = matches!(k_ty, Type::String);
+        let key_wasm = if key_is_str { ValType::I32 } else { ValType::I64 };
+        let key_bytes: i64 = if key_is_str { 4 } else { 8 };
+        let key_align: u32 = if key_is_str { 2 } else { 3 };
+        let v_wasm = match v_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let (Some(&keys_idx), Some(&get_idx), Some(&rem_idx)) = (
+            self.func_indices.get("__hashmap_keys"),
+            self.func_indices
+                .get(if key_is_str { "__hashmap_get_str" } else { "__hashmap_get" }),
+            self.func_indices
+                .get(if key_is_str { "__hashmap_remove_str" } else { "__hashmap_remove" }),
+        ) else {
+            return Ok(None);
+        };
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        // 谓词形参的「实际合成签名」类型：λ 合成函数在 lower_program 预扫描阶段
+        // 按 AST 形参生成（无标注形参默认 Int64），调用点须按同一签名传参。
+        let pred_param_tys: Vec<Type> = match pred {
+            Expr::Lambda { params, param_annotated, .. } => params
+                .iter()
+                .enumerate()
+                .map(|(i, (_, t))| {
+                    if param_annotated.get(i).copied().unwrap_or(false) {
+                        t.clone()
+                    } else {
+                        Type::Int64
+                    }
+                })
+                .collect(),
+            _ => match self.expr_static_ast_ty(pred) {
+                Some(Type::Function { params, .. }) => params,
+                _ => vec![Type::Int64, Type::Int64],
+            },
+        };
+        let kp_ty = pred_param_tys.first().cloned().unwrap_or(Type::Int64);
+        let vp_ty = pred_param_tys.get(1).cloned().unwrap_or(Type::Int64);
+        let kp_wasm = match kp_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            ref t => t.to_wasm(),
+        };
+        let vp_wasm = match vp_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            ref t => t.to_wasm(),
+        };
+        // λ 形参按 (K, V) 注入（无标注 λ 否则按 Int64 默认化 → call_indirect 失配）。
+        let expected = Type::Function {
+            params: vec![kp_ty.clone(), vp_ty.clone()],
+            ret: Box::new(Some(Type::Bool)),
+        };
+        let lam = self.lower_expr_expected(pred, Some(&expected))?;
+        let lam = self.insert_cast_if_needed(lam, ValType::I32);
+
+        let obj_l = self.alloc_local_typed("__hmrif_obj".into(), ValType::I32);
+        let lam_l = self.alloc_local_typed("__hmrif_lam".into(), ValType::I32);
+        let keys_l = self.alloc_local_typed("__hmrif_keys".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__hmrif_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__hmrif_i".into(), ValType::I64);
+        let k_l = self.alloc_local_typed("__hmrif_k".into(), key_wasm);
+        let vs_l = self.alloc_local_typed("__hmrif_vslot".into(), ValType::I64);
+        // `__hashmap_remove(_str)` 返回被删值（i64）；作为语句须吸收其返回值
+        // （直接 Expr 会因静态类型 Unit 不生成 Drop → 栈残留非法 wasm）。
+        let dummy_l = self.alloc_local_typed("__hmrif_dummy".into(), ValType::I64);
+
+        let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+        let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_l), Type::Int32, ValType::I32);
+        let keys_get = || CHIRExpr::new(CHIRExprKind::Local(keys_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
+        let k_get = || CHIRExpr::new(CHIRExprKind::Local(k_l), if key_is_str { Type::String } else { Type::Int64 }, key_wasm);
+        let vs_get = || CHIRExpr::new(CHIRExprKind::Local(vs_l), Type::Int64, ValType::I64);
+        let i32_of = |e: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(e), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        // 键槽地址 = keys + 4 + i*key_bytes
+        let key_addr = || {
+            CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Add,
+                    left: Box::new(keys_get()),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32)),
+                            right: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::Mul,
+                                    left: Box::new(i32_of(i_get())),
+                                    right: Box::new(CHIRExpr::new(
+                                        CHIRExprKind::Integer(key_bytes),
+                                        Type::Int32,
+                                        ValType::I32,
+                                    )),
+                                },
+                                Type::Int32,
+                                ValType::I32,
+                            )),
+                        },
+                        Type::Int32,
+                        ValType::I32,
+                    )),
+                },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let load_key = || {
+            CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(key_addr()), offset: 0, align: key_align },
+                if key_is_str { Type::String } else { Type::Int64 },
+                key_wasm,
+            )
+        };
+        // 谓词实参：键解码为 K，值槽解码为 V。
+        let key_i64 = || {
+            if key_is_str {
+                CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(k_get()), from_ty: ValType::I32, to_ty: ValType::I64 },
+                    Type::Int64,
+                    ValType::I64,
+                )
+            } else {
+                k_get()
+            }
+        };
+        let key_decoded = self.slot_decode(key_i64(), k_ty, key_wasm);
+        let key_arg = self.insert_cast_if_needed(key_decoded, kp_wasm);
+        let val_decoded = self.slot_decode(vs_get(), v_ty, v_wasm);
+        let val_arg = self.insert_cast_if_needed(val_decoded, vp_wasm);
+        let pred_call = CHIRExpr::new(
+            CHIRExprKind::CallIndirect {
+                type_idx: 0,
+                args: vec![lam_get(), key_arg, val_arg],
+                callee: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                    Type::Int32,
+                    ValType::I32,
+                )),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let remove_call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: rem_idx, args: vec![obj_get(), k_get()] },
+            // 助手返回被删值（i64 槽）；静态类型须如实标注，否则 Let 会按 Unit
+            // 补零 → 真实返回值残留在栈上（非法 wasm）。
+            Type::Int64,
+            ValType::I64,
+        );
+        let body = crate::chir::CHIRBlock {
+            stmts: vec![
+                crate::chir::CHIRStmt::Let { local_idx: k_l, value: load_key() },
+                crate::chir::CHIRStmt::Let {
+                    local_idx: vs_l,
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: get_idx, args: vec![obj_get(), k_get()] },
+                        Type::Int64,
+                        ValType::I64,
+                    ),
+                },
+                crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(pred_call),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Let {
+                                local_idx: dummy_l,
+                                value: remove_call,
+                            }],
+                            result: None,
+                        },
+                        else_block: None,
+                    },
+                    Type::Unit,
+                    ValType::I32,
+                )),
+                crate::chir::CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                        },
+                        Type::Int64,
+                        ValType::I64,
+                    ),
+                },
+            ],
+            result: None,
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(n_get()) },
+            Type::Bool,
+            ValType::I32,
+        );
+        let block = crate::chir::CHIRBlock {
+            stmts: vec![
+                crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                crate::chir::CHIRStmt::Let { local_idx: lam_l, value: lam },
+                crate::chir::CHIRStmt::Let {
+                    local_idx: keys_l,
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: keys_idx, args: vec![
+                            obj_get(),
+                            CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                            CHIRExpr::new(CHIRExprKind::Integer(key_bytes), Type::Int32, ValType::I32),
+                        ] },
+                        Type::Array(Box::new(k_ty.clone())),
+                        ValType::I32,
+                    ),
+                },
+                crate::chir::CHIRStmt::Let {
+                    local_idx: n_l,
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Cast {
+                            expr: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Load { ptr: Box::new(keys_get()), offset: 0, align: 2 },
+                                Type::Int32,
+                                ValType::I32,
+                            )),
+                            from_ty: ValType::I32,
+                            to_ty: ValType::I64,
+                        },
+                        Type::Int64,
+                        ValType::I64,
+                    ),
+                },
+                crate::chir::CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64),
+                },
+                crate::chir::CHIRStmt::While { cond, body },
+            ],
+            result: None,
+        };
+        Ok(Some(CHIRExpr::new(CHIRExprKind::Block(block), Type::Unit, ValType::I32)))
     }
 
     /// w81d（D1）：ArrayList/ArrayStack/LinkedList 的 `reverse()` 原地反转。

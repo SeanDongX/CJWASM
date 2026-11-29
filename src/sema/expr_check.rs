@@ -3072,11 +3072,19 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                 };
                 let prev_c = checker.in_const_ctx;
                 checker.in_const_ctx = m.is_const;
+                // w91c(NF5)：属性 setter（脱糖 `__set_p`）的返回类型恒为 Unit。
+                // parser 未给它写返回标注，此前 ret=None 使 `return 5` 逃过
+                // check_return；cjc 报 mismatched types。这里按 Unit 检查。
+                let ret = if m.func.name.rsplit('.').next().map_or(false, |l| l.starts_with("__set_")) {
+                    Some(Ty::Unit)
+                } else {
+                    m.func.return_type.as_ref().map(|t| checker.ty_of_ann(t))
+                };
                 checker.check_params_body_extra(
                     &m.func.params,
                     &m.func.body,
                     Some(field_scope),
-                    m.func.return_type.as_ref().map(|t| checker.ty_of_ann(t)),
+                    ret,
                 );
                 checker.check_property_accessor_tail(&m.func);
                 checker.in_const_ctx = prev_c;
@@ -3104,7 +3112,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         }
         checker.cur_class = prev_class;
     }
-    for iface in &program.interfaces {
+        for iface in &program.interfaces {
         let prev_iface = checker.cur_interface.replace(iface.name.clone());
         for m in &iface.methods {
             let prev_static = checker.cur_iface_static;
@@ -3112,11 +3120,13 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             if let Some(body) = &m.default_body {
                 let prev_c = checker.in_const_ctx;
                 checker.in_const_ctx = m.is_const;
-                checker.check_params_and_body(
-                    &m.params,
-                    body,
-                    m.return_type.as_ref().map(|t| checker.ty_of_ann(t)),
-                );
+                // w91c(NF5)：属性 setter 返回类型恒为 Unit。
+                let ret = if m.name.rsplit('.').next().map_or(false, |l| l.starts_with("__set_")) {
+                    Some(Ty::Unit)
+                } else {
+                    m.return_type.as_ref().map(|t| checker.ty_of_ann(t))
+                };
+                checker.check_params_and_body(&m.params, body, ret);
                 checker.in_const_ctx = prev_c;
             }
             checker.cur_iface_static = prev_static;
@@ -3128,7 +3138,14 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         for func in &ext.methods {
             let prev_c = checker.in_const_ctx;
             checker.in_const_ctx = func.is_const;
-            checker.check_function(func);
+            // w91c(NF5)：属性 setter 返回类型恒为 Unit。
+            if func.name.rsplit('.').next().map_or(false, |l| l.starts_with("__set_"))
+                && !func.body.is_empty()
+            {
+                checker.check_params_body_extra(&func.params, &func.body, None, Some(Ty::Unit));
+            } else {
+                checker.check_function(func);
+            }
             checker.in_const_ctx = prev_c;
         }
     }
@@ -3151,6 +3168,9 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
     }
     // w70b（项 5）：Array<T>.indexOf/contains 的 Equatable 约束（AST 级补充）。
     check_array_equatable_members(program, errors);
+    // w91c(NF6)：泛型 extension（`extend<T> Array<T> where T <: I`）的约束不满足时，
+    // 该扩展成员不参与重载决议（cjc 报 `'m' is not a member of struct 'Array<NoI>'`）。
+    check_generic_extend_constraint_members(program, errors);
 }
 
 /// 收集字段默认值表达式中引用到的裸标识符与调用名（2.1.10.1(3)）。
@@ -5113,6 +5133,99 @@ fn check_array_equatable_members(program: &Program, errors: &mut Vec<SemanticErr
                             ty_display_name(&t)
                         ),
                     });
+                }
+            }
+        });
+    }
+}
+
+/// w91c(NF6)：泛型 extension 的约束满足性决定成员是否存在。
+///
+/// `extend<T> Array<T> where T <: I { func m() }` 对 `Array<NoI>`（NoI 未实现 I）
+/// 调用 `a.m()` 时，cjc 报 `'m' is not a member of struct 'Array<NoI>'`。
+/// 此处以 AST 级轻量传播（与 w70b 的 Array Equatable 检查同口径）：记录
+/// 「变量 → 数组元素类型」，在方法调用点按元素类型判定约束；仅在元素为可确定
+/// 的用户类型且约束上界为本地已声明用户类型时拒绝（未知/内建保守放行）。
+fn check_generic_extend_constraint_members(
+    program: &Program,
+    errors: &mut Vec<SemanticError>,
+) {
+    let (parents, ctor_types) = collect_user_graph(program);
+    let mut type_names: HashSet<String> = HashSet::new();
+    for s in &program.structs {
+        type_names.insert(s.name.clone());
+    }
+    for c in &program.classes {
+        type_names.insert(c.name.clone());
+    }
+    for e in &program.enums {
+        type_names.insert(e.name.clone());
+    }
+    for i in &program.interfaces {
+        type_names.insert(i.name.clone());
+    }
+    // 方法名 → (约束类型参数名无关, 上界列表)；仅 `extend<T> Array<T>` 形态。
+    let mut constrained_methods: HashMap<String, Vec<String>> = HashMap::new();
+    for ext in &program.extends {
+        if ext.type_params.is_empty() || ext.constraints.is_empty() {
+            continue;
+        }
+        // 元素位置（`Array` 的唯一类型实参）必须是受约束的类型形参。
+        // 注：parser 对裸类型形参可能记为 TypeParam，也可能记为无实参的
+        // Struct(名称)（`Array<T>` 的 T），两种形态都接受。
+        let elem_param = match ext.type_args.first() {
+            Some(Type::TypeParam(p)) => p.clone(),
+            Some(Type::Struct(p, args)) if args.is_empty() => p.clone(),
+            _ => continue,
+        };
+        if !(ext.target_type == "Array" || ext.target_type.starts_with("Array<")) {
+            continue;
+        }
+        let mut bounds: Vec<String> = Vec::new();
+        for c in ext.constraints.iter().filter(|c| c.param == elem_param) {
+            bounds.extend(c.bounds.iter().cloned());
+        }
+        bounds.retain(|b| type_names.contains(b));
+        if bounds.is_empty() {
+            continue;
+        }
+        for m in &ext.methods {
+            let leaf = m.name.rsplit('.').next().unwrap_or(&m.name).to_string();
+            constrained_methods.entry(leaf).or_insert_with(|| bounds.clone());
+        }
+    }
+    if constrained_methods.is_empty() {
+        return;
+    }
+    for f in &program.functions {
+        let mut env: HashMap<String, Ty> = HashMap::new();
+        collect_array_bindings(&f.body, &mut env, &ctor_types, &type_names);
+        super::walk_stmts(&f.body, &mut |e| {
+            let Expr::MethodCall { object, method, .. } = e else {
+                return;
+            };
+            let Some(bounds) = constrained_methods.get(method) else {
+                return;
+            };
+            let elem = match object.as_ref() {
+                Expr::Var(n) => env.get(n).cloned(),
+                Expr::Array(es) => es
+                    .iter()
+                    .map(|x| array_elem_expr_ty(x, &env, &ctor_types))
+                    .find(|t| *t != Ty::Unknown),
+                _ => None,
+            };
+            if let Some(Ty::User(n)) = elem {
+                for b in bounds {
+                    if !is_same_or_subtype_name(&n, b, &parents) {
+                        errors.push(SemanticError {
+                            message: format!(
+                                "'{}' is not a member of struct 'Array<{}>'",
+                                method, n
+                            ),
+                        });
+                        break;
+                    }
                 }
             }
         });

@@ -1799,6 +1799,25 @@ fn expand_class_super_insts(program: &Program, class_insts: &mut HashSet<(String
         .filter(|c| !c.type_params.is_empty())
         .map(|c| (c.name.clone(), c.type_params.len()))
         .collect();
+    // w91c-fix：非泛型类的泛型父类型直接入实例化集合（`C <: B<Int64>` 构造 C
+    // 时，父类 B<Int64> 同样是被实例化的类）。此前集合只从表达式级实例化点
+    // 收集，具体子类的父实例化缺失 → 特化父类副本（B$Int64）不会生成，子类
+    // 委派/方法解析落到泛型模板，参数按未绑定 TypeParam 读（b68_g01
+    // C(5)→A(0) 丢参）。含未绑定类型变量的泛型父类型仍交给下方 worklist。
+    for c in program.classes.iter() {
+        if !c.type_params.is_empty() {
+            continue;
+        }
+        for (pname, pargs) in &c.supertype_args {
+            let is_generic = generic_classes
+                .get(pname)
+                .map(|n| *n == pargs.len())
+                .unwrap_or(false);
+            if is_generic && !pargs.iter().any(contains_type_param) {
+                class_insts.insert((pname.clone(), pargs.clone()));
+            }
+        }
+    }
     let mut worklist: Vec<(String, Vec<Type>)> = class_insts.iter().cloned().collect();
     while let Some((cname, cargs)) = worklist.pop() {
         let def = match program
@@ -4377,6 +4396,42 @@ pub fn monomorphize_program(program: &mut Program) {
         for ext in program.extends.iter_mut() {
             for m in ext.methods.iter_mut() {
                 sub_body(&mut m.body);
+            }
+        }
+    }
+
+    // w91c-fix：非泛型具体子类的 extends 指向已实例化泛型父类时，重写为特化名。
+    // 单态化的 extends 重写（w60c）只覆盖「特化子类副本」；具体子类（如
+    // `C <: B<Int64>`）未被特化循环处理，extends 仍指向模板 B——三态构造模型
+    // 的委派目标与形参类型都会落到模板（v: TypeParam），运行期丢参（b68_g01
+    // C(5)→A(0)）。按本类 supertype_args 中的实参求特化父名，且特化父类
+    // 确实存在时才改写（父类未实例化则维持模板，保持旧行为）。
+    {
+        let insts: std::collections::HashSet<(String, Vec<Type>)> =
+            class_insts.iter().cloned().collect();
+        let _ = &insts;
+        let spec_parent_names: std::collections::HashSet<String> = program
+            .classes
+            .iter()
+            .filter(|p| p.type_params.is_empty())
+            .map(|p| p.name.clone())
+            .collect();
+        for c in program.classes.iter_mut() {
+            if !c.type_params.is_empty() {
+                continue;
+            }
+            let mut new_extends: Option<String> = None;
+            for (n, args) in &c.supertype_args {
+                if c.extends.as_ref() == Some(n) && !args.is_empty() {
+                    let mangled = mangle_name(n, args);
+                    if spec_parent_names.contains(&mangled) {
+                        new_extends = Some(mangled);
+                    }
+                    break;
+                }
+            }
+            if let Some(m) = new_extends {
+                c.extends = Some(m);
             }
         }
     }
