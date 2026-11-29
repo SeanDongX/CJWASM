@@ -61,6 +61,39 @@ pub struct GcArrayLayout {
     pub elem_index: u32,
 }
 
+/// 任务包 #4（2.1a）：`ArrayList<T_ref>` 的 GC struct 布局。
+///
+/// `$GArrayList$<T> = struct { len:i32, cap:i32, data:(ref null $DataArr), modCount:i32 }`：
+/// - 非 `Any` 元素族的 `data` 指向共享的 `$RefArr = (array (mut anyref))`；
+/// - `T = Any` 复用 pkg2 的 `any_array`（`(array (mut (ref null $AnyBox)))`），
+///   故 `data` 堆类型不同 → 每个单态化 `T` 一个 struct 类型（字段布局相同）。
+#[derive(Debug, Clone)]
+pub struct GcArrayListLayout {
+    /// `$GArrayList$<T>` struct 类型索引。
+    pub type_index: u32,
+    /// 元素类型的 mangle 名（`String`/`Any`/`Foo`…，同时作映射键）。
+    pub elem_name: String,
+    /// 元素 AST 类型（供 2.1b 派生 `ref.cast` 目标）。
+    pub elem_ty: Type,
+    /// `data` 字段的 array 类型索引（`$RefArr` 或 `any_array`）。
+    pub data_type_index: u32,
+    /// `data` 数组元素为可空 `$AnyBox` ref 时给出盒类型索引（Any 复用
+    /// `any_array` 的情形）；`$RefArr` 统一 anyref 时为 None。助手写入
+    /// 该族元素时据此补 `ref.cast`。
+    pub data_elem_box: Option<u32>,
+}
+
+/// 任务包 #4：`$GArrayList$T` 的字段索引（顺序即声明顺序）。
+pub const AL_FIELD_LEN: u32 = 0;
+pub const AL_FIELD_CAP: u32 = 1;
+pub const AL_FIELD_DATA: u32 = 2;
+pub const AL_FIELD_MODCOUNT: u32 = 3;
+
+/// 任务包 #4：`ArrayList<ref>` 运行时助手的基础名（`new`/`append`/…）。
+/// 每个已登记的元素族发射一套：`__gc_arraylist_<op>$<T>`。顺序即登记/发射顺序。
+pub const GC_ARRAYLIST_RT_OPS: &[&str] =
+    &["new", "append", "get", "set", "insert", "remove", "size", "clone", "grow"];
+
 /// 叶子类 → GC struct 类型表。
 #[derive(Debug, Clone, Default)]
 pub struct GcTypeMap {
@@ -79,6 +112,15 @@ pub struct GcTypeMap {
     /// §10（item3）：`Array<Any>` 的 GC array 类型索引 `(array (mut (ref null $AnyBox)))`。
     /// 排在 class array 之后、String 之前；None 表示未注册或 `Any` 已回退线性。
     pub any_array_type_index: Option<u32>,
+    /// 任务包 #4（2.1a）：`ArrayList<T_ref>` 单态化布局，键为元素 mangle 名。
+    /// 排在全部既有 GC 类型（含 String）之后。
+    pub arraylists: HashMap<String, GcArrayListLayout>,
+    /// 任务包 #4：共享的 `$RefArr = (array (mut anyref))` 类型索引。仅当存在
+    /// 至少一个非 `Any` 元素族时登记；None 表示未登记。
+    pub ref_array_type_index: Option<u32>,
+    /// 任务包 #4：程序中出现过的 `ArrayList<T>` 元素类型（按 mangle 名去重）。
+    /// 安全网回退（String/Any/类）后由 [`GcTypeMap::reindex_arraylists`] 重新筛选。
+    pub arraylist_elems: Vec<Type>,
     /// 全部 GC 子类型数量（struct + array + string + any box），用于类型段 rec group 计数。
     pub gc_type_count: u32,
 }
@@ -237,6 +279,336 @@ fn infer_init_ty(value: &crate::ast::Expr) -> Option<Type> {
         Expr::Match { arms, .. } => arms.iter().find_map(|a| infer_init_ty(&a.body)),
         _ => None,
     }
+}
+
+/// 任务包 #4（2.1a）：`Struct("ArrayList", [T])` 的元素类型 `T`。
+fn arraylist_elem_of(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Struct(n, args) if n == "ArrayList" && args.len() == 1 => Some(&args[0]),
+        _ => None,
+    }
+}
+
+/// `T = Any`（无实参的 `Struct("Any")`）。
+fn is_any_ty(ty: &Type) -> bool {
+    matches!(ty, Type::Struct(n, a) if n == "Any" && a.is_empty())
+}
+
+/// 任务包 #4：递归收集 `ArrayList<T>` 出现的元素类型（按 mangle 名去重）。
+fn collect_arraylist_ty(ty: &Type, out: &mut Vec<Type>, seen: &mut HashSet<String>) {
+    if let Some(elem) = arraylist_elem_of(ty) {
+        if seen.insert(type_mangle_suffix(elem)) {
+            out.push(elem.clone());
+        }
+    }
+    match ty {
+        Type::Array(t) | Type::VArray(t, _) | Type::Slice(t) | Type::Option(t) => {
+            collect_arraylist_ty(t, out, seen)
+        }
+        Type::Struct(_, args) => {
+            for a in args {
+                collect_arraylist_ty(a, out, seen);
+            }
+        }
+        Type::Result(a, b) | Type::Map(a, b) => {
+            collect_arraylist_ty(a, out, seen);
+            collect_arraylist_ty(b, out, seen);
+        }
+        Type::Tuple(ts) => {
+            for t in ts {
+                collect_arraylist_ty(t, out, seen);
+            }
+        }
+        Type::Function { params, ret } => {
+            for p in params {
+                collect_arraylist_ty(p, out, seen);
+            }
+            if let Some(r) = ret.as_ref() {
+                collect_arraylist_ty(r, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 任务包 #4：收集显式类型实参中的 ArrayList 元素类型。
+fn collect_arraylist_targs(
+    ts: &Option<Vec<Type>>,
+    out: &mut Vec<Type>,
+    seen: &mut HashSet<String>,
+) {
+    if let Some(ts) = ts {
+        for t in ts {
+            collect_arraylist_ty(t, out, seen);
+        }
+    }
+}
+
+/// 任务包 #4：从表达式（含显式类型实参的 ArrayList 构造/字段/闭包）收集元素类型。
+fn collect_arraylist_expr(e: &crate::ast::Expr, out: &mut Vec<Type>, seen: &mut HashSet<String>) {
+    use crate::ast::Expr;
+    match e {
+        Expr::Call { type_args, args, named_args, .. }
+        | Expr::ConstructorCall { type_args, args, named_args, .. } => {
+            collect_arraylist_targs(type_args, out, seen);
+            for a in args {
+                collect_arraylist_expr(a, out, seen);
+            }
+            for (_, a) in named_args {
+                collect_arraylist_expr(a, out, seen);
+            }
+        }
+        Expr::MethodCall { object, args, named_args, type_args, .. } => {
+            collect_arraylist_targs(type_args, out, seen);
+            collect_arraylist_expr(object, out, seen);
+            for a in args {
+                collect_arraylist_expr(a, out, seen);
+            }
+            for (_, a) in named_args {
+                collect_arraylist_expr(a, out, seen);
+            }
+        }
+        Expr::StructInit { type_args, fields, .. } => {
+            collect_arraylist_targs(type_args, out, seen);
+            for (_, v) in fields {
+                collect_arraylist_expr(v, out, seen);
+            }
+        }
+        Expr::GenericFunctionRef { type_args, .. } => {
+            for t in type_args {
+                collect_arraylist_ty(t, out, seen);
+            }
+        }
+        Expr::VariantConst { arg, type_args, .. } => {
+            collect_arraylist_targs(type_args, out, seen);
+            if let Some(a) = arg {
+                collect_arraylist_expr(a, out, seen);
+            }
+        }
+        Expr::OptionalChain { object, type_args, .. } => {
+            collect_arraylist_targs(type_args, out, seen);
+            collect_arraylist_expr(object, out, seen);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Inout(expr)
+        | Expr::PostfixIncr(expr)
+        | Expr::PostfixDecr(expr)
+        | Expr::PrefixIncr(expr)
+        | Expr::PrefixDecr(expr)
+        | Expr::Field { object: expr, .. }
+        | Expr::TupleIndex { object: expr, .. }
+        | Expr::Some(expr)
+        | Expr::Ok(expr)
+        | Expr::Err(expr)
+        | Expr::Throw(expr)
+        | Expr::Try(expr) => collect_arraylist_expr(expr, out, seen),
+        Expr::Binary { left, right, .. } | Expr::NullCoalesce { option: left, default: right } => {
+            collect_arraylist_expr(left, out, seen);
+            collect_arraylist_expr(right, out, seen);
+        }
+        Expr::Return(opt) => {
+            if let Some(e) = opt {
+                collect_arraylist_expr(e, out, seen);
+            }
+        }
+        Expr::Array(es) | Expr::Tuple(es) | Expr::Macro { args: es, .. } => {
+            for e in es {
+                collect_arraylist_expr(e, out, seen);
+            }
+        }
+        Expr::Index { array, index } => {
+            collect_arraylist_expr(array, out, seen);
+            collect_arraylist_expr(index, out, seen);
+        }
+        Expr::If { cond, then_branch, else_branch } => {
+            collect_arraylist_expr(cond, out, seen);
+            collect_arraylist_expr(then_branch, out, seen);
+            if let Some(e) = else_branch {
+                collect_arraylist_expr(e, out, seen);
+            }
+        }
+        Expr::Block(stmts, res) => {
+            collect_arraylist_stmt(stmts, out, seen);
+            if let Some(e) = res {
+                collect_arraylist_expr(e, out, seen);
+            }
+        }
+        Expr::Match { expr, arms } => {
+            collect_arraylist_expr(expr, out, seen);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_arraylist_expr(g, out, seen);
+                }
+                collect_arraylist_expr(&a.body, out, seen);
+            }
+        }
+        Expr::Cast { expr, target_ty } | Expr::IsType { expr, target_ty } => {
+            collect_arraylist_ty(target_ty, out, seen);
+            collect_arraylist_expr(expr, out, seen);
+        }
+        Expr::Lambda { params, return_type, body, .. } => {
+            for (_, t) in params {
+                collect_arraylist_ty(t, out, seen);
+            }
+            if let Some(t) = return_type {
+                collect_arraylist_ty(t, out, seen);
+            }
+            collect_arraylist_expr(body, out, seen);
+        }
+        Expr::Range { start, end, step, .. } => {
+            collect_arraylist_expr(start, out, seen);
+            collect_arraylist_expr(end, out, seen);
+            if let Some(s) = step {
+                collect_arraylist_expr(s, out, seen);
+            }
+        }
+        Expr::SliceExpr { array, start, end } => {
+            collect_arraylist_expr(array, out, seen);
+            collect_arraylist_expr(start, out, seen);
+            collect_arraylist_expr(end, out, seen);
+        }
+        Expr::MapLiteral { entries } => {
+            for (k, v) in entries {
+                collect_arraylist_expr(k, out, seen);
+                collect_arraylist_expr(v, out, seen);
+            }
+        }
+        Expr::Spawn { body } | Expr::Synchronized { body, .. } => {
+            collect_arraylist_stmt(body, out, seen);
+        }
+        Expr::TryBlock { body, catch_body, finally_body, .. } => {
+            collect_arraylist_stmt(body, out, seen);
+            collect_arraylist_stmt(catch_body, out, seen);
+            if let Some(b) = finally_body {
+                collect_arraylist_stmt(b, out, seen);
+            }
+        }
+        Expr::TrailingClosure { callee, args, closure } => {
+            collect_arraylist_expr(callee, out, seen);
+            for a in args {
+                collect_arraylist_expr(a, out, seen);
+            }
+            collect_arraylist_expr(closure, out, seen);
+        }
+        Expr::Invoke { callee, args, named_args } => {
+            collect_arraylist_expr(callee, out, seen);
+            for a in args {
+                collect_arraylist_expr(a, out, seen);
+            }
+            for (_, a) in named_args {
+                collect_arraylist_expr(a, out, seen);
+            }
+        }
+        Expr::IfLet { expr, then_branch, else_branch, .. } => {
+            collect_arraylist_expr(expr, out, seen);
+            collect_arraylist_expr(then_branch, out, seen);
+            if let Some(e) = else_branch {
+                collect_arraylist_expr(e, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 任务包 #4：从语句收集 ArrayList 元素类型（含无注解局部变量的初值推断）。
+fn collect_arraylist_stmt(stmts: &[crate::ast::Stmt], out: &mut Vec<Type>, seen: &mut HashSet<String>) {
+    use crate::ast::Stmt;
+    for st in stmts {
+        match st {
+            Stmt::Let { ty, value, .. }
+            | Stmt::Var { ty, value, .. }
+            | Stmt::Const { ty, value, .. } => {
+                if let Some(t) = ty {
+                    collect_arraylist_ty(t, out, seen);
+                } else if let Some(t) = infer_init_ty(value) {
+                    collect_arraylist_ty(&t, out, seen);
+                }
+                collect_arraylist_expr(value, out, seen);
+            }
+            Stmt::Expr(e) | Stmt::Return(Some(e)) => collect_arraylist_expr(e, out, seen),
+            Stmt::Assign { value, .. } => collect_arraylist_expr(value, out, seen),
+            Stmt::While { cond, body } | Stmt::DoWhile { cond, body } => {
+                collect_arraylist_expr(cond, out, seen);
+                collect_arraylist_stmt(body, out, seen);
+            }
+            Stmt::For { iterable, body, .. } => {
+                collect_arraylist_expr(iterable, out, seen);
+                collect_arraylist_stmt(body, out, seen);
+            }
+            Stmt::Loop { body } | Stmt::UnsafeBlock { body } => {
+                collect_arraylist_stmt(body, out, seen)
+            }
+            Stmt::WhileLet { expr, body, .. } => {
+                collect_arraylist_expr(expr, out, seen);
+                collect_arraylist_stmt(body, out, seen);
+            }
+            Stmt::LocalFunc(f) => {
+                for p in &f.params {
+                    collect_arraylist_ty(&p.ty, out, seen);
+                }
+                if let Some(r) = &f.return_type {
+                    collect_arraylist_ty(r, out, seen);
+                }
+                collect_arraylist_stmt(&f.body, out, seen);
+            }
+            Stmt::Assert { left, right, .. } | Stmt::Expect { left, right, .. } => {
+                collect_arraylist_expr(left, out, seen);
+                collect_arraylist_expr(right, out, seen);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 任务包 #4：扫描整个程序，收集所有 `ArrayList<T>` 的元素类型（去重、保序）。
+fn collect_arraylist_elems(program: &Program) -> Vec<Type> {
+    let mut out: Vec<Type> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for f in &program.functions {
+        for p in &f.params {
+            collect_arraylist_ty(&p.ty, &mut out, &mut seen);
+        }
+        if let Some(r) = &f.return_type {
+            collect_arraylist_ty(r, &mut out, &mut seen);
+        }
+        collect_arraylist_stmt(&f.body, &mut out, &mut seen);
+    }
+    for c in &program.classes {
+        for fld in &c.fields {
+            collect_arraylist_ty(&fld.ty, &mut out, &mut seen);
+        }
+        for init in &c.inits {
+            for p in &init.params {
+                collect_arraylist_ty(&p.ty, &mut out, &mut seen);
+            }
+            collect_arraylist_stmt(&init.body, &mut out, &mut seen);
+        }
+        for m in &c.methods {
+            for p in &m.func.params {
+                collect_arraylist_ty(&p.ty, &mut out, &mut seen);
+            }
+            if let Some(r) = &m.func.return_type {
+                collect_arraylist_ty(r, &mut out, &mut seen);
+            }
+            collect_arraylist_stmt(&m.func.body, &mut out, &mut seen);
+        }
+    }
+    for sd in &program.structs {
+        for fld in &sd.fields {
+            collect_arraylist_ty(&fld.ty, &mut out, &mut seen);
+        }
+        for init in &sd.inits {
+            for p in &init.params {
+                collect_arraylist_ty(&p.ty, &mut out, &mut seen);
+            }
+            collect_arraylist_stmt(&init.body, &mut out, &mut seen);
+        }
+    }
+    for c in &program.constants {
+        collect_arraylist_ty(&c.ty, &mut out, &mut seen);
+        collect_arraylist_expr(&c.init, &mut out, &mut seen);
+    }
+    out
 }
 
 /// G8c：String API 中「GC 子集未实现或实现有误」的方法名。程序中出现任一即令
@@ -699,12 +1071,34 @@ impl GcTypeMap {
         if std::env::var("CJWASM_GC_DEBUG").is_ok() {
             eprintln!("[gc] string_gc={}", string_gc);
         }
+        // 任务包 #4（2.1a）：扫描程序中的 `ArrayList<T>` 元素类型，供类型段登记。
+        let arraylist_elems = collect_arraylist_elems(program);
         Self::build_from_classes_with(
             &program.classes,
             enabled,
             &unsafe_names,
             string_gc,
             allow_any_box,
+            arraylist_elems,
+        )
+    }
+
+    /// 任务包 #4：显式指定 GC 子集开关构建映射（测试/工具用，绕过安全网判断）。
+    /// `string_gc` / `allow_any_box` 强制 String / Any 盒的 GC 表示。
+    pub fn build_with(
+        program: &Program,
+        enabled: bool,
+        string_gc: bool,
+        allow_any_box: bool,
+    ) -> Self {
+        let arraylist_elems = collect_arraylist_elems(program);
+        Self::build_from_classes_with(
+            &program.classes,
+            enabled,
+            &HashSet::new(),
+            string_gc,
+            allow_any_box,
+            arraylist_elems,
         )
     }
 
@@ -726,7 +1120,7 @@ impl GcTypeMap {
 
     /// 从类定义构建映射（不做容器分析；仅供测试/无 unsafe 信息时使用）。
     pub fn build_from_classes(classes: &[ClassDef], enabled: bool) -> Self {
-        Self::build_from_classes_with(classes, enabled, &HashSet::new(), true, true)
+        Self::build_from_classes_with(classes, enabled, &HashSet::new(), true, true, Vec::new())
     }
 
     fn build_from_classes_with(
@@ -735,6 +1129,7 @@ impl GcTypeMap {
         unsafe_names: &HashSet<String>,
         string_gc: bool,
         allow_any_box: bool,
+        arraylist_elems: Vec<Type>,
     ) -> Self {
         let mut map = GcTypeMap {
             enabled,
@@ -743,6 +1138,9 @@ impl GcTypeMap {
             string_type_index: None,
             any_box_type_index: None,
             any_array_type_index: None,
+            arraylists: HashMap::new(),
+            ref_array_type_index: None,
+            arraylist_elems,
             gc_type_count: 0,
         };
         if !enabled {
@@ -1009,7 +1407,152 @@ impl GcTypeMap {
         }
         map.gc_type_count = next_index - GC_TYPE_BASE;
         let _ = struct_count;
+        // 任务包 #4（2.1a）：在既有 GC 类型（含 String）之后登记
+        // `$RefArr`/`$GArrayList$T`（仅保留元素为 GC ref 的族）。
+        map.reindex_arraylists();
         map
+    }
+
+    /// 任务包 #4：登记在案的元素族数量（`ArrayList<T_ref>` 的 T 个数）。
+    pub fn arraylist_extra(&self) -> u32 {
+        self.arraylists.len() as u32 + u32::from(self.ref_array_type_index.is_some())
+    }
+
+    /// 任务包 #4：清除数组列表类型登记（不调整 `gc_type_count`）。
+    fn clear_arraylist_types(&mut self) {
+        self.arraylists.clear();
+        self.ref_array_type_index = None;
+    }
+
+    /// 任务包 #4（2.1a）：在既有 GC 类型之后（重新）登记 `$RefArr` 与
+    /// `$GArrayList$<T>`。假定 `gc_type_count` 已含先前登记的数组列表类型，
+    /// 先扣减再按 `arraylist_elems` 的当前可 GC 性重算。
+    ///
+    /// 元素族仅当元素类型在**当前映射**下映射为 GC ref 时登记：
+    /// String（`gc_string()`）、Any（`any_box_index()`）、已登记类 struct、
+    /// `Option<ref>`、`Array<登记类>`。安全网回退后（String/Any/类被禁用）
+    /// 对应族自动消失。确定性：按元素 mangle 名排序登记。
+    pub fn reindex_arraylists(&mut self) {
+        self.gc_type_count = self.gc_type_count.saturating_sub(self.arraylist_extra());
+        self.clear_arraylist_types();
+        if !self.enabled || self.arraylist_elems.is_empty() {
+            return;
+        }
+        let mut elems: Vec<Type> = self
+            .arraylist_elems
+            .iter()
+            .filter(|t| self.arraylist_elem_is_ref(t))
+            .cloned()
+            .collect();
+        elems.sort_by_key(type_mangle_suffix);
+        elems.dedup_by(|a, b| type_mangle_suffix(a) == type_mangle_suffix(b));
+        if elems.is_empty() {
+            return;
+        }
+        let needs_ref_arr = elems.iter().any(|t| !is_any_ty(t));
+        let mut next = GC_TYPE_BASE + self.gc_type_count;
+        if needs_ref_arr {
+            self.ref_array_type_index = Some(next);
+            next += 1;
+        }
+        let ref_arr = self.ref_array_type_index;
+        for elem in elems {
+            let key = type_mangle_suffix(&elem);
+            let (data_index, box_idx) = if is_any_ty(&elem) {
+                // T = Any：复用 pkg2 的 any_array（元素为可空 Any 盒 ref）。
+                match (self.any_array_type_index, self.any_box_type_index) {
+                    (Some(a), b) => (a, b),
+                    _ => continue,
+                }
+            } else {
+                match ref_arr {
+                    Some(a) => (a, None),
+                    None => continue,
+                }
+            };
+            self.arraylists.insert(
+                key.clone(),
+                GcArrayListLayout {
+                    type_index: next,
+                    elem_name: key,
+                    elem_ty: elem,
+                    data_type_index: data_index,
+                    data_elem_box: box_idx,
+                },
+            );
+            next += 1;
+        }
+        self.gc_type_count = next - GC_TYPE_BASE;
+    }
+
+    /// 任务包 #4：元素类型在当前映射下是否为 GC 可表示的引用。
+    pub fn arraylist_elem_is_ref(&self, elem: &Type) -> bool {
+        matches!(self.gc_wasm_ty(elem), ValType::Ref(_))
+    }
+
+    /// 任务包 #4（供 2.1b）：`Struct("ArrayList",[T])` 且 `T` 为已登记 ref 时，
+    /// 返回 `$GArrayList$T` 的 struct 类型索引；否则 None。
+    pub fn gc_arraylist_type_index(&self, ty: &Type) -> Option<u32> {
+        if !self.enabled {
+            return None;
+        }
+        let elem = arraylist_elem_of(ty)?;
+        self.arraylists
+            .get(&type_mangle_suffix(elem))
+            .map(|l| l.type_index)
+    }
+
+    /// 任务包 #4：共享 `$RefArr` 类型索引（未登记非 Any 元素族时为 None）。
+    pub fn gc_arraylist_ref_array_index(&self) -> Option<u32> {
+        self.ref_array_type_index
+    }
+
+    /// 任务包 #4：按类型索引升序返回已登记的 `$GArrayList$T` 布局（确定性）。
+    pub fn arraylist_layouts_sorted(&self) -> Vec<&GcArrayListLayout> {
+        let mut v: Vec<&GcArrayListLayout> = self.arraylists.values().collect();
+        v.sort_by_key(|l| l.type_index);
+        v
+    }
+
+    /// 任务包 #4：`$GArrayList$T` 的字段列表（codegen 类型段发射用）。
+    /// 布局与线性头 `[len][cap][data][modCount]` 同序，便于 2.1b 对照。
+    pub fn arraylist_fields(&self, l: &GcArrayListLayout) -> Vec<GcField> {
+        let data_ty = ValType::Ref(RefType {
+            nullable: true,
+            heap_type: HeapType::Concrete(l.data_type_index),
+        });
+        vec![
+            GcField { name: "len".into(), offset: 0, ty: Type::Int32, storage_override: None },
+            GcField { name: "cap".into(), offset: 4, ty: Type::Int32, storage_override: None },
+            GcField { name: "data".into(), offset: 8, ty: Type::Unit, storage_override: Some(data_ty) },
+            GcField { name: "modCount".into(), offset: 12, ty: Type::Int32, storage_override: None },
+        ]
+    }
+
+    /// 任务包 #4：`get`/`remove` 的返回类型：Any 族为可空 `$AnyBox` ref，
+    /// 其余（`$RefArr` 的 anyref 槽）为 anyref。
+    pub fn arraylist_elem_ret_ty(&self, l: &GcArrayListLayout) -> ValType {
+        match l.data_elem_box {
+            Some(b) => ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(b) }),
+            None => ValType::Ref(RefType { nullable: true, heap_type: HeapType::ANY }),
+        }
+    }
+
+    /// 任务包 #4：`__gc_arraylist_<op>$<T>` 的完整名字。
+    pub fn gc_arraylist_rt_name(op: &str, elem_name: &str) -> String {
+        format!("__gc_arraylist_{}${}", op, elem_name)
+    }
+
+    /// 任务包 #4：全部数组列表助手名（按布局类型索引 × [`GC_ARRAYLIST_RT_OPS`]
+    /// 顺序）。codegen 与 lowering 镜像共用，保证索引一致。
+    pub fn gc_arraylist_rt_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for l in self.arraylist_layouts_sorted() {
+            for op in GC_ARRAYLIST_RT_OPS {
+                out.push(Self::gc_arraylist_rt_name(op, &l.elem_name));
+            }
+        }
+        out
     }
 
     /// G6：安全网回退——把类移出映射，并连带移除其全部子类（否则子类的
@@ -1019,6 +1562,9 @@ impl GcTypeMap {
         if bad.is_empty() {
             return;
         }
+        // 任务包 #4：class 索引重排前先摘除数组列表尾部，避免其旧索引参与计算。
+        self.gc_type_count = self.gc_type_count.saturating_sub(self.arraylist_extra());
+        self.clear_arraylist_types();
         let mut remove = bad.clone();
         loop {
             let mut changed = false;
@@ -1100,6 +1646,8 @@ impl GcTypeMap {
             next += 1;
         }
         self.gc_type_count = next - GC_TYPE_BASE;
+        // 任务包 #4：类/Any 回退后重新筛选并登记数组列表类型（尾部）。
+        self.reindex_arraylists();
     }
 
     /// 该 AST 类型是否映射为 GC typed ref；是则返回其 struct 类型索引。
@@ -1273,6 +1821,8 @@ impl GcTypeMap {
                 self.gc_type_count = self.gc_type_count.saturating_sub(1);
             }
         }
+        // 任务包 #4：Any 回退后 Any 元素族不再可 GC，重新筛选数组列表类型。
+        self.reindex_arraylists();
     }
 
     /// §10.2：`Any` 盒 GC struct 的字段列表（codegen 类型段发射用）。
@@ -1315,6 +1865,8 @@ impl GcTypeMap {
             self.string_type_index = None;
             self.gc_type_count = self.gc_type_count.saturating_sub(1);
         }
+        // 任务包 #4：String 回退后 String 元素族不再可 GC，重排数组列表尾部。
+        self.reindex_arraylists();
     }
 
     /// G8：String 值的 wasm 类型（GC=可空 str array ref，否则线性 i32）。
@@ -1463,5 +2015,108 @@ mod tests {
         let map = GcTypeMap::build_from_classes(&classes, false);
         assert!(map.structs.is_empty());
         assert_eq!(map.gc_wasm_ty(&Type::Struct("Cell".into(), vec![])), ValType::I32);
+    }
+
+    // ─── 任务包 #4（2.1a）：ArrayList<T_ref> 类型登记 ───
+
+    fn al_ty(elem: Type) -> Type {
+        Type::Struct("ArrayList".into(), vec![elem])
+    }
+
+    const PKG4_SRC: &str = r#"
+func take(a: ArrayList<String>, b: ArrayList<Any>): Unit {}
+main(): Int64 { return 0 }
+"#;
+
+    #[test]
+    fn registers_arraylist_string_and_any() {
+        let program = crate::pipeline::parse_source(PKG4_SRC).expect("parse ok");
+        let map = GcTypeMap::build_with(&program, true, true, true);
+        let string_al = al_ty(Type::String);
+        let any_al = al_ty(Type::Struct("Any".into(), vec![]));
+        let sidx = map.gc_arraylist_type_index(&string_al).expect("ArrayList<String> registered");
+        let aidx = map.gc_arraylist_type_index(&any_al).expect("ArrayList<Any> registered");
+        // 无 class：anybox=4, anyarray=5, string=6 → refarr=7, Any=8, String=9。
+        assert_eq!(map.any_box_type_index, Some(4));
+        assert_eq!(map.any_array_type_index, Some(5));
+        assert_eq!(map.string_type_index, Some(6));
+        assert_eq!(map.gc_arraylist_ref_array_index(), Some(7));
+        assert_eq!(aidx, 8);
+        assert_eq!(sidx, 9);
+        assert_eq!(map.gc_type_count, 6);
+        // data 字段：Any 族复用 any_array；String 族用 $RefArr。
+        let al = map.arraylists.get("Any").unwrap();
+        assert_eq!(Some(al.data_type_index), map.any_array_type_index);
+        assert_eq!(al.data_elem_box, map.any_box_type_index);
+        let sl = map.arraylists.get("String").unwrap();
+        assert_eq!(Some(sl.data_type_index), map.gc_arraylist_ref_array_index());
+        assert_eq!(sl.data_elem_box, None);
+        // 每个元素族 9 个助手，顺序确定（Any 在前）。
+        let names = map.gc_arraylist_rt_names();
+        assert_eq!(names.len(), 18);
+        assert_eq!(names[0], "__gc_arraylist_new$Any");
+        assert_eq!(names[8], "__gc_arraylist_grow$Any");
+        assert_eq!(names[9], "__gc_arraylist_new$String");
+        assert_eq!(map.gc_arraylist_rt_names(), names);
+    }
+
+    #[test]
+    fn string_only_registers_nine_helpers() {
+        let src = r#"func take(a: ArrayList<String>): Unit {}
+main(): Int64 { return 0 }"#;
+        let program = crate::pipeline::parse_source(src).expect("parse ok");
+        let map = GcTypeMap::build_with(&program, true, true, true);
+        let names = map.gc_arraylist_rt_names();
+        assert_eq!(names.len(), 9, "single elem family = 9 helpers");
+        for op in GC_ARRAYLIST_RT_OPS {
+            assert!(names.iter().any(|n| n == &format!("__gc_arraylist_{}$String", op)));
+        }
+        assert!(map.gc_arraylist_ref_array_index().is_some());
+    }
+
+    #[test]
+    fn disabling_string_drops_string_family_only() {
+        let program = crate::pipeline::parse_source(PKG4_SRC).expect("parse ok");
+        let mut map = GcTypeMap::build_with(&program, true, true, true);
+        map.disable_string();
+        assert!(map.gc_arraylist_type_index(&al_ty(Type::String)).is_none());
+        assert!(map
+            .gc_arraylist_type_index(&al_ty(Type::Struct("Any".into(), vec![])))
+            .is_some());
+        // 只剩 Any 族 → 不再需要 $RefArr，助手数 9。
+        assert!(map.gc_arraylist_ref_array_index().is_none());
+        assert_eq!(map.gc_arraylist_rt_names().len(), 9);
+    }
+
+    #[test]
+    fn disabling_any_box_drops_any_family_only() {
+        let program = crate::pipeline::parse_source(PKG4_SRC).expect("parse ok");
+        let mut map = GcTypeMap::build_with(&program, true, true, true);
+        map.disable_any_box();
+        assert!(map
+            .gc_arraylist_type_index(&al_ty(Type::Struct("Any".into(), vec![])))
+            .is_none());
+        assert!(map.gc_arraylist_type_index(&al_ty(Type::String)).is_some());
+    }
+
+    #[test]
+    fn arraylist_scan_finds_constructor_type_args_and_locals() {
+        let src = r#"
+main(): Int64 {
+    let xs = ArrayList<String>()
+    return 0
+}"#;
+        let program = crate::pipeline::parse_source(src).expect("parse ok");
+        let map = GcTypeMap::build_with(&program, true, true, true);
+        assert!(map.gc_arraylist_type_index(&al_ty(Type::String)).is_some());
+    }
+
+    #[test]
+    fn no_arraylist_types_when_gc_off() {
+        let program = crate::pipeline::parse_source(PKG4_SRC).expect("parse ok");
+        let map = GcTypeMap::build_with(&program, false, true, true);
+        assert!(map.arraylists.is_empty());
+        assert!(map.gc_arraylist_ref_array_index().is_none());
+        assert!(map.gc_arraylist_rt_names().is_empty());
     }
 }

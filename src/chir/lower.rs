@@ -1511,17 +1511,29 @@ fn lower_program_with(
         func_indices.insert(name.to_string(), rt_base + i as u32);
     }
     // G8: --gc String 助手（仅在启用 GC 时追加，索引与 codegen 一致）。
+    // 名单长度即条数（与 chir_codegen 的 GC_STRING_RT 同序，避免硬编码漂移）。
+    const GC_STRING_HELPERS: &[&str] = &[
+        "__gc_linear_to_str", "__gc_str_concat", "__gc_str_eq", "__gc_str_compare",
+        "__gc_str_contains", "__gc_str_starts_with", "__gc_str_ends_with",
+        "__gc_print_str", "__gc_println_str",
+        "__gc_eprint_str", "__gc_eprintln_str",
+        // §pkg3(d)：String.hashCode() 的 GC array-i8 内容哈希（须与 codegen 同序末尾）
+        "__gc_str_wyhash",
+    ];
     if gc_types.gc_string() {
         let gc_base = rt_base + rt_names.len() as u32;
-        for (k, name) in [
-            "__gc_linear_to_str", "__gc_str_concat", "__gc_str_eq", "__gc_str_compare",
-            "__gc_str_contains", "__gc_str_starts_with", "__gc_str_ends_with",
-            "__gc_print_str", "__gc_println_str",
-            "__gc_eprint_str", "__gc_eprintln_str",
-            // §pkg3(d)：String.hashCode() 的 GC array-i8 内容哈希（须与 codegen 同序末尾）
-            "__gc_str_wyhash",
-        ].iter().enumerate() {
+        for (k, name) in GC_STRING_HELPERS.iter().enumerate() {
             func_indices.insert(name.to_string(), gc_base + k as u32);
+        }
+    }
+    // 任务包 #4（2.1a）: --gc ArrayList<ref> 助手（GC String 助手之后，与 codegen
+    // 的 GcTypeMap::gc_arraylist_rt_names 同序）。
+    if !gc_types.arraylists.is_empty() {
+        let al_base = rt_base
+            + rt_names.len() as u32
+            + if gc_types.gc_string() { GC_STRING_HELPERS.len() as u32 } else { 0 };
+        for (k, name) in gc_types.gc_arraylist_rt_names().iter().enumerate() {
+            func_indices.insert(name.clone(), al_base + k as u32);
         }
     }
 

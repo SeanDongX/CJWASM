@@ -2,7 +2,7 @@
 
 use crate::chir::{
     CHIRExpr, CHIRExprKind, CHIRStmt, CHIRBlock, CHIRFunction, CHIRProgram,
-    CHIRLValue,
+    CHIRLValue, AL_FIELD_LEN, AL_FIELD_CAP, AL_FIELD_DATA, AL_FIELD_MODCOUNT,
 };
 use crate::ast::{BinOp, UnaryOp, Type};
 use wasm_encoder::{
@@ -215,6 +215,22 @@ const RT_GC_EPRINTLN_STR: &str = "__gc_eprintln_str";   // (ref) -> ()  fd=2
 // §pkg3(d)：String.hashCode() 在 --gc 下的内容哈希——把 GC array-i8 拷到线性
 // scratch 后复用 `__str_wyhash`，保证与默认路径逐位一致（(ref) -> i64）。
 const RT_GC_STR_WYHASH: &str = "__gc_str_wyhash";       // (ref) -> i64
+/// G8：`--gc` String 助手名字列表（顺序即登记/发射顺序）。长度即 `extra_gc_rt`
+/// 中 String 部分的条数——**不再硬编码 12**，避免名字/计数漂移（同步 #11 教训）。
+const GC_STRING_RT: &[&str] = &[
+    RT_GC_LINEAR_TO_STR,
+    RT_GC_STR_CONCAT,
+    RT_GC_STR_EQ,
+    RT_GC_STR_COMPARE,
+    RT_GC_STR_CONTAINS,
+    RT_GC_STR_STARTS_WITH,
+    RT_GC_STR_ENDS_WITH,
+    RT_GC_PRINT_STR,
+    RT_GC_PRINTLN_STR,
+    RT_GC_EPRINT_STR,
+    RT_GC_EPRINTLN_STR,
+    RT_GC_STR_WYHASH,
+];
 /// w61a：异常抛出时的调用栈快照复制（无参，读写模块级全局）。
 const RT_EXC_SNAPSHOT: &str = "__exc_snapshot";
 /// w61a：stdout 行缓冲写入/刷新（对齐 cjc 重定向输出的缓冲语义）。
@@ -454,6 +470,13 @@ impl CHIRCodeGen {
     /// 类型索引：`TypeSection::len()` 加上 rec group 的内部子类型补偿。
     fn type_index(&self, types: &TypeSection) -> u32 {
         types.len() + self.gc_type_extra
+    }
+
+    /// G8/任务包 #4：`--gc` 专属运行时助手总数（GC String 12 助手 + 每个
+    /// `ArrayList<T_ref>` 9 助手）。名字列表长度派生，杜绝硬编码漂移。
+    fn extra_gc_rt(&self) -> u32 {
+        let string_rt = if self.gc_types.gc_string() { GC_STRING_RT.len() as u32 } else { 0 };
+        string_rt + self.gc_types.gc_arraylist_rt_names().len() as u32
     }
 
     /// 取得一个 4 字节临时内存槽（供复合字面量在求值子表达式期间暂存指针）。
@@ -999,11 +1022,9 @@ impl CHIRCodeGen {
                 self.gc_str_globals.insert(s.clone(), next + k as u32);
             }
         }
-        // G8：--gc String 助手仅在启用 GC 时追加到 RT 函数末尾；默认路径完全
-        // 不引入这些函数/类型，保证无 --gc 输出与基线逐字节一致。
-        // 12 个：linear_to_str / concat / eq / compare / contains / starts / ends
-        //        / print / println / eprint / eprintln / str_wyhash(§pkg3(d))
-        let extra_gc_rt: u32 = if self.gc_types.gc_string() { 12 } else { 0 };
+        // G8/任务包 #4：--gc 专属助手（GC String 助手 + ArrayList<ref> 助手）
+        // 仅在启用 GC 时追加到 RT 函数末尾；默认路径完全不引入。
+        let extra_gc_rt: u32 = self.extra_gc_rt();
 
         // ── 用户函数索引 = 导入数量 + 用户序号 ─────────────────────────
         // 支持重载：用 "name$arity" 修饰名精确匹配；原名作为 fallback
@@ -1173,16 +1194,44 @@ impl CHIRCodeGen {
             }
         }
         // G8：--gc String 助手（追加在 RT_NAMES 之后，索引与 lowering 镜像一致）。
+        let gc_str_count = if self.gc_types.gc_string() { GC_STRING_RT.len() as u32 } else { 0 };
         if self.gc_types.gc_string() {
             let base = IMPORT_COUNT + user_count + RT_NAMES.len() as u32;
-            for (k, name) in [
-                RT_GC_LINEAR_TO_STR, RT_GC_STR_CONCAT, RT_GC_STR_EQ, RT_GC_STR_COMPARE,
-                RT_GC_STR_CONTAINS, RT_GC_STR_STARTS_WITH, RT_GC_STR_ENDS_WITH,
-                RT_GC_PRINT_STR, RT_GC_PRINTLN_STR,
-                RT_GC_EPRINT_STR, RT_GC_EPRINTLN_STR,
-                RT_GC_STR_WYHASH,
-            ].iter().enumerate() {
+            for (k, name) in GC_STRING_RT.iter().enumerate() {
                 self.func_indices.insert(name.to_string(), base + k as u32);
+            }
+        }
+        // 任务包 #4（2.1a）：`--gc` ArrayList<ref> 助手（GC String 助手之后，
+        // 每个已登记元素族 9 个，名字/顺序由 GcTypeMap 单源派生）。
+        {
+            let names = self.gc_types.gc_arraylist_rt_names();
+            let base = IMPORT_COUNT + user_count + RT_NAMES.len() as u32 + gc_str_count;
+            for (k, name) in names.iter().enumerate() {
+                self.func_indices.insert(name.clone(), base + k as u32);
+            }
+            // 按名登记形参类型（helper 当前未被 lowering 调用，2.1b 起使用）。
+            let mut k = 0u32;
+            for l in self.gc_types.arraylist_layouts_sorted() {
+                let anyref = ValType::Ref(RefType { nullable: true, heap_type: HeapType::ANY });
+                let list_ref = ValType::Ref(RefType {
+                    nullable: false,
+                    heap_type: HeapType::Concrete(l.type_index),
+                });
+                for params in [
+                    vec![],                                                   // new
+                    vec![list_ref.clone(), anyref.clone()],                   // append
+                    vec![list_ref.clone(), ValType::I32],                     // get
+                    vec![list_ref.clone(), ValType::I32, anyref.clone()],     // set
+                    vec![list_ref.clone(), ValType::I32, anyref.clone()],     // insert
+                    vec![list_ref.clone(), ValType::I32],                     // remove
+                    vec![list_ref.clone()],                                   // size
+                    vec![list_ref.clone()],                                   // clone
+                    vec![list_ref.clone(), ValType::I32],                     // grow
+                ] {
+                    self.func_param_types
+                        .insert(base + k, params);
+                    k += 1;
+                }
             }
         }
         // w67d：新增助手（追加在 RT_PARAM_TYPES 历史长度之外）按名字显式登记
@@ -1235,7 +1284,8 @@ impl CHIRCodeGen {
         if self.gc
             && (!self.gc_types.structs.is_empty()
                 || self.gc_types.string_type_index.is_some()
-                || self.gc_types.any_box_type_index.is_some())
+                || self.gc_types.any_box_type_index.is_some()
+                || !self.gc_types.arraylists.is_empty())
         {
             let mut layouts: Vec<&crate::chir::GcStructLayout> =
                 self.gc_types.structs.values().collect();
@@ -1340,6 +1390,48 @@ impl CHIRCodeGen {
                             element_type: StorageType::I8,
                             mutable: true,
                         })),
+                        shared: false,
+                    },
+                });
+            }
+            // 任务包 #4（2.1a）：ArrayList<ref> 的类型，排在既有 GC 类型（含
+            // String）之后，顺序与 GcTypeMap::reindex_arraylists 的索引分配一致：
+            // 先 `$RefArr = (array (mut anyref))`（存在非 Any 元素族时），再按
+            // 类型索引升序排列各 `$GArrayList$T` struct。
+            if self.gc_types.ref_array_type_index.is_some() {
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            // anyref 本身可空、可默认化 → array.new_default 合法。
+                            element_type: StorageType::Val(ValType::Ref(RefType {
+                                nullable: true,
+                                heap_type: HeapType::ANY,
+                            })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
+            for l in self.gc_types.arraylist_layouts_sorted() {
+                let fields: Vec<FieldType> = self
+                    .gc_types
+                    .arraylist_fields(l)
+                    .iter()
+                    .map(|f| FieldType {
+                        element_type: StorageType::Val(self.gc_types.gc_field_storage_ty(f)),
+                        mutable: true,
+                    })
+                    .collect();
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Struct(StructType {
+                            fields: fields.into(),
+                        }),
                         shared: false,
                     },
                 });
@@ -2184,6 +2276,34 @@ impl CHIRCodeGen {
             functions.function(ty_s_i64);
             rt_type_indices.push(ty_s_i64);
         }
+        // 任务包 #4（2.1a）：ArrayList<ref> 助手函数类型。每个已登记元素族按
+        // GC_ARRAYLIST_RT_OPS 顺序发射 9 个，须与名字登记/函数体发射同序。
+        for l in self.gc_types.arraylist_layouts_sorted() {
+            let anyref = ValType::Ref(RefType { nullable: true, heap_type: HeapType::ANY });
+            let list_ref = ValType::Ref(RefType {
+                nullable: false,
+                heap_type: HeapType::Concrete(l.type_index),
+            });
+            let ret = self.gc_types.arraylist_elem_ret_ty(l);
+            for op in crate::chir::gc::GC_ARRAYLIST_RT_OPS {
+                let (params, results): (Vec<ValType>, Vec<ValType>) = match *op {
+                    "new" => (vec![], vec![list_ref.clone()]),
+                    "append" => (vec![list_ref.clone(), anyref.clone()], vec![]),
+                    "get" => (vec![list_ref.clone(), ValType::I32], vec![ret.clone()]),
+                    "set" => (vec![list_ref.clone(), ValType::I32, anyref.clone()], vec![]),
+                    "insert" => (vec![list_ref.clone(), ValType::I32, anyref.clone()], vec![]),
+                    "remove" => (vec![list_ref.clone(), ValType::I32], vec![ret.clone()]),
+                    "size" => (vec![list_ref.clone()], vec![ValType::I32]),
+                    "clone" => (vec![list_ref.clone()], vec![list_ref.clone()]),
+                    "grow" => (vec![list_ref.clone(), ValType::I32], vec![]),
+                    _ => unreachable!("unknown ArrayList helper op"),
+                };
+                let ty = self.type_index(types);
+                types.ty().function(params, results);
+                functions.function(ty);
+                rt_type_indices.push(ty);
+            }
+        }
         rt_type_indices
     }
 
@@ -2403,6 +2523,9 @@ impl CHIRCodeGen {
         // ── G8: --gc String → wasm array i8 运行时助手（追加在 RT_NAMES 及
         // w72a/w74b/w75b/w78b 之后；gc 关时不发射任何函数）──
         self.emit_gc_string_helpers(codes);
+        // ── 任务包 #4（2.1a）：--gc ArrayList<ref> 助手（GC String 助手之后，
+        // 与名字/类型登记同序；未登记元素族时不发射）──
+        self.emit_gc_arraylist_helpers(codes);
     }
 
     /// G8：生成 `--gc` String（wasm array i8）运行时助手（12 个）。默认路径（gc 关）
@@ -2433,6 +2556,353 @@ impl CHIRCodeGen {
 
     fn gc_str_idx(&self) -> u32 {
         self.gc_types.string_type_index.unwrap_or(u32::MAX)
+    }
+
+    // ── 任务包 #4（2.1a）：ArrayList<ref> 运行时助手（手写 wasm）─────────────
+    //
+    // 每个已登记元素族 `T` 一套 9 个：new/append/get/set/insert/remove/size/
+    // clone/grow。`$GArrayList$T` 字段：len@0 cap@1 data@2 modCount@3；
+    // data 指向 `$RefArr=(array (mut anyref))`（非 Any）或 `any_array`
+    // （`(array (mut (ref null $AnyBox)))`，Any 族写入需 `ref.cast`）。
+    // 2.1a 仅发射，不被 lowering 调用（2.1b 接入）。
+
+    fn emit_gc_arraylist_helpers(&self, codes: &mut CodeSection) {
+        for l in self.gc_types.arraylist_layouts_sorted() {
+            let grow_idx = self.func_indices[&crate::chir::GcTypeMap::gc_arraylist_rt_name(
+                "grow", &l.elem_name,
+            )];
+            codes.function(&self.build_gc_al_new(l));
+            codes.function(&self.build_gc_al_append(l, grow_idx));
+            codes.function(&self.build_gc_al_get(l));
+            codes.function(&self.build_gc_al_set(l));
+            codes.function(&self.build_gc_al_insert(l, grow_idx));
+            codes.function(&self.build_gc_al_remove(l));
+            codes.function(&self.build_gc_al_size(l));
+            codes.function(&self.build_gc_al_clone(l));
+            codes.function(&self.build_gc_al_grow(l));
+        }
+    }
+
+    /// `(list: ref null $GArrayList$T)` 值类型。
+    fn gc_al_list_ty(l: &crate::chir::GcArrayListLayout) -> ValType {
+        ValType::Ref(RefType {
+            nullable: false,
+            heap_type: HeapType::Concrete(l.type_index),
+        })
+    }
+
+    /// 发出「若 idx >= len 则 unreachable」边界检查（params: 0=list, 1=idx）。
+    fn emit_gc_al_bounds(f: &mut wasm_encoder::Function, s: u32, strict: bool) {
+        use wasm_encoder::Instruction::*;
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        // strict: idx >= len 越界；非 strict（insert）: idx > len 越界。
+        if strict {
+            f.instruction(&I32GeU);
+        } else {
+            f.instruction(&I32GtU);
+        }
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Unreachable);
+        f.instruction(&End);
+    }
+
+    /// `() -> (ref $GArrayList$T)`：空表（len=0, cap=0, data=null, modCount=0）。
+    fn build_gc_al_new(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&StructNewDefault(l.type_index));
+        f.instruction(&End);
+        f
+    }
+
+    /// 把 anyref 参数写入 typed array 前按需 cast（Any 族）。
+    fn emit_gc_al_write_val(f: &mut wasm_encoder::Function, l: &crate::chir::GcArrayListLayout, local: u32) {
+        use wasm_encoder::Instruction::*;
+        f.instruction(&LocalGet(local));
+        if let Some(box_idx) = l.data_elem_box {
+            f.instruction(&RefCastNullable(HeapType::Concrete(box_idx)));
+        }
+    }
+
+    /// 发出扩容检查+调用 grow（params: 0=list）。cap==0 → 4，否则 2×cap。
+    fn emit_gc_al_maybe_grow(f: &mut wasm_encoder::Function, s: u32, grow_idx: u32) {
+        use wasm_encoder::Instruction::*;
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_CAP });
+        f.instruction(&I32Eq);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_CAP });
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Result(ValType::I32)));
+        f.instruction(&I32Const(4));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_CAP });
+        f.instruction(&I32Const(2));
+        f.instruction(&I32Mul);
+        f.instruction(&End);
+        f.instruction(&Call(grow_idx));
+        f.instruction(&End);
+    }
+
+    /// 发出 `len += 1; modCount += 1`（params: 0=list）。
+    fn emit_gc_al_bump(f: &mut wasm_encoder::Function, s: u32) {
+        use wasm_encoder::Instruction::*;
+        // len = len + 1
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        // modCount = modCount + 1
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_MODCOUNT });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_MODCOUNT });
+    }
+
+    /// `(list, anyref) -> ()`：追加；满则 2× 扩容。
+    fn build_gc_al_append(
+        &self,
+        l: &crate::chir::GcArrayListLayout,
+        grow_idx: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        Self::emit_gc_al_maybe_grow(&mut f, s, grow_idx);
+        // data[len] = val
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        Self::emit_gc_al_write_val(&mut f, l, 1);
+        f.instruction(&ArraySet(l.data_type_index));
+        Self::emit_gc_al_bump(&mut f, s);
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list, i32) -> elem`：读；越界 trap。
+    fn build_gc_al_get(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        Self::emit_gc_al_bounds(&mut f, s, true);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayGet(l.data_type_index));
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list, i32, anyref) -> ()`：写；越界 trap。
+    fn build_gc_al_set(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        Self::emit_gc_al_bounds(&mut f, s, true);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        Self::emit_gc_al_write_val(&mut f, l, 2);
+        f.instruction(&ArraySet(l.data_type_index));
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list, i32, anyref) -> ()`：中间插入 + 右移。
+    fn build_gc_al_insert(
+        &self,
+        l: &crate::chir::GcArrayListLayout,
+        grow_idx: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let d = l.data_type_index;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        // 允许 idx == len（尾插）。
+        Self::emit_gc_al_bounds(&mut f, s, false);
+        Self::emit_gc_al_maybe_grow(&mut f, s, grow_idx);
+        // data.copy(data, idx+1, data, idx, len-idx)
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Sub);
+        f.instruction(&ArrayCopy { array_type_index_dst: d, array_type_index_src: d });
+        // data[idx] = val
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        Self::emit_gc_al_write_val(&mut f, l, 2);
+        f.instruction(&ArraySet(d));
+        Self::emit_gc_al_bump(&mut f, s);
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list, i32) -> elem`：删除 + 左移，返回被删元素。
+    fn build_gc_al_remove(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let d = l.data_type_index;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        Self::emit_gc_al_bounds(&mut f, s, true);
+        // 返回值压栈（留在栈底直到 End）。
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayGet(d));
+        // data.copy(data, idx, data, idx+1, len-idx-1)
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Sub);
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&ArrayCopy { array_type_index_dst: d, array_type_index_src: d });
+        // len -= 1; modCount += 1
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_MODCOUNT });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_MODCOUNT });
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list) -> i32`：元素个数。
+    fn build_gc_al_size(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list) -> (ref $GArrayList$T)`：浅拷贝（引用元素复制指针）。
+    fn build_gc_al_clone(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let d = l.data_type_index;
+        let data_null = ValType::Ref(RefType {
+            nullable: true,
+            heap_type: HeapType::Concrete(d),
+        });
+        // locals: 1=len(i32), 2=newlist(ref s), 3=newdata(ref null d)
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, Self::gc_al_list_ty(l)),
+            (1, data_null),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&LocalSet(1));
+        f.instruction(&StructNewDefault(s));
+        f.instruction(&LocalSet(2));
+        // newlist.len = len; newlist.cap = len
+        for field in [AL_FIELD_LEN, AL_FIELD_CAP] {
+            f.instruction(&LocalGet(2));
+            f.instruction(&LocalGet(1));
+            f.instruction(&StructSet { struct_type_index: s, field_index: field });
+        }
+        // if len != 0 { newdata = array.new_default(len); copy; newlist.data = newdata }
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayNewDefault(d));
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayCopy { array_type_index_dst: d, array_type_index_src: d });
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&End);
+        f.instruction(&LocalGet(2));
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list, i32) -> ()`：分配到 newcap 的新 array 并复制现有 len 个元素。
+    fn build_gc_al_grow(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let d = l.data_type_index;
+        let data_null = ValType::Ref(RefType {
+            nullable: true,
+            heap_type: HeapType::Concrete(d),
+        });
+        // local 2 = newdata(ref null d)
+        let mut f = wasm_encoder::Function::new(vec![(1, data_null)]);
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayNewDefault(d));
+        f.instruction(&LocalSet(2));
+        // if data != null { copy len elements }
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&ArrayCopy { array_type_index_dst: d, array_type_index_src: d });
+        f.instruction(&End);
+        // data = newdata; cap = newcap
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(2));
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_CAP });
+        f.instruction(&End);
+        f
     }
 
     /// (linear str) -> ref str：把线性 `[len][utf8]` 拷成 GC array i8。
