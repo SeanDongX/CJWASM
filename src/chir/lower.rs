@@ -482,7 +482,34 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 continue;
             }
         }
+        // 任务包 #4（2.2-1）：`ArrayList<T_ref>` 的 GC struct ref 泄漏进线性槽 →
+        // **按载荷族回退**：只把该元素族的 ArrayList 退回线性，保留元素类/String/
+        // Any 的全局 GC 表示。多个族逐一回退后重降。
+        {
+            let al_keys: Vec<String> = bad
+                .iter()
+                .filter_map(|s| s.strip_prefix(ARRAYLIST_REF_LEAK_PREFIX).map(str::to_string))
+                .collect();
+            if !al_keys.is_empty() {
+                let mut changed = false;
+                for k in &al_keys {
+                    bad.remove(&format!("{}{}", ARRAYLIST_REF_LEAK_PREFIX, k));
+                    if gc_types.fallback_arraylist_family(k) {
+                        changed = true;
+                        if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+                            eprintln!("[gc] ArrayList ref leak → 回退载荷族 {}", k);
+                        }
+                    }
+                }
+                if changed {
+                    continue;
+                }
+            }
+        }
         // §10（A4）：Any GC 盒 ref 泄漏进线性槽 → 回退线性 Any 盒。
+        // 注：ArrayList<Any> 的 ref 泄漏已在上方按载荷族单独回退；能走到这里的
+        // 是「裸 Any 值」进入线性槽（如泛型单态化 linear struct 字段），无法按
+        // 容器切分，只能整程序回退 Any 盒。
         if bad.remove(ANY_REF_LEAK) {
             if gc_types.any_box_index().is_some() {
                 gc_types.disable_any_box();
@@ -500,6 +527,10 @@ const STRING_REF_LEAK: &str = "\u{0}__gc_string_ref_leak";
 /// §10（A4）：`Any` GC 盒 ref 被写入线性槽（线性内存 Store/全局/字段/数组、ref→i32
 /// 强转）→ 整程序 `Any` 回退为线性盒。
 const ANY_REF_LEAK: &str = "\u{0}__gc_any_ref_leak";
+/// 任务包 #4（2.2-1）：某个 `ArrayList<T_ref>` 的 GC struct ref 被写入线性槽。
+/// 后缀为元素族的 mangle 名；安全网据此**只回退该载荷族**（ArrayList<T> 退回线性），
+/// 而不牵连元素类/String/Any 的整体表示。前缀 + key 构成集合元素。
+const ARRAYLIST_REF_LEAK_PREFIX: &str = "\u{0}__gc_arraylist_ref_leak:";
 
 fn collect_chir_unsafe(
     block: &crate::chir::CHIRBlock,
@@ -740,6 +771,18 @@ fn ref_class_names(ty: &Type, map: &GcTypeMap, out: &mut std::collections::HashS
                 out.insert(ANY_REF_LEAK.to_string());
             } else if map.structs.contains_key(name) {
                 out.insert(name.clone());
+            } else if name == "ArrayList" && args.len() == 1 {
+                // 任务包 #4（2.2-1）：`ArrayList<T_ref>` GC struct ref 进入线性槽
+                // → 只回退该元素族（把该 ArrayList 退回线性），不牵连元素类/
+                // String/Any 的全局表示。键经 GcTypeMap 单源派生。
+                let key = GcTypeMap::arraylist_elem_key(&args[0]);
+                if map.arraylists.contains_key(&key) {
+                    out.insert(format!("{}{}", ARRAYLIST_REF_LEAK_PREFIX, key));
+                    // 元素为 Any 时同时是 Any 盒泄漏语境：交由族回退处理，
+                    // 不额外置 ANY_REF_LEAK（否则会整程序禁用 Any 盒）。
+                } else {
+                    ref_class_names(&args[0], map, out);
+                }
             } else if name == "Option" && args.len() == 1 {
                 ref_class_names(&args[0], map, out);
             }

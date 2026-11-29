@@ -121,6 +121,10 @@ pub struct GcTypeMap {
     /// 任务包 #4：程序中出现过的 `ArrayList<T>` 元素类型（按 mangle 名去重）。
     /// 安全网回退（String/Any/类）后由 [`GcTypeMap::reindex_arraylists`] 重新筛选。
     pub arraylist_elems: Vec<Type>,
+    /// 任务包 #4（2.2-1）：被安全网按「载荷族」单独回退的 ArrayList 元素族
+    /// （mangle 名）。`reindex_arraylists` 会跳过这些族，使对应
+    /// `ArrayList<T>` 退回线性表示，而不影响其它族/整程序 Any 盒。
+    pub fallback_arraylist_elems: HashSet<String>,
     /// 全部 GC 子类型数量（struct + array + string + any box），用于类型段 rec group 计数。
     pub gc_type_count: u32,
 }
@@ -1214,6 +1218,7 @@ impl GcTypeMap {
             arraylists: HashMap::new(),
             ref_array_type_index: None,
             arraylist_elems,
+            fallback_arraylist_elems: HashSet::new(),
             gc_type_count: 0,
         };
         if !enabled {
@@ -1514,7 +1519,10 @@ impl GcTypeMap {
         let mut elems: Vec<Type> = self
             .arraylist_elems
             .iter()
-            .filter(|t| self.arraylist_elem_is_ref(t))
+            .filter(|t| {
+                self.arraylist_elem_is_ref(t)
+                    && !self.fallback_arraylist_elems.contains(&type_mangle_suffix(t))
+            })
             .cloned()
             .collect();
         elems.sort_by_key(type_mangle_suffix);
@@ -1918,6 +1926,40 @@ impl GcTypeMap {
         }
         // 任务包 #4：Any 回退后 Any 元素族不再可 GC，重新筛选数组列表类型。
         self.reindex_arraylists();
+    }
+
+    /// 任务包 #4（2.2-1）：元素族的 mangle 键（`ArrayList` 布局表键）。
+    pub fn arraylist_elem_key(elem: &Type) -> String {
+        type_mangle_suffix(elem)
+    }
+
+    /// 任务包 #4（2.2-1）：按载荷族回退单个 `ArrayList<T_ref>`（key 为
+    /// [`Self::arraylist_elem_key`]）。返回 true 表示该族确在 GC 布局中，
+    /// 已退回线性并重排索引（调用方应重建后重新 lowering）。
+    pub fn fallback_arraylist_family(&mut self, key: &str) -> bool {
+        if self.arraylists.contains_key(key) {
+            self.fallback_arraylist_elems.insert(key.to_string());
+            self.reindex_arraylists();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 任务包 #4（2.2-1）：ANY_REF_LEAK 的**按容器回退**——优先只回退 `Any`
+    /// 载荷族（`ArrayList<Any>`），保留其它上下文中的 Any 盒。返回 true 表示
+    /// 确有该族被回退（调用方应重建映射后重新 lowering，Any 盒继续 GC）；
+    /// false 表示程序中不存在 `ArrayList<Any>` 的 GC 布局，需退回旧的整程序
+    /// `disable_any_box`。
+    pub fn fallback_any_arraylist_family(&mut self) -> bool {
+        let key = type_mangle_suffix(&Type::Struct("Any".into(), vec![]));
+        if self.arraylists.contains_key(&key) {
+            self.fallback_arraylist_elems.insert(key);
+            self.reindex_arraylists();
+            true
+        } else {
+            false
+        }
     }
 
     /// §10.2：`Any` 盒 GC struct 的字段列表（codegen 类型段发射用）。
