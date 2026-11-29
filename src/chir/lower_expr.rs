@@ -221,6 +221,13 @@ pub struct LoweringContext<'a> {
     /// 等）内的 return 也能在 finally 之后生效（此前仅 try 体顶层 return 被延迟）。
     pub finally_ret: Vec<FinallyRetCtx>,
 
+    /// w80b：循环上下文栈（每进入一层循环体 push，退出 pop）。每层记录
+    /// 「跨 try-finally 的 break/continue 挂起标志」局部（按需分配）。break/continue
+    /// 在 try 体内且其目标循环即本层循环时，置 pending=1/2 并跳过剩余 try 体语句；
+    /// finally 执行完后再消费 pending 发射条件 Break/Continue（cjc：finally 先于
+    /// break/continue 生效）。
+    pub loop_ctx: Vec<LoopCtx>,
+
     /// w60a：当前函数顶层语句的起始行旁路表（与 `func.body` 下标一一对应）。
     /// 仅在降低函数体顶层块时被 take() 一次；嵌套块随后看到 None（不重复应用）。
     /// 用于在每个顶层语句前写入运行期 `__exc_line` 全局，供未捕获异常栈使用。
@@ -241,6 +248,20 @@ pub struct FinallyRetCtx {
     pub val: Option<(u32, ValType)>,
     /// 返回值的静态 AST 类型（用于构造最终 Return）。
     pub ret_ast: Option<Type>,
+    /// w80b：进入本 try 体时的循环嵌套深度（`loop_ctx.len()`）。break/continue
+    /// 的目标循环深度等于该值时，说明该 try 被 break/continue 直接退出，须先执行
+    /// finally（挂起标志机制）。
+    pub base_loop_depth: usize,
+    /// w80b：本 try 是否带 finally（决定它是否会「消费」挂起的 break/continue）。
+    pub has_finally: bool,
+}
+
+/// w80b：一层循环的上下文。
+#[derive(Debug, Clone, Default)]
+pub struct LoopCtx {
+    /// 跨 try-finally 的 break/continue 挂起标志局部（0=无，1=break，2=continue）。
+    /// 仅当循环体内确有此类 break/continue 时按需分配，避免给普通循环加开销。
+    pub pending: Option<u32>,
 }
 
 /// w79a（D3）：finally 执行前保存的「挂起异常」状态局部变量索引。
@@ -313,6 +334,7 @@ impl<'a> LoweringContext<'a> {
             boxed_vars: std::collections::HashSet::new(),
             local_funcs: HashMap::new(),
             finally_ret: Vec::new(),
+            loop_ctx: Vec::new(),
             pending_body_lines: None,
             current_stmt_line: 0,
         }
@@ -5864,6 +5886,8 @@ impl<'a> LoweringContext<'a> {
                         flag: rf,
                         val: ret_val_local,
                         ret_ast: self.return_ast_ty.clone(),
+                        base_loop_depth: self.loop_ctx.len(),
+                        has_finally: finally_body.is_some(),
                     });
                 }
                 let body_len = body.len();
@@ -5954,6 +5978,8 @@ impl<'a> LoweringContext<'a> {
                             flag: rf,
                             val: ret_val_local,
                             ret_ast: self.return_ast_ty.clone(),
+                            base_loop_depth: self.loop_ctx.len(),
+                            has_finally: finally_body.is_some(),
                         });
                         true
                     } else {
@@ -6010,6 +6036,15 @@ impl<'a> LoweringContext<'a> {
                 // 计数。置于延迟 return / 未匹配异常传播之前，保证两条提前返回路径
                 // 也先递减（try 体内无 finally 的裸 return 属已知未覆盖边界）。
                 stmts.push(self.in_try_adjust_stmt(-1));
+                // w80b：finally 已执行完毕。若 break/continue 跨本 try 被挂起，且本
+                // try 即直接包裹目标循环者（外层无尚未执行 finally 的同层 try），
+                // 在此发射条件 Break/Continue（cjc：finally 先于 break/continue 生效）。
+                let base_loop_depth = self.loop_ctx.len();
+                if let Some(consume) =
+                    self.emit_loop_pending_consume(base_loop_depth, finally_body.is_some())
+                {
+                    stmts.push(consume);
+                }
                 // 1) 若 try/catch 中发生过 return，此处真正返回（finally 已执行）。
                 if let Some(rf) = ret_flag_local {
                     let ret_expr = CHIRExpr::new(
@@ -7304,7 +7339,7 @@ impl<'a> LoweringContext<'a> {
                 crate::ast::Type::Int64, ValType::I64,
             ),
         };
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         // continue 需先执行增量，与字面量 Range 循环一致
         Self::replace_range_continue(&mut body_block, &make_increment);
         body_block.stmts.push(make_increment());
@@ -17790,13 +17825,15 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
-    /// 生成 try 体语句守卫条件：`!__exc_flag`（若存在延迟 return，再加 `&& !__ret_flag`）。
+    /// 生成 try 体语句守卫条件：`!__exc_flag`（若存在延迟 return，再加 `&& !__ret_flag`；
+    /// w80b：当前循环已有跨 finally 挂起的 break/continue 时再加 `&& __loop_pending == 0`，
+    /// 使 break/continue 之后的剩余 try 体语句被跳过，直至 finally 执行完）。
     pub(crate) fn guard_cond_expr(&self, ret_flag: Option<u32>) -> CHIRExpr {
         let nf = CHIRExpr::new(
             CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(self.exc_flag_get()) },
             Type::Bool, ValType::I32,
         );
-        match ret_flag {
+        let base = match ret_flag {
             Some(rf) => {
                 let nr = CHIRExpr::new(
                     CHIRExprKind::Unary {
@@ -17811,7 +17848,165 @@ impl<'a> LoweringContext<'a> {
                 )
             }
             None => nf,
+        };
+        match self.cur_loop_pending() {
+            Some(p) => {
+                // __loop_pending == 0
+                let np = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(CHIRExpr::new(CHIRExprKind::Local(p), Type::Int32, ValType::I32)),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalAnd, left: Box::new(base), right: Box::new(np) },
+                    Type::Bool, ValType::I32,
+                )
+            }
+            None => base,
         }
+    }
+
+    /// w80b：当前最内层循环的跨 finally 挂起标志局部（无则为 None）。
+    pub(crate) fn cur_loop_pending(&self) -> Option<u32> {
+        self.loop_ctx.last().and_then(|c| c.pending)
+    }
+
+    /// w80b：把 break/continue 改写成「置当前循环的挂起标志」。
+    ///
+    /// 仅当最近的、被该 break/continue 直接退出的 try（其 `base_loop_depth` 等于
+    /// 当前循环深度）中存在带 finally 者时才生效；否则返回 None（走普通 Break/
+    /// Continue）。`kind`：1=break，2=continue。
+    pub(crate) fn try_pending_loop_break(&mut self, kind: i64) -> Option<CHIRStmt> {
+        let depth = self.loop_ctx.len();
+        if depth == 0 {
+            return None;
+        }
+        // 从最内层向外扫描 try 上下文：base > depth 不可能；base < depth 说明该 try
+        // 处于更内层的循环中、不会被本 break 退出，停止。base == depth 且带 finally
+        // 者即需要先执行其 finally。
+        let mut applicable = false;
+        for ctx in self.finally_ret.iter().rev() {
+            if ctx.base_loop_depth < depth {
+                break;
+            }
+            if ctx.base_loop_depth == depth && ctx.has_finally {
+                applicable = true;
+                break;
+            }
+        }
+        if !applicable {
+            return None;
+        }
+        let p = match self.loop_ctx.last().and_then(|c| c.pending) {
+            Some(p) => p,
+            None => {
+                let p = self.alloc_local_typed("__loop_pending".into(), ValType::I32);
+                if let Some(c) = self.loop_ctx.last_mut() {
+                    c.pending = Some(p);
+                }
+                p
+            }
+        };
+        Some(CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Local(p),
+            value: CHIRExpr::new(CHIRExprKind::Integer(kind), Type::Int32, ValType::I32),
+        })
+    }
+
+    /// w80b：try-finally 收尾时消费挂起的 break/continue。
+    ///
+    /// 仅在该 try 带 finally、且其 `base_loop_depth` 处的循环确有挂起标志时发射。
+    /// 若外层仍有同 `base_loop_depth` 且带 finally 的 try，则推迟给外层（外层 finally
+    /// 尚未执行）；否则在本 try 的 finally 之后发射条件 Break/Continue。`skip_try`
+    /// 为被 break/continue 一并退出但自身无 finally 的外层 try 数——这些 try 的
+    /// `__in_try -= 1` 收尾会被 Break/Continue 跳过，此处补平衡。
+    pub(crate) fn emit_loop_pending_consume(&mut self, base: usize, has_finally: bool) -> Option<CHIRStmt> {
+        if !has_finally {
+            return None;
+        }
+        let p = self.cur_loop_pending()?;
+        // 外层同 base 且带 finally 的 try → 推迟。
+        for ctx in self.finally_ret.iter().rev() {
+            if ctx.base_loop_depth < base {
+                break;
+            }
+            if ctx.base_loop_depth == base && ctx.has_finally {
+                return None;
+            }
+        }
+        // 被一并退出、自身无 finally 的外层 try 数（补 __in_try 平衡）。
+        let mut skip_try: i64 = 0;
+        for ctx in self.finally_ret.iter().rev() {
+            if ctx.base_loop_depth < base {
+                break;
+            }
+            if ctx.base_loop_depth == base && !ctx.has_finally {
+                skip_try += 1;
+            }
+        }
+        // 构造：if pending==1 { pending=0; if exc==0 { in_try-=skip; Break } }
+        //       else if pending==2 { pending=0; if exc==0 { in_try-=skip; Continue } }
+        let pend_get = || CHIRExpr::new(CHIRExprKind::Local(p), Type::Int32, ValType::I32);
+        let pend_zero = || CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Local(p),
+            value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+        };
+        let exc_clear = || CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Eq,
+                left: Box::new(self.exc_flag_get()),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let mk_branch = |kind: i64, jump: CHIRStmt, pend_get: &dyn Fn() -> CHIRExpr, pend_zero: &dyn Fn() -> CHIRStmt, exc_clear: &dyn Fn() -> CHIRExpr, skip: i64, this: &Self| -> CHIRStmt {
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(pend_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(kind), Type::Int32, ValType::I32)),
+                },
+                Type::Bool, ValType::I32,
+            );
+            let mut inner: Vec<crate::chir::CHIRStmt> = Vec::new();
+            inner.push(pend_zero());
+            // if (exc == 0) { [in_try -= skip]; jump }
+            let mut jump_stmts: Vec<crate::chir::CHIRStmt> = Vec::new();
+            if skip > 0 {
+                jump_stmts.push(this.in_try_adjust_stmt(-skip));
+            }
+            jump_stmts.push(jump);
+            inner.push(CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(exc_clear()),
+                    then_block: crate::chir::CHIRBlock { stmts: jump_stmts, result: None },
+                    else_block: None,
+                },
+                Type::Unit, ValType::I32,
+            )));
+            CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(cond),
+                    then_block: crate::chir::CHIRBlock { stmts: inner, result: None },
+                    else_block: None,
+                },
+                Type::Unit, ValType::I32,
+            ))
+        };
+        let br = mk_branch(1, CHIRStmt::Break, &pend_get, &pend_zero, &exc_clear, skip_try, self);
+        let cont = mk_branch(2, CHIRStmt::Continue, &pend_get, &pend_zero, &exc_clear, skip_try, self);
+        // 合并为 if pending==1 {...} else { if pending==2 {...} }：直接串联两条 if 即可
+        //（互斥，pending 仅 1 或 2）。
+        Some(CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![br, cont],
+                result: None,
+            }),
+            Type::Unit, ValType::I32,
+        )))
     }
 
     /// w59b：`__ret_flag == 0` 条件（循环继续迭代的守卫）。

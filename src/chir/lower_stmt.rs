@@ -388,10 +388,22 @@ impl<'a> LoweringContext<'a> {
             }
 
             // Break 语句
-            Stmt::Break => Ok(CHIRStmt::Break),
+            // w80b：位于 try 体内且目标循环被 try-finally 包裹时，改为置挂起标志，
+            // 待 finally 执行完后再真正 break（cjc：finally 先于 break 生效）。
+            Stmt::Break => {
+                if let Some(s) = self.try_pending_loop_break(1) {
+                    return Ok(s);
+                }
+                Ok(CHIRStmt::Break)
+            }
 
             // Continue 语句
-            Stmt::Continue => Ok(CHIRStmt::Continue),
+            Stmt::Continue => {
+                if let Some(s) = self.try_pending_loop_break(2) {
+                    return Ok(s);
+                }
+                Ok(CHIRStmt::Continue)
+            }
 
             // w58b：局部函数声明 —— 在声明点构造闭包对象并绑定到同名局部变量，
             // 后续按名调用走函数值（call_indirect）路径；作为值返回即闭包指针。
@@ -400,7 +412,7 @@ impl<'a> LoweringContext<'a> {
             // While 语句
             Stmt::While { cond, body } => {
                 let mut cond_chir = self.lower_expr(cond)?;
-                let mut body_block = self.lower_stmts_to_block(body)?;
+                let mut body_block = self.lower_loop_body_ctx(body)?;
                 // w59b：try-finally 内循环体发生 return（置 __ret_flag）后停止迭代。
                 if let Some(rf) = self.finally_ret.last().map(|c| c.flag) {
                     cond_chir = crate::chir::CHIRExpr::new(
@@ -421,7 +433,7 @@ impl<'a> LoweringContext<'a> {
 
             // Loop 语句
             Stmt::Loop { body } => {
-                let mut body_block = self.lower_stmts_to_block(body)?;
+                let mut body_block = self.lower_loop_body_ctx(body)?;
                 // w59b：try-finally 内 return 后立即跳出无限循环。
                 if let Some(rf) = self.finally_ret.last().map(|c| c.flag) {
                     let brk = crate::chir::CHIRStmt::Expr(crate::chir::CHIRExpr::new(
@@ -572,7 +584,7 @@ impl<'a> LoweringContext<'a> {
                         wasm_encoder::ValType::I32,
                     );
                     // 降低循环体
-                    let mut body_block = self.lower_stmts_to_block(body)?;
+                    let mut body_block = self.lower_loop_body_ctx(body)?;
                     // step 按循环变量类型重解释（var 为 I64 时直接使用）
                     let step_as_var_ty = || -> crate::chir::CHIRExpr {
                         let e = crate::chir::CHIRExpr::new(
@@ -880,7 +892,7 @@ impl<'a> LoweringContext<'a> {
                     };
                     let elem_assign = CHIRStmt::Let { local_idx: elem_local, value: elem_expr };
                     // lower body
-                    let mut body_block = self.lower_stmts_to_block(body)?;
+                    let mut body_block = self.lower_loop_body_ctx(body)?;
                     // prepend elem assignment
                     body_block.stmts.insert(0, elem_assign);
                     // increment: __idx = __idx + 1
@@ -918,7 +930,7 @@ impl<'a> LoweringContext<'a> {
             // DoWhile 循环：降为 loop { body; if !cond break }
             Stmt::DoWhile { body, cond } => {
                 let cond_chir = self.lower_expr(cond)?;
-                let mut body_block = self.lower_stmts_to_block(body)?;
+                let mut body_block = self.lower_loop_body_ctx(body)?;
                 // if (!cond) break
                 let not_cond = crate::chir::CHIRExpr::new(
                     crate::chir::CHIRExprKind::Unary {
@@ -1150,10 +1162,23 @@ impl<'a> LoweringContext<'a> {
                 }
 
                 // Lower body statements
+                // w80b：while-let 体同样是一层循环作用域，压入 LoopCtx 使
+                // break/continue 跨越 try-finally 的挂起机制可正确计数。
+                self.loop_ctx.push(super::lower_expr::LoopCtx::default());
                 for s in body {
                     if let Ok(chir_s) = self.lower_stmt(s) {
                         loop_stmts.push(chir_s);
                     }
+                }
+                if let Some(p) = self.loop_ctx.pop().and_then(|c| c.pending) {
+                    loop_stmts.insert(0, CHIRStmt::Assign {
+                        target: CHIRLValue::Local(p),
+                        value: crate::chir::CHIRExpr::new(
+                            crate::chir::CHIRExprKind::Integer(0),
+                            crate::ast::Type::Int32,
+                            wasm_encoder::ValType::I32,
+                        ),
+                    });
                 }
 
                 let loop_body = crate::chir::CHIRBlock { stmts: loop_stmts, result: None };
@@ -1684,6 +1709,26 @@ impl<'a> LoweringContext<'a> {
         })
     }
 
+    /// w80b：降低循环体并维护 `LoopCtx` 栈。若循环体内确有跨 try-finally 的
+    /// break/continue（按需分配了挂起标志局部），则在循环体首显式清零，避免异常
+    /// 路径下挂起标志残留到后续迭代。
+    pub(crate) fn lower_loop_body_ctx(&mut self, body: &[Stmt]) -> Result<CHIRBlock, String> {
+        self.loop_ctx.push(super::lower_expr::LoopCtx::default());
+        let mut block = self.lower_stmts_to_block(body)?;
+        let pending = self.loop_ctx.pop().and_then(|c| c.pending);
+        if let Some(p) = pending {
+            block.stmts.insert(0, CHIRStmt::Assign {
+                target: CHIRLValue::Local(p),
+                value: crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Integer(0),
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                ),
+            });
+        }
+        Ok(block)
+    }
+
     /// w58b：以堆 cell 绑定一个被局部函数按引用捕获的变量。
     ///
     /// 局部槽 `name` 存 cell 指针（i32）；初始值写入 cell。之后对 `name` 的
@@ -2000,7 +2045,7 @@ impl<'a> LoweringContext<'a> {
                 ),
             }
         };
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         body_block.stmts.insert(0, elem_assign);
         Self::replace_continue_inc(&mut body_block, &incr);
         body_block.stmts.push(incr());
@@ -2107,7 +2152,7 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Tuple(vec![k_ty.clone(), v_ty.clone()]),
         );
 
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         let make_increment = || -> CHIRStmt {
             CHIRStmt::Assign {
                 target: CHIRLValue::Local(idx_local),
@@ -2322,7 +2367,7 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 4, align: payload_align },
             elem_ty.clone(), elem_wasm,
         );
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         body_block.stmts.insert(
             0,
             CHIRStmt::Let { local_idx: elem_local, value: payload },
@@ -2465,7 +2510,7 @@ impl<'a> LoweringContext<'a> {
             value: tuple_new,
         };
 
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         body_block.stmts.insert(0, tuple_let);
         let make_increment = || -> CHIRStmt {
             CHIRStmt::Assign {
@@ -2530,7 +2575,7 @@ impl<'a> LoweringContext<'a> {
         let elem_local = self.alloc_local_typed(var.to_string(), elem_wasm);
         self.local_ast_types.insert(var.to_string(), elem_ty.clone());
 
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         let make_increment = || -> CHIRStmt {
             CHIRStmt::Assign {
                 target: CHIRLValue::Local(idx_local),
@@ -2638,7 +2683,7 @@ impl<'a> LoweringContext<'a> {
         let elem_local = self.alloc_local_typed(var.to_string(), elem_wasm);
         self.local_ast_types.insert(var.to_string(), elem_ty.clone());
 
-        let mut body_block = self.lower_stmts_to_block(body)?;
+        let mut body_block = self.lower_loop_body_ctx(body)?;
         let make_increment = || -> CHIRStmt {
             CHIRStmt::Assign {
                 target: CHIRLValue::Local(idx_local),

@@ -35,8 +35,10 @@ const IMPORT_COUNT: u32 = 4;
 
 /// 内存起始页（1页 = 64 KiB）
 const MEMORY_PAGES_MIN: u64 = 4; // 256KB 初始容量（覆盖绝大多数一次性运行）
-/// 最大页数：__alloc 在容量不足时按需 memory.grow，最多可长到 256 页 = 16MB
-const MEMORY_PAGES_MAX: u64 = 256;
+/// 最大页数：__alloc 在容量不足时按需 memory.grow，最多可长到 8192 页 = 512MB
+///（w80b：原 256 页 = 16MB 过于保守，线性堆大拼接会触顶 trap；512MB 覆盖大字符串
+/// 拼接探针。wasmtime 默认允许该上限。）
+const MEMORY_PAGES_MAX: u64 = 8192;
 
 // ─── I/O 内存布局 ─────────────────────────────────────────────────────────────
 
