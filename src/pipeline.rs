@@ -824,6 +824,26 @@ pub fn parse_file(path: &str) -> Result<(Program, String), String> {
     Ok((program, source))
 }
 
+/// 对（可已合并的）程序做统一语义校验 + 静态/实例字段 throw 初始化注入。
+///
+/// 与 `parse_source` 的后半段一致，只是把语义校验推迟到多文件合并之后执行，
+/// 使 lambda 形参/局部/字段的类型名能解析到同一编译单元中其它文件定义的
+/// 类/结构体/枚举/类型别名（w82c(a)：跨文件类型解析）。
+pub fn finalize_program(program: &mut Program) -> Result<(), String> {
+    crate::sema::validate_program(program).map_err(|errs| {
+        let msgs: Vec<String> = errs.iter().map(|e| e.message.clone()).collect();
+        format!("语义错误: {}", msgs.join("; "))
+    })?;
+
+    // 静态字段“无条件 throw”初始化式接入启动序（6.1.2.2(24)）。
+    inject_static_field_throws(program);
+
+    // 实例字段“无条件 throw”默认值的构造期 trap（4.7(8)，仅 --checked）。
+    inject_instance_field_throws(program);
+
+    Ok(())
+}
+
 /// 合并多个 Program AST 为一个
 pub fn merge_programs(programs: Vec<Program>) -> Program {
     let mut merged = Program {

@@ -6342,6 +6342,17 @@ impl<'a> Checker<'a> {
             Type::Tuple(ts) if ts.is_empty() => Ty::Unit,
             Type::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.ty_of_ann(t)).collect()),
             Type::Array(inner) => Ty::Array(Box::new(self.ty_of_ann(inner))),
+            // w82c(c)：函数类型标注同样递归解析用户类型，使多元赋值/函数值比较能
+            // 看到形参与返回中的类/接口名（否则内部折叠为 Unknown 而漏判）。
+            Type::Function { params, ret } => Ty::Func {
+                params: params.iter().map(|t| self.ty_of_ann(t)).collect(),
+                ret: Box::new(
+                    ret.as_ref()
+                        .as_ref()
+                        .map(|r| self.ty_of_ann(r))
+                        .unwrap_or(Ty::Unknown),
+                ),
+            },
             _ => ty_of(ty),
         }
     }
@@ -7116,6 +7127,10 @@ impl<'a> Checker<'a> {
             Expr::Integer(_) => Ty::IntLit,
             Expr::IntegerSuffixed(_, s) => suffix_ty(*s),
             Expr::Float(_) | Expr::Float32(_) => Ty::FloatLit,
+            // w82c(c)：lambda 体尾为元组字面量时逐元素推断返回类型（如组合/多元赋值
+            // 负例中的 `{x0:A, x1:B => (A(), C())}` 返回 `(A,C)`）。
+            Expr::Tuple(es) if es.is_empty() => Ty::Unit,
+            Expr::Tuple(es) => Ty::Tuple(es.iter().map(|e| self.lambda_body_tail_ty(e)).collect()),
             Expr::Bool(_) => Ty::Bool,
             Expr::Rune(_) => Ty::Rune,
             Expr::String(_) => Ty::String,
@@ -8049,7 +8064,21 @@ impl<'a> Checker<'a> {
                 if targets.is_empty() {
                     self.err("空元组 '()' 不能作为赋值目标（4.23(29)）".to_string());
                 }
-                for t in targets {
+                // 4.23(30)：右值元组每个元素的类型须可赋给左值元组对应位置的类型。
+                // 仅当右值可静态确定为元组类型时逐元素判定；无法确定者保守放行。
+                let rhs_elems = match value_ty {
+                    Ty::Tuple(ts) => Some(ts.clone()),
+                    _ => None,
+                };
+                for (i, t) in targets.iter().enumerate() {
+                    let elem_ty = rhs_elems
+                        .as_ref()
+                        .and_then(|ts| ts.get(i).cloned())
+                        .unwrap_or(Ty::Unknown);
+                    // 元素类型逐位检查（含元组/函数类型变体/名义子类型的严格递归）；
+                    // 左值可变性等其它检查仍按 Unknown 走原路径，避免重复报错。
+                    let decl_ty = self.assign_target_decl_ty(t);
+                    self.check_multi_assign_elem(&decl_ty, &elem_ty);
                     self.check_assign_target(t, &Ty::Unknown);
                 }
             }
@@ -8073,6 +8102,87 @@ impl<'a> Checker<'a> {
             }
             // 其余目标（解构 / super）保守跳过。
             _ => {}
+        }
+    }
+
+    /// 多元赋值左值在声明处的静态类型（仅可静态确定者）；`_` 与未知目标返回 Unknown。
+    fn assign_target_decl_ty(&self, target: &crate::ast::AssignTarget) -> Ty {
+        use crate::ast::AssignTarget;
+        match target {
+            AssignTarget::Var(n) => {
+                if n == "_" {
+                    return Ty::Unknown;
+                }
+                self.lookup(n).map(|v| v.ty.clone()).unwrap_or(Ty::Unknown)
+            }
+            AssignTarget::Tuple(ts) => {
+                let tys: Vec<Ty> = ts.iter().map(|t| self.assign_target_decl_ty(t)).collect();
+                if tys.iter().any(|t| *t == Ty::Unknown) {
+                    Ty::Unknown
+                } else {
+                    Ty::Tuple(tys)
+                }
+            }
+            AssignTarget::Index { array, .. } => match self.lookup(array).map(|v| v.ty.clone()) {
+                Some(Ty::Array(e)) => *e,
+                _ => Ty::Unknown,
+            },
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// 4.23(30) 单元素可赋值性：在 `check_assignable` 基础上对元组/函数类型做严格
+    /// 递归（元素逐一、形参逆变/返回协变），并对用户类型保留名义子类型判定。
+    fn check_multi_assign_elem(&mut self, target: &Ty, value: &Ty) {
+        if !target.is_concrete() || !value.is_definite() {
+            return;
+        }
+        if !self.elem_assignable(target, value) {
+            self.err(format!(
+                "多元赋值类型不匹配: 声明类型 {} 与值类型 {}（4.23(30)）",
+                target.name(),
+                value.name()
+            ));
+        }
+    }
+
+    fn elem_assignable(&self, target: &Ty, value: &Ty) -> bool {
+        match (target, value) {
+            (Ty::Unknown, _) | (_, Ty::Unknown) => true,
+            (Ty::Tuple(ts), Ty::Tuple(vs)) => {
+                ts.len() == vs.len()
+                    && ts
+                        .iter()
+                        .zip(vs.iter())
+                        .all(|(t, v)| self.elem_assignable(t, v))
+            }
+            (
+                Ty::Func {
+                    params: tp,
+                    ret: tr,
+                },
+                Ty::Func {
+                    params: vp,
+                    ret: vr,
+                },
+            ) => {
+                // 形参逆变：目标形参须可赋给值形参；返回类型协变（值返回可赋给目标返回）。
+                if tp.len() == vp.len()
+                    && !tp
+                        .iter()
+                        .zip(vp.iter())
+                        .all(|(t, v)| self.elem_assignable(v, t))
+                {
+                    return false;
+                }
+                self.elem_assignable(tr, vr)
+            }
+            (Ty::User(tn), Ty::User(vn)) => {
+                is_same_or_subtype_name(vn, tn, &self.user_parents)
+                    || tn == "Any"
+                    || vn == "Nothing"
+            }
+            _ => compatible(target, value),
         }
     }
 
@@ -12271,7 +12381,9 @@ impl<'a> Checker<'a> {
                     // 有显式注解的形参类型确定，直接采用（w40a：AST 现可区分两者）。
                     let annotated = param_annotated.get(i).copied().unwrap_or(false);
                     let pty = if annotated {
-                        ty_of(ty)
+                        // w82c(c)：注解形参用 `ty_of_ann` 解析用户类型（class/interface），
+                        // 使函数值/多元赋值的形参类型比较能看到具体类名而非 Unknown。
+                        self.ty_of_ann(ty)
                     } else {
                         match ty_of(ty) {
                             Ty::Int64 | Ty::Float64 => Ty::Unknown,

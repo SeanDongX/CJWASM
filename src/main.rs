@@ -268,6 +268,23 @@ fn cmd_compile(args: &[String]) {
     cjwasm::chir::srcmap::clear();
     cjwasm::chir::srcmap::set_source_path(&input_files[0]);
 
+    // w82c(a)：显式给出多个输入文件时，逐文件仅做词法+语法解析、合并后统一语义
+    // 校验（跨文件类型名可见）；单文件（含其 import 依赖）沿用逐文件校验，避免
+    // 把被导入的独立可执行辅助文件里的 `main` 误判为重复定义。
+    let multi_explicit = {
+        let mut seen_explicit = HashSet::new();
+        let mut n = 0usize;
+        for file in &input_files {
+            let c = Path::new(file)
+                .canonicalize()
+                .unwrap_or_else(|_| Path::new(file).to_path_buf());
+            if seen_explicit.insert(c) {
+                n += 1;
+            }
+        }
+        n > 1
+    };
+
     for file in &input_files {
         let path = Path::new(file);
         let canonical = path.canonicalize().unwrap_or(path.to_path_buf());
@@ -275,7 +292,12 @@ fn cmd_compile(args: &[String]) {
             continue;
         }
         visited.insert(canonical);
-        let (prog, _source) = match pipeline::parse_file(file) {
+        let parsed = if multi_explicit {
+            pipeline::parse_file_ast(file)
+        } else {
+            pipeline::parse_file(file)
+        };
+        let (prog, _source) = match parsed {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("错误 ({}): {}", file, e);
@@ -300,7 +322,12 @@ fn cmd_compile(args: &[String]) {
 
     while let Some(import_file) = import_queue.pop() {
         let path_str = import_file.to_string_lossy().to_string();
-        let (prog, _source) = match pipeline::parse_file(&path_str) {
+        let parsed = if multi_explicit {
+            pipeline::parse_file_ast(&path_str)
+        } else {
+            pipeline::parse_file(&path_str)
+        };
+        let (prog, _source) = match parsed {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("错误 ({}): {}", path_str, e);
@@ -336,6 +363,14 @@ fn cmd_compile(args: &[String]) {
         eprintln!("合并 {} 个文件...", file_count);
         pipeline::merge_programs(units.into_iter().map(|(_, p)| p).collect())
     };
+
+    // w82c(a)：仅在显式多文件编译时对合并后的程序统一做语义校验。
+    if multi_explicit {
+        if let Err(e) = pipeline::finalize_program(&mut program) {
+            eprintln!("错误 ({}): {}", input_files[0], e);
+            std::process::exit(1);
+        }
+    }
 
     // w46a：可执行模块入口校验（仅 --require-main 时启用）。
     // 对应 11.1.5.1(7)：以可执行方式编译的包若顶层没有 main，cjc 报 "'main' is missing"。
