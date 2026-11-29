@@ -793,6 +793,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 // String 后重降一次——回退后 `gc_string()` 为 false，同样的错误
                 // 若仍出现则向上返回，不会死循环。
                 if gc_types.gc_string() {
+                    if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+                        eprintln!("[gc] lowering 失败 → GC String 回退线性: {}", e);
+                    }
                     gc_types.disable_string();
                     continue;
                 }
