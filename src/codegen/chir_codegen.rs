@@ -2356,8 +2356,10 @@ impl CHIRCodeGen {
         self.emit_gc_string_helpers(codes);
     }
 
-    /// G8：生成 `--gc` String（wasm array i8）运行时助手（9 个）。默认路径（gc 关）
+    /// G8：生成 `--gc` String（wasm array i8）运行时助手（11 个）。默认路径（gc 关）
     /// 不发射任何函数，保证无 --gc 输出与基线逐字节一致。
+    /// 发射顺序必须与 RT_NAMES 之后登记的索引顺序一致：
+    /// linear_to_str, concat, eq, compare, contains, starts_with, ends_with, print*。
     fn emit_gc_string_helpers(&self, codes: &mut CodeSection) {
         if !self.gc_types.gc_string() {
             return;
@@ -2367,9 +2369,9 @@ impl CHIRCodeGen {
         codes.function(&self.build_gc_str_concat());
         codes.function(&self.build_gc_str_eq());
         codes.function(&self.build_gc_str_compare());
+        codes.function(&self.build_gc_str_contains());
         codes.function(&self.build_gc_str_affix(false)); // starts_with
         codes.function(&self.build_gc_str_affix(true));  // ends_with
-        codes.function(&self.build_gc_str_contains());
         codes.function(&self.build_gc_print_str(false, alloc_idx, 1));
         codes.function(&self.build_gc_print_str(true, alloc_idx, 1));
         codes.function(&self.build_gc_print_str(false, alloc_idx, 2));
