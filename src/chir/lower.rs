@@ -2994,6 +2994,38 @@ fn collect_lambdas_from_expr_expected(
     collect_lambdas_from_expr(expr, counter, out, caps_out, ctx);
 }
 
+/// w88d(D1)：内置高阶函数（Array/ArrayList/ArrayStack/LinkedList 与 Option 上的
+/// map/removeIf/filter/count/forEach）单参 λ 的期望形参类型 = 接收者元素静态类型。
+/// 此前 parser 把未注解 λ 形参默认成 Int64，合成闭包按 i64 槽生成，而运行期传入
+/// 的是 String/类 i32 ref 指针 → indirect call type mismatch（Int64 元素两侧同为
+/// i64，故此前未暴露）。仅对单实参 HOF 与内建接收者返回 `Some`，避免影响用户自定义
+/// 同名方法。
+fn builtin_hof_lambda_elem_ty(
+    ctx: &TypeInferenceContext,
+    object: &crate::ast::Expr,
+    method: &str,
+    nargs: usize,
+) -> Option<Type> {
+    use crate::ast::Type;
+    if nargs != 1 {
+        return None;
+    }
+    if !matches!(method, "map" | "removeIf" | "filter" | "count" | "forEach") {
+        return None;
+    }
+    let obj = ctx.infer_expr(object).ok()?;
+    match obj {
+        Type::Array(e) => Some(*e),
+        Type::Option(p) => Some(*p),
+        Type::Struct(n, a)
+            if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList" || n == "Option" =>
+        {
+            a.first().cloned()
+        }
+        _ => None,
+    }
+}
+
 /// w73b（项 4）/ w75b（项 4）：解析实例方法的形参 AST 类型（含 this，故实参 i
 /// 对应 i+1）。先按 receiver 单态化名查 `Cls$Args.method[ $arity]`，再回退原名；
 /// 均缺失时（隐式方法级泛型 `b.map { s => s.size }`）扫描已生成的单态化方法
@@ -3188,10 +3220,31 @@ fn collect_lambdas_from_expr(
                 method,
                 args,
             );
+            // w88d(D1)：内建 HOF（Array/ArrayList/Option 的 map/removeIf/filter/
+            // count/forEach）未命中实例化签名时，按接收者元素静态类型给未注解 λ
+            // 形参注入期望类型（String/类→i32 ref、Int64→i64），使合成闭包与
+            // call_indirect 结果槽宽度一致，避免 indirect call type mismatch。
+            let builtin_elem = if expected.is_none() {
+                builtin_hof_lambda_elem_ty(ctx, object, method, args.len())
+            } else {
+                None
+            };
             for (i, a) in args.iter().enumerate() {
+                let builtin_owned;
+                let exp = if let Some(v) = expected.as_ref().and_then(|v| v.get(i + 1)) {
+                    Some(v)
+                } else if let Some(et) = builtin_elem.as_ref() {
+                    builtin_owned = Type::Function {
+                        params: vec![et.clone()],
+                        ret: Box::new(None),
+                    };
+                    Some(&builtin_owned)
+                } else {
+                    None
+                };
                 collect_lambdas_from_expr_expected(
                     a,
-                    expected.as_ref().and_then(|v| v.get(i + 1)),
+                    exp,
                     counter, out, caps_out, ctx,
                 );
             }

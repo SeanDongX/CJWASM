@@ -387,6 +387,46 @@ impl<'a> LoweringContext<'a> {
         caps
     }
 
+    /// w88d(D1)：λ 合成函数（`lower.rs::emit_lambda_function`）的返回类型，镜像其
+    /// 推断规则：显式注解 > body 推断（形参/捕获/块局部入作用域）> 首个形参类型 >
+    /// `fallback`。调用点 call_indirect 的结果槽宽度必须与合成 λ 函数一致；此前
+    /// 缺省取首个形参类型，使 class 元素 λ 返回 Int64 时按 i32 签名 → indirect
+    /// call type mismatch（String 元素因返回 String(i32) 与形参同宽而未暴露）。
+    pub(crate) fn lambda_synth_ret_ty(
+        &self,
+        params: &[(String, crate::ast::Type)],
+        return_type: &Option<crate::ast::Type>,
+        body: &Expr,
+        fallback: &crate::ast::Type,
+    ) -> crate::ast::Type {
+        if let Some(rt) = return_type {
+            return rt.clone();
+        }
+        let mut sub = self.type_ctx.clone();
+        for (n, t) in crate::chir::lower::lambda_captures(params, body, &self.type_ctx.locals) {
+            sub.add_local(n, t);
+        }
+        if let Some((cls, _)) = &self.current_class {
+            sub.add_local(
+                "this".to_string(),
+                crate::ast::Type::Struct(cls.clone(), vec![]),
+            );
+        }
+        for (n, t) in params {
+            sub.add_local(n.clone(), t.clone());
+        }
+        if let crate::ast::Expr::Block(stmts, _) = body {
+            sub.collect_locals_from_stmts(stmts);
+        }
+        if let Ok(t) = sub.infer_expr(body) {
+            return t;
+        }
+        params
+            .first()
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(|| fallback.clone())
+    }
+
     /// w62b：`__funcval_<name>` thunk 的 AST 函数类型。使 `let g = f` 的 g 被
     /// 推断为函数类型（而非 Int32 指针），后续 `g(...)` 走 call_indirect 分支。
     fn funcval_ast_type(&self, thunk_key: &str) -> crate::ast::Type {
@@ -1299,9 +1339,32 @@ impl<'a> LoweringContext<'a> {
             let rt = self.expr_static_ty_for_option_chain(object)?;
             let payload = Self::option_payload_type(&rt)?;
             let lam_ret = match &args[0] {
-                Expr::Lambda { params, return_type, .. } => return_type
-                    .clone()
-                    .or_else(|| params.first().map(|(_, t)| t.clone())),
+                // w88d(D1)：返回类型按 λ body 推断（未注解形参注入载荷类型），与
+                // lower_expr Option.map / emit_lambda_function 一致。此前缺省取首形参
+                // 类型，使 `opt.map({ p: P => p.name }).getOrThrow()` 内联链误推为
+                // Option<P>（getOrThrow 得 P → 插值打印垃圾）；String 元素形参同型
+                // 故此前未暴露。
+                Expr::Lambda { params, param_annotated, return_type, body, .. } => {
+                    if let Some(rt) = return_type {
+                        Some(rt.clone())
+                    } else {
+                        let mut sub = self.type_ctx.clone();
+                        for (i, (n, t)) in params.iter().enumerate() {
+                            let et = if param_annotated.get(i).copied().unwrap_or(false) {
+                                t.clone()
+                            } else {
+                                payload.clone()
+                            };
+                            sub.add_local(n.clone(), et);
+                        }
+                        if let Expr::Block(stmts, _) = body.as_ref() {
+                            sub.collect_locals_from_stmts(stmts);
+                        }
+                        sub.infer_expr(body)
+                            .ok()
+                            .or_else(|| params.first().map(|(_, t)| t.clone()))
+                    }
+                }
                 _ => match self.type_ctx.infer_expr(&args[0]).ok() {
                     Some(Type::Function { ret, .. }) => ret.as_ref().clone(),
                     _ => None,
@@ -3969,12 +4032,26 @@ impl<'a> LoweringContext<'a> {
                         // 需按实现该接口的类走 type-id 虚派发（i01 D2）。
                         if let Some((cls, this_idx)) = self.current_class.clone() {
                             let arity = args.len() + 1;
-                            // w85b（D8）：无前缀调用「方法级泛型默认方法」——接口
-                            // 默认体 describe 内 `show<Int64>(x)` 经 substitute 后
-                            // 显式类型实参丢失，只剩 `show(x)`；为 owner 合成的特化
-                            // 默认方法名为 `{cls}.{name}$U`（首参 this）。仅在没有同名
-                            // 直接方法时按实参类型唯一匹配，以隐式 this 直接调用。
-                            if self.resolve_class_method(&cls, name, arity).is_none() {
+                            // w85b（D8）/ w88d(D2）：无前缀调用「方法级泛型/默认方法」。
+                            // monomorph 已为方法级泛型调用生成 `{cls}.{name}$U`（首参
+                            // this），但 resolve_class_method 会先命中未代入的泛型模板
+                            // `{cls}.{name}`（形参为 TypeParam，调用返回零值/空串）。故在
+                            // 无直接方法（接口默认体）或直接方法为泛型模板时，优先按实参
+                            // 类型唯一匹配已生成的单态化实例。
+                            let direct = self.resolve_class_method(&cls, name, arity);
+                            let direct_is_template = direct.as_ref().map_or(false, |(_, key)| {
+                                let keya = format!("{}${}", key, arity);
+                                self.type_ctx
+                                    .functions
+                                    .get(&keya)
+                                    .or_else(|| self.type_ctx.functions.get(key))
+                                    .map_or(false, |sig| {
+                                        sig.params.iter().any(|p| {
+                                            matches!(p, crate::ast::Type::TypeParam(_))
+                                        })
+                                    })
+                            });
+                            if direct.is_none() || direct_is_template {
                                 if let Some((gidx, gret, gwasm)) =
                                     self.resolve_implicit_generic_method(&cls, name, args)
                                 {
@@ -3993,7 +4070,7 @@ impl<'a> LoweringContext<'a> {
                                     ));
                                 }
                             }
-                            let has_direct = self.resolve_class_method(&cls, name, arity).is_some();
+                            let has_direct = direct.is_some();
                             let cls_is_interface = !self.class_dispatch.type_ids.contains_key(&cls)
                                 && self.class_dispatch.supers.values()
                                     .any(|v| v.iter().any(|s| s == &cls));
@@ -9325,15 +9402,25 @@ impl<'a> LoweringContext<'a> {
         let ptr_local = self.alloc_local_typed("__arr_map_out".into(), ValType::I32);
         let i_local = self.alloc_local_typed("__arr_map_i".into(), ValType::I32);
 
-        // λ 形参/返回类型（镜像 emit_lambda_function 默认规则：未注解形参默认取
-        // 元素类型；返回类型缺省取首个形参类型）。
+        // λ 形参/返回类型（镜像 emit_lambda_function 的默认规则：未注解形参默认取
+        // 元素类型；返回类型缺省按 body 推断）。
         let (lam_param_ty, lam_ret_ty) = match lambda {
-            Expr::Lambda { params, return_type, .. } => {
-                let p = params.first().map(|(_, t)| t.clone()).unwrap_or_else(|| elem_ty.clone());
-                let r = return_type
-                    .clone()
-                    .or_else(|| params.first().map(|(_, t)| t.clone()))
+            Expr::Lambda { params, param_annotated, return_type, body, .. } => {
+                // w88d(D1)：未注解形参按元素静态类型注入（String/类→i32），与合成
+                // 闭包（collection 侧同一注入）及运行期实参宽度一致，避免 i64 槽失配。
+                let mut eff_params = params.clone();
+                if let Some((_, t)) = eff_params.first_mut() {
+                    if !param_annotated.first().copied().unwrap_or(false) {
+                        *t = elem_ty.clone();
+                    }
+                }
+                let p = eff_params
+                    .first()
+                    .map(|(_, t)| t.clone())
                     .unwrap_or_else(|| elem_ty.clone());
+                // w88d(D1)：返回类型按（注入后的）形参作用域推断 body，与 emit 一致；
+                // 而非缺省取形参类型——否则 class 元素 λ 返回 Int64 时签名错位。
+                let r = self.lambda_synth_ret_ty(&eff_params, return_type, body, elem_ty);
                 (p, r)
             }
             _ => (elem_ty.clone(), elem_ty.clone()),
@@ -17166,14 +17253,25 @@ impl<'a> LoweringContext<'a> {
                 let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_local), Type::Int32, ValType::I32);
 
                 // λ 形参/返回类型：镜像 emit_lambda_function 的默认规则
-                // （未注解形参默认 Int64；返回类型缺省取首个形参类型）。
+                // （未注解形参默认取载荷类型；返回类型缺省按 body 推断）。
                 let (lam_param_ty, lam_ret_ty) = match &args[0] {
-                    Expr::Lambda { params, return_type, .. } => {
-                        let p = params.first().map(|(_, t)| t.clone()).unwrap_or(Type::Int64);
-                        let r = return_type
-                            .clone()
-                            .or_else(|| params.first().map(|(_, t)| t.clone()))
-                            .unwrap_or(Type::Int64);
+                    Expr::Lambda { params, param_annotated, return_type, body, .. } => {
+                        // w88d(D1)：未注解形参按载荷静态类型注入（String/类→i32），
+                        // 与合成闭包及运行期实参宽度一致。
+                        let mut eff_params = params.clone();
+                        if let Some((_, t)) = eff_params.first_mut() {
+                            if !param_annotated.first().copied().unwrap_or(false) {
+                                *t = payload_ty.clone();
+                            }
+                        }
+                        let p = eff_params
+                            .first()
+                            .map(|(_, t)| t.clone())
+                            .unwrap_or_else(|| payload_ty.clone());
+                        // w88d(D1)：返回类型按（注入后的）形参作用域推断 body，而非
+                        // 缺省取形参类型，避免 class 载荷 λ 返回 Int64/String 时签名/
+                        // 结果类型错位。
+                        let r = self.lambda_synth_ret_ty(&eff_params, return_type, body, &payload_ty);
                         (p, r)
                     }
                     _ => (payload_ty.clone(), payload_ty.clone()),

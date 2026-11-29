@@ -723,6 +723,34 @@ pub(crate) fn is_valid_raw_ident_text(s: &str) -> bool {
     chars.all(|c| c == '_' || c.is_alphanumeric())
 }
 
+/// w88d(D3)：token 是否为「修饰符上下文关键字」（规范 1.1(6)：abstract/open/
+/// override/private/protected/public/redef/sealed）。这些关键字在非修饰符位置
+/// 可作普通标识符（变量名、类型名、泛型形参名、λ 形参名等）。
+pub(crate) fn is_modifier_keyword_token(t: Option<&Token>) -> bool {
+    matches!(
+        t,
+        Some(Token::Abstract)
+            | Some(Token::Open)
+            | Some(Token::Override)
+            | Some(Token::Private)
+            | Some(Token::Protected)
+            | Some(Token::Public)
+            | Some(Token::Redef)
+            | Some(Token::Sealed)
+    )
+}
+
+/// w88d(D3)：token 可作为「绑定名/λ 形参名」的起始——普通标识符、反引号标识符、
+/// 通配符 `_`，或规范 1.1(6) 的修饰符上下文关键字（abstract/open/override/
+/// private/protected/public/redef/sealed）。用于 λ 形参检测（`{ open: T => ... }`、
+/// `{ open => ... }`），使上下文关键字作 λ 形参名时不被误判为块表达式。
+pub(crate) fn is_binding_ident_token(t: Option<&Token>) -> bool {
+    matches!(
+        t,
+        Some(Token::Ident(_)) | Some(Token::BacktickStringLit(_)) | Some(Token::Underscore)
+    ) || is_modifier_keyword_token(t)
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -766,6 +794,35 @@ mod tests {
         assert_eq!(program.structs.len(), 1);
         assert_eq!(program.structs[0].name, "Point");
         assert_eq!(program.structs[0].fields.len(), 2);
+    }
+
+    #[test]
+    fn test_w88d_context_keyword_ident_positions() {
+        // w88d(D3)：上下文关键字（open 等修饰符）可作泛型形参名、类型名、λ 形参名
+        // 及表达式标识符（cjc 1.0.5 实测接受）。此前这些位置只接受 Token::Ident，
+        // 遇 `class Box<open>` / `{ open: Int64 => open }` 报「意外的 token: Open」。
+        let source = r#"
+class Box<open> {
+    let v: open
+    init(v: open) { this.v = v }
+    func get(): open { return v }
+}
+func applyF(f: (Int64) -> Int64): Int64 { return f(5) }
+main() {
+    let b = Box<Int64>(5)
+    let r = applyF({ open: Int64 => open + 1 })
+    println("${b.get()} ${r}")
+}
+"#;
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser
+            .parse_program()
+            .expect("上下文关键字在泛型形参/类型/λ 形参/表达式位置应可解析");
+        assert_eq!(program.classes.len(), 1);
+        assert_eq!(program.classes[0].name, "Box");
+        assert_eq!(program.classes[0].type_params, vec!["open".to_string()]);
     }
 
     #[test]

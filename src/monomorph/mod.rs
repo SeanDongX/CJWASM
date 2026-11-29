@@ -2224,12 +2224,37 @@ fn check_constraints(
 
 /// w72c：扫描 stmt 中 `obj.method<T,...>(...)` 的显式泛型方法调用，收集具体
 /// 类型实参（不含类型参数者）到 `out`。
-fn scan_method_calls(stmts: &[Stmt], out: &mut HashSet<(String, Vec<Type>)>) {
+fn scan_method_calls(stmts: &[Stmt], program: &Program, out: &mut HashSet<(String, Vec<Type>)>) {
     for s in stmts {
         s.walk(&mut |e: &Expr| {
             if let Expr::MethodCall { method, type_args: Some(tas), .. } = e {
                 if !tas.is_empty() && !tas.iter().any(contains_type_param) {
                     out.insert((method.clone(), tas.clone()));
+                }
+            }
+            // w88d(D2)：类内裸调用「方法级泛型方法」（`show<Int64>(7)`）——
+            // 此前只收集 Expr::MethodCall，不收裸 Expr::Call{show<Int64>}，故
+            // monomorph 不生成 `C.show$Int64`，调用点降级为零值（空串）。这里
+            // 补充收集显式类型实参的裸调用（仅当存在同名方法级泛型类方法）。
+            if let Expr::Call { name, type_args: Some(tas), .. } = e {
+                if !tas.is_empty() && !tas.iter().any(contains_type_param) {
+                    let short = name.rsplit('.').next().unwrap_or(name.as_str());
+                    let matches = program.classes.iter().any(|c| {
+                        c.methods.iter().any(|m| {
+                            let ms = m
+                                .func
+                                .name
+                                .rsplit('.')
+                                .next()
+                                .unwrap_or(m.func.name.as_str());
+                            ms == short
+                                && !m.func.type_params.is_empty()
+                                && m.func.type_params.len() == tas.len()
+                        })
+                    });
+                    if matches {
+                        out.insert((short.to_string(), tas.clone()));
+                    }
                 }
             }
         });
@@ -2812,42 +2837,42 @@ fn collect_annot_locals(stmts: &[Stmt], locals: &mut HashMap<String, Type>) {
 fn collect_method_insts(program: &Program) -> Vec<(String, Vec<Type>)> {
     let mut raw: HashSet<(String, Vec<Type>)> = HashSet::new();
     for f in &program.functions {
-        scan_method_calls(&f.body, &mut raw);
+        scan_method_calls(&f.body, program, &mut raw);
         scan_implicit_static_method_calls(&f.body, program, &mut raw);
     }
     for c in &program.classes {
         for m in &c.methods {
-            scan_method_calls(&m.func.body, &mut raw);
+            scan_method_calls(&m.func.body, program, &mut raw);
             scan_implicit_static_method_calls(&m.func.body, program, &mut raw);
         }
         if let Some(i) = &c.init {
-            scan_method_calls(&i.body, &mut raw);
+            scan_method_calls(&i.body, program, &mut raw);
             scan_implicit_static_method_calls(&i.body, program, &mut raw);
         }
         for i in &c.inits {
-            scan_method_calls(&i.body, &mut raw);
+            scan_method_calls(&i.body, program, &mut raw);
             scan_implicit_static_method_calls(&i.body, program, &mut raw);
         }
         if let Some(d) = &c.deinit {
-            scan_method_calls(d, &mut raw);
+            scan_method_calls(d, program, &mut raw);
             scan_implicit_static_method_calls(d, program, &mut raw);
         }
         if let Some(s) = &c.static_init {
-            scan_method_calls(s, &mut raw);
+            scan_method_calls(s, program, &mut raw);
             scan_implicit_static_method_calls(s, program, &mut raw);
         }
     }
     for it in &program.interfaces {
         for m in &it.methods {
             if let Some(b) = &m.default_body {
-                scan_method_calls(b, &mut raw);
+                scan_method_calls(b, program, &mut raw);
                 scan_implicit_static_method_calls(b, program, &mut raw);
             }
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
-            scan_method_calls(&m.body, &mut raw);
+            scan_method_calls(&m.body, program, &mut raw);
             scan_implicit_static_method_calls(&m.body, program, &mut raw);
         }
     }
@@ -4506,6 +4531,31 @@ mod tests {
             .with_source(src)
             .parse_program()
             .expect("语法分析应成功")
+    }
+
+    #[test]
+    fn test_w88d_collect_bare_generic_method_call() {
+        // w88d(D2)：类内裸调用「方法级泛型方法」`show<Int64>(7)` 应收集为
+        // (short=show, [Int64]) 实例，使 monomorph 生成 `C.show$Int64`；此前只
+        // 收集 Expr::MethodCall，裸 Expr::Call 不收 → 调用点降级为空串。
+        let program = parse_program_w75b(
+            r#"
+class C {
+    func show<U>(x: U): String where U <: ToString { return "[" + x.toString() + "]" }
+    func go(): String { return show<Int64>(7) }
+}
+main() { let c = C()
+    println(c.go()) }
+"#,
+        );
+        let insts = collect_method_insts(&program);
+        assert!(
+            insts
+                .iter()
+                .any(|(n, a)| n == "show" && a == &vec![Type::Int64]),
+            "裸调用 show<Int64> 未被 collect_method_insts 收集: {:?}",
+            insts
+        );
     }
 
     /// w75b（项 4/5）：非泛型类方法体内的泛型构造驱动实例化并改名；泛型方法的

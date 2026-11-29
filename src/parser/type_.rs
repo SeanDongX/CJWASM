@@ -107,12 +107,16 @@ impl Parser {
         let mut params = Vec::new();
         let mut constraints = Vec::new();
         loop {
-            let p = match self.advance() {
-                Some(Token::Ident(n)) => n,
-                Some(tok) => {
-                    return self.bail(ParseError::UnexpectedToken(tok, "类型参数名".to_string()))
+            // w88d(D3)：泛型形参名允许上下文关键字（cjc 1.0.5 实测
+            // `class Box<open>` 合法）。经 advance_ident 统一接受。
+            let p = match self.advance_ident() {
+                Some(n) => n,
+                None => {
+                    return match self.peek().cloned() {
+                        Some(tok) => self.bail(ParseError::UnexpectedToken(tok, "类型参数名".to_string())),
+                        None => self.bail(ParseError::UnexpectedEof),
+                    }
                 }
-                None => return self.bail(ParseError::UnexpectedEof),
             };
             if self.check(&Token::Colon) || self.check(&Token::SubType) {
                 self.advance();
@@ -170,12 +174,15 @@ impl Parser {
         self.advance();
         let mut constraints = Vec::new();
         loop {
-            let param = match self.advance() {
-                Some(Token::Ident(n)) => n,
-                Some(tok) => {
-                    return self.bail(ParseError::UnexpectedToken(tok, "类型参数名".to_string()))
+            // w88d(D3)：where 子句的泛型形参名同样允许上下文关键字。
+            let param = match self.advance_ident() {
+                Some(n) => n,
+                None => {
+                    return match self.peek().cloned() {
+                        Some(tok) => self.bail(ParseError::UnexpectedToken(tok, "类型参数名".to_string())),
+                        None => self.bail(ParseError::UnexpectedEof),
+                    }
                 }
-                None => return self.bail(ParseError::UnexpectedEof),
             };
             // 9.2(11)：where 子句的约束必须使用 `<:`，`:` 不是合法写法（方言亦不接受）。
             if !self.check(&Token::SubType) {
@@ -322,6 +329,14 @@ impl Parser {
 
     /// 解析基础类型（不含 ? ! 后缀）
     pub(crate) fn parse_base_type(&mut self) -> Result<Type, ParseErrorAt> {
+        // w88d(D3)：上下文关键字（修饰符）作类型名——泛型形参名 `<open>` 的类型
+        // 引用（如 `let v: open` / `func get(): open`）。规范化为标识符 token 后
+        // 交回下方 Ident 分支（按 current_type_params/别名/限定名复用同一逻辑）。
+        if crate::parser::is_modifier_keyword_token(self.peek()) {
+            if let Some(name) = self.advance_ident() {
+                self.pushback = Some(Token::Ident(name));
+            }
+        }
         match self.advance() {
             Some(Token::TypeInt8) => Ok(Type::Int8),
             Some(Token::TypeInt16) => Ok(Type::Int16),

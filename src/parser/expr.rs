@@ -1197,7 +1197,7 @@ impl Parser {
                 {
                     // Peek ahead to check if this looks like a lambda: { ident => ... } or { => ... }
                     let looks_like_lambda = matches!(self.peek_next(), Some(Token::FatArrow))
-                        || (matches!(self.peek_next(), Some(Token::Ident(_)))
+                        || (crate::parser::is_binding_ident_token(self.peek_next())
                             && matches!(
                                 self.peek_at(2),
                                 Some(Token::FatArrow) | Some(Token::Colon) | Some(Token::Comma)
@@ -1229,16 +1229,18 @@ impl Parser {
                             let mut params = Vec::new();
                             let mut annotated = Vec::new();
                             loop {
-                                let name = match self.advance() {
-                                    Some(Token::Ident(n)) => n,
-                                    Some(Token::Underscore) => "_".to_string(),
-                                    Some(tok) => {
-                                        return self.bail(ParseError::UnexpectedToken(
-                                            tok,
-                                            "参数名".to_string(),
-                                        ));
+                                // w88d(D3)：无类型多参 λ 形参名同样允许上下文关键字。
+                                let name = match self.advance_ident() {
+                                    Some(n) => n,
+                                    None => {
+                                        return match self.peek().cloned() {
+                                            Some(tok) => self.bail(ParseError::UnexpectedToken(
+                                                tok,
+                                                "参数名".to_string(),
+                                            )),
+                                            None => self.bail(ParseError::UnexpectedEof),
+                                        }
                                     }
-                                    None => return self.bail(ParseError::UnexpectedEof),
                                 };
                                 // 参数可带类型注解：{ a, b: Int32 => ... }
                                 let ty = if self.check(&Token::Colon) {
@@ -1719,6 +1721,14 @@ impl Parser {
                     Some(FloatSuffix::F64) => Expr::FloatSuffixed(value, FloatSuffix::F64),
                     None => Expr::Float(value),
                 });
+            }
+        }
+        // w88d(D3)：上下文关键字（修饰符）作表达式标识符——如 λ 形参名 `open`
+        // 在体内的引用（`{ open: Int64 => open + 1 }`）。规范化为标识符 token
+        // 后交回下方 Ident 分支（Var / 调用）。`open` 等仅在修饰符位置是关键字。
+        if crate::parser::is_modifier_keyword_token(self.peek()) {
+            if let Some(name) = self.advance_ident() {
+                self.pushback = Some(Token::Ident(name));
             }
         }
         match self.advance() {
@@ -2649,7 +2659,7 @@ impl Parser {
                 // 注意：当前 { 已被 advance() 消费，用 peek() 看第一个 token，peek_at(1) 看第二个；仅当第二个 token 为 : , 或 => 时才按 lambda 解析，否则按块解析
                 let second = self.peek_at(1).cloned();
                 let is_lambda =
-                    matches!(self.peek(), Some(Token::Ident(_)) | Some(Token::Underscore))
+                    crate::parser::is_binding_ident_token(self.peek())
                         && matches!(
                             &second,
                             Some(Token::Colon) | Some(Token::Comma) | Some(Token::FatArrow)
@@ -2671,16 +2681,18 @@ impl Parser {
                         let mut params = Vec::new();
                         let mut annotated = Vec::new();
                         loop {
-                            let name = match self.advance() {
-                                Some(Token::Ident(n)) => n,
-                                Some(Token::Underscore) => "_".to_string(),
-                                Some(tok) => {
-                                    return self.bail(ParseError::UnexpectedToken(
-                                        tok,
-                                        "参数名".to_string(),
-                                    ));
+                            // w88d(D3)：多参无类型 λ 形参名允许上下文关键字。
+                            let name = match self.advance_ident() {
+                                Some(n) => n,
+                                None => {
+                                    return match self.peek().cloned() {
+                                        Some(tok) => self.bail(ParseError::UnexpectedToken(
+                                            tok,
+                                            "参数名".to_string(),
+                                        )),
+                                        None => self.bail(ParseError::UnexpectedEof),
+                                    }
                                 }
-                                None => return self.bail(ParseError::UnexpectedEof),
                             };
                             // 参数可带类型注解：{ a, b: Int32 => ... }
                             let ty = if self.check(&Token::Colon) {
@@ -3172,13 +3184,16 @@ impl Parser {
         let mut annotated = Vec::new();
 
         loop {
-            let name = match self.advance() {
-                Some(Token::Ident(name)) => name,
-                Some(Token::Underscore) => "_".to_string(),
-                Some(tok) => {
-                    return self.bail(ParseError::UnexpectedToken(tok, "参数名".to_string()))
+            // w88d(D3)：λ 形参名允许上下文关键字（cjc 1.0.5 实测
+            // `{ open: Int64 => open }` 合法）。经 advance_ident 统一接受。
+            let name = match self.advance_ident() {
+                Some(name) => name,
+                None => {
+                    return match self.peek().cloned() {
+                        Some(tok) => self.bail(ParseError::UnexpectedToken(tok, "参数名".to_string())),
+                        None => self.bail(ParseError::UnexpectedEof),
+                    }
                 }
-                None => return self.bail(ParseError::UnexpectedEof),
             };
             let ty = if self.check(&Token::Colon) {
                 self.advance();

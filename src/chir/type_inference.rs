@@ -1187,11 +1187,36 @@ impl TypeInferenceContext {
             match method {
                 "isSome" | "isNone" => return Ok(Type::Bool),
                 "map" => {
-                    if let Some(Expr::Lambda { params, return_type, .. }) = _args.first() {
-                        let r = return_type
-                            .clone()
-                            .or_else(|| params.first().map(|(_, t)| t.clone()))
-                            .unwrap_or(Type::Int64);
+                    // w88d(D1)：返回类型按 λ body 推断（未注解形参注入载荷类型），
+                    // 与 lower_expr / emit_lambda_function 一致。此前缺省取首个形参
+                    // 类型，使 `{ p: P => p.name }` 误推为 Option<P>（`getOrThrow()`
+                    // 得 P，插值打印垃圾）。String/Int64 元素因返回与形参同宽未暴露。
+                    if let Some(Expr::Lambda { params, param_annotated, return_type, body, .. }) =
+                        _args.first()
+                    {
+                        let r = if let Some(rt) = return_type {
+                            rt.clone()
+                        } else {
+                            let mut sub = self.clone();
+                            for (i, (n, t)) in params.iter().enumerate() {
+                                let et = if param_annotated.get(i).copied().unwrap_or(false) {
+                                    t.clone()
+                                } else {
+                                    inner.clone()
+                                };
+                                sub.add_local(n.clone(), et);
+                            }
+                            if let Expr::Block(stmts, _) = body.as_ref() {
+                                sub.collect_locals_from_stmts(stmts);
+                            }
+                            match sub.infer_expr(body) {
+                                Ok(t) => t,
+                                Err(_) => params
+                                    .first()
+                                    .map(|(_, t)| t.clone())
+                                    .unwrap_or_else(|| inner.clone()),
+                            }
+                        };
                         return Ok(Type::Option(Box::new(r)));
                     }
                     return Ok(Type::Option(Box::new(inner)));
@@ -2460,6 +2485,77 @@ mod tests {
             args: vec![], type_args: None, named_args: vec![],
         };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Float64);
+    }
+
+    #[test]
+    fn test_w88d_option_map_infers_body_ret_annotated() {
+        // w88d(D1)：Option.map 的返回类型按 λ body 推断。`{ p: P => p.name }`
+        // （P.name: String）应收为 Option<String>，而非缺省取形参类型 Option<P>
+        //（后者使内联 `....getOrThrow()` 把 String 指针当 P/整数打印）。
+        let mut ctx = TypeInferenceContext::new();
+        let mut fields = HashMap::new();
+        fields.insert("name".into(), Type::String);
+        fields.insert("age".into(), Type::Int64);
+        ctx.class_fields.insert("P".into(), fields);
+        ctx.add_local(
+            "opt".into(),
+            Type::Option(Box::new(Type::Struct("P".into(), vec![]))),
+        );
+        let lambda = Expr::Lambda {
+            params: vec![("p".into(), Type::Struct("P".into(), vec![]))],
+            param_annotated: vec![true],
+            return_type: None,
+            body: Box::new(Expr::Field {
+                object: Box::new(Expr::Var("p".into())),
+                field: "name".into(),
+            }),
+        };
+        let expr = Expr::MethodCall {
+            object: Box::new(Expr::Var("opt".into())),
+            method: "map".into(),
+            args: vec![lambda],
+            type_args: None,
+            named_args: vec![],
+        };
+        assert_eq!(
+            ctx.infer_expr(&expr).unwrap(),
+            Type::Option(Box::new(Type::String))
+        );
+    }
+
+    #[test]
+    fn test_w88d_option_map_infers_body_ret_unannotated() {
+        // w88d(D1)：未注解 λ 形参按载荷类型注入（P），body `p.name` 推断为 String，
+        // 而非把默认 Int64 形参类型当作返回（Option<Int64>）。
+        let mut ctx = TypeInferenceContext::new();
+        let mut fields = HashMap::new();
+        fields.insert("name".into(), Type::String);
+        ctx.class_fields.insert("P".into(), fields);
+        ctx.add_local(
+            "opt".into(),
+            Type::Option(Box::new(Type::Struct("P".into(), vec![]))),
+        );
+        let lambda = Expr::Lambda {
+            // parser 未注解形参默认记为 Int64；param_annotated=false 触发注入。
+            params: vec![("p".into(), Type::Int64)],
+            param_annotated: vec![false],
+            return_type: None,
+            body: Box::new(Expr::Field {
+                object: Box::new(Expr::Var("p".into())),
+                field: "name".into(),
+            }),
+        };
+        let expr = Expr::MethodCall {
+            object: Box::new(Expr::Var("opt".into())),
+            method: "map".into(),
+            args: vec![lambda],
+            type_args: None,
+            named_args: vec![],
+        };
+        assert_eq!(
+            ctx.infer_expr(&expr).unwrap(),
+            Type::Option(Box::new(Type::String))
+        );
     }
 
     #[test]
