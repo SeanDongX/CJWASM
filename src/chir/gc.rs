@@ -209,6 +209,15 @@ pub struct GcTypeMap {
     /// `(ref null $GObject)`，故一个 array 族即可承载任意 `Array<接口>`）。
     /// 仅在原型开启时登记；排在全部既有 GC 类型之后、`$RefArr` 之前。
     pub iface_array_type_index: Option<u32>,
+    /// 阶段 12a（itable O(1) 派发结构基座）：接口方法全局槽映射。
+    /// key = `"<iface>.<method>$<arity>"`，value = 全局槽索引。槽位按
+    /// `(接口名, 方法名, arity)` 字典序确定性分配，使同接口的全部实现类共享
+    /// 同一槽布局（后续 funcref 方法表 / `call_indirect` 派发按此槽读写）。
+    /// 本阶段仅登记结构基座，不改派发行为（虚调用仍走 G7 ref.test 链兜底）；
+    /// 默认路径（gc=false）恒为空表。
+    pub iface_method_slots: HashMap<String, u32>,
+    /// 阶段 12a：全局接口方法槽总数（= `iface_method_slots` 的不同槽位数）。
+    pub iface_slot_count: u32,
     /// 全部 GC 子类型数量（struct + array + string + any box），用于类型段 rec group 计数。
     pub gc_type_count: u32,
 }
@@ -1411,6 +1420,40 @@ pub fn type_mangle_suffix(ty: &Type) -> String {
     }
 }
 
+/// 阶段 12a（itable O(1) 派发结构基座）：从程序接口声明派生**确定性的**
+/// 接口方法全局槽映射。键 = `"<iface>.<method>$<arity>"`，值 = 全局槽索引。
+///
+/// 排序口径：按 `(接口名, 方法名, arity)` 字典序聚合后顺序编号，使：
+/// - 同一接口的全部实现类共享同一槽布局（后续 funcref 方法表按槽排列）；
+/// - 同一程序多次编译得到完全相同的槽位（确定性，供增量/缓存与 bench 复现）；
+/// - 不同接口的同名方法获得不同槽（方法签名可能不同）。
+///
+/// 仅登记接口**直接声明**的方法（含 prop 脱糖访问器、含默认方法体）；父接口
+/// 继承链的方法由调用方按需沿 `parents` 解析，此处不展开（避免与实现侧
+/// `resolve_class_method` 的继承搜索口径分叉）。
+pub fn derive_iface_method_slots(program: &Program) -> HashMap<String, u32> {
+    let mut keys: Vec<(String, String, usize)> = Vec::new();
+    for iface in &program.interfaces {
+        for m in &iface.methods {
+            keys.push((iface.name.clone(), m.name.clone(), m.params.len()));
+        }
+    }
+    assign_iface_slots(&keys)
+}
+
+/// 阶段 12a：把 `(接口名, 方法名, arity)` 键集确定性分配为全局槽索引（纯函数，
+/// 便于单元测试）。按字典序排序 + 去重后顺序编号，返回 `key → slot` 映射。
+pub(crate) fn assign_iface_slots(keys: &[(String, String, usize)]) -> HashMap<String, u32> {
+    let mut keys: Vec<&(String, String, usize)> = keys.iter().collect();
+    keys.sort();
+    keys.dedup();
+    let mut out = HashMap::with_capacity(keys.len());
+    for (idx, (iface, method, arity)) in keys.into_iter().enumerate() {
+        out.insert(format!("{}.{}${}", iface, method, arity), idx as u32);
+    }
+    out
+}
+
 impl GcTypeMap {
     /// 按 `--gc` 开关与类定义构建映射。未开启 `--gc` 时返回空表。
     pub fn build(program: &Program) -> Self {
@@ -1615,7 +1658,25 @@ impl GcTypeMap {
                 map.exclude(&all_impl);
             }
         }
+        // 阶段 12a（结构基座）：登记接口方法全局槽映射（确定性、排序稳定）。
+        // 仅当 GC 启用时才有意义；默认路径恒为空（enabled=false 已提前返回）。
+        map.iface_method_slots = derive_iface_method_slots(program);
+        map.iface_slot_count = map
+            .iface_method_slots
+            .values()
+            .copied()
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
         map
+    }
+
+    /// 阶段 12a：查询 `(接口名, 方法名, 参数个数)` 对应的全局 itable 槽。
+    /// 返回 None 表示该接口方法未登记（默认路径下恒为 None）。
+    pub fn iface_method_slot(&self, iface: &str, method: &str, arity: usize) -> Option<u32> {
+        self.iface_method_slots
+            .get(&format!("{}.{}${}", iface, method, arity))
+            .copied()
     }
 
     /// 任务包 #4：显式指定 GC 子集开关构建映射（测试/工具用，绕过安全网判断）。
@@ -1700,6 +1761,8 @@ impl GcTypeMap {
             iface_names: iface_names.clone(),
             proto_iface,
             iface_array_type_index: None,
+            iface_method_slots: HashMap::new(),
+            iface_slot_count: 0,
             gc_type_count: 0,
         };
         if !enabled {
@@ -3039,6 +3102,27 @@ mod tests {
             is_const: false,
             visibility: Visibility::Private,
         }
+    }
+
+    /// 阶段 12a：接口方法槽映射确定性——排序稳定、同名不同 arity 分槽、去重。
+    #[test]
+    fn iface_slots_are_deterministic() {
+        let keys = vec![
+            ("Shape".to_string(), "area".to_string(), 0usize),
+            ("Shape".to_string(), "scale".to_string(), 1usize),
+            ("Named".to_string(), "area".to_string(), 0usize), // 不同接口同名 → 不同槽
+            ("Shape".to_string(), "area".to_string(), 0usize), // 重复项去重
+        ];
+        let a = assign_iface_slots(&keys);
+        // 字典序：(Named,area,0) < (Shape,area,0) < (Shape,scale,1)
+        assert_eq!(a.get("Named.area$0"), Some(&0));
+        assert_eq!(a.get("Shape.area$0"), Some(&1));
+        assert_eq!(a.get("Shape.scale$1"), Some(&2));
+        assert_eq!(a.len(), 3);
+        // 任意输入顺序得到完全相同映射（确定性）。
+        let mut rev = keys.clone();
+        rev.reverse();
+        assert_eq!(assign_iface_slots(&rev), a);
     }
 
     fn leaf(name: &str, fields: Vec<FieldDef>) -> ClassDef {
