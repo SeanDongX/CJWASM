@@ -224,7 +224,11 @@ fn mark_unsafe_ty(ty: &Type, out: &mut HashSet<String>) {
         Type::Struct(name, args) if !args.is_empty() => {
             // `Option<T>` 自 G3 起是可空 ref（T 为类时合法）；`Array<T>` 自 G4 起
             // 是 wasm array。二者不再把实参类标记为 unsafe。
-            let exempt = name == "Option" || (GC4_ARRAYS && name == "Array");
+            // 任务包 #4（2.1b）：`ArrayList<T_ref>` 的元素由 `$GArrayList$T` 承载，
+            // 同样不再把实参类标记为 unsafe（元素为标量/其它容器时维持原判断）。
+            let exempt = name == "Option"
+                || (GC4_ARRAYS && name == "Array")
+                || (name == "ArrayList" && args.len() == 1 && arraylist_elem_gc_shaped(&args[0]));
             if !exempt {
                 // 泛型实参中的类同样视为容器内引用
                 for a in args {
@@ -292,6 +296,37 @@ fn arraylist_elem_of(ty: &Type) -> Option<&Type> {
 /// `T = Any`（无实参的 `Struct("Any")`）。
 fn is_any_ty(ty: &Type) -> bool {
     matches!(ty, Type::Struct(n, a) if n == "Any" && a.is_empty())
+}
+
+/// 任务包 #4（2.1b）：`ArrayList` 元素是否属于 2.1b lowering 已支持的 GC ref
+/// 形态——String、类引用（含泛型实例）、Any、`Option<类|Any>`、`Array<类>`。
+///
+/// 仅这类元素的安全网（String / 类回退）豁免：ArrayList<标量> 或元素为其他
+/// 线性容器（`Array<String>` 等）时维持原保守判断，避免把无法用
+/// `$GArrayList$T` 承载的载荷留在 GC 表示。
+fn arraylist_elem_gc_shaped(elem: &Type) -> bool {
+    fn is_builtin_container(n: &str) -> bool {
+        matches!(
+            n,
+            "Option" | "Array" | "ArrayList" | "HashMap" | "HashSet" | "ArrayStack"
+                | "LinkedList" | "Range" | "Iterator" | "Enumerator" | "StringBuilder"
+                | "Ordering"
+        )
+    }
+    match elem {
+        Type::String => true,
+        // Any：GC 盒 ref。
+        Type::Struct(n, a) if n == "Any" && a.is_empty() => true,
+        // Option<类|Any>：可空 typed ref。
+        Type::Struct(n, a) if n == "Option" && a.len() == 1 => arraylist_elem_gc_shaped(&a[0]),
+        // 类引用（含泛型实例 `Foo$T`）；其余内建容器元素不在 2.1b 范围。
+        Type::Struct(n, _) => !is_builtin_container(n),
+        // Array<类>：G4 GC array ref。
+        Type::Array(t) if GC4_ARRAYS => {
+            matches!(t.as_ref(), Type::Struct(n, _) if !is_builtin_container(n) && n != "Any")
+        }
+        _ => false,
+    }
 }
 
 /// 任务包 #4：递归收集 `ArrayList<T>` 出现的元素类型（按 mangle 名去重）。
@@ -763,6 +798,14 @@ pub fn type_contains_string(ty: &Type) -> bool {
 /// （`Array<String>`/`Result<_,String>`/`Option<String>`/tuple/函数签名……）——
 /// 其线性布局存 i32，无法承载 GC String ref。裸 `String` 本身可由 ref 表示。
 fn is_linear_container_of_string(ty: &Type) -> bool {
+    // 任务包 #4（2.1b）：`ArrayList<T_ref>` 的元素存于 GC array（`$GArrayList$T`），
+    // 不再属于「线性容器承载 String」——否则整程序 String 被回退线性、数组列表
+    // 类型无从登记。仅豁免 GC ref 形态元素（标量/其它容器仍按线性判断）。
+    if let Type::Struct(n, args) = ty {
+        if n == "ArrayList" && args.len() == 1 && arraylist_elem_gc_shaped(&args[0]) {
+            return false;
+        }
+    }
     !matches!(ty, Type::String)
         && type_contains_string(ty)
         && matches!(
@@ -777,6 +820,18 @@ fn is_linear_container_of_string(ty: &Type) -> bool {
                 | Type::Tuple(_)
                 | Type::Function { .. }
         )
+}
+
+/// 任务包 #4（2.1b）：类/struct 字段位置是否必须整程序回退 String。
+/// `ArrayList<T_ref>` 字段是 GC struct 的可空 ref 字段（`gc_field_ty`），
+/// 不再把 String 拉回线性；其余仍按 [`type_contains_string`] 判断。
+fn type_forces_string_fallback(ty: &Type) -> bool {
+    if let Type::Struct(n, args) = ty {
+        if n == "ArrayList" && args.len() == 1 && arraylist_elem_gc_shaped(&args[0]) {
+            return false;
+        }
+    }
+    type_contains_string(ty)
 }
 
 /// 扫描一组语句中「局部变量/参数被赋予线性容器承载 String 的类型」。
@@ -887,8 +942,9 @@ pub fn string_must_fallback(program: &Program) -> bool {
         }
     }
     // 类/结构体字段：类含 String 字段即回退为线性布局，故裸 String 也算不安全。
+    // 任务包 #4（2.1b）：`ArrayList<T_ref>` 字段是 GC struct 的可空 ref 字段，豁免。
     for c in &program.classes {
-        if c.fields.iter().any(|f| type_contains_string(&f.ty)) {
+        if c.fields.iter().any(|f| type_forces_string_fallback(&f.ty)) {
             return true;
         }
         for init in &c.inits {
@@ -917,7 +973,7 @@ pub fn string_must_fallback(program: &Program) -> bool {
         }
     }
     for sd in &program.structs {
-        if sd.fields.iter().any(|f| type_contains_string(&f.ty)) {
+        if sd.fields.iter().any(|f| type_forces_string_fallback(&f.ty)) {
             return true;
         }
         for init in &sd.inits {
@@ -1502,6 +1558,16 @@ impl GcTypeMap {
             .map(|l| l.type_index)
     }
 
+    /// 任务包 #4（2.1b）：`Struct("ArrayList",[T])` 且 `T` 为已登记 ref 时，返回
+    /// 其布局（类型索引 / 元素类型 / 数据数组族）；否则 None。
+    pub fn gc_arraylist_layout(&self, ty: &Type) -> Option<&GcArrayListLayout> {
+        if !self.enabled {
+            return None;
+        }
+        let elem = arraylist_elem_of(ty)?;
+        self.arraylists.get(&type_mangle_suffix(elem))
+    }
+
     /// 任务包 #4：共享 `$RefArr` 类型索引（未登记非 Any 元素族时为 None）。
     pub fn gc_arraylist_ref_array_index(&self) -> Option<u32> {
         self.ref_array_type_index
@@ -1732,6 +1798,18 @@ impl GcTypeMap {
                 }),
                 None => ty.to_wasm(),
             },
+            // 任务包 #4（2.1b）：`ArrayList<T_ref>` 值 = `(ref $GArrayList$T)`
+            // （局部声明在 codegen 降级为可空、读取处补 ref.as_non_null，与类 ref
+            // 一致）。元素非 GC ref（标量等）时沿用线性表示。
+            Type::Struct(name, args) if name == "ArrayList" && args.len() == 1 => {
+                match self.gc_arraylist_type_index(ty) {
+                    Some(idx) => ValType::Ref(RefType {
+                        nullable: false,
+                        heap_type: HeapType::Concrete(idx),
+                    }),
+                    None => ty.to_wasm(),
+                }
+            }
             Type::Option(_) => match self.option_heap_index(ty) {
                 Some(idx) => ValType::Ref(RefType {
                     nullable: true,
