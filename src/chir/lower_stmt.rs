@@ -1518,7 +1518,14 @@ impl<'a> LoweringContext<'a> {
                 }
                 let obj_expr = crate::ast::Expr::Var(object.clone());
                 let obj_chir = self.lower_expr(&obj_expr)?;
-                let obj_ty = self.type_ctx.infer_expr(&obj_expr)?;
+                // w81b（R4）：接收者类型优先取 lowering 端登记的静态类型。此前只用
+                // type_ctx.infer_expr（对泛型方法体内形参/模式绑定常退化为 Int32），
+                // 使 get_field_offset 落入按类名全局回退——同一字段名在模板类与其
+                // 单态化实例中偏移不同，回退结果随 HashMap 迭代序变化，导致同源两次
+                // 编译产物不同（m_lru3 的 Node.prev/next 12/16 与 16/20）。
+                let obj_ty = self.local_ast_types.get(object.as_str()).cloned()
+                    .or_else(|| self.type_ctx.infer_expr(&obj_expr).ok())
+                    .unwrap_or(crate::ast::Type::Int32);
                 let offset = self.get_field_offset(&obj_ty, field)?;
 
                 Ok(CHIRLValue::Field {
@@ -1685,10 +1692,24 @@ impl<'a> LoweringContext<'a> {
             let chir_stmt = self.lower_stmt(stmt)?;
             // w59b：处于 try-finally 延迟返回上下文时，块内语句（含嵌套块的后续
             // 语句）以 `if(!__ret_flag)` 守卫，使 return 之后不再执行剩余语句。
-            if let Some(rf) = self.finally_ret.last().map(|c| c.flag) {
+            // w81b（R10）：**普通**块语句额外以 `!__exc_flag` 守卫，实现抛出后的
+            // 函数级展开。此前守卫仅用于 try-finally 延迟返回上下文，非 try 函数
+            // 内被调函数（含接口虚调用）抛出后，本函数仍继续执行循环后继语句与
+            // 循环之后的赋值（m_throwiface `after=100 tail=3`，cjc 为 0/0）。
+            // catch/finally 体降低前已由 try lowering 清零异常标志，守卫恒真。
+            //
+            // 不包裹 return/break/continue：把值返回语句包进条件后，若条件为假函数
+            // 落到块尾而无返回值，产生非法 wasm（w69a_closures：“return expected
+            // [i64] but got []”）。异常挂起时这些控制流仍直接生效；调用方守卫依据
+            // __exc_flag 继续向外传播，语义不受影响。finally 延迟返回上下文保持
+            // 原有包裹（return 已被降为置标志）。
+            let fin_flag = self.finally_ret.last().map(|c| c.flag);
+            let is_ctrl = matches!(stmt, Stmt::Return(_) | Stmt::Break | Stmt::Continue);
+            if fin_flag.is_some() || !is_ctrl {
+                let guard = self.guard_cond_expr(fin_flag);
                 chir_stmts.push(crate::chir::CHIRStmt::Expr(crate::chir::CHIRExpr::new(
                     crate::chir::CHIRExprKind::If {
-                        cond: Box::new(self.guard_cond_expr(Some(rf))),
+                        cond: Box::new(guard),
                         then_block: crate::chir::CHIRBlock {
                             stmts: vec![chir_stmt],
                             result: None,

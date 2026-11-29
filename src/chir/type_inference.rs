@@ -169,6 +169,8 @@ impl TypeInferenceContext {
     fn fold_const_int(e: &Expr, consts: &HashMap<String, i64>) -> Option<i64> {
         match e {
             Expr::Integer(n) => Some(*n),
+            // w81a(D9)：超出 i64 范围的十进制字面量已按回绕位模式存放为 u64。
+            Expr::IntegerOverflow(v, _) => Some(*v as i64),
             Expr::Var(name) => consts.get(name.as_str()).copied(),
             Expr::Unary { op, expr } => {
                 let v = Self::fold_const_int(expr, consts)?;
@@ -460,6 +462,11 @@ impl TypeInferenceContext {
             // 字面量
             Expr::Integer(_) => Ok(Type::Int64),
             Expr::IntegerSuffixed(_, _) => Ok(Type::Int64),
+            // w81a(D9)：超 i64 范围、以回绕位模式存放的十进制字面量
+            //（如 `9223372036854775808` / `-9223372036854775808` 的量值）。
+            // 此前未处理落到 `_` 兜底推断为 Int32，导致 lowering 时按 i32 常量
+            // 截断（i64::MIN as i32 == 0），使 `-9223372036854775808` 得 0。
+            Expr::IntegerOverflow(_, _) => Ok(Type::Int64),
             Expr::Float(_) => Ok(Type::Float64),
             Expr::Float32(_) => Ok(Type::Float32),
             // w65c：带 `f32`/`f64`/`f16` 后缀的浮点字面量此前未处理，落到
@@ -1076,6 +1083,20 @@ impl TypeInferenceContext {
                 _ => {}
             }
         }
+        // w81a(D8)：std.overflow 的 checked 运算（checkedAdd/Sub/Mul/Div/Mod/Pow）
+        // 返回 Option<T>（T 为接收者整型），使链式 `.isSome()/isNone()/getOrThrow()`
+        // 能派发到 Option 内建方法。
+        if matches!(
+            obj_ty,
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntNative
+                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::UIntNative
+        ) && matches!(
+            method,
+            "checkedAdd" | "checkedSub" | "checkedMul" | "checkedDiv" | "checkedMod"
+                | "checkedPow"
+        ) {
+            return Ok(Type::Option(Box::new(obj_ty.clone())));
+        }
         // w54b: 数值/Bool 接收者的 toString 返回 String（含 for-in 的 UInt8 字节变量）
         if matches!(
             obj_ty,
@@ -1644,6 +1665,14 @@ impl TypeInferenceContext {
                 _ => None,
             };
         }
+        // w81a(D4)：Float64.Inf / Float32.Inf 常量（±∞）。
+        if field == "Inf" {
+            return match type_name {
+                "Float64" => Some(Type::Float64),
+                "Float32" => Some(Type::Float32),
+                _ => None,
+            };
+        }
         if field != "Max" && field != "Min" {
             return None;
         }
@@ -1989,6 +2018,31 @@ mod tests {
         assert_eq!(ctx.infer_expr(&Expr::Integer(42)).unwrap(), Type::Int64);
         assert_eq!(ctx.infer_expr(&Expr::Bool(true)).unwrap(), Type::Bool);
         assert_eq!(ctx.infer_expr(&Expr::String("hello".into())).unwrap(), Type::String);
+    }
+
+    #[test]
+    fn test_w81a_infer_integer_overflow_literal() {
+        // w81a(D9)：超 i64 范围的十进制字面量（以回绕位模式存放）推断为 Int64，
+        // 而非兜底 Int32（后者使 lowering 按 i32 截断成 0）。
+        let ctx = TypeInferenceContext::new();
+        assert_eq!(
+            ctx.infer_expr(&Expr::IntegerOverflow((i64::MAX as u64) + 1, None)).unwrap(),
+            Type::Int64
+        );
+    }
+
+    #[test]
+    fn test_w81a_infer_checked_method_returns_option() {
+        // w81a(D8)：std.overflow 的 checkedX 返回 Option<接收者类型>。
+        let ctx = TypeInferenceContext::new();
+        let expr = Expr::MethodCall {
+            object: Box::new(Expr::Integer(5)),
+            method: "checkedAdd".to_string(),
+            args: vec![Expr::Integer(7)],
+            named_args: vec![],
+            type_args: None,
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Option(Box::new(Type::Int64)));
     }
 
     #[test]

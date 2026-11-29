@@ -131,6 +131,14 @@ fn test_w72b_enumerate_lowering_builds_tuple_elements() {
                 }
             }
             CHIRExprKind::Block(b) => scan_block(b, found),
+            // w81b（R10）：语句被包在 `if(!__exc_flag)` 守卫内，需穿透。
+            CHIRExprKind::If { cond, then_block, else_block } => {
+                scan_expr(cond, found);
+                scan_block(then_block, found);
+                if let Some(eb) = else_block {
+                    scan_block(eb, found);
+                }
+            }
             CHIRExprKind::Call { args, .. } | CHIRExprKind::CallIndirect { args, .. } => {
                 for a in args {
                     scan_expr(a, found);

@@ -3216,6 +3216,28 @@ mod tests {
         }
     }
 
+    /// w81b（R10）：函数体/嵌套块语句现以 `if(!__exc_flag)` 守卫包裹（抛出后
+    /// 函数级展开）。结构断言需取出被包裹的内层语句；非守卫语句原样返回。
+    fn contains_exc_flag(e: &crate::chir::CHIRExpr) -> bool {
+        use crate::chir::CHIRExprKind as K;
+        match &e.kind {
+            K::Global(n) => n == "__exc_flag",
+            K::Unary { expr, .. } => contains_exc_flag(expr),
+            K::Binary { left, right, .. } => contains_exc_flag(left) || contains_exc_flag(right),
+            _ => false,
+        }
+    }
+
+    fn unwrap_exc_guard(s: &crate::chir::CHIRStmt) -> &crate::chir::CHIRStmt {
+        if let crate::chir::CHIRStmt::Expr(e) = s {
+            if let crate::chir::CHIRExprKind::If { cond, then_block, .. } = &e.kind {
+                if contains_exc_flag(cond) && then_block.stmts.len() == 1 {
+                    return &then_block.stmts[0];
+                }
+            }
+        }
+        s
+    }
     fn make_param(name: &str) -> Param {
         Param {
             name: name.to_string(),
@@ -3550,7 +3572,7 @@ mod tests {
                     _ => false,
                 }
             }
-            block.stmts.iter().any(|s| match s {
+            block.stmts.iter().any(|s| match unwrap_exc_guard(s) {
                 crate::chir::CHIRStmt::Return(Some(e)) => scan_expr(e, name),
                 crate::chir::CHIRStmt::Expr(e) => scan_expr(e, name),
                 crate::chir::CHIRStmt::Let { value, .. } => scan_expr(value, name),
@@ -3623,7 +3645,7 @@ mod tests {
             .find(|f| f.name == "__K_init")
             .expect("应生成 __K_init");
         let first_is_field_init = init_fn.body.stmts.first().map_or(false, |s| {
-            matches!(s, crate::chir::CHIRStmt::Assign { value, .. }
+            matches!(unwrap_exc_guard(s), crate::chir::CHIRStmt::Assign { value, .. }
                 if matches!(value.kind, crate::chir::CHIRExprKind::Integer(7)))
         });
         assert!(first_is_field_init, "字段初始化器应前置到 init 体首: {:?}", init_fn.body.stmts.first());
@@ -3829,11 +3851,11 @@ mod tests {
         assert_eq!(lf.params.first().map(|p| p.name.as_str()), Some("__env"));
         assert_eq!(lf.params.first().map(|p| p.wasm_ty), Some(wasm_encoder::ValType::I32));
         // 捕获序言：函数体以从 __env 载入捕获的 Let 开头。
-        assert!(matches!(lf.body.stmts.first(), Some(crate::chir::CHIRStmt::Let { .. })));
+        assert!(matches!(lf.body.stmts.first().map(|s| unwrap_exc_guard(s)), Some(crate::chir::CHIRStmt::Let { .. })));
         // 外层 outer 中应有闭包构造（Let 绑定值是一个 Block）。
         let outer = p.functions.iter().find(|f| f.name == "outer").expect("outer 存在");
         let has_closure_let = outer.body.stmts.iter().any(|s| matches!(
-            s,
+            unwrap_exc_guard(s),
             crate::chir::CHIRStmt::Let { value, .. }
                 if matches!(value.kind, crate::chir::CHIRExprKind::Block(_))
         ));
@@ -3865,7 +3887,7 @@ mod tests {
             .find(|f| f.name == "__E_init")
             .expect("无 init 的类应合成 __E_init");
         assert_eq!(init.body.stmts.len(), 2, "两字段各一条初始化赋值");
-        match &init.body.stmts[0] {
+        match unwrap_exc_guard(&init.body.stmts[0]) {
             crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Field { .. }, value } => {
                 assert!(matches!(value.kind, crate::chir::CHIRExprKind::Integer(42)));
             }
@@ -3890,7 +3912,7 @@ mod tests {
         assert_eq!(init.body.stmts.len(), 4);
         let mut seen = Vec::new();
         for s in &init.body.stmts {
-            match s {
+            match unwrap_exc_guard(s) {
                 crate::chir::CHIRStmt::Assign {
                     target: crate::chir::CHIRLValue::Global(n), value,
                 } => {
@@ -3918,7 +3940,7 @@ mod tests {
             .expect("static 字段初始化函数应存在");
         // w79a（D4）：初始化器为可能抛出的调用，赋值被包进「无挂起异常才写回」的
         // 守卫块（Block[Let tmp=call, If(__exc_flag==0){ Assign }]）。取出内层赋值。
-        let first = &f.body.stmts[0];
+        let first = unwrap_exc_guard(&f.body.stmts[0]);
         let assign = match first {
             crate::chir::CHIRStmt::Expr(e) => match &e.kind {
                 crate::chir::CHIRExprKind::Block(b) => {
@@ -4039,5 +4061,55 @@ mod tests {
         let dbg_b = format!("{:?}", fb);
         assert!(dbg_b.contains("offset: 0"), "B.x 偏移应为 0（无 RTTI 头）: {dbg_b}");
         assert!(dbg_b.contains("offset: 8"), "B.y 偏移应为 8（无 RTTI 头）: {dbg_b}");
+    }
+
+    /// w81b（R4）：确定性回归 —— 泛型递归类 + HashMap 字段的 lowering 结果不得随
+    /// HashMap 迭代序变化。同一源码在本进程内多次 lower，规范化 Debug（排序
+    /// local_wasm_types）必须逐次一致。此前 get_field_offset 的按名回退会随哈希种子
+    /// 在模板类与其单态化实例的字段偏移间漂移（m_lru3 的 prev/next 12/16↔16/20）。
+    #[test]
+    fn test_w81b_lower_deterministic_generic_recursive() {
+        fn canon(p: &crate::chir::CHIRProgram) -> String {
+            let mut s = String::new();
+            for f in &p.functions {
+                s.push_str(&f.name);
+                s.push('\n');
+                s.push_str(&format!("{:?}", f.body));
+                let mut lw: Vec<(u32, String)> = f
+                    .local_wasm_types
+                    .iter()
+                    .map(|(k, v)| (*k, format!("{:?}", v)))
+                    .collect();
+                lw.sort();
+                s.push_str(&format!("{:?}", lw));
+            }
+            for c in &p.classes {
+                s.push_str(&format!("{:?}", c));
+            }
+            for st in &p.structs {
+                s.push_str(&format!("{:?}", st));
+            }
+            for e in &p.enums {
+                s.push_str(&format!("{:?}", e));
+            }
+            for g in &p.globals {
+                s.push_str(&format!("{:?}", g));
+            }
+            s
+        }
+        let src = "import std.collection.*\n\
+class Node<K, V> {\n let key: K\n var value: V\n \
+var prev: Option<Node<K, V>> = None\n var next: Option<Node<K, V>> = None\n \
+init(k: K, v: V) { key = k\n value = v } }\n\
+class Cache<K, V> where K <: Hashable & Equatable<K> {\n \
+let map: HashMap<K, Node<K, V>>\n var head: Option<Node<K, V>> = None\n \
+init() { map = HashMap<K, Node<K, V>>() }\n \
+func touch(n: Node<K, V>): Unit { head = Some(n) }\n}\n\
+main() {\n let c = Cache<String, Int64>()\n let n = Node<String, Int64>(\"a\", 1)\n c.touch(n)\n println(n.value)\n}";
+        let base = canon(&parse_and_lower(src));
+        for _ in 0..6 {
+            let again = canon(&parse_and_lower(src));
+            assert_eq!(base, again, "同一源码多次 lower 结果不一致（确定性回归）");
+        }
     }
 }
