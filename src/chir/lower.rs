@@ -1755,6 +1755,12 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "atan2",
         // w86a（项 2）：checked 模式 ArrayList 越界检查读/写（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__arraylist_get_chk", "__arraylist_set_chk",
+        // w94a：Option<值类型载荷> 作 HashMap/HashSet 键的哈希/相等（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__option_hash_i32", "__option_eq_i32",
+        "__option_hash_f32", "__option_eq_f32",
+        "__option_hash_f64", "__option_eq_f64",
+        // w94a：HashSet 用户元素插入序快照（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__hashset_iter_array",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -4426,17 +4432,56 @@ fn type_uses_exception(t: &Type) -> bool {
 /// struct 键路径。未被用作 Option 键时这些函数为死代码，不影响语义。
 fn synthesize_option_user_wrappers(program: &Program) -> Vec<Function> {
     use crate::ast::{BinOp, Expr, Stmt};
-    let mut out = Vec::new();
+    // w94a：候选类型 = 实现 `hashCode` + `op_eq` 的非泛型 class/struct/enum。
+    // class 的方法保存在 ClassDef.methods；struct/enum 方法以 "{Type}.{m}" 形式
+    // 展开到 program.functions（见 parser/decl.rs 的结构体/枚举成员解析）。
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for c in &program.classes {
         if !c.type_params.is_empty() {
             continue;
         }
         let has_hash = c.methods.iter().any(|m| m.func.name == format!("{}.hashCode", c.name));
         let has_eq = c.methods.iter().any(|m| m.func.name == format!("{}.op_eq", c.name));
-        if !(has_hash && has_eq) {
-            continue;
+        if has_hash && has_eq && seen.insert(c.name.clone()) {
+            candidates.push(c.name.clone());
         }
-        let cls_ty = Type::Struct(c.name.clone(), vec![]);
+    }
+    let mut fn_has_hash: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut fn_has_eq: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for f in &program.functions {
+        if let Some(t) = f.name.strip_suffix(".hashCode") {
+            fn_has_hash.insert(t.to_string());
+        }
+        if let Some(t) = f.name.strip_suffix(".op_eq") {
+            fn_has_eq.insert(t.to_string());
+        }
+    }
+    let nongeneric_struct_or_enum = |name: &str| {
+        program
+            .structs
+            .iter()
+            .any(|s| s.name == name && s.type_params.is_empty())
+            || program
+                .enums
+                .iter()
+                .any(|e| e.name == name && e.type_params.is_empty())
+    };
+    let mut derived: Vec<String> = fn_has_hash
+        .iter()
+        .filter(|t| fn_has_eq.contains(*t) && nongeneric_struct_or_enum(t))
+        .cloned()
+        .collect();
+    // 稳定顺序（HashMap 迭代序不确定；按名字排序保证输出确定）。
+    derived.sort();
+    for t in derived {
+        if seen.insert(t.clone()) {
+            candidates.push(t);
+        }
+    }
+    let mut out = Vec::new();
+    for name in candidates {
+        let cls_ty = Type::Struct(name.clone(), vec![]);
         let opt_ty = Type::Option(Box::new(cls_ty));
         let var = |n: &str| Expr::Var(n.to_string());
         let method = |obj: Expr, m: &str| Expr::MethodCall {
@@ -4473,7 +4518,7 @@ fn synthesize_option_user_wrappers(program: &Program) -> Vec<Function> {
             is_c_func: false,
             is_const: false,
             visibility: crate::ast::Visibility::Public,
-            name: format!("__option_hash_user_{}", c.name),
+            name: format!("__option_hash_user_{}", name),
             type_params: vec![],
             constraints: vec![],
             params: vec![param("a")],
@@ -4499,7 +4544,7 @@ fn synthesize_option_user_wrappers(program: &Program) -> Vec<Function> {
             is_c_func: false,
             is_const: false,
             visibility: crate::ast::Visibility::Public,
-            name: format!("__option_eq_user_{}", c.name),
+            name: format!("__option_eq_user_{}", name),
             type_params: vec![],
             constraints: vec![],
             params: vec![param("a"), param("b")],

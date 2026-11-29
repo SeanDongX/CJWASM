@@ -738,10 +738,34 @@ fn compatible(a: &Ty, b: &Ty) -> bool {
                 && pa.iter().zip(pb.iter()).all(|(x, y)| compatible(x, y))
                 && compatible(ra, rb)
         }
-        // 数组：元素类型兼容即兼容（2.2.1(2)）。
-        (Ty::Array(x), Ty::Array(y)) => compatible(x, y),
+        // 数组：仓颉数组是不变型（invariant）——`Array<B>` 不能赋给 `Array<A>`
+        // 即使 `B <: A`（w94b NS7，cjc 报 mismatched types）。元素类型须"同类型"，
+        // 仅保留字面量适配与 Unknown（泛型/不可判定）放行。
+        (Ty::Array(x), Ty::Array(y)) => array_elem_invariant_compatible(x, y),
         (Ty::Array(_), Ty::Agg("array")) | (Ty::Agg("array"), Ty::Array(_)) => true,
         _ => a == b,
+    }
+}
+
+/// w94b（NS7）：数组元素的"同类型"判定（数组不变性）。
+///
+/// 与 [`compatible`] 的区别：用户类型之间不再一律放行，只有同名才视为相同；
+/// 元组/数组/Option 递归应用同一规则。整/浮点字面量与 `Unknown`（泛型类型参数
+/// 或无法静态判定的值）仍按兼容处理，避免误伤字面量数组与泛型代码。
+fn array_elem_invariant_compatible(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (Ty::Unknown, _) | (_, Ty::Unknown) => true,
+        (Ty::User(x), Ty::User(y)) => x == y,
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| array_elem_invariant_compatible(x, y))
+        }
+        (Ty::Array(x), Ty::Array(y)) => array_elem_invariant_compatible(x, y),
+        (Ty::Option(x), Ty::Option(y)) => array_elem_invariant_compatible(x, y),
+        _ => compatible(a, b),
     }
 }
 
@@ -6805,7 +6829,14 @@ impl<'a> Checker<'a> {
                 }
                 if !deferred {
                     if let Some(ann) = ann_ty.as_ref() {
-                        self.check_assignable(ann, &value_ty, "变量初始化");
+                        // w94b（NS7）：数组字面量按声明元素类型逐元素适配（允许元素
+                        // 子类型，如 `Array<Base> = [Derived()]`），不属于数组不变性
+                        // 禁止的「Array<B> 变量赋给 Array<A>」。
+                        if !(matches!(ty.as_ref(), Some(Type::Array(_)))
+                            && matches!(value, Expr::Array(_)))
+                        {
+                            self.check_assignable(ann, &value_ty, "变量初始化");
+                        }
                         self.check_array_literal_elems(ann, value);
                         self.check_literal_range(ann, value);
                         self.check_literal_annotation(ann, value);
@@ -6892,7 +6923,14 @@ impl<'a> Checker<'a> {
                 }
                 if !deferred {
                     if let Some(ann) = ann_ty.as_ref() {
-                        self.check_assignable(ann, &value_ty, "变量初始化");
+                        // w94b（NS7）：数组字面量按声明元素类型逐元素适配（允许元素
+                        // 子类型，如 `Array<Base> = [Derived()]`），不属于数组不变性
+                        // 禁止的「Array<B> 变量赋给 Array<A>」。
+                        if !(matches!(ty.as_ref(), Some(Type::Array(_)))
+                            && matches!(value, Expr::Array(_)))
+                        {
+                            self.check_assignable(ann, &value_ty, "变量初始化");
+                        }
                         self.check_array_literal_elems(ann, value);
                         self.check_literal_range(ann, value);
                         self.check_literal_annotation(ann, value);
@@ -6951,6 +6989,20 @@ impl<'a> Checker<'a> {
                 };
                 let straight = self.cond_depth == 0 && self.loop_depth == 0;
                 let value_ty = self.check_expr(value);
+                // w94b（NS7）：数组字面量按目标声明的元素类型逐元素适配（允许元素
+                // 子类型）；跳过聚合不变性检查，避免把 `a = [Derived()]`（a: Array<Base>）
+                // 误判为数组协变赋值。
+                let value_ty = match target {
+                    AssignTarget::Var(n)
+                        if matches!(value, Expr::Array(_))
+                            && self
+                                .lookup(n)
+                                .map_or(false, |v| matches!(v.ty, Ty::Array(_))) =>
+                    {
+                        Ty::Unknown
+                    }
+                    _ => value_ty,
+                };
                 // 局部常量传播：`x op= const` 被解析器脱糖为 `x = x op const`。
                 // 若 x 已有已知编译期常量，则在覆盖（清空）之前折叠出新常量，供后续
                 // 判定复用。官方 cjc 即以此检出 `var step=5; step-=5; …:step` 的
@@ -10510,15 +10562,21 @@ impl<'a> Checker<'a> {
         let Ty::Array(t) = ann else {
             return;
         };
-        if !t.is_prim() {
-            return;
-        }
         let Expr::Array(elems) = value else {
             return;
         };
+        // 元素声明类型为未知（泛型实参/外部类型）时无从判定，保守放行。
+        if matches!(**t, Ty::Unknown) {
+            return;
+        }
         for e in elems {
-            let vt = static_expr_ty(e);
-            if vt.is_definite() && vt.is_prim() && !compatible(t, &vt) {
+            let vt = self.check_expr_ty_peek(e);
+            if !vt.is_definite() {
+                continue;
+            }
+            // w94b（NS7）：数组字面量逐元素按声明元素类型适配——允许元素子类型
+            // （`Array<Base> = [Derived()]`）与字面量适配，但拒绝不一致元素。
+            if !compatible(t, &vt) {
                 self.err(format!(
                     "数组字面量元素类型 {} 与声明元素类型 {} 不匹配（2.2.1.1(2)）",
                     vt.name(),
