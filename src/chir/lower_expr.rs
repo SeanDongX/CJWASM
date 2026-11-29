@@ -827,6 +827,19 @@ impl<'a> LoweringContext<'a> {
     /// w65c：构造一个静态类型为 `Option<inner>` 的 None 值（`[tag=0]`）。
     /// 供 `None` 字面量与 `Option<T>.None` 静态访问共用。
     fn lower_option_none(&mut self, inner: crate::ast::Type) -> CHIRExpr {
+        // §10（item3）：Option<Any> = 可空 Any 盒 ref；None = ref.null $AnyBox。
+        if Self::is_any_type(&inner) {
+            if let Some(idx) = self.gc_types.any_box_index() {
+                return CHIRExpr::new(
+                    CHIRExprKind::RefNull(idx),
+                    crate::ast::Type::Option(Box::new(inner)),
+                    ValType::Ref(wasm_encoder::RefType {
+                        nullable: true,
+                        heap_type: wasm_encoder::HeapType::Concrete(idx),
+                    }),
+                );
+            }
+        }
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let tmp = self.alloc_local_typed("__opt_tmp".into(), ValType::I32);
         let tmp_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
@@ -4825,6 +4838,24 @@ impl<'a> LoweringContext<'a> {
                     // 构造表达式时，type_ctx 推断会丢失 Option 外壳（按载荷标量），
                     // 使内建 Option 方法无法分派（q01 链式）。按 Option<T> 修正。
                     crate::ast::Type::Option(Box::new(inner))
+                } else if let Expr::NullCoalesce { option, default } = object.as_ref() {
+                    // §10（item3）：`(o ?? d).toString()` —— 结果静态类型为 Option
+                    // 载荷类型（None 时取 default 类型），type_ctx 无法推断。
+                    let opt_ty = match option.as_ref() {
+                        Expr::Var(n) => self.local_ast_types.get(n).cloned(),
+                        other => self.type_ctx.infer_expr(other).ok(),
+                    };
+                    match opt_ty
+                        .as_ref()
+                        .and_then(|t| crate::chir::gc::option_inner(t))
+                        .cloned()
+                    {
+                        Some(t) => t,
+                        None => self
+                            .type_ctx
+                            .infer_expr(default)
+                            .unwrap_or(crate::ast::Type::Int64),
+                    }
                 } else {
                     self.type_ctx.infer_expr(object)?
                 };
@@ -5390,6 +5421,14 @@ impl<'a> LoweringContext<'a> {
                     }
                     // w66b: Array.size → 长度（屏蔽视图头最高位，视图 [len|MIN][data]）。
                     if field == "size" || field == "length" {
+                        // §10（item3）：GC array（含 Array<Any>）→ array.len。
+                        if self.gc_types.array_index_of(&obj_ty).is_some() {
+                            let obj_chir = self.lower_expr(object)?;
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::ArrayLen(Box::new(obj_chir)),
+                                crate::ast::Type::Int64, ValType::I64,
+                            ));
+                        }
                         let obj_chir = self.lower_expr(object)?;
                         let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
                         let raw = CHIRExpr::new(
@@ -11554,6 +11593,19 @@ impl<'a> LoweringContext<'a> {
     /// 构造 `Some(v)`/`None` 之外的空 Option 盒（tag=0，4 字节）。
     fn make_option_none(&mut self, elem_ty: &crate::ast::Type) -> CHIRExpr {
         use crate::ast::Type;
+        // §10（item3）：Option<Any> = 可空 Any 盒 ref；None = ref.null $AnyBox。
+        if Self::is_any_type(elem_ty) {
+            if let Some(idx) = self.gc_types.any_box_index() {
+                return CHIRExpr::new(
+                    CHIRExprKind::RefNull(idx),
+                    Type::Option(Box::new(elem_ty.clone())),
+                    ValType::Ref(wasm_encoder::RefType {
+                        nullable: true,
+                        heap_type: wasm_encoder::HeapType::Concrete(idx),
+                    }),
+                );
+            }
+        }
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let p = self.alloc_local_typed("__none_p".into(), ValType::I32);
         let p_get = || CHIRExpr::new(CHIRExprKind::Local(p), Type::Int32, ValType::I32);
@@ -15630,6 +15682,60 @@ impl<'a> LoweringContext<'a> {
             // getOrThrow：Some(v) → v；None → trap（cjc 抛异常；此处以 unreachable 中止）
             "getOrThrow" if args.is_empty() => {
                 let obj = self.lower_expr(object)?;
+                // §10（item3）：Option<Any>/Option<类> 为可空 typed ref → ref.is_null 分派。
+                if matches!(obj.wasm_ty, ValType::Ref(_)) {
+                    let obj_wasm = obj.wasm_ty;
+                    let payload_wasm = self.gc_wasm_ty(&payload_ty);
+                    let nonnull = match obj_wasm {
+                        ValType::Ref(rt) => ValType::Ref(wasm_encoder::RefType {
+                            nullable: false,
+                            heap_type: rt.heap_type,
+                        }),
+                        other => other,
+                    };
+                    let src_local = self.alloc_local_typed("__opt_got_src".into(), obj_wasm);
+                    let src_get = || {
+                        CHIRExpr::new(CHIRExprKind::Local(src_local), payload_ty.clone(), obj_wasm)
+                    };
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(src_get())),
+                        Type::Bool, ValType::I32,
+                    );
+                    let payload = CHIRExpr::new(
+                        CHIRExprKind::RefAsNonNull(Box::new(src_get())),
+                        payload_ty.clone(), nonnull,
+                    );
+                    let raise = self.build_raise_exc_block_ex("", "NoneValueException", false, None);
+                    let mut raise_stmts = vec![crate::chir::CHIRStmt::Expr(raise)];
+                    if self.try_body_depth == 0 {
+                        raise_stmts.extend(self.exc_propagate_action());
+                    }
+                    // cond = ref.is_null；真 → None → 抛异常；假 → Some → 取载荷。
+                    let then_block = crate::chir::CHIRBlock {
+                        stmts: raise_stmts,
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Unreachable,
+                            payload_ty.clone(), payload_wasm,
+                        ))),
+                    };
+                    let else_block = crate::chir::CHIRBlock {
+                        stmts: vec![], result: Some(Box::new(payload)),
+                    };
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Let { local_idx: src_local, value: obj }],
+                            result: Some(Box::new(CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(cond),
+                                    then_block,
+                                    else_block: Some(else_block),
+                                },
+                                payload_ty.clone(), payload_wasm,
+                            ))),
+                        }),
+                        payload_ty.clone(), payload_wasm,
+                    )));
+                }
                 let obj = self.insert_cast_if_needed(obj, ValType::I32);
                 let src_local = self.alloc_local_typed("__opt_got_src".into(), ValType::I32);
                 let src_get = || {

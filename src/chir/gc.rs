@@ -76,6 +76,9 @@ pub struct GcTypeMap {
     /// （字段顺序固定，见 [`ANY_BOX_FIELD_*`]）。None 表示 `--gc` 未启用、未注册，
     /// 或安全网已把 `Any` 回退为线性 `[tag][payload]` 盒。
     pub any_box_type_index: Option<u32>,
+    /// §10（item3）：`Array<Any>` 的 GC array 类型索引 `(array (mut (ref null $AnyBox)))`。
+    /// 排在 class array 之后、String 之前；None 表示未注册或 `Any` 已回退线性。
+    pub any_array_type_index: Option<u32>,
     /// 全部 GC 子类型数量（struct + array + string + any box），用于类型段 rec group 计数。
     pub gc_type_count: u32,
 }
@@ -715,6 +718,7 @@ impl GcTypeMap {
             arrays: HashMap::new(),
             string_type_index: None,
             any_box_type_index: None,
+            any_array_type_index: None,
             gc_type_count: 0,
         };
         if !enabled {
@@ -958,6 +962,12 @@ impl GcTypeMap {
                 next_index += 1;
             }
         }
+        // §10（item3）：`Array<Any>` 的 GC array 类型（元素为可空 Any 盒 ref），
+        // 排在 class array 之后、String 之前。
+        if GC4_ARRAYS && map.any_box_type_index.is_some() {
+            map.any_array_type_index = Some(next_index);
+            next_index += 1;
+        }
         // G8：String 的 GC array 类型排在全部 struct/array 之后。
         // G8b：String 安全网触发时保持线性（不登记 string 类型）。
         if string_gc {
@@ -1044,6 +1054,13 @@ impl GcTypeMap {
         }
         self.structs = structs;
         self.arrays = arrays;
+        // §10（item3）：Array<Any> 排在 class array 之后、String 之前。
+        if self.any_box_type_index.is_some() {
+            self.any_array_type_index = Some(next);
+            next += 1;
+        } else {
+            self.any_array_type_index = None;
+        }
         // G8：String array 排在全部 struct/array 之后重新紧凑分配。
         if self.string_type_index.is_some() {
             self.string_type_index = Some(next);
@@ -1071,6 +1088,10 @@ impl GcTypeMap {
             Type::Array(t) | Type::VArray(t, _) => t.as_ref(),
             _ => return None,
         };
+        // §10（item3）：Array<Any> → 元素为可空 Any 盒 ref 的 wasm array。
+        if matches!(elem, Type::Struct(n, a) if n == "Any" && a.is_empty()) {
+            return self.any_array_type_index;
+        }
         let name = self.resolve_struct_name(elem)?;
         self.arrays.get(name).map(|a| a.type_index)
     }
@@ -1081,6 +1102,10 @@ impl GcTypeMap {
             return None;
         }
         let inner = option_inner(ty)?;
+        // §10（item3）：Option<Any> = 可空 Any 盒 ref（None = ref.null $AnyBox）。
+        if matches!(inner, Type::Struct(n, a) if n == "Any" && a.is_empty()) {
+            return self.any_box_type_index;
+        }
         self.type_of(inner)
     }
 
@@ -1197,12 +1222,23 @@ impl GcTypeMap {
                     a.type_index -= 1;
                 }
             }
+            let arr_idx = self.any_array_type_index.take();
             if let Some(s) = self.string_type_index.as_mut() {
                 if *s > idx {
                     *s -= 1;
                 }
             }
-            self.gc_type_count = self.gc_type_count.saturating_sub(1);
+            // Array<Any> 依赖 Any 盒：一并移除，String 再整体减一。
+            if let Some(ai) = arr_idx {
+                if let Some(s) = self.string_type_index.as_mut() {
+                    if *s > ai {
+                        *s -= 1;
+                    }
+                }
+                self.gc_type_count = self.gc_type_count.saturating_sub(2);
+            } else {
+                self.gc_type_count = self.gc_type_count.saturating_sub(1);
+            }
         }
     }
 

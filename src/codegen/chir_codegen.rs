@@ -1295,6 +1295,26 @@ impl CHIRCodeGen {
                     },
                 });
             }
+            // §10（item3）：`Array<Any>` 的 `(array (mut (ref null $AnyBox)))`，
+            // 排在 class array 之后、String 之前。
+            if let Some(aidx) = self.gc_types.any_array_type_index {
+                let _ = aidx;
+                let box_idx = self.gc_types.any_box_type_index.unwrap_or(u32::MAX);
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            element_type: StorageType::Val(ValType::Ref(RefType {
+                                nullable: true,
+                                heap_type: HeapType::Concrete(box_idx),
+                            })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
             // G8：String 的 `(array (mut i8))`，排在全部 struct/array 之后。
             // 元素可变以支持 concat（array.new_default + array.copy）；语义上 String
             // 仍不可变（构造后不再 array.set）。
