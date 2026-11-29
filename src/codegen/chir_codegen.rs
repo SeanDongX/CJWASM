@@ -3254,14 +3254,41 @@ impl CHIRCodeGen {
     ) {
         use wasm_encoder::Instruction::*;
         use crate::chir::gc::*;
-        // newarr = array.new_default HRA (order_len+1)
+        // 阶段 5a-2：order 表增量追加（摊还 O(1)，此前每 put 分配 len+1 并整表
+        // 拷贝 → 累计 O(n²)）。order_cap 作为物理容量：order_len < order_cap 时
+        // 直接复用现有数组；否则按 max(8, order_cap*2) 重新分配并一次性拷贝。
         f.instruction(&LocalGet(0));
         f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDCAP });
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        // —— 容量足够：复用 { map.order } ——
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalSet(order_new_local));
+        f.instruction(&Else);
+        // —— 扩容：cap_new = ordcap == 0 ? 8 : ordcap*2 ——
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDCAP });
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Result(ValType::I32)));
+        f.instruction(&I32Const(8));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDCAP });
         f.instruction(&I32Const(1));
-        f.instruction(&I32Add);
+        f.instruction(&I32Shl);
+        f.instruction(&End);
+        // 先写回容量（拷贝循环只借用 i_local，不再需要 cap）
+        f.instruction(&LocalSet(i_local));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(i_local));
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDCAP });
+        f.instruction(&LocalGet(i_local));
         f.instruction(&ArrayNewDefault(hra));
         f.instruction(&LocalSet(order_new_local));
-        // i = 0
+        // i = 0; copy order_len 项
         f.instruction(&I32Const(0));
         f.instruction(&LocalSet(i_local));
         f.instruction(&Block(BlockType::Empty));
@@ -3285,28 +3312,23 @@ impl CHIRCodeGen {
         f.instruction(&Br(0));
         f.instruction(&End);
         f.instruction(&End);
-        // new[oldlen] = entry
+        // map.order = newarr
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(order_new_local));
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&End); // 容量分支
+        // order[order_len] = entry; order_len++
         f.instruction(&LocalGet(order_new_local));
         f.instruction(&LocalGet(0));
         f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
         f.instruction(&LocalGet(entry_local));
         f.instruction(&ArraySet(hra));
-        // map.order = newarr; order_len++ ; order_cap++
-        f.instruction(&LocalGet(0));
-        f.instruction(&LocalGet(order_new_local));
-        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
         f.instruction(&LocalGet(0));
         f.instruction(&LocalGet(0));
         f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
         f.instruction(&I32Const(1));
         f.instruction(&I32Add);
         f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
-        f.instruction(&LocalGet(0));
-        f.instruction(&LocalGet(0));
-        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDCAP });
-        f.instruction(&I32Const(1));
-        f.instruction(&I32Add);
-        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDCAP });
     }
 
     /// 扩容 + 重哈希：`(map, newcap)`。
@@ -12932,6 +12954,16 @@ impl CHIRCodeGen {
         if !self.gc || !matches!(object.wasm_ty, ValType::Ref(_)) {
             return None;
         }
+        // 阶段 5a-1：GC HashMap/HashSet 容器 struct（非类布局，字段表由
+        // hashmap_fields 统一给出）。此前仅解析类名，容器 ref 的 FieldGet
+        // （如迭代期 modCount@12 读取）会回落线性 ptr+offset → ref+i32 非法。
+        if let Some(ti) = self.gc_types.gc_hashmap_type_index(&object.ty)
+            .or_else(|| self.gc_types.gc_hashset_type_index(&object.ty))
+        {
+            let fields = self.gc_types.hashmap_fields();
+            let idx = fields.iter().position(|f| f.offset == offset)? as u32;
+            return Some((ti, idx));
+        }
         let name = self.gc_types.resolve_struct_name(&object.ty)?;
         let layout = self.gc_types.layout(name)?;
         let idx = layout.fields.iter().position(|f| f.offset == offset)? as u32;
@@ -14859,8 +14891,14 @@ impl CHIRCodeGen {
             }
             CHIRLValue::Field { object, offset } => {
                 if let Some((type_idx, field_idx)) = self.gc_field_ops(object, *offset) {
-                    let name = self.gc_types.resolve_struct_name(&object.ty).unwrap();
-                    let field_ty = self.gc_types.layout(name).unwrap().fields[field_idx as usize].ty.clone();
+                    let field_ty = match self.gc_types.resolve_struct_name(&object.ty) {
+                        Some(name) => self.gc_types.layout(name).unwrap().fields[field_idx as usize].ty.clone(),
+                        // 阶段 5a-1：hash 容器 struct 的字段表（size/cap/data/modCount/...）。
+                        None => self.gc_types.hashmap_fields().iter()
+                            .find(|f| f.offset == *offset)
+                            .map(|f| f.ty.clone())
+                            .unwrap_or(crate::ast::Type::Int32),
+                    };
                     self.emit_expr(object, func);
                     self.emit_expr(value, func);
                     let target = self.gc_types.gc_field_ty(&field_ty);

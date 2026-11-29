@@ -3053,6 +3053,9 @@ impl<'a> LoweringContext<'a> {
             self.alloc_local_typed(format!("__for_gmap_{}", var), map_wasm.clone());
         let len_local = self.alloc_local_typed(format!("__for_gmlen_{}", var), ValType::I32);
         let idx_local = self.alloc_local_typed(format!("__for_gmidx_{}", var), ValType::I32);
+        // 阶段 5a-1：迭代期 modCount 检测（cjc 迭代器 checkVersion → CME）。
+        let mod_local = self.alloc_local_typed(format!("__for_gmmod_{}", var), ValType::I32);
+        let line_local = self.alloc_local_typed(format!("__for_gmline_{}", var), ValType::I32);
         let l32 =
             |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), crate::ast::Type::Int32, ValType::I32);
         let map_get = || CHIRExpr::new(CHIRExprKind::Local(map_local), map_ty.clone(), map_wasm.clone());
@@ -3103,6 +3106,45 @@ impl<'a> LoweringContext<'a> {
             bind_stmts.push(CHIRStmt::Let { local_idx: local, value: call });
         }
         body_block.stmts.splice(0..0, bind_stmts);
+        // 阶段 5a-1：每轮迭代前校验 map.modCount（struct 偏移 12）未变化，
+        // 与线性容器迭代同口径抛 ConcurrentModificationException。
+        let mod_changed = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::NotEq,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::FieldGet {
+                        object: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(map_local),
+                            map_ty.clone(),
+                            map_wasm.clone(),
+                        )),
+                        field_offset: 12,
+                        field_ty: crate::ast::Type::Int32,
+                    },
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                )),
+                right: Box::new(l32(mod_local)),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let raise = self.build_raise_exc_block_ex(
+            "", "ConcurrentModificationException", true, Some(line_local),
+        );
+        let mut then_stmts = vec![CHIRStmt::Expr(raise)];
+        if self.try_body_depth == 0 {
+            then_stmts.extend(self.exc_propagate_action());
+        }
+        body_block.stmts.insert(0, CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(mod_changed),
+                then_block: CHIRBlock { stmts: then_stmts, result: None },
+                else_block: None,
+            },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        )));
         body_block.stmts.push(make_increment());
         let len_expr = CHIRExpr::new(
             CHIRExprKind::Cast {
@@ -3129,6 +3171,30 @@ impl<'a> LoweringContext<'a> {
         let stmts = vec![
             CHIRStmt::Let { local_idx: map_local, value: map_chir },
             CHIRStmt::Let { local_idx: len_local, value: len_expr },
+            CHIRStmt::Let {
+                local_idx: line_local,
+                value: CHIRExpr::new(
+                    CHIRExprKind::Global("__exc_line".into()),
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                ),
+            },
+            CHIRStmt::Let {
+                local_idx: mod_local,
+                value: CHIRExpr::new(
+                    CHIRExprKind::FieldGet {
+                        object: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(map_local),
+                            map_ty.clone(),
+                            map_wasm.clone(),
+                        )),
+                        field_offset: 12,
+                        field_ty: crate::ast::Type::Int32,
+                    },
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                ),
+            },
             CHIRStmt::Let {
                 local_idx: idx_local,
                 value: CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
@@ -3165,6 +3231,9 @@ impl<'a> LoweringContext<'a> {
             self.alloc_local_typed(format!("__for_gset_{}", var), set_wasm.clone());
         let len_local = self.alloc_local_typed(format!("__for_gslen_{}", var), ValType::I32);
         let idx_local = self.alloc_local_typed(format!("__for_gsidx_{}", var), ValType::I32);
+        // 阶段 5a-1：迭代期 modCount 检测（CME）。
+        let mod_local = self.alloc_local_typed(format!("__for_gsmod_{}", var), ValType::I32);
+        let line_local = self.alloc_local_typed(format!("__for_gsline_{}", var), ValType::I32);
         let elem_wasm = self.gc_wasm_ty(&elem_ty);
         let elem_local = self.alloc_local_typed(var.to_string(), elem_wasm.clone());
         self.local_ast_types.insert(var.to_string(), elem_ty.clone());
@@ -3203,6 +3272,44 @@ impl<'a> LoweringContext<'a> {
         body_block
             .stmts
             .insert(0, CHIRStmt::Let { local_idx: elem_local, value: call });
+        // 阶段 5a-1：迭代期 modCount 检测（CME），同 map。
+        let mod_changed = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::NotEq,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::FieldGet {
+                        object: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(set_local),
+                            set_ty.clone(),
+                            set_wasm.clone(),
+                        )),
+                        field_offset: 12,
+                        field_ty: crate::ast::Type::Int32,
+                    },
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                )),
+                right: Box::new(l32(mod_local)),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let raise = self.build_raise_exc_block_ex(
+            "", "ConcurrentModificationException", true, Some(line_local),
+        );
+        let mut then_stmts = vec![CHIRStmt::Expr(raise)];
+        if self.try_body_depth == 0 {
+            then_stmts.extend(self.exc_propagate_action());
+        }
+        body_block.stmts.insert(0, CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(mod_changed),
+                then_block: CHIRBlock { stmts: then_stmts, result: None },
+                else_block: None,
+            },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        )));
         body_block.stmts.push(make_increment());
         let len_expr = CHIRExpr::new(
             CHIRExprKind::Cast {
@@ -3229,6 +3336,30 @@ impl<'a> LoweringContext<'a> {
         let stmts = vec![
             CHIRStmt::Let { local_idx: set_local, value: set_chir },
             CHIRStmt::Let { local_idx: len_local, value: len_expr },
+            CHIRStmt::Let {
+                local_idx: line_local,
+                value: CHIRExpr::new(
+                    CHIRExprKind::Global("__exc_line".into()),
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                ),
+            },
+            CHIRStmt::Let {
+                local_idx: mod_local,
+                value: CHIRExpr::new(
+                    CHIRExprKind::FieldGet {
+                        object: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(set_local),
+                            set_ty.clone(),
+                            set_wasm.clone(),
+                        )),
+                        field_offset: 12,
+                        field_ty: crate::ast::Type::Int32,
+                    },
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                ),
+            },
             CHIRStmt::Let {
                 local_idx: idx_local,
                 value: CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),

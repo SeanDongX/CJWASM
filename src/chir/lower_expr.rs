@@ -13808,6 +13808,411 @@ impl<'a> LoweringContext<'a> {
                     ValType::I32,
                 )))
             }
+            // 阶段 5a-1：clone —— 新建同族空表，按插入序逐条 put（order 语义保留）。
+            "clone" if args.is_empty() => {
+                let Some(new_fi) = self.gc_hm_fn("new", l) else { return Ok(None) };
+                let Some(put_fi) = self.gc_hm_fn("put", l) else { return Ok(None) };
+                let Some(size_fi) = self.gc_hm_fn("size", l) else { return Ok(None) };
+                let Some(key_fi) = self.gc_hm_fn("key_at", l) else { return Ok(None) };
+                let Some(val_fi) = self.gc_hm_fn("val_at", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
+                let src_l = self.alloc_local_typed("__gc_hmcl_s".into(), map_wasm.clone());
+                let dst_l = self.alloc_local_typed("__gc_hmcl_d".into(), map_wasm.clone());
+                let n_l = self.alloc_local_typed("__gc_hmcl_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hmcl_i".into(), ValType::I32);
+                let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_l), map_ty.clone(), map_wasm.clone());
+                let dst_get = || CHIRExpr::new(CHIRExprKind::Local(dst_l), map_ty.clone(), map_wasm.clone());
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![src_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let new_map = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: new_fi, args: vec![] },
+                    map_ty.clone(), map_wasm.clone(),
+                );
+                let key_storage = self.gc_types.hashmap_key_storage(l);
+                let val_storage = self.gc_types.hashmap_val_storage(l);
+                let key_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: key_fi, args: vec![src_get(), i_get()] },
+                    l.key_ty.clone(), key_storage,
+                );
+                let val_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: val_fi, args: vec![src_get(), i_get()] },
+                    v_ty.clone(), val_storage,
+                );
+                let put_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: put_fi, args: vec![dst_get(), key_v, val_v] },
+                    Type::Unit, ValType::I32,
+                );
+                let incr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i_get()),
+                        right: Box::new(n_get()),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: src_l, value: obj },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let { local_idx: dst_l, value: new_map },
+                            CHIRStmt::Let {
+                                local_idx: i_l,
+                                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                            },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock { stmts: vec![CHIRStmt::Expr(put_call), incr], result: None },
+                            },
+                        ],
+                        result: Some(Box::new(dst_get())),
+                    }),
+                    map_ty.clone(), map_wasm.clone(),
+                )))
+            }
+            // 阶段 5a-1：removeIf((k, v) => Bool) —— 逆序迭代（order 删除压缩后
+            // 低索引仍稳定），命中谓词则按 key 删除。
+            "removeIf" if args.len() == 1 => {
+                let Some(size_fi) = self.gc_hm_fn("size", l) else { return Ok(None) };
+                let Some(key_fi) = self.gc_hm_fn("key_at", l) else { return Ok(None) };
+                let Some(val_fi) = self.gc_hm_fn("val_at", l) else { return Ok(None) };
+                let Some(rem_fi) = self.gc_hm_fn("remove", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
+                let lam = self.lower_expr(&args[0])?;
+                let lam = self.insert_cast_if_needed(lam, ValType::I32);
+                let key_storage = self.gc_types.hashmap_key_storage(l);
+                let val_storage = self.gc_types.hashmap_val_storage(l);
+                let obj_l = self.alloc_local_typed("__gc_hmrf_o".into(), map_wasm.clone());
+                let lam_l = self.alloc_local_typed("__gc_hmrf_p".into(), ValType::I32);
+                let n_l = self.alloc_local_typed("__gc_hmrf_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hmrf_i".into(), ValType::I32);
+                let key_l = self.alloc_local_typed("__gc_hmrf_k".into(), key_storage.clone());
+                let val_l = self.alloc_local_typed("__gc_hmrf_v".into(), val_storage.clone());
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), map_ty.clone(), map_wasm.clone());
+                let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let key_get = || CHIRExpr::new(CHIRExprKind::Local(key_l), l.key_ty.clone(), key_storage.clone());
+                let val_get = || CHIRExpr::new(CHIRExprKind::Local(val_l), v_ty.clone(), val_storage.clone());
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![obj_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let key_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: key_fi, args: vec![obj_get(), i_get()] },
+                    l.key_ty.clone(), key_storage.clone(),
+                );
+                let val_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: val_fi, args: vec![obj_get(), i_get()] },
+                    v_ty.clone(), val_storage.clone(),
+                );
+                let fn_idx = CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                    Type::Int32, ValType::I32,
+                );
+                let pred_call = CHIRExpr::new(
+                    CHIRExprKind::CallIndirect {
+                        type_idx: 0,
+                        args: vec![lam_get(), key_get(), val_get()],
+                        callee: Box::new(fn_idx),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                let rem_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: rem_fi, args: vec![obj_get(), key_get()] },
+                    v_ty.clone(), val_storage.clone(),
+                );
+                let maybe_rem = CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::NotEq,
+                                left: Box::new(pred_call),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                            },
+                            Type::Bool, ValType::I32,
+                        )),
+                        then_block: CHIRBlock { stmts: vec![CHIRStmt::Expr(rem_call)], result: None },
+                        else_block: None,
+                    },
+                    Type::Unit, ValType::I32,
+                ));
+                let decr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Sub,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::GtEq,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                // i = n - 1
+                let init_i = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Sub,
+                        left: Box::new(n_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            CHIRStmt::Let { local_idx: lam_l, value: lam },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let { local_idx: i_l, value: init_i },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock {
+                                    stmts: vec![
+                                        CHIRStmt::Let { local_idx: key_l, value: key_v },
+                                        CHIRStmt::Let { local_idx: val_l, value: val_v },
+                                        maybe_rem,
+                                        decr,
+                                    ],
+                                    result: None,
+                                },
+                            },
+                        ],
+                        result: None,
+                    }),
+                    Type::Unit, ValType::I32,
+                )))
+            }
+            // 阶段 5a-1：keys()/values() —— 按插入序 order 表生成数组快照。
+            // 元素为标量 → 线性原生数组；元素为类 ref → GC 数组。元素为 GC
+            // String 而 Array<String> 尚无 GC ref 数组表示时返回未支持（由调用
+            // 点显式报错），避免 ref 写入线性槽。
+            "keys" | "values" if args.is_empty() => {
+                let is_keys = method == "keys";
+                let elem_ty = if is_keys { l.key_ty.clone() } else { l.val_ty.clone() };
+                let elem_wasm = self.gc_wasm_ty(&elem_ty);
+                let out_ty = Type::Array(Box::new(elem_ty.clone()));
+                let arr_wasm = self.gc_wasm_ty(&out_ty);
+                if matches!(elem_wasm, ValType::Ref(_)) && !matches!(arr_wasm, ValType::Ref(_)) {
+                    return Ok(None);
+                }
+                let Some(size_fi) = self.gc_hm_fn("size", l) else { return Ok(None) };
+                let Some(at_fi) = self.gc_hm_fn(if is_keys { "key_at" } else { "val_at" }, l) else {
+                    return Ok(None);
+                };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
+                let map_l = self.alloc_local_typed("__gc_hmkv_o".into(), map_wasm.clone());
+                let n_l = self.alloc_local_typed("__gc_hmkv_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hmkv_i".into(), ValType::I32);
+                let arr_l = self.alloc_local_typed("__gc_hmkv_a".into(), arr_wasm.clone());
+                let map_get = || CHIRExpr::new(CHIRExprKind::Local(map_l), map_ty.clone(), map_wasm.clone());
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![map_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let arr_new = self.make_array_new(n_get(), &out_ty, elem_wasm.clone(), "gc_hmkv");
+                let elem_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: at_fi, args: vec![map_get(), i_get()] },
+                    elem_ty.clone(), elem_wasm.clone(),
+                );
+                let set = CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::ArraySet {
+                        array: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(arr_l), out_ty.clone(), arr_wasm.clone(),
+                        )),
+                        index: Box::new(i_get()),
+                        value: Box::new(elem_v),
+                    },
+                    Type::Unit, ValType::I32,
+                ));
+                let incr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i_get()),
+                        right: Box::new(n_get()),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: map_l, value: obj },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let { local_idx: arr_l, value: arr_new },
+                            CHIRStmt::Let {
+                                local_idx: i_l,
+                                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                            },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock { stmts: vec![set, incr], result: None },
+                            },
+                        ],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(arr_l), out_ty.clone(), arr_wasm.clone(),
+                        ))),
+                    }),
+                    out_ty, arr_wasm,
+                )))
+            }
+            // 阶段 5a-1：toArray() → Array<(K, V)>。元组与数组均为线性表示，
+            // 仅当键/值存储均为非 ref（标量）时支持；ref 键值需 GC 元组/数组
+            // 表示（阶段 6 候选），此处显式未支持，避免 ref 写入线性槽。
+            "toArray" if args.is_empty() => {
+                let key_storage = self.gc_types.hashmap_key_storage(l);
+                let val_storage = self.gc_types.hashmap_val_storage(l);
+                if matches!(key_storage, ValType::Ref(_)) || matches!(val_storage, ValType::Ref(_)) {
+                    return Ok(None);
+                }
+                let Some(size_fi) = self.gc_hm_fn("size", l) else { return Ok(None) };
+                let Some(key_fi) = self.gc_hm_fn("key_at", l) else { return Ok(None) };
+                let Some(val_fi) = self.gc_hm_fn("val_at", l) else { return Ok(None) };
+                let tuple_ty = Type::Tuple(vec![l.key_ty.clone(), l.val_ty.clone()]);
+                let out_ty = Type::Array(Box::new(tuple_ty.clone()));
+                let arr_wasm = self.gc_wasm_ty(&out_ty);
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
+                let map_l = self.alloc_local_typed("__gc_hmta_o".into(), map_wasm.clone());
+                let n_l = self.alloc_local_typed("__gc_hmta_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hmta_i".into(), ValType::I32);
+                let arr_l = self.alloc_local_typed("__gc_hmta_a".into(), arr_wasm.clone());
+                let map_get = || CHIRExpr::new(CHIRExprKind::Local(map_l), map_ty.clone(), map_wasm.clone());
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![map_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let arr_new = self.make_array_new(n_get(), &out_ty, ValType::I32, "gc_hmta");
+                let key_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: key_fi, args: vec![map_get(), i_get()] },
+                    l.key_ty.clone(), key_storage.clone(),
+                );
+                let val_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: val_fi, args: vec![map_get(), i_get()] },
+                    v_ty.clone(), val_storage.clone(),
+                );
+                let tuple_v = CHIRExpr::new(
+                    CHIRExprKind::TupleNew { elements: vec![key_v, val_v] },
+                    tuple_ty.clone(), ValType::I32,
+                );
+                let set = CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::ArraySet {
+                        array: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(arr_l), out_ty.clone(), arr_wasm.clone(),
+                        )),
+                        index: Box::new(i_get()),
+                        value: Box::new(tuple_v),
+                    },
+                    Type::Unit, ValType::I32,
+                ));
+                let incr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i_get()),
+                        right: Box::new(n_get()),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: map_l, value: obj },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let { local_idx: arr_l, value: arr_new },
+                            CHIRStmt::Let {
+                                local_idx: i_l,
+                                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                            },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock { stmts: vec![set, incr], result: None },
+                            },
+                        ],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(arr_l), out_ty.clone(), arr_wasm.clone(),
+                        ))),
+                    }),
+                    out_ty, arr_wasm,
+                )))
+            }
             _ => Ok(None),
         }
     }
@@ -13901,6 +14306,311 @@ impl<'a> LoweringContext<'a> {
                     CHIRExprKind::Call { func_idx: fi, args: vec![obj] },
                     Type::Unit,
                     ValType::I32,
+                )))
+            }
+            // 阶段 5a-1：clone —— 新建同族空集，按插入序 add。
+            "clone" if args.is_empty() => {
+                let Some(new_fi) = self.gc_hs_fn("new", l) else { return Ok(None) };
+                let Some(add_fi) = self.gc_hs_fn("add", l) else { return Ok(None) };
+                let Some(size_fi) = self.gc_hs_fn("size", l) else { return Ok(None) };
+                let Some(key_fi) = self.gc_hs_fn("key_at", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, set_wasm.clone());
+                let src_l = self.alloc_local_typed("__gc_hscl_s".into(), set_wasm.clone());
+                let dst_l = self.alloc_local_typed("__gc_hscl_d".into(), set_wasm.clone());
+                let n_l = self.alloc_local_typed("__gc_hscl_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hscl_i".into(), ValType::I32);
+                let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_l), set_ty.clone(), set_wasm.clone());
+                let dst_get = || CHIRExpr::new(CHIRExprKind::Local(dst_l), set_ty.clone(), set_wasm.clone());
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![src_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let new_set = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: new_fi, args: vec![] },
+                    set_ty.clone(), set_wasm.clone(),
+                );
+                let key_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: key_fi, args: vec![src_get(), i_get()] },
+                    l.elem_ty.clone(), key_wasm,
+                );
+                let add_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: add_fi, args: vec![dst_get(), key_v] },
+                    Type::Bool, ValType::I32,
+                );
+                let incr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i_get()),
+                        right: Box::new(n_get()),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: src_l, value: obj },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let { local_idx: dst_l, value: new_set },
+                            CHIRStmt::Let {
+                                local_idx: i_l,
+                                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                            },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock { stmts: vec![CHIRStmt::Expr(add_call), incr], result: None },
+                            },
+                        ],
+                        result: Some(Box::new(dst_get())),
+                    }),
+                    set_ty.clone(), set_wasm.clone(),
+                )))
+            }
+            // 阶段 5a-1：removeIf(e => Bool) —— 逆序迭代 + remove。
+            "removeIf" if args.len() == 1 => {
+                let Some(size_fi) = self.gc_hs_fn("size", l) else { return Ok(None) };
+                let Some(key_fi) = self.gc_hs_fn("key_at", l) else { return Ok(None) };
+                let Some(rem_fi) = self.gc_hs_fn("remove", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, set_wasm.clone());
+                let lam = self.lower_expr(&args[0])?;
+                let lam = self.insert_cast_if_needed(lam, ValType::I32);
+                let obj_l = self.alloc_local_typed("__gc_hsrf_o".into(), set_wasm.clone());
+                let lam_l = self.alloc_local_typed("__gc_hsrf_p".into(), ValType::I32);
+                let n_l = self.alloc_local_typed("__gc_hsrf_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hsrf_i".into(), ValType::I32);
+                let key_l = self.alloc_local_typed("__gc_hsrf_k".into(), key_wasm.clone());
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), set_ty.clone(), set_wasm.clone());
+                let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let key_get = || CHIRExpr::new(CHIRExprKind::Local(key_l), l.elem_ty.clone(), key_wasm.clone());
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![obj_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let key_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: key_fi, args: vec![obj_get(), i_get()] },
+                    l.elem_ty.clone(), key_wasm.clone(),
+                );
+                let fn_idx = CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                    Type::Int32, ValType::I32,
+                );
+                let pred_call = CHIRExpr::new(
+                    CHIRExprKind::CallIndirect {
+                        type_idx: 0,
+                        args: vec![lam_get(), key_get()],
+                        callee: Box::new(fn_idx),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                let rem_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: rem_fi, args: vec![obj_get(), key_get()] },
+                    Type::Unit, ValType::I32,
+                );
+                let maybe_rem = CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::NotEq,
+                                left: Box::new(pred_call),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                            },
+                            Type::Bool, ValType::I32,
+                        )),
+                        then_block: CHIRBlock { stmts: vec![CHIRStmt::Expr(rem_call)], result: None },
+                        else_block: None,
+                    },
+                    Type::Unit, ValType::I32,
+                ));
+                let decr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Sub,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::GtEq,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                let init_i = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Sub,
+                        left: Box::new(n_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            CHIRStmt::Let { local_idx: lam_l, value: lam },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let { local_idx: i_l, value: init_i },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock {
+                                    stmts: vec![
+                                        CHIRStmt::Let { local_idx: key_l, value: key_v },
+                                        maybe_rem,
+                                        decr,
+                                    ],
+                                    result: None,
+                                },
+                            },
+                        ],
+                        result: None,
+                    }),
+                    Type::Unit, ValType::I32,
+                )))
+            }
+            // 阶段 5a-1：subsetOf(other) —— 本集每个元素都在 other 中。
+            "subsetOf" if args.len() == 1 => {
+                let Some(size_fi) = self.gc_hs_fn("size", l) else { return Ok(None) };
+                let Some(key_fi) = self.gc_hs_fn("key_at", l) else { return Ok(None) };
+                let Some(con_fi) = self.gc_hs_fn("contains", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, set_wasm.clone());
+                let other = self.lower_expr(&args[0])?;
+                let other = self.insert_cast_if_needed(other, set_wasm.clone());
+                let self_l = self.alloc_local_typed("__gc_hssub_s".into(), set_wasm.clone());
+                let other_l = self.alloc_local_typed("__gc_hssub_o".into(), set_wasm.clone());
+                let n_l = self.alloc_local_typed("__gc_hssub_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hssub_i".into(), ValType::I32);
+                let ok_l = self.alloc_local_typed("__gc_hssub_ok".into(), ValType::I32);
+                let self_get = || CHIRExpr::new(CHIRExprKind::Local(self_l), set_ty.clone(), set_wasm.clone());
+                let other_get = || CHIRExpr::new(CHIRExprKind::Local(other_l), set_ty.clone(), set_wasm.clone());
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let ok_get = || CHIRExpr::new(CHIRExprKind::Local(ok_l), Type::Int32, ValType::I32);
+                let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32);
+                let one = || CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32);
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![self_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let contains = CHIRExpr::new(
+                    CHIRExprKind::Call {
+                        func_idx: con_fi,
+                        args: vec![other_get(), CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: key_fi, args: vec![self_get(), i_get()] },
+                            l.elem_ty.clone(), key_wasm.clone(),
+                        )],
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                // if (!contains) ok = 0
+                let clear_ok = CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Eq,
+                                left: Box::new(contains),
+                                right: Box::new(zero()),
+                            },
+                            Type::Bool, ValType::I32,
+                        )),
+                        then_block: CHIRBlock {
+                            stmts: vec![CHIRStmt::Assign {
+                                target: crate::chir::CHIRLValue::Local(ok_l),
+                                value: zero(),
+                            }],
+                            result: None,
+                        },
+                        else_block: None,
+                    },
+                    Type::Unit, ValType::I32,
+                ));
+                let incr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(one()),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i_get()),
+                        right: Box::new(n_get()),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: self_l, value: obj },
+                            CHIRStmt::Let { local_idx: other_l, value: other },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let {
+                                local_idx: i_l,
+                                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                            },
+                            CHIRStmt::Let { local_idx: ok_l, value: one() },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock { stmts: vec![clear_ok, incr], result: None },
+                            },
+                        ],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::NotEq,
+                                left: Box::new(ok_get()),
+                                right: Box::new(zero()),
+                            },
+                            Type::Bool, ValType::I32,
+                        ))),
+                    }),
+                    Type::Bool, ValType::I32,
                 )))
             }
             _ => Ok(None),
