@@ -1450,21 +1450,32 @@ impl CHIRCodeGen {
                     supertype_idx: None,
                     composite_type: CompositeType {
                         inner: CompositeInnerType::Struct(StructType {
-                            fields: [].into(),
+                            // 阶段 11a：`$GObject` 头新增 itable 槽（i32，默认 0 =
+                            // 未登记 → 虚调用仍走 ref.test 链兜底）。全部 class/struct
+                            // GC 类型均以它为（传递）supertype，故自动继承该字段。
+                            fields: [FieldType {
+                                element_type: StorageType::Val(ValType::I32),
+                                mutable: true,
+                            }]
+                            .into(),
                         }),
                         shared: false,
                     },
                 });
             }
             for layout in &layouts {
-                let fields: Vec<FieldType> = layout
-                    .fields
-                    .iter()
-                    .map(|f| FieldType {
-                        element_type: StorageType::Val(self.gc_types.gc_field_storage_ty(f)),
-                        mutable: true,
-                    })
-                    .collect();
+                // 阶段 11a：class struct 必须在其字段前**重声明**继承自 `$GObject`
+                // 的 itable 槽（wasm struct subtyping 要求 subtype 字段以 supertype
+                // 字段为前缀）。故布局字段下标相对 wasm 字段下标统一 +1。
+                let mut fields: Vec<FieldType> = Vec::with_capacity(layout.fields.len() + 1);
+                fields.push(FieldType {
+                    element_type: StorageType::Val(ValType::I32),
+                    mutable: true,
+                });
+                fields.extend(layout.fields.iter().map(|f| FieldType {
+                    element_type: StorageType::Val(self.gc_types.gc_field_storage_ty(f)),
+                    mutable: true,
+                }));
                 subtypes.push(SubType {
                     // 被继承的 supertype 不能声明 final；叶子类型保持 final（性能）。
                     is_final: !layout.has_subtype,
@@ -13687,8 +13698,10 @@ impl CHIRCodeGen {
         }
         let name = self.gc_types.resolve_struct_name(&object.ty)?;
         let layout = self.gc_types.layout(name)?;
+        // 阶段 11a：class/struct 布局字段在 wasm struct 中前移 1（首字段为继承自
+        // `$GObject` 的 itable 槽）。
         let idx = layout.fields.iter().position(|f| f.offset == offset)? as u32;
-        Some((layout.type_index, idx))
+        Some((layout.type_index, idx + 1))
     }
 
     fn emit_function(&self, func: &CHIRFunction, codes: &mut CodeSection) {
@@ -15093,6 +15106,9 @@ impl CHIRCodeGen {
                 if self.gc {
                     if let Some(layout) = self.gc_types.layout(struct_name) {
                         if matches!(expr.wasm_ty, ValType::Ref(_)) {
+                            // 阶段 11a：先压入继承自 `$GObject` 的 itable 槽（默认 0，
+                            // 表示未登记 → 虚调用继续走 ref.test 链兜底）。
+                            func.instruction(&Instruction::I32Const(0));
                             for fld in &layout.fields {
                                 if let Some((_, fexpr)) =
                                     fields.iter().find(|(n, _)| n == &fld.name)
@@ -15242,7 +15258,8 @@ impl CHIRCodeGen {
             CHIRExprKind::FieldSet { object, field_offset, value } => {
                 if let Some((type_idx, field_idx)) = self.gc_field_ops(object, *field_offset) {
                     let name = crate::chir::GcTypeMap::struct_name_of(&object.ty).unwrap();
-                    let field_ty = self.gc_types.layout(name).unwrap().fields[field_idx as usize].ty.clone();
+                    // 阶段 11a：gc_field_ops 对 class 布局返回 position+1（itable 槽前移）。
+                    let field_ty = self.gc_types.layout(name).unwrap().fields[(field_idx - 1) as usize].ty.clone();
                     self.emit_expr(object, func);
                     self.emit_expr(value, func);
                     let target = self.gc_types.gc_field_ty(&field_ty);
@@ -15641,7 +15658,7 @@ impl CHIRCodeGen {
             CHIRLValue::Field { object, offset } => {
                 if let Some((type_idx, field_idx)) = self.gc_field_ops(object, *offset) {
                     let field_ty = match self.gc_types.resolve_struct_name(&object.ty) {
-                        Some(name) => self.gc_types.layout(name).unwrap().fields[field_idx as usize].ty.clone(),
+                        Some(name) => self.gc_types.layout(name).unwrap().fields[(field_idx - 1) as usize].ty.clone(),
                         // 阶段 5a-1：hash 容器 struct 的字段表（size/cap/data/modCount/...）。
                         None => self.gc_types.hashmap_fields().iter()
                             .find(|f| f.offset == *offset)
