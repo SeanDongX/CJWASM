@@ -801,8 +801,14 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             }
             if let Some(dot) = fname.find('.') {
                 let prefix = &fname[..dot];
+                // w79c(T1/T2)：泛型接口默认方法特化（`IntSrc.make`）与泛型 extend
+                // 方法特化（`Box$Int64.getter`）的合成函数前缀是实现类/实例化类
+                // （非 struct/extends 目标）。此前未识别 → λ 预扫描缺失类上下文，
+                // 捕获 this 的 ABI 与调用点不一致（indirect call type mismatch）。
                 if program.structs.iter().any(|s| s.name == prefix)
                     || program.extends.iter().any(|e| e.target_type == prefix)
+                    || program.classes.iter().any(|c| c.name == prefix)
+                    || program.interfaces.iter().any(|i| i.name == prefix)
                 {
                     return Some(prefix.to_string());
                 }
@@ -2322,7 +2328,7 @@ fn collect_call_args_with_ctor_hint(
     ctx: &TypeInferenceContext,
 ) {
     use crate::ast::Expr;
-    let ctor_elem_ty = if name == "Array" && args.len() == 2 {
+    let ctor_elem_ty = if (name == "Array" || name == "ArrayList") && args.len() == 2 {
         type_args.as_ref().and_then(|tys| tys.first().cloned())
     } else {
         None
@@ -2445,6 +2451,35 @@ fn resolve_method_param_ast_tys(
         _ => return None,
     };
     let mut starts: Vec<String> = Vec::new();
+    // w79c(T1)：接口 receiver 的实例方法——iface_methods 存接口声明形参（不含 this），
+    // 按 receiver 的类型实参代入后给 λ 实参注入期望类型。否则泛型接口默认方法的
+    // λ 实参按未代入的 TypeParam/默认 Int64 生成，与调用点（String 等）签名失配
+    // → call_indirect trap（x02 pick()）。
+    if let Some(tps) = ctx.type_params_of.get(&base) {
+        if let Some(cands) = ctx.iface_methods.get(&base).and_then(|m| m.get(method)) {
+            if let Some((ps, _)) = cands
+                .iter()
+                .find(|(ps, _)| ps.len() == args.len())
+                .or_else(|| cands.first())
+            {
+                let subst_params: Vec<Type> = ps
+                    .iter()
+                    .map(|t| {
+                        crate::chir::type_inference::TypeInferenceContext::subst_named_params(
+                            t, tps, &tas,
+                        )
+                    })
+                    .collect();
+                if !subst_params.iter().any(ty_has_type_param) {
+                    let mut out = vec![Type::Struct(base.clone(), tas.clone())];
+                    out.extend(subst_params);
+                    if out.len() == arity {
+                        return Some(out);
+                    }
+                }
+            }
+        }
+    }
     if !tas.is_empty() {
         starts.push(crate::monomorph::mangle_name(&base, &tas));
     }
@@ -3881,14 +3916,40 @@ mod tests {
         let f = p.functions.iter()
             .find(|f| f.name == "A.__static_fields_init")
             .expect("static 字段初始化函数应存在");
-        match &f.body.stmts[0] {
+        // w79a（D4）：初始化器为可能抛出的调用，赋值被包进「无挂起异常才写回」的
+        // 守卫块（Block[Let tmp=call, If(__exc_flag==0){ Assign }]）。取出内层赋值。
+        let first = &f.body.stmts[0];
+        let assign = match first {
+            crate::chir::CHIRStmt::Expr(e) => match &e.kind {
+                crate::chir::CHIRExprKind::Block(b) => {
+                    if let Some(crate::chir::CHIRStmt::Let { value, .. }) = b.stmts.first() {
+                        assert!(
+                            matches!(value.kind, crate::chir::CHIRExprKind::Call { .. }),
+                            "初始化器应降为 initX() 调用，实际 {:?}", value.kind
+                        );
+                    }
+                    match b.stmts.get(1) {
+                    Some(crate::chir::CHIRStmt::Expr(ife)) => match &ife.kind {
+                        crate::chir::CHIRExprKind::If { then_block, .. } if !then_block.stmts.is_empty() => {
+                            &then_block.stmts[0]
+                        }
+                        _ => panic!("守卫块应为 If，实际 {:?}", ife.kind),
+                    },
+                    _ => panic!("守卫块第二条应为 If，实际 {:?}", b.stmts),
+                    }
+                },
+                _ => panic!("应为赋值守卫块，实际 {:?}", e.kind),
+            },
+            other => other,
+        };
+        match assign {
             crate::chir::CHIRStmt::Assign {
                 target: crate::chir::CHIRLValue::Global(g), value,
             } => {
                 assert_eq!(g, "__static_A_x");
                 assert!(
-                    matches!(value.kind, crate::chir::CHIRExprKind::Call { .. }),
-                    "初始化器应降为 initX() 调用，实际 {:?}", value.kind
+                    matches!(value.kind, crate::chir::CHIRExprKind::Local(_)),
+                    "守卫块内的赋值应读回临时局部，实际 {:?}", value.kind
                 );
             }
             other => panic!("应为 static 字段赋值，实际 {:?}", other),

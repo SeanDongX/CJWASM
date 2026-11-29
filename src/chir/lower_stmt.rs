@@ -237,6 +237,46 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
 
+                // w79a（D4）：复合赋值/带调用的赋值，RHS 求值中途抛出（如
+                // `total = total + 10/(j-2)` 除零、`x = x + f()` 的 f 抛出）时，
+                // 异常标志已在 RHS 求值中置位，但本语句入口的 try 守卫早已通过，
+                // 若继续执行 Store 会把「陈旧操作数 + 占位值」写回目标（cjc 不写）。
+                // 故 RHS 可能抛出时先求值到临时局部，仅在没有挂起异常时提交赋值。
+                let value_may_raise =
+                    crate::chir::lower_expr::chir_expr_may_raise(&value_chir);
+                if value_may_raise {
+                    let tmp = self.alloc_local_typed("__asgn_tmp".into(), value_chir.wasm_ty);
+                    let vty = value_chir.ty.clone();
+                    let vw = value_chir.wasm_ty;
+                    let commit = CHIRStmt::Assign {
+                        target: target_chir,
+                        value: crate::chir::CHIRExpr::new(
+                            crate::chir::CHIRExprKind::Local(tmp), vty, vw,
+                        ),
+                    };
+                    let guard = crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::If {
+                            cond: Box::new(self.exc_flag_clear_cond()),
+                            then_block: crate::chir::CHIRBlock {
+                                stmts: vec![commit], result: None,
+                            },
+                            else_block: None,
+                        },
+                        crate::ast::Type::Unit,
+                        wasm_encoder::ValType::I32,
+                    );
+                    return Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: vec![
+                                CHIRStmt::Let { local_idx: tmp, value: value_chir },
+                                CHIRStmt::Expr(guard),
+                            ],
+                            result: None,
+                        }),
+                        crate::ast::Type::Unit,
+                        wasm_encoder::ValType::I32,
+                    )));
+                }
                 Ok(CHIRStmt::Assign {
                     target: target_chir,
                     value: value_chir,

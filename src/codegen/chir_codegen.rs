@@ -1063,7 +1063,7 @@ impl CHIRCodeGen {
             &[ValType::I32],                          // __str_to_rune_array (str) → i32
             // w69d: Rune/字节数组 → String 助手
             &[ValType::I32],                          // __runes_to_str (arr) → i32
-            &[ValType::I32],                          // __arr_bytes_to_str (arr) → i32
+            &[ValType::I32, ValType::I32],            // __arr_bytes_to_str (arr, stride) → i32
             // w70b（项 1）: zip(b) 部分应用闭包调用目标
             &[ValType::I32, ValType::I32],            // __zip_curried (env, a) → i32
             // w70b（项 3）: HashMap.toArray() → Array<(K,V)>
@@ -1771,11 +1771,12 @@ impl CHIRCodeGen {
         // w69d: __str_to_rune_array: (i32) → i32
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32);
-        // w69d: __runes_to_str / __arr_bytes_to_str: (i32) → i32
+        // w69d: __runes_to_str: (i32) → i32
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32);
-        functions.function(ty_i32_i32);
-        rt_type_indices.push(ty_i32_i32);
+        // w79c(D7): __arr_bytes_to_str: (i32 arr, i32 stride) → i32
+        functions.function(ty_i32i32_i32);
+        rt_type_indices.push(ty_i32i32_i32);
         // w70b（项 1）: __zip_curried: (i32, i32) → i32
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
@@ -4827,7 +4828,8 @@ impl CHIRCodeGen {
         f
     }
 
-    /// __str_to_array(str_ptr: i32) -> i32: string → array of i64 (byte codes)
+    /// __str_to_array(str_ptr: i32) -> i32: string → Array<UInt8>（4 字节元素槽，
+    /// 与 cjc `toArray(): Array<UInt8>` 签名及 ArrayGet/ArraySet 的 UInt8 步长一致）
     fn build_rt_str_to_array(alloc_idx: u32) -> wasm_encoder::Function {
         let mem = |offset: u64, align: u32| MemArg { offset, align, memory_index: 0 };
         // locals: 0=str_ptr, 1=len, 2=arr_ptr, 3=i
@@ -4836,10 +4838,10 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Load(mem(0, 2)));
         f.instruction(&Instruction::LocalSet(1));
-        // arr_ptr = alloc(4 + len * 8)
+        // arr_ptr = alloc(4 + len * 4)
         f.instruction(&Instruction::I32Const(4));
         f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::I32Const(8));
+        f.instruction(&Instruction::I32Const(4));
         f.instruction(&Instruction::I32Mul);
         f.instruction(&Instruction::I32Add);
         f.instruction(&Instruction::Call(alloc_idx));
@@ -4858,12 +4860,12 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::I32GeU);
         f.instruction(&Instruction::BrIf(1));
-        // arr_ptr + 4 + i*8 = (i64)byte at str_ptr + 4 + i
+        // arr_ptr + 4 + i*4 = (u8)byte at str_ptr + 4 + i
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::I32Const(4));
         f.instruction(&Instruction::I32Add);
         f.instruction(&Instruction::LocalGet(3));
-        f.instruction(&Instruction::I32Const(8));
+        f.instruction(&Instruction::I32Const(4));
         f.instruction(&Instruction::I32Mul);
         f.instruction(&Instruction::I32Add);
         // load byte from str_ptr + 4 + i
@@ -4873,8 +4875,7 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(3));
         f.instruction(&Instruction::I32Add);
         f.instruction(&Instruction::I32Load8U(mem(0, 0)));
-        f.instruction(&Instruction::I64ExtendI32U);
-        f.instruction(&Instruction::I64Store(mem(0, 3)));
+        f.instruction(&Instruction::I32Store(mem(0, 2)));
         // i++
         f.instruction(&Instruction::LocalGet(3));
         f.instruction(&Instruction::I32Const(1));
@@ -6245,9 +6246,13 @@ impl CHIRCodeGen {
         f
     }
 
-    /// w69d：`__arr_bytes_to_str(arr: i32) -> i32`：`Array<UInt8>`（本实现中以 8 字节
-    /// i64 槽承载，见 `__str_to_array`）→ 直接复制字节为新字符串。
-    /// locals: 1=len 2=i 3=ptr
+    /// w69d / w79c(D7)：`__arr_bytes_to_str(arr: i32, stride: i32) -> i32`：
+    /// 字节数组 → 直接复制字节为新字符串。每个元素取其槽内低字节
+    /// （`load8u(arr + 4 + i*stride)`），按原字节序逐字节拷贝为 String 内容——
+    /// 不按码点解码（UTF-8 字节序列原样保留）。
+    /// `stride` 由调用点按数组元素槽宽给出：`Array<UInt8>` 字面量为 4 字节 i32 槽，
+    /// `String.toArray()` 产出的 i64 槽为 8。
+    /// locals: 2=len 3=i 4=ptr（0=arr 1=stride）
     fn build_rt_arr_bytes_to_str(&self) -> wasm_encoder::Function {
         use wasm_encoder::Instruction::*;
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
@@ -6256,50 +6261,50 @@ impl CHIRCodeGen {
         // len = arr[0]
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(0, 2)));
-        f.instruction(&LocalSet(1));
+        f.instruction(&LocalSet(2));
         // ptr = alloc(4 + len)
         f.instruction(&I32Const(4));
-        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(2));
         f.instruction(&I32Add);
         f.instruction(&Call(alloc_idx));
-        f.instruction(&LocalSet(3));
+        f.instruction(&LocalSet(4));
         // ptr[0] = len
-        f.instruction(&LocalGet(3));
-        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(2));
         f.instruction(&I32Store(mem(0, 2)));
         f.instruction(&I32Const(0));
-        f.instruction(&LocalSet(2));
+        f.instruction(&LocalSet(3));
         f.instruction(&Block(wasm_encoder::BlockType::Empty));
         f.instruction(&Loop(wasm_encoder::BlockType::Empty));
         {
+            f.instruction(&LocalGet(3));
             f.instruction(&LocalGet(2));
-            f.instruction(&LocalGet(1));
             f.instruction(&I32GeU);
             f.instruction(&BrIf(1));
-            // store8(ptr + 4 + i, load8u(arr + 4 + i*8))
-            f.instruction(&LocalGet(3));
+            // store8(ptr + 4 + i, load8u(arr + 4 + i*stride))
+            f.instruction(&LocalGet(4));
             f.instruction(&I32Const(4));
             f.instruction(&I32Add);
-            f.instruction(&LocalGet(2));
+            f.instruction(&LocalGet(3));
             f.instruction(&I32Add);
             f.instruction(&LocalGet(0));
             f.instruction(&I32Const(4));
             f.instruction(&I32Add);
-            f.instruction(&LocalGet(2));
-            f.instruction(&I32Const(8));
+            f.instruction(&LocalGet(3));
+            f.instruction(&LocalGet(1));
             f.instruction(&I32Mul);
             f.instruction(&I32Add);
             f.instruction(&I32Load8U(mem(0, 0)));
             f.instruction(&I32Store8(mem(0, 0)));
-            f.instruction(&LocalGet(2));
+            f.instruction(&LocalGet(3));
             f.instruction(&I32Const(1));
             f.instruction(&I32Add);
-            f.instruction(&LocalSet(2));
+            f.instruction(&LocalSet(3));
             f.instruction(&Br(0));
         }
         f.instruction(&End);
         f.instruction(&End);
-        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(4));
         f.instruction(&End);
         f
     }
