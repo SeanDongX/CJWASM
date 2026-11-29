@@ -4220,6 +4220,17 @@ impl<'a> LoweringContext<'a> {
                         Some(t) => t,
                         None => self.type_ctx.infer_expr(object)?,
                     }
+                } else if let Some(t) = self
+                    .chained_receiver_ty(object)
+                    .filter(Self::is_container_struct_ty)
+                {
+                    // w84a（r05）：链式 receiver（如 `ns.clone().toArray()`）按
+                    // 逐层局部精确类型推导。仅当结果为容器 struct 时采用——type_ctx
+                    // 会把 ArrayList/HashSet/HashMap 扁平化为 Array/标量，这类覆盖
+                    // 是必要的；普通用户类（如 `Cell<T>`）的链式方法 type_ctx 通常
+                    // 已能正确解析，局部推导可能因 extend<T> 特化函数名缺项退化，
+                    // 故不覆盖（避免 w74a 类派发回归）。
+                    t
                 } else {
                     self.type_ctx.infer_expr(object)?
                 };
@@ -17134,9 +17145,18 @@ impl<'a> LoweringContext<'a> {
         if let Expr::Block(stmts, block_result) = expr {
             let mut block = self.lower_stmts_to_block(stmts)?;
             if let Some(result_expr) = block_result {
-                if block.result.is_none() {
-                    block.result = Some(Box::new(self.lower_expr(result_expr)?));
+                // w84a（r09/p4）：显式尾表达式才是块的值。若语句列表末句本身是
+                // 非 Unit 表达式，`lower_stmts_to_block` 会把它当作隐式结果放入
+                // `block.result`；此时若直接 `if block.result.is_none()` 才写入
+                // 尾表达式，尾表达式会被静默丢弃——
+                // `{ advance(); if (c) { a } else { b } }` 中解析器把最后的
+                // if-else 作为块尾表达式，而 advance() 成为末语句，导致整个
+                // if-else 分支（及其副作用）不生成。此处把隐式结果降级为先求值
+                // 的语句（保留副作用），再以尾表达式作为块结果。
+                if let Some(prev) = block.result.take() {
+                    block.stmts.push(crate::chir::CHIRStmt::Expr(*prev));
                 }
+                block.result = Some(Box::new(self.lower_expr(result_expr)?));
             }
             return Ok(block);
         }
@@ -17860,6 +17880,45 @@ impl<'a> LoweringContext<'a> {
             return self.func_return_types.get(&key).cloned();
         }
         None
+    }
+
+    /// w84a（r05/D-GC1）：链式 receiver 的静态类型 —— 逐层用 lowering 阶段记录的
+    /// 局部 AST 类型（`local_ast_types`，比 type_ctx 的预收集推断更精确）修正 Var
+    /// 接收者，再按方法返回类型向外传播。
+    ///
+    /// 动机：`let ns = neighbors(u); let sortable = ns.clone().toArray()` 中
+    /// `ns` 的精确类型是 `ArrayList<Edge>`（记录在 local_ast_types），但
+    /// type_ctx.locals 只按预收集推断为 `Array<Edge>` 或标量。外层 `toArray()`
+    /// 的接收者 `ns.clone()` 经 type_ctx 推断成 `Array` 后误走「Array.toArray 恒等」
+    /// 分支，把 ArrayList 布局对象（[size][cap][data]）当原生数组用——
+    /// 元素从偏移 4（capacity）起读，得到垃圾指针（BFS 队列永不再增长、字符串
+    /// 引用读成 NUL）。按局部精确类型逐层推导即可正确分派到
+    /// ArrayList.clone / ArrayList.toArray。
+    fn chained_receiver_ty(&self, object: &Expr) -> Option<crate::ast::Type> {
+        match object {
+            Expr::Var(name) => self
+                .local_ast_types
+                .get(name)
+                .cloned()
+                .or_else(|| self.type_ctx.locals.get(name.as_str()).cloned())
+                .or_else(|| self.type_ctx.infer_expr(object).ok()),
+            Expr::MethodCall { object: inner, method, args, .. } => {
+                let recv = self.chained_receiver_ty(inner)?;
+                self.type_ctx.infer_method_return(&recv, method, args).ok()
+            }
+            _ => self.type_ctx.infer_expr(object).ok(),
+        }
+    }
+
+    /// w84a：链式 receiver 覆盖仅限容器 struct —— type_ctx 预收集推断把
+    /// ArrayList/LinkedList/ArrayStack/HashSet/HashMap 等扁平化为 Array/标量，
+    /// 用局部精确类型覆盖是必要的；普通用户类的链式方法 type_ctx 一般已正确。
+    fn is_container_struct_ty(t: &crate::ast::Type) -> bool {
+        matches!(t, crate::ast::Type::Struct(n, _) if matches!(
+            n.as_str(),
+            "ArrayList" | "LinkedList" | "ArrayStack" | "HashSet" | "HashMap"
+                | "String" | "StringBuilder"
+        ))
     }
 
     /// w79b（D5）：`name` 是否为 `cls` 某个祖先接口声明的成员函数（接口只有
@@ -23744,5 +23803,67 @@ mod tests {
             Type::Int32, ValType::I32,
         );
         assert!(chir_expr_may_raise(&div), "除法可能抛出（除零）");
+    }
+
+    #[test]
+    fn test_w84a_block_result_overrides_implicit_stmt_value() {
+        // w84a（r09/p4）：`{ discard(); if (c) { .. } else { .. } }` —— 解析器把
+        // 末尾 if-else 作为块尾表达式，而 discard() 成为末语句。lower_stmts_to_block
+        // 会把末语句的非 Unit 值当作隐式结果；块尾表达式必须覆盖它，且隐式结果
+        // 需降级为语句保留副作用（此前整个 if-else 被静默丢弃）。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let block = Expr::Block(
+            vec![Stmt::Expr(Expr::Integer(5))],
+            Some(Box::new(Expr::Bool(true))),
+        );
+        let chir_block = ctx.lower_expr_to_block(&block).unwrap();
+        assert_eq!(chir_block.stmts.len(), 1, "隐式结果应降级为语句");
+        assert!(matches!(
+            &chir_block.stmts[0],
+            CHIRStmt::Expr(CHIRExpr { kind: CHIRExprKind::Integer(5), .. })
+        ));
+        match chir_block.result.as_deref() {
+            Some(CHIRExpr { kind: CHIRExprKind::Bool(true), .. }) => {}
+            other => panic!("块尾表达式应作为块结果，实际 {:?}", other.map(|e| &e.kind)),
+        }
+    }
+
+    #[test]
+    fn test_w84a_chained_receiver_ty_uses_local_exact_type() {
+        // w84a（r05）：链式 receiver `ns.clone().toArray()` 按 local_ast_types 的
+        // 精确类型（ArrayList<Edge>）逐层推导，而不是退化为 Array。
+        let ctx_type = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&ctx_type, &fi, &fp, &so, &co, &ci);
+        let edge = Type::Struct("Edge".into(), vec![]);
+        let al = Type::Struct("ArrayList".into(), vec![edge.clone()]);
+        ctx.local_ast_types.insert("ns".into(), al.clone());
+
+        assert_eq!(ctx.chained_receiver_ty(&Expr::Var("ns".into())), Some(al.clone()));
+
+        let clone_call = Expr::MethodCall {
+            object: Box::new(Expr::Var("ns".into())),
+            method: "clone".into(),
+            args: vec![],
+            named_args: vec![],
+            type_args: None,
+        };
+        assert_eq!(ctx.chained_receiver_ty(&clone_call), Some(al.clone()));
+        let to_array = Expr::MethodCall {
+            object: Box::new(clone_call),
+            method: "toArray".into(),
+            args: vec![],
+            named_args: vec![],
+            type_args: None,
+        };
+        assert_eq!(
+            ctx.chained_receiver_ty(&to_array),
+            Some(Type::Array(Box::new(edge)))
+        );
     }
 }

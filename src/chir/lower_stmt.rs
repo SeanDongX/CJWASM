@@ -1735,6 +1735,30 @@ impl<'a> LoweringContext<'a> {
         })
     }
 
+    /// w84a（r09/D-GC2）：循环体首的挂起异常检查 —— `if (__exc_flag) { break }`。
+    ///
+    /// w81b 用 `if (!__exc_flag)` 守卫普通语句实现抛出后的语句跳过，但循环条件
+    /// 不含异常标志：被调函数抛出后（置位 `__exc_flag` 并返回默认值），循环体
+    /// 语句被跳过而计数器不再前进，`while (i < n)` 永不退出——表现为死循环
+    /// （解释器探针 b83_r09 的 `stmts.add(parseStmt())` 无限增长直至堆耗尽
+    /// `unreachable`）。在每个循环体首检测标志并 break，使异常能逐层展开到
+    /// 函数边界（外层循环/语句守卫继续传播，直至 try 分派或函数返回）。
+    /// break 置于体首而非体尾：`continue` 回跳后也能立即检出。
+    fn exc_pending_break_stmt(&self) -> CHIRStmt {
+        CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::If {
+                cond: Box::new(self.exc_flag_get()),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![CHIRStmt::Break],
+                    result: None,
+                },
+                else_block: None,
+            },
+            crate::ast::Type::Unit,
+            wasm_encoder::ValType::I32,
+        ))
+    }
+
     /// w80b：降低循环体并维护 `LoopCtx` 栈。若循环体内确有跨 try-finally 的
     /// break/continue（按需分配了挂起标志局部），则在循环体首显式清零，避免异常
     /// 路径下挂起标志残留到后续迭代。
@@ -1752,6 +1776,8 @@ impl<'a> LoweringContext<'a> {
                 ),
             });
         }
+        // w84a：异常挂起时立即退出循环，交由外层守卫/调用方继续传播。
+        block.stmts.insert(0, self.exc_pending_break_stmt());
         Ok(block)
     }
 
@@ -3464,5 +3490,32 @@ mod tests {
         let dbg = format!("{:?}", chir);
         assert!(dbg.contains("ConcurrentModificationException"));
         assert!(dbg.contains("While"));
+    }
+
+    #[test]
+    fn test_w84a_loop_body_breaks_on_pending_exception() {
+        // w84a（r09/D-GC2）：循环体首必须有 `if (__exc_flag) { break }`，
+        // 使被调函数抛出后（标志置位、返回默认值）循环终止而不再无限迭代。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let stmt = Stmt::While {
+            cond: Expr::Bool(true),
+            body: vec![Stmt::Expr(Expr::Integer(1))],
+        };
+        let chir = ctx.lower_stmt(&stmt).unwrap();
+        let CHIRStmt::While { body, .. } = chir else {
+            panic!("While 语句应降低为 CHIRStmt::While");
+        };
+        let CHIRStmt::Expr(crate::chir::CHIRExpr {
+            kind: crate::chir::CHIRExprKind::If { cond, then_block, .. }, ..
+        }) = &body.stmts[0] else {
+            panic!("循环体首应为异常检查 if，实际 {:?}", body.stmts.first().map(|s| format!("{:?}", s)));
+        };
+        let cond_dbg = format!("{:?}", cond);
+        assert!(cond_dbg.contains("__exc_flag"), "守卫条件应读取 __exc_flag");
+        assert!(matches!(then_block.stmts.first(), Some(CHIRStmt::Break)));
     }
 }

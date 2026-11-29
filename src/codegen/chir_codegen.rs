@@ -10310,6 +10310,19 @@ impl CHIRCodeGen {
                     } else {
                         func.instruction(&Instruction::I32ShrU);
                     }
+                } else if matches!(op, BinOp::Div | BinOp::Mod)
+                    && Self::is_unsigned_int_ty(&expr.ty)
+                    && matches!(operand_ty, ValType::I32 | ValType::I64)
+                {
+                    // w84a（D-U64-1）：无符号整数的除法/取模必须用 div_u/rem_u。
+                    // 此前统一发 div_s/rem_s，UInt64.Max（i64 位模式 -1）做
+                    // `/`、`%` 得 0 / -1（打印回 18446744073709551615）。
+                    let is_div = matches!(op, BinOp::Div);
+                    if operand_ty == ValType::I64 {
+                        func.instruction(if is_div { &Instruction::I64DivU } else { &Instruction::I64RemU });
+                    } else {
+                        func.instruction(if is_div { &Instruction::I32DivU } else { &Instruction::I32RemU });
+                    }
                 } else {
                     self.emit_binary_op(op, operand_ty, func);
                 }
