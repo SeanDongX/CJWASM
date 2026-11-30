@@ -1901,6 +1901,7 @@ impl Parser {
                     visibility: visibility.clone(),
                     is_mut,
                     is_const,
+                    file_id: 0,
                 })
                 .collect());
         }
@@ -1946,6 +1947,7 @@ impl Parser {
             visibility,
             is_mut,
             is_const,
+            file_id: 0,
         }])
     }
 

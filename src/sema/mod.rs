@@ -531,6 +531,8 @@ pub fn validate_program_with_cross_package(
     check_local_function_redefinitions(program, &mut errors);
     // 3.2.3.1(4)：顶层变量须先定义后使用（初始化式不得引用其后声明的顶层变量）。
     check_top_level_const_ordering(program, &mut errors);
+    // w117c：3.3.2.2(9)/(10)：跨文件顶层变量初始化不得形成文件级循环依赖。
+    check_top_level_cross_file_init_cycles(program, &mut errors);
     // 3.2.3.2(3)/(6)：局部变量 / 局部函数先使用后声明。
     check_use_before_declaration(program, &mut errors);
     // 3.2.3.3(1)：类型的成员名仅在类型内部可见；顶层自由函数不能无资格引用
@@ -3391,23 +3393,27 @@ fn type_display(ty: &Type) -> String {
 /// `Program.constants` 保留顶层 `let/var/const` 的源码顺序。若某个顶层变量的
 /// 初始化式引用了在它**之后**才声明的顶层变量，即为“使用前未定义”。
 /// 仅比较“同属 `constants` 的名字”，函数/类型/导入名不参与，避免误报。
+///
+/// w117c：该规则仅在同一源文件内生效（3.2.3.1(3)：其它文件的顶层变量在整包
+/// 可见，不受声明顺序限制）。多文件合并时 `file_id` 标记来源文件，仅当引用
+/// 双方来自同一文件时才判定。
 fn check_top_level_const_ordering(program: &Program, errors: &mut Vec<SemanticError>) {
     if program.constants.len() < 2 {
         return;
     }
-    let position: HashMap<&str, usize> = program
+    let position: HashMap<&str, (usize, u32)> = program
         .constants
         .iter()
         .enumerate()
-        .map(|(i, c)| (c.name.as_str(), i))
+        .map(|(i, c)| (c.name.as_str(), (i, c.file_id)))
         .collect();
     let mut reported: HashSet<(usize, String)> = HashSet::new();
     for (i, c) in program.constants.iter().enumerate() {
         let mut refs: Vec<String> = Vec::new();
         collect_expr_direct_refs(&c.init, &mut refs);
         for r in refs {
-            if let Some(&j) = position.get(r.as_str()) {
-                if j > i && reported.insert((i, r.clone())) {
+            if let Some(&(j, ref_file)) = position.get(r.as_str()) {
+                if j > i && ref_file == c.file_id && reported.insert((i, r.clone())) {
                     errors.push(SemanticError {
                         message: format!(
                             "顶层变量 '{}' 的初始化引用了其后才声明的顶层变量 '{}'（3.2.3.1(4)）",
@@ -3417,6 +3423,104 @@ fn check_top_level_const_ordering(program: &Program, errors: &mut Vec<SemanticEr
                 }
             }
         }
+    }
+}
+
+/// w117c：3.3.2.2(9)/(10) 顶层变量的初始化不得在**多个源文件之间形成循环依赖**
+/// （编译器无法为全局变量确定初始化顺序）。
+///
+/// 跨文件的顶层变量相互可见（3.2.3.1(3)），初始化式可引用其它文件的顶层变量
+/// ——只要文件级依赖可拓扑排序；一旦多个文件相互依赖（如 a.cj 的 `x = y` 依赖
+/// b.cj 的 y，而 b.cj 的 `y = x` 又依赖 a.cj 的 x），即报错。单文件内部的前向
+/// 引用由 [`check_top_level_const_ordering`] 负责，本检查只处理跨文件边。
+fn check_top_level_cross_file_init_cycles(program: &Program, errors: &mut Vec<SemanticError>) {
+    if program.constants.len() < 2 {
+        return;
+    }
+    // 顶层变量名 → 声明所在文件（同名多处声明时无法确定，跳过）。
+    let mut decl_file: HashMap<&str, Option<u32>> = HashMap::new();
+    for c in &program.constants {
+        match decl_file.get(c.name.as_str()) {
+            None => {
+                decl_file.insert(c.name.as_str(), Some(c.file_id));
+            }
+            Some(_) => {
+                decl_file.insert(c.name.as_str(), None);
+            }
+        }
+    }
+    // 文件级依赖图：file → 其初始化式引用的其它文件集合。
+    let mut edges: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut files: HashSet<u32> = HashSet::new();
+    for c in &program.constants {
+        files.insert(c.file_id);
+        let mut refs: Vec<String> = Vec::new();
+        collect_expr_direct_refs(&c.init, &mut refs);
+        for r in refs {
+            if let Some(Some(g)) = decl_file.get(r.as_str()) {
+                if *g != c.file_id {
+                    edges.entry(c.file_id).or_default().insert(*g);
+                }
+            }
+        }
+    }
+    // 找出位于环中的文件（DFS 着色）。
+    let mut color: HashMap<u32, u8> = HashMap::new(); // 0=白 1=灰 2=黑
+    let mut in_cycle: HashSet<u32> = HashSet::new();
+    fn dfs(
+        f: u32,
+        edges: &HashMap<u32, HashSet<u32>>,
+        color: &mut HashMap<u32, u8>,
+        stack: &mut Vec<u32>,
+        in_cycle: &mut HashSet<u32>,
+    ) {
+        color.insert(f, 1);
+        stack.push(f);
+        if let Some(nexts) = edges.get(&f) {
+            let mut list: Vec<u32> = nexts.iter().copied().collect();
+            list.sort_unstable();
+            for g in list {
+                match color.get(&g).copied().unwrap_or(0) {
+                    0 => dfs(g, edges, color, stack, in_cycle),
+                    1 => {
+                        // 回边：从 g 在栈中的位置到栈顶的结点都在环里。
+                        if let Some(pos) = stack.iter().position(|&x| x == g) {
+                            for &n in &stack[pos..] {
+                                in_cycle.insert(n);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        color.insert(f, 2);
+    }
+    let mut order: Vec<u32> = files.iter().copied().collect();
+    order.sort_unstable();
+    for f in order {
+        if color.get(&f).copied().unwrap_or(0) == 0 {
+            let mut stack = Vec::new();
+            dfs(f, &edges, &mut color, &mut stack, &mut in_cycle);
+        }
+    }
+    if !in_cycle.is_empty() {
+        // 环内文件的顶层变量名（排序保证确定性）。
+        let mut names: Vec<&str> = program
+            .constants
+            .iter()
+            .filter(|c| in_cycle.contains(&c.file_id))
+            .map(|c| c.name.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        errors.push(SemanticError {
+            message: format!(
+                "顶层变量的初始化在多个源文件间存在循环依赖（3.3.2.2(9)）：{}",
+                names.join(", ")
+            ),
+        });
     }
 }
 
@@ -3505,6 +3609,7 @@ fn check_top_level_name_collisions(program: &Program, errors: &mut Vec<SemanticE
         record(&mut seen, name, "type", "type 别名", report_same_kind, errors);
     }
 }
+
 
 // ─── 03 章：保留关键字不得用作声明名 ───────────────────────────────────────
 

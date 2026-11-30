@@ -1004,7 +1004,7 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
         constants: vec![],
     };
 
-    for prog in programs {
+    for (file_idx, prog) in programs.into_iter().enumerate() {
         if merged.package_name.is_none() && prog.package_name.is_some() {
             merged.package_name = prog.package_name;
         }
@@ -1016,7 +1016,13 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
         merged.functions.extend(prog.functions);
         merged.extends.extend(prog.extends);
         merged.type_aliases.extend(prog.type_aliases);
+        let const_start = merged.constants.len();
         merged.constants.extend(prog.constants);
+        // w117c：为每个源文件的顶层绑定打上文件编号，供 3.2.3.1(4)
+        // 「同文件内先定义后使用」判定（跨文件可见，不受声明顺序限制）。
+        for c in &mut merged.constants[const_start..] {
+            c.file_id = file_idx as u32;
+        }
         merged.attr_meta.merge(prog.attr_meta);
     }
 

@@ -471,6 +471,12 @@ fn global_const_ty(c: &crate::ast::ConstDef) -> Ty {
         if matches!(init_ty, Ty::Option(_) | Ty::User(_)) {
             return init_ty;
         }
+        // w117c：无类型标注的顶层绑定若以元组/数组字面量初始化，登记为聚合类型，
+        // 而非退化为占位的 Int64。否则后续 `gTuple = (2.2, 3.3)` 这种再赋值
+        // 会被误判为「Int64 赋元组」（03_03_02_02_a01 正例）。
+        if matches!(init_ty, Ty::Tuple(_) | Ty::Array(_)) {
+            return init_ty;
+        }
     }
     declared
 }
