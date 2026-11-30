@@ -15283,7 +15283,7 @@ impl<'a> LoweringContext<'a> {
                 let Some(fi) = self.gc_hm_fn("put", l) else { return Ok(None) };
                 let obj = self.lower_expr(object)?;
                 let obj = self.insert_cast_if_needed(obj, map_wasm);
-                let key = self.lower_expr(&args[0])?;
+                let key = self.lower_expr_expected(&args[0], Some(&l.key_ty))?;
                 let key = self.insert_cast_if_needed(key, key_wasm);
                 let val = self.lower_expr(&args[1])?;
                 let val = self.insert_cast_if_needed(val, val_wasm);
@@ -15299,7 +15299,7 @@ impl<'a> LoweringContext<'a> {
                 if is_ref_val {
                     let obj = self.lower_expr(object)?;
                     let obj = self.insert_cast_if_needed(obj, map_wasm);
-                    let key = self.lower_expr(&args[0])?;
+                    let key = self.lower_expr_expected(&args[0], Some(&l.key_ty))?;
                     let key = self.insert_cast_if_needed(key, key_wasm);
                     let wasm = self.gc_wasm_ty(&opt_ty);
                     return Ok(Some(CHIRExpr::new(
@@ -15311,7 +15311,7 @@ impl<'a> LoweringContext<'a> {
                 let Some(con_idx) = self.gc_hm_fn("contains", l) else { return Ok(None) };
                 let obj = self.lower_expr(object)?;
                 let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
-                let key = self.lower_expr(&args[0])?;
+                let key = self.lower_expr_expected(&args[0], Some(&l.key_ty))?;
                 let key = self.insert_cast_if_needed(key, key_wasm.clone());
                 let obj_l = self.alloc_local_typed("__gchmg_obj".into(), map_wasm);
                 let key_l = self.alloc_local_typed("__gchmg_key".into(), key_wasm);
@@ -15367,7 +15367,7 @@ impl<'a> LoweringContext<'a> {
                 let Some(fi) = self.gc_hm_fn("contains", l) else { return Ok(None) };
                 let obj = self.lower_expr(object)?;
                 let obj = self.insert_cast_if_needed(obj, map_wasm);
-                let key = self.lower_expr(&args[0])?;
+                let key = self.lower_expr_expected(&args[0], Some(&l.key_ty))?;
                 let key = self.insert_cast_if_needed(key, key_wasm);
                 Ok(Some(CHIRExpr::new(
                     CHIRExprKind::Call { func_idx: fi, args: vec![obj, key] },
@@ -15381,7 +15381,7 @@ impl<'a> LoweringContext<'a> {
                 if is_ref_val {
                     let obj = self.lower_expr(object)?;
                     let obj = self.insert_cast_if_needed(obj, map_wasm);
-                    let key = self.lower_expr(&args[0])?;
+                    let key = self.lower_expr_expected(&args[0], Some(&l.key_ty))?;
                     let key = self.insert_cast_if_needed(key, key_wasm);
                     let wasm = self.gc_wasm_ty(&opt_ty);
                     return Ok(Some(CHIRExpr::new(
@@ -15393,7 +15393,7 @@ impl<'a> LoweringContext<'a> {
                 let Some(con_idx) = self.gc_hm_fn("contains", l) else { return Ok(None) };
                 let obj = self.lower_expr(object)?;
                 let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
-                let key = self.lower_expr(&args[0])?;
+                let key = self.lower_expr_expected(&args[0], Some(&l.key_ty))?;
                 let key = self.insert_cast_if_needed(key, key_wasm.clone());
                 let obj_l = self.alloc_local_typed("__gchmr_obj".into(), map_wasm);
                 let key_l = self.alloc_local_typed("__gchmr_key".into(), key_wasm);
@@ -15913,7 +15913,7 @@ impl<'a> LoweringContext<'a> {
                 let Some(fi) = self.gc_hs_fn("add", l) else { return Ok(None) };
                 let obj = self.lower_expr(object)?;
                 let obj = self.insert_cast_if_needed(obj, set_wasm);
-                let key = self.lower_expr(&args[0])?;
+                let key = self.lower_expr_expected(&args[0], Some(&l.elem_ty))?;
                 let key = self.insert_cast_if_needed(key, key_wasm);
                 Ok(Some(CHIRExpr::new(
                     CHIRExprKind::Call { func_idx: fi, args: vec![obj, key] },
@@ -15925,7 +15925,7 @@ impl<'a> LoweringContext<'a> {
                 let Some(fi) = self.gc_hs_fn("contains", l) else { return Ok(None) };
                 let obj = self.lower_expr(object)?;
                 let obj = self.insert_cast_if_needed(obj, set_wasm);
-                let key = self.lower_expr(&args[0])?;
+                let key = self.lower_expr_expected(&args[0], Some(&l.elem_ty))?;
                 let key = self.insert_cast_if_needed(key, key_wasm);
                 Ok(Some(CHIRExpr::new(
                     CHIRExprKind::Call { func_idx: fi, args: vec![obj, key] },
@@ -15937,7 +15937,7 @@ impl<'a> LoweringContext<'a> {
                 let Some(fi) = self.gc_hs_fn("remove", l) else { return Ok(None) };
                 let obj = self.lower_expr(object)?;
                 let obj = self.insert_cast_if_needed(obj, set_wasm);
-                let key = self.lower_expr(&args[0])?;
+                let key = self.lower_expr_expected(&args[0], Some(&l.elem_ty))?;
                 let key = self.insert_cast_if_needed(key, key_wasm);
                 Ok(Some(CHIRExpr::new(
                     CHIRExprKind::Call { func_idx: fi, args: vec![obj, key] },
@@ -24364,7 +24364,7 @@ impl<'a> LoweringContext<'a> {
                 let val_wasm = self.gc_wasm_ty(&val_ty);
                 let obj = self.lower_expr(array)?;
                 let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
-                let key = self.lower_expr(index)?;
+                let key = self.lower_expr_expected(index, Some(&k_ty))?;
                 let key = self.insert_cast_if_needed(key, key_wasm.clone());
                 let arr_l = self.alloc_local_typed("__gchmi_obj".into(), map_wasm);
                 let key_l = self.alloc_local_typed("__gchmi_key".into(), key_wasm);

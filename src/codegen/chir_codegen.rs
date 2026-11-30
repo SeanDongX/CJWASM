@@ -3606,6 +3606,15 @@ impl CHIRCodeGen {
         matches!(k, crate::ast::Type::String)
     }
 
+    /// GC hash 键是否可能为 null ref（`Option<ref>` 键族：None = ref.null）。
+    /// 这类键族的「墓碑」不能用 key==null 表示（None 键本身即为空引用），
+    /// 改用 entry.hash == -1 标记（见 `gc_hash_emit_tombstone`）。
+    fn gc_hash_null_key_ok(&self, k: &crate::ast::Type) -> bool {
+        let is_option = matches!(k, crate::ast::Type::Option(_))
+            || matches!(k, crate::ast::Type::Struct(n, a) if n == "Option" && a.len() == 1);
+        is_option && matches!(self.gc_types.gc_wasm_ty(k), ValType::Ref(_))
+    }
+
     /// 压入键的 i64 哈希。
     fn gc_hash_emit_hash(&self, f: &mut wasm_encoder::Function, key_local: u32, is_str: bool) {
         use wasm_encoder::Instruction::*;
@@ -3663,15 +3672,33 @@ impl CHIRCodeGen {
         f.instruction(&LocalSet(idx_local));
     }
 
-    /// 条目键是否为墓碑（key == null）。
-    fn gc_hash_emit_tombstone(f: &mut wasm_encoder::Function, entry_s: u32, entry_local: u32) {
+    /// 条目是否为墓碑。普通键族：key == null；`Option<ref>` 键族（None 合法为
+    /// null ref）：hash == -1（见 `gc_hash_null_key_ok`）。
+    fn gc_hash_emit_tombstone(
+        &self,
+        f: &mut wasm_encoder::Function,
+        entry_s: u32,
+        entry_local: u32,
+        null_key_ok: bool,
+    ) {
         use wasm_encoder::Instruction::*;
-        f.instruction(&LocalGet(entry_local));
-        f.instruction(&StructGet {
-            struct_type_index: entry_s,
-            field_index: crate::chir::gc::HME_FIELD_KEY,
-        });
-        f.instruction(&RefIsNull);
+        if null_key_ok {
+            // `Option<ref>` 键族：key==null 是合法的 None 键，墓碑以 hash==-1 标记。
+            f.instruction(&LocalGet(entry_local));
+            f.instruction(&StructGet {
+                struct_type_index: entry_s,
+                field_index: crate::chir::gc::HME_FIELD_HASH,
+            });
+            f.instruction(&I64Const(-1));
+            f.instruction(&I64Eq);
+        } else {
+            f.instruction(&LocalGet(entry_local));
+            f.instruction(&StructGet {
+                struct_type_index: entry_s,
+                field_index: crate::chir::gc::HME_FIELD_KEY,
+            });
+            f.instruction(&RefIsNull);
+        }
     }
 
     /// 向 map/set 的 order 表追加条目引用（局部：order_new_local/ i_local）。
@@ -3991,7 +4018,7 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(6));
         f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
         f.instruction(&LocalSet(7));
-        Self::gc_hash_emit_tombstone(&mut f, entry_s, 7);
+        self.gc_hash_emit_tombstone(&mut f, entry_s, 7, self.gc_hash_null_key_ok(&l.key_ty));
         f.instruction(&If(BlockType::Empty));
         // 墓碑：记录首个
         f.instruction(&LocalGet(8));
@@ -4096,7 +4123,7 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(5));
         f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
         f.instruction(&LocalSet(6));
-        Self::gc_hash_emit_tombstone(&mut f, entry_s, 6);
+        self.gc_hash_emit_tombstone(&mut f, entry_s, 6, self.gc_hash_null_key_ok(&l.key_ty));
         f.instruction(&If(BlockType::Empty));
         f.instruction(&Else);
         f.instruction(&LocalGet(6));
@@ -4188,7 +4215,7 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(5));
         f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
         f.instruction(&LocalSet(6));
-        Self::gc_hash_emit_tombstone(&mut f, entry_s, 6);
+        self.gc_hash_emit_tombstone(&mut f, entry_s, 6, self.gc_hash_null_key_ok(&l.key_ty));
         f.instruction(&If(BlockType::Empty));
         f.instruction(&Else);
         f.instruction(&LocalGet(6));
@@ -4201,6 +4228,12 @@ impl CHIRCodeGen {
         // 墓碑覆盖
         f.instruction(&StructNewDefault(entry_s));
         f.instruction(&LocalSet(9));
+        if self.gc_hash_null_key_ok(&l.key_ty) {
+            // Option<ref> 键族：以 hash==-1 标记墓碑（key 可为合法 None）。
+            f.instruction(&LocalGet(9));
+            f.instruction(&I64Const(-1));
+            f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        }
         f.instruction(&LocalGet(0));
         f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
         f.instruction(&LocalGet(3));
@@ -4471,7 +4504,7 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(5));
         f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
         f.instruction(&LocalSet(6));
-        Self::gc_hash_emit_tombstone(&mut f, entry_s, 6);
+        self.gc_hash_emit_tombstone(&mut f, entry_s, 6, self.gc_hash_null_key_ok(&l.elem_ty));
         f.instruction(&If(BlockType::Empty));
         f.instruction(&LocalGet(7));
         f.instruction(&I32Const(-1));
@@ -4555,7 +4588,7 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(5));
         f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
         f.instruction(&LocalSet(6));
-        Self::gc_hash_emit_tombstone(&mut f, entry_s, 6);
+        self.gc_hash_emit_tombstone(&mut f, entry_s, 6, self.gc_hash_null_key_ok(&l.elem_ty));
         f.instruction(&If(BlockType::Empty));
         f.instruction(&Else);
         f.instruction(&LocalGet(6));
@@ -4635,7 +4668,7 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(5));
         f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
         f.instruction(&LocalSet(6));
-        Self::gc_hash_emit_tombstone(&mut f, entry_s, 6);
+        self.gc_hash_emit_tombstone(&mut f, entry_s, 6, self.gc_hash_null_key_ok(&l.elem_ty));
         f.instruction(&If(BlockType::Empty));
         f.instruction(&Else);
         f.instruction(&LocalGet(6));
@@ -4648,6 +4681,12 @@ impl CHIRCodeGen {
         // 墓碑
         f.instruction(&StructNewDefault(entry_s));
         f.instruction(&LocalSet(9));
+        if self.gc_hash_null_key_ok(&l.elem_ty) {
+            // Option<ref> 元素族：以 hash==-1 标记墓碑（key 可为合法 None）。
+            f.instruction(&LocalGet(9));
+            f.instruction(&I64Const(-1));
+            f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        }
         f.instruction(&LocalGet(0));
         f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
         f.instruction(&LocalGet(3));

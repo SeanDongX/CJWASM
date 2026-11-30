@@ -1,6 +1,6 @@
 # GC 迁移完成度矩阵
 
-> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 20 更新 · 2026-11-30
+> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 21 更新 · 2026-11-30
 > 口径：默认路径 = 无 `CJWASM_GC`；`--gc` = `CJWASM_GC=1`（自动安全网）；
 > `proto` = 额外置 `CJWASM_GC_IFACE_PROTO=1`；`tuple` = 额外置
 > `CJWASM_GC_TUPLE_PROTO=1`。运行期判定一律以 wasmtime 51 实跑为准
@@ -12,15 +12,16 @@
 |---|---|---|---|---|
 | 叶子 / 开放类实例 | 线性 bump 分配 | GC `struct $C`（`(ref $C)`） | 安全网把含不可迁移字段的类排除 | G1/G5 |
 | 类继承 | 线性 `[vtable][fields]` | flatten 子类 + `supertype_idx` | 同上 | wasm struct subtyping |
-| 值 struct（无接口实现） | 线性值 | GC `struct $S`（字段全可迁移时） | 字段含 `Any`/裸类引用时排除 | G2 |
+| 值 struct（无接口实现） | 线性值 | **保持线性**（未迁移） | `gc.rs` 仅登记 class 与 `$IBox$`；G2 值 struct 迁移未启用 | 阶段 21 核实：原先「GC `struct $S`」不成立 |
 | 枚举 | 线性 tagged | 线性 tagged（未迁移） | — | 暂列未迁移 |
+| `Result` | 线性 tagged（`Type::Result` → `i32`） | 线性 tagged（未迁移） | — | 阶段 21b；`Ok/Err` 按枚举变体构造，见 `STAGE21_EVALUATION.md` |
 | 接口静态类型（class-only 实现者） | 线性 i32 指针 | `(ref null $GObject)` | 自动使能（9a）；env 可强制 | 7b/7c |
 | 接口静态类型（struct/枚举实现者） | 线性 i32 指针 | `(ref null $GObject)` + `$IBox$<T>` 装箱 | **仅 env 强制 proto**（16a）；自动仍回退线性 | 显式存储点（数组元素写 / 接口字段写）18a、构造实参 / 静态字段写 / `ArrayList<接口>` 元素写 / 静态方法实参 19a 补齐，见 §3/§6 |
 | 接口默认方法体 | 线性 | 线性（prototype 自动关闭该程序） | `has_default_method_iface` 阻止自动开启；env 强制 proto 已合法（16a-0） | 见 §6 |
 | `Any` | 线性 `[tag][payload]` | GC `$AnyBox` struct | 值 struct 含 Any 字段时整程序回退线性 | 阶段 10a |
 | `String` | 线性 `[len][utf8]` | GC `$Str = array (mut i8)` | 出现线性承载位置 / 未支持方法时整程序回退线性 | G8 |
 | `Option<类/接口/String/Any>` | 线性 `[tag][ptr]` | 可空 typed ref（None=null） | 载荷族不可迁移时回退线性 | G3 / 2.2 |
-| `Option<值类型>` | 线性 | 线性（未迁移） | — | 暂列未迁移 |
+| `Option<值类型>` | 线性 | 线性（未迁移） | — | 阶段 21b 评估：暂不迁移（`STAGE21_EVALUATION.md`） |
 | `tuple (String,Int64)` | 线性 8B×2 槽 | 线性（普通 `--gc`） | 仅 `tuple` 门控 + 安全网通过时迁 GC | 14b |
 | `Array<(String,Int64)>` | 线性 | 线性 | 仅 `tuple` 门控 | **15b 新增** |
 | 值类型标量 | 原生 ValType | 同 | — | — |
@@ -209,3 +210,30 @@
   （20b 派发、Option/容器载荷值拷贝 alias）不以 proto 为界，且 `--gc` 主干残留
   1 例 `HashMap<Option<String>>` 键非法（`w78b_optstr`，先于本轮）。**建议**：待
   compat 闭合共享语义缺口、`HashMap<Option<String>>` 键修好后，再评估默认开启。
+
+## 11. 阶段 21 结论
+
+- **sync #32**：合并 compat-full@f7e403d（w106a 探底 XXVII + struct static 方法登记
+  `static_method_class` / `@Derive[ToString]` 接口登记；w106b 带载荷枚举派发候选
+  `boxed=true` + type-id 链内层兜底；w106c 容器插入点值拷贝；w106d Float16 类型
+  感知常量折叠 + struct static func 上下文）。冲突仅 `src/chir/lower_expr.rs` 两处：
+  `Some` 分支（阶段 20a Option<接口> 装箱 × w105d Float16 期望上下文）与
+  「所有候选同一实现」静态直调块（GC 7b/16a ref.cast/解包 × w106b 注释）——
+  两侧语义全保留。GC 侧 `$GObject`/`$IBox$`/itable/proto 门控、17b 深拷贝、
+  18a/19a/20a 装箱点全部保留。门禁：lib 1877/0、system_test 默认 207P/1F
+  （`gc_set_apis` 基线 TRAP）/13S、`--gc` 208P/0F、`--gc+proto` 208P/0F、
+  确定性 217×2 全一致、conformance 正 5132/5132 负 19917/20069；默认路径 vs
+  `/tmp/cjwasm_before21` 216 例中 21 例字节差异（全部可归因 w105/w106 修复：
+  w106c 值拷贝循环 / w105d-w106d Float16 折叠 / w106a 类型 id 与静态字段偏移），
+  旧示例运行输出零差异，3 例新示例旧二进制不可编译。
+- **21a**：`HashMap<Option<String>>` 键的 `--gc` 非法 wasm 修复。根因：GC 哈希
+  助手以「key==null」标记空槽/墓碑，而 `Option<ref>` 的 None 即 `ref.null`——
+  None 键与哨兵冲突。修复：对 `Option<ref>` 键族（含 HashSet 元素）改用
+  `entry.hash == -1` 标记墓碑；键求值走期望类型（None → `ref.null $T`）。
+  默认路径**字节零变化**；`probes/w78b_optstr` 在 `--gc`/`--gc+proto` 下由非法
+  转合法，输出 = 默认 = cjc；新增 `tests/examples/g21_optstr_map.cj`（默认/`--gc`
+  均 803 = cjc）。
+- **21b**：`Option<值类型>` / `Result` GC 化评估 → `STAGE21_EVALUATION.md`。
+  结论：两者在三种模式下均为线性 tagged 盒（`i32`），与自动 proto 正交；真正
+  GC 化以「值 struct / 枚举 GC 迁移」为前提，代价高、当前 bench 无热点，**暂不
+  迁移**，与值 struct/枚举迁移打包为后续主题。

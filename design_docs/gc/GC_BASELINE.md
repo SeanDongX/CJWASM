@@ -1409,3 +1409,66 @@ bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，
 - 20b/20c 评估：`docs/gc-wasmgc/STAGE20_EVALUATION.md`
   （enum-接口派发错误落 compat 轨道、与 Option 无关；自动 proto 维持 env 门控，
   proto 专属非法 wasm 已由 20a 闭合，残余为共享 lowering 语义缺口）
+
+## 阶段 21（sync #32 + `HashMap<Option<String>>` 键 GC 修复 + Option/Result GC 化评估）
+
+### sync #32（compat-full@f7e403d）
+合并 w106a（探底 XXVII：struct static 方法登记 `static_method_class` + `@Derive[ToString]`
+接口登记）/ w106b（带载荷枚举派发候选 `boxed=true` + type-id 链内层兜底）/ w106c（容器
+插入点值拷贝）/ w106d（Float16 类型感知常量折叠 + struct static func 上下文）。冲突仅
+`src/chir/lower_expr.rs` 两处：`Some` 分支（阶段 20a `Option<接口>` 装箱 × w105d Float16
+期望上下文）与「候选同一实现」静态直调块（GC 7b `ref.cast` / 16a 解包 × w106b 注释）——
+两侧语义全保留。GC 侧 `$GObject`/`$IBox$`/itable/proto 门控、17b 深拷贝、18a/19a/20a
+装箱点全保留（合并后 grep 复核：`static_method_class` 登记、`expand` 侧 ToString 约束、
+`enum_dispatch_candidate` boxed、`copy_container_payload_value` 两处、Float16 折叠上下文）。
+
+**默认路径 vs `/tmp/cjwasm_before21` 逐字节（全量 tests/examples 216 例）**：
+- 21 例字节差异，全部可归因 w105/w106 修复：w106c 值语义拷贝循环（`i32.const 12/16`
+  + 拷贝循环，如 `w72a_hashmap`/`gc_nested_option`/`g19`/`g20`）、w105d/w106d Float16
+  类型感知折叠（`f64.const+demote` → `f32.const`，如 `w104b_float16_ops`/`w105d`）、
+  w106a 类型 id 与结构体静态字段偏移（如 `w100a_derive`/`w104a_struct_mut_field`）。
+- 21 例中**旧示例运行输出与旧二进制逐行一致**；仅 w105a-d/w106b/c 新示例运行输出变化
+  （修复效果，= cjc）。
+- 3 例新示例（`w106a_derive_tostring_interp`/`w106a_static_func_static_field`/
+  `w106d_f16_constfold_struct_static`）旧二进制不可编译（预期）。
+
+### 21a（`HashMap<Option<String>>` 键 `--gc` 修复）
+根因：GC 哈希助手以「key==null」同时表示空槽与墓碑，而 `Option<ref>` 的 None 即
+`ref.null` → None 键被当作墓碑，插入后 `contains/get` 找不到（阶段 20 前更早表现为
+i32 线性盒写入 ref 槽的非法 wasm）。修复（仅 `--gc` 生效，默认路径字节零变化）：
+1. 键求值走期望类型：`--gc` 的 map/set 键 lowering 改用 `lower_expr_expected(key, Some(key_ty))`，
+   `None` → `ref.null $T`；
+2. 对 `Option<ref>` 键族（含 `HashSet<Option<ref>>` 元素）墓碑改用 `entry.hash == -1`
+   标记（`gc_hash_null_key_ok` 门控，其他键族保持 key==null 哨兵不变），None 的 null ref
+   成为合法键；remove 写入墓碑时置 hash=-1。
+
+示例 `tests/examples/g21_optstr_map.cj`（`HashMap<Option<String>,Int64>` 增删查 + 覆盖 +
+`keys()` 遍历），默认 / `--gc` 均 **803 = cjc**；`probes/w78b_optstr` 默认 / `--gc` 输出
+一致（100 200 300 true true false 3 201 100 3）。
+
+bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，原始数据
+`work/results_stage21.json`；三负载无 Option/Result 热点，噪声内）：
+
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | - | 9.25 | 14.23 | 4 | -0.12 | -0.14 | 52.8 | 1.56 |
+| std | mixed | 900,000 | Y | - | 21.67 | 24.07 | 4 | 7.68 | 7.66 | 72.8 | 2.30 |
+| std | control | 25,000,000 | Y | - | 171.41 | 6.86 | 4 | 0.03 | 0.01 | 49.5 | 1.48 |
+
+对照阶段 20（14.23 / 24.07 / 6.86 本轮；阶段 20 为 13.63 / 23.99 / 6.73 ns/op）：均在本机
+噪声内，3/3 完成无 trap、线性内存恒 4 页。
+
+### 阶段 21 门禁汇总
+- cargo test --lib（RUST_MIN_STACK=33554432）：**1877 passed / 0 failed / 1 ignored**
+  （= 阶段 20 的 1857 + w105/w106 新增 20 例）
+- system_test 默认：**207 PASS / 1 FAIL**（`gc_set_apis` 基线既有 TRAP）/ 13 SKIP（共 221）
+- CJWASM_GC=1 system_test：**208 PASS / 0 FAIL / 13 SKIP**
+- CJWASM_GC=1 CJWASM_GC_IFACE_PROTO=1 system_test：**208 PASS / 0 FAIL / 13 SKIP**
+- 确定性：默认 **217/217**、`--gc` **217/217**（0 nondeterministic）
+- conformance（默认路径）：正 **5132/5132**（100%）、负 **19917/20069**（99.2%）
+- probes wasm 合法性（wasmtime 51 compile）：`--gc` **9/9 合法**、`--gc+proto` **9/9 合法**
+  （阶段 20 的 `w78b_optstr` 非法项已由 21a 闭合）
+- `--gc` system_test 的 `wasm-validate` 219 条错误为 wabt 1.0.42 对 WasmGC rec group
+  的已知误报（`unexpected type form (got 0x4e)`），wasmtime 实跑全通过。
+- 21b 评估：`docs/gc-wasmgc/STAGE21_EVALUATION.md`（Option<值类型>/Result 维持线性，
+  与自动 proto 正交，迁移以值 struct/枚举 GC 化为前提，暂不迁移）

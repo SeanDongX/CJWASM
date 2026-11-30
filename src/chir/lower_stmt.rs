@@ -2027,7 +2027,7 @@ impl<'a> LoweringContext<'a> {
                 let val_wasm = self.gc_wasm_ty(&val_ty);
                 let obj = self.lower_expr(base_expr)?;
                 let obj = self.insert_cast_if_needed(obj, map_wasm);
-                let key = self.lower_expr(index)?;
+                let key = self.lower_expr_expected(index, Some(&k_ty))?;
                 let key = self.insert_cast_if_needed(key, key_wasm);
                 let val = self.lower_expr(value)?;
                 let val = self.insert_cast_if_needed(val, val_wasm);
