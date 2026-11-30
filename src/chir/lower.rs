@@ -437,6 +437,18 @@ pub fn lower_function(
             type_ctx.lambda_owner_class = Some(class_name.to_string());
         }
     }
+    // w107c：静态作用域（静态方法/静态初始化块，或其内 λ）与实例方法体内的
+    // 裸名 static 成员类型推断。lambda_static_class 供 infer_expr 解析裸
+    // static 字段/属性/方法；实例方法也随之记录所属类（静态成员裸名在实例
+    // 方法体内同样可见，lowering 端经 current_class 回退已按静态槽处理）。
+    if type_ctx.lambda_static_class.is_none() {
+        if let Some(cls) = current_static_class
+            .map(|s| s.to_string())
+            .or_else(|| current_class_name.map(|s| s.to_string()))
+        {
+            type_ctx.lambda_static_class = Some(cls);
+        }
+    }
 
     // w75b（项 1）：无返回标注的函数使用 sema 推断的返回类型（见 lower_program
     // 构建的 func_return_types 表），否则返回闭包/标量的函数会落成 Unit。
@@ -742,6 +754,19 @@ pub fn struct_rtti_names(structs: &[crate::ast::StructDef]) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// w107c：`name` 是否为泛型类型的单态化实例名（`Base$Inst...`，且 `Base` 是
+/// program 中带类型参数的 class/struct）。实例与基类型共享 static 字段槽，
+/// 初始化器只按基类型生成一次。
+fn is_monomorph_instance_name(name: &str, program: &Program) -> bool {
+    if let Some(base) = name.split('$').next() {
+        if base != name {
+            return program.classes.iter().any(|c| c.name == base && !c.type_params.is_empty())
+                || program.structs.iter().any(|s| s.name == base && !s.type_params.is_empty());
+        }
+    }
+    false
 }
 
 /// w104a：为给定类型（class 或 struct）的 static 字段初始化器生成
@@ -1448,11 +1473,14 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // struct 的 static 字段初值未被写入（读得 wasm 全局零值）。此处 class 在前、
     // struct 在后，各自按声明序；codegen 生成端亦按同一顺序分配全局槽。
     let static_field_init_funcs: Vec<Function> = program.classes.iter()
-        .filter(|c| c.type_params.is_empty())
+        // w107c：泛型类型的 static 字段由基类型持有（单态化实例 `C$T` 与基类型
+        // 共享同一模块级槽），只为基类型生成一次初始化器，避免实例各写一份
+        // （有副作用的初始化表达式会被重复求值）。
+        .filter(|c| !is_monomorph_instance_name(&c.name, program))
         .filter_map(|c| build_static_fields_init_func(&c.name, &c.fields))
         .chain(
             program.structs.iter()
-                .filter(|s| s.type_params.is_empty())
+                .filter(|s| !is_monomorph_instance_name(&s.name, program))
                 .filter_map(|s| build_static_fields_init_func(&s.name, &s.fields))
         )
         .collect();
@@ -1542,6 +1570,11 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // w69a（D5）：λ 名 → 所处类名。λ 合成函数降低时据此设置 current_class
     //（裸字段/方法解析为 this.x / this.m()），并据此捕获 this。
     let mut lambda_class_map: HashMap<String, String> = HashMap::new();
+    // w107c：λ 名 → 所处静态上下文类（struct/class 静态方法、静态初始化块及其
+    // 嵌套 λ）。λ 合成函数降低时据此设置 current_static_class（裸引用 static
+    // 字段/属性/静态方法直连类作用域，无 this 可捕获）——与 `lambda_class_map`
+    // 的实例路径并列。静态方法内 λ 不再按实例捕获 this（其 ABI 无 this 接收者）。
+    let mut lambda_static_map: HashMap<String, String> = HashMap::new();
     {
         // 实例方法/构造函数的类名查找（method_class_map 在本块之后才构建）。
         // 仅当函数确为「实例上下文」（首参 this 或构造函数）时返回。
@@ -1594,6 +1627,12 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                     || func.name.starts_with("__") && func.name.ends_with("_init");
                 if instance_ctx { class_of_func(&func.name) } else { None }
             });
+            // w107c：静态上下文类（静态方法/静态初始化块）；λ 合成函数继承之，
+            // 使 λ 体内的裸 static 字段/属性/静态方法调用按该类解析（无 this）。
+            let static_owner: Option<String> = lambda_static_map
+                .get(&func.name)
+                .cloned()
+                .or_else(|| static_owner_for_function(program, &func));
             // 每个函数用独立的外层局部类型作用域做 λ 捕获分析；λ 合成函数还需
             // 把自身捕获名纳入作用域，使嵌套 λ 能继续捕获外层 λ 的捕获（捕获链）。
             let mut fctx = type_ctx.clone();
@@ -1607,6 +1646,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             }
             fctx.collect_locals_from_function(&func);
             fctx.lambda_owner_class = owner_class.clone();
+            fctx.lambda_static_class = static_owner.clone();
             if let Some(caps) = caps_by_name.get(&func.name) {
                 for (cn, ct) in caps {
                     fctx.add_local(cn.clone(), ct.clone());
@@ -1620,6 +1660,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 caps_by_name.insert(name.clone(), caps.clone());
                 if let Some(cls) = &owner_class {
                     lambda_class_map.insert(name.clone(), cls.clone());
+                }
+                if let Some(cls) = &static_owner {
+                    lambda_static_map.insert(name.clone(), cls.clone());
                 }
             }
             // 新发射的 λ 合成函数加入待扫描队列（其体内可能有嵌套 λ）。
@@ -2738,6 +2781,11 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 .get(&func.name)
                 .map(|s| s.as_str())
                 .or_else(|| {
+                    // w107c：静态方法/静态初始化块内合成的 λ 继承静态类上下文
+                    //（裸 static 字段/属性直连全局槽，裸静态方法调用按类前缀）。
+                    lambda_static_map.get(&func.name).map(|s| s.as_str())
+                })
+                .or_else(|| {
                     // w88b：static 方法内合成的局部函数继承静态类上下文
                     //（裸引用 static 字段/属性按该类解析）。
                     localfn_classes.get(&func.name).and_then(|(c, st)| {
@@ -2972,6 +3020,33 @@ fn resolve_ret_ty_with_sigs(
             return Some(t.clone());
         }
         return sigs.get(&format!("{}${}", name, args.len())).cloned();
+    }
+    None
+}
+
+/// w107c：返回函数所属的**静态**上下文类（静态方法 / 静态初始化块），无则 None。
+/// 镜像 `static_method_class` 的登记口径（class static 方法、struct 无 this 的
+/// `S.f`、static `__static_init`/`__static_fields_init`、extend/interface 静态
+/// 成员），供 λ 预扫描把静态上下文传给嵌套 λ（降低端的权威映射仍由
+/// `static_method_class` 提供，本函数只用于 λ 合成函数的上下文继承）。
+fn static_owner_for_function(program: &Program, func: &Function) -> Option<String> {
+    // class static 方法 / interface 静态默认方法 / extend 静态方法：复用既有的
+    // (类名, 是否 static) 判定。
+    if let Some((cls, true)) = owning_class_context(program, func) {
+        return Some(cls);
+    }
+    let fname = func.name.as_str();
+    // static 初始化块的合成名 `<Cls>.__static_fields_init` / `<Cls>.__static_init`
+    // （owning_class_context 不覆盖这两类）。
+    if let Some(dot) = fname.find('.') {
+        let (prefix, member) = (&fname[..dot], &fname[dot + 1..]);
+        if member == "__static_fields_init" || member == "__static_init" {
+            if program.classes.iter().any(|c| c.name == prefix)
+                || program.structs.iter().any(|s| s.name == prefix)
+            {
+                return Some(prefix.to_string());
+            }
+        }
     }
     None
 }

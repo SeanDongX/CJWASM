@@ -54,6 +54,17 @@ pub struct TypeInferenceContext {
     /// 类字段类型
     pub class_fields: HashMap<String, HashMap<String, Type>>,
 
+    /// w107c：static 字段类型（class/struct，含单态化实例名 → 字段表）。
+    /// 仅用于 static 上下文（静态方法/静态初始化块/其内 λ）的裸名类型推断——
+    /// `Expr::Var("v")` 在静态作用域内应推断为 static 字段的真实类型而非
+    /// 保守 Int32（否则 λ 合成返回类型失配 → call_indirect trap）。
+    pub static_fields: HashMap<String, HashMap<String, Type>>,
+
+    /// w107c：静态作用域中 λ 所属的类（镜像 `lambda_owner_class` 的静态版本）。
+    /// λ 体内裸引用 static 字段/属性/静态方法时据此推断类型；lowering 端另经
+    /// `static_method_class`（λ 名登记）设置 current_static_class 直连全局槽。
+    pub lambda_static_class: Option<String>,
+
     /// 类方法返回类型：class_name → method_name → return_type
     pub class_method_returns: HashMap<String, HashMap<String, Type>>,
 
@@ -142,6 +153,8 @@ impl TypeInferenceContext {
             functions: HashMap::new(),
             struct_fields: HashMap::new(),
             class_fields: HashMap::new(),
+            static_fields: HashMap::new(),
+            lambda_static_class: None,
             class_method_returns: HashMap::new(),
             current_return_ty: None,
             globals: HashMap::new(),
@@ -383,6 +396,12 @@ impl TypeInferenceContext {
                 fields.insert(field.name.clone(), field.ty.clone());
             }
             ctx.struct_fields.insert(struct_def.name.clone(), fields);
+            // w107c：static 字段类型表（struct 静态上下文裸名推断用）。
+            let mut sfields = HashMap::new();
+            for field in struct_def.fields.iter().filter(|f| f.is_static) {
+                sfields.insert(field.name.clone(), field.ty.clone());
+            }
+            ctx.static_fields.insert(struct_def.name.clone(), sfields);
             // w76b（D2）：构造实参期望类型（字段声明序 + init 形参候选）。
             Self::record_ctor_types(
                 &mut ctx,
@@ -469,6 +488,12 @@ impl TypeInferenceContext {
                 }
             }
             ctx.class_fields.insert(class_def.name.clone(), fields);
+            // w107c：static 字段类型表（静态上下文裸名推断用，见 `static_fields`）。
+            let mut sfields = HashMap::new();
+            for field in class_def.fields.iter().filter(|f| f.is_static) {
+                sfields.insert(field.name.clone(), field.ty.clone());
+            }
+            ctx.static_fields.insert(class_def.name.clone(), sfields);
             // w76b（D2）：构造实参期望类型（字段声明序 + init 形参候选）。
             Self::record_ctor_types(
                 &mut ctx,
@@ -566,6 +591,19 @@ impl TypeInferenceContext {
         self.locals.get(name)
     }
 
+    /// w107c：静态作用域内裸名 `name` 的成员类型——先查 static 字段，再查
+    /// static prop getter（`<Cls>.__get_<name>` 的返回类型）。`cls` 为当前
+    /// static 上下文类（静态方法或其内 λ）。
+    pub fn static_member_ty(&self, cls: &str, name: &str) -> Option<Type> {
+        if let Some(ty) = self.static_fields.get(cls).and_then(|m| m.get(name)) {
+            return Some(ty.clone());
+        }
+        self.class_method_returns
+            .get(cls)
+            .and_then(|m| m.get(format!("__get_{}", name).as_str()))
+            .cloned()
+    }
+
     /// w88c（D2）：裸枚举变体名（`A` / `B(5)` 中的 `B`）→ 所属枚举名。
     /// 枚举之间变体名通常唯一；若重名按枚举名排序取首个以保证确定性。
     pub fn enum_name_of_variant(&self, variant: &str) -> Option<String> {
@@ -610,6 +648,20 @@ impl TypeInferenceContext {
                 // 再查全局变量
                 if let Some(ty) = self.globals.get(name) {
                     return Ok(ty.clone());
+                }
+                // w107c：静态作用域（静态方法/静态初始化块及其 λ）内裸引用
+                // static 字段/属性 → 真实声明类型。此前未知名保守推断为 Int32，
+                // λ 合成函数返回类型随之失配（indirect call type mismatch）。
+                // 实例 λ 也检查所属类的 static 成员（静态成员在实例方法体内
+                // 同样裸名可见，lowering 端已按静态全局槽解析）。
+                if let Some(cls) = self
+                    .lambda_static_class
+                    .as_deref()
+                    .or(self.lambda_owner_class.as_deref())
+                {
+                    if let Some(ty) = self.static_member_ty(cls, name) {
+                        return Ok(ty);
+                    }
                 }
                 // 数学常量
                 if matches!(name.as_str(), "PI" | "E" | "TAU" | "INF" | "INFINITY" | "NEG_INF" | "NEG_INFINITY" | "NAN") {
@@ -711,7 +763,14 @@ impl TypeInferenceContext {
                     _ => {
                         // w69a（D5）：类方法内 λ 的无前缀方法调用（`{ => inc() }`）。
                         // λ 扫描上下文记录了所处类，按该类方法返回类型推断。
-                        if let Some(cls) = &self.lambda_owner_class {
+                        // w107c：静态方法内 λ（`lambda_static_class`）同形——
+                        // `{ x => inc(x) }` 的裸静态方法调用按所属类的方法返回
+                        // 类型推断（class_method_returns 已含静态方法签名）。
+                        if let Some(cls) = self
+                            .lambda_static_class
+                            .as_deref()
+                            .or(self.lambda_owner_class.as_deref())
+                        {
                             if let Some(ret) = self
                                 .class_method_returns
                                 .get(cls)

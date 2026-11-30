@@ -13992,6 +13992,19 @@ impl<'a> Checker<'a> {
                         at.name(),
                         target.name()
                     ));
+                } else if simple
+                    && at.is_definite()
+                    && !at.is_numeric()
+                    && !matches!(at, Ty::Bool | Ty::Rune)
+                {
+                    // w107b（b106_n10）：数值类型转换必须是数值操作数
+                    // （cjc：the expression for numeric type conversion must have
+                    // a numeric type）。
+                    self.err(format!(
+                        "数值类型转换 {} 的操作数必须具有数值类型（{} 不是数值类型）",
+                        target.name(),
+                        at.name()
+                    ));
                 }
             }
             Ty::Bool => {

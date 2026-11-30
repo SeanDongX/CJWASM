@@ -684,6 +684,9 @@ pub fn validate_program_with_cross_package(
         check_struct_ctor_rules(st, program, &mut errors);
         // w97c(NS14)：结构体静态变量初始化式同样不得引用实例成员。
         check_static_field_init_instance_refs(&st.name, &st.fields, &mut errors);
+        // w107b：结构体静态成员函数体内不得裸引用实例字段/实例成员函数
+        // （6.2.2.2(5) 限制同法扩展到 struct static 方法）。
+        check_struct_static_member_access(st, program, &mut errors);
         check_impl_generic_constraint_loosening(
             &st.name,
             &st.type_params,
@@ -809,6 +812,8 @@ pub fn validate_program_with_cross_package(
     check_struct_member_existence(program, &index, &mut errors);
     // 2.1.10.4/6.1.2(1)：以值类型字段名做函数调用。
     check_call_on_value_field(program, &index, &mut errors);
+    // w107b：显式实现 ToString 时手写 toString 的返回类型核验。
+    check_tostring_impl_signature(program, &index, &mut errors);
 
     // 10.2.4(12)：数值/Bool/Unit/Nothing/Rune/String/Range 等类型不支持带赋值形态的
     // 下标运算符重载；函数/元组类型亦不允许被 extend。
@@ -13187,6 +13192,130 @@ fn check_struct_interfaces<'a>(
     }
 }
 
+/// 该类型是否在声明处显式实现内建 `ToString` 接口。
+///
+/// 类：`class C <: ToString` 的单一父类型落在 `extends`，多父类型时落在
+/// `implements`；两者 + 约束形态都检查。结构体/枚举：解析器把 `<: I` 记在
+/// 以自身名为 param 的 `TypeConstraint`。
+fn explicitly_implements_tostring(
+    name: &str,
+    constraints: &[TypeConstraint],
+    extends: Option<&str>,
+    implements: &[String],
+) -> bool {
+    extends == Some("ToString")
+        || implements.iter().any(|i| i == "ToString")
+        || constraints.iter().any(|c| {
+            c.param == name && c.bounds.iter().any(|b| b == "ToString")
+        })
+}
+
+/// 返回类型经一层别名解析后是否为 `String`；无法解析的别名保守视为合法。
+fn tostring_ret_is_string(ret: &Type, aliases: &HashMap<&str, &Type>, depth: usize) -> bool {
+    match ret {
+        Type::String => true,
+        Type::Struct(n, args) if args.is_empty() => {
+            if n == "String" {
+                true
+            } else if depth == 0 {
+                // 别名层级过深：保守放行，避免误伤合法写法。
+                true
+            } else {
+                match aliases.get(n.as_str()) {
+                    Some(t) => tostring_ret_is_string(t, aliases, depth - 1),
+                    None => true,
+                }
+            }
+        }
+        // 泛型返回类型无法静态判定，保守放行。
+        Type::TypeParam(_) => true,
+        _ => false,
+    }
+}
+
+/// w107b：显式实现内建 `ToString` 接口时，手写 `toString` 的返回类型必须是
+/// `String`（接口实现的签名核验）。cjc：return type of 'toString' is not
+/// identical or not a subtype of the overridden/redefined/implement function。
+fn check_tostring_impl_signature(
+    program: &Program,
+    index: &ProgramIndex<'_>,
+    errors: &mut Vec<SemanticError>,
+) {
+    let aliases = &index.aliases;
+    let mut owners: HashSet<String> = HashSet::new();
+    let mut sigs: Vec<(String, Sig)> = Vec::new();
+    for cls in &program.classes {
+        if explicitly_implements_tostring(
+            &cls.name,
+            &cls.constraints,
+            cls.extends.as_deref(),
+            &cls.implements,
+        ) {
+            owners.insert(cls.name.clone());
+            for m in &cls.methods {
+                sigs.push((
+                    cls.name.clone(),
+                    sig_of_class_method(m, &cls.type_params),
+                ));
+            }
+        }
+    }
+    for st in &program.structs {
+        if explicitly_implements_tostring(&st.name, &st.constraints, None, &[]) {
+            owners.insert(st.name.clone());
+            for f in program
+                .functions
+                .iter()
+                .filter(|f| owner_name(&f.name) == Some(st.name.as_str()))
+            {
+                sigs.push((st.name.clone(), sig_of_function(f, &st.type_params)));
+            }
+        }
+    }
+    for en in &program.enums {
+        if explicitly_implements_tostring(&en.name, &en.constraints, None, &[]) {
+            owners.insert(en.name.clone());
+            for f in program
+                .functions
+                .iter()
+                .filter(|f| owner_name(&f.name) == Some(en.name.as_str()))
+            {
+                sigs.push((en.name.clone(), sig_of_function(f, &en.type_params)));
+            }
+        }
+    }
+    // extend 块中手写的 toString 同样属于接口实现（cjc 同样核验返回类型）。
+    let mut reported: HashSet<String> = HashSet::new();
+    for ext in &program.extends {
+        if !owners.contains(ext.target_type.as_str()) {
+            continue;
+        }
+        for f in &ext.methods {
+            sigs.push((ext.target_type.clone(), sig_of_function(f, &[])));
+        }
+    }
+    for (owner, sig) in sigs {
+        if sig.name != "toString" || sig.is_static || !sig.params.is_empty() {
+            continue;
+        }
+        let Some(ret) = sig.ret else {
+            continue;
+        };
+        if tostring_ret_is_string(&ret, aliases, 8) {
+            continue;
+        }
+        if reported.insert(format!("{}\u{0}{}", owner, sig.display)) {
+            errors.push(SemanticError {
+                message: format!(
+                    "类型 '{}' 的 toString 返回类型必须为 String（实现 ToString 接口，实际为 '{}'）",
+                    owner,
+                    type_display(&ret)
+                ),
+            });
+        }
+    }
+}
+
 fn is_property_method_name(name: &str) -> bool {
     name.starts_with("__get_") || name.starts_with("__set_")
 }
@@ -14382,42 +14511,71 @@ fn collect_instance_member_names<'a>(
     Some(out)
 }
 
-/// 静态成员函数体内不得访问实例成员（6.1.2.4(17)/(41)）。
-fn check_static_member_access(
-    cls: &ClassDef,
-    program: &Program,
-    index: &ProgramIndex<'_>,
-    errors: &mut Vec<SemanticError>,
-) {
-    let Some(instance_names) = collect_instance_member_names(cls, index) else {
-        return;
-    };
-    if instance_names.is_empty() {
-        return;
-    }
-    let globals: HashSet<String> = program
+/// 静态上下文可访问的全局名字集合（自由函数、顶层常量、类型名）。
+fn collect_static_scope_globals(program: &Program) -> HashSet<String> {
+    program
         .functions
         .iter()
         .filter(|f| owner_name(&f.name).is_none())
         .map(|f| f.name.clone())
         .chain(program.constants.iter().map(|c| c.name.clone()))
         .chain(program.classes.iter().map(|c| c.name.clone()))
-        .collect();
-    for m in &cls.methods {
-        let sig = sig_of_class_method(m, &cls.type_params);
-        if is_synthetic_member(&sig.name) || !m.has_body {
+        .collect()
+}
+
+/// 静态成员函数体内不得访问实例成员（6.1.2.4(17)/(41)）：类/结构体共用。
+///
+/// `methods` 每项为（成员函数, 是否静态, 是否有 body）；`owner_kind`/`rule`
+/// 仅用于错误消息。
+fn check_static_member_access_common<'a, I>(
+    owner_kind: &str,
+    owner: &str,
+    rule: &str,
+    methods: I,
+    instance_names: &HashSet<String>,
+    globals: &HashSet<String>,
+    errors: &mut Vec<SemanticError>,
+) where
+    I: IntoIterator<Item = (&'a Function, bool, bool)>,
+{
+    if instance_names.is_empty() {
+        return;
+    }
+    for (func, is_static, has_body) in methods {
+        let base = func
+            .name
+            .rsplit_once('.')
+            .map(|(_, n)| n)
+            .unwrap_or(func.name.as_str());
+        if is_synthetic_member(base) || !has_body {
             continue;
         }
-        if !m.is_static {
+        if !is_static {
             continue;
         }
         let mut locals: HashSet<String> = HashSet::new();
-        for p in &m.func.params {
+        for p in &func.params {
             locals.insert(p.name.clone());
         }
-        collect_bindings_stmts(&m.func.body, &mut locals);
+        collect_bindings_stmts(&func.body, &mut locals);
+        // 与 check_static_field_init_instance_refs 同口径：lambda 形参、match/if-let
+        // 模式绑定同样遮蔽同名的实例成员，避免静态方法体内的局部绑定误判。
+        walk_stmts(&func.body, &mut |e| match e {
+            Expr::Lambda { params, .. } => {
+                for (n, _) in params {
+                    locals.insert(n.clone());
+                }
+            }
+            Expr::Match { arms, .. } => {
+                for arm in arms {
+                    collect_pattern_bindings(&arm.pattern, &mut locals);
+                }
+            }
+            Expr::IfLet { pattern, .. } => collect_pattern_bindings(pattern, &mut locals),
+            _ => {}
+        });
         let mut hits: Vec<String> = Vec::new();
-        walk_stmts(&m.func.body, &mut |e| {
+        walk_stmts(&func.body, &mut |e| {
             let name = match e {
                 Expr::Var(n) => n,
                 // 6.1.2.4(17)/(41)：`g<T>`（泛型函数名带类型实参）同样是对实例
@@ -14438,12 +14596,98 @@ fn check_static_member_access(
         for name in hits {
             errors.push(SemanticError {
                 message: format!(
-                    "类 '{}' 的静态成员函数 '{}' 不能访问实例成员 '{}'（6.1.2.4(17)/(41)）",
-                    cls.name, m.func.name, name
+                    "{} '{}' 的静态成员函数 '{}' 不能访问实例成员 '{}'（{}）",
+                    owner_kind, owner, func.name, name, rule
                 ),
             });
         }
     }
+}
+
+/// 静态成员函数体内不得访问实例成员（6.1.2.4(17)/(41)）。
+fn check_static_member_access(
+    cls: &ClassDef,
+    program: &Program,
+    index: &ProgramIndex<'_>,
+    errors: &mut Vec<SemanticError>,
+) {
+    let Some(instance_names) = collect_instance_member_names(cls, index) else {
+        return;
+    };
+    let globals = collect_static_scope_globals(program);
+    check_static_member_access_common(
+        "类",
+        &cls.name,
+        "6.1.2.4(17)/(41)",
+        cls.methods
+            .iter()
+            .map(|m| (&m.func, m.is_static, m.has_body)),
+        &instance_names,
+        &globals,
+        errors,
+    );
+}
+
+/// 结构体静态成员函数体内不得裸引用实例字段 / 裸调用实例成员函数
+/// （6.2.2.2(5) 的 interface static 体限制同法扩展到 struct static 方法：
+/// 静态上下文没有实例接收者，裸标识符解析到实例成员即为非法）。
+fn check_struct_static_member_access<'a>(
+    st: &'a StructDef,
+    program: &'a Program,
+    errors: &mut Vec<SemanticError>,
+) {
+    let mut instance_names: HashSet<String> = st
+        .fields
+        .iter()
+        .filter(|f| !f.is_static)
+        .map(|f| f.name.clone())
+        .collect();
+    for f in program
+        .functions
+        .iter()
+        .filter(|f| owner_name(&f.name) == Some(st.name.as_str()))
+    {
+        let sig = sig_of_function(f, &st.type_params);
+        if !is_synthetic_member(&sig.name) && !sig.is_static {
+            instance_names.insert(sig.name);
+        }
+    }
+    for ext in program
+        .extends
+        .iter()
+        .filter(|e| e.target_type == st.name)
+    {
+        for (i, m) in ext.methods.iter().enumerate() {
+            if ext_method_is_static(ext, i) {
+                continue;
+            }
+            let base = last_name_segment(&m.name);
+            if !is_synthetic_member(&base) {
+                instance_names.insert(base);
+            }
+        }
+    }
+    if instance_names.is_empty() {
+        return;
+    }
+    let globals = collect_static_scope_globals(program);
+    let methods = program
+        .functions
+        .iter()
+        .filter(|f| owner_name(&f.name) == Some(st.name.as_str()))
+        .map(|f| {
+            let sig = sig_of_function(f, &st.type_params);
+            (f, sig.is_static, f.extern_import.is_none())
+        });
+    check_static_member_access_common(
+        "结构体",
+        &st.name,
+        "6.2.2.2(5)",
+        methods,
+        &instance_names,
+        &globals,
+        errors,
+    );
 }
 
 /// 子类不得访问父类的 private 成员（6.1.1.2(13)：private 成员不被继承）。
@@ -39067,6 +39311,122 @@ mod tests {
             errs.iter().any(|e| e.message.contains("未实现接口 'Hashable'")),
             "期望 HashSet 元素未实现 Hashable 诊断，实际: {:?}",
             errs
+        );
+    }
+
+    // w107b：4 处 sema 过接受缺口（cjc 1.0.5 拒绝而本实现此前接受）。
+    #[test]
+    fn test_w107b_sema_over_acceptance_closed() {
+        // n01：struct static 方法体内裸引用实例字段。
+        let errs = assert_invalid(
+            "struct S {\n\
+             \x20   let x: Int64\n\
+             \x20   init(x: Int64) {\n\
+             \x20       this.x = x\n\
+             \x20   }\n\
+             \x20   static func bad(): Int64 {\n\
+             \x20       return x\n\
+             \x20   }\n\
+             }\n\
+             main() {\n\
+             \x20   println(S.bad())\n\
+             }\n",
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("不能访问实例成员 'x'")),
+            "期望 struct static 方法访问实例字段被拒，实际: {:?}",
+            errs
+        );
+        // n08：struct static 方法体内裸调用实例方法。
+        let errs = assert_invalid(
+            "struct S {\n\
+             \x20   let x: Int64\n\
+             \x20   init(x: Int64) {\n\
+             \x20       this.x = x\n\
+             \x20   }\n\
+             \x20   func get(): Int64 {\n\
+             \x20       return x\n\
+             \x20   }\n\
+             \x20   static func bad(): Int64 {\n\
+             \x20       return get()\n\
+             \x20   }\n\
+             }\n\
+             main() {\n\
+             \x20   println(S.bad())\n\
+             }\n",
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("不能访问实例成员 'get'")),
+            "期望 struct static 方法裸调用实例方法被拒，实际: {:?}",
+            errs
+        );
+        // n05：显式实现 ToString 但手写 toString 返回类型非 String。
+        let errs = assert_invalid(
+            "struct S <: ToString {\n\
+             \x20   public func toString(): Int64 {\n\
+             \x20       return 1\n\
+             \x20   }\n\
+             }\n\
+             main() {\n\
+             \x20   println(S().toString())\n\
+             }\n",
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("toString 返回类型必须为 String")),
+            "期望 ToString 实现的返回类型被拒，实际: {:?}",
+            errs
+        );
+        // n10：数值类型转换的操作数是非数值类型（String）。
+        let errs = assert_invalid(
+            "main() {\n\
+             \x20   let s = \"1.5\"\n\
+             \x20   let x = Float16(s)\n\
+             \x20   println(x.toString())\n\
+             }\n",
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("操作数必须具有数值类型")),
+            "期望 Float16(String) 被拒，实际: {:?}",
+            errs
+        );
+    }
+
+    // w107b：收紧后的合法形态不得误伤。
+    #[test]
+    fn test_w107b_sema_positive_forms() {
+        // struct static 方法可裸引用 static 字段 / 静态函数。
+        assert_valid(
+            "struct S {\n\
+             \x20   static let base: Int64 = 10\n\
+             \x20   static func twice(): Int64 {\n\
+             \x20       return base + base\n\
+             \x20   }\n\
+             }\n\
+             main() {\n\
+             \x20   println(S.twice())\n\
+             }\n",
+        );
+        // 显式实现 ToString 且返回 String 合法。
+        assert_valid(
+            "struct S <: ToString {\n\
+             \x20   public func toString(): String {\n\
+             \x20       return \"s\"\n\
+             \x20   }\n\
+             }\n\
+             main() {\n\
+             \x20   println(S().toString())\n\
+             }\n",
+        );
+        // 数值 -> 数值的转换合法。
+        assert_valid(
+            "main() {\n\
+             \x20   let n: Int64 = 3\n\
+             \x20   println(Float16(n).toString())\n\
+             }\n",
         );
     }
 

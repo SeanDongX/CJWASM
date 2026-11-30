@@ -718,25 +718,42 @@ impl<'a> LoweringContext<'a> {
 
     /// w56a：无前缀 static 字段引用（当前类作用域内）→ (wasm 全局槽名, 字段类型)。
     /// w71c：沿类链查找（父类 static 字段在子类静态上下文可见）。
+    /// w107c：泛型单态化实例（`G$Int64`）的 static 字段与基类型 `G` 共享同一
+    /// 模块级全局槽（cjc 实测：static 成员不依赖泛型参数，所有实例共用一份）。
+    /// 槽名按基类型归一化，避免每个实例各建一份 `__static_G$T_f` 而丢失共享语义。
     pub fn static_field_global(&self, name: &str) -> Option<(String, crate::ast::Type)> {
         for cls in self.static_scope_chain() {
             if let Some(fields) = self.static_field_types.get(&cls) {
                 if let Some(fty) = fields.get(name).cloned() {
-                    return Some((format!("__static_{}_{}", cls, name), fty));
+                    let owner = self.canonical_static_slot_owner(&cls);
+                    return Some((format!("__static_{}_{}", owner, name), fty));
                 }
             }
         }
         None
     }
 
+    /// w107c：static 字段全局槽的所属类——单态化实例名 `Base$Inst` 归一到基类型
+    /// `Base`（基类型已登记 static 字段表时）。非泛型实例名原样返回。
+    fn canonical_static_slot_owner(&self, cls: &str) -> String {
+        if let Some(base) = cls.split('$').next() {
+            if base != cls && self.static_field_types.contains_key(base) {
+                return base.to_string();
+            }
+        }
+        cls.to_string()
+    }
+
     /// w56a：显式 `Class.field` 形式的 static 字段引用 → (wasm 全局槽名, 字段类型)。
+    /// w107c：泛型单态化实例的槽名同样归一到基类型（见 `static_field_global`）。
     pub fn class_static_field_global(
         &self,
         cls: &str,
         field: &str,
     ) -> Option<(String, crate::ast::Type)> {
         let fty = self.static_field_types.get(cls)?.get(field)?.clone();
-        Some((format!("__static_{}_{}", cls, field), fty))
+        let owner = self.canonical_static_slot_owner(cls);
+        Some((format!("__static_{}_{}", owner, field), fty))
     }
 
     /// w56a：`name` 是否为值语义 struct（非 class）。
