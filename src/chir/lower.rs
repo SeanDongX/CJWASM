@@ -2564,6 +2564,23 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             }
         }
     }
+    // w119b：枚举 static 方法（lift 为顶层函数 "E.f"，无 this 形参）同样处于
+    // 枚举的静态上下文——体内裸调用同枚举的其它 static 函数（`static func f()
+    // { g() }`）需按 "E.g" 解析；此前未登记，裸调用落到未知方法占位（Nop，
+    // 结果恒为默认值 0）。
+    for en in &program.enums {
+        let prefix = format!("{}.", en.name);
+        for f in &program.functions {
+            if f.name.starts_with(&prefix)
+                && !f
+                    .params
+                    .first()
+                    .map_or(false, |p| p.name == "this" || p.name == "self")
+            {
+                static_method_class.insert(f.name.clone(), en.name.clone());
+            }
+        }
+    }
 
     // w88b：无返回标注的「局部函数」返回类型推断（补 sema 盲区——sema 主流程
     // 只遍历顶层函数/类方法）。合成函数首参 __env 跳过；捕获名按 caps 类型入
@@ -3249,6 +3266,21 @@ fn owning_class_context(program: &Program, func: &Function) -> Option<(String, b
         if let Some(dot) = fname.find('.') {
             let prefix = &fname[..dot];
             if program.structs.iter().any(|s| s.name == prefix) {
+                return Some((prefix.to_string(), true));
+            }
+        }
+    }
+    // w119b：枚举 static 方法（lift 为 `E.f`，无 this 形参）为 (E, static) 上下文，
+    // 使体内合成的局部函数/λ 继承静态作用域（裸调用同枚举 static 函数按 E 前缀解析）。
+    if !func
+        .params
+        .first()
+        .map(|p| p.name == "this" || p.name == "self")
+        .unwrap_or(false)
+    {
+        if let Some(dot) = fname.find('.') {
+            let prefix = &fname[..dot];
+            if program.enums.iter().any(|e| e.name == prefix) {
                 return Some((prefix.to_string(), true));
             }
         }
@@ -5467,6 +5499,7 @@ pub(crate) fn synthetic_exception_subclass(name: &str) -> crate::ast::ClassDef {
         "Exception"
     };
     crate::ast::ClassDef {
+        decl_order: 0,
         visibility: crate::ast::Visibility::Public,
         name: name.to_string(),
         type_params: vec![],
@@ -5530,6 +5563,7 @@ pub(crate) fn synthetic_exception_class() -> crate::ast::ClassDef {
         visibility: Visibility::Public,
     };
     crate::ast::ClassDef {
+        decl_order: 0,
         visibility: Visibility::Public,
         name: "Exception".to_string(),
         type_params: vec![],
@@ -5838,6 +5872,7 @@ mod tests {
             vec![Stmt::Return(Some(Expr::Integer(1)))],
         );
         let class_def = ClassDef {
+            decl_order: 0,
             visibility: Visibility::default(),
             name: "Counter".to_string(),
             type_params: vec![],
@@ -5979,6 +6014,7 @@ mod tests {
             vec![Stmt::Return(Some(Expr::Var("cnt".to_string())))],
         );
         let class_def = ClassDef {
+            decl_order: 0,
             visibility: Visibility::default(),
             name: "K".to_string(),
             type_params: vec![],
@@ -6804,6 +6840,7 @@ main() {\n let c = Cache<String, Int64>()\n let n = Node<String, Int64>(\"a\", 1
 
     fn w93a_class(name: &str, inits: Vec<crate::ast::InitDef>) -> ClassDef {
         ClassDef {
+            decl_order: 0,
             visibility: Visibility::default(),
             name: name.to_string(),
             type_params: vec![],

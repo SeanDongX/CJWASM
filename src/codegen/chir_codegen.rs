@@ -640,8 +640,17 @@ impl CHIRCodeGen {
         idx += 1;
         // w62a：类/结构体声明顺序（main 序言按此顺序逐类执行 static 字段初始化器
         // 与 static init 块，与 cjc 实测的跨类顺序一致）。
-        self.class_order = program.classes.iter().map(|c| c.name.clone()).collect();
-        self.class_order.extend(program.structs.iter().map(|s| s.name.clone()));
+        // w119c：类与结构体统一按 parser 记录的 `decl_order`（源文件文本序）
+        // 交错排列。此前固定「先全部类、再全部结构体」，使类的静态初始化器读取
+        // 文本上更早声明的结构体静态字段时读到 0（cjc 实测按声明序为 40）。
+        let mut static_init_order: Vec<(usize, String)> = program
+            .classes
+            .iter()
+            .map(|c| (c.decl_order, c.name.clone()))
+            .chain(program.structs.iter().map(|s| (s.decl_order, s.name.clone())))
+            .collect();
+        static_init_order.sort_by_key(|(ord, _)| *ord);
+        self.class_order = static_init_order.into_iter().map(|(_, name)| name).collect();
         // w62a：顶层 let/const/var 绑定 → 模块级全局槽。分配在既有槽之后，
         // 不改动任何既有索引；初值由 `__init_globals` 在启动时写入。
         for g in &program.globals {
@@ -16757,6 +16766,7 @@ mod tests {
         use crate::ast::{ClassDef, FieldDef, Visibility};
         let mut gen = CHIRCodeGen::new();
         let cls = ClassDef {
+            decl_order: 0,
             visibility: Visibility::Public,
             name: "C".into(),
             type_params: vec![],

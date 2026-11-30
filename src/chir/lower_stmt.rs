@@ -2651,8 +2651,11 @@ impl<'a> LoweringContext<'a> {
     /// break/continue（按需分配了挂起标志局部），则在循环体首显式清零，避免异常
     /// 路径下挂起标志残留到后续迭代。
     pub(crate) fn lower_loop_body_ctx(&mut self, body: &[Stmt]) -> Result<CHIRBlock, String> {
+        // w119b：循环体为独立作用域（体内同名 let/var 遮蔽外层，循环结束后恢复）。
+        let scope_snap = self.begin_block_scope();
         self.loop_ctx.push(super::lower_expr::LoopCtx::default());
         let mut block = self.lower_stmts_to_block(body)?;
+        self.end_block_scope(scope_snap);
         let pending = self.loop_ctx.pop().and_then(|c| c.pending);
         if let Some(p) = pending {
             block.stmts.insert(0, CHIRStmt::Assign {
@@ -3954,6 +3957,53 @@ mod tests {
         let block = ctx.lower_stmts_to_block(&stmts).unwrap();
 
         assert_eq!(block.stmts.len(), 2);
+    }
+
+    #[test]
+    fn test_w119b_block_scope_restores_shadowed_local() {
+        // w119b：嵌套块内同名 let 遮蔽外层绑定，块结束后名字映射须恢复指向外层槽
+        //（否则块后读取外层变量会读到内层值）。
+        let type_ctx = TypeInferenceContext::new();
+        let func_indices = HashMap::new();
+        let func_params = HashMap::new();
+        let struct_offsets = HashMap::new();
+        let class_offsets = HashMap::new();
+        let class_field_info = HashMap::new();
+        let mut ctx = make_ctx(
+            &type_ctx,
+            &func_indices,
+            &func_params,
+            &struct_offsets,
+            &class_offsets,
+            &class_field_info,
+        );
+        // 外层 `let x = 1`
+        let outer = Stmt::Let {
+            pattern: Pattern::Binding("x".to_string()),
+            ty: Some(Type::Int64),
+            value: Expr::Integer(1),
+        };
+        ctx.lower_stmt(&outer).unwrap();
+        let outer_idx = ctx.get_local("x").expect("outer x bound");
+        // `if (true) { let x = 2; x }`：块内同名遮蔽
+        let if_expr = Expr::If {
+            cond: Box::new(Expr::Bool(true)),
+            then_branch: Box::new(Expr::Block(
+                vec![Stmt::Let {
+                    pattern: Pattern::Binding("x".to_string()),
+                    ty: Some(Type::Int64),
+                    value: Expr::Integer(2),
+                }],
+                Some(Box::new(Expr::Var("x".to_string()))),
+            )),
+            else_branch: None,
+        };
+        ctx.lower_expr_to_block(&if_expr).unwrap();
+        assert_eq!(
+            ctx.get_local("x"),
+            Some(outer_idx),
+            "块结束后 x 应恢复为外层绑定"
+        );
     }
 
     fn make_ctx<'a>(

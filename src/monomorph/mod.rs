@@ -3811,6 +3811,7 @@ pub fn monomorphize_program(program: &mut Program) {
             })
             .collect();
         new_structs.push(StructDef {
+            decl_order: 0,
             visibility: def.visibility.clone(),
             name: mangled_name.clone(),
             type_params: vec![],
@@ -4601,6 +4602,7 @@ pub fn monomorphize_program(program: &mut Program) {
         };
 
         new_classes.push(ClassDef {
+            decl_order: 0,
             visibility: def.visibility.clone(),
             name: mangled_name,
             type_params: vec![],
@@ -5648,6 +5650,7 @@ main() { let c = C()
             package_name: None,
             imports: vec![],
             structs: vec![StructDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "Pair".to_string(),
                 type_params: vec!["T".to_string(), "U".to_string()],
@@ -5725,6 +5728,7 @@ is_c: false,
             package_name: None,
             imports: vec![],
             structs: vec![StructDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "Pair".to_string(),
                 type_params: vec!["T".to_string()],
@@ -5815,6 +5819,7 @@ is_c: false,
             package_name: None,
             imports: vec![],
             structs: vec![StructDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "Pair".to_string(),
                 type_params: vec!["A".to_string(), "B".to_string()],
@@ -5892,6 +5897,7 @@ is_c: false,
             package_name: None,
             imports: vec![],
             structs: vec![StructDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "Point".to_string(),
                 type_params: vec![],
@@ -6027,6 +6033,7 @@ is_c: false,
             package_name: None,
             imports: vec![],
             structs: vec![StructDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "Box".to_string(),
                 type_params: vec!["T".to_string()],
@@ -6095,6 +6102,7 @@ is_c: false,
             interfaces: vec![],
             classes: vec![
                 ClassDef {
+                    decl_order: 0,
                     visibility: Visibility::default(),
                     name: "Wrapper".to_string(),
                     type_params: vec!["T".to_string()],
@@ -6225,6 +6233,7 @@ is_c: false,
         let make_class = |name: &str, is_open: bool, extends: Option<&str>,
                           super_args: Vec<(String, Vec<Type>)>,
                           methods: Vec<crate::ast::ClassMethod>| ClassDef {
+                              decl_order: 0,
             visibility: Visibility::default(),
             name: name.to_string(),
             type_params: vec!["T".to_string()],
@@ -6354,6 +6363,7 @@ is_c: false,
             package_name: None,
             imports: vec![],
             structs: vec![StructDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "Pair".to_string(),
                 type_params: vec!["A".to_string(), "B".to_string()],
@@ -6628,6 +6638,7 @@ is_c: false,
             package_name: None,
             imports: vec![],
             structs: vec![StructDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "Cell".to_string(),
                 type_params: vec!["T".to_string()],
@@ -6755,6 +6766,7 @@ is_c: false,
             structs: vec![],
             interfaces: vec![],
             classes: vec![ClassDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "GenBox".to_string(),
                 type_params: vec!["T".to_string()],
@@ -6932,6 +6944,7 @@ is_c: false,
             structs: vec![],
             interfaces: vec![],
             classes: vec![ClassDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "GenBox".to_string(),
                 type_params: vec!["T".to_string()],

@@ -807,6 +807,7 @@ mod tests {
         structs.insert(
             "Point".to_string(),
             crate::ast::StructDef {
+                decl_order: 0,
                 visibility: crate::ast::Visibility::default(),
                 name: "Point".to_string(),
                 type_params: vec![],

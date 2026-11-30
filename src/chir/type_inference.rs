@@ -3468,6 +3468,7 @@ mod tests {
     fn test_from_program_structs() {
         let mut prog = empty_program();
         prog.structs.push(StructDef {
+            decl_order: 0,
             visibility: Visibility::Public,
             name: "Point".into(),
             type_params: vec![], constraints: vec![],
@@ -3492,6 +3493,7 @@ is_c: false,
     fn test_from_program_classes_with_methods() {
         let mut prog = empty_program();
         prog.classes.push(ClassDef {
+            decl_order: 0,
             visibility: Visibility::Public,
             name: "Counter".into(),
             type_params: vec![], constraints: vec![],
@@ -3529,6 +3531,7 @@ is_c: false,
     fn test_from_program_inheritance() {
         let mut prog = empty_program();
         let base_class = ClassDef {
+            decl_order: 0,
             visibility: Visibility::Public, name: "Base".into(),
             type_params: vec![], constraints: vec![],
             is_abstract: false, is_sealed: false, is_open: true,
@@ -3542,6 +3545,7 @@ is_c: false,
             primary_ctor_member_flags: vec![],
         };
         let child_class = ClassDef {
+            decl_order: 0,
             visibility: Visibility::Public, name: "Child".into(),
             type_params: vec![], constraints: vec![],
             is_abstract: false, is_sealed: false, is_open: false,
@@ -3860,6 +3864,7 @@ is_c: false,
         p.imports.push(crate::ast::Import {
             module_path: vec!["std".into(), "collection".into(), "ArrayList".into()],
             items: None,
+            wildcard: false,
             alias: Some("AL".into()),
             visibility: crate::ast::Visibility::Private,
         });

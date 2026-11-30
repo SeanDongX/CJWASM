@@ -1549,6 +1549,9 @@ struct Checker<'a> {
     class_with_eq: HashSet<String>,
     /// 定义了 `operator func !=` 的 class 名集合（`!=` 不能由 `==` 派生）。
     class_with_ne: HashSet<String>,
+    /// w119a：用户类型名 → `==`/`!=` 运算符的逐签名（跨用户类型比较时按实参类型
+    /// 判定候选是否可用；签名不匹配的候选不可用）。
+    user_op_sigs: HashMap<String, Vec<UserOpSig>>,
     /// 用户泛型类型（class/struct/enum）名 → (类型参数个数, 是否可由构造实参推断)。
     generic_type_arity: HashMap<String, (usize, bool)>,
     /// 全部泛型命名类型（class/struct/enum/interface）与泛型类型别名的名字集合。
@@ -1760,6 +1763,14 @@ enum TypeKind {
     Struct,
     Enum,
     Interface,
+}
+
+/// w119a：用户类型 `==`/`!=` 运算符的逐签名信息（跨类型比较按实参类型决议）。
+/// 仅记录接收者（`this`/`self` 形参之后）的位置形参类型。
+#[derive(Debug, Clone)]
+struct UserOpSig {
+    is_eq: bool,
+    params: Vec<Ty>,
 }
 
 /// 类成员信息：静态性 + 可见性 + 定义该成员的类名。
@@ -2529,6 +2540,66 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         }
     }
     drop(record_class_op);
+    // w119a：逐签名记录用户类型 `==`/`!=` 运算符（跨类型比较用）。
+    let all_type_names: HashSet<String> = program
+        .classes
+        .iter()
+        .map(|c| c.name.clone())
+        .chain(program.structs.iter().map(|s| s.name.clone()))
+        .chain(program.enums.iter().map(|e| e.name.clone()))
+        .chain(program.interfaces.iter().map(|i| i.name.clone()))
+        .collect();
+    let mut user_op_sigs: HashMap<String, Vec<UserOpSig>> = HashMap::new();
+    {
+        let mut record_sig = |owner: &str, member: &str, f: &Function| {
+            let is_eq = match member {
+                "op_eq" => true,
+                "op_ne" => false,
+                _ => return,
+            };
+            let ps = if f
+                .params
+                .first()
+                .map_or(false, |p| p.name == "this" || p.name == "self")
+            {
+                &f.params[1..]
+            } else {
+                &f.params[..]
+            };
+            let params: Vec<Ty> = ps
+                .iter()
+                .filter(|p| !p.is_named)
+                .map(|p| ty_of_known(&p.ty, &all_type_names))
+                .collect();
+            user_op_sigs
+                .entry(owner.to_string())
+                .or_default()
+                .push(UserOpSig { is_eq, params });
+        };
+        for f in &program.functions {
+            if let Some((owner, member)) = f.name.rsplit_once('.') {
+                if member == "op_eq" || member == "op_ne" {
+                    record_sig(owner, member, f);
+                }
+            }
+        }
+        for c in &program.classes {
+            for m in &c.methods {
+                record_sig(&c.name, member_name(&m.func.name), &m.func);
+            }
+        }
+        for ext in &program.extends {
+            let tb = ext
+                .target_type
+                .split('<')
+                .next()
+                .unwrap_or(&ext.target_type)
+                .trim();
+            for m in &ext.methods {
+                record_sig(tb, member_name(&m.name), m);
+            }
+        }
+    }
     for f in &program.functions {
         let Some((owner, member)) = f.name.rsplit_once('.') else {
             continue;
@@ -3256,6 +3327,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         struct_with_ne,
         class_with_eq,
         class_with_ne,
+        user_op_sigs,
         generic_type_arity,
         generic_named_types,
         cur_struct: None,
@@ -15335,14 +15407,16 @@ impl<'a> Checker<'a> {
                             rt.name()
                         ));
                     }
-                } else if !self.user_type_operator_available(a, is_eq)
-                    && !self.user_type_operator_available(b, is_eq)
-                {
-                    // 跨用户类型比较：两侧都未提供该运算符时拒收（cjc:
-                    // 2.1.10(5) 负例 `struct1 == struct2` 两个不同 struct）。
-                    // 若任一侧（或其扩展）声明了运算符则保守放行。
+                } else if !self.user_type_operator_matches(a, is_eq, rt) {
+                    // w119a：跨用户类型比较按逐签名决议——只有左操作数类型（接收者
+                    // 侧）存在签名匹配的 `==`/`!=` 运算符时才可用。cjc 1.0.5 实测：
+                    //   A.==(B) 后 `a == b` 接受；
+                    //   A.==(A)/B.==(B)、A.==(A)/B.==(A) 均拒收；
+                    //   B.==(A) 后 `a == b`（左 A 无匹配）亦拒收——右操作数一侧的
+                    //   运算符不作为 `a == b` 的接收者候选。
+                    // 左类型无法静态判定（枚举/接口/未知）时保守放行。
                     self.err(format!(
-                        "invalid binary operator '{}' on type '{}' and '{}'（两侧均未定义对应 operator func）",
+                        "invalid binary operator '{}' on type '{}' and '{}'（左操作数类型无签名匹配的 operator func）",
                         bin_symbol(op),
                         lt.name(),
                         rt.name()
@@ -15388,6 +15462,50 @@ impl<'a> Checker<'a> {
             return self.class_operator_available(tn, is_eq);
         }
         true
+    }
+
+    /// w119a：左操作数类型 `tn` 是否有签名匹配 `other` 的 `==`/`!=` 运算符。
+    /// struct/class 沿继承链查找；类型类别无法判定（枚举/接口/未知）时保守返回 true。
+    fn user_type_operator_matches(&self, tn: &str, is_eq: bool, other: &Ty) -> bool {
+        let is_struct = self.struct_names.contains(tn);
+        let is_class = matches!(self.type_kinds.get(tn), Some(TypeKind::Class));
+        if !is_struct && !is_class {
+            return true;
+        }
+        if self.user_op_sig_matches(tn, is_eq, other) {
+            return true;
+        }
+        if is_class {
+            let mut stack: Vec<&str> = vec![tn];
+            let mut seen: HashSet<&str> = HashSet::new();
+            while let Some(n) = stack.pop() {
+                if !seen.insert(n) {
+                    continue;
+                }
+                if self.user_op_sig_matches(n, is_eq, other) {
+                    return true;
+                }
+                if let Some(ps) = self.user_parents.get(n) {
+                    for p in ps {
+                        stack.push(p.as_str());
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// 单类型自身声明的运算符中是否存在形参类型与 `other` 匹配的候选。
+    fn user_op_sig_matches(&self, tn: &str, is_eq: bool, other: &Ty) -> bool {
+        self.user_op_sigs.get(tn).map_or(false, |sigs| {
+            sigs.iter().any(|s| {
+                s.is_eq == is_eq
+                    && s.params.len() == 1
+                    && (s.params[0] == *other
+                        || matches!(s.params[0], Ty::Unknown)
+                        || matches!(other, Ty::Unknown))
+            })
+        })
     }
 
     /// w118b：class（含继承链）是否声明了 `operator func ==` / `!=`。

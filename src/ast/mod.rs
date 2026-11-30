@@ -588,6 +588,10 @@ pub struct StructDef {
     /// 是否为 `@C` 修饰的结构体（13.1.3.5）：隐式满足 CType，且字段/用法受
     /// C 互操作约束。语义阶段据此区分 @C 结构体与普通结构体。
     pub is_c: bool,
+    /// w119c：本类型在该源文件顶层声明序列中的序号（0 起，由 parser 的
+    /// `parse_program` 统一编号）。用于 6.1.2.2 静态字段初始化序的跨类别
+    /// （类↔结构体）交错比较；非 parser 构造处填 0（不参与该判定）。
+    pub decl_order: usize,
 }
 
 impl StructDef {
@@ -811,6 +815,10 @@ pub struct ClassDef {
     /// 主构造函数参数是否为成员变量参数（`var`/`let` 前缀），与
     /// `primary_ctor_params` 一一对应；用于校验“普通参数须在成员变量参数之前”。
     pub primary_ctor_member_flags: Vec<bool>,
+    /// w119c：本类型在该源文件顶层声明序列中的序号（0 起，由 parser 的
+    /// `parse_program` 统一编号）。用于 6.1.2.2 静态字段初始化序的跨类别
+    /// （类↔结构体）交错比较；非 parser 构造处填 0（不参与该判定）。
+    pub decl_order: usize,
 }
 
 /// 构造函数定义
@@ -950,6 +958,9 @@ pub struct Import {
     pub module_path: Vec<String>,
     /// 导入的具体项，None 表示 import * from module
     pub items: Option<Vec<String>>,
+    /// 是否为通配导入（`import a.b.*`）。用于区分通配形式与普通项导入在
+    /// 「导入包路径」计算上的差异（11.1.3(15) 自身导入判定）。
+    pub wildcard: bool,
     /// 别名，如 import foo as bar
     pub alias: Option<String>,
     /// 导入的可见性修饰符（w101b）：`public import` 会把导入项再导出

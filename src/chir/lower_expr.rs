@@ -468,6 +468,24 @@ pub struct LocalFuncInfo {
     pub ret: Option<crate::ast::Type>,
 }
 
+/// w119b：块级作用域快照。
+///
+/// 嵌套块（if/while/for/match/表达式块）内声明的 `let`/`var` 只在该块内可见；
+/// 若与块外变量同名则遮蔽（shadowing）。lowering 之前按名字登记 `local_map`，
+/// 内层同名声明直接覆写名字映射且块结束后不恢复，导致块后读取外层变量落到
+/// 内层槽位（`let x=1; if (true) { let x=2; println(x) }; println(x)` 输出 2/2，
+/// cjc 为 2/1）。进入语句块时保存这些按名映射，退出时恢复。
+#[derive(Debug, Clone)]
+pub(crate) struct BlockScopeSnapshot {
+    local_map: HashMap<String, u32>,
+    local_ast_types: HashMap<String, crate::ast::Type>,
+    boxed_vars: std::collections::HashSet<String>,
+    match_binding_ty_overlay: HashMap<String, crate::ast::Type>,
+    local_funcs: HashMap<String, LocalFuncInfo>,
+    local_funcs_by_decl: HashMap<usize, LocalFuncInfo>,
+    zip_partial_locals: std::collections::HashSet<u32>,
+}
+
 /// w90b（x05）：把类型中的扩展接口/类类型形参占位（`Struct("T", [])` 或
 /// `TypeParam("T")`，名字出现在 `subst` 中）替换为具体类型；其余结构保持。
 fn subst_extend_placeholders(
@@ -724,6 +742,30 @@ impl<'a> LoweringContext<'a> {
     /// w58b：把名字重新绑定到另一个局部槽（用于把参数改接为堆 cell 指针）。
     pub fn rebind_local(&mut self, name: &str, idx: u32) {
         self.local_map.insert(name.to_string(), idx);
+    }
+
+    /// w119b：进入语句块，保存按名映射以便块结束时恢复（见 `BlockScopeSnapshot`）。
+    pub(crate) fn begin_block_scope(&self) -> BlockScopeSnapshot {
+        BlockScopeSnapshot {
+            local_map: self.local_map.clone(),
+            local_ast_types: self.local_ast_types.clone(),
+            boxed_vars: self.boxed_vars.clone(),
+            match_binding_ty_overlay: self.match_binding_ty_overlay.clone(),
+            local_funcs: self.local_funcs.clone(),
+            local_funcs_by_decl: self.local_funcs_by_decl.clone(),
+            zip_partial_locals: self.zip_partial_locals.clone(),
+        }
+    }
+
+    /// w119b：退出语句块，恢复块外的名字映射（块内声明与同名遮蔽一并撤销）。
+    pub(crate) fn end_block_scope(&mut self, snap: BlockScopeSnapshot) {
+        self.local_map = snap.local_map;
+        self.local_ast_types = snap.local_ast_types;
+        self.boxed_vars = snap.boxed_vars;
+        self.match_binding_ty_overlay = snap.match_binding_ty_overlay;
+        self.local_funcs = snap.local_funcs;
+        self.local_funcs_by_decl = snap.local_funcs_by_decl;
+        self.zip_partial_locals = snap.zip_partial_locals;
     }
 
     /// w56a：当前静态上下文所属类名（静态方法/初始化块取 current_static_class，
@@ -1480,6 +1522,8 @@ impl<'a> LoweringContext<'a> {
     }
 
     fn lower_branch_expected(&mut self, expr: &Expr, exp: &Type) -> Result<crate::chir::CHIRBlock, String> {
+        // w119b：分支块为独立作用域（含块尾表达式的同名遮蔽）。
+        let scope_snap = self.begin_block_scope();
         if let Expr::Block(stmts, block_result) = expr {
             let mut block = self.lower_stmts_to_block(stmts)?;
             if let Some(result_expr) = block_result {
@@ -1488,9 +1532,11 @@ impl<'a> LoweringContext<'a> {
                 }
                 block.result = Some(Box::new(self.lower_expr_expected(result_expr, Some(exp))?));
             }
+            self.end_block_scope(scope_snap);
             return Ok(block);
         }
         let chir = self.lower_expr_expected(expr, Some(exp))?;
+        self.end_block_scope(scope_snap);
         Ok(crate::chir::CHIRBlock { stmts: Vec::new(), result: Some(Box::new(chir)) })
     }
 
@@ -5691,7 +5737,11 @@ impl<'a> LoweringContext<'a> {
                         || self.struct_field_offsets.contains_key(cls_name.as_str())
                         // w58c：枚举 static func（enum E { static func f() {...} }）
                         // 的声明被 lift 为顶级函数 "E.f"，需要把枚举名纳入静态调用解析。
-                        || self.enum_defs.iter().any(|e| e.name == *cls_name);
+                        || self.enum_defs.iter().any(|e| e.name == *cls_name)
+                        // w119b：接口静态方法（`interface I { static func f() {...} }`）
+                        // 同样 lift 为 "I.f"；此前未纳入静态调用解析，`I.f()` 落到
+                        // 未知方法占位（Nop），调用被丢弃、结果恒为默认值 0。
+                        || self.type_ctx.iface_methods.contains_key(cls_name.as_str());
                     if is_class {
                         let mangled = format!("{}.{}", cls_name, method);
                         let arity_mangled = format!("{}${}", mangled, args.len() + named_args.len());
@@ -5706,6 +5756,15 @@ impl<'a> LoweringContext<'a> {
                                     .get(mangled_key.as_str())
                                     .or_else(|| self.type_ctx.functions.get(mangled.as_str()))
                                     .map(|sig| sig.params.clone())
+                                    // w119b：接口静态方法未进入 type_ctx.functions
+                                    //（其降低实体是合成的 "I.f"），按 func_params 取
+                                    // 形参类型（含 arity 别名）。
+                                    .or_else(|| {
+                                        self.func_params
+                                            .get(mangled_key.as_str())
+                                            .or_else(|| self.func_params.get(mangled.as_str()))
+                                            .map(|ps| ps.iter().map(|p| p.ty.clone()).collect())
+                                    })
                                     .unwrap_or_default()
                             };
                             let mut call_args = Vec::new();
@@ -7978,6 +8037,8 @@ impl<'a> LoweringContext<'a> {
                     });
                 }
                 let body_len = body.len();
+                // w119b：try 体为独立作用域（体内同名 let/var 遮蔽外层，结束后恢复）。
+                let try_scope = self.begin_block_scope();
                 for (bi, stmt) in body.iter().enumerate() {
                     let is_last = bi + 1 == body_len;
                     let inner: Vec<crate::chir::CHIRStmt> =
@@ -7989,6 +8050,7 @@ impl<'a> LoweringContext<'a> {
                         Type::Unit, ValType::I32,
                     )));
                 }
+                self.end_block_scope(try_scope);
                 if ret_flag_local.is_some() {
                     self.finally_ret.pop();
                 }
@@ -8080,6 +8142,8 @@ impl<'a> LoweringContext<'a> {
                     if catch_protected_by_finally {
                         self.try_body_depth += 1;
                     }
+                    // w119b：catch 体为独立作用域。
+                    let catch_scope = self.begin_block_scope();
                     for (ci, stmt) in cbody.iter().enumerate() {
                         let is_last = ci + 1 == cb_len;
                         let s = self.lower_one_body_stmt(stmt, is_last, &result_local)?;
@@ -8100,6 +8164,7 @@ impl<'a> LoweringContext<'a> {
                     if catch_protected_by_finally {
                         self.try_body_depth -= 1;
                     }
+                    self.end_block_scope(catch_scope);
                     if pushed_fin {
                         self.finally_ret.pop();
                     }
@@ -8121,11 +8186,14 @@ impl<'a> LoweringContext<'a> {
                     // 异常状态，finally 正常结束后恢复；finally 内新抛的异常覆盖原
                     // 异常（cjc：finally 中的 throw 替换传播中的异常）。
                     let saved = self.begin_finally_exc_save(&mut stmts);
+                    // w119b：finally 体为独立作用域。
+                    let finally_scope = self.begin_block_scope();
                     for stmt in fin_stmts {
                         if let Ok(s) = self.lower_stmt(stmt) {
                             stmts.push(s);
                         }
                     }
+                    self.end_block_scope(finally_scope);
                     self.end_finally_exc_restore(&mut stmts, &saved);
                 }
 
@@ -18622,6 +18690,10 @@ impl<'a> LoweringContext<'a> {
         // `oo == Some(3)` → true；反向 `3 == o` 由 cjc 拒收，sema 负责报错）。
         // None 字面量（载荷 Nothing）按左侧同层 None 处理。
         if let Some(inner) = Self::option_payload_type(&left.ty) {
+            // w119a：`()` 空元组与 Unit 同义（见 `normalize_unit_ty`），Option 载荷按
+            // Unit 比较，避免 `Some(())`（CHIR 静态类型 Option<Tuple([])>）与
+            // `Option<Unit>` 变量比较时落入指针比较而恒 false。
+            let inner = Self::normalize_unit_ty(inner);
             // `Option<函数类型>` 采用可空闭包指针表示（见 lower_option_some），
             // 不是 [tag][payload] 盒；保持原有的两侧 Option 值比较路径。
             if matches!(inner, Type::Function { .. }) {
@@ -18646,6 +18718,7 @@ impl<'a> LoweringContext<'a> {
         // Cast 臂静态类型为 T）等「静态类型为 T、语义为 Option<T>」的表达式，
         // 右侧为 Option<T>：同样把左侧包裹成 Some(..) 后按值比较。
         if let Some(inner) = Self::option_payload_type(&right.ty) {
+            let inner = Self::normalize_unit_ty(inner);
             if matches!(inner, Type::Function { .. }) {
                 return None;
             }
@@ -18703,6 +18776,9 @@ impl<'a> LoweringContext<'a> {
         }
         match (Self::option_payload_type(a), Self::option_payload_type(b)) {
             (Some(x), Some(y)) => {
+                // w119a：`()` 与 Unit 同义（CHIR 中 `Some(())` 静态载荷为 Tuple([])）。
+                let x = Self::normalize_unit_ty(x);
+                let y = Self::normalize_unit_ty(y);
                 // None 字面量（载荷 Nothing）的 [tag=0] 盒可视为任意 Option 类型
                 //（cjc：`oo: Option<Option<Int64>> == Some(None)` 合法，None 按层补全）。
                 if matches!(x, crate::ast::Type::Nothing)
@@ -18761,6 +18837,9 @@ impl<'a> LoweringContext<'a> {
     /// 其余返回 None，由调用方回退到原有指针比较。
     fn lower_eq_bool(&mut self, a: CHIRExpr, b: CHIRExpr, ty: &crate::ast::Type) -> Option<CHIRExpr> {
         use crate::ast::Type;
+        // w119a：`()` 空元组与 Unit 同义，载荷比较按 Unit 处理（恒相等）。
+        let ty = Self::normalize_unit_ty(ty.clone());
+        let ty = &ty;
         match ty {
             Type::Array(elem) => self.lower_array_eq(a, b, elem),
             Type::Tuple(types) => self.lower_tuple_eq(a, b, types),
@@ -19070,6 +19149,9 @@ impl<'a> LoweringContext<'a> {
         inner: &crate::ast::Type,
     ) -> Option<CHIRExpr> {
         use crate::ast::Type;
+        // w119a：`()` 与 Unit 同义；载荷相等对 Unit 恒成立。
+        let inner_owned = Self::normalize_unit_ty(inner.clone());
+        let inner = &inner_owned;
         let inner_wasm = match inner {
             Type::Unit | Type::Nothing => ValType::I32,
             t => t.to_wasm(),
@@ -20545,6 +20627,16 @@ impl<'a> LoweringContext<'a> {
 
     /// w54c: 解析 Option 载荷类型。兼容 `Type::Option(inner)` 与
     /// 解析 `Option<T>` 注解得到的 `Struct("Option", [inner])`。
+    /// w119a：把空元组类型 `Type::Tuple([])` 规范化为 `Type::Unit`（`()` 与 Unit
+    /// 同义）。CHIR 中 `Some(())` 的静态载荷类型来自表达式推断，为 Tuple([])，
+    /// 而注解 `Option<Unit>` 为 Unit；Option 值比较需把两者视为同一载荷。
+    fn normalize_unit_ty(ty: crate::ast::Type) -> crate::ast::Type {
+        match ty {
+            crate::ast::Type::Tuple(ts) if ts.is_empty() => crate::ast::Type::Unit,
+            other => other,
+        }
+    }
+
     fn option_payload_type(ty: &crate::ast::Type) -> Option<crate::ast::Type> {
         match ty {
             crate::ast::Type::Option(inner) => Some((**inner).clone()),
@@ -21427,6 +21519,9 @@ impl<'a> LoweringContext<'a> {
     }
 
     pub fn lower_expr_to_block(&mut self, expr: &Expr) -> Result<CHIRBlock, String> {
+        // w119b：块级作用域——块内声明的 `let`/`var`（含同名遮蔽）与块尾表达式
+        // 共用块作用域，块结束后恢复块外的名字映射。
+        let scope_snap = self.begin_block_scope();
         // Block 表达式直接转换为 CHIRBlock（保留语句）
         if let Expr::Block(stmts, block_result) = expr {
             let mut block = self.lower_stmts_to_block(stmts)?;
@@ -21444,9 +21539,11 @@ impl<'a> LoweringContext<'a> {
                 }
                 block.result = Some(Box::new(self.lower_expr(result_expr)?));
             }
+            self.end_block_scope(scope_snap);
             return Ok(block);
         }
         let chir_expr = self.lower_expr(expr)?;
+        self.end_block_scope(scope_snap);
         Ok(CHIRBlock {
             stmts: Vec::new(),
             result: Some(Box::new(chir_expr)),
@@ -27200,6 +27297,50 @@ mod tests {
         let chir = ctx.lower_expr(&expr).unwrap();
         assert_eq!(chir.ty, Type::Bool);
         assert!(matches!(chir.kind, CHIRExprKind::Block(_)), "Option == 应按载荷比较");
+    }
+
+    #[test]
+    fn test_w119a_option_unit_payload_eq_normalized() {
+        // w119a：`Option<Unit>` 与 `Option<Tuple([])>`（`Some(())` 的推断类型）
+        // 视为同一 Option 类型，载荷按 Unit 比较（`Some(()) == Some(())` 为 true）。
+        use crate::ast::Type;
+        let unit_opt = Type::Struct("Option".into(), vec![Type::Unit]);
+        let tuple_opt = Type::Option(Box::new(Type::Tuple(vec![])));
+        assert!(
+            LoweringContext::option_ty_eq(&unit_opt, &tuple_opt),
+            "Option<Unit> 与 Option<Tuple([])> 应视为等价"
+        );
+        assert!(matches!(
+            LoweringContext::normalize_unit_ty(Type::Tuple(vec![])),
+            Type::Unit
+        ));
+    }
+
+    #[test]
+    fn test_w119a_option_unit_var_vs_some_lowered() {
+        // w119a：`a: Option<Unit>` 与 `Some(())` 比较应降低为按载荷比较的
+        // Block（而非回退到指针比较恒 false）。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let a_local = ctx.alloc_local_typed("a".into(), ValType::I32);
+        ctx.local_map.insert("a".into(), a_local);
+        ctx.local_ast_types.insert(
+            "a".into(),
+            crate::ast::Type::Struct("Option".into(), vec![crate::ast::Type::Unit]),
+        );
+        let expr = Expr::Binary {
+            op: crate::ast::BinOp::Eq,
+            left: Box::new(Expr::Var("a".into())),
+            right: Box::new(Expr::Some(Box::new(Expr::Tuple(vec![])))),
+        };
+        let chir = ctx.lower_expr(&expr).unwrap();
+        assert_eq!(chir.ty, Type::Bool);
+        assert!(
+            matches!(chir.kind, CHIRExprKind::Block(_)),
+            "Option<Unit> == Some(()) 应按载荷比较（Block）"
+        );
     }
 
     #[test]

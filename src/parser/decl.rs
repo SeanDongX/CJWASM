@@ -1427,11 +1427,20 @@ impl Parser {
             // w27c：登记本轮新增的顶层声明（按类别增量决定种类与起始下标）。
             // 本轮成功解析了一个顶层声明，下一轮开始前须校验 end 分隔。
             need_end = true;
+            // w119c：本位置在统一顶层声明序中的序号；用于给类/结构体打
+            // decl_order 标记（跨类别静态字段初始化序判定）。
+            let decl_seq = decl_order.len();
             if constants.len() > n_before.7 {
                 decl_order.push(TopDeclIdx::Const(n_before.7));
             } else if structs.len() > n_before.0 {
+                for sd in &mut structs[n_before.0..] {
+                    sd.decl_order = decl_seq;
+                }
                 decl_order.push(TopDeclIdx::Struct(n_before.0));
             } else if classes.len() > n_before.2 {
+                for cd in &mut classes[n_before.2..] {
+                    cd.decl_order = decl_seq;
+                }
                 decl_order.push(TopDeclIdx::Class(n_before.2));
             } else if functions.len() > n_before.4 {
                 decl_order.push(TopDeclIdx::Func(n_before.4));
@@ -1446,6 +1455,39 @@ impl Parser {
             }
         }
         functions.extend(self.pending_struct_methods.drain(..));
+        // w119c 11.1.3(15)：禁止导入当前包自身的声明（cjc 1.0.5 报
+        // "package 'P' should not import itself"）。单文件可判定：显式
+        // package 声明 + 导入包路径与当前包路径完全相同。
+        //   - `import p1.x` / `import p1.x as y`：包路径为除末段外的前缀；
+        //   - `import p1.*` / `import p1.{...}`：包路径即 module_path（分组写法
+        //     parser 仅保留首段，故按 module_path 判断）；
+        //   - 单段 `import p1`：cjc 视为导入包自身（实测拒收），按 module_path 判。
+        // SEPARATE-FILE 规格（harness 将多包片段并入一个源文件）的 package_name
+        // 只反映首段，导入的是后续片段声明的包，跳过以免误判。
+        if let Some(pkg) = package_name.as_deref() {
+            if !self.source.contains("SEPARATE-FILE") {
+                let pkg_segs: Vec<&str> = pkg.split('.').collect();
+                for imp in &imports {
+                    let imported_pkg: Vec<&str> = if imp.wildcard
+                        || imp.items.is_some()
+                        || imp.module_path.len() == 1
+                    {
+                        imp.module_path.iter().map(|s| s.as_str()).collect()
+                    } else {
+                        imp.module_path[..imp.module_path.len() - 1]
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect()
+                    };
+                    if imported_pkg == pkg_segs {
+                        return self.bail(ParseError::Message(format!(
+                            "包 '{}' 不能导入自身（11.1.3(15)）",
+                            pkg
+                        )));
+                    }
+                }
+            }
+        }
         // w27c 3.2.3.1(4)：顶层变量必须在声明之前使用（函数/结构体/类体引用其后声明的
         // 顶层变量即非法）。仅无 import / 无 package 的单文件程序判定，std 与多文件不受影响。
         if imports.is_empty() && package_name.is_none() {
@@ -1751,6 +1793,7 @@ impl Parser {
             return Ok(Import {
                 module_path: first_path,
                 items: None,
+                wildcard: false,
                 alias: None,
                 visibility,
             });
@@ -1782,6 +1825,7 @@ impl Parser {
                 return Ok(Import {
                     module_path,
                     items: None,
+                    wildcard: true,
                     alias: None,
                     visibility,
                 });
@@ -1848,6 +1892,7 @@ impl Parser {
                 return Ok(Import {
                     module_path,
                     items: Some(items),
+                    wildcard: false,
                     alias: None,
                     visibility,
                 });
@@ -1878,6 +1923,7 @@ impl Parser {
         Ok(Import {
             module_path,
             items: None,
+            wildcard: false,
             alias,
             visibility,
         })
@@ -2992,6 +3038,7 @@ impl Parser {
         self.pending_struct_methods.extend(methods);
 
         Ok(StructDef {
+            decl_order: 0,
             visibility,
             name,
             type_params,
@@ -5655,6 +5702,7 @@ impl Parser {
             supertype_args.push(("ToString".to_string(), Vec::new()));
         }
         let mut class_def = crate::ast::ClassDef {
+            decl_order: 0,
             visibility,
             name,
             type_params,

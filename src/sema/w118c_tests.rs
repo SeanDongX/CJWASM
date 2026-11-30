@@ -140,8 +140,9 @@ fn w118c_function_reference_accepted() {
 }
 
 #[test]
-fn w118c_cross_kind_conservative_accepted() {
-    // 跨类别（类↔结构体）的相对声明顺序在按类别分桶的 AST 中不可得，保守放行。
+fn w118c_cross_kind_later_rejected() {
+    // w119c：跨类别（类↔结构体）顺序改由 parser 的统一 decl_order 判定；
+    // cjc 1.0.5 实测按文本声明序拒收（batch-119 探针 b119c_n01/n02）。
     let src = "struct A {\n\
          static var y = B.f\n\
          }\n\
@@ -150,7 +151,7 @@ fn w118c_cross_kind_conservative_accepted() {
          }\n\
          main() { println(A.y) }\n";
     let errs = messages(&parse(src));
-    assert!(errs.is_empty(), "跨类别顺序保守放行: {:?}", errs);
+    assert!(has(&errs, "尚未初始化"), "跨类别后声明引用应拒收: {:?}", errs);
 }
 
 // ─── 11.1.1(4)：每个文件只能有一个 package 声明 ───────────────────────────

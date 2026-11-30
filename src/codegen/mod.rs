@@ -381,6 +381,7 @@ impl CodeGen {
         let mut builtin_error_init: Option<FuncDef> = None;
         if !self.classes.contains_key("Error") {
             let error_class = ClassDef {
+                decl_order: 0,
                 visibility: Visibility::Public,
                 name: "Error".to_string(),
                 type_params: vec![],
@@ -7133,6 +7134,7 @@ mod tests {
             package_name: None,
             imports: vec![],
             structs: vec![StructDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "Point".to_string(),
                 type_params: vec![],
@@ -7216,6 +7218,7 @@ is_c: false,
             package_name: None,
             imports: vec![],
             structs: vec![StructDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "Point".to_string(),
                 type_params: vec![],
@@ -7885,6 +7888,7 @@ is_c: false,
             structs: vec![],
             interfaces: vec![],
             classes: vec![ClassDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "Box".to_string(),
                 type_params: vec![],
@@ -8450,6 +8454,7 @@ is_c: false,
             package_name: None,
             imports: vec![],
             structs: vec![StructDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "Point".to_string(),
                 type_params: vec![],
@@ -8564,6 +8569,7 @@ is_c: false,
             interfaces: vec![],
             classes: vec![
                 ClassDef {
+                    decl_order: 0,
                     visibility: Visibility::default(),
                     name: "Base".to_string(),
                     type_params: vec![],
@@ -8612,6 +8618,7 @@ is_c: false,
                     primary_ctor_member_flags: vec![],
                 },
                 ClassDef {
+                    decl_order: 0,
                     visibility: Visibility::default(),
                     name: "Derived".to_string(),
                     type_params: vec![],
@@ -8965,6 +8972,7 @@ is_c: false,
             structs: vec![],
             interfaces: vec![],
             classes: vec![ClassDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "A".to_string(),
                 type_params: vec![],
