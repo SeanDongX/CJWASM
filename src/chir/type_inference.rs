@@ -880,6 +880,13 @@ impl TypeInferenceContext {
                     if let Some(sig) = self.functions.get(&key_arity).or_else(|| self.functions.get(&key)) {
                         return Ok(sig.return_ty.clone());
                     }
+                    // w120b：静态泛型方法单态实例（接口静态泛型 `I.id(7)` /
+                    // 显式 `I.id<Int64>(7)` 改名后的 `I.id$Int64`）——在签名表中
+                    // 按 owner/method/实参类型唯一匹配 `I.id$Int64$1`，否则
+                    // `let x = I.id(7)` 的局部类型退化为 Int64/未知。
+                    if let Some(t) = self.infer_static_specialized_return(n, method, args) {
+                        return Ok(t);
+                    }
                 }
                 // w62c：std.convert 的 `Int64.parse` / `Float64.parse` 静态调用。
                 // 接收者是类型名（被推断为对象引用），需在此特判返回类型，使
@@ -2076,6 +2083,58 @@ impl TypeInferenceContext {
         }
     }
 
+    /// w120b：`Owner.method(args)` 静态方法调用在签名表中按 owner/method/实参
+    /// 静态类型唯一匹配单态实例 `Owner.method$T1$T2$arity` 的返回类型。
+    /// 供接口静态泛型方法（`I.id(7)`）及显式实例改名后的调用点（`I.id$Int64`）
+    /// 推断返回类型，避免 `let x = I.id(7)` 的局部类型退化。
+    fn infer_static_specialized_return(
+        &self,
+        owner: &str,
+        method: &str,
+        args: &[Expr],
+    ) -> Option<Type> {
+        let prefix = format!("{}.{}$", owner, method);
+        let args_len = args.len();
+        let arg_tys: Vec<Option<Type>> = args.iter().map(|a| self.infer_expr(a).ok()).collect();
+        let mut found: Option<&FunctionSignature> = None;
+        let mut count = 0usize;
+        for (key, sig) in &self.functions {
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            // 只认带 `$arity` 后缀的精确签名（排除无后缀的重复注册项）。
+            if key
+                .rsplit('$')
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                != Some(args_len)
+            {
+                continue;
+            }
+            if sig.params.len() != args_len {
+                continue;
+            }
+            let ok = sig.params.iter().zip(arg_tys.iter()).all(|(p, a)| {
+                let Some(a) = a else { return false };
+                match (p, a) {
+                    (Type::Struct(pn, _), Type::Struct(an, _)) => pn == an,
+                    (Type::Struct(_, _), _) | (_, Type::Struct(_, _)) => false,
+                    (Type::TypeParam(_), _) => false,
+                    _ => p == a,
+                }
+            });
+            if ok {
+                count += 1;
+                found = Some(sig);
+            }
+        }
+        if count == 1 {
+            found.map(|s| s.return_ty.clone())
+        } else {
+            None
+        }
+    }
+
     /// w73b（项 3）：`Type<Args>.method(args)` 静态前缀调用的返回类型。
     /// 先查精确名（`Gen$Int64.of`），再按实参类型在方法级特化签名
     /// （`Gen$Int64.of$String`）中唯一匹配（按返回类型去重）。
@@ -2931,6 +2990,7 @@ mod tests {
             params: vec![("p".into(), Type::Struct("P".into(), vec![]))],
             param_annotated: vec![true],
             return_type: None,
+            parenthesized: false,
             body: Box::new(Expr::Field {
                 object: Box::new(Expr::Var("p".into())),
                 field: "name".into(),
@@ -2967,6 +3027,7 @@ mod tests {
             params: vec![("p".into(), Type::Int64)],
             param_annotated: vec![false],
             return_type: None,
+            parenthesized: false,
             body: Box::new(Expr::Field {
                 object: Box::new(Expr::Var("p".into())),
                 field: "name".into(),
@@ -3426,6 +3487,7 @@ mod tests {
             params: vec![("v".into(), Type::Int64)],
             param_annotated: vec![true],
             return_type: None,
+            parenthesized: false,
             body: Box::new(Expr::Binary {
                 op: BinOp::Add,
                 left: Box::new(Expr::Var("v".into())),
@@ -3995,6 +4057,7 @@ is_c: false,
             params: vec![("s".to_string(), Type::Int64)],
             param_annotated: vec![false],
             return_type: None,
+            parenthesized: false,
             body: Box::new(Expr::MethodCall {
                 object: Box::new(Expr::Var("s".into())),
                 method: "size".into(),

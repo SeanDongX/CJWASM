@@ -8773,6 +8773,7 @@ is_c: false,
                                 params: vec![("x".to_string(), Type::Int64)],
                                 param_annotated: vec![true],
                                 return_type: Some(Type::Int64),
+                                parenthesized: false,
                                 body: Box::new(Expr::Binary {
                                     op: BinOp::Mul,
                                     left: Box::new(Expr::Var("x".to_string())),

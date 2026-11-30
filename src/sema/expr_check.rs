@@ -125,6 +125,14 @@ impl Ty {
         matches!(self, Ty::Float16 | Ty::Float32 | Ty::Float64 | Ty::FloatLit)
     }
 
+    /// w120a：无符号整数类型（编译期常量以 i64 位模式存储时按 u64 还原）。
+    fn is_unsigned_int(&self) -> bool {
+        matches!(
+            self,
+            Ty::UInt8 | Ty::UInt16 | Ty::UInt32 | Ty::UInt64 | Ty::UIntNative
+        )
+    }
+
     fn is_numeric(&self) -> bool {
         self.is_int() || self.is_float()
     }
@@ -194,8 +202,29 @@ fn literal_int(e: &Expr) -> Option<i64> {
     }
 }
 
-/// 是否为“括号化赋值表达式”`(x = v)` / `(x += v)` 的 AST 形态。
+/// w120a：绑定初始化式能否给出编译期整数值。
 ///
+/// 在 `literal_int` 之外额外识别**无符号后缀/无后缀超 i64 字面量**（值为
+/// i64 位模式；调用方按声明类型的无符号性还原真实数值）。cjc 1.0.5 对
+/// `let u: UInt64 = 0xFFFF_FFFF_FFFF_FFFF; Int64(u)` 报编译期溢出，需要该
+/// 值参与判定。
+fn const_binding_init(value: &Expr, ty: &Ty) -> Option<i64> {
+    if let Some(v) = literal_int(value) {
+        return Some(v);
+    }
+    match value {
+        Expr::IntegerSuffixed(v, s) if s.is_unsigned() => Some(*v),
+        Expr::IntegerOverflow(v, Some(s)) if s.is_unsigned() => Some(*v as i64),
+        // 无后缀超大字面量本身类型为 Int64（转换实参位置不按上下文适配），
+        // 仅在声明为无符号类型时合法，位模式保存真实数值。
+        Expr::IntegerOverflow(v, None) if ty.is_unsigned_int() => Some(*v as i64),
+        // 词法器把 0xFFFF... 这类超 i64 的十六/八/二进制字面量按位折成负 i64。
+        Expr::Integer(v) if *v < 0 && ty.is_unsigned_int() => Some(*v),
+        _ => None,
+    }
+}
+
+/// 是否为“括号化赋值表达式”`(x = v)` / `(x += v)` 的 AST 形态。
 /// 解析器将其表示为 `Expr::Block([Stmt::Assign], None)`（见 parser/expr.rs 括号内
 /// 赋值分支）。4.23(20)：赋值表达式类型为 Unit，不能作为值被读取或返回，
 /// 故该形态出现在值上下文（初始化式 / 另一赋值的右值 / 运算符操作数）非法。
@@ -636,10 +665,90 @@ fn pattern_is_enum_catch_all(p: &Pattern, variants: &HashSet<String>) -> bool {
 
 /// 整型 match 模式是否为兜底（wildcard / 变量绑定，含 `|` 连接的子模式）。
 /// 整型选择子上出现即视为穷尽（4.4(14)）。
+#[allow(dead_code)]
 fn pattern_is_int_catch_all(p: &Pattern) -> bool {
     match p {
         Pattern::Wildcard | Pattern::Binding(_) => true,
         Pattern::Or(ps) => ps.iter().any(pattern_is_int_catch_all),
+        _ => false,
+    }
+}
+
+/// w120c：整型类型名（用于 `IntLit` 选择子的类型测试兜底判定）。
+fn is_integer_type_head(name: &str) -> bool {
+    matches!(
+        name,
+        "Int8"
+            | "Int16"
+            | "Int32"
+            | "Int64"
+            | "IntNative"
+            | "UInt8"
+            | "UInt16"
+            | "UInt32"
+            | "UInt64"
+            | "UIntNative"
+    )
+}
+
+/// 浮点类型名（用于 `FloatLit` 选择子的类型测试兜底判定）。
+fn is_float_type_head(name: &str) -> bool {
+    matches!(name, "Float16" | "Float32" | "Float64")
+}
+
+/// w120c：标量选择子的兜底模式 —— wildcard / 变量绑定，或类型测试头名与
+/// 选择子静态类型一致（`case _: T` 恒真）。`IntLit`/`FloatLit`（无标注字面量
+/// 变量）选择子按任一整数/浮点类型测试兜底。
+fn pattern_is_typed_catch_all(p: &Pattern, sel_ty: &Ty) -> bool {
+    match p {
+        Pattern::Wildcard | Pattern::Binding(_) => true,
+        Pattern::TypeTest { ty, .. } => {
+            let Some(head) = type_head_name(ty) else {
+                return false;
+            };
+            match sel_ty {
+                Ty::IntLit => is_integer_type_head(&head),
+                Ty::FloatLit => is_float_type_head(&head),
+                _ => sel_ty.name() == head,
+            }
+        }
+        Pattern::Or(ps) => ps.iter().any(|q| pattern_is_typed_catch_all(q, sel_ty)),
+        _ => false,
+    }
+}
+
+/// w120c：递归收集 Bool 字面量模式（含 `|` 子模式）。
+fn collect_bool_literals(p: &Pattern, t: &mut bool, f: &mut bool) {
+    match p {
+        Pattern::Literal(Literal::Bool(true)) => *t = true,
+        Pattern::Literal(Literal::Bool(false)) => *f = true,
+        Pattern::Or(ps) => {
+            for q in ps {
+                collect_bool_literals(q, t, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// w120c：class/interface 选择子的穷尽兜底判断 —— wildcard/变量绑定，或类型测试
+/// 头名覆盖选择子类型（同名、`Any`（顶层类型）或 `n` 的祖先/实现接口）。
+fn pattern_covers_user_type(
+    p: &Pattern,
+    n: &str,
+    parents: &HashMap<String, Vec<String>>,
+) -> bool {
+    match p {
+        Pattern::Wildcard | Pattern::Binding(_) => true,
+        Pattern::TypeTest { ty, .. } => {
+            let Some(head) = type_head_name(ty) else {
+                return false;
+            };
+            head == "Any" || is_same_or_subtype_name(n, &head, parents)
+        }
+        Pattern::Or(ps) => ps
+            .iter()
+            .any(|q| pattern_covers_user_type(q, n, parents)),
         _ => false,
     }
 }
@@ -1602,6 +1711,16 @@ struct Checker<'a> {
     index_op_types: HashSet<String>,
     /// 定义了 set 形态 `[]`（索引参数 + 值参数）的用户类型。
     index_set_types: HashSet<String>,
+    /// w120a：本地 class 名集合（接口默认下标运算符继承仅对 class 生效；
+    /// struct 实现接口默认下标属于既有 4.13(4) 文档化分歧，保持不动）。
+    class_names: HashSet<String>,
+    /// w120a：定义了**默认** get 形态 `operator func []` 的接口名。
+    iface_index_get: HashSet<String>,
+    /// w120a：定义了**默认** set 形态 `operator func []` 的接口名。
+    iface_index_set: HashSet<String>,
+    /// w120a：文件声明了 `@OverflowWrapping` / `@OverflowSaturating` 上下文宏。
+    /// 此时 cjc 允许越界常量转换按宏策略处理（不报编译期溢出），跳过转换溢出检查。
+    overflow_attr_ctx: bool,
     /// const 函数全名集合（顶层裸名 / `Type.method` 限定名），16.2(6)。
     const_funcs: HashSet<String>,
     /// 类型名 → 该类型的 const 成员函数名集合（用于 `obj.constMethod()` 判定）。
@@ -2066,14 +2185,15 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
 
     let mut globals = HashMap::new();
     for c in &program.constants {
+        let gty = global_const_ty(c);
         globals.insert(
             c.name.clone(),
             VarInfo {
                 is_const: c.is_const,
-                ty: global_const_ty(c),
+                const_int: const_binding_init(&c.init, &gty),
+                ty: gty,
                 // 顶层 `let`/`const` 不可重新赋值；`var` 可以。
                 mutable: c.is_mut,
-                const_int: literal_int(&c.init),
                 explicit_bool: matches!(c.ty, Type::Bool),
                 uninit_let: false,
                 const_decl: false,
@@ -3065,6 +3185,27 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         }
     }
     drop(record_index_op);
+    // w120a：接口默认下标运算符（`interface I { operator func [] ... { } }`）。
+    let class_names: HashSet<String> =
+        program.classes.iter().map(|c| c.name.clone()).collect();
+    let mut iface_index_get: HashSet<String> = HashSet::new();
+    let mut iface_index_set: HashSet<String> = HashSet::new();
+    // w120a：`@OverflowWrapping`/`@OverflowSaturating` 声明属性改变转换溢出策略。
+    let overflow_attr_ctx = program.attr_meta.used_decl_attrs.iter().any(|(n, _)| {
+        matches!(n.as_str(), "OverflowWrapping" | "OverflowSaturating")
+    });
+    for i in &program.interfaces {
+        for m in &i.methods {
+            if m.default_body.is_none() || member_name(&m.name) != "op_index" {
+                continue;
+            }
+            if m.params.iter().any(|p| p.is_named) {
+                iface_index_set.insert(i.name.clone());
+            } else {
+                iface_index_get.insert(i.name.clone());
+            }
+        }
+    }
 
     // 常量求值语义（16.2）：收集 const 函数、const init 类型与 const 成员函数，
     // 供 const 初始化式的“常量表达式”判定使用。
@@ -3340,6 +3481,10 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         try_suffix_depth: 0,
         index_op_types,
         index_set_types,
+        class_names,
+        iface_index_get,
+        iface_index_set,
+        overflow_attr_ctx,
         const_funcs,
         const_type_methods,
         type_methods,
@@ -7800,6 +7945,17 @@ impl<'a> Checker<'a> {
             } else {
                 self.ty_of_ann(&p.ty)
             };
+            // w120c：登记形参中 prelude 接口/class 类型头（Any/Object/Exception 等），
+            // 供 class/interface 选择子的穷尽性兜底检查使用。函数形参此前未登记
+            // （只在 `let/var x: T` 处经 record_imported_ann 登记），导致
+            // `func f(x: Any) { match (x) { case n: Int64 => .. } }` 漏判未穷尽。
+            if !p.variadic {
+                if let Type::Struct(head, _) = &p.ty {
+                    if !self.type_names.contains(head) && prelude_kind(head).is_some() {
+                        self.imported_ann_vars.insert(p.name.clone(), head.clone());
+                    }
+                }
+            }
             // 4.23(15)：函数参数不可被重新赋值；但隐式 self/this、
             // inout 参数与可变参数需要保持可赋值语义（保守放行）。
             let is_self = p.name == "this" || p.name == "self";
@@ -7966,7 +8122,7 @@ impl<'a> Checker<'a> {
                 if inferred_binding {
                     self.mark_bool_merge_suspect(pattern, value, &bind_ty);
                 }
-                let cinit = if deferred { None } else { literal_int(value) };
+                let cinit = if deferred { None } else { const_binding_init(value, &bind_ty) };
                 self.check_irrefutable_pattern(pattern);
                 // 记录延迟赋值 `let` 的初值赋值状态（4.2(5)），并处理同名遮蔽。
                 if let Pattern::Binding(name) = pattern {
@@ -8074,7 +8230,7 @@ impl<'a> Checker<'a> {
                 if inferred_binding {
                     self.mark_bool_merge_suspect(pattern, value, &bind_ty);
                 }
-                let cinit = if deferred { None } else { literal_int(value) };
+                let cinit = if deferred { None } else { const_binding_init(value, &bind_ty) };
                 self.check_irrefutable_pattern(pattern);
                 if let Pattern::Binding(name) = pattern {
                     if deferred {
@@ -8114,7 +8270,8 @@ impl<'a> Checker<'a> {
                     self.check_literal_annotation(ann, value);
                 }
                 let bind_ty = ann_ty.unwrap_or(value_ty);
-                self.bind_name(name, bind_ty, false, literal_int(value), true, false);
+                let ci = const_binding_init(value, &bind_ty);
+                self.bind_name(name, bind_ty, false, ci, true, false);
             }
             Stmt::Assign { target, value } => {
                 // 直线代码中的常量折叠：记录赋值前的常量值，赋值后按简单形态回填
@@ -9260,6 +9417,16 @@ impl<'a> Checker<'a> {
             Ty::UInt64 | Ty::UIntNative => (0, i64::MAX),
             _ => return,
         };
+        // w120a：无符号绑定的编译期常量以 i64 位模式保存（如 UInt64 最大值为 -1），
+        // 不能按有符号值参与「负值越界」判定。
+        if let Expr::Var(n) = value {
+            if self
+                .lookup(n)
+                .map_or(false, |info| info.ty.is_unsigned_int())
+            {
+                return;
+            }
+        }
         if let Some(v) = self.const_int_of(value) {
             if v < min || v > max {
                 self.err(format!(
@@ -10402,41 +10569,103 @@ impl<'a> Checker<'a> {
     /// 补充 `case _`（4.4(22)）。
     ///
     /// 保守策略：仅在单文件（strict_scope）下判定；仅当选择子静态类型确定为
-    /// 整型时判定（见 [`Self::selector_is_int`]），且仅当至少有一个字面量/
-    /// 范围模式（否则由其它规则处理）。出现 wildcard/非枚举变体绑定/`Or`
-    /// 含兜底即视为穷尽。
+    /// 整型时判定（见 [`Self::selector_is_int`]）。出现 wildcard/非枚举变体绑定/
+    /// 覆盖选择子类型的类型测试/`Or` 含兜底即视为穷尽；**带守卫的臂不算兜底**
+    /// （cjc 对 `case _ where ...` 单臂亦判未穷尽）。
     fn check_int_match_exhaustive(&mut self, selector: &Expr, sel_ty: &Ty, arms: &[MatchArm]) {
-        if !self.strict_scope {
+        if !self.strict_scope || arms.is_empty() {
             return;
         }
         if !self.selector_is_int(selector, sel_ty) {
             return;
         }
-        let mut has_int_case = false;
         for arm in arms {
             // 带守卫的兜底不保证穷尽（守卫可能失败）。
             if arm.guard.is_some() {
                 continue;
             }
-            if pattern_is_int_catch_all(&arm.pattern) {
+            if pattern_is_typed_catch_all(&arm.pattern, sel_ty) {
                 return;
             }
-            if matches!(
-                &arm.pattern,
-                Pattern::Literal(Literal::Integer(_))
-                    | Pattern::Literal(Literal::Rune(_))
-                    | Pattern::Range { .. }
-            ) {
-                has_int_case = true;
+        }
+        self.err(
+            "match 表达式未穷尽整型选择子：缺少 case _（4.4(14)/4.4(22)）".to_string(),
+        );
+    }
+
+    /// w120c：标量字面量选择子（Bool/Rune/String/浮点）的穷尽性。
+    ///
+    /// cjc 1.0.5 对非枚举标量选择子要求兜底：`Bool` 需同时覆盖 true/false 或
+    /// 兜底；`Rune`/`String`/浮点值域不可由有限字面量覆盖，只能靠 `case _`、
+    /// 变量绑定或覆盖静态类型的类型测试（`case _: String`）收尾。整型由
+    /// [`Self::check_int_match_exhaustive`] 处理（避免重复报告）。
+    fn check_scalar_literal_match_exhaustive(&mut self, sel_ty: &Ty, arms: &[MatchArm]) {
+        if !self.strict_scope || arms.is_empty() || sel_ty.is_int() {
+            return;
+        }
+        let kind_name = match sel_ty {
+            Ty::Bool => "Bool",
+            Ty::Rune => "Rune",
+            Ty::String => "String",
+            Ty::Float16 => "Float16",
+            Ty::Float32 => "Float32",
+            Ty::Float64 | Ty::FloatLit => "Float64",
+            _ => return,
+        };
+        let mut bool_true = false;
+        let mut bool_false = false;
+        for arm in arms {
+            if arm.guard.is_some() {
+                continue;
+            }
+            if pattern_is_typed_catch_all(&arm.pattern, sel_ty) {
+                return;
+            }
+            if matches!(sel_ty, Ty::Bool) {
+                collect_bool_literals(&arm.pattern, &mut bool_true, &mut bool_false);
             }
         }
-        // 仅在确实按整数字面量/范围分支时为“覆盖不足”，避免空 match 等由其它
-        // 规则报错的情况重复报告。
-        if has_int_case {
-            self.err(
-                "match 表达式未穷尽整型选择子：缺少 case _（4.4(14)/4.4(22)）".to_string(),
-            );
+        if matches!(sel_ty, Ty::Bool) && bool_true && bool_false {
+            return;
         }
+        self.err(format!(
+            "non-exhaustive patterns: match 表达式未穷尽 {} 选择子：缺少 case _（4.4(14)）",
+            kind_name
+        ));
+    }
+
+    /// w120c：class/interface 选择子的兜底要求（本地类型）。
+    ///
+    /// cjc 1.0.5：仅列子类型的类型测试不算穷尽（即使 sealed 类的全部子类型），
+    /// 需要兜底模式或**覆盖选择子静态类型/其祖先**的类型测试（如 `case _: T`）。
+    /// 枚举/结构体选择子交由既有枚举规则处理。
+    fn check_user_type_match_exhaustive(&mut self, sel_ty: &Ty, arms: &[MatchArm]) {
+        if !self.strict_scope || arms.is_empty() {
+            return;
+        }
+        let Ty::User(n) = sel_ty else { return; };
+        let is_class_or_iface = matches!(
+            self.type_kinds.get(n),
+            Some(TypeKind::Class) | Some(TypeKind::Interface)
+        ) || matches!(
+            prelude_kind(n),
+            Some(TypeKind::Class) | Some(TypeKind::Interface)
+        );
+        if !is_class_or_iface {
+            return;
+        }
+        for arm in arms {
+            if arm.guard.is_some() {
+                continue;
+            }
+            if pattern_covers_user_type(&arm.pattern, n, &self.user_parents) {
+                return;
+            }
+        }
+        self.err(format!(
+            "non-exhaustive patterns: match 表达式未穷尽：选择子类型 '{}' 需要兜底模式 `_` 或覆盖该类型的类型测试（4.4(14)）",
+            n
+        ));
     }
 
     /// w96c：`match` 选择子为 class/interface 类型时，cjc 1.0.5 要求存在兜底
@@ -10509,7 +10738,7 @@ impl<'a> Checker<'a> {
             Expr::Integer(_) | Expr::IntegerSuffixed(_, _) => true,
             Expr::Var(n) => self
                 .lookup(n)
-                .map(|v| v.const_int.is_some())
+                .map(|v| v.ty.is_int())
                 .unwrap_or(false),
             _ => false,
         }
@@ -10587,6 +10816,37 @@ impl<'a> Checker<'a> {
         false
     }
 
+    /// w120a：本地 class 经接口默认实现（沿接口父链）继承的下标运算符形态。
+    ///
+    /// 仅对 class 生效：struct 实现接口默认下标属于既有 4.13(4) 文档化分歧，
+    /// 保持不动（struct 返回 false，走原判定）。
+    fn inherited_iface_index_op(&self, name: &str, set: bool) -> bool {
+        if !self.class_names.contains(name) {
+            return false;
+        }
+        let ops = if set {
+            &self.iface_index_set
+        } else {
+            &self.iface_index_get
+        };
+        let mut stack: Vec<&str> = vec![name];
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            if ops.contains(t) {
+                return true;
+            }
+            if let Some(ps) = self.user_parents.get(t) {
+                for p in ps {
+                    stack.push(p.as_str());
+                }
+            }
+        }
+        false
+    }
+
     /// 2.2.1.4(1)：数组切片下标（Range）的边界必须是 Int64。仅对带明确整型
     /// 后缀且非 Int64 的字面量边界判定（变量/表达式类型不可靠，保守放行）。
     fn check_slice_bound_ty(&mut self, bound: &Expr) {
@@ -10633,7 +10893,13 @@ impl<'a> Checker<'a> {
                 self.err(format!("元组变量 '{}' 的元素不能被赋值", array));
             }
             Ty::User(ty) => {
-                if self.index_op_types.contains(ty) && !self.index_set_types.contains(ty) {
+                // w120a：接口默认 getter 被 class 继承时，仍缺 set 形态则拒收
+                // （cjc：cannot assign to this subscript expression）。
+                let has_get = self.index_op_types.contains(ty)
+                    || self.inherited_iface_index_op(ty, false);
+                let has_set = self.index_set_types.contains(ty)
+                    || self.inherited_iface_index_op(ty, true);
+                if has_get && !has_set {
                     self.err(format!(
                         "类型 '{}' 未定义 set 形态的 [] 运算符，其索引不能被赋值（4.23(15)）",
                         ty
@@ -12437,7 +12703,11 @@ impl<'a> Checker<'a> {
     /// `undeclared type name 'Result'`），而 cjwasm 把三者当作内建枚举接受并
     /// 打印指针垃圾。打印族允许 Option/Array/String/数值/Bool/Rune（均实现
     /// ToString），故这里只拒收实测 cjc 拒收的 Result 族构造实参。
-    fn check_print_result_args(&mut self, name: &str, args: &[Expr]) {
+    ///
+    /// w120a（w119b followup 2）：用户 enum 未实现 `ToString` 时 `println(E.A)`
+    /// 亦拒收（cjc 1.0.5 实测：`Enum-E` 无法作为 `String` 实参，报 mismatched
+    /// types；`@Derive[ToString]` 或 `enum E <: ToString` + toString 则接受）。
+    fn check_print_result_args(&mut self, name: &str, args: &[Expr], arg_tys: &[Ty]) {
         if !matches!(name, "print" | "println" | "eprint" | "eprintln") {
             return;
         }
@@ -12450,6 +12720,21 @@ impl<'a> Checker<'a> {
                     "undeclared identifier 'Err'（cjc 1.0.5 无内建 Result/Ok/Err）".to_string(),
                 ),
                 _ => {}
+            }
+        }
+        for ty in arg_tys {
+            let Ty::User(n) = ty else { continue };
+            if !self.type_names.contains(n) {
+                continue;
+            }
+            if !matches!(self.type_kinds.get(n), Some(TypeKind::Enum)) {
+                continue;
+            }
+            if !self.implements_to_string(n) {
+                self.err(format!(
+                    "打印族实参类型必须为 String 或实现 ToString 接口：枚举 '{}' 未实现 ToString（1.3.6(4)）",
+                    n
+                ));
             }
         }
     }
@@ -13026,7 +13311,8 @@ impl<'a> Checker<'a> {
                     self.coalesce_print_ctx -= 1;
                 }
                 // w117a：println/print 对 Result 族实参拒收（cjc 1.0.5 无内建 Result）。
-                self.check_print_result_args(name, args);
+                // w120a：用户 enum 未实现 ToString 时打印族亦拒收。
+                self.check_print_result_args(name, args, &arg_tys);
                 // 2.1.3(4)/2.3.1(1)：基础类型转换的合法性（Bool↔数值、Rune↔数值）。
                 self.check_builtin_conversion(name, args, &arg_tys);
                 // 10.1.2.1：自由函数重载集完整时，位置实参个数/类型无法匹配任一重载则报错。
@@ -14602,6 +14888,10 @@ impl<'a> Checker<'a> {
                 self.check_enum_match_exhaustive(arms, &sel_ty);
                 // 4.4(14)/4.4(22)：整型 match 穷尽性。
                 self.check_int_match_exhaustive(expr, &sel_ty, arms);
+                // w120c：Bool/Rune/String/浮点等标量字面量选择子的穷尽性。
+                self.check_scalar_literal_match_exhaustive(&sel_ty, arms);
+                // w120c：本地 class/interface 选择子的兜底要求（类型测试须覆盖静态类型）。
+                self.check_user_type_match_exhaustive(&sel_ty, arms);
                 // w96c：class/interface 选择子的兜底要求（cjc 1.0.5：sealed 枚举
                 // 子类型全列亦不算穷尽，必须有 `_`/绑定/覆盖静态类型的类型测试）。
                 self.check_imported_class_match_exhaustive(expr, arms);
@@ -14639,6 +14929,7 @@ impl<'a> Checker<'a> {
                 param_annotated,
                 return_type,
                 body,
+                ..
             } => {
                 let mut scope = HashMap::new();
                 let mut param_tys: Vec<Ty> = Vec::with_capacity(params.len());
@@ -15276,6 +15567,114 @@ impl<'a> Checker<'a> {
                 }
             }
             _ => {}
+        }
+        // w120a：编译期常量整型转换的范围检查（2.1.3）。cjc 1.0.5 实测：
+        // `Int64(u)`（u: UInt64 = 0xFFFF_FFFF_FFFF_FFFF）报 `integer type conversion
+        // overflow`；`Int64(18446744073709551615)` 无后缀字面量报 `the number ...
+        // exceeds the value range of type 'Int64'`。
+        if target.is_int() {
+            self.check_const_conversion_overflow(&target, &args[0]);
+        }
+    }
+
+    /// w120a：编译期可确定的整型值 → (真实数值, 类型)。
+    ///
+    /// 覆盖：带/无后缀整数字面量、不可变（且未被重新赋值）的整数绑定、
+    /// 一元负号、嵌套基础类型转换。无后缀超大字面量的类型按 Int64 推断
+    /// （转换实参位置不做上下文适配，cjc 于字面量处报越界）。
+    fn const_typed_int(&self, e: &Expr) -> Option<(i128, Ty)> {
+        if let Some(v) = const_int_value(e) {
+            return Some(v);
+        }
+        match e {
+            Expr::Integer(v) if *v >= 0 => Some((*v as i128, Ty::Int64)),
+            // 十六/八/二进制超 i64 字面量按位折成负值；其真实数值为 u64 位模式。
+            Expr::Integer(v) => Some(((*v as u64) as i128, Ty::Int64)),
+            Expr::IntegerOverflow(v, None) => Some((*v as i128, Ty::Int64)),
+            Expr::Var(n) => {
+                let info = self.lookup(n)?;
+                let v = info.const_int?;
+                let t = info.ty.clone();
+                if !t.is_int() || matches!(t, Ty::IntLit) {
+                    return None;
+                }
+                let val = if t.is_unsigned_int() {
+                    (v as u64) as i128
+                } else {
+                    v as i128
+                };
+                Some((val, t))
+            }
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => {
+                let (v, t) = self.const_typed_int(expr)?;
+                if t.is_unsigned_int() {
+                    return None;
+                }
+                Some((-v, t))
+            }
+            Expr::Call {
+                name,
+                args,
+                named_args,
+                type_args,
+                ..
+            } if args.len() == 1
+                && named_args.is_empty()
+                && type_args.as_ref().map_or(true, |v| v.is_empty()) =>
+            {
+                let (v, _) = self.const_typed_int(&args[0])?;
+                let t = primitive_ctor_ty(name)?;
+                if t.is_int() {
+                    Some((v, t))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// w120a：显式整型转换 `T(const)` 的编译期溢出检查。
+    fn check_const_conversion_overflow(&mut self, target: &Ty, arg: &Expr) {
+        // w120a：`@OverflowWrapping`/`@OverflowSaturating` 上下文按宏策略处理，
+        // 不做编译期溢出拒收（cjc 1.0.5 实测允许越界常量转换）。
+        if self.overflow_attr_ctx {
+            return;
+        }
+        if let Expr::IntegerOverflow(v, None) = arg {
+            // 无后缀整数字面量在转换实参位置按 Int64 推断。
+            self.err(format!(
+                "整数字面量 {} 超出 Int64 可表示范围（2.1.1(9)：-2^63 ~ 2^63-1）",
+                v
+            ));
+            return;
+        }
+        // 十六/八/二进制超 i64 字面量（词法按位折成负 i64）同样按 Int64 推断越界。
+        if let Expr::Integer(v) = arg {
+            if *v < 0 {
+                self.err(format!(
+                    "整数字面量 {} 超出 Int64 可表示范围（2.1.1(9)：-2^63 ~ 2^63-1）",
+                    (*v as u64)
+                ));
+                return;
+            }
+        }
+        let Some((val, src)) = self.const_typed_int(arg) else {
+            return;
+        };
+        let Some((lo, hi)) = int_ty_range(target) else {
+            return;
+        };
+        if val < lo || val > hi {
+            self.err(format!(
+                "整数类型转换溢出：type conversion from {}({}) to {} would overflow（2.1.3）",
+                src.name(),
+                val,
+                target.name()
+            ));
         }
     }
 
@@ -16329,7 +16728,14 @@ impl<'a> Checker<'a> {
                 }
                 let v = info.const_int?;
                 if int_ty_range(&info.ty).is_some() {
-                    Some((v as i128, info.ty.clone()))
+                    // w120a：无符号绑定的常量以 i64 位模式保存，按 u64 还原真实数值，
+                    // 避免 `UInt64 = 0xFFFF_FFFF_FFFF_FFFF` 被当作 -1 参与算术溢出判定。
+                    let val = if info.ty.is_unsigned_int() {
+                        (v as u64) as i128
+                    } else {
+                        v as i128
+                    };
+                    Some((val, info.ty.clone()))
                 } else {
                     None
                 }
@@ -17075,7 +17481,9 @@ mod tests {
             "关联值类型不匹配",
         );
         // NS4 正例：载荷类型匹配。
-        assert_ok("enum E {\n  | A(Int64)\n}\nmain() { let e = E.A(7)\n println(e) }");
+        // w120a：无 ToString 的 enum 直接 println 已按 cjc 拒收，正例改为打印 Int64
+        // 以便继续只校验载荷类型匹配。
+        assert_ok("enum E {\n  | A(Int64)\n}\nmain() { let e = E.A(7)\n println(0) }");
         // NS5：Some(双参函数) 赋给 ?(Int64) -> Int64。
         assert_err(
             "func g(x: Int64, y: Int64): Int64 { x + y }\n\
@@ -20570,6 +20978,73 @@ mod tests {
             "sealed abstract class N {}\n\
              class A <: N {}\n\
              main() { let n: N = A(); match (n) { case _: A => 1; case _ => 2 } }\n",
+        );
+    }
+
+    // w120c：非枚举标量/类型测试选择子的 match 穷尽性（cjc 1.0.5 对齐）。
+    #[test]
+    fn test_w120c_match_exhaustiveness_scalar_and_type_test() {
+        // 整型选择子：带类型标注的形参字面量分支仍需 case _（此前仅按 const_int 认字面量变量）。
+        assert_err(
+            "func f(x: Int64): Int64 { match (x) { case 1 => 10; case 2 => 20 } }\nmain() { println(f(1)) }",
+            "未穷尽",
+        );
+        // 带守卫的兜底不算穷尽。
+        assert_err(
+            "func f(x: Int64): Int64 { match (x) { case n where n > 0 => n } }\nmain() { println(f(5)) }",
+            "未穷尽",
+        );
+        // 整型类型测试覆盖静态类型 → 穷尽。
+        assert_ok(
+            "func f(x: Int64): Int64 { match (x) { case _: Int64 => 1 } }\nmain() { println(f(3)) }",
+        );
+        // String/Rune/Bool/浮点字面量：缺乏兜底 → 未穷尽。
+        assert_err(
+            "func f(s: String): Int64 { match (s) { case \"a\" => 1 } }\nmain() { println(f(\"a\")) }",
+            "未穷尽",
+        );
+        assert_err(
+            "func f(r: Rune): Int64 { match (r) { case 'a' => 1 } }\nmain() { println(f('a')) }",
+            "未穷尽",
+        );
+        assert_err(
+            "func f(b: Bool): Int64 { match (b) { case true => 1 } }\nmain() { println(f(true)) }",
+            "未穷尽",
+        );
+        assert_err(
+            "func f(x: Float64): Int64 { match (x) { case 1.5 => 1 } }\nmain() { println(f(1.5)) }",
+            "未穷尽",
+        );
+        // Bool 同时覆盖 true/false → 穷尽；类型测试同名 → 穷尽。
+        assert_ok(
+            "func f(b: Bool): Int64 { match (b) { case true => 1; case false => 0 } }\nmain() { println(f(true)) }",
+        );
+        assert_ok(
+            "func f(s: String): Int64 { match (s) { case _: String => 1 } }\nmain() { println(f(\"a\")) }",
+        );
+        // Any 形参仅类型测试子类型 → 未穷尽；补 case _ → 穷尽。
+        assert_err(
+            "func f(x: Any): Int64 { match (x) { case n: Int64 => n } }\nmain() { println(f(3)) }",
+            "未穷尽",
+        );
+        assert_ok(
+            "func f(x: Any): Int64 { match (x) { case n: Int64 => n; case _ => 0 } }\nmain() { println(f(3)) }",
+        );
+        // 接口选择子须有覆盖静态类型的类型测试或兜底。
+        assert_err(
+            "interface I { public func g(): Int64 }\nclass A <: I { public func g(): Int64 { 1 } }\nfunc f(x: I): Int64 { match (x) { case a: A => 1 } }\nmain() { println(f(A())) }",
+            "未穷尽",
+        );
+        assert_ok(
+            "interface I { public func g(): Int64 }\nclass A <: I { public func g(): Int64 { 1 } }\nfunc f(x: I): Int64 { match (x) { case _: I => 1 } }\nmain() { println(f(A())) }",
+        );
+        // class 选择子 `_: Object`（祖先）恒真 → 穷尽；仅子类型测试不算。
+        assert_ok(
+            "open class B {}\nclass D <: B {}\nfunc f(x: D): Int64 { match (x) { case _: Object => 2 } }\nmain() { println(f(D())) }",
+        );
+        assert_err(
+            "open class B {}\nclass D <: B {}\nfunc f(x: B): Int64 { match (x) { case d: D => 1 } }\nmain() { println(f(D())) }",
+            "未穷尽",
         );
     }
 

@@ -159,6 +159,22 @@ fn type_cast_ast(name: &str) -> Option<crate::ast::Type> {
     }
 }
 
+/// w120c：有符号整数类型的编译期最小值。
+///
+/// 用于 checked 模式下的溢出检查：一元 `-` 取负最小值、`INT_MIN / -1` 均需
+/// 按**操作数 AST 类型**的位宽判断（窄类型在 i32 上存放但范围更小），cjc 对这些
+/// 情形的运行期行为是抛 `OverflowException`（message "sub"/"div"）。
+fn signed_int_min(ty: &crate::ast::Type) -> Option<i64> {
+    use crate::ast::Type;
+    match ty {
+        Type::Int8 => Some(i8::MIN as i64),
+        Type::Int16 => Some(i16::MIN as i64),
+        Type::Int32 => Some(i32::MIN as i64),
+        Type::Int64 | Type::IntNative => Some(i64::MIN),
+        _ => None,
+    }
+}
+
 /// 若语句是产生非 Unit 值的表达式语句（`Stmt::Expr(e)`），返回其结果类型与 WASM 类型。
 ///
 /// w54d：用于 try/catch 块的“末表达式即块值”语义（try 表达式值）。
@@ -3303,6 +3319,35 @@ impl<'a> LoweringContext<'a> {
         )))
     }
 
+    /// w120b：静态方法调用点 owner 可达的接口名（owner 自身若为接口即在前，
+    /// 随后沿类 extends/implements、接口 parents、结构体/枚举 constraints 展开，
+    /// 去重并保持声明序）。用于把 `Derived.id<Int64>` / 实现类 `C.id<Int64>`
+    /// 解析到祖先接口声明的静态泛型方法实例 `Base.id$Int64`。
+    fn static_owner_iface_chain(&self, owner: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut queue: Vec<String> = vec![owner.to_string()];
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if self.type_ctx.iface_methods.contains_key(&cur) {
+                out.push(cur.clone());
+            }
+            if let Some(ss) = self.class_dispatch.supers.get(&cur) {
+                for s in ss {
+                    queue.push(s.clone());
+                }
+            }
+            for (s, i) in &self.class_dispatch.struct_impls {
+                if s == &cur {
+                    queue.push(i.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// w73b（项 3）：按实参类型推断类前缀静态泛型方法的方法级类型实参，
     /// 返回单态化方法全名（如 `Gen$String.of$String`）。模板签名含未绑定的
     /// TypeParam 且无法全部推断时返回 None（回退既有解析）。
@@ -3989,88 +4034,95 @@ impl<'a> LoweringContext<'a> {
                     let a_g = || CHIRExpr::new(CHIRExprKind::Local(a_l), ty.clone(), target);
                     let b_g = || CHIRExpr::new(CHIRExprKind::Local(b_l), ty.clone(), target);
                     let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), ty.clone(), target);
-                    let mut bad = match chk_op {
+                    // w120c：按 cjc 语义分类抛错（短路顺序）：
+                    //   移位 count<0            → ArithmeticException("Overshift: Negative shift count!")
+                    //   移位 count>=位宽        → ArithmeticException("Overshift: Value of right operand is greater than or equal to the width of left operand!")
+                    //   除/模 除数==0           → ArithmeticException("Divided by zero!")
+                    //   有符号除法 INT_MIN/-1   → OverflowException("div")（wasm i*.div_s 会 trap 且不可 catch）
+                    let is_signed_ast = matches!(ty,
+                        crate::ast::Type::Int8 | crate::ast::Type::Int16 | crate::ast::Type::Int32
+                        | crate::ast::Type::Int64 | crate::ast::Type::IntNative);
+                    let mut checks: Vec<(CHIRExpr, CHIRExpr)> = Vec::new();
+                    match chk_op {
                         crate::ast::BinOp::Shl | crate::ast::BinOp::Shr => {
                             let bits: i64 = if target == ValType::I64 { 64 } else { 32 };
-                            let neg = CHIRExpr::new(
+                            let neg_cond = CHIRExpr::new(
                                 CHIRExprKind::Binary { op: crate::ast::BinOp::Lt,
                                     left: Box::new(b_g()), right: Box::new(zero()) },
                                 Type::Bool, ValType::I32);
-                            let big = CHIRExpr::new(
+                            let big_cond = CHIRExpr::new(
                                 CHIRExprKind::Binary { op: crate::ast::BinOp::GtEq,
                                     left: Box::new(b_g()),
                                     right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(bits), ty.clone(), target)) },
                                 Type::Bool, ValType::I32);
-                            CHIRExpr::new(
-                                CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalOr,
-                                    left: Box::new(neg), right: Box::new(big) },
-                                Type::Bool, ValType::I32)
+                            checks.push((neg_cond, self.build_raise_exc_block(
+                                "Overshift: Negative shift count!", "ArithmeticException")));
+                            checks.push((big_cond, self.build_raise_exc_block(
+                                "Overshift: Value of right operand is greater than or equal to the width of left operand!",
+                                "ArithmeticException")));
                         }
-                        _ => CHIRExpr::new(
-                            CHIRExprKind::Binary { op: crate::ast::BinOp::Eq,
-                                left: Box::new(b_g()), right: Box::new(zero()) },
-                            Type::Bool, ValType::I32),
-                    };
-                    // w81a(D10)：有符号整数除法 `INT_MIN / -1` 在 wasm i*.div_s 会 trap
-                    // （不可 catch）。checked 模式下并入 bad 条件，改抛 ArithmeticException；
-                    // do_op 仅在 else 分支执行，故不会触达 trap 指令。
-                    let is_signed_ast = matches!(ty,
-                        crate::ast::Type::Int8 | crate::ast::Type::Int16 | crate::ast::Type::Int32
-                        | crate::ast::Type::Int64 | crate::ast::Type::IntNative);
-                    if chk_op == crate::ast::BinOp::Div
-                        && is_signed_ast
-                        && matches!(target, ValType::I32 | ValType::I64)
-                    {
-                        let min_v: i64 = if target == ValType::I64 {
-                            i64::MIN
-                        } else {
-                            i32::MIN as i64
-                        };
-                        let a_min = CHIRExpr::new(
-                            CHIRExprKind::Binary { op: crate::ast::BinOp::Eq,
-                                left: Box::new(a_g()),
-                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(min_v), ty.clone(), target)) },
-                            Type::Bool, ValType::I32);
-                        let b_neg1 = CHIRExpr::new(
-                            CHIRExprKind::Binary { op: crate::ast::BinOp::Eq,
-                                left: Box::new(b_g()),
-                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(-1), ty.clone(), target)) },
-                            Type::Bool, ValType::I32);
-                        let ovf = CHIRExpr::new(
-                            CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalAnd,
-                                left: Box::new(a_min), right: Box::new(b_neg1) },
-                            Type::Bool, ValType::I32);
-                        bad = CHIRExpr::new(
-                            CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalOr,
-                                left: Box::new(bad), right: Box::new(ovf) },
-                            Type::Bool, ValType::I32);
+                        crate::ast::BinOp::Div => {
+                            let zero_cond = CHIRExpr::new(
+                                CHIRExprKind::Binary { op: crate::ast::BinOp::Eq,
+                                    left: Box::new(b_g()), right: Box::new(zero()) },
+                                Type::Bool, ValType::I32);
+                            checks.push((zero_cond, self.build_raise_exc_block(
+                                "Divided by zero!", "ArithmeticException")));
+                            if is_signed_ast {
+                                if let Some(min_v) = signed_int_min(&ty) {
+                                    let a_min = CHIRExpr::new(
+                                        CHIRExprKind::Binary { op: crate::ast::BinOp::Eq,
+                                            left: Box::new(a_g()),
+                                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(min_v), ty.clone(), target)) },
+                                        Type::Bool, ValType::I32);
+                                    let b_neg1 = CHIRExpr::new(
+                                        CHIRExprKind::Binary { op: crate::ast::BinOp::Eq,
+                                            left: Box::new(b_g()),
+                                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(-1), ty.clone(), target)) },
+                                        Type::Bool, ValType::I32);
+                                    let ovf = CHIRExpr::new(
+                                        CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalAnd,
+                                            left: Box::new(a_min), right: Box::new(b_neg1) },
+                                        Type::Bool, ValType::I32);
+                                    checks.push((ovf, self.build_raise_exc_block("div", "OverflowException")));
+                                }
+                            }
+                        }
+                        _ => {
+                            let zero_cond = CHIRExpr::new(
+                                CHIRExprKind::Binary { op: crate::ast::BinOp::Eq,
+                                    left: Box::new(b_g()), right: Box::new(zero()) },
+                                Type::Bool, ValType::I32);
+                            checks.push((zero_cond, self.build_raise_exc_block(
+                                "Divided by zero!", "ArithmeticException")));
+                        }
                     }
-                    let msg = match chk_op {
-                        crate::ast::BinOp::Shl | crate::ast::BinOp::Shr =>
-                            "Overshift: Value of right operand is greater than or equal to the width of left operand!",
-                        _ => "Divided by zero!",
-                    };
-                    // w60a：移位/除零属 ArithmeticException（独立类型名，供栈打印）。
-                    let raise = self.build_raise_exc_block(msg, "ArithmeticException");
                     let do_op = CHIRExpr::new(
                         CHIRExprKind::Binary { op: chk_op.clone(), left: Box::new(a_g()), right: Box::new(b_g()) },
                         ty.clone(), target);
-                    let stmts = vec![
-                        crate::chir::CHIRStmt::Let { local_idx: a_l, value: a },
-                        crate::chir::CHIRStmt::Let { local_idx: b_l, value: b },
-                        crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                    // 嵌套 if/else：逐条检查，命中即抛出；全部通过才执行 do_op 赋值。
+                    let mut else_block = Some(crate::chir::CHIRBlock {
+                        stmts: vec![crate::chir::CHIRStmt::Assign {
+                            target: crate::chir::CHIRLValue::Local(r_l), value: do_op }],
+                        result: None,
+                    });
+                    for (cond, raise) in checks.into_iter().rev() {
+                        let iff = CHIRExpr::new(
                             CHIRExprKind::If {
-                                cond: Box::new(bad),
+                                cond: Box::new(cond),
                                 then_block: crate::chir::CHIRBlock {
                                     stmts: vec![crate::chir::CHIRStmt::Expr(raise)], result: None },
-                                else_block: Some(crate::chir::CHIRBlock {
-                                    stmts: vec![crate::chir::CHIRStmt::Assign {
-                                        target: crate::chir::CHIRLValue::Local(r_l), value: do_op }],
-                                    result: None }),
+                                else_block,
                             },
-                            Type::Unit, ValType::I32,
-                        )),
+                            Type::Unit, ValType::I32);
+                        else_block = Some(crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Expr(iff)], result: None });
+                    }
+                    let mut stmts = vec![
+                        crate::chir::CHIRStmt::Let { local_idx: a_l, value: a },
+                        crate::chir::CHIRStmt::Let { local_idx: b_l, value: b },
                     ];
+                    stmts.extend(else_block.map(|b| b.stmts).unwrap_or_default());
                     return Ok(CHIRExpr::new(
                         CHIRExprKind::Block(crate::chir::CHIRBlock {
                             stmts, result: Some(Box::new(CHIRExpr::new(CHIRExprKind::Local(r_l), ty.clone(), target))) }),
@@ -4418,6 +4470,62 @@ impl<'a> LoweringContext<'a> {
                         opname, inner_chir.clone(), ty.clone(), wasm_ty,
                     ) {
                         return Ok(e);
+                    }
+                }
+                // w120c：checked 下一元 `-` 对**有符号整数最小值**溢出（`-Int8.Min`
+                // 等）cjc 抛 OverflowException("sub")；wasm i*.neg 会静默回绕。这里按
+                // 操作数 AST 类型的最小值先行拦截，再进入普通取负。
+                // 整数**字面量**操作数不做守卫：`-9223372036854775808` 在 AST 中
+                // 即 `Neg(Integer(INT64_MIN))`（2^63 不可表示，字面量槽已存最小值），
+                // 直接取负得到该字面量本身，cjc 视作编译期常量而非运行期溢出。
+                if self.checked
+                    && matches!(op, crate::ast::UnaryOp::Neg)
+                    && matches!(inner_chir.wasm_ty, ValType::I32 | ValType::I64)
+                    && !matches!(
+                        inner.as_ref(),
+                        Expr::Integer(_) | Expr::IntegerSuffixed(_, _) | Expr::IntegerOverflow(_, _)
+                    )
+                {
+                    if let Some(min_v) = signed_int_min(&inner_chir.ty) {
+                        let target = inner_chir.wasm_ty;
+                        let ety = inner_chir.ty.clone();
+                        let t_l = self.alloc_local_typed("__neg_chk".into(), target);
+                        let r_l = self.alloc_local_typed("__neg_r".into(), target);
+                        let t_get = || CHIRExpr::new(CHIRExprKind::Local(t_l), ety.clone(), target);
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Binary { op: crate::ast::BinOp::Eq,
+                                left: Box::new(t_get()),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(min_v), ety.clone(), target)) },
+                            Type::Bool, ValType::I32);
+                        let raise = self.build_raise_exc_block("sub", "OverflowException");
+                        let neg = CHIRExpr::new(
+                            CHIRExprKind::Unary {
+                                op: crate::ast::UnaryOp::Neg,
+                                expr: Box::new(t_get()),
+                            },
+                            ety.clone(), target);
+                        let stmts = vec![
+                            crate::chir::CHIRStmt::Let { local_idx: t_l, value: inner_chir.clone() },
+                            crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(cond),
+                                    then_block: crate::chir::CHIRBlock {
+                                        stmts: vec![crate::chir::CHIRStmt::Expr(raise)], result: None },
+                                    else_block: Some(crate::chir::CHIRBlock {
+                                        stmts: vec![crate::chir::CHIRStmt::Assign {
+                                            target: crate::chir::CHIRLValue::Local(r_l), value: neg }],
+                                        result: None }),
+                                },
+                                Type::Unit, ValType::I32,
+                            )),
+                        ];
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                stmts,
+                                result: Some(Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Local(r_l), ety, target))),
+                            }),
+                            inner_chir.ty.clone(), target));
                     }
                 }
                 // w109c：一元 `-`/`~` 的结果类型恒等于**操作数**类型（非运算符重载时）。
@@ -5325,6 +5433,30 @@ impl<'a> LoweringContext<'a> {
                                     break;
                                 }
                             }
+                            // w120b：静态上下文中的裸调用命中接口静态泛型方法的
+                            // 单态实例（`twice<T>` 体内 `id<T>` → `Base.id$Int64`）：
+                            // 名字子表（`Base.id`）只登记非泛型模板，这里按实参
+                            // 静态类型唯一匹配特化签名。
+                            let mut resolved_ret: Option<crate::ast::Type> = None;
+                            if found.is_none() {
+                                for cls in self.static_ctx_chain() {
+                                    let om = format!("{}.{}", cls, name);
+                                    if let Some((full, sig)) =
+                                        self.resolve_specialized_call(&om, args)
+                                    {
+                                        if let Some(&i) = self.func_indices.get(&full) {
+                                            found = Some((
+                                                full.rsplit_once('$')
+                                                    .map(|(a, _)| a.to_string())
+                                                    .unwrap_or(full),
+                                                i,
+                                            ));
+                                            resolved_ret = Some(sig.return_ty);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             if let Some((mangled, func_idx)) = found {
                                 let mut call_args = Vec::new();
                                 for a in args {
@@ -5332,6 +5464,7 @@ impl<'a> LoweringContext<'a> {
                                 }
                                 let ret_ty = self.func_return_types.get(&mangled)
                                     .cloned()
+                                    .or(resolved_ret)
                                     .unwrap_or_else(|| ty.clone());
                                 let ret_wasm = match &ret_ty {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
@@ -5744,17 +5877,55 @@ impl<'a> LoweringContext<'a> {
                         || self.type_ctx.iface_methods.contains_key(cls_name.as_str());
                     if is_class {
                         let mangled = format!("{}.{}", cls_name, method);
-                        let arity_mangled = format!("{}${}", mangled, args.len() + named_args.len());
-                        let func_idx = self.func_indices.get(&arity_mangled)
+                        let arity = args.len() + named_args.len();
+                        let arity_mangled = format!("{}${}", mangled, arity);
+                        let mut func_idx = self.func_indices.get(&arity_mangled)
                             .or_else(|| self.func_indices.get(&mangled))
                             .copied();
+                        let mut resolved_static_key = mangled.clone();
+                        let mut resolved_static_ret: Option<crate::ast::Type> = None;
+                        // w120b：接口静态泛型方法。直接名（`I.id$Int64`）查不到时，
+                        // 沿 owner 的接口继承链查找（`Derived.id` / 实现类 `C.id`
+                        // 访问祖先接口声明的静态方法）；隐式调用（`I.id(7)`）再按
+                        // 实参静态类型唯一匹配单态实例 `I.id$Int64`。
+                        if func_idx.is_none() {
+                            'iface_static_chain: for owner in self.static_owner_iface_chain(cls_name) {
+                                let om = format!("{}.{}", owner, method);
+                                let oa = format!("{}${}", om, arity);
+                                if let Some(&i) = self
+                                    .func_indices
+                                    .get(&oa)
+                                    .or_else(|| self.func_indices.get(&om))
+                                {
+                                    func_idx = Some(i);
+                                    resolved_static_key = om;
+                                    break 'iface_static_chain;
+                                }
+                                if named_args.is_empty() && !args.is_empty() {
+                                    if let Some((full, sig)) =
+                                        self.resolve_specialized_call(&om, args)
+                                    {
+                                        if let Some(&i) = self.func_indices.get(&full) {
+                                            func_idx = Some(i);
+                                            resolved_static_key = full
+                                                .rsplit_once('$')
+                                                .map(|(a, _)| a.to_string())
+                                                .unwrap_or(full);
+                                            resolved_static_ret = Some(sig.return_ty);
+                                            break 'iface_static_chain;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if let Some(func_idx) = func_idx {
                             // w66b：静态方法形参 AST 类型，用于「实参 → Any」装箱。
                             let param_ast_tys: Vec<crate::ast::Type> = {
-                                let mangled_key = format!("{}${}", mangled, args.len() + named_args.len());
+                                let mangled_key =
+                                    format!("{}${}", resolved_static_key, args.len() + named_args.len());
                                 self.type_ctx.functions
                                     .get(mangled_key.as_str())
-                                    .or_else(|| self.type_ctx.functions.get(mangled.as_str()))
+                                    .or_else(|| self.type_ctx.functions.get(resolved_static_key.as_str()))
                                     .map(|sig| sig.params.clone())
                                     // w119b：接口静态方法未进入 type_ctx.functions
                                     //（其降低实体是合成的 "I.f"），按 func_params 取
@@ -5762,7 +5933,7 @@ impl<'a> LoweringContext<'a> {
                                     .or_else(|| {
                                         self.func_params
                                             .get(mangled_key.as_str())
-                                            .or_else(|| self.func_params.get(mangled.as_str()))
+                                            .or_else(|| self.func_params.get(resolved_static_key.as_str()))
                                             .map(|ps| ps.iter().map(|p| p.ty.clone()).collect())
                                     })
                                     .unwrap_or_default()
@@ -5782,8 +5953,10 @@ impl<'a> LoweringContext<'a> {
                                 }
                                 call_args.push(a);
                             }
-                            let ret_ty = self.func_return_types.get(&mangled)
+                            let ret_ty = self.func_return_types.get(&resolved_static_key)
                                 .cloned()
+                                .or(resolved_static_ret)
+                                .or_else(|| self.func_return_types.get(&mangled).cloned())
                                 .unwrap_or(ty.clone());
                             let ret_wasm = match &ret_ty {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
@@ -22496,6 +22669,17 @@ impl<'a> LoweringContext<'a> {
             if !key.starts_with(&prefix) || key.split('$').count() < 3 {
                 continue;
             }
+            // w120b：多类型实参时 `name$A$B`（无 arity 后缀）与 `name$A$B$arity`
+            // 同时注册在签名表中，且都满足「≥3 段」；后者才是候选（前者会让
+            // 候选数变 2 而放弃匹配，`Base.pick(10, 2.5)` 因而解析失败）。要求
+            // 末段为全数字（arity）即可排除无后缀的重复项。
+            if key
+                .rsplit('$')
+                .next()
+                .map_or(true, |last| last.parse::<usize>().is_err())
+            {
+                continue;
+            }
             if sig.params.len() != args.len() {
                 continue;
             }
@@ -26861,7 +27045,42 @@ mod tests {
             expr: Box::new(Expr::Integer(42)),
         };
         let chir = ctx.lower_expr(&expr).unwrap();
-        assert!(matches!(chir.kind, CHIRExprKind::Unary { .. }));
+        // w120c：checked 模式下整数取负需防最小值溢出（`-INT_MIN` 抛
+        // OverflowException），故 `-42` 降级为带溢出检查的 Block；未启用
+        // checked 时仍为纯 Unary。两种形态都接受，仅约束结果类型。
+        assert!(matches!(
+            chir.kind,
+            CHIRExprKind::Unary { .. } | CHIRExprKind::Block(_)
+        ));
+        assert_eq!(chir.wasm_ty, ValType::I64);
+    }
+
+    #[test]
+    fn test_w120c_neg_overflow_guard_block() {
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let expr = Expr::Unary {
+            op: crate::ast::UnaryOp::Neg,
+            expr: Box::new(Expr::Integer(42)),
+        };
+        let chir = ctx.lower_expr(&expr).unwrap();
+        // w120c：checked 模式下 `-x` 先比较 x 是否为类型最小值，命中抛
+        // OverflowException("sub")，否则执行 neg。断言守卫 If 存在且槽类型不变。
+        match &chir.kind {
+            CHIRExprKind::Block(b) => {
+                assert!(b.result.is_some());
+                assert!(b.stmts.iter().any(|s| matches!(
+                    s,
+                    crate::chir::CHIRStmt::Expr(e) if matches!(e.kind, CHIRExprKind::If { .. })
+                )));
+            }
+            // 未启用 checked 构建时保持纯 Unary。
+            CHIRExprKind::Unary { .. } => {}
+            _ => panic!("unexpected neg lowering"),
+        }
         assert_eq!(chir.wasm_ty, ValType::I64);
     }
 
@@ -27354,6 +27573,7 @@ mod tests {
             params: vec![("v".into(), Type::Int64)],
             param_annotated: vec![true],
             return_type: None,
+            parenthesized: false,
             body: Box::new(Expr::Some(Box::new(Expr::Binary {
                 op: crate::ast::BinOp::Add,
                 left: Box::new(Expr::Var("v".into())),
@@ -28353,6 +28573,7 @@ mod tests {
             params: vec![("x".into(), Type::Int64)],
             param_annotated: vec![false],
             return_type: None,
+            parenthesized: false,
             body: Box::new(Expr::Binary {
                 op: BinOp::Mul,
                 left: Box::new(Expr::Var("x".into())),
@@ -28886,6 +29107,7 @@ mod tests {
             params: vec![("x".into(), Type::Int64)],
             param_annotated: vec![true],
             return_type: Some(Type::Int64),
+            parenthesized: false,
             body: Box::new(Expr::Var("x".into())),
         };
         let chir = ctx.lower_expr(&expr).unwrap();
@@ -29372,6 +29594,7 @@ mod tests {
             params: vec![("v".to_string(), crate::ast::Type::Int64)],
             param_annotated: vec![true],
             return_type: Some(crate::ast::Type::Int64),
+            parenthesized: false,
             body: Box::new(Expr::Var("v".to_string())),
         };
         let map = Expr::MethodCall {

@@ -251,6 +251,11 @@ pub enum Expr {
         param_annotated: Vec<bool>,
         return_type: Option<Type>,
         body: Box<Expr>,
+        /// w120a：该 λ 在源码中被一对**冗余括号**包裹（如 `({ => ... })()`）。
+        /// cjc 1.0.5 把「括号包裹的 λ 直接调用」视为非直接调用：捕获可变变量的
+        /// 此类 λ 仍拒收（`lambda capturing mutable variables needs to be called
+        /// directly`）。parser 折叠括号后需保留该信息供 sema 判定。
+        parenthesized: bool,
     },
     /// Some(value) 表达式
     Some(Box<Expr>),

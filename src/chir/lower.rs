@@ -2563,6 +2563,20 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                     .or_insert(it.name.clone());
             }
         }
+        // w120b：接口静态泛型方法的单态实例（monomorph 合成的 `I.id$Int64`，无
+        // this 形参）同样处于接口静态上下文——体内裸调用同接口的其它静态泛型
+        // 方法（`twice<T>` 内 `id<T>`）需按 `I.id$…` 解析。
+        let prefix = format!("{}.", it.name);
+        for f in &program.functions {
+            if f.name.starts_with(&prefix)
+                && !f
+                    .params
+                    .first()
+                    .map_or(false, |p| p.name == "this" || p.name == "self")
+            {
+                static_method_class.insert(f.name.clone(), it.name.clone());
+            }
+        }
     }
     // w119b：枚举 static 方法（lift 为顶层函数 "E.f"，无 this 形参）同样处于
     // 枚举的静态上下文——体内裸调用同枚举的其它 static 函数（`static func f()
@@ -4699,7 +4713,7 @@ fn collect_lambdas_from_expr_expected(
 ) {
     use crate::ast::Expr;
     if let (
-        Expr::Lambda { params, param_annotated, return_type, body },
+        Expr::Lambda { params, param_annotated, return_type, body, .. },
         Some(Type::Function { params: ep, ret }),
     ) = (expr, expected)
     {

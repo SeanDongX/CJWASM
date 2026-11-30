@@ -193,7 +193,15 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                     {
                         (name, Option::Some(tas.clone()))
                     }
-                    Option::None => (name, Option::None),
+                    // w120b：接口静态泛型方法的裸调用（`twice<T>` 内 `id<T>`）
+                    // 改名为 `id$Int64`，供 lowering 在接口静态上下文按前缀解析。
+                    Option::None => match rewrites
+                        .bare_static_renames
+                        .get(&(name.clone(), tas.clone()))
+                    {
+                        Option::Some(rw) => (rw.clone(), Option::None),
+                        Option::None => (name, Option::None),
+                    },
                 },
                 Option::None => (name, Option::None),
             };
@@ -421,6 +429,7 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             param_annotated,
             return_type,
             body,
+            parenthesized,
         } => Lambda {
             params: params
                 .into_iter()
@@ -429,6 +438,7 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             param_annotated,
             return_type: return_type.map(|t| substitute_type(&t, subst)),
             body: Box::new(substitute_expr(*body, subst, rewrites)),
+            parenthesized,
         },
         Some(inner) => Some(Box::new(substitute_expr(*inner, subst, rewrites))),
         Ok(inner) => Ok(Box::new(substitute_expr(*inner, subst, rewrites))),
@@ -803,6 +813,10 @@ struct RewriteMap {
     /// w72c：方法级泛型实例化。键为 (方法短名, 方法级类型实参)，值为修饰后的方法
     /// 短名（如 `map$Int64`）。仅用于调用点 `obj.method<T>(...)` 的方法名改写。
     method_renames: HashMap<(String, Vec<Type>), String>,
+    /// w120b：接口静态泛型方法的裸调用改名（`interface I { static func twice<T>` 体内
+    /// `id<T>(...)` → `id$Int64`）。键为 (方法短名, 方法级类型实参)，值同 `Name$Args`
+    /// 短名。仅作用于 `Expr::Call`（无 receiver），避免误改普通方法调用。
+    bare_static_renames: HashMap<(String, Vec<Type>), String>,
 }
 
 /// w76b（D4）：把泛型接口默认方法（形参/返回/体）按实现实参特化。
@@ -821,6 +835,7 @@ pub(crate) fn specialize_interface_method(
         struct_rewrites: HashMap::new(),
         struct_pattern_rewrites: HashMap::new(),
         method_renames: HashMap::new(),
+        bare_static_renames: HashMap::new(),
     };
     let params: Vec<Param> = params
         .iter()
@@ -2401,6 +2416,195 @@ fn unify_static_tp(param: &Type, actual: &Type, bindings: &mut HashMap<String, T
 
 /// w73b（项 3）：扫描 `Type<Args>.method(args)` 静态前缀调用，按实参类型推断
 /// 方法级泛型实参并收集（与显式 `method<T>` 的收集结果合并去重）。
+/// w120b：给定静态调用点的 owner（接口名 / 实现类 / 实现结构体 / 枚举 /
+/// 子接口），返回其可达的接口名列表（owner 自身若为接口则在前，随后沿
+/// parents / extends+implements / constraints 展开，去重并保持声明序）。
+fn owner_interface_chain(owner: &str, program: &Program) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = vec![owner.to_string()];
+    while let Some(cur) = queue.pop() {
+        if !seen.insert(cur.clone()) {
+            continue;
+        }
+        if let Some(it) = program.interfaces.iter().find(|i| i.name == cur) {
+            out.push(cur.clone());
+            for p in &it.parents {
+                queue.push(p.clone());
+            }
+            continue;
+        }
+        if let Some(c) = program.classes.iter().find(|c| c.name == cur) {
+            if let Some(p) = &c.extends {
+                queue.push(p.clone());
+            }
+            for (n, _) in &c.supertype_args {
+                queue.push(n.clone());
+            }
+            continue;
+        }
+        if let Some(s) = program.structs.iter().find(|s| s.name == cur) {
+            for cst in &s.constraints {
+                if cst.param == s.name {
+                    for b in &cst.bounds {
+                        queue.push(b.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(en) = program.enums.iter().find(|e| e.name == cur) {
+            for cst in &en.constraints {
+                if cst.param == en.name {
+                    for b in &cst.bounds {
+                        queue.push(b.clone());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// w120b：接口静态泛型方法的隐式调用（`I.id(7)`，无显式 `<T>`）——按实参的
+/// 静态类型推断方法级类型实参，使 monomorph 合成 `I.id$Int64` 供调用点解析。
+/// owner 可为接口本身、子接口、实现类/结构体/枚举（沿接口链上溯查找声明）。
+fn collect_iface_static_insts(
+    owner: &str,
+    method: &str,
+    args: &[Expr],
+    locals: &HashMap<String, Type>,
+    program: &Program,
+    out: &mut HashSet<(String, Vec<Type>)>,
+) {
+    for iface_name in owner_interface_chain(owner, program) {
+        let Some(it) = program.interfaces.iter().find(|i| i.name == iface_name) else {
+            continue;
+        };
+        // 泛型接口（`interface I<T>`）的静态方法暂不特化：owner 的类型实参
+        // 在调用点上与接口名分离（`I<Int64>.id(...)`），超出本任务形态。
+        if !it.type_params.is_empty() {
+            continue;
+        }
+        for m in &it.methods {
+            if !m.is_static
+                || m.name != method
+                || m.type_params.is_empty()
+                || m.params.len() != args.len()
+            {
+                continue;
+            }
+            let mut bindings: HashMap<String, Type> = HashMap::new();
+            for (pty, a) in m.params.iter().zip(args.iter()) {
+                if let Some(at) = deep_expr_ast_ty(a, locals, program)
+                    .or_else(|| infer_static_arg_ast_type(a))
+                {
+                    unify_static_tp(&pty.ty, &at, &mut bindings);
+                }
+            }
+            let mut tas: Vec<Type> = Vec::new();
+            let mut ok = true;
+            for tp in &m.type_params {
+                match bindings.get(tp) {
+                    Some(t) if !contains_type_param(t) => tas.push(t.clone()),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                out.insert((m.name.clone(), tas));
+            }
+        }
+    }
+}
+
+/// w120b：接口静态泛型方法体内对其它泛型方法的调用（如
+/// `static func twice<T>(x: T): T { return I.id<T>(I.id<T>(x)) }`）在
+/// collect_method_insts 扫描时类型实参仍是外层方法的 `T`（TypeParam），被
+/// 「具体类型实参」过滤丢弃；这里对每个已收集的接口静态方法实例，按方法级
+/// 替换重扫其默认体，补收集具体类型实参的接口静态泛型调用实例（迭代到不动点，
+/// 覆盖递归/相互调用）。除静态方法体外的 owner 扫描仍由原路径负责。
+fn expand_iface_static_body_insts(
+    program: &Program,
+    method_insts: &mut Vec<(String, Vec<Type>)>,
+) {
+    let mut known: HashSet<(String, Vec<Type>)> = method_insts.iter().cloned().collect();
+    for _round in 0..32 {
+        let before = known.len();
+        let snapshot: Vec<(String, Vec<Type>)> = known.iter().cloned().collect();
+        for (mname, margs) in &snapshot {
+            for it in program.interfaces.iter().filter(|i| i.type_params.is_empty()) {
+                for m in &it.methods {
+                    if !m.is_static
+                        || m.type_params.is_empty()
+                        || m.name != *mname
+                        || m.type_params.len() != margs.len()
+                    {
+                        continue;
+                    }
+                    let Some(body) = &m.default_body else {
+                        continue;
+                    };
+                    let subst: HashMap<String, Type> = m
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(margs.iter().cloned())
+                        .collect();
+                    for st in body {
+                        st.walk(&mut |e: &Expr| {
+                            let (name, tas) = match e {
+                                Expr::MethodCall {
+                                    method,
+                                    type_args: Some(tas),
+                                    ..
+                                } => (method.clone(), tas.clone()),
+                                Expr::Call {
+                                    name,
+                                    type_args: Some(tas),
+                                    ..
+                                } => (
+                                    name.rsplit('.').next().unwrap_or(name.as_str()).to_string(),
+                                    tas.clone(),
+                                ),
+                                _ => return,
+                            };
+                            let concrete: Vec<Type> = tas
+                                .iter()
+                                .map(|t| substitute_type(t, &subst))
+                                .collect();
+                            if concrete.is_empty()
+                                || concrete.iter().any(contains_type_param)
+                            {
+                                return;
+                            }
+                            let is_iface_static = program.interfaces.iter().any(|i| {
+                                i.methods.iter().any(|mm| {
+                                    mm.is_static
+                                        && mm.name == name
+                                        && mm.type_params.len() == concrete.len()
+                                })
+                            });
+                            if is_iface_static {
+                                known.insert((name, concrete));
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        if known.len() == before {
+            break;
+        }
+    }
+    method_insts.clear();
+    method_insts.extend(known);
+    method_insts.sort_by_cached_key(|(n, a)| method_mangled_short(n, a));
+    method_insts.dedup();
+}
+
 fn scan_implicit_static_method_calls(
     stmts: &[Stmt],
     params: &[Param],
@@ -2420,6 +2624,23 @@ fn scan_implicit_static_method_calls(
     collect_annot_locals(stmts, &mut locals);
     for s in stmts {
         s.walk(&mut |e: &Expr| {
+            // w120b：接口静态泛型方法的隐式调用（`I.id(7)`，对象为接口名/
+            // 子接口/实现类型名，无显式类型实参）。
+            if let Expr::MethodCall {
+                object,
+                method,
+                args,
+                named_args,
+                type_args: None,
+                ..
+            } = e
+            {
+                if named_args.is_empty() {
+                    if let Expr::Var(owner) = object.as_ref() {
+                        collect_iface_static_insts(owner, method, args, &locals, program, out);
+                    }
+                }
+            }
             let Expr::MethodCall {
                 object,
                 method,
@@ -3199,6 +3420,17 @@ fn collect_method_insts(program: &Program) -> Vec<(String, Vec<Type>)> {
                     && f.name.rsplit('.').next().unwrap_or(f.name.as_str()) == mname.as_str()
                     && f.type_params.len() == margs.len()
             })
+            // w120b：接口静态泛型方法（`interface I { static func id<T>(x: T): T }`）
+            // 的显式/隐式实例同样需收集，否则 monomorph 不合成 `I.id$Int64`，
+            // `I.id<Int64>(7)` 的调用点解析不到实现（输出零值）。
+            || program.interfaces.iter().any(|it| {
+                it.methods.iter().any(|m| {
+                    m.is_static
+                        && !m.type_params.is_empty()
+                        && m.name == mname.as_str()
+                        && m.type_params.len() == margs.len()
+                })
+            })
         })
         .collect();
     out.sort_by_cached_key(|(n, args)| method_mangled_short(n, args));
@@ -3293,6 +3525,7 @@ fn expand_insts_from_method_insts(
         struct_rewrites: HashMap::new(),
         struct_pattern_rewrites: HashMap::new(),
         method_renames: HashMap::new(),
+        bare_static_renames: HashMap::new(),
     };
 
     for _round in 0..32 {
@@ -3442,6 +3675,71 @@ fn expand_insts_from_method_insts(
                     }
                     let body_sub: Vec<Stmt> = m
                         .body
+                        .iter()
+                        .cloned()
+                        .map(|s| substitute_stmt(s, &subst, &empty))
+                        .collect();
+                    for s in &body_sub {
+                        s.walk(&mut |e: &Expr| match e {
+                            Expr::ConstructorCall { name, type_args: Some(tas), .. }
+                            | Expr::StructInit { name, type_args: Some(tas), .. }
+                            | Expr::Call { name, type_args: Some(tas), .. } => {
+                                if !tas.is_empty() && !tas.iter().any(contains_type_param) {
+                                    if gs.get(name) == Some(&tas.len()) {
+                                        struct_insts.insert((name.clone(), tas.clone()));
+                                    }
+                                    if ge.get(name) == Some(&tas.len()) {
+                                        enum_insts.insert((name.clone(), tas.clone()));
+                                    }
+                                    if gc.get(name) == Some(&tas.len()) {
+                                        class_insts.insert((name.clone(), tas.clone()));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        });
+                    }
+                }
+            }
+        }
+        // w120b：接口静态泛型方法（`interface I { static func boxed<T>(x:T): Box<T> }`）
+        // 的形参/返回/体内构造同样补全泛型实例；否则 `I.boxed<String>(…)` 返回的
+        // `Box<String>` 无布局（`Box$String` 未被实例化，字段读垃圾）。
+        for (mname, margs) in method_insts {
+            for it in &program.interfaces {
+                if !it.type_params.is_empty() {
+                    continue;
+                }
+                for m in &it.methods {
+                    if !m.is_static
+                        || m.type_params.is_empty()
+                        || m.name != *mname
+                        || m.type_params.len() != margs.len()
+                    {
+                        continue;
+                    }
+                    let Some(body) = &m.default_body else {
+                        continue;
+                    };
+                    let subst: HashMap<String, Type> = m
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(margs.iter().cloned())
+                        .collect();
+                    for p in &m.params {
+                        collect_ty(
+                            &substitute_type(&p.ty, &subst),
+                            &gs, &ge, &gc, struct_insts, enum_insts, class_insts,
+                        );
+                    }
+                    if let Some(r) = &m.return_type {
+                        collect_ty(
+                            &substitute_type(r, &subst),
+                            &gs, &ge, &gc, struct_insts, enum_insts, class_insts,
+                        );
+                    }
+                    let body_sub: Vec<Stmt> = body
                         .iter()
                         .cloned()
                         .map(|s| substitute_stmt(s, &subst, &empty))
@@ -3648,7 +3946,10 @@ pub fn monomorphize_program(program: &mut Program) {
     // 类型实参，再补全「代入方法类型实参后新出现的」泛型类/结构体/枚举实例（如
     // `GenBox<U>` 在 U=String 时引出 `GenBox<String>`），保证特化方法体内构造的
     // 泛型类有对应单态化版本。
-    let method_insts = collect_method_insts(program);
+    let mut method_insts = collect_method_insts(program);
+    // w120b：接口静态泛型方法体内部对其它接口静态泛型方法的调用（类型实参
+    // 由外层方法类型参数代入，如 `I.id<T>`）补加入实例集合。
+    expand_iface_static_body_insts(program, &mut method_insts);
     if !method_insts.is_empty() {
         expand_insts_from_method_insts(
             program,
@@ -3773,11 +4074,33 @@ pub fn monomorphize_program(program: &mut Program) {
         method_renames.insert((mname.clone(), margs.clone()), method_mangled_short(mname, margs));
     }
 
+    // w120b：接口静态泛型方法的**裸调用**改名表（`interface I { static func
+    // twice<T> { return id<T>(...) } }` 体内的 `id<T>`）。仅登记确实是接口静态
+    // 泛型方法短名的条目，避免 `Expr::Call` 被普通方法实例化误改名。
+    let mut bare_static_renames: HashMap<(String, Vec<Type>), String> = HashMap::new();
+    for (mname, margs) in &method_insts {
+        let is_iface_static = program.interfaces.iter().any(|it| {
+            it.methods.iter().any(|m| {
+                m.is_static
+                    && !m.type_params.is_empty()
+                    && m.name == *mname
+                    && m.type_params.len() == margs.len()
+            })
+        });
+        if is_iface_static {
+            bare_static_renames.insert(
+                (mname.clone(), margs.clone()),
+                method_mangled_short(mname, margs),
+            );
+        }
+    }
+
     let rewrites = RewriteMap {
         func_rewrites,
         struct_rewrites: struct_rewrites.clone(),
         struct_pattern_rewrites,
         method_renames,
+        bare_static_renames,
     };
 
     let mut new_structs = Vec::new();
@@ -4988,6 +5311,88 @@ pub fn monomorphize_program(program: &mut Program) {
     }
     program.functions.append(&mut new_functions);
 
+    // w120b：接口静态泛型方法按调用点类型实参单态化。非泛型接口上的
+    // `static func id<T>(x: T): T` 此前被 lower 的 interface_default_funcs 以
+    // `type_params.is_empty()` 过滤，从不生成任何实体；调用点 `I.id<Int64>(7)`
+    // 解析不到 `I.id$Int64` 而输出零值。这里复用 `Name$Args` 单态命名，为每个
+    // 收集到的方法实例合成顶级函数 `I.id$Int64`（无 this，形参/返回/体按方法级
+    // 类型实参代入）。显式/隐式调用点由 method_renames 或 lowering 的实例推断
+    // 解析到它。
+    {
+        let mut iface_static_insts: Vec<Function> = Vec::new();
+        for (mname, margs) in &method_insts {
+            for it in &program.interfaces {
+                if !it.type_params.is_empty() {
+                    continue;
+                }
+                for m in &it.methods {
+                    if !m.is_static
+                        || m.type_params.is_empty()
+                        || m.name != *mname
+                        || m.type_params.len() != margs.len()
+                    {
+                        continue;
+                    }
+                    let Some(body) = &m.default_body else {
+                        continue;
+                    };
+                    let fname = format!("{}.{}", it.name, method_mangled_short(&m.name, margs));
+                    if program.functions.iter().any(|f| f.name == fname)
+                        || iface_static_insts.iter().any(|f| f.name == fname)
+                    {
+                        continue;
+                    }
+                    let subst: HashMap<String, Type> = m
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(margs.iter().cloned())
+                        .collect();
+                    // 以当前重写表特化（而非空 RewriteMap）：体内对其它接口静态
+                    // 泛型方法的调用（`I.id<T>` / 裸 `id<T>`）在此一并改名为
+                    // `id$Int64`，让 lowering 按接口静态上下文解析。
+                    let params: Vec<Param> = m
+                        .params
+                        .iter()
+                        .map(|p| Param {
+                            name: p.name.clone(),
+                            ty: substitute_type(&p.ty, &subst),
+                            default: p
+                                .default
+                                .as_ref()
+                                .map(|d| substitute_expr(d.clone(), &subst, &rewrites)),
+                            variadic: p.variadic,
+                            is_named: p.is_named,
+                            is_inout: p.is_inout,
+                        })
+                        .collect();
+                    let return_type = m.return_type.as_ref().map(|t| substitute_type(t, &subst));
+                    let body: Vec<Stmt> = body
+                        .iter()
+                        .cloned()
+                        .map(|s| substitute_stmt(s, &subst, &rewrites))
+                        .collect();
+                    iface_static_insts.push(Function {
+                        is_unsafe: false,
+                        is_mut: false,
+                        is_c_func: false,
+                        is_const: m.is_const,
+                        visibility: crate::ast::Visibility::Public,
+                        name: fname,
+                        type_params: vec![],
+                        constraints: vec![],
+                        params,
+                        return_type,
+                        throws: None,
+                        body,
+                        extern_import: None,
+                    });
+                }
+            }
+        }
+        program.functions.extend(iface_static_insts);
+    }
+
     // P3.2: 移除已特化的泛型函数原始定义，避免 codegen 编译含 TypeParam 的重复代码
     // 未特化的泛型函数保留（可能有未推断的调用点）
     let specialized_names: HashSet<String> = func_insts.iter().map(|(n, _)| n.clone()).collect();
@@ -5064,6 +5469,7 @@ pub fn monomorphize_program(program: &mut Program) {
             struct_rewrites: HashMap::new(),
             struct_pattern_rewrites: HashMap::new(),
             method_renames: rewrites.method_renames.clone(),
+            bare_static_renames: rewrites.bare_static_renames.clone(),
         };
         let empty = HashMap::new();
         let sub_body = |body: &mut Vec<Stmt>| {
@@ -5253,6 +5659,7 @@ mod tests {
             struct_rewrites,
             struct_pattern_rewrites: HashMap::new(),
             method_renames: HashMap::new(),
+        bare_static_renames: HashMap::new(),
         };
         let mut subst = HashMap::new();
         subst.insert("T".to_string(), Type::String);
@@ -5288,6 +5695,7 @@ mod tests {
             struct_rewrites,
             struct_pattern_rewrites: HashMap::new(),
             method_renames: HashMap::new(),
+        bare_static_renames: HashMap::new(),
         };
         let subst = HashMap::new();
         let stmt = Stmt::Assign {
@@ -6821,6 +7229,7 @@ is_c: false,
                                 params: vec![("x".to_string(), Type::Int64)],
                                 param_annotated: vec![true],
                                 return_type: None,
+                                parenthesized: false,
                                 body: Box::new(Expr::Var("x".to_string())),
                             }],
                             named_args: vec![],
@@ -6999,6 +7408,7 @@ is_c: false,
                                 params: vec![("x".to_string(), Type::TypeParam("T".into()))],
                                 param_annotated: vec![false],
                                 return_type: None,
+                                parenthesized: false,
                                 body: Box::new(Expr::MethodCall {
                                     object: Box::new(Expr::ConstructorCall {
                                         name: "GenBox".to_string(),
@@ -7011,6 +7421,7 @@ is_c: false,
                                         params: vec![("y".to_string(), Type::TypeParam("U".into()))],
                                         param_annotated: vec![false],
                                         return_type: None,
+                                        parenthesized: false,
                                         body: Box::new(Expr::Binary {
                                             op: crate::ast::BinOp::Mul,
                                             left: Box::new(Expr::Var("y".to_string())),
@@ -7107,6 +7518,63 @@ main() {
             program.functions.iter().any(|f| f.name == "Wrap$String.wrap$Int64"),
             "变量/构造转换实参应推断出 wrap$Int64，得到函数: {:?}",
             program.functions.iter().map(|f| f.name.as_str()).filter(|n| n.contains("Wrap")).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_w120b_iface_static_generic_instantiation() {
+        let src = "\
+interface I {
+    static func id<T>(x: T): T { return x }
+    static func pick<A, B>(a: A, b: B): B { return b }
+    static func twice<T>(x: T): T { return I.id<T>(I.id<T>(x)) }
+}
+main() {
+    println(I.id<Int64>(7))
+    println(I.id(\"s\"))
+    println(I.pick(1, 2.5))
+    println(I.twice<Int64>(3))
+}
+";
+        let mut program = crate::pipeline::parse_source_ast(src).expect("语法解析应成功");
+        monomorphize_program(&mut program);
+        let names: Vec<&str> = program
+            .functions
+            .iter()
+            .map(|f| f.name.as_str())
+            .filter(|n| n.starts_with("I."))
+            .collect();
+        for want in [
+            "I.id$Int64",
+            "I.id$String",
+            "I.pick$Int64$Float64",
+            "I.twice$Int64",
+        ] {
+            assert!(
+                program.functions.iter().any(|f| f.name == want),
+                "接口静态泛型方法实例 {} 应被合成，得到: {:?}",
+                want,
+                names
+            );
+        }
+        let twice = program
+            .functions
+            .iter()
+            .find(|f| f.name == "I.twice$Int64")
+            .expect("twice$Int64 应存在");
+        let has_inner = std::cell::Cell::new(false);
+        for s in &twice.body {
+            s.walk(&mut |e: &Expr| {
+                if let Expr::MethodCall { method, type_args: None, .. } = e {
+                    if method == "id$Int64" {
+                        has_inner.set(true);
+                    }
+                }
+            });
+        }
+        assert!(
+            has_inner.get(),
+            "twice$Int64 体内的 I.id<T> 应改名为 id$Int64（类型实参由外层代入）"
         );
     }
 }

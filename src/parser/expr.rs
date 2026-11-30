@@ -25,6 +25,30 @@ fn is_this_or_super_value(e: &Expr) -> bool {
     matches!(e, Expr::Var(n) if n == "this" || n == "super" || n == "self")
 }
 
+/// w120a：括号表达式折叠后，若内层是 λ 则标记 `parenthesized`。
+///
+/// cjc 1.0.5 把 `({ λ })(args)` 视为「非直接调用」：捕获可变变量的括号化 λ
+/// 仍报 `lambda capturing mutable variables needs to be called directly`。
+/// 裸形态 `{ λ }(args)` 则合法。parser 折叠括号时须保留该区别。
+fn mark_paren_lambda(e: Expr) -> Expr {
+    match e {
+        Expr::Lambda {
+            params,
+            param_annotated,
+            return_type,
+            body,
+            ..
+        } => Expr::Lambda {
+            params,
+            param_annotated,
+            return_type,
+            body,
+            parenthesized: true,
+        },
+        other => other,
+    }
+}
+
 impl Parser {
     /// 将组合表达式 `a ~> b` 脱糖为单参闭包 `{ x => b(a(x)) }`
     fn desugar_composition(left: Expr, right: Expr) -> Expr {
@@ -45,6 +69,7 @@ impl Parser {
             param_annotated: vec![true],
             return_type: None,
             body: Box::new(outer),
+            parenthesized: false,
         }
     }
 
@@ -766,7 +791,13 @@ impl Parser {
                 // 立即调用表达式，如零参 lambda `{ => expr }()`：
                 // 无捕获、无参数的 lambda 直接求值其主体（语义等价于立即调用）。
                 Some(Token::LParen) => {
-                    if let Expr::Lambda { params, body, .. } = &expr {
+                    if let Expr::Lambda {
+                        params,
+                        body,
+                        parenthesized,
+                        ..
+                    } = &expr
+                    {
                         if params.is_empty() {
                             self.advance(); // consume (
                             let (args, named_args) = self.parse_args()?;
@@ -775,15 +806,20 @@ impl Parser {
                                 // 4.5.4(6)/4.7(6)：循环不得跨越 lambda 边界。
                                 // 若 lambda 体内出现 break/continue，保留 λ 调用结构，
                                 // 由语义检查判定其不在同一函数的循环体内。
-                                if Self::expr_has_break_continue(body) {
+                                // w120a：括号化的 λ（`({ λ })()`）cjc 视为非直接调用，
+                                // 捕获可变变量须拒收，故保留 Invoke 结构交给 sema；
+                                // 仅裸 λ 直接调用才内联主体。
+                                if !*parenthesized
+                                    && !Self::expr_has_break_continue(body)
+                                {
+                                    expr = (**body).clone();
+                                } else {
                                     expr = Expr::Invoke {
                                         callee: Box::new(expr),
                                         args,
                                         named_args,
                                     };
-                                    continue;
                                 }
-                                expr = (**body).clone();
                                 continue;
                             }
                         }
@@ -1117,6 +1153,7 @@ impl Parser {
                                     param_annotated: vec![],
                                     return_type: None,
                                     body: Box::new(body),
+                            parenthesized: false,
                                 },
                             };
                             expr = Expr::MethodCall {
@@ -1271,6 +1308,7 @@ impl Parser {
                                 param_annotated: vec![],
                                 return_type: None,
                                 body: Box::new(Expr::Block(vec![], None)),
+                                parenthesized: false,
                             }
                         } else if self.check(&Token::FatArrow) {
                             // { => body } — 无参 lambda；body 可为语句块
@@ -1281,6 +1319,7 @@ impl Parser {
                                 param_annotated: vec![],
                                 return_type: None,
                                 body: Box::new(body),
+                            parenthesized: false,
                             }
                         } else if let Some(Token::Comma) = self.peek_next() {
                             // { a, b, c => body } — 多参无类型 lambda（trailing closure）
@@ -1328,6 +1367,7 @@ impl Parser {
                                 param_annotated: annotated,
                                 return_type: None,
                                 body: Box::new(body),
+                            parenthesized: false,
                             }
                         } else {
                             // { x: T, y: T => body } — 有参 lambda；body 可为语句块（let/var/for/return 等）
@@ -1339,6 +1379,7 @@ impl Parser {
                                 param_annotated,
                                 return_type: None,
                                 body: Box::new(body),
+                            parenthesized: false,
                             }
                         }
                     } else {
@@ -1352,6 +1393,7 @@ impl Parser {
                                 param_annotated: vec![],
                                 return_type: None,
                                 body: Box::new(body),
+                            parenthesized: false,
                             },
                         }
                     };
@@ -2712,6 +2754,7 @@ impl Parser {
                             param_annotated,
                             return_type: None,
                             body: Box::new(body),
+                            parenthesized: false,
                         });
                     }
                     self.expect(Token::RParen)?;
@@ -2791,7 +2834,7 @@ impl Parser {
                     }
                     // 普通括号表达式
                     self.expect(Token::RParen)?;
-                    Ok(first)
+                    Ok(mark_paren_lambda(first))
                 }
             }
             Some(Token::LBrace) => {
@@ -2804,6 +2847,7 @@ impl Parser {
                         param_annotated: vec![],
                         return_type: None,
                         body: Box::new(body),
+                            parenthesized: false,
                     });
                 }
                 // 检查是否是 Lambda: { x: T => body } 或 { x => body }（单参无类型）或 { a, b => body }（多参无类型）
@@ -2827,6 +2871,7 @@ impl Parser {
                             param_annotated,
                             return_type: None,
                             body: Box::new(body),
+                            parenthesized: false,
                         });
                     } else if matches!(&second, Some(Token::Comma)) {
                         // 多参无类型 Lambda { a, b, c => body }
@@ -2874,6 +2919,7 @@ impl Parser {
                             param_annotated: annotated,
                             return_type: None,
                             body: Box::new(body),
+                            parenthesized: false,
                         });
                     } else if matches!(&second, Some(Token::FatArrow)) {
                         // 单参无类型 Lambda { name => body }
@@ -2885,6 +2931,7 @@ impl Parser {
                             param_annotated: vec![false],
                             return_type: None,
                             body: Box::new(body),
+                            parenthesized: false,
                         });
                     }
                 }
@@ -3430,6 +3477,7 @@ impl Parser {
             param_annotated,
             return_type,
             body: Box::new(body),
+                            parenthesized: false,
         })
     }
 
@@ -3641,7 +3689,7 @@ impl Parser {
                         first
                     };
                     self.expect(Token::RParen)?;
-                    expr
+                    mark_paren_lambda(expr)
                 }
             }
             Some(Token::LBrace) if self.check(&Token::RBrace) => {

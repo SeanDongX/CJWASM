@@ -30,6 +30,8 @@ mod w118c_tests;
 mod w118b_tests;
 #[cfg(test)]
 mod w119a_tests;
+#[cfg(test)]
+mod w120a_tests;
 use std::collections::HashMap;
 
 /// 语义分析上下文：保存预分析推断出的类型信息
@@ -17144,6 +17146,47 @@ fn check_mutable_closure_capture(program: &Program, errors: &mut Vec<SemanticErr
             }
         }
     }
+    /// w120a：赋值目标中的变量名（`x = ...` / `x += ...` / `(a, b) = ...`）。
+    /// 写只用外层可变变量同样属于「捕获」：cjc 1.0.5 对
+    /// `let f = { => x = 2 }` 亦报 needs to be called directly。
+    fn collect_target_vars(target: &crate::ast::AssignTarget, out: &mut HashSet<String>) {
+        use crate::ast::AssignTarget;
+        match target {
+            AssignTarget::Var(n) => {
+                out.insert(n.clone());
+            }
+            AssignTarget::Tuple(items) => {
+                for t in items {
+                    collect_target_vars(t, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    /// 扫描当前作用域内语句的赋值目标变量（不下钻嵌套 λ / 局部函数体）。
+    fn scan_target_vars(
+        stmts: &[Stmt],
+        skip: &HashSet<usize>,
+        out: &mut HashSet<String>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Assign { target, .. } => collect_target_vars(target, out),
+                Stmt::While { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body }
+                | Stmt::For { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::WhileLet { body, .. } => scan_target_vars(body, skip, out),
+                Stmt::Expr(e @ Expr::Block(body, _)) => {
+                    if !skip.contains(&addr(e)) {
+                        scan_target_vars(body, skip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     /// 直接引用名与调用名（不下钻 lambda/嵌套局部函数体）。
     fn refs_calls(params: &[Param], body: &[Stmt]) -> (HashSet<String>, HashSet<String>) {
         let mut bound: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
@@ -17173,6 +17216,13 @@ fn check_mutable_closure_capture(program: &Program, errors: &mut Vec<SemanticErr
                 _ => {}
             }
         });
+        let mut tgt: HashSet<String> = HashSet::new();
+        scan_target_vars(body, &skip, &mut tgt);
+        for n in tgt {
+            if !bound.contains(&n) {
+                refs.insert(n);
+            }
+        }
         (refs, calls)
     }
     fn lambda_refs(params: &[(String, Type)], body: &Expr) -> HashSet<String> {
@@ -17201,6 +17251,14 @@ fn check_mutable_closure_capture(program: &Program, errors: &mut Vec<SemanticErr
                             }
                         }
                     });
+                }
+                // w120a：写只用外层可变变量（`x = ...`）同样构成捕获。
+                let mut tgt: HashSet<String> = HashSet::new();
+                scan_target_vars(stmts, &skip, &mut tgt);
+                for n in tgt {
+                    if !bound.contains(&n) {
+                        refs.insert(n);
+                    }
                 }
             }
             _ => walk_expr(body, &mut |e| {
@@ -17517,20 +17575,31 @@ fn check_mutable_closure_capture(program: &Program, errors: &mut Vec<SemanticErr
                 lambda_callees.insert(addr(callee));
             }
         });
-        let mut lambdas: Vec<(usize, &[(String, Type)], &Expr)> = Vec::new();
+        let mut lambdas: Vec<(usize, &[(String, Type)], &Expr, bool)> = Vec::new();
         walk_stmts(body, &mut |e| {
-            if let Expr::Lambda { params, body: lb, .. } = e {
-                lambdas.push((addr(e), params.as_slice(), lb.as_ref()));
+            if let Expr::Lambda {
+                params,
+                body: lb,
+                parenthesized,
+                ..
+            } = e
+            {
+                lambdas.push((
+                    addr(e),
+                    params.as_slice(),
+                    lb.as_ref(),
+                    *parenthesized,
+                ));
             }
         });
-        for (i, (la, params, lbody)) in lambdas.iter().enumerate() {
+        for (i, (la, params, lbody, paren)) in lambdas.iter().enumerate() {
             // `~>` 组合运算符脱糖出的闭包是语言内建构造，不适用该限制。
             if params.iter().any(|(n, _)| n == "__compose_arg") {
                 continue;
             }
             // 外层 λ（其 body 包含本 λ）声明的可变局部名 → 本 λ 可见的可变集合。
             let mut enclosing_mut: HashSet<String> = HashSet::new();
-            for (j, (_, _, abody)) in lambdas.iter().enumerate() {
+            for (j, (_, _, abody, _)) in lambdas.iter().enumerate() {
                 if i == j {
                     continue;
                 }
@@ -17554,7 +17623,9 @@ fn check_mutable_closure_capture(program: &Program, errors: &mut Vec<SemanticErr
                 outer_for_capture.remove(n);
             }
             let (direct, trans) = lambda_capture_sets(params, lbody, &outer_for_capture);
-            if lambda_callees.contains(la) {
+            // w120a：括号包裹的 λ 即使作为 Invoke 被调者，cjc 也不视为「直接调用」
+            // （`({ λ })(args)` 捕获可变变量仍拒收；裸 `{ λ }(args)` 合法）。
+            if lambda_callees.contains(la) && !*paren {
                 continue;
             }
             if !direct.is_empty() {
@@ -24971,9 +25042,50 @@ fn collect_index_op_sigs(
             .collect();
         out.push(IndexOpSig { index_types, is_set });
     }
+    // w120a：接口**默认**下标运算符（`interface I { operator func [] ... { } }`）
+    // 由实现类型继承（cjc 1.0.5 实测：class C <: I 可直接用接口默认 []）。
+    // 沿接口链（含父接口）收集；无默认实现的抽象签名由实现类自身方法提供，
+    // 不在此收集（避免掩盖「类未实现接口成员」的其它诊断）。
+    fn push_iface_sig(m: &InterfaceMethod, out: &mut Vec<IndexOpSig>) {
+        if last_name_segment(&m.name) != "op_index" || m.default_body.is_none() {
+            return;
+        }
+        let is_set = m.params.iter().any(|p| p.is_named);
+        let index_types: Vec<Type> = m
+            .params
+            .iter()
+            .filter(|p| !p.is_named)
+            .map(|p| p.ty.clone())
+            .collect();
+        out.push(IndexOpSig { index_types, is_set });
+    }
+    fn collect_iface_defaults(
+        name: &str,
+        index: &ProgramIndex<'_>,
+        out: &mut Vec<IndexOpSig>,
+        seen: &mut HashSet<String>,
+    ) {
+        if !seen.insert(name.to_string()) {
+            return;
+        }
+        if let Some(iface) = index.interfaces.get(name) {
+            for m in &iface.methods {
+                push_iface_sig(m, out);
+            }
+            for p in &iface.parents {
+                collect_iface_defaults(p, index, out, seen);
+            }
+        }
+    }
+    // 接口默认运算符收集的去重集合（base 自身及其继承链共享）。
+    let mut iface_seen: HashSet<String> = HashSet::new();
     if let Some(cls) = index.classes.get(base) {
         for m in &cls.methods {
             push_sig(&m.func, &mut out);
+        }
+        // 直接实现的接口（`class C <: Base & I` 中的 I 记在 implements）。
+        for i in &cls.implements {
+            collect_iface_defaults(i, index, &mut out, &mut iface_seen);
         }
     }
     for f in &program.functions {
@@ -24996,13 +25108,15 @@ fn collect_index_op_sigs(
     }
     // w119a：class 沿继承链继承父类的下标运算符（cjc 1.0.5 实测：父类定义
     // `operator func []` 后子类实例可直接下标）。仅沿本地可解析的类链收集。
+    // w120a：父类型为接口（`class C <: I` 的 I 记在 extends 位）时收集接口
+    // 默认运算符并沿接口父链继续。
     let mut seen: HashSet<String> = HashSet::new();
     let mut cur = index.classes.get(base).and_then(|c| c.extends.clone());
     while let Some(parent) = cur {
-        if !seen.insert(parent.clone()) {
-            break;
-        }
         if let Some(cls) = index.classes.get(parent.as_str()) {
+            if !seen.insert(parent.clone()) {
+                break;
+            }
             for m in &cls.methods {
                 push_sig(&m.func, &mut out);
             }
@@ -25024,8 +25138,12 @@ fn collect_index_op_sigs(
                     }
                 }
             }
+            for i in &cls.implements {
+                collect_iface_defaults(i, index, &mut out, &mut iface_seen);
+            }
             cur = cls.extends.clone();
         } else {
+            collect_iface_defaults(&parent, index, &mut out, &mut iface_seen);
             break;
         }
     }
@@ -25041,12 +25159,32 @@ fn index_op_resolution_known(
     index: &ProgramIndex<'_>,
 ) -> bool {
     let _ = program;
+    // 接口链是否全部本地可解析（w120a：`class C <: I` 时 I 记在 extends 位，
+    // 需按接口图判定；含父接口递归）。
+    fn iface_chain_known(name: &str, index: &ProgramIndex<'_>, seen: &mut HashSet<String>) -> bool {
+        if !seen.insert(name.to_string()) {
+            return true;
+        }
+        let Some(iface) = index.interfaces.get(name) else {
+            return false;
+        };
+        iface
+            .parents
+            .iter()
+            .all(|p| iface_chain_known(p, index, seen))
+    }
     if index.structs.contains(base) {
         return true;
     }
     let Some(cls) = index.classes.get(base) else {
         return false;
     };
+    let mut iface_seen: HashSet<String> = HashSet::new();
+    for i in &cls.implements {
+        if !iface_chain_known(i, index, &mut iface_seen) {
+            return false;
+        }
+    }
     let mut seen: HashSet<String> = HashSet::new();
     let mut cur = cls.extends.clone();
     while let Some(parent) = cur {
@@ -25054,8 +25192,16 @@ fn index_op_resolution_known(
             break;
         }
         match index.classes.get(parent.as_str()) {
-            Some(pc) => cur = pc.extends.clone(),
-            None => return false,
+            Some(pc) => {
+                for i in &pc.implements {
+                    if !iface_chain_known(i, index, &mut iface_seen) {
+                        return false;
+                    }
+                }
+                cur = pc.extends.clone();
+            }
+            // 接口父类型：本地接口图可解析即可完整判定。
+            None => return iface_chain_known(&parent, index, &mut iface_seen),
         }
     }
     true
@@ -39958,6 +40104,7 @@ mod tests {
             params: vec![("x".to_string(), Type::Int64)],
             param_annotated: vec![true],
             return_type: Some(Type::Int64),
+            parenthesized: false,
             body: Box::new(Expr::Var("x".to_string())),
         };
         assert_eq!(
