@@ -3675,6 +3675,7 @@ is_c: false,
             module_path: vec!["std".into(), "collection".into(), "ArrayList".into()],
             items: None,
             alias: Some("AL".into()),
+            visibility: crate::ast::Visibility::Private,
         });
         let ctx = TypeInferenceContext::from_program(&p);
         assert_eq!(ctx.canon_name("AL"), "ArrayList");

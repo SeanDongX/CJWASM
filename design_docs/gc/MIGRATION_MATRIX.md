@@ -1,0 +1,86 @@
+# GC 迁移完成度矩阵（初版，阶段 15c）
+
+> 分支 `gc-wasmgc` · 阶段 15 · 2026-11-30
+> 口径：默认路径 = 无 `CJWASM_GC`；`--gc` = `CJWASM_GC=1`（自动安全网）；
+> `proto` = 额外置 `CJWASM_GC_IFACE_PROTO=1`；`tuple` = 额外置
+> `CJWASM_GC_TUPLE_PROTO=1`。运行期判定一律以 wasmtime 51 实跑为准
+> （`wasm-validate` 1.0.42 对 WasmGC rec group 误报，不可用）。
+
+## 1. 类型表示
+
+| Cangjie 构造 | 默认路径 | `--gc`（自动） | 门控 / 安全网 | 备注 |
+|---|---|---|---|---|
+| 叶子 / 开放类实例 | 线性 bump 分配 | GC `struct $C`（`(ref $C)`） | 安全网把含不可迁移字段的类排除 | G1/G5 |
+| 类继承 | 线性 `[vtable][fields]` | flatten 子类 + `supertype_idx` | 同上 | wasm struct subtyping |
+| 值 struct（无接口实现） | 线性值 | GC `struct $S`（字段全可迁移时） | 字段含 `Any`/裸类引用时排除 | G2 |
+| 枚举 | 线性 tagged | 线性 tagged（未迁移） | — | 暂列未迁移 |
+| 接口静态类型（class-only 实现者） | 线性 i32 指针 | `(ref null $GObject)` | 自动使能（9a）；env 可强制 | 7b/7c |
+| 接口默认方法体 | 线性 | 线性（prototype 自动关闭该程序） | `has_default_method_iface` 阻止自动开启 | 见 §6 |
+| `Any` | 线性 `[tag][payload]` | GC `$AnyBox` struct | 值 struct 含 Any 字段时整程序回退线性 | 阶段 10a |
+| `String` | 线性 `[len][utf8]` | GC `$Str = array (mut i8)` | 出现线性承载位置 / 未支持方法时整程序回退线性 | G8 |
+| `Option<类/接口/String/Any>` | 线性 `[tag][ptr]` | 可空 typed ref（None=null） | 载荷族不可迁移时回退线性 | G3 / 2.2 |
+| `Option<值类型>` | 线性 | 线性（未迁移） | — | 暂列未迁移 |
+| `tuple (String,Int64)` | 线性 8B×2 槽 | 线性（普通 `--gc`） | 仅 `tuple` 门控 + 安全网通过时迁 GC | 14b |
+| `Array<(String,Int64)>` | 线性 | 线性 | 仅 `tuple` 门控 | **15b 新增** |
+| 值类型标量 | 原生 ValType | 同 | — | — |
+
+## 2. 容器
+
+| 容器 | 默认路径 | `--gc`（自动） | 门控 / 安全网 | 备注 |
+|---|---|---|---|---|
+| `Array<T=类>` | 线性指针数组 | `array (mut (ref null $T))` | 元素类须在 GC 候选 | G4 |
+| `Array<String>` | 线性 | `$GArr$Str`（array of `$Str`） | String 必须走 GC | 6b-1 |
+| `Array<Any>` | 线性 | `$GArr$AnyBox` | Any 盒未回退 | 10a |
+| `Array<接口>` | 线性 | `$GArr$Iface`（array of `$GObject`） | `proto` 开启 | 8a |
+| `Array<(String,Int64)>` | 线性 | 线性（普通 `--gc`） | `tuple` 门控；元素 `$GArr$GTuple$Str$I64` | **15b** |
+| `ArrayList<T_ref>` | 线性 | `$GArrayList$T` + `$RefArr` | 按载荷族回退（2.2-1 ANY_REF_LEAK） | pkg4 |
+| `ArrayList<标量>` | 线性 | 线性 | — | — |
+| `HashMap<K,V>` 引用键值 | 线性 | `$GHashMap$K$V` + `$GHashRefArr` | NS9 用户键须 `@Derive[Hashable,Equatable]` | 阶段 4 |
+| `HashSet<T_ref>` | 线性 | `$GHashSet$T` | 同上 | 阶段 4 |
+| `HashMap/HashSet<标量>` | 线性 | 线性（运行时助手） | w99b 插入序（48B 头） | — |
+
+## 3. 派发
+
+| 派发形态 | 默认路径 | `--gc` | `proto` | 备注 |
+|---|---|---|---|---|
+| 类虚方法（有继承） | 全局表 `call_indirect` | 同（静态解析 + vtable 槽占位） | — | 无 benchmark 热点 |
+| 接口方法（class 实现者） | 线性 vtable | ref.test 链 | **itable O(1)**（槽统一签名，14a） | 14b/14a |
+| 接口方法（struct/enum 实现者） | 线性 | 线性 | **强制线性**（安全网） | 装箱未做，见 §6 |
+| `Any` 类型测试 / 绑定 | 线性 tag | `$AnyBox` tag / ref.test | — | 10a |
+| 接口值作 `Any` 载荷 | 线性 | `$AnyBox.ref` 携带 | — | 10a |
+
+## 4. 门控与安全网
+
+| 开关 / 安全网 | 位置 | 行为 |
+|---|---|---|
+| `CJWASM_GC=1` | 全路径 | 启用 GC 映射；默认关闭时**逐字节不变** |
+| `CJWASM_GC_IFACE_PROTO` | `GcTypeMap::build` | 未设=自动（class-only 实现者 + 无默认方法体）；可强制 0/1 |
+| `CJWASM_GC_TUPLE_PROTO` | `GcTypeMap::build` | 默认关；目标元组 + 元素级数组在两档安全网内 |
+| String 安全网 | `string_must_fallback` | 线性承载位置 / 未支持方法 → 整程序线性 String |
+| 类安全网 | `mark_unsafe_ty` | 字段/容器承载不可迁移引用 → 排除该类 |
+| 接口混用安全网 | 7c | 任一实现类未进入 GC → 整体退回线性接口 |
+| struct/enum 实现者安全网 | 9c | 存在即强制线性接口表示（15a 拟移除） |
+| 元组安全网 | `tuple_proto_unsafe` | 元组出现在字段/枚举/非目标容器 → 关闭；15b 放宽数组元素位 |
+
+## 5. 示例索引
+
+| 示例 | 覆盖 |
+|---|---|
+| `gc_inherit.cj` / `gc_iface_itable*.cj` | 类继承 / 接口 itable O(1) |
+| `gc_any_*.cj` / `gc_box_any.cj` | Any 盒 |
+| `gc_arraylist_refs.cj` / `gc_hashmap_refs.cj` / `gc_hashset_refs.cj` | 引用容器 |
+| `gc_tuple_proto.cj` | 元组 (String,Int64) 值级（14b） |
+| `gc_tuple_array.cj` | **元组元素级数组 + 元组 match**（15b） |
+| `gc_set_apis.cj` | 默认路径已知基线 TRAP（非本轨道） |
+
+## 6. 已知未迁移 / 后续（阶段 16 建议）
+
+1. **struct/enum 实现者装箱**（15a 方案 A）：本阶段未落地——值类型/枚举实现接口时
+   仍在接口存在时整体强制线性（`struct_enum_impl_iface`）。装箱需 box struct +
+   itable 转发 + 值语义定义，风险高。
+2. **接口默认方法体 + GC 原型**：自动开启被 `has_default_method_iface` 保守排除；
+   强制 `proto` 时 `oop_containers_2` 仍产生非法 wasm（默认方法 `this` 表示失配），
+   阶段 15 未修复。
+3. 枚举 / `Option<值类型>` / `Result` 未迁移。
+4. GC 元组仅 `(String,Int64)` 单形态；其余元组形态仍线性。
+5. 宏子系统（`@Derive` 展开产物）与 GC 树的交互未系统评估。

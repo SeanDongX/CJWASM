@@ -721,7 +721,7 @@ impl Parser {
 
         // 解析 import 语句
         while self.check(&Token::Import) {
-            imports.push(self.parse_import()?);
+            imports.push(self.parse_import(Visibility::Private)?);
         }
 
         // A 章 translationUnit 文法：顶层声明之间必须有 end（换行或分号）分隔。
@@ -1280,7 +1280,7 @@ impl Parser {
                                 "import 必须位于所有顶层声明之前（preamble）".to_string(),
                             ));
                         }
-                        imports.push(self.parse_import()?);
+                        imports.push(self.parse_import(visibility.clone())?);
                     }
                     // 单文件多 package 分段规格（harness 的 SEPARATE-FILE 用例）：
                     // 忽略后续 package 声明，各段并入同一模块继续解析。
@@ -1589,7 +1589,10 @@ impl Parser {
     }
 
     /// 解析 import 语句 (cjc: import path.to.Item 或 import path.to.*)
-    pub(crate) fn parse_import(&mut self) -> Result<Import, ParseErrorAt> {
+    pub(crate) fn parse_import(
+        &mut self,
+        visibility: Visibility,
+    ) -> Result<Import, ParseErrorAt> {
         self.expect(Token::Import)?;
 
         // cjc 也允许完全分组写法：import {a.b.*, c.d.E}
@@ -1635,6 +1638,7 @@ impl Parser {
                 module_path: first_path,
                 items: None,
                 alias: None,
+                visibility,
             });
         }
 
@@ -1665,6 +1669,7 @@ impl Parser {
                     module_path,
                     items: None,
                     alias: None,
+                    visibility,
                 });
             }
             // 检查是否为花括号导入列表 {Item1, Item2, ...}
@@ -1730,6 +1735,7 @@ impl Parser {
                     module_path,
                     items: Some(items),
                     alias: None,
+                    visibility,
                 });
             }
             let part = match self.advance() {
@@ -1759,6 +1765,7 @@ impl Parser {
             module_path,
             items: None,
             alias,
+            visibility,
         })
     }
 
