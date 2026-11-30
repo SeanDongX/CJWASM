@@ -428,6 +428,19 @@ pub enum CHIRAnyTest {
     GcLinearClass { accepted_ids: Vec<i32> },
     /// §10：选择子本身是 GC typed ref（非 Any 盒）时的直接 `ref.test`/`ref.cast`。
     DirectClass { heap_idx: u32 },
+    /// w108b：枚举类型判别。
+    ///
+    /// 带载荷枚举（`has_payload`）的所有变体（含无载荷变体）在 cjwasm 中都是
+    /// 指向 `[判别值@0][载荷@4]` 堆盒的指针；无载荷枚举值是内联判别值 i32。
+    /// `subject_is_box` 语义同 [`CHIRAnyTest::Class`]：选择子为 Any 盒时先取
+    /// 盒载荷 @4 作为枚举值，再按 `has_payload` 决定是否解引用读判别值。
+    /// 判别条件：`value`（指针时先读 head）∈ `[0, span)`；指针形态额外要求
+    /// `value >= ENUM_DISC_LIMIT`，避免把内联判别值当指针解引用。
+    Enum {
+        span: i64,
+        has_payload: bool,
+        subject_is_box: bool,
+    },
 }
 
 /// Any 盒中类实例的 tag（其余内建 tag 见 lower_expr 的 `any_builtin_tag`）。

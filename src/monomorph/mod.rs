@@ -889,7 +889,7 @@ fn collect_instantiations(
         use crate::ast::Expr::*;
         match expr {
             Call {
-                name, type_args, ..
+                name, type_args, args, ..
             } => {
                 if let Option::Some(tas) = type_args.as_ref() {
                     // w76a（D1）：类型实参含未绑定 TypeParam 的调用不是合法实例
@@ -907,6 +907,20 @@ fn collect_instantiations(
                     if let Option::Some(n) = gc.get(name) {
                         if *n == tas.len() {
                             ci.insert((name.clone(), tas.clone()));
+                        }
+                    }
+                    // w107c：`G<Int64>.staticFunc(args)` 的类型前缀在 AST 中是
+                    // `Call { name: "G", type_args: [Int64], args: [] }`（MethodCall
+                    // 的 object）。此前只收集类实例，泛型 struct 的静态前缀调用
+                    // 不驱动 `G$Int64` 单态化 → 调用回退为把 `G<Int64>` 当实例接收
+                    // 者（多传一个占位 this、实参整体错位/截断）。空实参的
+                    // 类型前缀即 struct 实例引用，补收 struct 实例即可生成
+                    // `G$Int64.staticFunc` 走正确的静态解析。
+                    if args.is_empty() {
+                        if let Option::Some(n) = gs.get(name) {
+                            if *n == tas.len() {
+                                si.insert((name.clone(), tas.clone()));
+                            }
                         }
                     }
                 }
