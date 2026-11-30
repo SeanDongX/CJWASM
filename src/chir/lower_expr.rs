@@ -1284,6 +1284,60 @@ impl<'a> LoweringContext<'a> {
         Ok(CHIRExpr::new(inner.kind, crate::ast::Type::Float16, ValType::F32))
     }
 
+    /// w108b：由已降低的载荷值构造 `Some` 盒 `[tag=1][payload@4]`。
+    /// 载荷宽度按值的 WASM 类型决定（I64/F64 为 8 字节，其余 4 字节），
+    /// 因此调用方须先按 Option 载荷的**静态类型**把值降到正确宽度
+    /// （例如 `Option<Float16>` 的字面量须先 half 舍入为 f32，而非默认 f64）。
+    fn lower_option_some(
+        &mut self,
+        inner_chir: CHIRExpr,
+        inner_ty: crate::ast::Type,
+    ) -> Result<CHIRExpr, String> {
+        // w89b：`Option<函数类型>` 统一用「可空闭包指针」表示（None = 0，
+        // Some(f) = f 的闭包指针），与局部 `?(..)->T = f` 的存储一致。
+        // 此前 Some 一律装箱 [tag][payload]，使 `fq?()` 把 tag 当表槽调用
+        //（indirect call type mismatch）。函数值本身已是指针，无需再装箱。
+        if matches!(inner_ty, crate::ast::Type::Function { .. }) {
+            return Ok(CHIRExpr::new(
+                inner_chir.kind,
+                crate::ast::Type::Option(Box::new(inner_ty)),
+                ValType::I32,
+            ));
+        }
+        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        // w105d：值语义载荷（struct / 带载荷 enum）按值拷贝，避免 Some
+        // 载荷与源变量别名（cjc 值语义；GC 阶段 19 alias.cj 默认路径修复）。
+        let inner_chir = self.copy_option_payload_value(inner_chir, &inner_ty)?;
+        let value_wasm = inner_chir.wasm_ty;
+        let value_size: i64 = if value_wasm == ValType::I64 || value_wasm == ValType::F64 { 8 } else { 4 };
+        let total_size = 4 + value_size;
+        let store_align: u32 = if value_size == 8 { 3 } else { 2 };
+        let tmp = self.alloc_local_typed("__opt_tmp".into(), ValType::I32);
+        let tmp_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
+        let alloc_call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: alloc_idx, args: vec![
+                CHIRExpr::new(CHIRExprKind::Integer(total_size), crate::ast::Type::Int32, ValType::I32)
+            ] },
+            crate::ast::Type::Int32, ValType::I32,
+        );
+        let tag_one = CHIRExpr::new(CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32);
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: tmp, value: alloc_call },
+            crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Store { ptr: Box::new(tmp_get()), value: Box::new(tag_one), offset: 0, align: 2 },
+                crate::ast::Type::Unit, ValType::I32,
+            )),
+            crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Store { ptr: Box::new(tmp_get()), value: Box::new(inner_chir), offset: 4, align: store_align },
+                crate::ast::Type::Unit, ValType::I32,
+            )),
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(tmp_get())) }),
+            crate::ast::Type::Option(Box::new(inner_ty)), ValType::I32,
+        ))
+    }
+
     /// w65c：构造一个静态类型为 `Option<inner>` 的 None 值（`[tag=0]`）。
     /// 供 `None` 字面量与 `Option<T>.None` 静态访问共用。
     fn lower_option_none(&mut self, inner: crate::ast::Type) -> CHIRExpr {
@@ -1453,6 +1507,26 @@ impl<'a> LoweringContext<'a> {
         if let (Expr::If { cond, then_branch, else_branch }, Some(exp)) = (expr, expected) {
             if Self::option_function_inner(exp).is_some() {
                 return self.lower_if_expected(cond, then_branch, else_branch, exp);
+            }
+        }
+        // w108b：`Option<Float16|Float32>` 期望下的 `Some(字面量/表达式)` —— 载荷
+        // 必须以目标浮点宽度降低。此前 Some 的载荷按通用 lowering 得到 f64（8 字节），
+        // 而 Option 载荷槽/match 绑定按元素类型 f32 读取，位型错位（Float16 读出
+        // -0.000000，Float32 读出垃圾）。
+        let opt_payload_ty = match expected {
+            Some(Type::Option(inner)) => Some((**inner).clone()),
+            Some(Type::Struct(n, args)) if n == "Option" && args.len() == 1 => {
+                Some(args[0].clone())
+            }
+            _ => None,
+        };
+        if let (Expr::Some(inner_expr), Some(p)) = (expr, opt_payload_ty) {
+            if matches!(p, Type::Float16 | Type::Float32) {
+                let v = self.lower_expr_expected(inner_expr, Some(&p))?;
+                // Float32 无专门的字面量期望路径：仍需显式降到 f32 宽度，
+                // 否则载荷以 f64 存入而绑定按 f32 读取。
+                let v = self.insert_cast_if_needed(v, p.to_wasm());
+                return Ok(self.lower_option_some(v, p)?);
             }
         }
         if let (Expr::Array(elems), Some(Type::Array(elem))) = (expr, expected) {
@@ -8104,51 +8178,9 @@ impl<'a> LoweringContext<'a> {
 
             // Option::Some(v) → alloc [tag=1][value]
             Expr::Some(inner) => {
-                let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
                 let inner_chir = self.lower_expr(inner)?;
                 let inner_ty = inner_chir.ty.clone();
-                // w89b：`Option<函数类型>` 统一用「可空闭包指针」表示（None = 0，
-                // Some(f) = f 的闭包指针），与局部 `?(..)->T = f` 的存储一致。
-                // 此前 Some 一律装箱 [tag][payload]，使 `fq?()` 把 tag 当表槽调用
-                //（indirect call type mismatch）。函数值本身已是指针，无需再装箱。
-                if matches!(inner_ty, crate::ast::Type::Function { .. }) {
-                    return Ok(CHIRExpr::new(
-                        inner_chir.kind,
-                        crate::ast::Type::Option(Box::new(inner_ty)),
-                        ValType::I32,
-                    ));
-                }
-                // w105d：值语义载荷（struct / 带载荷 enum）按值拷贝，避免 Some
-                // 载荷与源变量别名（cjc 值语义；GC 阶段 19 alias.cj 默认路径修复）。
-                let inner_chir = self.copy_option_payload_value(inner_chir, &inner_ty)?;
-                let value_wasm = inner_chir.wasm_ty;
-                let value_size: i64 = if value_wasm == ValType::I64 || value_wasm == ValType::F64 { 8 } else { 4 };
-                let total_size = 4 + value_size;
-                let store_align: u32 = if value_size == 8 { 3 } else { 2 };
-                let tmp = self.alloc_local_typed("__opt_tmp".into(), ValType::I32);
-                let tmp_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
-                let alloc_call = CHIRExpr::new(
-                    CHIRExprKind::Call { func_idx: alloc_idx, args: vec![
-                        CHIRExpr::new(CHIRExprKind::Integer(total_size), crate::ast::Type::Int32, ValType::I32)
-                    ] },
-                    crate::ast::Type::Int32, ValType::I32,
-                );
-                let tag_one = CHIRExpr::new(CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32);
-                let stmts = vec![
-                    crate::chir::CHIRStmt::Let { local_idx: tmp, value: alloc_call },
-                    crate::chir::CHIRStmt::Expr(CHIRExpr::new(
-                        CHIRExprKind::Store { ptr: Box::new(tmp_get()), value: Box::new(tag_one), offset: 0, align: 2 },
-                        crate::ast::Type::Unit, ValType::I32,
-                    )),
-                    crate::chir::CHIRStmt::Expr(CHIRExpr::new(
-                        CHIRExprKind::Store { ptr: Box::new(tmp_get()), value: Box::new(inner_chir), offset: 4, align: store_align },
-                        crate::ast::Type::Unit, ValType::I32,
-                    )),
-                ];
-                return Ok(CHIRExpr::new(
-                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(tmp_get())) }),
-                    crate::ast::Type::Option(Box::new(inner_ty)), ValType::I32,
-                ));
+                return self.lower_option_some(inner_chir, inner_ty);
             }
 
             // Option::None → alloc [tag=0]
@@ -21720,12 +21752,36 @@ impl<'a> LoweringContext<'a> {
                             .unwrap_or(false),
                         _ => false,
                     };
+                // w108b：选择子静态类型为枚举（`match (e) { case x: E2 => }`）。
+                let subject_enum_name = match subject_ty {
+                    Some(crate::ast::Type::Struct(n, _)) if self.enum_disc_info(n).is_some() => {
+                        Some(n.clone())
+                    }
+                    _ => None,
+                };
+                let target_enum_name = match ty {
+                    crate::ast::Type::Struct(n, _) if self.enum_disc_info(n).is_some() => Some(n.clone()),
+                    _ => None,
+                };
+                let subject_is_enum = subject_enum_name.is_some();
                 let resolved = self.any_test_for_type(ty).and_then(|(test, w)| match test {
                     crate::chir::CHIRAnyTest::Class { accepted_ids, .. } if is_any_subject => {
                         Some((crate::chir::CHIRAnyTest::Class { accepted_ids, subject_is_box: true }, w))
                     }
                     crate::chir::CHIRAnyTest::Class { accepted_ids, .. } if subject_is_class_like => {
                         Some((crate::chir::CHIRAnyTest::Class { accepted_ids, subject_is_box: false }, w))
+                    }
+                    crate::chir::CHIRAnyTest::Enum { span, has_payload, .. } if is_any_subject => {
+                        Some((crate::chir::CHIRAnyTest::Enum { span, has_payload, subject_is_box: true }, w))
+                    }
+                    crate::chir::CHIRAnyTest::Enum { span, has_payload, .. }
+                        if subject_is_enum || subject_is_class_like =>
+                    {
+                        // 选择子静态类型为另一枚举时运行期判别必不命中（枚举间无子类型
+                        // 关系）；用 span=0 表达「永不匹配」，避免无载荷判别值误命中。
+                        let different_enum = subject_is_enum && subject_enum_name != target_enum_name;
+                        let span = if different_enum { 0 } else { span };
+                        Some((crate::chir::CHIRAnyTest::Enum { span, has_payload, subject_is_box: false }, w))
                     }
                     _ if is_any_subject => Some((test, w)),
                     _ => None,
@@ -21791,6 +21847,14 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Qualified(parts) => parts.last()?.clone(),
             _ => return None,
         };
+        // w108b：枚举目标类型（`e is E` / `case x: E`）。带载荷枚举在 Any 盒中
+        // 存放 `[判别值@0]` 盒指针，无载荷枚举存放内联判别值。
+        if let Some((span, has_payload)) = self.enum_disc_info(&cls) {
+            return Some((
+                CHIRAnyTest::Enum { span, has_payload, subject_is_box: true },
+                wasm_encoder::ValType::I32,
+            ));
+        }
         if !self.is_known_class_type(&cls) {
             return None;
         }
@@ -23197,6 +23261,47 @@ impl<'a> LoweringContext<'a> {
             || self.class_dispatch.supers.values().any(|v| v.iter().any(|s| s == name))
     }
 
+    /// w108b：枚举名 → (变体数, 是否带载荷)。非枚举返回 None。
+    fn enum_disc_info(&self, name: &str) -> Option<(i64, bool)> {
+        self.enum_defs
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| (e.variants.len() as i64, e.has_payload()))
+    }
+
+    /// w108b：枚举 `en` 是否直接或经接口继承链实现接口 `iface`。
+    fn enum_implements(&self, en: &str, iface: &str) -> bool {
+        self.class_dispatch.enum_impls.iter().any(|(e, i)| {
+            e == en && (i == iface || self.class_dispatch.is_subtype(i, iface))
+        })
+    }
+
+    /// w108b：对「枚举值」(`value`) 生成类型判别 CHIR（结果为 Bool）：
+    /// - `has_payload`：value 是指向 `[判别值@0]` 盒的指针；要求
+    ///   `value >= ENUM_DISC_LIMIT`（排除内联判别值/小整数）且 `head < span`。
+    /// - 无载荷：value 是内联判别值；`value < span`。
+    fn enum_value_test(&self, value: CHIRExpr, span: i64, has_payload: bool) -> CHIRExpr {
+        let bool_ty = crate::ast::Type::Bool;
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), crate::ast::Type::Int32, ValType::I32);
+        let bin = |op: crate::ast::BinOp, l: CHIRExpr, r: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary { op, left: Box::new(l), right: Box::new(r) },
+                bool_ty.clone(), ValType::I32,
+            )
+        };
+        if has_payload {
+            let head = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(value.clone()), offset: 0, align: 2 },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            let is_box = bin(crate::ast::BinOp::GtEq, value, int(ENUM_DISC_LIMIT));
+            let disc_ok = bin(crate::ast::BinOp::Lt, head, int(span));
+            bin(crate::ast::BinOp::LogicalAnd, is_box, disc_ok)
+        } else {
+            bin(crate::ast::BinOp::Lt, value, int(span))
+        }
+    }
+
     /// w71a：为虚派发选定的类名。接收者是带具体类型实参的泛型类（如 `Base<Int64>`）
     /// 时，程序里真正存在的是单态化类 `Base$Int64`；泛型模板 `Base` 的 type id
     /// 永不出现于任何实例，若以它作派发起点会把候选集错配到模板/模板子类，
@@ -23322,6 +23427,54 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Qualified(parts) => parts.last()?.clone(),
             _ => return None,
         };
+        // w108b：目标类型为枚举（`x is E` / `i is E` / `any is E`）。
+        // 枚举类型判别此前整体缺失（落入 Nop → 恒 false，cjc 为 true）。
+        if let Some((span, has_payload)) = self.enum_disc_info(&target_cls) {
+            let bool_ty = crate::ast::Type::Bool;
+            let const_bool = |v: i32| {
+                CHIRExpr::new(CHIRExprKind::Integer(v as i64), bool_ty.clone(), ValType::I32)
+            };
+            let static_name = match &subj.ty {
+                crate::ast::Type::Struct(n, _) => Some(n.clone()),
+                _ => None,
+            };
+            if let Some(sn) = &static_name {
+                if self.enum_disc_info(sn).is_some() {
+                    // 静态类型已是某个枚举：只有同一枚举可命中（其他枚举非子类型）。
+                    return Some(const_bool(if *sn == target_cls { 1 } else { 0 }));
+                }
+                if self.class_dispatch.type_ids.contains_key(sn)
+                    || self.class_dispatch.struct_type_ids.contains_key(sn)
+                {
+                    // 类/结构体实例不可能是枚举值。
+                    return Some(const_bool(0));
+                }
+                // 静态类型为接口：仅当该枚举实现此接口时运行期才可能命中。
+                if self.is_known_class_type(sn) && !self.enum_implements(&target_cls, sn) {
+                    return Some(const_bool(0));
+                }
+            }
+            let subj_i = self.insert_cast_if_needed(subj, ValType::I32);
+            let tmp = self.alloc_local_typed("__is_enum".into(), ValType::I32);
+            let recv = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
+            let cond = self.enum_value_test(recv(), span, has_payload);
+            let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: subj_i }];
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(cond)) }),
+                bool_ty, ValType::I32,
+            ));
+        }
+        // w108b：目标为接口，选择子静态类型是枚举 → 编译期判定实现关系
+        // （`e is I`；此前因枚举无 RTTI 头被当作「静态类型不等」恒 false）。
+        if let crate::ast::Type::Struct(sn, _) = &subj.ty {
+            if self.enum_disc_info(sn).is_some() {
+                let v = if self.enum_implements(sn, &target_cls) { 1 } else { 0 };
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Integer(v),
+                    crate::ast::Type::Bool, ValType::I32,
+                ));
+            }
+        }
         if !self.is_known_class_type(&target_cls) {
             return None;
         }
@@ -23398,6 +23551,20 @@ impl<'a> LoweringContext<'a> {
         };
         let cond = match test {
             CHIRAnyTest::Tag(t) => eq(tag(), int(t as i64)),
+            // w108b：Any 盒中的枚举值（盒 tag = ANY_TAG_OBJECT，载荷 @4 为枚举值）。
+            CHIRAnyTest::Enum { span, has_payload, .. } => {
+                let payload = load32(box_get(), 4);
+                let inner = self.enum_value_test(payload, span, has_payload);
+                let tag_ok = eq(tag(), int(crate::chir::ANY_TAG_OBJECT as i64));
+                CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(tag_ok),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(inner)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(zero())) }),
+                    },
+                    bool_ty.clone(), ValType::I32,
+                )
+            }
             CHIRAnyTest::Class { accepted_ids, .. } => {
                 if accepted_ids.is_empty() {
                     zero()
@@ -23546,14 +23713,108 @@ impl<'a> LoweringContext<'a> {
                 return Some(e);
             }
         }
+        // w108b：`x as E`（枚举目标）→ Option<E>。判别规则同 `is E`：
+        // Any 盒取载荷 @4；接口值按枚举表示（带载荷枚举为盒指针，无载荷为内联
+        // 判别值）；静态类型已是同一枚举 → 恒 Some。
+        if let Some((span, has_payload)) = self.enum_disc_info(&target_cls) {
+            let alloc_idx = self.func_indices.get("__alloc").copied()?;
+            let bool_ty = crate::ast::Type::Bool;
+            let subject_ty = inner_chir.ty.clone();
+            let subj = self.insert_cast_if_needed(inner_chir, ValType::I32);
+            let tmp = self.alloc_local_typed("__as_enum_recv".into(), ValType::I32);
+            let recv = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
+            let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), crate::ast::Type::Int32, ValType::I32);
+            let load32 = |ptr: CHIRExpr, off: u32| {
+                CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(ptr), offset: off, align: 2 },
+                    crate::ast::Type::Int32, ValType::I32,
+                )
+            };
+            let (cond, value) = if Self::is_any_type(&subject_ty) {
+                let payload = load32(recv(), 4);
+                let inner_test = self.enum_value_test(payload.clone(), span, has_payload);
+                let tag_ok = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(load32(recv(), 0)),
+                        right: Box::new(int(crate::chir::ANY_TAG_OBJECT as i64)),
+                    },
+                    bool_ty.clone(), ValType::I32,
+                );
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(tag_ok),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(inner_test)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(int(0))) }),
+                    },
+                    bool_ty.clone(), ValType::I32,
+                );
+                (cond, payload)
+            } else {
+                let static_name = match &subject_ty {
+                    crate::ast::Type::Struct(n, _) => Some(n.clone()),
+                    _ => None,
+                };
+                let static_enum = static_name.as_deref().and_then(|n| self.enum_disc_info(n).map(|_| n.to_string()));
+                let static_non_enum_obj = static_name.as_deref().map_or(false, |n| {
+                    self.class_dispatch.type_ids.contains_key(n)
+                        || self.class_dispatch.struct_type_ids.contains_key(n)
+                });
+                if let Some(sn) = &static_enum {
+                    if *sn == target_cls {
+                        (int(1), recv())
+                    } else {
+                        (int(0), int(0))
+                    }
+                } else if static_non_enum_obj
+                    || static_name.as_deref().map_or(false, |n| {
+                        self.is_known_class_type(n) && !self.enum_implements(&target_cls, n)
+                    })
+                {
+                    (int(0), int(0))
+                } else {
+                    let cond = self.enum_value_test(recv(), span, has_payload);
+                    (cond, recv())
+                }
+            };
+            let opt_tmp = self.alloc_local_typed("__as_enum_opt".into(), ValType::I32);
+            let opt = || CHIRExpr::new(CHIRExprKind::Local(opt_tmp), crate::ast::Type::Int32, ValType::I32);
+            let alloc = CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: alloc_idx,
+                    args: vec![int(8)],
+                },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            let store_tag = CHIRExpr::new(
+                CHIRExprKind::Store { ptr: Box::new(opt()), value: Box::new(cond), offset: 0, align: 2 },
+                crate::ast::Type::Unit, ValType::I32,
+            );
+            let store_val = CHIRExpr::new(
+                CHIRExprKind::Store { ptr: Box::new(opt()), value: Box::new(value), offset: 4, align: 2 },
+                crate::ast::Type::Unit, ValType::I32,
+            );
+            let stmts = vec![
+                crate::chir::CHIRStmt::Let { local_idx: tmp, value: subj },
+                crate::chir::CHIRStmt::Let { local_idx: opt_tmp, value: alloc },
+                crate::chir::CHIRStmt::Expr(store_tag),
+                crate::chir::CHIRStmt::Expr(store_val),
+            ];
+            let opt_ty = crate::ast::Type::Option(Box::new(target.clone()));
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(opt())) }),
+                opt_ty, ValType::I32,
+            ));
+        }
         if !self.is_known_class_type(&target_cls) {
             return None;
         }
+        let subject_is_any = Self::is_any_type(&inner_chir.ty);
         let static_name = match &inner_chir.ty {
             crate::ast::Type::Struct(n, _) => n.clone(),
             _ => return None,
         };
-        let has_hdr = self.class_has_rtti(&static_name);
+        let has_hdr = !subject_is_any && self.class_has_rtti(&static_name);
         let alloc_idx = self.func_indices.get("__alloc").copied()?;
         let subj = self.insert_cast_if_needed(inner_chir, ValType::I32);
         let tmp = self.alloc_local_typed("__as_recv".into(), ValType::I32);
@@ -23562,12 +23823,74 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Load { ptr: Box::new(recv()), offset: 0, align: 2 },
             crate::ast::Type::Int32, ValType::I32,
         );
-        let cond = if has_hdr {
-            self.build_is_subtype_chain(&tag, &target_cls)
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), crate::ast::Type::Int32, ValType::I32);
+        let (cond, value) = if subject_is_any {
+            // w108b：Any 盒 → 类/接口 `as`。此前直接把静态名 "Any" 与目标类名比较
+            // 恒 false，`any as C` 永远 None。现按盒 tag==ANY_TAG_OBJECT 且对象
+            // RTTI ∈ 目标祖先链判别，Option 载荷取盒载荷 @4（对象指针）。
+            let (test, _) = self.any_test_for_type(target)?;
+            let accepted_ids = match test {
+                crate::chir::CHIRAnyTest::Class { accepted_ids, .. } => accepted_ids,
+                _ => return None,
+            };
+            let obj = || CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(recv()), offset: 4, align: 2 },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            let rtti = || CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(obj()), offset: 0, align: 2 },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            let ids = if accepted_ids.is_empty() {
+                int(0)
+            } else {
+                let mut acc: Option<CHIRExpr> = None;
+                for id in &accepted_ids {
+                    let c = CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Eq,
+                            left: Box::new(rtti()),
+                            right: Box::new(int(*id as i64)),
+                        },
+                        crate::ast::Type::Bool, ValType::I32,
+                    );
+                    acc = Some(match acc {
+                        None => c,
+                        Some(prev) => CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::LogicalOr,
+                                left: Box::new(prev),
+                                right: Box::new(c),
+                            },
+                            crate::ast::Type::Bool, ValType::I32,
+                        ),
+                    });
+                }
+                acc.unwrap()
+            };
+            let tag_ok = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(tag()),
+                    right: Box::new(int(crate::chir::ANY_TAG_OBJECT as i64)),
+                },
+                crate::ast::Type::Bool, ValType::I32,
+            );
+            let cond = CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(tag_ok),
+                    then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(ids)) },
+                    else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(int(0))) }),
+                },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            (cond, obj())
+        } else if has_hdr {
+            (self.build_is_subtype_chain(&tag, &target_cls), recv())
         } else {
             // 无 RTTI 头：运行期类型恒等于 static_name，直接编译期判定
             let v = if static_name == target_cls { 1 } else { 0 };
-            CHIRExpr::new(CHIRExprKind::Integer(v), crate::ast::Type::Int32, ValType::I32)
+            (int(v), recv())
         };
         let opt_tmp = self.alloc_local_typed("__as_opt".into(), ValType::I32);
         let opt = || CHIRExpr::new(CHIRExprKind::Local(opt_tmp), crate::ast::Type::Int32, ValType::I32);
@@ -23583,7 +23906,7 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Unit, ValType::I32,
         );
         let store_val = CHIRExpr::new(
-            CHIRExprKind::Store { ptr: Box::new(opt()), value: Box::new(recv()), offset: 4, align: 2 },
+            CHIRExprKind::Store { ptr: Box::new(opt()), value: Box::new(value), offset: 4, align: 2 },
             crate::ast::Type::Unit, ValType::I32,
         );
         let stmts = vec![
@@ -26960,6 +27283,37 @@ mod tests {
         };
         let chir2 = ctx.lower_expr(&expr2).unwrap();
         assert!(matches!(chir2.kind, CHIRExprKind::Integer(0)));
+    }
+
+    #[test]
+    fn test_w108b_enum_is_type_lowering() {
+        use crate::ast::{EnumDef, EnumVariant, Visibility};
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        ctx.enum_defs.push(EnumDef {
+            visibility: Visibility::Internal,
+            name: "E".to_string(),
+            type_params: vec![],
+            constraints: vec![],
+            variants: vec![
+                EnumVariant { name: "A".to_string(), payload: Some(Type::Int64) },
+                EnumVariant { name: "B".to_string(), payload: None },
+            ],
+            props: vec![],
+            derives_equatable: false,
+        });
+        // w108b：目标为枚举时 `is` 不再落入 Nop（恒 false），而生成运行期判别
+        // 块（Int64 静态类型 → 内联判别值路径），结果类型为 Bool/I32。
+        let expr = Expr::IsType {
+            expr: Box::new(Expr::Integer(0)),
+            target_ty: Type::Struct("E".to_string(), vec![]),
+        };
+        let chir = ctx.lower_expr(&expr).unwrap();
+        assert!(matches!(chir.kind, CHIRExprKind::Block(..)));
+        assert_eq!(chir.wasm_ty, ValType::I32);
+        assert!(matches!(chir.ty, Type::Bool));
     }
 
     #[test]

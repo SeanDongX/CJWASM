@@ -273,15 +273,46 @@ fn is_f16_ctx(ty: &Option<crate::ast::Type>) -> bool {
     matches!(ty, Some(crate::ast::Type::Float16))
 }
 
+/// w108b：按声明类型下放折叠上下文。`let a: Array<Float16> = [0.1 + 0.2, ...]`
+/// 与 `let o: Option<Float16> = Some(0.1 + 0.2)` 的**元素/载荷**同样处于 Float16
+/// 期望上下文：若按 f64 折叠，后续只能整体舍入一次（0.1+0.2 → 0.300049），
+/// 与 cjc 的逐算子 half 舍入（→ 0.299805）不一致。此函数把 Array/Option 的
+/// 元素类型递归下放；其余形态回退到普通折叠。
+fn fold_expr_with_ty(expr: Expr, ty: &crate::ast::Type) -> Expr {
+    use crate::ast::Type as T;
+    match (expr, ty) {
+        (e @ Expr::Binary { .. }, T::Float16) => fold_expr_ctx(e, true),
+        (Expr::Array(elems), T::Array(elem)) => Expr::Array(
+            elems.into_iter().map(|e| fold_expr_with_ty(e, elem)).collect(),
+        ),
+        (Expr::Array(elems), T::Struct(n, args)) if n == "Array" && args.len() == 1 => {
+            Expr::Array(
+                elems.into_iter().map(|e| fold_expr_with_ty(e, &args[0])).collect(),
+            )
+        }
+        (Expr::Some(inner), T::Option(p)) => {
+            Expr::Some(Box::new(fold_expr_with_ty(*inner, p)))
+        }
+        (Expr::Some(inner), T::Struct(n, args)) if n == "Option" && args.len() == 1 => {
+            Expr::Some(Box::new(fold_expr_with_ty(*inner, &args[0])))
+        }
+        (e, _) => fold_expr(e),
+    }
+}
+
 fn fold_stmt(stmt: &mut Stmt, ret_f16: bool) {
     match stmt {
         Stmt::Let { ty, value, .. } => {
-            let f16 = is_f16_ctx(ty);
-            *value = fold_expr_ctx(value.clone(), f16)
+            *value = match ty {
+                Some(t) => fold_expr_with_ty(value.clone(), t),
+                None => fold_expr(value.clone()),
+            }
         }
         Stmt::Var { ty, value, .. } => {
-            let f16 = is_f16_ctx(ty);
-            *value = fold_expr_ctx(value.clone(), f16)
+            *value = match ty {
+                Some(t) => fold_expr_with_ty(value.clone(), t),
+                None => fold_expr(value.clone()),
+            }
         }
         Stmt::Assign { value, .. } => *value = fold_expr(value.clone()),
         Stmt::Expr(e) => *e = fold_expr(e.clone()),
@@ -954,5 +985,49 @@ mod tests {
             matches!(**right, Expr::Binary { op: BinOp::Mul, .. }),
             "Float16 上下文嵌套乘加不得部分折叠"
         );
+    }
+
+    #[test]
+    fn fold_array_f16_elements_preserved() {
+        // w108b：Array<Float16> 字面量元素同样处于 half 期望上下文，不得按 f64
+        // 折叠（否则 `[0.1 + 0.2]` 得 0.300049，cjc 为逐算子 half → 0.299805）。
+        let e = Expr::Array(vec![Expr::Binary {
+            op: BinOp::Add,
+            left: Box::new(Expr::Float(0.1)),
+            right: Box::new(Expr::Float(0.2)),
+        }]);
+        let folded = fold_expr_with_ty(e, &crate::ast::Type::Array(Box::new(crate::ast::Type::Float16)));
+        let Expr::Array(v) = folded else { panic!("Expected Array") };
+        assert!(matches!(v[0], Expr::Binary { op: BinOp::Add, .. }), "Array<Float16> 元素不得按 f64 折叠");
+        // 对照：Array<Float64> 元素仍正常折叠。
+        let e2 = Expr::Array(vec![Expr::Binary {
+            op: BinOp::Add,
+            left: Box::new(Expr::Float(0.1)),
+            right: Box::new(Expr::Float(0.2)),
+        }]);
+        let folded2 = fold_expr_with_ty(e2, &crate::ast::Type::Array(Box::new(crate::ast::Type::Float64)));
+        let Expr::Array(v2) = folded2 else { panic!("Expected Array") };
+        assert!(matches!(v2[0], Expr::Float(_)), "Array<Float64> 元素应折叠");
+    }
+
+    #[test]
+    fn fold_option_f16_payload_preserved() {
+        // w108b：Option<Float16> 的 Some 载荷处于 half 期望上下文。
+        let e = Expr::Some(Box::new(Expr::Binary {
+            op: BinOp::Add,
+            left: Box::new(Expr::Float(0.1)),
+            right: Box::new(Expr::Float(0.2)),
+        }));
+        let folded = fold_expr_with_ty(e, &crate::ast::Type::Option(Box::new(crate::ast::Type::Float16)));
+        let Expr::Some(inner) = folded else { panic!("Expected Some") };
+        assert!(matches!(*inner, Expr::Binary { op: BinOp::Add, .. }), "Option<Float16> 载荷不得按 f64 折叠");
+        let e2 = Expr::Some(Box::new(Expr::Binary {
+            op: BinOp::Add,
+            left: Box::new(Expr::Float(0.1)),
+            right: Box::new(Expr::Float(0.2)),
+        }));
+        let folded2 = fold_expr_with_ty(e2, &crate::ast::Type::Option(Box::new(crate::ast::Type::Float64)));
+        let Expr::Some(inner2) = folded2 else { panic!("Expected Some") };
+        assert!(matches!(*inner2, Expr::Float(_)), "Option<Float64> 载荷应折叠");
     }
 }

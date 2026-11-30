@@ -510,35 +510,39 @@ impl CHIRCodeGen {
         for (id, cd) in program.classes.iter().enumerate() {
             self.class_type_ids.insert(cd.name.clone(), crate::chir::lower_expr::class_type_id(id));
         }
-        // 类字段偏移（父类字段在前）
-        let class_extends: HashMap<String, Option<String>> = program.classes.iter()
-            .map(|c| (c.name.clone(), c.extends.clone())).collect();
-        let class_fields_raw: HashMap<String, Vec<crate::ast::FieldDef>> = program.classes.iter()
-            .map(|c| (c.name.clone(), c.fields.clone())).collect();
-        for cd in &program.classes {
-            let has_vtable = *self.class_has_vtable.get(&cd.name).unwrap_or(&false);
-            let header = if has_vtable { 4u32 } else { 0 };
-            // 收集继承链上所有父类字段
-            let mut parent_fields: Vec<crate::ast::FieldDef> = Vec::new();
-            let mut parent = cd.extends.clone();
-            while let Some(ref pname) = parent {
-                if let Some(pf) = class_fields_raw.get(pname) {
-                    for f in pf.iter().rev() { parent_fields.push(f.clone()); }
+        // 类字段偏移（父类字段在前，含祖先的成员变量参数合成字段）
+        let class_defs: HashMap<&str, &crate::ast::ClassDef> = program.classes.iter()
+            .map(|c| (c.name.as_str(), c)).collect();
+        // w108b：递归构建扁平布局（父类布局 + 自身字段 + 自身成员变量参数），与
+        // lowering 端 `build_class_fields` 同口径。此前仅把 `cd.fields` 当作父类字段
+        // 收集：父类以类名主构造函数 `Base(let b: Int64) {}` 声明的成员参数字段
+        // （parser 为兼容 sema 6.1.2.1(16) 未写入 `cd.fields`）不进入子类布局，导致
+        // `class Mid <: Base { Mid(v) { super(v) } }` 这类无自身字段的子类只按 4 字节
+        // 分配，而继承字段按 lowering 偏移写入/读出 → 越界写，Int64 值高位读出
+        // 堆垃圾（低 32 位正确）。
+        fn build_class_layout(
+            name: &str,
+            defs: &HashMap<&str, &crate::ast::ClassDef>,
+            cache: &mut HashMap<String, (HashMap<String, (u32, Type)>, u32)>,
+            header: u32,
+        ) -> Option<(HashMap<String, (u32, Type)>, u32)> {
+            if let Some(v) = cache.get(name) { return Some(v.clone()); }
+            let cd = *defs.get(name)?;
+            let (mut fields, mut offset) = match cd.extends.as_deref() {
+                Some(p) => build_class_layout(p, defs, cache, header).unwrap_or_default(),
+                None => (HashMap::new(), header),
+            };
+            if offset < header { offset = header; }
+            // 自身字段（同名继承字段保留父类偏移）。
+            for f in &cd.fields {
+                if !fields.contains_key(&f.name) {
+                    fields.insert(f.name.clone(), (offset, f.ty.clone()));
+                    offset += f.ty.size();
                 }
-                parent = class_extends.get(pname).and_then(|p| p.clone());
-            }
-            parent_fields.reverse();
-            let mut fields = HashMap::new();
-            let mut offset = header;
-            for f in parent_fields.iter().chain(cd.fields.iter()) {
-                fields.entry(f.name.clone()).or_insert((offset, f.ty.clone()));
-                offset += f.ty.size();
             }
             // w101a：类名形式主构造函数的成员变量参数（`C(let a: Int64) {}`）隐式
             // 定义实例字段，parser 为与 sema 6.1.2.1(16) 兼容未写入 `cd.fields`，改由
-            // lowering 端按 member_param_flags 合成偏移。此处对象大小/偏移表此前只统计
-            // `cd.fields`，导致这类字段未计入分配大小（写入越界，堆活动后被覆盖，表现为
-            // Int64 字段读出乱码）。按 lowering 端同一口径把成员参数补入布局。
+            // lowering 端按 member_param_flags 合成偏移；此处按同一口径补入。
             for init in cd.init.iter().chain(cd.inits.iter()) {
                 for (p, flag) in init.params.iter().zip(init.member_param_flags.iter()) {
                     if *flag && !fields.contains_key(&p.name) {
@@ -547,7 +551,16 @@ impl CHIRCodeGen {
                     }
                 }
             }
-            self.class_object_sizes.insert(cd.name.clone(), offset);
+            cache.insert(name.to_string(), (fields.clone(), offset));
+            Some((fields, offset))
+        }
+        let mut layout_cache: HashMap<String, (HashMap<String, (u32, Type)>, u32)> = HashMap::new();
+        for cd in &program.classes {
+            let has_vtable = *self.class_has_vtable.get(&cd.name).unwrap_or(&false);
+            let header = if has_vtable { 4u32 } else { 0 };
+            let (fields, size) = build_class_layout(&cd.name, &class_defs, &mut layout_cache, header)
+                .unwrap_or_else(|| (HashMap::new(), header));
+            self.class_object_sizes.insert(cd.name.clone(), size);
             self.class_field_offsets.insert(cd.name.clone(), fields);
         }
     }
@@ -12936,6 +12949,7 @@ impl CHIRCodeGen {
                     let subject_is_box = match test {
                         crate::chir::CHIRAnyTest::Tag(_) => true,
                         crate::chir::CHIRAnyTest::Class { subject_is_box, .. } => *subject_is_box,
+                        crate::chir::CHIRAnyTest::Enum { subject_is_box, .. } => *subject_is_box,
                     };
                     if let Some(local_idx) = binding {
                         func.instruction(&Instruction::I32Const(MATCH_SAVE));
@@ -13023,6 +13037,45 @@ impl CHIRCodeGen {
                                     func.instruction(&Instruction::I32Const(0));
                                     func.instruction(&Instruction::End);
                                 }
+                            }
+                        }
+                        // w108b：枚举类型模式判别（`case x: E`）。
+                        crate::chir::CHIRAnyTest::Enum { span, has_payload, subject_is_box } => {
+                            // base = 枚举值：Any 盒取载荷 @4；直接选择子取 MATCH_SAVE。
+                            let emit_base = |f: &mut wasm_encoder::Function| {
+                                f.instruction(&Instruction::I32Const(MATCH_SAVE));
+                                f.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                if *subject_is_box {
+                                    f.instruction(&Instruction::I32Const(4));
+                                    f.instruction(&Instruction::I32Add);
+                                    f.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                }
+                            };
+                            if *has_payload {
+                                // 指针形态：base >= ENUM_DISC_LIMIT（排除内联判别值）
+                                // 且 head@0 < span。
+                                emit_base(func);
+                                func.instruction(&Instruction::I32Const(
+                                    crate::chir::lower_expr::ENUM_DISC_LIMIT as i32,
+                                ));
+                                func.instruction(&Instruction::I32GeS);
+                                emit_base(func);
+                                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                func.instruction(&Instruction::I32Const(*span as i32));
+                                func.instruction(&Instruction::I32LtS);
+                                func.instruction(&Instruction::I32And);
+                            } else {
+                                // 内联判别值形态：value < span。
+                                emit_base(func);
+                                func.instruction(&Instruction::I32Const(*span as i32));
+                                func.instruction(&Instruction::I32LtS);
+                            }
+                            if let Some(guard_expr) = &arm.guard {
+                                func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                                self.emit_guard_cond(guard_expr, func);
+                                func.instruction(&Instruction::Else);
+                                func.instruction(&Instruction::I32Const(0));
+                                func.instruction(&Instruction::End);
                             }
                         }
                     }
