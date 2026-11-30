@@ -1474,7 +1474,8 @@ impl CHIRCodeGen {
                 || !self.gc_types.arraylists.is_empty()
                 || !self.gc_types.hashmaps.is_empty()
                 || !self.gc_types.hashsets.is_empty()
-                || self.gc_types.iface_array_type_index.is_some())
+                || self.gc_types.iface_array_type_index.is_some()
+                || self.gc_types.str_i64_tuple_type_index.is_some())
         {
             let mut layouts: Vec<&crate::chir::GcStructLayout> =
                 self.gc_types.structs.values().collect();
@@ -1754,6 +1755,36 @@ impl CHIRCodeGen {
             for l in self.gc_types.hashset_layouts_sorted() {
                 emit_struct(&mut subtypes, self.gc_types.hashmap_entry_fields(&l.elem_ty, None));
                 emit_struct(&mut subtypes, self.gc_types.hashmap_fields());
+            }
+            // 阶段 14b：GC 元组原型 `$GTuple$Str$I64`（rec group 末项，与
+            // GcTypeMap::reindex_arraylists 的追加顺序一致）。
+            if self.gc_types.str_i64_tuple_type_index.is_some() {
+                let str_rt = ValType::Ref(wasm_encoder::RefType {
+                    nullable: true,
+                    heap_type: wasm_encoder::HeapType::Concrete(
+                        self.gc_types.string_type_index.unwrap_or(u32::MAX),
+                    ),
+                });
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Struct(StructType {
+                            fields: [
+                                FieldType {
+                                    element_type: StorageType::Val(str_rt),
+                                    mutable: true,
+                                },
+                                FieldType {
+                                    element_type: StorageType::Val(ValType::I64),
+                                    mutable: true,
+                                },
+                            ]
+                            .into(),
+                        }),
+                        shared: false,
+                    },
+                });
             }
             if !subtypes.is_empty() {
                 let n = subtypes.len() as u32;
@@ -15317,6 +15348,16 @@ impl CHIRCodeGen {
             }
 
             CHIRExprKind::TupleNew { elements } => {
+                // 阶段 14b：GC 元组原型单形态 `(String, Int64)` → struct.new。
+                if let Some(ti) = self.gc_types.str_i64_tuple_type_index_of(&expr.ty) {
+                    for elem in elements.iter() {
+                        self.emit_expr(elem, func);
+                        if !self.expr_produces_wasm_value_ctx(elem) {
+                            emit_zero(elem.wasm_ty, func);
+                        }
+                    }
+                    func.instruction(&Instruction::StructNew(ti));
+                } else {
                 let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
                 let elem_count = elements.len();
                 let total_size = (elem_count * 8) as i32;
@@ -15353,9 +15394,21 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::I32Const(tuple_save));
                 func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
                 self.expr_scratch_exit();
+                }
             }
 
             CHIRExprKind::TupleGet { tuple, index } => {
+                // 阶段 14b：GC 元组原型单形态 → struct.get。
+                if let Some(ti) = self.gc_types.str_i64_tuple_type_index_of(&tuple.ty) {
+                    self.emit_expr(tuple, func);
+                    if !self.expr_produces_wasm_value_ctx(tuple) {
+                        emit_zero(ValType::I32, func);
+                    }
+                    func.instruction(&Instruction::StructGet {
+                        struct_type_index: ti,
+                        field_index: *index as u32,
+                    });
+                } else {
                 self.emit_expr(tuple, func);
                 if !self.expr_produces_wasm_value_ctx(tuple) {
                     emit_zero(ValType::I32, func);
@@ -15365,6 +15418,7 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::I32Const((*index * 8) as i32));
                 func.instruction(&Instruction::I32Add);
                 emit_load(expr.wasm_ty, func);
+                }
             }
 
             CHIRExprKind::Print { arg, newline, fd } => {

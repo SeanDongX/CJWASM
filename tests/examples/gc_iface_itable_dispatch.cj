@@ -7,12 +7,16 @@
 // 正确性护栏。
 //
 // 覆盖接收者形态：直接变量、函数参数、字段、数组元素、容器（ArrayList）迭代、
-// 方法链式基址、带参方法。固定期望总分见末尾。
+// 方法链式基址、带参方法。阶段 14a 追加引用返回（label）与引用参数 + 引用返回
+// （tagged(prefix)）两类槽，验证 O(1) 派发在 ref 表示下的签名归一化。
+// 固定期望总分见末尾。
 interface Shape {
     func area(): Int64
     func perimeter(): Int64
     func kind(): Int64
     func scale(k: Int64): Int64
+    func label(): String
+    func tagged(prefix: String): String
 }
 
 class Sq <: Shape {
@@ -22,6 +26,8 @@ class Sq <: Shape {
     public func perimeter(): Int64 { return a * 4 }
     public func kind(): Int64 { return 1 }
     public func scale(k: Int64): Int64 { return a * a * k }
+    public func label(): String { return "Sq" }
+    public func tagged(prefix: String): String { return "${prefix}sq" }
 }
 
 class Rect <: Shape {
@@ -32,6 +38,8 @@ class Rect <: Shape {
     public func perimeter(): Int64 { return (w + h) * 2 }
     public func kind(): Int64 { return 2 }
     public func scale(k: Int64): Int64 { return w * h * k }
+    public func label(): String { return "Rect" }
+    public func tagged(prefix: String): String { return "${prefix}rect" }
 }
 
 class Circle <: Shape {
@@ -41,6 +49,8 @@ class Circle <: Shape {
     public func perimeter(): Int64 { return r * 6 }
     public func kind(): Int64 { return 3 }
     public func scale(k: Int64): Int64 { return r * r * 3 * k }
+    public func label(): String { return "Circle" }
+    public func tagged(prefix: String): String { return "${prefix}circle" }
 }
 
 class Tri <: Shape {
@@ -51,6 +61,8 @@ class Tri <: Shape {
     public func perimeter(): Int64 { return b + h }
     public func kind(): Int64 { return 4 }
     public func scale(k: Int64): Int64 { return b * h * k }
+    public func label(): String { return "Tri" }
+    public func tagged(prefix: String): String { return "${prefix}tri" }
 }
 
 class Holder {
@@ -61,6 +73,18 @@ class Holder {
 
 func score(s: Shape): Int64 {
     return s.area() + s.perimeter() + s.kind() + s.scale(2)
+}
+
+// 阶段 14a：引用返回槽（label）经接口接收者派发。
+func labelIs(s: Shape, want: String): Int64 {
+    if (s.label() == want) { return 1 }
+    return 0
+}
+
+// 阶段 14a：引用参数 + 引用返回槽（tagged(prefix)）。
+func tagIs(s: Shape, p: String, want: String): Int64 {
+    if (s.tagged(p) == want) { return 1 }
+    return 0
 }
 
 main() {
@@ -85,6 +109,17 @@ main() {
     for (y in list) { u = u + score(y) }                 // 86
     // 直接方法接收者 + 带参方法
     let g = a.area() + b.perimeter() + c.kind() + d.scale(2)  // 9 + 14 + 3 + 24 = 50
-    println(p + f + t + u + g)                           // 184 + 92 + 184 + 86 + 50 = 596
+    // 阶段 14a：引用返回 / 引用参数 + 引用返回（直接变量、字段、数组元素接收者）
+    let rl = a.label() == "Sq" && b.label() == "Rect"
+        && c.label() == "Circle" && d.label() == "Tri"
+    let rg = a.tagged("x") == "xsq" && b.tagged("x") == "xrect"
+        && c.tagged("x") == "xcircle" && d.tagged("x") == "xtri"
+    // 参数接收者形态（helper 内接口派发）
+    let r = labelIs(a, "Sq") + labelIs(b, "Rect") + labelIs(c, "Circle") + labelIs(d, "Tri")
+        + labelIs(h1.s, "Sq") + labelIs(arr[2], "Circle")                     // 6
+    let q = tagIs(a, "p", "psq") + tagIs(b, "p", "prect") + tagIs(c, "p", "pcircle")
+        + tagIs(d, "p", "ptri") + tagIs(h2.s, "p", "ptri") + tagIs(arr[1], "p", "prect") // 6
+    let checks = if (rl && rg) { 12 } else { 0 }
+    println(p + f + t + u + g + r + q + checks)  // 184+92+184+86+50+6+6+12 = 620
 }
-// 预期输出: 596
+// 预期输出: 620

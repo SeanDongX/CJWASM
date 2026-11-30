@@ -7241,7 +7241,7 @@ impl<'a> LoweringContext<'a> {
                     let elem_ty = elem_types.get(idx).cloned().unwrap_or(crate::ast::Type::Int64);
                     let elem_wasm = match &elem_ty {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                        t => t.to_wasm(),
+                        t => self.gc_wasm_ty(t),
                     };
                     return Ok(CHIRExpr::new(
                         CHIRExprKind::TupleGet {
@@ -7390,7 +7390,9 @@ impl<'a> LoweringContext<'a> {
                 let tuple_chir = self.lower_expr(object)?;
 
                 // Determine element type from the tuple's AST type
-                let elem_ty = if let Expr::Var(name) = object.as_ref() {
+                let elem_ty = if let crate::ast::Type::Tuple(types) = &tuple_chir.ty {
+                    types.get(*index as usize).cloned().unwrap_or(crate::ast::Type::Int64)
+                } else if let Expr::Var(name) = object.as_ref() {
                     self.local_ast_types.get(name)
                         .and_then(|t| if let crate::ast::Type::Tuple(types) = t {
                             types.get(*index as usize).cloned()
@@ -7403,7 +7405,7 @@ impl<'a> LoweringContext<'a> {
                 };
                 let elem_wasm = match &elem_ty {
                     crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                    t => t.to_wasm(),
+                    t => self.gc_wasm_ty(t),
                 };
 
                 return Ok(CHIRExpr::new(
@@ -21810,14 +21812,23 @@ impl<'a> LoweringContext<'a> {
             }
             Type::Struct(n, _) if n == "Range" => self.lower_range_eq(a, b),
             Type::String => {
-                let idx = self.func_indices.get("__checked_str_eq").copied()?;
+                // 阶段 14b：GC String 用 __gc_str_eq（ref 参数）；线性路径保持
+                // __checked_str_eq + i32 强转。
+                let gcstr = self.gc_types.gc_string();
+                let helper = if gcstr { "__gc_str_eq" } else { "__checked_str_eq" };
+                let idx = self.func_indices.get(helper).copied()?;
+                let (l, r) = if gcstr {
+                    (a, b)
+                } else {
+                    (
+                        self.insert_cast_if_needed(a, ValType::I32),
+                        self.insert_cast_if_needed(b, ValType::I32),
+                    )
+                };
                 Some(CHIRExpr::new(
                     CHIRExprKind::Call {
                         func_idx: idx,
-                        args: vec![
-                            self.insert_cast_if_needed(a, ValType::I32),
-                            self.insert_cast_if_needed(b, ValType::I32),
-                        ],
+                        args: vec![l, r],
                     },
                     Type::Bool, ValType::I32,
                 ))
@@ -22054,16 +22065,41 @@ impl<'a> LoweringContext<'a> {
         types: &[crate::ast::Type],
     ) -> Option<CHIRExpr> {
         use crate::ast::Type;
-        let a_l = self.alloc_local_typed("__teq_a".into(), ValType::I32);
-        let b_l = self.alloc_local_typed("__teq_b".into(), ValType::I32);
-        let get = |l: u32, i: usize, et: &Type| {
-            let wasm = match et {
+        // 阶段 14b：GC 元组原型单形态 → 局部槽为 ref，分量 TupleGet 走 struct.get。
+        let tuple_ty = Type::Tuple(types.to_vec());
+        let gc_tuple = self
+            .gc_types
+            .str_i64_tuple_type_index_of(&tuple_ty)
+            .is_some();
+        let slot_wasm = if gc_tuple {
+            self.gc_wasm_ty(&tuple_ty)
+        } else {
+            ValType::I32
+        };
+        let a_l = self.alloc_local_typed("__teq_a".into(), slot_wasm.clone());
+        let b_l = self.alloc_local_typed("__teq_b".into(), slot_wasm.clone());
+        let elem_wasms: Vec<ValType> = types
+            .iter()
+            .map(|et| match et {
                 Type::Unit | Type::Nothing => ValType::I32,
-                t => t.to_wasm(),
-            };
+                t => {
+                    if gc_tuple {
+                        self.gc_wasm_ty(t)
+                    } else {
+                        t.to_wasm()
+                    }
+                }
+            })
+            .collect();
+        let get = |l: u32, i: usize, et: &Type| {
+            let wasm = elem_wasms.get(i).copied().unwrap_or(ValType::I32);
             CHIRExpr::new(
                 CHIRExprKind::TupleGet {
-                    tuple: Box::new(CHIRExpr::new(CHIRExprKind::Local(l), Type::Int32, ValType::I32)),
+                    tuple: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Local(l),
+                        if gc_tuple { tuple_ty.clone() } else { Type::Int32 },
+                        slot_wasm.clone(),
+                    )),
                     index: i,
                 },
                 et.clone(), wasm,
@@ -22084,11 +22120,11 @@ impl<'a> LoweringContext<'a> {
         let stmts = vec![
             crate::chir::CHIRStmt::Let {
                 local_idx: a_l,
-                value: self.insert_cast_if_needed(a, ValType::I32),
+                value: self.insert_cast_if_needed(a, slot_wasm.clone()),
             },
             crate::chir::CHIRStmt::Let {
                 local_idx: b_l,
-                value: self.insert_cast_if_needed(b, ValType::I32),
+                value: self.insert_cast_if_needed(b, slot_wasm.clone()),
             },
         ];
         Some(CHIRExpr::new(

@@ -1529,6 +1529,43 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Tuple(ts) => ts.clone(),
             _ => Vec::new(),
         };
+        // 阶段 14b：GC 元组原型单形态 `(String, Int64)` → 引用语义解构
+        // （src 为 GC struct ref，逐分量 TupleGet → struct.get）。
+        if self.gc_types.str_i64_tuple_type_index_of(tuple_ty).is_some() {
+            let tuple_wasm = self.gc_wasm_ty(tuple_ty);
+            let recv = self.alloc_local_typed("__tuple_destruct_ref".into(), tuple_wasm.clone());
+            let recv_get = || {
+                crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Local(recv),
+                    tuple_ty.clone(),
+                    tuple_wasm.clone(),
+                )
+            };
+            let mut stmts = vec![CHIRStmt::Let { local_idx: recv, value: src }];
+            for (i, p) in pats.iter().enumerate() {
+                let elem_ty = elem_types.get(i).cloned().unwrap_or(crate::ast::Type::Int64);
+                let elem_wasm = match &elem_ty {
+                    crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                    t => self.gc_wasm_ty(t),
+                };
+                if let crate::ast::Pattern::Binding(name) = p {
+                    self.local_ast_types.insert(name.clone(), elem_ty.clone());
+                    let local_idx = self.alloc_local_typed(name.clone(), elem_wasm);
+                    stmts.push(CHIRStmt::Let {
+                        local_idx,
+                        value: crate::chir::CHIRExpr::new(
+                            crate::chir::CHIRExprKind::TupleGet {
+                                tuple: Box::new(recv_get()),
+                                index: i,
+                            },
+                            elem_ty,
+                            elem_wasm,
+                        ),
+                    });
+                }
+            }
+            return Ok(stmts);
+        }
         let ptr_local = self.alloc_local_typed("__tuple_destruct_ptr".into(), wasm_encoder::ValType::I32);
         let src = self.insert_cast_if_needed(src, wasm_encoder::ValType::I32);
         let mut stmts = vec![CHIRStmt::Let { local_idx: ptr_local, value: src }];
@@ -3252,17 +3289,70 @@ impl<'a> LoweringContext<'a> {
         patch_continue_in_block(&mut body_block, &make_increment);
         // 绑定：k = key_at(map, idx); v = val_at(map, idx)
         let mut bind_stmts: Vec<CHIRStmt> = Vec::new();
-        for (local, ty, fi) in bind_locals {
-            let wasm = self.gc_wasm_ty(&ty);
-            let call = CHIRExpr::new(
-                CHIRExprKind::Call {
-                    func_idx: fi,
-                    args: vec![map_get(), l32(idx_local)],
-                },
-                ty,
-                wasm,
-            );
-            bind_stmts.push(CHIRStmt::Let { local_idx: local, value: call });
+        let gc_pair_ty = crate::ast::Type::Tuple(vec![k_ty.clone(), v_ty.clone()]);
+        let use_gc_tuple = self
+            .gc_types
+            .str_i64_tuple_type_index_of(&gc_pair_ty)
+            .is_some();
+        if use_gc_tuple {
+            // 阶段 14b：单形态 GC 元组试点——key/val 先合成 GC 元组，
+            // 再按分量读取（TupleNew/TupleGet 走 struct.new/struct.get）。
+            let tup_wasm = self.gc_wasm_ty(&gc_pair_ty);
+            let tuple_local = self.alloc_local_typed("__for_gmtup".into(), tup_wasm.clone());
+            let mut elems: Vec<CHIRExpr> = Vec::new();
+            for fi in [key_at, val_at] {
+                elems.push(CHIRExpr::new(
+                    CHIRExprKind::Call {
+                        func_idx: fi,
+                        args: vec![map_get(), l32(idx_local)],
+                    },
+                    if fi == key_at { k_ty.clone() } else { v_ty.clone() },
+                    if fi == key_at {
+                        self.gc_wasm_ty(&k_ty)
+                    } else {
+                        self.gc_wasm_ty(&v_ty)
+                    },
+                ));
+            }
+            bind_stmts.push(CHIRStmt::Let {
+                local_idx: tuple_local,
+                value: CHIRExpr::new(
+                    CHIRExprKind::TupleNew { elements: elems },
+                    gc_pair_ty.clone(),
+                    tup_wasm.clone(),
+                ),
+            });
+            for (local, ty, fi) in bind_locals {
+                let wasm = self.gc_wasm_ty(&ty);
+                bind_stmts.push(CHIRStmt::Let {
+                    local_idx: local,
+                    value: CHIRExpr::new(
+                        CHIRExprKind::TupleGet {
+                            tuple: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Local(tuple_local),
+                                gc_pair_ty.clone(),
+                                tup_wasm.clone(),
+                            )),
+                            index: if fi == key_at { 0 } else { 1 },
+                        },
+                        ty,
+                        wasm,
+                    ),
+                });
+            }
+        } else {
+            for (local, ty, fi) in bind_locals {
+                let wasm = self.gc_wasm_ty(&ty);
+                let call = CHIRExpr::new(
+                    CHIRExprKind::Call {
+                        func_idx: fi,
+                        args: vec![map_get(), l32(idx_local)],
+                    },
+                    ty,
+                    wasm,
+                );
+                bind_stmts.push(CHIRStmt::Let { local_idx: local, value: call });
+            }
         }
         body_block.stmts.splice(0..0, bind_stmts);
         // 阶段 5a-1：每轮迭代前校验 map.modCount（struct 偏移 12）未变化，

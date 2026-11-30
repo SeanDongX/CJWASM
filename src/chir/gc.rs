@@ -253,6 +253,11 @@ pub struct GcTypeMap {
     /// `(ref null $GObject)`，故一个 array 族即可承载任意 `Array<接口>`）。
     /// 仅在原型开启时登记；排在全部既有 GC 类型之后、`$RefArr` 之前。
     pub iface_array_type_index: Option<u32>,
+    /// 阶段 14b（GC 元组原型，单形态 `(String, Int64)`）：开关。仅 `--gc` +
+    /// GC String + env `CJWASM_GC_TUPLE_PROTO=1` + 安全网通过时为 true。
+    pub tuple_proto: bool,
+    /// 阶段 14b：`$GTuple$Str$I64` 的 GC struct 类型索引（rec group 末项）。
+    pub str_i64_tuple_type_index: Option<u32>,
     /// 阶段 12a（itable O(1) 派发结构基座）：接口方法全局槽映射。
     /// key = `"<iface>.<method>$<arity>"`，value = 全局槽索引。槽位按
     /// `(接口名, 方法名, arity)` 字典序确定性分配，使同接口的全部实现类共享
@@ -1202,6 +1207,11 @@ fn is_linear_container_of_string(ty: &Type) -> bool {
     if option_gc_shaped(ty) {
         return false;
     }
+    // 阶段 14b：单形态 GC 元组原型（env 开启）的 `(String, Int64)` 局部/
+    // 参数/返回是 GC struct ref，不触发整程序 String 回退。
+    if tuple_proto_env_on() && is_str_i64_tuple(ty) {
+        return false;
+    }
     !matches!(ty, Type::String)
         && type_contains_string(ty)
         && matches!(
@@ -1300,6 +1310,276 @@ fn stmts_have_string_container(stmts: &[crate::ast::Stmt]) -> bool {
                 }
             }
             _ => {}
+        }
+    }
+    false
+}
+
+/// 阶段 14b：GC 元组原型 env 开关（`CJWASM_GC_TUPLE_PROTO=1`，默认关）。
+fn tuple_proto_env_on() -> bool {
+    std::env::var("CJWASM_GC_TUPLE_PROTO")
+        .map(|v| !matches!(v.as_str(), "0" | "false" | "off"))
+        .unwrap_or(false)
+}
+
+/// 阶段 14b：目标元组形态 `(String, Int64)`。
+fn is_str_i64_tuple(t: &Type) -> bool {    matches!(t, Type::Tuple(ts) if ts.len() == 2
+        && matches!(ts[0], Type::String) && matches!(ts[1], Type::Int64))
+}
+
+/// 阶段 14b：类型是否在任意深度包含目标元组 `(String, Int64)`。
+fn ty_mentions_str_i64_tuple(t: &Type) -> bool {
+    match t {
+        Type::Tuple(ts) => {
+            is_str_i64_tuple(t) || ts.iter().any(ty_mentions_str_i64_tuple)
+        }
+        Type::Array(x) | Type::VArray(x, _) | Type::Slice(x) | Type::Option(x) => {
+            ty_mentions_str_i64_tuple(x)
+        }
+        Type::Struct(_, args) => args.iter().any(ty_mentions_str_i64_tuple),
+        Type::Result(a, b) | Type::Map(a, b) => {
+            ty_mentions_str_i64_tuple(a) || ty_mentions_str_i64_tuple(b)
+        }
+        Type::Function { params, ret } => {
+            params.iter().any(ty_mentions_str_i64_tuple)
+                || matches!(&**ret, Some(r) if ty_mentions_str_i64_tuple(r))
+        }
+        _ => false,
+    }
+}
+
+/// 阶段 14b 安全网：值位置（参数/返回/局部）可为裸目标元组；其余位置
+/// （字段/容器元素/枚举载荷）当前仍是线性布局，出现目标元组即整体关闭原型。
+fn tuple_proto_pos_unsafe(t: &Type) -> bool {
+    !is_str_i64_tuple(t) && ty_mentions_str_i64_tuple(t)
+}
+
+fn tuple_proto_stmts_unsafe(stmts: &[crate::ast::Stmt]) -> bool {
+    use crate::ast::Stmt;
+    for st in stmts {
+        match st {
+            Stmt::Let { ty, value, .. }
+            | Stmt::Var { ty, value, .. }
+            | Stmt::Const { ty, value, .. } => {
+                if let Some(t) = ty {
+                    if tuple_proto_pos_unsafe(t) {
+                        return true;
+                    }
+                } else if let Some(t) = infer_init_ty(value) {
+                    if tuple_proto_pos_unsafe(&t) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::UnsafeBlock { body }
+            | Stmt::For { body, .. }
+            | Stmt::WhileLet { body, .. } => {
+                if tuple_proto_stmts_unsafe(body) {
+                    return true;
+                }
+            }
+            Stmt::LocalFunc(f) => {
+                if f.params.iter().any(|p| tuple_proto_pos_unsafe(&p.ty)) {
+                    return true;
+                }
+                if f.return_type
+                    .as_ref()
+                    .map_or(false, tuple_proto_pos_unsafe)
+                {
+                    return true;
+                }
+                if tuple_proto_stmts_unsafe(&f.body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 阶段 14b：程序是否含有与 GC 元组原型不兼容的 `(String, Int64)` 用法。
+pub fn tuple_proto_unsafe(program: &Program) -> bool {
+    for f in &program.functions {
+        if f.params.iter().any(|p| tuple_proto_pos_unsafe(&p.ty)) {
+            return true;
+        }
+        if f.return_type.as_ref().map_or(false, tuple_proto_pos_unsafe) {
+            return true;
+        }
+        if tuple_proto_stmts_unsafe(&f.body) {
+            return true;
+        }
+    }
+    for c in &program.classes {
+        // 字段/枚举载荷等线性存储位置：任何包含目标元组均不安全。
+        if c.fields.iter().any(|fld| ty_mentions_str_i64_tuple(&fld.ty)) {
+            return true;
+        }
+        for init in &c.inits {
+            if init.params.iter().any(|p| tuple_proto_pos_unsafe(&p.ty)) {
+                return true;
+            }
+            if tuple_proto_stmts_unsafe(&init.body) {
+                return true;
+            }
+        }
+        for m in &c.methods {
+            if m.func.params.iter().any(|p| tuple_proto_pos_unsafe(&p.ty)) {
+                return true;
+            }
+            if m.func
+                .return_type
+                .as_ref()
+                .map_or(false, tuple_proto_pos_unsafe)
+            {
+                return true;
+            }
+            if tuple_proto_stmts_unsafe(&m.func.body) {
+                return true;
+            }
+        }
+    }
+    for sd in &program.structs {
+        if sd.fields.iter().any(|fld| ty_mentions_str_i64_tuple(&fld.ty)) {
+            return true;
+        }
+        for init in &sd.inits {
+            if init.params.iter().any(|p| tuple_proto_pos_unsafe(&p.ty)) {
+                return true;
+            }
+            if tuple_proto_stmts_unsafe(&init.body) {
+                return true;
+            }
+        }
+        if sd
+            .primary_ctor_params
+            .iter()
+            .any(|p| tuple_proto_pos_unsafe(&p.ty))
+        {
+            return true;
+        }
+    }
+    for ed in &program.enums {
+        for v in &ed.variants {
+            if let Some(p) = &v.payload {
+                if ty_mentions_str_i64_tuple(p) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn tuple_proto_stmts_used(stmts: &[crate::ast::Stmt]) -> bool {
+    use crate::ast::Stmt;
+    for st in stmts {
+        match st {
+            Stmt::Let { ty, value, .. }
+            | Stmt::Var { ty, value, .. }
+            | Stmt::Const { ty, value, .. } => {
+                if let Some(t) = ty {
+                    if ty_mentions_str_i64_tuple(t) {
+                        return true;
+                    }
+                } else if let Some(t) = infer_init_ty(value) {
+                    if ty_mentions_str_i64_tuple(&t) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::UnsafeBlock { body }
+            | Stmt::For { body, .. }
+            | Stmt::WhileLet { body, .. } => {
+                if tuple_proto_stmts_used(body) {
+                    return true;
+                }
+            }
+            Stmt::LocalFunc(f) => {
+                if f.params.iter().any(|p| ty_mentions_str_i64_tuple(&p.ty)) {
+                    return true;
+                }
+                if f.return_type
+                    .as_ref()
+                    .map_or(false, ty_mentions_str_i64_tuple)
+                {
+                    return true;
+                }
+                if tuple_proto_stmts_used(&f.body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 阶段 14b：程序是否实际使用单形态目标元组（值位置）。未使用时连类型都不
+/// 登记，保证无关程序（如既有 --gc 示例）字节级不受原型影响。
+pub fn tuple_proto_used(program: &Program) -> bool {
+    for f in &program.functions {
+        if f.params.iter().any(|p| ty_mentions_str_i64_tuple(&p.ty))
+            || f.return_type.as_ref().map_or(false, ty_mentions_str_i64_tuple)
+            || tuple_proto_stmts_used(&f.body)
+        {
+            return true;
+        }
+    }
+    for c in &program.classes {
+        if c.fields.iter().any(|fld| ty_mentions_str_i64_tuple(&fld.ty)) {
+            return true;
+        }
+        for init in &c.inits {
+            if init.params.iter().any(|p| ty_mentions_str_i64_tuple(&p.ty))
+                || tuple_proto_stmts_used(&init.body)
+            {
+                return true;
+            }
+        }
+        for m in &c.methods {
+            if m.func.params.iter().any(|p| ty_mentions_str_i64_tuple(&p.ty))
+                || m.func
+                    .return_type
+                    .as_ref()
+                    .map_or(false, ty_mentions_str_i64_tuple)
+                || tuple_proto_stmts_used(&m.func.body)
+            {
+                return true;
+            }
+        }
+    }
+    for sd in &program.structs {
+        if sd.fields.iter().any(|fld| ty_mentions_str_i64_tuple(&fld.ty))
+            || sd
+                .primary_ctor_params
+                .iter()
+                .any(|p| ty_mentions_str_i64_tuple(&p.ty))
+        {
+            return true;
+        }
+        for init in &sd.inits {
+            if init.params.iter().any(|p| ty_mentions_str_i64_tuple(&p.ty))
+                || tuple_proto_stmts_used(&init.body)
+            {
+                return true;
+            }
+        }
+    }
+    for ed in &program.enums {
+        for v in &ed.variants {
+            if let Some(t) = &v.payload {
+                if ty_mentions_str_i64_tuple(t) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -1711,6 +1991,26 @@ impl GcTypeMap {
                 map.exclude(&all_impl);
             }
         }
+        // 阶段 14b：GC 元组原型（单形态 `(String, Int64)`）开关（env 默认关）。
+        // 安全网：目标元组出现在字段/容器/枚举载荷等线性承载位置时整体关闭。
+        let tuple_env_on = tuple_proto_env_on();
+        map.tuple_proto = map.enabled
+            && map.string_type_index.is_some()
+            && tuple_env_on
+            && tuple_proto_used(program)
+            && !tuple_proto_unsafe(program);
+        if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+            eprintln!(
+                "[gc] tuple_proto={} enabled={} string={} env={} unsafe={}",
+                map.tuple_proto,
+                map.enabled,
+                map.string_type_index.is_some(),
+                tuple_env_on,
+                tuple_proto_unsafe(program)
+            );
+        }
+        // 重排尾部（含元组类型登记）。
+        map.reindex_arraylists();
         // 阶段 12a（结构基座）：登记接口方法全局槽映射（确定性、排序稳定）。
         // 仅当 GC 启用时才有意义；默认路径恒为空（enabled=false 已提前返回）。
         map.iface_method_slots = derive_iface_method_slots(program);
@@ -1856,6 +2156,8 @@ impl GcTypeMap {
             iface_names: iface_names.clone(),
             proto_iface,
             iface_array_type_index: None,
+            tuple_proto: false,
+            str_i64_tuple_type_index: None,
             iface_method_slots: HashMap::new(),
             iface_slot_count: 0,
             iface_slot_defs: Vec::new(),
@@ -2272,12 +2574,19 @@ impl GcTypeMap {
     /// 对应族自动消失。确定性：按元素 mangle 名排序登记。
     pub fn reindex_arraylists(&mut self) {
         // 任务包 #5：尾部同时悬挂数组列表与 hash 容器类型，先整体摘除再重算。
+        // 阶段 14b：GC 元组原型类型也挂在尾部末尾，一并摘除。
         self.gc_type_count = self
             .gc_type_count
-            .saturating_sub(self.arraylist_extra() + self.map_extra());
+            .saturating_sub(
+                self.arraylist_extra()
+                    + self.map_extra()
+                    + u32::from(self.str_i64_tuple_type_index.is_some()),
+            );
+        self.str_i64_tuple_type_index = None;
         self.clear_arraylist_types();
         self.clear_map_types();
         if !self.enabled {
+            self.tuple_proto = false;
             return;
         }
         let mut elems: Vec<Type> = self
@@ -2335,6 +2644,13 @@ impl GcTypeMap {
         self.gc_type_count = next - GC_TYPE_BASE;
         // 任务包 #5：随后登记 HashMap/HashSet 族（尾部追加）。
         self.reindex_maps();
+        // 阶段 14b：GC 元组原型类型挂在 rec group 最末（codegen 同序发射）。
+        if self.tuple_proto && self.string_type_index.is_some() {
+            self.str_i64_tuple_type_index = Some(GC_TYPE_BASE + self.gc_type_count);
+            self.gc_type_count += 1;
+        } else {
+            self.tuple_proto = false;
+        }
     }
 
     /// 任务包 #4：元素类型在当前映射下是否为 GC 可表示的引用。
@@ -2991,6 +3307,17 @@ impl GcTypeMap {
                     None => ty.to_wasm(),
                 }
             }
+            // 阶段 14b：GC 元组原型——单形态 `(String, Int64)` 映射为
+            // `(ref $GTuple$Str$I64)`（env + 安全网门控；默认恒走线性 8B 槽）。
+            Type::Tuple(_) if self.tuple_proto => {
+                match self.str_i64_tuple_type_index_of(ty) {
+                    Some(idx) => ValType::Ref(RefType {
+                        nullable: false,
+                        heap_type: HeapType::Concrete(idx),
+                    }),
+                    None => ty.to_wasm(),
+                }
+            }
             _ => match self.type_of(ty) {
                 Some(idx) => ValType::Ref(RefType {
                     nullable: false,
@@ -3001,8 +3328,25 @@ impl GcTypeMap {
         }
     }
 
-    /// G7：GC struct 字段的**存储类型**。ref 字段一律可空存储
-    /// `(ref null $T)`，因为 `struct.new_default`（init 序言的无参分配）要求
+    /// 阶段 14b：若 `ty` 是 GC 原型单形态 `(String, Int64)` 且原型开启，
+    /// 返回 `$GTuple$Str$I64` 的类型索引。
+    pub fn str_i64_tuple_type_index_of(&self, ty: &Type) -> Option<u32> {
+        if !self.tuple_proto {
+            return None;
+        }
+        match ty {
+            Type::Tuple(ts)
+                if ts.len() == 2
+                    && matches!(ts[0], Type::String)
+                    && matches!(ts[1], Type::Int64) =>
+            {
+                self.str_i64_tuple_type_index
+            }
+            _ => None,
+        }
+    }
+
+    /// G7：GC struct 字段的**存储类型**。ref 字段一律可空存储    /// `(ref null $T)`，因为 `struct.new_default`（init 序言的无参分配）要求
     /// 每个字段可默认化，而非空 typed ref 不可默认化。读字段时按语义非空性
     /// 补 `ref.as_non_null`（见 codegen FieldGet）。值字段沿用 `gc_wasm_ty`。
     pub fn gc_field_ty(&self, ty: &Type) -> ValType {
