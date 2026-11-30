@@ -273,6 +273,22 @@ impl<'a> LoweringContext<'a> {
                 // 值为值语义 struct 实现者时，先深拷贝再装箱（仅 proto，默认零改动）。
                 value_chir =
                     self.deep_copy_iface_impl_value(value_chir, expected_ast.as_ref())?;
+                // 阶段 18a：接口静态槽的显式存储点（数组元素写 `arr[i] = S(..)` /
+                // 接口类型字段写 `obj.ifaceField = S(..)`）此前直接把实现者 struct
+                // 的线性 i32 值写入 `(ref null $GObject)` 槽（array.set / struct.set），
+                // 发射非法 wasm（expected ref, found i32）。这里复用 16a 装箱路径
+                // （`insert_cast_if_needed` → `StructBoxNew` `$IBox$<T>`），仅当值为
+                // 线性 i32（未装箱的 struct/枚举实现者）且目标静态类型为接口时 emit。
+                // 仅 proto_iface 生效：默认路径 / 普通 `--gc` 的接口仍是线性 i32，
+                // 字节零改动。
+                if self.gc_types.proto_iface && value_chir.wasm_ty == wasm_encoder::ValType::I32 {
+                    if let Some(crate::ast::Type::Struct(n, a)) = expected_ast.as_ref() {
+                        if a.is_empty() && self.gc_types.iface_names.contains(n.as_str()) {
+                            let slot_wasm = self.gc_wasm_ty(expected_ast.as_ref().unwrap());
+                            value_chir = self.insert_cast_if_needed(value_chir, slot_wasm);
+                        }
+                    }
+                }
                 // w66b：赋值目标为 Any 时把具体类型值装箱为 `[tag][payload]`。
                 value_chir = self.coerce_value_to_any(value_chir, expected_ast.as_ref());
                 let target_chir = self.lower_assign_target(target)?;
