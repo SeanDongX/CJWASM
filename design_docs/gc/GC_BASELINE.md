@@ -1529,3 +1529,62 @@ bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`；原
 - 确定性：默认 **226/226**、`--gc` **226/226**（0 nondeterministic）
 - conformance（默认路径）：正 **5132/5132**（100%）、负 **19917/20069**（99.2%）
 - 阶段 22b：`docs/gc-wasmgc/STAGE22_EVALUATION.md`
+
+## 阶段 23（sync #34 ← compat-full@d76337b + 自动 proto 全量三模式验证与评估）
+
+### sync #34（compat-full@d76337b）
+合并 batch-109 w109a-c：w109a（泛型枚举接口派发：enum_variants 预扫、`Enum<Args>.Variant`
+保留类型实参、monomorph 枚举实例收集、接口默认方法合成扩 enum、`resolve_enum_impl_method`/
+`enum_args_compatible`、泛型 struct is 编译期判别）；w109b（match 绑定逐 arm 词法作用域
+`match_binding_ty_overlay` + TypeTest 声明类型）；w109c（`HashSet.remove→Bool`/
+`addIfAbsent→Option<V>`、parser 换行前导 `-`/`??` 不合并、一元负号 Cast 类型、`extend` 一元
+`-` 重载）+ 6 新示例。冲突纪律：GC 侧 `$GObject`/`$IBox$`/itable/proto 门控、17b 深拷贝、
+18a-21a 装箱与墓碑点、22a `class_type_id`/`CHIRAnyTest::Enum` 全保留。
+
+合并中发现并修复两处合并诱发的 GC 回归（均 GC 门控，默认路径字节不变）：
+- `--gc`：局部闭包调用点 `call_indirect` 返回表示改用 `gc_wasm_ty`（返回 String 等 GC ref
+  的闭包此前 `indirect call type mismatch` trap，w109b 新示例暴露）。
+- `--gc+proto`：接口→泛型枚举实现者解箱名回退构造点基名（w109a 把单态化实例 `E$Args`
+  登记进 `enum_impls` 后 `ref.cast` 到 `$IBox$E$Args` 与实际 `$IBox$E` 不符 → cast failure，
+  `w91b_enum_option_payload`）。
+
+### 23a 自动开启 proto 全量三模式验证
+- tests/examples 232 例三模式：**0 编译失败 / 0 非法 wasm**（wasmtime 51；wasm-validate
+  1.0.42 不支持 rec group 不可用）；`--gc+proto` 运行输出与默认路径一致（仅 `std_features`
+  随机数例外）。
+- 发现纯 `--gc`（无 proto）在 `w103a_iface_default_dispatch`/`w106c_container_alias` 存在
+  既有接口派发偏差，**proto 将其修正为默认行为**。
+- probes 抽样 352 例：两模式编译集合相同；非法 wasm `--gc` 7 / `--gc+proto` 9（7 例两模式
+  共有=既有 `--gc` 缺口；proto 独有 2 例 `b92_a2_grandparent_iface`/`b110a_big`，阶段 23 前
+  即存在）。`b105_o03_option_nested`（函数尾 `Some(Option<接口>)`）经 23a 修复（尾表达式按
+  返回类型走 20a 装箱，`lower_stmts_to_block` 增 `tail_expected`）转绿。
+- **结论：仍保持 env 门控，不默认置 1**——tests/examples 面全绿且 proto 修正 2 处 `--gc`
+  偏差，但 probes 仍有 2 例 proto 独有非法 wasm（`class <: 泛型父类 & 接口` + 接口方法读
+  继承字段），自动置 1 会硬回归；该缺口为既有、非合并引入。详见
+  `docs/gc-wasmgc/STAGE23_EVALUATION.md`。
+
+### 默认路径字节（相对 21eacd5 二进制，全量 232 例）
+- 214 相同 / 18 差异 / 0 旧二进制可编译失败；18 差异全部归因 w109a-c（12 例字节变而输出同
+  = w109c API 宽度/codegen；6 例新示例输出 = 修复后正确值）。`--gc`：217 相同 / 15 差异。
+- 确定性：默认 232/232、`--gc` 232/232。
+
+bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`；原始数据
+`work/results_stage23.json`；三负载无 proto/接口热点，噪声内）：
+
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | - | 9.20 | 14.16 | 4 | -0.12 | -0.14 | 52.4 | 1.56 |
+| std | mixed | 900,000 | Y | - | 22.79 | 25.32 | 4 | 7.71 | 7.69 | 72.8 | 2.42 |
+| std | control | 25,000,000 | Y | - | 172.99 | 6.92 | 4 | 0.03 | 0.01 | 49.3 | 1.50 |
+
+对照阶段 22（13.77 / 23.51 / 6.77 ns/op）：均在本机噪声内（repeats=2），3/3 完成无 trap、
+线性内存恒 4 页。
+
+### 阶段 23 门禁汇总
+- cargo test --lib（RUST_MIN_STACK=33554432）：**1893 passed / 0 failed / 1 ignored**
+- system_test 默认：**221 PASS / 1 FAIL**（`gc_set_apis` 基线既有 TRAP，新旧二进制均复现）/ 14 SKIP（共 236）
+- CJWASM_GC=1 system_test：**222 PASS / 0 FAIL / 14 SKIP**
+- CJWASM_GC=1 CJWASM_GC_IFACE_PROTO=1 system_test：**222 PASS / 0 FAIL / 14 SKIP**
+- 确定性：默认 **232/232**、`--gc` **232/232**（0 nondeterministic）
+- conformance（默认路径）：正 **5132/5132**（100%）、负 **19917/20069**（99.2%）
+- 阶段 23a：`docs/gc-wasmgc/STAGE23_EVALUATION.md`

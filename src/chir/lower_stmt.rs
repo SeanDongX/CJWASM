@@ -2609,7 +2609,11 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// 将语句列表转换为块（完整实现）
-    pub fn lower_stmts_to_block(&mut self, stmts: &[Stmt]) -> Result<CHIRBlock, String> {
+    pub fn lower_stmts_to_block(
+        &mut self,
+        stmts: &[Stmt],
+        tail_expected: Option<&crate::ast::Type>,
+    ) -> Result<CHIRBlock, String> {
         let mut chir_stmts = Vec::new();
         let mut result = None;
 
@@ -2636,7 +2640,13 @@ impl<'a> LoweringContext<'a> {
             // 必须复用已 lower 的 expr_chir，避免二次调用 lower_expr 导致 local 索引翻倍
             if is_last {
                 if let Stmt::Expr(expr) = stmt {
-                    let expr_chir = self.lower_expr(expr)?;
+                    // 函数体的尾表达式按函数返回类型作为期望类型降低，使
+                    // `Option<接口>` 返回位上的 `Some(struct实现者)` 走 proto 装箱
+                    // （lower_expr_expected 的 20a 路径），而非落入线性
+                    // `[tag][payload]` 盒把 i32 写进 ref 槽（此前省略 expected →
+                    // `func make(): Option<I> { Some(P(..)) }` 在 --gc+proto 下非法
+                    // wasm）。其余块调用点传 None，保持既有语义。
+                    let expr_chir = self.lower_expr_expected(expr, tail_expected)?;
                     if !matches!(expr_chir.ty, crate::ast::Type::Unit) {
                         // 产生非 Unit 值：作为块的结果（调用者负责消费）
                         result = Some(Box::new(expr_chir));
@@ -2878,7 +2888,7 @@ impl<'a> LoweringContext<'a> {
     /// 路径下挂起标志残留到后续迭代。
     pub(crate) fn lower_loop_body_ctx(&mut self, body: &[Stmt]) -> Result<CHIRBlock, String> {
         self.loop_ctx.push(super::lower_expr::LoopCtx::default());
-        let mut block = self.lower_stmts_to_block(body)?;
+        let mut block = self.lower_stmts_to_block(body, None)?;
         let pending = self.loop_ctx.pop().and_then(|c| c.pending);
         if let Some(p) = pending {
             block.stmts.insert(0, CHIRStmt::Assign {
@@ -4811,7 +4821,7 @@ mod tests {
             Stmt::Return(Some(Expr::Var("x".to_string()))),
         ];
 
-        let block = ctx.lower_stmts_to_block(&stmts).unwrap();
+        let block = ctx.lower_stmts_to_block(&stmts, None).unwrap();
 
         assert_eq!(block.stmts.len(), 2);
     }
@@ -5016,7 +5026,7 @@ mod tests {
         let stmts = vec![
             Stmt::Expr(Expr::Integer(42)),
         ];
-        let block = ctx.lower_stmts_to_block(&stmts).unwrap();
+        let block = ctx.lower_stmts_to_block(&stmts, None).unwrap();
         assert!(block.result.is_some());
     }
 
@@ -5033,7 +5043,7 @@ mod tests {
                 type_args: None, named_args: vec![],
             }),
         ];
-        let block = ctx.lower_stmts_to_block(&stmts).unwrap();
+        let block = ctx.lower_stmts_to_block(&stmts, None).unwrap();
         // Unit 表达式不作为 result，而是作为 stmt
         assert!(block.result.is_none());
         assert_eq!(block.stmts.len(), 1);
@@ -5329,7 +5339,7 @@ mod tests {
                 right: Box::new(Expr::Integer(2)),
             }),
         ];
-        let block = ctx.lower_stmts_to_block(&stmts).unwrap();
+        let block = ctx.lower_stmts_to_block(&stmts, None).unwrap();
         assert!(block.result.is_some());
         assert_eq!(block.stmts.len(), 1);
     }

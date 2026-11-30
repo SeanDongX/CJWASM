@@ -1563,7 +1563,7 @@ impl<'a> LoweringContext<'a> {
 
     fn lower_branch_expected(&mut self, expr: &Expr, exp: &Type) -> Result<crate::chir::CHIRBlock, String> {
         if let Expr::Block(stmts, block_result) = expr {
-            let mut block = self.lower_stmts_to_block(stmts)?;
+            let mut block = self.lower_stmts_to_block(stmts, None)?;
             if let Some(result_expr) = block_result {
                 if let Some(prev) = block.result.take() {
                     block.stmts.push(crate::chir::CHIRStmt::Expr(*prev));
@@ -26538,7 +26538,7 @@ impl<'a> LoweringContext<'a> {
     pub fn lower_expr_to_block(&mut self, expr: &Expr) -> Result<CHIRBlock, String> {
         // Block 表达式直接转换为 CHIRBlock（保留语句）
         if let Expr::Block(stmts, block_result) = expr {
-            let mut block = self.lower_stmts_to_block(stmts)?;
+            let mut block = self.lower_stmts_to_block(stmts, None)?;
             if let Some(result_expr) = block_result {
                 // w84a（r09/p4）：显式尾表达式才是块的值。若语句列表末句本身是
                 // 非 Unit 表达式，`lower_stmts_to_block` 会把它当作隐式结果放入
@@ -35595,7 +35595,7 @@ mod tests {
             ty: None,
             value: Expr::Tuple(vec![Expr::Integer(1), Expr::Integer(2)]),
         };
-        let block = ctx.lower_stmts_to_block(&[stmt]).unwrap();
+        let block = ctx.lower_stmts_to_block(&[stmt], None).unwrap();
         // 指针临时 + 两个元素 Let
         assert!(block.stmts.len() >= 3, "元组解构应展开为多条语句，实际 {} 条", block.stmts.len());
         assert_eq!(ctx.local_ast_types.get("x"), Some(&crate::ast::Type::Int64));

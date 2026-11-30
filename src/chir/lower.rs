@@ -674,7 +674,7 @@ pub fn lower_function(
     // w60a：注入顶层语句行旁路表（parser 记录），lower_stmts_to_block 会在每条
     // 顶层语句前写入运行期 `__exc_line`，供未捕获异常栈打印源码行号。
     ctx.pending_body_lines = crate::chir::srcmap::function_lines(&func.name);
-    let mut body = ctx.lower_stmts_to_block(&func.body)?;
+    let mut body = ctx.lower_stmts_to_block(&func.body, Some(&return_ty))?;
     if !prologue.is_empty() {
         body.stmts.splice(0..0, prologue);
     }
