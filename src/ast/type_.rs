@@ -184,7 +184,11 @@ impl Type {
             Type::Int16 | Type::UInt16 => 2,
             Type::Int32 | Type::UInt32 | Type::Bool | Type::Rune => 4,
             Type::Int64 | Type::UInt64 | Type::IntNative | Type::UIntNative => 8,
-            Type::Float16 => 2,
+            // w112b：Float16 在 WASM 存储层以 f32（4 字节）表示（字段/元组/容器槽均按
+            // f32 存取）。此前按 binary16 的 2 字节计布局，导致「Float16 字段后紧跟另一
+            // 字段」时偏移重叠（f32.store 覆盖后续字段，读回 0.0）。值语义布局须与存取
+            // 宽度一致，故计 4 字节。
+            Type::Float16 => 4,
             Type::Float32 => 4,
             Type::Float64 => 8,
             Type::Nothing => 0,
@@ -250,9 +254,51 @@ mod tests {
     fn test_size_all_types() {
         assert_eq!(Type::Int8.size(), 1);
         assert_eq!(Type::Int64.size(), 8);
+        assert_eq!(Type::Float16.size(), 4);
+        assert_eq!(Type::Float32.size(), 4);
         assert_eq!(Type::Float64.size(), 8);
         assert_eq!(Type::Unit.size(), 0);
         assert_eq!(Type::String.size(), 4);
+    }
+
+    /// w112b：Float16 在 WASM 存储层是 f32（4 字节）。布局宽度必须与
+    /// `to_wasm()`（F32）、字段存取（f32.load/store）一致，否则「Float16
+    /// 字段后紧跟其它字段」时偏移按 2 字节计算会重叠、读回 0.0。
+    #[test]
+    fn test_w112b_float16_layout_width_matches_f32_storage() {
+        assert_eq!(Type::Float16.to_wasm(), ValType::F32);
+        assert_eq!(Type::Float16.size(), Type::Float32.size());
+        // 结构体布局：Float16 占 4 字节，后一字段偏移为 4。
+        let fields = vec![
+            crate::ast::FieldDef {
+                name: "f".to_string(),
+                ty: Type::Float16,
+                default: None,
+                is_mut: false,
+                is_static: false,
+                visibility: crate::ast::Visibility::Public,
+                decl_kw: false,
+                is_const: false,
+            },
+            crate::ast::FieldDef {
+                name: "g".to_string(),
+                ty: Type::Float32,
+                default: None,
+                is_mut: false,
+                is_static: false,
+                visibility: crate::ast::Visibility::Public,
+                decl_kw: false,
+                is_const: false,
+            },
+        ];
+        let mut offset = 0u32;
+        let mut offsets = Vec::new();
+        for f in &fields {
+            offsets.push((f.name.clone(), offset));
+            offset += f.ty.size();
+        }
+        assert_eq!(offsets, vec![("f".to_string(), 0), ("g".to_string(), 4)]);
+        assert_eq!(offset, 8);
     }
 
     #[test]
@@ -311,7 +357,8 @@ mod tests {
         assert_eq!(Type::UInt32.size(), 4);
         assert_eq!(Type::Bool.size(), 4);
         assert_eq!(Type::Rune.size(), 4);
-        assert_eq!(Type::Float16.size(), 2);
+        // w112b：Float16 在 WASM 存储层为 f32（4 字节），布局宽度随存储宽度。
+        assert_eq!(Type::Float16.size(), 4);
         assert_eq!(Type::Float32.size(), 4);
         assert_eq!(Type::Nothing.size(), 0);
         assert_eq!(Type::Array(Box::new(Type::Int64)).size(), 4);
