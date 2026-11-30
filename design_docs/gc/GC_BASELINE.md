@@ -1185,3 +1185,65 @@ bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，
 - 默认路径 vs `/tmp/cjwasm_before16`：仅新增 `w100a_derive`（同步 #27 带来），
   其余 192 例逐字节一致；`--gc` 同理
 - conformance（默认路径）：正 5132/5132（100%）、负 19917/20069（99.2%）——不变
+
+---
+
+## 阶段 17（sync #28 + 默认路径接口默认方法误派发诊断 + 值语义承载点深拷贝）
+
+**sync #28（compat-full@d8d7301，w101a/b）**：合并零冲突（28 文件，含 design_docs
+快照）。带入 w101a（宏第二期 `@Derive[Hashable]/[Comparable]`、`specialize_this_param_ty`、
+`build_type_layout_info` 成员参数布局）与 w101b（`public import` 包 identity）。
+GC 侧 `$GObject`/`$IBox$`/itable/proto 门控全部保留；`proto_iface` 特判未动。
+
+- lib：1848 passed / 0 failed / 1 ignored（基线 1836 + compat 新增 12）——全部绿。
+- system_test 默认：186 PASS / **1 FAIL**（gc_set_apis.cj 基线既有 TRAP）/ 13 SKIP。
+- CJWASM_GC=1 system_test：187 PASS / 0 FAIL / 13 SKIP。
+- CJWASM_GC=1 CJWASM_GC_IFACE_PROTO=1：187 PASS / 0 FAIL / 13 SKIP。
+- 确定性：默认 196/196、--gc 196/196（0 nondeterministic）。
+- conformance（默认路径）：正 5132/5132（100%）、负 19917/20069（99.2%）——不变。
+- 默认路径 vs `/tmp/cjwasm_before17`（逐字节，示例 + 探针）：
+  `same=201 diffs=3`，差异集 = `{gc_hashmap_refs, gc_hashset_refs, w88b_hidden_gap_4}`
+  + `NEWONLY w101a_derive`。**全部归因 sync #28 的 w101a 语义修复**（三例均使用
+  `(public var x: Int64)` 成员参数，w88b 改布局偏移；两例 `@Derive` 展开改变哈希/
+  相等实现产物），运行输出与 cjc 一致、与旧二进制功能等价（仅字节布局变化）。
+  另有 3 处新增示例（`tests/examples/g17_value_semantics.cj` 默认可编译、旧二进制可
+  编译同字节；`gc17_default_misdispatch.cj` 诊断用例、按 SKIP 处理；`w101a_derive`
+  旧二进制不可编译）。非预期差异：无。
+
+**17a（默认路径接口默认方法误派发，仅诊断）**：最小复现
+`tests/examples/gc17_default_misdispatch.cj`；根因 `src/chir/lower.rs:3006` 的
+`if gc_types.proto_iface` 门控使默认路径 struct 缺接口 supers，叠加
+`src/chir/lower_expr.rs:27023` 单 distinct 静态直调。分析见
+`docs/gc-wasmgc/STAGE17_DEFAULT_DISPATCH_ANALYSIS.md`。属 compat 轨道，建议
+batch-103 P1；本阶段不改 `src/` 该行为（默认路径字节红线）。
+
+**17b（值语义承载点深拷贝，仅 proto 下 emit）**：新增
+`LoweringContext::deep_copy_iface_impl_value`（复用 `copy_struct_value_typed`），
+在 Let / 变量再赋值 / 容器字面量元素 / 实参 / 返回值承载「接口静态类型 + 值语义
+struct 实现者」时深拷贝。全部 `proto_iface` 门控，默认路径 / 普通 `--gc` 字节零改动。
+示例 `tests/examples/g17_value_semantics.cj` 默认 / `--gc` / `--gc+proto` 输出一致
+（校验和 198，与 cjc 一致）。已知限制（既有、非本阶段引入）：接口类型**字段写**与
+显式**数组元素写**在 proto 下基线即生成非法 wasm（`array.set`/字段 set 未对
+i32 struct 值装箱），故示例以字面量/实参/返回值/再赋值覆盖承载点。
+
+bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，
+原始数据 `work/results_stage17.json`；三负载无接口/装箱热点，预期噪声内）：
+
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | - | 9.21 | 14.16 | 4 | -0.14 | -0.16 | 52.8 | 1.56 |
+| std | mixed | 900,000 | Y | - | 23.08 | 25.64 | 4 | 7.71 | 7.69 | 72.9 | 2.45 |
+| std | control | 25,000,000 | Y | - | 167.04 | 6.68 | 4 | 0.03 | 0.01 | 49.4 | 1.45 |
+
+对照阶段 16（13.30 / 21.99 / 6.46 ns/op）：均在本机 CPU 竞争噪声内（17b 改动
+proto 门控，不影响 std/线性基准）。3/3 完成无 trap，线性内存恒 4 页。
+
+### 阶段 17 门禁汇总
+- cargo test --lib：1848 passed / 0 failed / 1 ignored
+- system_test 默认：186 PASS / **1 FAIL**（gc_set_apis.cj 基线既有 TRAP）/ 13 SKIP
+- CJWASM_GC=1 system_test：187 PASS / 0 FAIL / 13 SKIP
+- CJWASM_GC=1 CJWASM_GC_IFACE_PROTO=1 system_test：187 PASS / 0 FAIL / 13 SKIP
+- 确定性：默认 196/196、--gc 196/196（0 nondeterministic）
+- 默认路径 vs `/tmp/cjwasm_before17`：差异集 = sync #28 的 w101a 三例 + 新示例，
+  17b 未新增任何默认路径字节差异（proto 门控生效）
+- conformance（默认路径）：正 5132/5132（100%）、负 19917/20069（99.2%）——不变

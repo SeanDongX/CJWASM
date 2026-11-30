@@ -492,6 +492,81 @@ fn derive_ordered_fields<'a>(
     chosen
 }
 
+/// w102b：参与派生的成员名（实例字段剔除 `@DeriveExclude`/static 后，并入
+/// `@DeriveInclude` 属性），按 `@DeriveOrder` 的**成员位**重排。
+///
+/// 与 [`derive_ordered_fields`] 的差别：`@DeriveInclude` 属性与字段统一参与排序，
+/// 使被 `@DeriveOrder` 显式指名的 include 属性落在其声明位（修复其恒追加尾部）。
+fn derive_ordered_member_names(
+    fields: &[crate::ast::FieldDef],
+    excluded: &std::collections::HashSet<String>,
+    included_props: &[String],
+    order: Option<&[String]>,
+) -> Vec<String> {
+    let mut chosen: Vec<String> = fields
+        .iter()
+        .filter(|f| !f.is_static && !excluded.contains(&f.name))
+        .map(|f| f.name.clone())
+        .collect();
+    chosen.extend(included_props.iter().cloned());
+    if let Some(order) = order {
+        let mut out: Vec<String> = Vec::with_capacity(chosen.len());
+        for name in order {
+            if let Some(pos) = chosen.iter().position(|n| n == name) {
+                out.push(chosen.remove(pos));
+            }
+        }
+        out.extend(chosen);
+        chosen = out;
+    }
+    chosen
+}
+
+/// w102b：`@DeriveOrder[...]` 校验（成员解析后、派生展开前调用）。
+///
+/// cjc 1.0.5 实测：重复成员 / 不存在的成员 / 未覆盖全部参与成员 均报错。
+/// 返回 `Err(诊断)` 表示应拒绝；`Ok(())` 表示顺序合法（用于后续重排）。
+pub(crate) fn validate_derive_order(
+    order: &[String],
+    fields: &[crate::ast::FieldDef],
+    excluded: &std::collections::HashSet<String>,
+    included_props: &[String],
+) -> Result<(), String> {
+    use std::collections::HashSet;
+    // 参与派生的成员集合（声明序）：实例字段（剔除 exclude/static）+ include 属性。
+    let mut participating: Vec<String> = fields
+        .iter()
+        .filter(|f| !f.is_static && !excluded.contains(&f.name))
+        .map(|f| f.name.clone())
+        .collect();
+    participating.extend(included_props.iter().cloned());
+    let pset: HashSet<&String> = participating.iter().collect();
+    // 1) 重复成员。
+    let mut seen: HashSet<&String> = HashSet::new();
+    for name in order {
+        if !seen.insert(name) {
+            return Err(format!("'{}' is duplicated in @DeriveOrder", name));
+        }
+    }
+    // 2) 不存在的成员。
+    for name in order {
+        if !pset.contains(name) {
+            return Err(format!("'{}' is not a member of struct", name));
+        }
+    }
+    // 3) 未覆盖全部参与成员（cjc: `Not all attributes included: [..]`）。
+    let oset: HashSet<&String> = order.iter().collect();
+    let missing: Vec<&String> = participating
+        .iter()
+        .filter(|n| !oset.contains(n))
+        .collect();
+    if !missing.is_empty() {
+        let names: Vec<String> = missing.iter().map(|s| s.to_string()).collect();
+        return Err(format!("Not all attributes included: {:?}", names));
+    }
+    Ok(())
+}
+
 /// 字段/表达式的插值部分：`name: value`。
 fn derive_named_value_parts(name: &str, value: crate::ast::Expr) -> Vec<crate::ast::InterpolatePart> {
     vec![
@@ -660,11 +735,8 @@ fn build_struct_compare(
     order: Option<&[String]>,
 ) -> crate::ast::Function {
     let mut pairs: Vec<(crate::ast::Expr, crate::ast::Expr)> = Vec::new();
-    for f in derive_ordered_fields(fields, excluded, order) {
-        pairs.push((derive_this_field(&f.name), derive_other_field(&f.name)));
-    }
-    for p in included_props {
-        pairs.push((derive_this_field(p), derive_other_field(p)));
+    for name in derive_ordered_member_names(fields, excluded, included_props, order) {
+        pairs.push((derive_this_field(&name), derive_other_field(&name)));
     }
     let cmp = derive_lex_compare(pairs);
     derive_method(
@@ -734,11 +806,8 @@ fn build_struct_hash_code(
     order: Option<&[String]>,
 ) -> crate::ast::Function {
     let mut body = vec![derive_hasher_var()];
-    for f in derive_ordered_fields(fields, excluded, order) {
-        body.push(derive_hasher_write(derive_this_field(&f.name)));
-    }
-    for p in included_props {
-        body.push(derive_hasher_write(derive_this_field(p)));
+    for name in derive_ordered_member_names(fields, excluded, included_props, order) {
+        body.push(derive_hasher_write(derive_this_field(&name)));
     }
     body.push(crate::ast::Stmt::Return(Some(derive_hasher_finish())));
     derive_method(
@@ -763,19 +832,12 @@ fn build_struct_to_string(
         crate::ast::InterpolatePart::Literal(format!("{}(", type_name)),
     ];
     let mut first = true;
-    for f in derive_ordered_fields(fields, excluded, order) {
+    for name in derive_ordered_member_names(fields, excluded, included_props, order) {
         if !first {
             parts.push(crate::ast::InterpolatePart::Literal(", ".to_string()));
         }
         first = false;
-        parts.extend(derive_named_value_parts(&f.name, derive_this_field(&f.name)));
-    }
-    for p in included_props {
-        if !first {
-            parts.push(crate::ast::InterpolatePart::Literal(", ".to_string()));
-        }
-        first = false;
-        parts.extend(derive_named_value_parts(p, derive_this_field(p)));
+        parts.extend(derive_named_value_parts(&name, derive_this_field(&name)));
     }
     parts.push(crate::ast::InterpolatePart::Literal(")".to_string()));
     derive_method(
@@ -1565,6 +1627,68 @@ mod tests {
         let lits = to_string_literals(&prog, "S.toString").expect("应合成 toString 插值体");
         assert!(lits.iter().any(|s| s == "a: "), "{:?}", lits);
         assert!(!lits.iter().any(|s| s == "b: "), "被排除字段不应出现: {:?}", lits);
+    }
+
+    // ---- w102b：@DeriveOrder 校验 与 @DeriveInclude 顺序位 ----
+
+    fn mk_field(name: &str) -> crate::ast::FieldDef {
+        crate::ast::FieldDef {
+            name: name.to_string(),
+            ty: crate::ast::Type::Int64,
+            default: None,
+            is_mut: false,
+            is_static: false,
+            decl_kw: true,
+            is_const: false,
+            visibility: crate::ast::Visibility::Internal,
+        }
+    }
+
+    #[test]
+    fn test_validate_derive_order_reports_errors() {
+        let fields = vec![mk_field("a"), mk_field("b")];
+        let excl = std::collections::HashSet::new();
+        // 重复成员
+        assert!(super::validate_derive_order(
+            &["a".into(), "a".into(), "b".into()],
+            &fields,
+            &excl,
+            &[]
+        )
+        .is_err());
+        // 不存在成员
+        assert!(super::validate_derive_order(
+            &["a".into(), "z".into()],
+            &fields,
+            &excl,
+            &[]
+        )
+        .is_err());
+        // 未覆盖全部参与成员
+        assert!(super::validate_derive_order(&["a".into()], &fields, &excl, &[]).is_err());
+        // 合法完整列表
+        assert!(super::validate_derive_order(
+            &["b".into(), "a".into()],
+            &fields,
+            &excl,
+            &[]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_derive_ordered_member_names_places_include_at_order_slot() {
+        let fields = vec![mk_field("a"), mk_field("b"), mk_field("c")];
+        let mut excl = std::collections::HashSet::new();
+        excl.insert("b".to_string());
+        let included = vec!["d".to_string()];
+        let order = vec!["d".to_string(), "c".to_string(), "a".to_string()];
+        let names =
+            super::derive_ordered_member_names(&fields, &excl, &included, Some(&order));
+        assert_eq!(
+            names,
+            vec!["d".to_string(), "c".to_string(), "a".to_string()]
+        );
     }
 
     #[test]
