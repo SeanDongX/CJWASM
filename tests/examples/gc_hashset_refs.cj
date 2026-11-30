@@ -2,7 +2,11 @@
 // --gc 下走 $GHashSet$T（开放寻址 + 插入序表），默认路径走既有线性哈希表。
 // 预期输出: false
 import std.collection.*
+import std.deriving.*
 
+// w98c NS9：HashSet 元素须实现 Hashable + Equatable<自身>（cjc 9.2 约束）。
+@Derive[Hashable]
+@Derive[Equatable]
 class Tag {
     Tag(public var id: Int64) {}
 }

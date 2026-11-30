@@ -3,11 +3,17 @@
 // 默认路径走既有线性哈希表；两种模式输出一致。
 // 预期输出: 2
 import std.collection.*
+import std.deriving.*
 
+// w98c NS9：HashMap 键须实现 Hashable + Equatable<自身>（cjc 9.2 约束）。
+@Derive[Hashable]
+@Derive[Equatable]
 class Item {
     Item(public var id: Int64) {}
 }
 
+@Derive[Hashable]
+@Derive[Equatable]
 enum Color {
     Red | Green | Blue
 }
