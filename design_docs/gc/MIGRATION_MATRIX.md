@@ -1,6 +1,6 @@
 # GC 迁移完成度矩阵
 
-> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 22 更新 · 2026-11-30
+> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 23 更新 · 2026-11-30
 > 口径：默认路径 = 无 `CJWASM_GC`；`--gc` = `CJWASM_GC=1`（自动安全网）；
 > `proto` = 额外置 `CJWASM_GC_IFACE_PROTO=1`；`tuple` = 额外置
 > `CJWASM_GC_TUPLE_PROTO=1`。运行期判定一律以 wasmtime 51 实跑为准
@@ -16,8 +16,8 @@
 | 枚举 | 线性 tagged | 线性 tagged（未迁移） | — | 暂列未迁移 |
 | `Result` | 线性 tagged（`Type::Result` → `i32`） | 线性 tagged（未迁移） | — | 阶段 21b；`Ok/Err` 按枚举变体构造，见 `STAGE21_EVALUATION.md` |
 | 接口静态类型（class-only 实现者） | 线性 i32 指针 | `(ref null $GObject)` | 自动使能（9a）；env 可强制 | 7b/7c |
-| 接口静态类型（struct/枚举实现者） | 线性 i32 指针 | `(ref null $GObject)` + `$IBox$<T>` 装箱 | **仅 env 强制 proto**（16a）；自动仍回退线性 | 显式存储点（数组元素写 / 接口字段写）18a、构造实参 / 静态字段写 / `ArrayList<接口>` 元素写 / 静态方法实参 19a 补齐，见 §3/§6 |
-| 接口默认方法体 | 线性 | 线性（prototype 自动关闭该程序） | `has_default_method_iface` 阻止自动开启；env 强制 proto 已合法（16a-0） | 见 §6 |
+| 接口静态类型（struct/枚举实现者） | 线性 i32 指针 | `(ref null $GObject)` + `$IBox$<T>` 装箱 | **仅 env 强制 proto**（16a）；自动仍回退线性；阶段 23 全量三模式已验证 | 显式存储点（数组元素写 / 接口字段写）18a、构造实参 / 静态字段写 / `ArrayList<接口>` 元素写 / 静态方法实参 19a 补齐，见 §3/§6。阶段 23：232 例 tests/examples 三模式 0 非法 wasm、`--gc+proto` 输出=默认（除随机数），并修正 `--gc` 既有偏差 `w103a`/`w106c`；probes 仍有 2 例 proto 独有非法 wasm（`class <: 泛型父类 & 接口` + 接口方法读继承字段），故仍 env 门控、不默认置 1（`STAGE23_EVALUATION.md`） |
+| 接口默认方法体 | 线性 | 线性（prototype 自动关闭该程序） | `has_default_method_iface` 阻止自动开启；env 强制 proto 已合法（16a-0）；阶段 23 三模式复验 | 见 §6 |
 | `Any` | 线性 `[tag][payload]` | GC `$AnyBox` struct | 值 struct 含 Any 字段时整程序回退线性 | 阶段 10a |
 | `String` | 线性 `[len][utf8]` | GC `$Str = array (mut i8)` | 出现线性承载位置 / 未支持方法时整程序回退线性 | G8 |
 | `Option<类/接口/String/Any>` | 线性 `[tag][ptr]` | 可空 typed ref（None=null） | 载荷族不可迁移时回退线性 | G3 / 2.2 |
