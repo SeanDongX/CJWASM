@@ -3,6 +3,34 @@
 use crate::ast::{Expr, Stmt, Type, Function, Program, BinOp, UnaryOp, Pattern};
 use std::collections::HashMap;
 
+/// w117b：把一段语句中声明的局部函数（含表达式内嵌块/嵌套局部函数内的）以函数
+/// 类型登记进推断作用域。λ 体末尾直接调用体内局部函数时，`infer_expr(Call)`
+/// 只查 locals 与顶层签名表；未登记会保守推断为 Int32，与合成函数签名
+/// （显式返回 i64）不一致 → call_indirect 类型失配 trap。
+pub(crate) fn seed_local_fn_types_in_stmts(stmts: &[Stmt], ctx: &mut TypeInferenceContext) {
+    for s in stmts {
+        if let Stmt::LocalFunc(f) = s {
+            if !ctx.locals.contains_key(f.name.as_str()) {
+                let ret = f.return_type.clone().unwrap_or(Type::Unit);
+                ctx.add_local(
+                    f.name.clone(),
+                    Type::Function {
+                        params: f.params.iter().map(|p| p.ty.clone()).collect(),
+                        ret: Box::new(Some(ret)),
+                    },
+                );
+            }
+            seed_local_fn_types_in_stmts(&f.body, ctx);
+        } else {
+            let mut blocks: Vec<&[Stmt]> = Vec::new();
+            crate::chir::lower::for_each_nested_stmt_block(s, &mut |b| blocks.push(b));
+            for b in blocks {
+                seed_local_fn_types_in_stmts(b, ctx);
+            }
+        }
+    }
+}
+
 /// 从函数体推断返回类型：找第一个 Stmt::Return(Some(expr)) 并推断 expr 类型
 /// 用于处理没有显式返回类型注解的函数（如 Cangjie 隐式类型推断函数）
 pub fn infer_return_type_from_body(body: &[Stmt], ctx: &TypeInferenceContext) -> Option<Type> {
@@ -1096,6 +1124,9 @@ impl TypeInferenceContext {
                     // 被推断为 Int32（与合成函数 i64 签名不一致 → call_indirect 失配）。
                     if let Expr::Block(stmts, _) = body.as_ref() {
                         sub.collect_locals_from_stmts(stmts);
+                        // w117b：体内局部函数（显式返回类型）参与调用点推断，
+                        // 与 emit_lambda_function 的合成签名保持一致。
+                        seed_local_fn_types_in_stmts(stmts, &mut sub);
                     }
                     sub.infer_expr(body).ok()
                 }).or(Some(Type::Int64));
@@ -1363,6 +1394,7 @@ impl TypeInferenceContext {
                             }
                             if let Expr::Block(stmts, _) = body.as_ref() {
                                 sub.collect_locals_from_stmts(stmts);
+                                seed_local_fn_types_in_stmts(stmts, &mut sub);
                             }
                             match sub.infer_expr(body) {
                                 Ok(t) => t,
@@ -2206,6 +2238,14 @@ impl TypeInferenceContext {
                     Type::Int32 // 保守推断为对象引用
                 };
                 self.collect_pattern_bindings(pattern, &var_ty);
+                // w117b：初始化式内嵌块（`let r = match … { case _ => var x=…; func… }`、
+                // `let x = if … { var y=… }`、try 块）中的局部声明/局部函数同属本
+                // 函数作用域。此前未下降，块内变量不在捕获分析作用域 → 局部函数
+                // 捕获被静默丢弃（读取未初始化槽的垃圾）。
+                self.collect_locals_from_expr(value);
+            }
+            Stmt::Assign { value, .. } | Stmt::Const { value, .. } => {
+                self.collect_locals_from_expr(value);
             }
             // 递归处理嵌套语句
             Stmt::While { cond: _, body } | Stmt::Loop { body } => {
@@ -2460,6 +2500,47 @@ impl TypeInferenceContext {
                     self.collect_locals_from_expr(else_expr);
                 }
             }
+            // w117b：if-let 分支与 try/catch/finally 块内的局部声明同样入作用域
+            // （局部函数/λ 捕获需要这些名字的类型；否则捕获被静默丢弃）。
+            Expr::IfLet { then_branch, else_branch, .. } => {
+                self.collect_locals_from_expr(then_branch);
+                if let Some(else_expr) = else_branch {
+                    self.collect_locals_from_expr(else_expr);
+                }
+            }
+            Expr::TryBlock {
+                resources,
+                body,
+                catch_var,
+                catch_type,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                for (name, value) in resources {
+                    let ty = self.infer_expr(value).unwrap_or(Type::Int32);
+                    self.add_local(name.clone(), ty);
+                }
+                for s in body {
+                    self.collect_locals_from_stmt(s);
+                }
+                if let Some(cv) = catch_var {
+                    if cv != "_" {
+                        self.add_local(
+                            cv.clone(),
+                            catch_type.clone().unwrap_or(Type::Int32),
+                        );
+                    }
+                }
+                for s in catch_body {
+                    self.collect_locals_from_stmt(s);
+                }
+                if let Some(fin) = finally_body {
+                    for s in fin {
+                        self.collect_locals_from_stmt(s);
+                    }
+                }
+            }
             Expr::Match { expr, arms } => {
                 // w93b(NF11)：臂内绑定按载荷真实类型入作用域，使 λ/局部函数的
                 // 捕获分析（基于 locals）能捕获 match 绑定（此前完全缺失 → 捕获
@@ -2470,7 +2551,15 @@ impl TypeInferenceContext {
                     self.collect_locals_from_expr(&arm.body);
                 }
             }
-            _ => {}
+            _ => {
+                // w117b：兜底——其它复合表达式（调用实参、二元/一元、容器字面量、
+                // 索引、插值等）内部若含块表达式，其局部声明同样入作用域。
+                let mut blocks: Vec<&[Stmt]> = Vec::new();
+                crate::chir::lower::for_each_stmt_block_in_expr(expr, &mut |b| blocks.push(b));
+                for b in blocks {
+                    self.collect_locals_from_stmts(b);
+                }
+            }
         }
     }
 }
@@ -4035,5 +4124,45 @@ mod tests_w97a {
         };
         ctx2.collect_match_bindings(&anon, Some(&Type::Struct("Any".into(), vec![])));
         assert_eq!(ctx2.get_local("_"), None);
+    }
+
+    // w117b：`let r = <if/match/try 表达式>` 初始化式内嵌块里的局部声明必须入
+    // 作用域（否则局部函数/λ 捕获这些名字时查不到类型，捕获被静默丢弃）。
+    #[test]
+    fn test_w117b_collect_locals_from_let_initializer_block() {
+        let mut ctx = TypeInferenceContext::new();
+        let body = vec![Stmt::Let {
+            pattern: Pattern::Binding("r".to_string()),
+            ty: None,
+            value: Expr::If {
+                cond: Box::new(Expr::Bool(true)),
+                then_branch: Box::new(Expr::Block(
+                    vec![Stmt::Var {
+                        pattern: Pattern::Binding("base".to_string()),
+                        ty: Some(Type::Int64),
+                        value: Expr::Integer(10),
+                    }],
+                    None,
+                )),
+                else_branch: None,
+            },
+        }];
+        let f = Function {
+            is_unsafe: false,
+            is_mut: false,
+            is_c_func: false,
+            is_const: false,
+            visibility: crate::ast::Visibility::Public,
+            name: "main".to_string(),
+            type_params: vec![],
+            constraints: vec![],
+            params: vec![],
+            return_type: None,
+            throws: None,
+            body,
+            extern_import: None,
+        };
+        ctx.collect_locals_from_function(&f);
+        assert_eq!(ctx.get_local("base"), Some(&Type::Int64));
     }
 }

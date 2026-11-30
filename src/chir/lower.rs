@@ -1551,6 +1551,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // 取代 w31a 的「裸顶级函数」提升：后者无法传递捕获变量（D5 读错槽），
     // 且返回函数值时与 call_indirect 签名不一致（D4/D6 非法 wasm）。
     let mut localfn_funcs: Vec<Function> = Vec::new();
+    // w117b：λ 体内声明的局部函数（λ 合成函数生成后才能收集），单独持有以
+    // 避免在 all_funcs 已借出 &localfn_funcs 后再改动它。
+    let mut lambda_localfns: Vec<Function> = Vec::new();
     let mut localfn_caps: HashMap<String, Vec<(String, Type)>> = HashMap::new();
     let mut localfn_refcaps: HashMap<String, HashSet<String>> = HashMap::new();
     let mut localfn_infos: HashMap<String, HashMap<String, LocalFuncInfo>> = HashMap::new();
@@ -1702,6 +1705,64 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     }
     let lambda_funcs_owned = lambda_funcs;
     all_funcs.extend(lambda_funcs_owned.iter());
+
+    // w117b：λ 体内声明的局部函数同样按闭包 ABI 提升。λ 合成函数在上面的
+    // 预扫描阶段才生成，故此处补扫（enclosing = λ 合成函数名；捕获链、类上下文
+    // 经 synthetic_owner / lambda_class_map 继承）。此前 `{ => func g(){...}; g() }`
+    // 的 g 从未被提升，调用点解析为空 → 输出 Unit 而非结果。
+    {
+        let caps_lookup: HashMap<&str, &Vec<(String, Type)>> = lambda_caps_list
+            .iter()
+            .map(|(n, c)| (n.as_str(), c))
+            .collect();
+        for lf in &lambda_funcs_owned {
+            let mut fctx = type_ctx.clone();
+            if let Some(caps) = caps_lookup.get(lf.name.as_str()) {
+                for (cn, ct) in *caps {
+                    fctx.add_local(cn.clone(), ct.clone());
+                }
+            }
+            if let Some(cls) = lambda_class_map.get(&lf.name) {
+                fctx.lambda_owner_class = Some(cls.clone());
+                if !fctx.locals.contains_key("this") {
+                    fctx.add_local("this".to_string(), Type::Struct(cls.clone(), vec![]));
+                }
+            }
+            if let Some(cls) = lambda_static_map.get(&lf.name) {
+                fctx.lambda_static_class = Some(cls.clone());
+            }
+            for (n, info) in
+                visible_local_funcs(&lf.name, &localfn_infos, &synthetic_owner)
+            {
+                if !fctx.locals.contains_key(n.as_str()) {
+                    fctx.add_local(n, local_fn_ast_type(&info));
+                }
+            }
+            fctx.collect_locals_from_function(lf);
+            let (mut_names, _declared) = collect_mut_declared_names(&lf.body);
+            let is_static = lambda_static_map.contains_key(&lf.name);
+            let class_ctx = lambda_class_map
+                .get(&lf.name)
+                .map(|c| (c.as_str(), is_static));
+            collect_local_funcs_closure(
+                &lf.body,
+                &lf.name,
+                &fctx,
+                &mut_names,
+                &mut lambda_localfns,
+                &mut localfn_caps,
+                &mut localfn_refcaps,
+                &mut localfn_infos,
+                &mut localfn_boxed,
+                class_ctx,
+                &mut localfn_classes,
+                &mut synthetic_owner,
+            );
+        }
+        // all_funcs 持有 &Function 引用：lambda_localfns 在外层作用域存活至末尾。
+        all_funcs.extend(lambda_localfns.iter());
+    }
+
     // w55c：λ 名 → 捕获列表（供 lower_function 生成捕获载入序言）。
     let mut lambda_caps_map: HashMap<String, Vec<(String, Type)>> =
         lambda_caps_list.into_iter().collect();
@@ -2459,7 +2520,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // 末尾表达式可推断出 Int64，与调用点假设一致（否则调用点按 Int64、函数体
     // 按 Unit 生成 → call_indirect 签名失配 trap）。
     let mut localfn_ret_types: HashMap<String, Type> = HashMap::new();
-    for f in &localfn_funcs {
+    for f in localfn_funcs.iter().chain(lambda_localfns.iter()) {
         if f.return_type.is_some() {
             continue;
         }
@@ -2514,7 +2575,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     }
     // w88b：把推断到的局部函数返回类型并入函数返回类型表（lower_function 与
     // 调用点共用），使无标注局部函数体内 `return v` / 末尾表达式按真实类型返回。
-    for f in &localfn_funcs {
+    for f in localfn_funcs.iter().chain(lambda_localfns.iter()) {
         if f.return_type.is_none() {
             if let Some(ret) = localfn_ret_types.get(&f.name) {
                 func_return_types
@@ -2529,7 +2590,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // 则把 foo 的返回类型定为该局部函数的函数类型。
     {
         let mut localfn_type_of: HashMap<String, Type> = HashMap::new();
-        for f in &localfn_funcs {
+        for f in localfn_funcs.iter().chain(lambda_localfns.iter()) {
             let ret = f
                 .return_type
                 .clone()
@@ -2915,35 +2976,53 @@ fn collect_mut_declared_names(stmts: &[crate::ast::Stmt]) -> (HashSet<String>, H
         muts: &mut HashSet<String>,
         decls: &mut HashSet<String>,
     ) {
+        // w117b：进入表达式内嵌块（`let r = match { case _ => var off = …; func… }`、
+        // if/try 的初始化式等），块内 var/赋值同属本函数作用域。
+        fn walk_expr_blocks(
+            e: &crate::ast::Expr,
+            muts: &mut HashSet<String>,
+            decls: &mut HashSet<String>,
+        ) {
+            let mut blocks: Vec<&[Stmt]> = Vec::new();
+            for_each_stmt_block_in_expr(e, &mut |b| blocks.push(b));
+            for b in blocks {
+                walk(b, muts, decls);
+            }
+        }
         for stmt in stmts {
             match stmt {
-                Stmt::Let { pattern, .. } => {
+                Stmt::Let { pattern, value, .. } => {
                     let mut v = Vec::new();
                     collect_pattern_bound_names(pattern, &mut v);
                     decls.extend(v);
+                    walk_expr_blocks(value, muts, decls);
                 }
-                Stmt::Var { pattern, .. } => {
+                Stmt::Var { pattern, value, .. } => {
                     let mut v = Vec::new();
                     collect_pattern_bound_names(pattern, &mut v);
                     for n in &v {
                         muts.insert(n.clone());
                     }
                     decls.extend(v);
+                    walk_expr_blocks(value, muts, decls);
                 }
-                Stmt::Assign { target, .. } => {
+                Stmt::Const { value, .. } => walk_expr_blocks(value, muts, decls),
+                Stmt::Assign { target, value } => {
                     if let crate::ast::AssignTarget::Var(n) = target {
                         muts.insert(n.clone());
                     }
+                    walk_expr_blocks(value, muts, decls);
                 }
-                Stmt::While { body, .. }
-                | Stmt::WhileLet { body, .. }
-                | Stmt::DoWhile { body, .. }
-                | Stmt::For { body, .. }
-                | Stmt::Loop { body }
-                | Stmt::UnsafeBlock { body } => {
-                    walk(body, muts, decls);
+                _ => {
+                    // w117b：表达式内嵌块（if/if-let/match/try/普通块）中的 var
+                    // 声明与赋值同属本函数作用域。此前未下降，`if` 块内的 var 不被
+                    // 判为可变 → 局部函数按值捕获，修改不回写外层。
+                    let mut blocks: Vec<&[Stmt]> = Vec::new();
+                    for_each_nested_stmt_block(stmt, &mut |b| blocks.push(b));
+                    for b in blocks {
+                        walk(b, muts, decls);
+                    }
                 }
-                _ => {}
             }
         }
     }
@@ -3157,6 +3236,235 @@ fn owning_class_context(program: &Program, func: &Function) -> Option<(String, b
     None
 }
 
+/// w117b：枚举语句中所有「嵌套语句块」的数量级来源——循环体、unsafe 块，以及
+/// 表达式内嵌的块（`{ ... }`）、if/if-let 分支、match 臂、try/catch/finally。
+/// 局部函数与可变变量收集据此跨越表达式内嵌块（此前 `func f` 写在 `if`/`match`
+/// 块内时从未被提升，调用点解析为空 → 静默输出 Unit）。
+pub(crate) fn for_each_nested_stmt_block<'a>(
+    stmt: &'a crate::ast::Stmt,
+    f: &mut dyn FnMut(&'a [crate::ast::Stmt]),
+) {
+    use crate::ast::Stmt;
+    match stmt {
+        Stmt::Let { value, .. }
+        | Stmt::Var { value, .. }
+        | Stmt::Const { value, .. }
+        | Stmt::Expr(value)
+        | Stmt::Return(Some(value)) => for_each_stmt_block_in_expr(value, f),
+        Stmt::Assign { value, .. } => for_each_stmt_block_in_expr(value, f),
+        Stmt::While { cond, body } => {
+            f(body);
+            for_each_stmt_block_in_expr(cond, f);
+        }
+        Stmt::WhileLet { expr, body, .. } => {
+            f(body);
+            for_each_stmt_block_in_expr(expr, f);
+        }
+        Stmt::DoWhile { body, cond } => {
+            f(body);
+            for_each_stmt_block_in_expr(cond, f);
+        }
+        Stmt::For { iterable, body, .. } => {
+            f(body);
+            for_each_stmt_block_in_expr(iterable, f);
+        }
+        Stmt::Loop { body } | Stmt::UnsafeBlock { body } => f(body),
+        Stmt::Assert { left, right, .. } | Stmt::Expect { left, right, .. } => {
+            for_each_stmt_block_in_expr(left, f);
+            for_each_stmt_block_in_expr(right, f);
+        }
+        // LocalFunc 的体由 collect_local_funcs_closure 以新 enclosing 单独递归。
+        _ => {}
+    }
+}
+
+/// w117b：表达式中所有内嵌语句块的遍历（与 [`for_each_nested_stmt_block`] 配套）。
+pub(crate) fn for_each_stmt_block_in_expr<'a>(
+    expr: &'a crate::ast::Expr,
+    f: &mut dyn FnMut(&'a [crate::ast::Stmt]),
+) {
+    use crate::ast::Expr;
+    match expr {
+        Expr::Block(stmts, tail) => {
+            f(stmts.as_slice());
+            if let Some(t) = tail {
+                for_each_stmt_block_in_expr(t, f);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            for_each_stmt_block_in_expr(cond, f);
+            for_each_stmt_block_in_expr(then_branch, f);
+            if let Some(e) = else_branch {
+                for_each_stmt_block_in_expr(e, f);
+            }
+        }
+        Expr::IfLet {
+            expr,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            for_each_stmt_block_in_expr(expr, f);
+            for_each_stmt_block_in_expr(then_branch, f);
+            if let Some(e) = else_branch {
+                for_each_stmt_block_in_expr(e, f);
+            }
+        }
+        Expr::Match { expr, arms } => {
+            for_each_stmt_block_in_expr(expr, f);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    for_each_stmt_block_in_expr(g, f);
+                }
+                for_each_stmt_block_in_expr(&arm.body, f);
+            }
+        }
+        Expr::TryBlock {
+            resources,
+            body,
+            catch_body,
+            finally_body,
+            ..
+        } => {
+            for (_, e) in resources {
+                for_each_stmt_block_in_expr(e, f);
+            }
+            f(body.as_slice());
+            f(catch_body.as_slice());
+            if let Some(fin) = finally_body {
+                f(fin.as_slice());
+            }
+        }
+        // λ 体是独立合成函数：其体内的局部函数由 λ 合成函数自身的收集阶段处理。
+        Expr::Lambda { .. } => {}
+        Expr::Inout(e)
+        | Expr::Unary { expr: e, .. }
+        | Expr::Cast { expr: e, .. }
+        | Expr::Some(e)
+        | Expr::Ok(e)
+        | Expr::Err(e)
+        | Expr::Throw(e)
+        | Expr::Try(e)
+        | Expr::IsType { expr: e, .. }
+        | Expr::PostfixIncr(e)
+        | Expr::PostfixDecr(e)
+        | Expr::PrefixIncr(e)
+        | Expr::PrefixDecr(e)
+        | Expr::Field { object: e, .. }
+        | Expr::TupleIndex { object: e, .. }
+        | Expr::OptionalChain { object: e, .. } => for_each_stmt_block_in_expr(e, f),
+        Expr::Binary { left, right, .. } => {
+            for_each_stmt_block_in_expr(left, f);
+            for_each_stmt_block_in_expr(right, f);
+        }
+        Expr::Invoke {
+            callee,
+            args,
+            named_args,
+        } => {
+            for_each_stmt_block_in_expr(callee, f);
+            for a in args {
+                for_each_stmt_block_in_expr(a, f);
+            }
+            for (_, a) in named_args {
+                for_each_stmt_block_in_expr(a, f);
+            }
+        }
+        Expr::Call {
+            args, named_args, ..
+        }
+        | Expr::ConstructorCall {
+            args, named_args, ..
+        } => {
+            for a in args {
+                for_each_stmt_block_in_expr(a, f);
+            }
+            for (_, a) in named_args {
+                for_each_stmt_block_in_expr(a, f);
+            }
+        }
+        Expr::MethodCall {
+            object,
+            args,
+            named_args,
+            ..
+        } => {
+            for_each_stmt_block_in_expr(object, f);
+            for a in args {
+                for_each_stmt_block_in_expr(a, f);
+            }
+            for (_, a) in named_args {
+                for_each_stmt_block_in_expr(a, f);
+            }
+        }
+        Expr::TrailingClosure {
+            callee,
+            args,
+            closure,
+        } => {
+            for_each_stmt_block_in_expr(callee, f);
+            for a in args {
+                for_each_stmt_block_in_expr(a, f);
+            }
+            for_each_stmt_block_in_expr(closure, f);
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for e in es {
+                for_each_stmt_block_in_expr(e, f);
+            }
+        }
+        Expr::Index { array, index } => {
+            for_each_stmt_block_in_expr(array, f);
+            for_each_stmt_block_in_expr(index, f);
+        }
+        Expr::StructInit { fields, .. } => {
+            for (_, e) in fields {
+                for_each_stmt_block_in_expr(e, f);
+            }
+        }
+        Expr::Range {
+            start,
+            end,
+            step,
+            ..
+        } => {
+            for_each_stmt_block_in_expr(start, f);
+            for_each_stmt_block_in_expr(end, f);
+            if let Some(s) = step {
+                for_each_stmt_block_in_expr(s, f);
+            }
+        }
+        Expr::VariantConst { arg: Some(a), .. } => for_each_stmt_block_in_expr(a, f),
+        Expr::NullCoalesce { option, default } => {
+            for_each_stmt_block_in_expr(option, f);
+            for_each_stmt_block_in_expr(default, f);
+        }
+        Expr::SliceExpr { array, start, end } => {
+            for_each_stmt_block_in_expr(array, f);
+            for_each_stmt_block_in_expr(start, f);
+            for_each_stmt_block_in_expr(end, f);
+        }
+        Expr::MapLiteral { entries } => {
+            for (k, v) in entries {
+                for_each_stmt_block_in_expr(k, f);
+                for_each_stmt_block_in_expr(v, f);
+            }
+        }
+        Expr::Interpolate(parts) => {
+            for p in parts {
+                if let crate::ast::InterpolatePart::Expr(x) = p {
+                    for_each_stmt_block_in_expr(x, f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// w58b：把函数体内的每处 `Stmt::LocalFunc` 合成为一个闭包 ABI 顶级函数，
 /// 并记录声明点构造闭包所需的捕获信息（按名索引到所属函数）。
 #[allow(clippy::too_many_arguments)]
@@ -3325,28 +3633,30 @@ fn collect_local_funcs_closure(
                     out_owners,
                 );
             }
-            Stmt::While { body, .. }
-            | Stmt::WhileLet { body, .. }
-            | Stmt::DoWhile { body, .. }
-            | Stmt::For { body, .. }
-            | Stmt::Loop { body }
-            | Stmt::UnsafeBlock { body } => {
-                collect_local_funcs_closure(
-                    body,
-                    enclosing,
-                    ctx,
-                    mut_names,
-                    out_funcs,
-                    out_caps,
-                    out_refcaps,
-                    out_infos,
-                    out_boxed,
-                    class_ctx,
-                    out_classes,
-                    out_owners,
-                );
+            _ => {
+                // w117b：局部函数可声明在循环体、unsafe 块以及表达式内嵌块
+                //（if/else、if-let、match 臂、try/catch/finally、普通块表达式）中。
+                // 统一遍历这些嵌套语句块，以同一 enclosing/捕获上下文继续收集
+                //（此前仅循环体被下降，`if` 块内的 func 从未被提升）。
+                let mut blocks: Vec<&[crate::ast::Stmt]> = Vec::new();
+                for_each_nested_stmt_block(stmt, &mut |b| blocks.push(b));
+                for b in blocks {
+                    collect_local_funcs_closure(
+                        b,
+                        enclosing,
+                        ctx,
+                        mut_names,
+                        out_funcs,
+                        out_caps,
+                        out_refcaps,
+                        out_infos,
+                        out_boxed,
+                        class_ctx,
+                        out_classes,
+                        out_owners,
+                    );
+                }
             }
-            _ => {}
         }
     }
 }
@@ -3392,8 +3702,18 @@ fn collect_lambdas_from_stmt(
 ) {
     use crate::ast::Stmt;
     match stmt {
-        Stmt::Let { value, .. } | Stmt::Var { value, .. } => {
-            collect_lambdas_from_expr(value, counter, out, caps_out, ctx);
+        Stmt::Let { value, ty, .. } | Stmt::Var { value, ty, .. } => {
+            // w117b：`let f: (Int64) -> Int64 = { k => … }` 的声明类型作为 λ 的
+            // 期望上下文，注入未注解形参/返回类型（此前忽略注解，λ 合成签名与
+            // 调用点按注解推断的签名失配 → call_indirect type mismatch）。
+            collect_lambdas_from_expr_expected(
+                value,
+                ty.as_ref(),
+                counter,
+                out,
+                caps_out,
+                ctx,
+            );
         }
         Stmt::Assign { value, .. } => {
             collect_lambdas_from_expr(value, counter, out, caps_out, ctx);
@@ -4116,6 +4436,8 @@ fn emit_lambda_function(
         // 的结果类型被推断为 Int32（k 未知），与实际 i64 不符（D8）。
         if let crate::ast::Expr::Block(stmts, _) = body {
             sub.collect_locals_from_stmts(stmts);
+            // w117b：λ 体内局部函数的返回类型也须参与推断（见 helper 注释）。
+            crate::chir::type_inference::seed_local_fn_types_in_stmts(stmts, &mut sub);
         }
         sub.infer_expr(body).ok()
     };
@@ -6538,5 +6860,76 @@ main() {\n let c = Cache<String, Int64>()\n let n = Node<String, Int64>(\"a\", 1
         assert_eq!(nargs, 2, "this + 位置实参 5");
         assert_eq!(named.len(), 1, "命名实参 b 应保留");
         assert_eq!(named[0].0, "b");
+    }
+
+    // w117b：局部函数可声明在 if/match/try/普通块等表达式内嵌块中，收集遍历
+    // 必须下降进这些块（此前仅循环体被下降，块内 func 从未提升）。
+    #[test]
+    fn test_w117b_nested_block_walk_finds_localfunc() {
+        let lf = make_func(
+            "inner",
+            vec![],
+            vec![Stmt::Return(Some(Expr::Integer(1)))],
+        );
+        let if_expr = Expr::If {
+            cond: Box::new(Expr::Bool(true)),
+            then_branch: Box::new(Expr::Block(
+                vec![Stmt::LocalFunc(lf)],
+                None,
+            )),
+            else_branch: None,
+        };
+        let stmts = vec![Stmt::Expr(if_expr)];
+        let mut found: Vec<&[Stmt]> = Vec::new();
+        for s in &stmts {
+            for_each_nested_stmt_block(s, &mut |b| found.push(b));
+        }
+        assert_eq!(found.len(), 1);
+        assert!(found[0]
+            .iter()
+            .any(|s| matches!(s, Stmt::LocalFunc(f) if f.name == "inner")));
+    }
+
+    // w117b：`let r = match … { case _ => var off = …; func acc…; acc(1) }` 的
+    // 臂内 var 必须计入可变集合，否则局部函数按值捕获，修改不回写。
+    #[test]
+    fn test_w117b_mut_names_through_let_initializer_match() {
+        let acc = make_func(
+            "acc",
+            vec![make_param("k")],
+            vec![Stmt::Return(Some(Expr::Var("k".to_string())))],
+        );
+        let arm_block = Expr::Block(
+            vec![
+                Stmt::Var {
+                    pattern: crate::ast::Pattern::Binding("off".to_string()),
+                    ty: None,
+                    value: Expr::Integer(100),
+                },
+                Stmt::LocalFunc(acc),
+                Stmt::Expr(Expr::Call {
+                    name: "acc".to_string(),
+                    type_args: None,
+                    args: vec![Expr::Integer(1)],
+                    named_args: vec![],
+                }),
+            ],
+            None,
+        );
+        let match_expr = Expr::Match {
+            expr: Box::new(Expr::Integer(2)),
+            arms: vec![crate::ast::MatchArm {
+                pattern: crate::ast::Pattern::Wildcard,
+                guard: None,
+                body: Box::new(arm_block),
+            }],
+        };
+        let body = vec![Stmt::Let {
+            pattern: crate::ast::Pattern::Binding("r".to_string()),
+            ty: None,
+            value: match_expr,
+        }];
+        let (muts, _decls) = collect_mut_declared_names(&body);
+        assert!(muts.contains("off"), "match 臂内 var 应计入可变集合");
     }
 }

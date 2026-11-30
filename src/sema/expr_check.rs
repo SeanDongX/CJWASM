@@ -828,6 +828,69 @@ fn expr_is_option_like(e: &Expr) -> bool {
     }
 }
 
+/// w117a：按语法形态补出 Option 构造的静态类型——比较上下文里 `Some(x)` /
+/// `None` 的类型推断可能退化为 Unknown，导致 Option 形状判定漏判。
+fn option_syntactic_ty(e: &Expr, type_names: &HashSet<String>) -> Option<Ty> {
+    match e {
+        Expr::Some(inner) => Some(Ty::Option(Box::new(infer_default_ty(inner, type_names)))),
+        Expr::None => Some(Ty::Option(Box::new(Ty::Unknown))),
+        _ => None,
+    }
+}
+
+/// w117a：`rhs` 经 n 次 `Some(..)` 包裹后能否得到 `lhs`（cjc 的
+/// `Option<T> == T` 隐式包裹语义）。返回包裹层数：`rhs` 已与 `lhs` 同型时为
+/// 0；`rhs` 为 None 字面量（`Option<Unknown>`）时按同层 None 处理为 0。
+/// 返回 `None` 表示不可包裹（cjc 拒收该形状）。注意本函数只沿 `lhs` 逐层解包，
+/// 不做反向提升——`T == Option<U>` 已由调用点单独拒收。
+fn option_wrap_layers(lhs: &Ty, rhs: &Ty) -> Option<usize> {
+    if ty_literal_eq(lhs, rhs) {
+        return Some(0);
+    }
+    // None 字面量：静态类型 `Option<Unknown>`，cjc 按接收者类型补全为同层 None。
+    if matches!(rhs, Ty::Option(inner) if **inner == Ty::Unknown) {
+        return Some(0);
+    }
+    if *rhs == Ty::Unknown {
+        // 右侧类型不可判定：保守放行（不制造误报）。
+        return Some(0);
+    }
+    let mut cur = lhs.clone();
+    let mut n = 0usize;
+    while let Ty::Option(inner) = cur {
+        n += 1;
+        cur = *inner;
+        // 左侧载荷不可判定（如另一侧为 None 字面量的 Option<Unknown>）：保守放行。
+        if cur == Ty::Unknown {
+            return Some(n);
+        }
+        if ty_literal_eq(&cur, rhs) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// w117a：类型同一性比较，整/浮点字面量可适配对应数值类别（`3` ↔ `Int64`），
+/// 并递归穿透 Option/元组/数组（`Some(3)` 的 `Option<IntLit>` 与 `Option<Int64>` 同型）。
+fn ty_literal_eq(a: &Ty, b: &Ty) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Ty::IntLit, x) | (x, Ty::IntLit) => x.is_numeric(),
+        (Ty::FloatLit, x) | (x, Ty::FloatLit) => x.is_float(),
+        // 同层位置的 Unknown（多来自 None 字面量的 Option<Unknown> 载荷）视为通配。
+        (Ty::Unknown, _) | (_, Ty::Unknown) => true,
+        (Ty::Option(x), Ty::Option(y)) => ty_literal_eq(x, y),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| ty_literal_eq(x, y))
+        }
+        (Ty::Array(x), Ty::Array(y)) => ty_literal_eq(x, y),
+        _ => false,
+    }
+}
+
 /// 两类型在“同类型”意义下是否兼容（字面量可适配对应类别）。
 fn compatible(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
@@ -12188,6 +12251,30 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w117a：`println`/`print` 对 Result 族实参拒收。
+    ///
+    /// cjc 1.0.5 的 std.core 没有 `Result`/`Ok`/`Err`（实测 `println(Ok(5))`
+    /// 报 `undeclared identifier 'Ok'`，位于 `Ok` token 处；`Result<T,E>` 标注报
+    /// `undeclared type name 'Result'`），而 cjwasm 把三者当作内建枚举接受并
+    /// 打印指针垃圾。打印族允许 Option/Array/String/数值/Bool/Rune（均实现
+    /// ToString），故这里只拒收实测 cjc 拒收的 Result 族构造实参。
+    fn check_print_result_args(&mut self, name: &str, args: &[Expr]) {
+        if !matches!(name, "print" | "println" | "eprint" | "eprintln") {
+            return;
+        }
+        for a in args {
+            match a {
+                Expr::Ok(_) => self.err(
+                    "undeclared identifier 'Ok'（cjc 1.0.5 无内建 Result/Ok/Err）".to_string(),
+                ),
+                Expr::Err(_) => self.err(
+                    "undeclared identifier 'Err'（cjc 1.0.5 无内建 Result/Ok/Err）".to_string(),
+                ),
+                _ => {}
+            }
+        }
+    }
+
     /// 14.1.1(6)：代码插值（`$e` / `$(e)`）要求 e 的静态类型实现 `ToTokens`。
     ///
     /// 保守约束与 `check_interp_to_string` 一致：仅对程序内自定义
@@ -12613,6 +12700,10 @@ impl<'a> Checker<'a> {
                 }
                 let lt = self.check_expr(left);
                 let rt = self.check_expr(right);
+                // w117a：Option 参与 ==/!= 的合法性（cjc 1.0.5 实测语义）。
+                // `Some(..)`/`None` 实参不在 simple_operand 门槛内，故本检查独立于
+                // 后续 gate 执行，仅依赖两侧静态类型与语法形态。
+                self.check_option_eq_shape(op, left, &lt, right, &rt);
                 // 4.18：用户类型重载移位运算符时校验右操作数是否匹配其形参类型
                 // （不受下方“可静态确定操作数”门槛限制，覆盖 `c << (4 as C)`）。
                 self.check_overloaded_shift_arg(op, &lt, right);
@@ -12743,6 +12834,8 @@ impl<'a> Checker<'a> {
                 for (_, a) in named_args {
                     self.check_expr(a);
                 }
+                // w117a：println/print 对 Result 族实参拒收（cjc 1.0.5 无内建 Result）。
+                self.check_print_result_args(name, args);
                 // 2.1.3(4)/2.3.1(1)：基础类型转换的合法性（Bool↔数值、Rune↔数值）。
                 self.check_builtin_conversion(name, args, &arg_tys);
                 // 10.1.2.1：自由函数重载集完整时，位置实参个数/类型无法匹配任一重载则报错。
@@ -15112,6 +15205,66 @@ impl<'a> Checker<'a> {
                 Type::Function { .. }
             ),
             _ => false,
+        }
+    }
+
+    /// w117a：`==`/`!=` 是 `lhs.op_eq(rhs)` 的实例化（cjc 1.0.5 实测）：
+    /// - `Option<U> == T`（裸值在右）：裸值被隐式包裹成 `Some(T)` 后比较，合法；
+    /// - `T == Option<U>`（裸值在左）：裸类型没有接受 Option 的 op_eq，cjc 拒收；
+    /// - `Option<U> == Option<V>`：右侧须能逐层 Some 包裹成左侧类型，否则拒收
+    ///   （`o: Option<Int64> == oo: Option<Option<Int64>>` 非法）。
+    fn check_option_eq_shape(
+        &mut self,
+        op: &BinOp,
+        left: &Expr,
+        lt: &Ty,
+        right: &Expr,
+        rt: &Ty,
+    ) {
+        if !matches!(op, BinOp::Eq | BinOp::NotEq) {
+            return;
+        }
+        // 程序内定义了该运算符重载时关闭对应规则，避免误伤合法重载。
+        if self.overloaded_ops.contains(overload_name(op)) {
+            return;
+        }
+        // `as T` 的静态结果按 cjc 口径是 `Option<T>`（4.28 a26 正例：
+        // `"hi" as String == s` 中左侧为 Option<String>），但本实现的 Cast 臂
+        // 返回 T。可选链形态同理。这类语法形态一律保守放行。
+        if expr_is_option_like(left) {
+            return;
+        }
+        // `Some(x)`/`None` 在比较上下文中的静态类型可能推断为 Unknown，
+        // 按语法形态补出 Option<载荷>，使 `3 == Some(3)`、`o == Some("x")` 可判定。
+        let lt_eff: Ty = if *lt == Ty::Unknown {
+            option_syntactic_ty(left, &self.type_names).unwrap_or_else(|| lt.clone())
+        } else {
+            lt.clone()
+        };
+        let rt_eff: Ty = if *rt == Ty::Unknown {
+            option_syntactic_ty(right, &self.type_names).unwrap_or_else(|| rt.clone())
+        } else {
+            rt.clone()
+        };
+        if !matches!(lt_eff, Ty::Option(_)) && matches!(rt_eff, Ty::Option(_)) {
+            if lt.is_definite() && !matches!(lt, Ty::User(_) | Ty::Func { .. }) {
+                self.err(format!(
+                    "invalid binary operator '{}' on type '{}' and '{}'（裸类型未定义接受 Option 的 op_eq）",
+                    bin_symbol(op),
+                    lt.name(),
+                    rt_eff.name()
+                ));
+            }
+        } else if matches!(lt_eff, Ty::Option(_))
+            && matches!(rt_eff, Ty::Option(_))
+            && option_wrap_layers(&lt_eff, &rt_eff).is_none()
+        {
+            self.err(format!(
+                "invalid binary operator '{}' on type '{}' and '{}'（右侧 Option 无法隐式包裹到左侧类型）",
+                bin_symbol(op),
+                lt_eff.name(),
+                rt_eff.name()
+            ));
         }
     }
 

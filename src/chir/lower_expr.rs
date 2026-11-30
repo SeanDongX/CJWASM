@@ -18486,10 +18486,47 @@ impl<'a> LoweringContext<'a> {
     /// 而非比较堆指针）。返回 i32 布尔表达式；None 表示不处理（交回通用指针比较）。
     fn try_lower_value_eq(&mut self, left: &CHIRExpr, right: &CHIRExpr) -> Option<CHIRExpr> {
         use crate::ast::Type;
+        // w117a：Option 左操作数 —— cjc 的 `==`/`!=` 以 `Option<T>` 为接收者，
+        // 右侧裸值被逐层隐式包裹成 `Some(..)` 后按值比较（cjc 1.0.5 实测：
+        // `o: Option<Int64> == 3` → true；`oo: Option<Option<Int64>> == 3` → true；
+        // `oo == Some(3)` → true；反向 `3 == o` 由 cjc 拒收，sema 负责报错）。
+        // None 字面量（载荷 Nothing）按左侧同层 None 处理。
+        if let Some(inner) = Self::option_payload_type(&left.ty) {
+            // `Option<函数类型>` 采用可空闭包指针表示（见 lower_option_some），
+            // 不是 [tag][payload] 盒；保持原有的两侧 Option 值比较路径。
+            if matches!(inner, Type::Function { .. }) {
+                return if Self::option_payload_type(&right.ty).is_some() {
+                    self.lower_option_eq(left.clone(), right.clone(), &inner)
+                } else {
+                    None
+                };
+            }
+            if matches!(Self::option_payload_type(&right.ty), Some(Type::Nothing)) {
+                let none = self.lower_option_none(inner.clone());
+                return self.lower_option_eq(left.clone(), none, &inner);
+            }
+            if let Some(rhs) = self.lift_option_rhs(&left.ty, right.clone()) {
+                return self.lower_option_eq(left.clone(), rhs, &inner);
+            }
+            // 无法隐式包裹（如 `Option<Int64> == Option<Option<Int64>>`）：
+            // 不做有风险的同深度载荷比较，交回调用方（sema 会拒收该形状）。
+            return None;
+        }
+        // w117a：反向形态——左侧是 `as T`（cjc 中结果为 Option<T>，本实现的
+        // Cast 臂静态类型为 T）等「静态类型为 T、语义为 Option<T>」的表达式，
+        // 右侧为 Option<T>：同样把左侧包裹成 Some(..) 后按值比较。
+        if let Some(inner) = Self::option_payload_type(&right.ty) {
+            if matches!(inner, Type::Function { .. }) {
+                return None;
+            }
+            if let Some(lhs) = self.lift_option_rhs(&right.ty, left.clone()) {
+                return self.lower_option_eq(lhs, right.clone(), &inner);
+            }
+            return None;
+        }
         let ty = match (&left.ty, &right.ty) {
             (a @ Type::Array(_), Type::Array(_)) => a.clone(),
             (a @ Type::Tuple(_), Type::Tuple(_)) => a.clone(),
-            (a @ Type::Option(_), Type::Option(_)) => a.clone(),
             // w90a（g10/g14）：Range 按四字段（start/end/step/inclusive）值比较。
             // 此前 Range 落到通用指针比较（`1..100:2` 与等价 Range 值地址不同 →
             // 恒不等），使 `Assert.equals(rangeA, rangeB)` 在 checked 下误 trap。
@@ -18499,16 +18536,95 @@ impl<'a> LoweringContext<'a> {
             (a @ Type::Struct(n, _), Type::Struct(m, _)) if n == "Range" && m == "Range" => {
                 a.clone()
             }
-            (a @ Type::Struct(n, _), _) if n == "Option" => {
-                if Self::option_payload_type(&right.ty).is_some() {
-                    a.clone()
-                } else {
-                    return None;
-                }
-            }
             _ => return None,
         };
         self.lower_eq_bool(left.clone(), right.clone(), &ty)
+    }
+
+    /// w117a：按 cjc 的隐式 `Some` 包裹语义，把 `value` 提升到 `target` 类型。
+    /// 已同型则原样返回；`target = Option<U>` 时递归提升到 `U` 再包一层 `Some(..)`；
+    /// 字面量可按数值/Bool/Rune/String 类别适配到目标标量类型。
+    /// 返回 `None` 表示不可提升（由 sema 拒收该比较形状）。
+    fn lift_option_rhs(
+        &mut self,
+        target: &crate::ast::Type,
+        value: CHIRExpr,
+    ) -> Option<CHIRExpr> {
+        if Self::option_ty_eq(target, &value.ty) {
+            return Some(value);
+        }
+        if let Some(v) = self.adapt_literal_value(value.clone(), target) {
+            if &v.ty == target {
+                return Some(v);
+            }
+        }
+        if let Some(inner) = Self::option_payload_type(target) {
+            let lifted = self.lift_option_rhs(&inner, value)?;
+            return Some(self.wrap_value_in_option(lifted, inner));
+        }
+        None
+    }
+
+    /// w117a：Option 类型等价判定——`Type::Option(T)` 与解析 `Option<T>` 注解得到
+    /// 的 `Struct("Option", [T])` 同义（嵌套层递归比较）。
+    fn option_ty_eq(a: &crate::ast::Type, b: &crate::ast::Type) -> bool {
+        if a == b {
+            return true;
+        }
+        match (Self::option_payload_type(a), Self::option_payload_type(b)) {
+            (Some(x), Some(y)) => {
+                // None 字面量（载荷 Nothing）的 [tag=0] 盒可视为任意 Option 类型
+                //（cjc：`oo: Option<Option<Int64>> == Some(None)` 合法，None 按层补全）。
+                if matches!(x, crate::ast::Type::Nothing)
+                    || matches!(y, crate::ast::Type::Nothing)
+                {
+                    return true;
+                }
+                Self::option_ty_eq(&x, &y)
+            }
+            _ => false,
+        }
+    }
+
+    /// w117a：按目标标量类型适配字面量（`3` → UInt8、`1.5` → Float32 等）。
+    /// 非字面量或类别不匹配返回 `None`。
+    fn adapt_literal_value(
+        &self,
+        value: CHIRExpr,
+        target: &crate::ast::Type,
+    ) -> Option<CHIRExpr> {
+        use crate::ast::Type;
+        let same_category = match &value.kind {
+            CHIRExprKind::Integer(_) => matches!(
+                target,
+                Type::Int8
+                    | Type::Int16
+                    | Type::Int32
+                    | Type::Int64
+                    | Type::IntNative
+                    | Type::UInt8
+                    | Type::UInt16
+                    | Type::UInt32
+                    | Type::UInt64
+                    | Type::UIntNative
+            ),
+            CHIRExprKind::Float(_) | CHIRExprKind::Float32(_) => {
+                matches!(target, Type::Float16 | Type::Float32 | Type::Float64)
+            }
+            CHIRExprKind::Bool(_) => matches!(target, Type::Bool),
+            CHIRExprKind::Rune(_) => matches!(target, Type::Rune),
+            CHIRExprKind::String(_) => matches!(target, Type::String),
+            _ => false,
+        };
+        if !same_category {
+            return None;
+        }
+        let want = match target {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let casted = self.insert_cast_if_needed(value, want);
+        Some(CHIRExpr::new(casted.kind, target.clone(), want))
     }
 
     /// w60b：按静态类型生成值相等判断（i32 0/1）。仅覆盖 cjc 内建可比较类型；
@@ -22232,6 +22348,41 @@ impl<'a> LoweringContext<'a> {
         false
     }
 
+    /// w117b：是否存在「按运行期 type-id 虚派发」的候选实现（类子类型 + 接口的
+    /// 结构体实现者）。属性 setter 的虚派发需要在 lowering 实参前判断，以免对
+    /// 无候选的普通字段赋值做投机 lowering（重复 lowering λ 会推进 lambda_counter，
+    /// 使合成 λ 编号与预扫描错位 → call_indirect 失配 trap）。
+    pub(crate) fn has_dispatch_candidates(
+        &self,
+        static_cls: &str,
+        method: &str,
+        arity: usize,
+    ) -> bool {
+        for c in self.class_dispatch.all_classes.iter() {
+            if self.class_dispatch.generic_templates.contains(c) {
+                continue;
+            }
+            if !self.class_dispatch.is_subtype(c, static_cls) {
+                continue;
+            }
+            if self.resolve_class_method(c, method, arity).is_some() {
+                return true;
+            }
+        }
+        if !self.class_dispatch.type_ids.contains_key(static_cls) {
+            for (s, iface) in &self.class_dispatch.struct_impls {
+                if iface.as_str() == static_cls
+                    || self.class_dispatch.is_subtype(iface.as_str(), static_cls)
+                {
+                    if self.class_dispatch.struct_type_ids.contains_key(s) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn resolve_class_method(&self, class: &str, method: &str, arity: usize) -> Option<(u32, String)> {
         let mut queue: Vec<String> = vec![class.to_string()];
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -22496,7 +22647,7 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
-    fn build_virtual_dispatch(
+    pub(crate) fn build_virtual_dispatch(
         &mut self,
         static_cls: &str,
         method: &str,
@@ -23493,7 +23644,7 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// 目标类型名是否为本程序已知的类或接口。
-    fn is_known_class_type(&self, name: &str) -> bool {
+    pub(crate) fn is_known_class_type(&self, name: &str) -> bool {
         self.class_dispatch.type_ids.contains_key(name)
             // w74d：实现接口的结构体也带 RTTI 头，可做运行期类型判别。
             || self.class_dispatch.struct_type_ids.contains_key(name)
@@ -23548,7 +23699,7 @@ impl<'a> LoweringContext<'a> {
     /// 永不出现于任何实例，若以它作派发起点会把候选集错配到模板/模板子类，
     /// 漏掉实际的特化子类实例（运行期 tag 命中不了 → 落回零值）。此处返回
     /// 已存在的特化名，否则回退原类名。
-    fn dispatch_class_name(&self, obj_ty: &crate::ast::Type, raw: &str) -> String {
+    pub(crate) fn dispatch_class_name(&self, obj_ty: &crate::ast::Type, raw: &str) -> String {
         if let crate::ast::Type::Struct(n, ta) = obj_ty {
             if !ta.is_empty() {
                 let mangled = crate::monomorph::mangle_name(n, ta);

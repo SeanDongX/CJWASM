@@ -1995,6 +1995,71 @@ impl<'a> LoweringContext<'a> {
             Some(crate::ast::Type::Struct(n, _)) => n.clone(),
             _ => return Ok(None),
         };
+        // w117b：`obj.prop = v` 的 setter 同样需要按运行期 type-id 虚派发。
+        // 此前只按静态类型直连 `Cls.__set_prop`：父类/接口类型引用指向覆写
+        // setter 的子类时仍调用基类 setter（m10 类），接口类型则因声明处无
+        // setter 实现而回退为字段写入 → 写到错误偏移（m8 类，读回 0）。
+        // 静态类型为类型名本身（`C.p = v` 静态属性）时跳过，交给原路径。
+        let is_type_name_receiver = matches!(
+            &obj_expr,
+            crate::ast::Expr::Var(n) if self.class_names.contains(n)
+        );
+        if !is_type_name_receiver {
+            let setter_field = format!("__set_{}", field);
+            let dispatch_cls = match &obj_ty {
+                Some(t) => self.dispatch_class_name(t, &cls),
+                None => cls.clone(),
+            };
+            if self.is_known_class_type(&dispatch_cls)
+                && self.has_dispatch_candidates(&dispatch_cls, &setter_field, 2)
+            {
+                // 属性值静态类型：沿类链找 `Cls.__set_prop$2` 签名的第二形参；
+                // 接口声明无实现时退回表达式自身推断类型。
+                let mut expected_ty: Option<crate::ast::Type> = None;
+                let mut cur = Some(cls.clone());
+                let mut guard = 0usize;
+                while let Some(c) = cur {
+                    if guard > 64 {
+                        break;
+                    }
+                    guard += 1;
+                    let key = format!("{}.{}$2", c, setter_field);
+                    if let Some(sig) = self.type_ctx.functions.get(&key) {
+                        expected_ty = sig.params.get(1).cloned();
+                        break;
+                    }
+                    cur = self.class_extends.get(&c).cloned();
+                }
+                if expected_ty.is_none() {
+                    expected_ty = self.type_ctx.infer_expr(value).ok();
+                }
+                let recv = self.lower_expr(&obj_expr)?;
+                let recv = self.insert_cast_if_needed(recv, wasm_encoder::ValType::I32);
+                let mut val = match &expected_ty {
+                    Some(t) => self.lower_expr_expected(value, Some(t))?,
+                    None => self.lower_expr(value)?,
+                };
+                if let Some(t) = &expected_ty {
+                    val = self.coerce_value_to_any(val, Some(t));
+                    let w = match t {
+                        crate::ast::Type::Unit | crate::ast::Type::Nothing => {
+                            wasm_encoder::ValType::I32
+                        }
+                        t => t.to_wasm(),
+                    };
+                    val = self.insert_cast_if_needed(val, w);
+                }
+                if let Some(e) = self.build_virtual_dispatch(
+                    &dispatch_cls,
+                    &setter_field,
+                    vec![recv, val],
+                    crate::ast::Type::Unit,
+                    wasm_encoder::ValType::I32,
+                ) {
+                    return Ok(Some(CHIRStmt::Expr(e)));
+                }
+            }
+        }
         let mangled = format!("{}.__set_{}", cls, field);
         let func_idx = self.func_indices.get(&format!("{}${}", mangled, 2))
             .or_else(|| self.func_indices.get(&mangled))
