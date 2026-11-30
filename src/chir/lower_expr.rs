@@ -21199,6 +21199,38 @@ impl<'a> LoweringContext<'a> {
         None
     }
 
+    /// w103a：结构体实现接口但未覆写某方法时，沿「结构体所实现的接口链」解析
+    /// 接口默认方法实现。结构体未登记到 `class_dispatch.supers`，`resolve_class_method`
+    /// 从结构体自身出发查不到接口默认体；接口静态类型上的多实现者派发会因该结构体
+    /// 不产生候选，把虚调用降为唯一覆写者的静态直调（误派发：`Sq <: I` 未覆写 `f`
+    /// 时被当成 `Rect.f`，读错字段偏移）。仅在结构体自身解析不到方法时使用：在其
+    /// 直接实现的、位于 `static_cls` 继承链上的接口中按名字排序取第一个可解析的
+    /// 默认实现（确定性；接口自身无该默认体时 `resolve_class_method` 会沿父接口上溯）。
+    fn resolve_struct_iface_default(
+        &self,
+        s: &str,
+        static_cls: &str,
+        method: &str,
+        arity: usize,
+    ) -> Option<(u32, String)> {
+        let mut ifaces: Vec<&str> = self
+            .class_dispatch
+            .struct_impls
+            .iter()
+            .filter(|(sn, _)| sn == s)
+            .map(|(_, i)| i.as_str())
+            .filter(|i| self.class_dispatch.is_subtype(i, static_cls))
+            .collect();
+        ifaces.sort_unstable();
+        ifaces.dedup();
+        for i in ifaces {
+            if let Some(r) = self.resolve_class_method(i, method, arity) {
+                return Some(r);
+            }
+        }
+        None
+    }
+
     /// w65c：严格按 arity 匹配某类（含父类链）上的方法（仅命中 `name$arity`
     /// 修饰名，不回退裸名）。用于一元运算符（`-`/`!`/`~`）与调用运算符等
     /// 「与二元同名但 arity 不同」的重载：parser 把一元 `-` 与二元 `-` 都命名
@@ -21537,7 +21569,12 @@ impl<'a> LoweringContext<'a> {
                             continue;
                         }
                     }
-                    if let Some((fi, key)) = self.resolve_class_method(s, method, arity) {
+                    // w103a：结构体自身未覆写时回退到其实现的接口默认方法，避免
+                    // 该实现者无候选、多实现者虚派发被降为另一覆写者的静态直调。
+                    if let Some((fi, key)) = self
+                        .resolve_class_method(s, method, arity)
+                        .or_else(|| self.resolve_struct_iface_default(s, static_cls, method, arity))
+                    {
                         struct_cands.push((sid as i64, fi, key));
                     }
                 }

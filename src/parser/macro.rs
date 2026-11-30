@@ -1206,8 +1206,13 @@ fn build_struct_equatable(
     vec![op_eq, op_ne]
 }
 
-/// struct/class 派生展开入口。`derives` 为 `@Derive[...]` 的接口名列表。
-/// 仅当类型非泛型时才展开（泛型派生留待后续期）。
+/// struct 派生展开入口。`derives` 为 `@Derive[...]` 的接口名列表。
+///
+/// w103b：泛型 struct 也展开派生。合成方法的 `this`/参数类型写成
+/// `Struct(Name, [TypeParam(T)..])`（与手写泛型 struct 方法一致），方法体保留
+/// 字段读取等无类型标注的表达式；随后由 monomorph 的泛型结构体方法特化
+/// （`Name.method` → `Name$Args.method`）按实例化代入 `T`，cjc 亦为每个可见
+/// 实例化生成派生实现。泛型模板方法本身不会被调用（调用点解析到特化名）。
 pub(crate) fn expand_derives_for_struct(
     type_name: &str,
     type_params: &[String],
@@ -1220,11 +1225,11 @@ pub(crate) fn expand_derives_for_struct(
     derives: &[String],
 ) -> Vec<crate::ast::Function> {
     let mut out = Vec::new();
-    if !type_params.is_empty() {
-        return out;
-    }
     let has = |n: &str| derives.iter().any(|d| d == n);
-    let type_args: Vec<crate::ast::Type> = Vec::new();
+    let type_args: Vec<crate::ast::Type> = type_params
+        .iter()
+        .map(|t| crate::ast::Type::TypeParam(t.clone()))
+        .collect();
     if has("ToString") && !derive_has_method(&format!("{}.toString", type_name), methods, pending) {
         out.push(build_struct_to_string(
             type_name,
@@ -1627,6 +1632,38 @@ mod tests {
         let lits = to_string_literals(&prog, "S.toString").expect("应合成 toString 插值体");
         assert!(lits.iter().any(|s| s == "a: "), "{:?}", lits);
         assert!(!lits.iter().any(|s| s == "b: "), "被排除字段不应出现: {:?}", lits);
+    }
+
+    /// w103b：泛型 struct 也展开派生。合成方法的 this/o 类型保留类型形参
+    /// （`Box<T>`），待 monomorph 的泛型结构体方法特化按实例化代入为
+    /// `Box$Int64.toString`；字面量前缀仍为主体名 `Box(`。
+    #[test]
+    fn test_derive_generic_to_string_keeps_type_param() {
+        let prog = parse_program_ok(
+            "@Derive[ToString, Equatable]\nstruct Box<T> {\n    let value: T\n}\n",
+        );
+        let f = prog
+            .functions
+            .iter()
+            .find(|f| f.name == "Box.toString")
+            .expect("泛型 struct 应合成 toString");
+        let expect_self = crate::ast::Type::Struct(
+            "Box".to_string(),
+            vec![crate::ast::Type::TypeParam("T".to_string())],
+        );
+        assert_eq!(f.params[0].ty, expect_self, "this 类型应为 Box<T>");
+        let lits = to_string_literals(&prog, "Box.toString").expect("应合成插值体");
+        assert_eq!(lits.first().map(String::as_str), Some("Box("));
+        assert!(lits.iter().any(|s| s == "value: "), "{:?}", lits);
+        let eq = prog
+            .functions
+            .iter()
+            .find(|f| f.name == "Box.op_eq")
+            .expect("泛型 struct 应合成 op_eq");
+        assert_eq!(
+            eq.params[1].ty, expect_self,
+            "op_eq 的 o 类型应为 Box<T>"
+        );
     }
 
     // ---- w102b：@DeriveOrder 校验 与 @DeriveInclude 顺序位 ----

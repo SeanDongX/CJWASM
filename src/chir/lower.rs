@@ -5849,6 +5849,46 @@ mod tests {
     }
 
     #[test]
+    fn test_w103a_struct_iface_default_candidate() {
+        // w103a：接口默认方法 + 多 struct 实现者。未覆写者 Sq 不产生自身方法，
+        // 派发候选应回退解析到接口默认体 I.f；与覆写者 Rect.f 一起构成多候选
+        // （按运行期 type-id if 链派发）。此前 Sq 无候选，唯一候选 Rect.f 被
+        // 降为静态直调，Sq 值按 Rect 字段偏移读取（误派发）。
+        let src = "interface I {\n func f(): Int64 { return 100 }\n}\n\
+             struct Sq <: I {\n let s: Int64\n init(s: Int64) { this.s = s }\n }\n\
+             struct Rect <: I {\n var w: Int64\n init(w: Int64) { this.w = w }\n public func f(): Int64 { return w }\n }\n\
+             main(): Int64 {\n let a: I = Sq(7)\n let b: I = Rect(5)\n return a.f() + b.f()\n}";
+        let p = parse_and_lower(src);
+        // CHIR 的 func_idx 是 wasm 函数索引空间：前 4 个为 WASI 导入
+        // （fd_write/proc_exit/clock_time_get/random_get），用户函数从 4 起，
+        // 与 lower_program 中 `idx = import_offset + i` 一致。
+        const IMPORT_OFFSET: usize = 4;
+        let idx_of = |n: &str| {
+            p.functions
+                .iter()
+                .position(|f| f.name == n)
+                .map(|i| i + IMPORT_OFFSET)
+                .unwrap_or_else(|| panic!("缺少函数 {n}"))
+        };
+        let if_f = idx_of("I.f");
+        let rect_f = idx_of("Rect.f");
+        let main = p.functions.iter().find(|f| f.name == "main").expect("main 应存在");
+        let dbg = format!("{:?}", main.body);
+        assert!(
+            dbg.contains(&format!("func_idx: {}", if_f)),
+            "Sq 的接口默认方法候选应解析到 I.f(func_idx={if_f})"
+        );
+        assert!(
+            dbg.contains(&format!("func_idx: {}", rect_f)),
+            "Rect 覆写者候选应保留 Rect.f(func_idx={rect_f})"
+        );
+        assert!(
+            dbg.contains("If"),
+            "多候选应生成 type-id if 链而非静态直调"
+        );
+    }
+
+    #[test]
     fn test_w74d_struct_iface_field_offset_shift() {
         // w74d：实现接口的 struct 字段偏移整体 +4（RTTI 头）；未实现接口的
         // struct 保持从 0 起。
