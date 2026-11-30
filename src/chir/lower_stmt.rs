@@ -996,6 +996,14 @@ impl<'a> LoweringContext<'a> {
                         let stmt = self.lower_for_gc_array(var, arr_chir, body)?;
                         return Ok(stmt);
                     }
+                    // 阶段 15b：`Array<(String,Int64)>` 元素为 GC 元组 ref
+                    // （`$GArr$GTuple$Str$I64`），走 GC array 迭代。
+                    if crate::chir::gc::is_str_i64_tuple_array(&arr_chir.ty)
+                        && self.gc_types.array_index_of(&arr_chir.ty).is_some()
+                    {
+                        let stmt = self.lower_for_gc_array(var, arr_chir, body)?;
+                        return Ok(stmt);
+                    }
                     // w70b（项 1）：优先采用「实际降低结果」的类型判定数组元素宽度
                     //（zip(b) 部分应用闭包的调用运行期返回 Array<(T,R)>，但注解静态
                     // 类型为 Iterator<(T,R)>；降低结果的 ty 已在 Call 分支修正）。

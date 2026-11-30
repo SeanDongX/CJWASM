@@ -1796,6 +1796,28 @@ impl CHIRCodeGen {
                     },
                 });
             }
+            // 阶段 15b：`$GArr$GTuple$Str$I64 = (array (mut (ref null $GTuple$Str$I64)))`
+            // —— 紧跟元组 struct 之后（与 reindex_arraylists 的索引分配同序）。
+            if let (Some(ai), Some(ti)) = (
+                self.gc_types.str_i64_tuple_array_type_index,
+                self.gc_types.str_i64_tuple_type_index,
+            ) {
+                let _ = ai;
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            element_type: StorageType::Val(ValType::Ref(wasm_encoder::RefType {
+                                nullable: true,
+                                heap_type: wasm_encoder::HeapType::Concrete(ti),
+                            })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
             if !subtypes.is_empty() {
                 let n = subtypes.len() as u32;
                 types.ty().rec(subtypes);
@@ -16658,8 +16680,92 @@ impl CHIRCodeGen {
                     }
                     opened += 1;
                 }
+                CHIRPattern::Tuple { elements } => {
+                    // 阶段 15b：GC 元组（`$GTuple$Str$I64`）pattern 读取——按
+                    // struct.get 逐分量取值（不再走线性 8B 槽路径）。仅绑定 /
+                    // I64 常量条件参与判别（String 常量在 linear 路径亦为通配）。
+                    use crate::chir::CHIRTuplePatElem;
+                    let tup_idx = match self.gc_types.str_i64_tuple_type_index_of(&subject.ty) {
+                        Some(i) => i,
+                        None => {
+                            // 非目标元组：按通配处理（与线性路径的「不支持即通配」一致）。
+                            self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, false, func);
+                            for _ in 0..opened {
+                                func.instruction(&Instruction::End);
+                            }
+                            return;
+                        }
+                    };
+                    let emit_field = |f: &mut wasm_encoder::Function,
+                                      me: &Self,
+                                      s: &CHIRExpr,
+                                      idx: u32,
+                                      fld: u32| {
+                        me.emit_expr(s, f);
+                        f.instruction(&Instruction::RefAsNonNull);
+                        f.instruction(&Instruction::StructGet {
+                            struct_type_index: idx,
+                            field_index: fld,
+                        });
+                    };
+                    let has_condition = elements
+                        .iter()
+                        .any(|e| matches!(e, CHIRTuplePatElem::Literal { .. }));
+                    // 绑定（无条件执行；守卫可读取绑定值）。
+                    for e in elements {
+                        if let CHIRTuplePatElem::Binding { index, local_idx, .. } = e {
+                            emit_field(func, self, subject, tup_idx, *index as u32);
+                            func.instruction(&Instruction::LocalSet(*local_idx));
+                        }
+                    }
+                    if has_condition {
+                        let mut ci = 0;
+                        for e in elements {
+                            if let CHIRTuplePatElem::Literal { index, value, wasm_ty } = e {
+                                emit_field(func, self, subject, tup_idx, *index as u32);
+                                match wasm_ty {
+                                    ValType::I64 => {
+                                        func.instruction(&Instruction::I64Const(*value));
+                                        func.instruction(&Instruction::I64Eq);
+                                    }
+                                    _ => {
+                                        func.instruction(&Instruction::I32Const(*value as i32));
+                                        func.instruction(&Instruction::I32Eq);
+                                    }
+                                }
+                                if ci > 0 {
+                                    func.instruction(&Instruction::I32And);
+                                }
+                                ci += 1;
+                            }
+                        }
+                        if let Some(guard_expr) = &arm.guard {
+                            self.emit_expr(guard_expr, func);
+                            if !self.expr_produces_wasm_value_ctx(guard_expr) {
+                                func.instruction(&Instruction::I32Const(0));
+                            } else if guard_expr.wasm_ty == ValType::I64 {
+                                func.instruction(&Instruction::I32WrapI64);
+                            }
+                            if ci > 0 {
+                                func.instruction(&Instruction::I32And);
+                            }
+                        }
+                        func.instruction(&Instruction::If(block_ty));
+                        self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
+                        func.instruction(&Instruction::Else);
+                        if is_last {
+                            emit_zero(result_ty, func);
+                        }
+                        opened += 1;
+                    } else {
+                        self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, false, func);
+                        for _ in 0..opened {
+                            func.instruction(&Instruction::End);
+                        }
+                        return;
+                    }
+                }
                 _ => {
-                    // 其它模式不适用于 GC ref；按通配处理。
                     self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, false, func);
                     for _ in 0..opened {
                         func.instruction(&Instruction::End);
@@ -19628,6 +19734,7 @@ fn emit_zero_gc(
                 let is_array = gc.string_type_index == Some(idx)
                     || gc.string_array_type_index == Some(idx)
                     || gc.any_array_type_index == Some(idx)
+                    || gc.str_i64_tuple_array_type_index == Some(idx)
                     || gc.arrays.values().any(|a| a.type_index == idx);
                 if is_array {
                     func.instruction(&Instruction::I32Const(0));

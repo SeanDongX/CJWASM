@@ -25580,6 +25580,7 @@ impl<'a> LoweringContext<'a> {
         elem_types: Option<&[Type]>,
         prefix: &[usize],
         out: &mut Vec<crate::chir::CHIRTuplePatElem>,
+        gc_tuple: bool,
     ) {
         for (i, p) in pats.iter().enumerate() {
             let et = elem_types.and_then(|v| v.get(i)).cloned();
@@ -25627,7 +25628,7 @@ impl<'a> LoweringContext<'a> {
                     let ty = et.unwrap_or(crate::ast::Type::Int64);
                     let wasm = match &ty {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                        t => t.to_wasm(),
+                        t => if gc_tuple { self.gc_wasm_ty(t) } else { t.to_wasm() },
                     };
                     self.local_ast_types.insert(name.clone(), ty);
                     let local_idx = self.alloc_local_typed(name.clone(), wasm);
@@ -25720,7 +25721,7 @@ impl<'a> LoweringContext<'a> {
                     } else {
                         let wasm = match ty {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                            t => t.to_wasm(),
+                            t => if gc_tuple { self.gc_wasm_ty(t) } else { t.to_wasm() },
                         };
                         self.local_ast_types.insert(binding.clone(), ty.clone());
                         let local_idx = self.alloc_local_typed(binding.clone(), wasm);
@@ -25737,7 +25738,7 @@ impl<'a> LoweringContext<'a> {
                         Some(crate::ast::Type::Tuple(ts)) => Some(ts.clone()),
                         _ => None,
                     };
-                    self.lower_tuple_pat_into(inner, inner_types.as_deref(), &path, out);
+                    self.lower_tuple_pat_into(inner, inner_types.as_deref(), &path, out, gc_tuple);
                 }
                 _ => {
                     if !nested {
@@ -25874,8 +25875,11 @@ impl<'a> LoweringContext<'a> {
                     Some(crate::ast::Type::Tuple(ts)) => Some(ts.clone()),
                     _ => None,
                 };
+                // 阶段 15b：目标元组按 GC struct 表示读取分量（局部类型用 GC 表示）。
+                let gc_tuple = subject_ty
+                    .map_or(false, |t| self.gc_types.str_i64_tuple_type_index_of(t).is_some());
                 let mut elements = Vec::new();
-                self.lower_tuple_pat_into(pats, elem_types.as_deref(), &[], &mut elements);
+                self.lower_tuple_pat_into(pats, elem_types.as_deref(), &[], &mut elements, gc_tuple);
                 Ok(CHIRPattern::Tuple { elements })
             }
             crate::ast::Pattern::Struct { name, fields } => {

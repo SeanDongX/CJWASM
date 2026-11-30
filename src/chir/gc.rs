@@ -258,6 +258,13 @@ pub struct GcTypeMap {
     pub tuple_proto: bool,
     /// 阶段 14b：`$GTuple$Str$I64` 的 GC struct 类型索引（rec group 末项）。
     pub str_i64_tuple_type_index: Option<u32>,
+    /// 阶段 15b：`$GArr$GTuple$Str$I64 = (array (mut (ref null $GTuple$Str$I64)))`
+    /// 的元素级数组类型索引（紧跟在元组 struct 之后；仅当程序实际使用
+    /// `Array<(String,Int64)>`/`VArray<(String,Int64),N>` 时登记）。
+    pub str_i64_tuple_array_type_index: Option<u32>,
+    /// 阶段 15b：程序是否使用目标元组的元素级数组（决定是否登记上述类型）。
+    /// 非持久布局字段，仅用于 `reindex_arraylists` 的登记判定。
+    pub tuple_array_used: bool,
     /// 阶段 12a（itable O(1) 派发结构基座）：接口方法全局槽映射。
     /// key = `"<iface>.<method>$<arity>"`，value = 全局槽索引。槽位按
     /// `(接口名, 方法名, arity)` 字典序确定性分配，使同接口的全部实现类共享
@@ -1176,13 +1183,17 @@ fn string_array_shaped(ty: &Type) -> bool {
             if n == "Array" && a.len() == 1 && matches!(a[0], Type::String))
 }
 
-fn is_linear_container_of_string(ty: &Type) -> bool {
+fn is_linear_container_of_string(ty: &Type, tuple_arr_ok: bool) -> bool {
     // 阶段 6（6b-1）：`Array<String>` / `VArray<String,_>` 已是 GC array-of-ref
     // （`$GArr$Str`），不再属于「线性容器承载 String」。
     if string_array_shaped(ty) {
         return false;
     }
-    // 任务包 #4（2.1b）：`ArrayList<T_ref>` 的元素存于 GC array（`$GArrayList$T`），
+    // 阶段 15b：`Array<(String,Int64)>` 为 `$GArr$GTuple$Str$I64`（元素是 GC 元组
+    // ref），其 String 分量随元组在 GC 堆，不触发整程序 String 回退。
+    if tuple_arr_ok && is_str_i64_tuple_array(ty) {
+        return false;
+    }
     // 不再属于「线性容器承载 String」——否则整程序 String 被回退线性、数组列表
     // 类型无从登记。仅豁免 GC ref 形态元素（标量/其它容器仍按线性判断）。
     if let Type::Struct(n, args) = ty {
@@ -1261,7 +1272,7 @@ fn type_forces_string_fallback(ty: &Type) -> bool {
 }
 
 /// 扫描一组语句中「局部变量/参数被赋予线性容器承载 String 的类型」。
-fn stmts_have_string_container(stmts: &[crate::ast::Stmt]) -> bool {
+fn stmts_have_string_container(stmts: &[crate::ast::Stmt], tuple_arr_ok: bool) -> bool {
     use crate::ast::Stmt;
     for st in stmts {
         match st {
@@ -1269,14 +1280,14 @@ fn stmts_have_string_container(stmts: &[crate::ast::Stmt]) -> bool {
             | Stmt::Var { ty, value, .. }
             | Stmt::Const { ty, value, .. } => {
                 if let Some(t) = ty {
-                    if is_linear_container_of_string(t) {
+                    if is_linear_container_of_string(t, tuple_arr_ok) {
                         return true;
                     }
                 } else if let Some(t) = infer_init_ty(value) {
                     // G8c：无注解局部变量——`let s = ["a","b"]` / `let sm =
                     // HashMap<String,Int64>()` / `let o = Some("s")` 等推断出
                     // 线性容器承载 String 时触发整程序 String 回退。
-                    if is_linear_container_of_string(&t) {
+                    if is_linear_container_of_string(&t, tuple_arr_ok) {
                         return true;
                     }
                 }
@@ -1286,26 +1297,26 @@ fn stmts_have_string_container(stmts: &[crate::ast::Stmt]) -> bool {
             | Stmt::For { body, .. }
             | Stmt::Loop { body }
             | Stmt::UnsafeBlock { body } => {
-                if stmts_have_string_container(body) {
+                if stmts_have_string_container(body, tuple_arr_ok) {
                     return true;
                 }
             }
             Stmt::WhileLet { body, .. } => {
-                if stmts_have_string_container(body) {
+                if stmts_have_string_container(body, tuple_arr_ok) {
                     return true;
                 }
             }
             Stmt::LocalFunc(f) => {
-                if f.params.iter().any(|p| is_linear_container_of_string(&p.ty)) {
+                if f.params.iter().any(|p| is_linear_container_of_string(&p.ty, tuple_arr_ok)) {
                     return true;
                 }
                 if f.return_type
                     .as_ref()
-                    .map_or(false, is_linear_container_of_string)
+                    .map_or(false, |t| is_linear_container_of_string(t, tuple_arr_ok))
                 {
                     return true;
                 }
-                if stmts_have_string_container(&f.body) {
+                if stmts_have_string_container(&f.body, tuple_arr_ok) {
                     return true;
                 }
             }
@@ -1325,6 +1336,141 @@ fn tuple_proto_env_on() -> bool {
 /// 阶段 14b：目标元组形态 `(String, Int64)`。
 fn is_str_i64_tuple(t: &Type) -> bool {    matches!(t, Type::Tuple(ts) if ts.len() == 2
         && matches!(ts[0], Type::String) && matches!(ts[1], Type::Int64))
+}
+
+/// 阶段 15b：目标元组的元素级数组 `Array<(String,Int64)>` / `VArray<...,N>`
+/// （含解析残留形态 `Struct("Array",[Tuple])`）。不含更深嵌套。
+pub fn is_str_i64_tuple_array(t: &Type) -> bool {
+    match t {
+        Type::Array(x) | Type::VArray(x, _) => is_str_i64_tuple(x),
+        Type::Struct(n, a) if n == "Array" && a.len() == 1 => is_str_i64_tuple(&a[0]),
+        _ => false,
+    }
+}
+
+/// 类型是否在任意深度提及目标元组数组（用于登记判定）。
+fn ty_mentions_tuple_array(t: &Type) -> bool {
+    match t {
+        t if is_str_i64_tuple_array(t) => true,
+        Type::Tuple(ts) => ts.iter().any(ty_mentions_tuple_array),
+        Type::Array(x) | Type::VArray(x, _) | Type::Slice(x) | Type::Option(x) => {
+            ty_mentions_tuple_array(x)
+        }
+        Type::Struct(_, args) => args.iter().any(ty_mentions_tuple_array),
+        Type::Result(a, b) | Type::Map(a, b) => {
+            ty_mentions_tuple_array(a) || ty_mentions_tuple_array(b)
+        }
+        Type::Function { params, ret } => {
+            params.iter().any(ty_mentions_tuple_array)
+                || matches!(&**ret, Some(r) if ty_mentions_tuple_array(r))
+        }
+        _ => false,
+    }
+}
+
+fn stmts_mention_tuple_array(stmts: &[crate::ast::Stmt]) -> bool {
+    use crate::ast::Stmt;
+    for st in stmts {
+        match st {
+            Stmt::Let { ty, value, .. }
+            | Stmt::Var { ty, value, .. }
+            | Stmt::Const { ty, value, .. } => {
+                if let Some(t) = ty {
+                    if ty_mentions_tuple_array(t) {
+                        return true;
+                    }
+                } else if let Some(t) = infer_init_ty(value) {
+                    if ty_mentions_tuple_array(&t) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::UnsafeBlock { body }
+            | Stmt::For { body, .. }
+            | Stmt::WhileLet { body, .. } => {
+                if stmts_mention_tuple_array(body) {
+                    return true;
+                }
+            }
+            Stmt::LocalFunc(f) => {
+                if f.params.iter().any(|p| ty_mentions_tuple_array(&p.ty))
+                    || f.return_type
+                        .as_ref()
+                        .map_or(false, ty_mentions_tuple_array)
+                    || stmts_mention_tuple_array(&f.body)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 阶段 15b：程序是否使用目标元组的元素级数组（触发 `$GArr$GTuple$Str$I64` 登记）。
+pub fn tuple_proto_array_used(program: &Program) -> bool {
+    let fns = program.functions.iter().map(|f| {
+        (f.params.iter().any(|p| ty_mentions_tuple_array(&p.ty)),
+         f.return_type.as_ref().map_or(false, ty_mentions_tuple_array),
+         stmts_mention_tuple_array(&f.body))
+    });
+    if fns.into_iter().any(|(a, b, c)| a || b || c) {
+        return true;
+    }
+    for c in &program.classes {
+        if c.fields.iter().any(|fld| ty_mentions_tuple_array(&fld.ty)) {
+            return true;
+        }
+        for init in &c.inits {
+            if init.params.iter().any(|p| ty_mentions_tuple_array(&p.ty))
+                || stmts_mention_tuple_array(&init.body)
+            {
+                return true;
+            }
+        }
+        for m in &c.methods {
+            if m.func.params.iter().any(|p| ty_mentions_tuple_array(&p.ty))
+                || m.func
+                    .return_type
+                    .as_ref()
+                    .map_or(false, ty_mentions_tuple_array)
+                || stmts_mention_tuple_array(&m.func.body)
+            {
+                return true;
+            }
+        }
+    }
+    for sd in &program.structs {
+        if sd.fields.iter().any(|fld| ty_mentions_tuple_array(&fld.ty))
+            || sd
+                .primary_ctor_params
+                .iter()
+                .any(|p| ty_mentions_tuple_array(&p.ty))
+        {
+            return true;
+        }
+        for init in &sd.inits {
+            if init.params.iter().any(|p| ty_mentions_tuple_array(&p.ty))
+                || stmts_mention_tuple_array(&init.body)
+            {
+                return true;
+            }
+        }
+    }
+    for ed in &program.enums {
+        for v in &ed.variants {
+            if let Some(t) = &v.payload {
+                if ty_mentions_tuple_array(t) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// 阶段 14b：类型是否在任意深度包含目标元组 `(String, Int64)`。
@@ -1350,8 +1496,14 @@ fn ty_mentions_str_i64_tuple(t: &Type) -> bool {
 
 /// 阶段 14b 安全网：值位置（参数/返回/局部）可为裸目标元组；其余位置
 /// （字段/容器元素/枚举载荷）当前仍是线性布局，出现目标元组即整体关闭原型。
+///
+/// 阶段 15b（第一档放宽）：`Array<(String,Int64)>` 元素级数组已迁移为
+/// `$GArr$GTuple$Str$I64`（元素为 GC 元组 ref），故数组元素位置不再判 unsafe。
 fn tuple_proto_pos_unsafe(t: &Type) -> bool {
-    !is_str_i64_tuple(t) && ty_mentions_str_i64_tuple(t)
+    if is_str_i64_tuple(t) || is_str_i64_tuple_array(t) {
+        return false;
+    }
+    ty_mentions_str_i64_tuple(t)
 }
 
 fn tuple_proto_stmts_unsafe(stmts: &[crate::ast::Stmt]) -> bool {
@@ -1593,6 +1745,11 @@ pub fn tuple_proto_used(program: &Program) -> bool {
 /// 整个程序的 String 回退线性表示（与类安全网同构）。裸 String 的局部/参数/
 /// 返回仍可走 GC ref，故只在容器内触发。
 pub fn string_must_fallback(program: &Program) -> bool {
+    // 阶段 15b：仅当目标元组数组确实会走 GC（env + 使用 + 安全网通过）时，
+    // 其 String 分量才不触发整程序 String 回退。
+    let tuple_arr_ok = tuple_proto_env_on()
+        && tuple_proto_array_used(program)
+        && !tuple_proto_unsafe(program);
     // G8c：出现 GC 子集未实现的 String 方法（toArray/indexOf/replace/split/
     // substring/toInt64/trim/…）时整程序回退线性 String —— 线性路径与默认路径
     // 逐字节一致，避免 GC 子集外的静默错误。
@@ -1644,25 +1801,25 @@ pub fn string_must_fallback(program: &Program) -> bool {
             return true;
         }
         for init in &c.inits {
-            if init.params.iter().any(|p| is_linear_container_of_string(&p.ty))
-                || stmts_have_string_container(&init.body)
+            if init.params.iter().any(|p| is_linear_container_of_string(&p.ty, tuple_arr_ok))
+                || stmts_have_string_container(&init.body, tuple_arr_ok)
             {
                 return true;
             }
         }
         if let Some(init) = &c.init {
-            if init.params.iter().any(|p| is_linear_container_of_string(&p.ty))
-                || stmts_have_string_container(&init.body)
+            if init.params.iter().any(|p| is_linear_container_of_string(&p.ty, tuple_arr_ok))
+                || stmts_have_string_container(&init.body, tuple_arr_ok)
             {
                 return true;
             }
         }
         for m in &c.methods {
-            if m.func.params.iter().any(|p| is_linear_container_of_string(&p.ty)) {
+            if m.func.params.iter().any(|p| is_linear_container_of_string(&p.ty, tuple_arr_ok)) {
                 return true;
             }
-            if m.func.return_type.as_ref().map_or(false, is_linear_container_of_string)
-                || stmts_have_string_container(&m.func.body)
+            if m.func.return_type.as_ref().map_or(false, |t| is_linear_container_of_string(t, tuple_arr_ok))
+                || stmts_have_string_container(&m.func.body, tuple_arr_ok)
             {
                 return true;
             }
@@ -1673,8 +1830,8 @@ pub fn string_must_fallback(program: &Program) -> bool {
             return true;
         }
         for init in &sd.inits {
-            if init.params.iter().any(|p| is_linear_container_of_string(&p.ty))
-                || stmts_have_string_container(&init.body)
+            if init.params.iter().any(|p| is_linear_container_of_string(&p.ty, tuple_arr_ok))
+                || stmts_have_string_container(&init.body, tuple_arr_ok)
             {
                 return true;
             }
@@ -1690,22 +1847,22 @@ pub fn string_must_fallback(program: &Program) -> bool {
         }
     }
     for f in &program.functions {
-        if f.params.iter().any(|p| is_linear_container_of_string(&p.ty)) {
+        if f.params.iter().any(|p| is_linear_container_of_string(&p.ty, tuple_arr_ok)) {
             return true;
         }
-        if f.return_type.as_ref().map_or(false, is_linear_container_of_string)
-            || stmts_have_string_container(&f.body)
+        if f.return_type.as_ref().map_or(false, |t| is_linear_container_of_string(t, tuple_arr_ok))
+            || stmts_have_string_container(&f.body, tuple_arr_ok)
         {
             return true;
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
-            if m.params.iter().any(|p| is_linear_container_of_string(&p.ty)) {
+            if m.params.iter().any(|p| is_linear_container_of_string(&p.ty, tuple_arr_ok)) {
                 return true;
             }
-            if m.return_type.as_ref().map_or(false, is_linear_container_of_string)
-                || stmts_have_string_container(&m.body)
+            if m.return_type.as_ref().map_or(false, |t| is_linear_container_of_string(t, tuple_arr_ok))
+                || stmts_have_string_container(&m.body, tuple_arr_ok)
             {
                 return true;
             }
@@ -1999,6 +2156,8 @@ impl GcTypeMap {
             && tuple_env_on
             && tuple_proto_used(program)
             && !tuple_proto_unsafe(program);
+        // 阶段 15b：元素级数组登记判定（仅当程序实际使用 `Array<(String,Int64)>`）。
+        map.tuple_array_used = map.tuple_proto && tuple_proto_array_used(program);
         if std::env::var("CJWASM_GC_DEBUG").is_ok() {
             eprintln!(
                 "[gc] tuple_proto={} enabled={} string={} env={} unsafe={}",
@@ -2158,6 +2317,8 @@ impl GcTypeMap {
             iface_array_type_index: None,
             tuple_proto: false,
             str_i64_tuple_type_index: None,
+            str_i64_tuple_array_type_index: None,
+            tuple_array_used: false,
             iface_method_slots: HashMap::new(),
             iface_slot_count: 0,
             iface_slot_defs: Vec::new(),
@@ -2580,9 +2741,11 @@ impl GcTypeMap {
             .saturating_sub(
                 self.arraylist_extra()
                     + self.map_extra()
-                    + u32::from(self.str_i64_tuple_type_index.is_some()),
+                    + u32::from(self.str_i64_tuple_type_index.is_some())
+                    + u32::from(self.str_i64_tuple_array_type_index.is_some()),
             );
         self.str_i64_tuple_type_index = None;
+        self.str_i64_tuple_array_type_index = None;
         self.clear_arraylist_types();
         self.clear_map_types();
         if !self.enabled {
@@ -2648,8 +2811,14 @@ impl GcTypeMap {
         if self.tuple_proto && self.string_type_index.is_some() {
             self.str_i64_tuple_type_index = Some(GC_TYPE_BASE + self.gc_type_count);
             self.gc_type_count += 1;
+            // 阶段 15b：目标元组的元素级数组紧随元组 struct 之后登记。
+            if self.tuple_array_used {
+                self.str_i64_tuple_array_type_index = Some(GC_TYPE_BASE + self.gc_type_count);
+                self.gc_type_count += 1;
+            }
         } else {
             self.tuple_proto = false;
+            self.tuple_array_used = false;
         }
     }
 
@@ -3082,6 +3251,12 @@ impl GcTypeMap {
     pub fn array_index_of(&self, ty: &Type) -> Option<u32> {
         if !self.enabled || !GC4_ARRAYS {
             return None;
+        }
+        // 阶段 15b：目标元组的元素级数组 → `$GArr$GTuple$Str$I64`。
+        if self.tuple_proto && is_str_i64_tuple_array(ty) {
+            if let Some(idx) = self.str_i64_tuple_array_type_index {
+                return Some(idx);
+            }
         }
         let elem = match ty {
             Type::Array(t) | Type::VArray(t, _) => t.as_ref(),
