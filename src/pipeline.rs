@@ -799,6 +799,9 @@ pub fn parse_source(source: &str) -> Result<Program, String> {
         format!("语义错误: {}", msgs.join("; "))
     })?;
 
+    // 6.1.2.2：静态字段初始化顺序（单文件内声明顺序；多文件路径由调用方逐文件调用）。
+    check_static_field_init_order_per_file(std::iter::once(&program))?;
+
     // 静态字段“无条件 throw”初始化式接入启动序（6.1.2.2(24)）。
     inject_static_field_throws(&mut program);
 
@@ -986,6 +989,25 @@ pub fn finalize_program_with_cross_package(
     inject_instance_field_throws(program);
 
     Ok(())
+}
+
+/// 逐文件运行静态字段初始化顺序检查（6.1.2.2）。
+///
+/// 静态初始化顺序是**源文件内**的声明顺序语义：跨文件的类型相互可见、不受本文件
+/// 声明顺序限制（3.2.3.1(3)）。因此多文件编译时必须按文件独立判定，不能对合并后的
+/// `Program` 直接判定（会把跨文件的后声明误判为前向引用）。
+pub fn check_static_field_init_order_per_file<'a, I: IntoIterator<Item = &'a Program>>(
+    programs: I,
+) -> Result<(), String> {
+    let mut errs = Vec::new();
+    for p in programs {
+        crate::sema::check_static_field_init_order(p, &mut errs);
+    }
+    if errs.is_empty() {
+        return Ok(());
+    }
+    let msgs: Vec<String> = errs.iter().map(|e| e.message.clone()).collect();
+    Err(format!("语义错误: {}", msgs.join("; ")))
 }
 
 /// 合并多个 Program AST 为一个
@@ -3630,6 +3652,8 @@ pub fn compile_files_to_wasm(files: &[&str]) -> Result<Vec<u8>, String> {
             let prog = parse_source_ast(&source).map_err(|e| format!("{}: {}", file, e))?;
             programs.push(prog);
         }
+        // 6.1.2.2：静态字段初始化顺序是文件内声明顺序语义，按文件独立判定。
+        check_static_field_init_order_per_file(programs.iter())?;
     }
 
     // w100c：合并前收集跨包同名顶层名，供合并后的重复/冲突判定按包分组放行。

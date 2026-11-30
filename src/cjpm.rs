@@ -242,6 +242,9 @@ pub fn build(opts: &BuildOptions) -> Result<BuildResult, String> {
 
     let file_count = programs.len();
 
+    // 6.1.2.2：静态字段初始化顺序是文件内声明顺序语义，按文件独立判定（合并后不可判）。
+    crate::pipeline::check_static_field_init_order_per_file(programs.iter())?;
+
     // 合并 AST
     let mut program = if programs.len() == 1 {
         programs.into_iter().next().unwrap()

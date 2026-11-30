@@ -2726,7 +2726,14 @@ impl<'a> LoweringContext<'a> {
     ) -> Result<CHIRStmt, String> {
         use crate::chir::{CHIRExpr, CHIRExprKind, CHIRStmt, CHIRBlock};
         use wasm_encoder::ValType;
-        let info = match self.local_funcs.get(&f.name).cloned() {
+        // w118b：优先按声明节点地址取自身合成信息（同一函数内重名局部函数在
+        // 互斥分支中各用各自闭包体）；回退按名（兼容未登记指针的路径）。
+        let info = match self
+            .local_funcs_by_decl
+            .get(&(f as *const crate::ast::Function as usize))
+            .cloned()
+            .or_else(|| self.local_funcs.get(&f.name).cloned())
+        {
             Some(i) => i,
             None => {
                 return Ok(CHIRStmt::Expr(CHIRExpr::new(

@@ -386,6 +386,8 @@ pub fn lower_function(
     lambda_ref_caps: &HashSet<String>,
     boxed_vars: &HashSet<String>,
     localfn_infos: &HashMap<String, LocalFuncInfo>,
+    // w118b：局部函数声明节点地址 → 自身合成信息（同名声明互不覆盖）。
+    localfn_by_decl: &HashMap<usize, LocalFuncInfo>,
     class_dispatch: &ClassDispatchInfo,
 ) -> Result<CHIRFunction, String> {
     // 为每个函数创建局部类型推断上下文（包含参数和局部变量）
@@ -487,6 +489,7 @@ pub fn lower_function(
     ctx.current_func_name = Some(func.name.clone());
     // w58b：局部函数声明点构造闭包所需的合成信息，以及外层可变变量的装箱集合。
     ctx.local_funcs = localfn_infos.clone();
+    ctx.local_funcs_by_decl = localfn_by_decl.clone();
     ctx.boxed_vars = boxed_vars.clone();
 
     // 处理参数（分配局部变量索引，同时记录类型供赋值时强制类型转换）
@@ -1557,6 +1560,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let mut localfn_caps: HashMap<String, Vec<(String, Type)>> = HashMap::new();
     let mut localfn_refcaps: HashMap<String, HashSet<String>> = HashMap::new();
     let mut localfn_infos: HashMap<String, HashMap<String, LocalFuncInfo>> = HashMap::new();
+    // w118b：局部函数声明节点地址 → 自身合成信息（同一函数内重名声明的声明点
+    // 据此取得各自的闭包信息，避免 last-wins 串味）。
+    let mut localfn_by_decl: HashMap<usize, LocalFuncInfo> = HashMap::new();
     let mut localfn_boxed: HashMap<String, HashSet<String>> = HashMap::new();
     // w88b：合成局部函数 → 声明点类上下文 (类名, 是否 static)。
     let mut localfn_classes: HashMap<String, (String, bool)> = HashMap::new();
@@ -1578,6 +1584,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 &mut localfn_caps,
                 &mut localfn_refcaps,
                 &mut localfn_infos,
+                &mut localfn_by_decl,
                 &mut localfn_boxed,
                 class_ctx.as_ref().map(|(c, s)| (c.as_str(), *s)),
                 &mut localfn_classes,
@@ -1644,6 +1651,17 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             None
         };
         let mut work: Vec<Function> = all_funcs.iter().map(|f| (*f).clone()).collect();
+        // w118b：函数名 → 该作用域内「可变（var）声明名」集合。λ 捕获可变变量
+        // 时按引用捕获（cjc：此类 λ 只允许直接调用，语义等价于引用捕获）；
+        // 嵌套 λ / 局部函数沿合成链继承可变捕获名。
+        let mut mut_by_func: HashMap<String, HashSet<String>> = HashMap::new();
+        for f in &all_funcs {
+            let (mut m, _decl) = collect_mut_declared_names(&f.body);
+            if let Some(rs) = localfn_refcaps.get(&f.name) {
+                m.extend(rs.iter().cloned());
+            }
+            mut_by_func.insert(f.name.clone(), m);
+        }
         let mut wi = 0usize;
         let mut pushed = 0usize;
         while wi < work.len() {
@@ -1679,6 +1697,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                     fctx.add_local(cn.clone(), ct.clone());
                 }
             }
+            let parent_mut = mut_by_func.get(&func.name).cloned().unwrap_or_default();
             let before = lambda_caps_list.len();
             for stmt in &func.body {
                 collect_lambdas_from_stmt(stmt, &mut lambda_counter, &mut lambda_funcs, &mut lambda_caps_list, &fctx);
@@ -1694,6 +1713,32 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             }
             // 新发射的 λ 合成函数加入待扫描队列（其体内可能有嵌套 λ）。
             for lf in &lambda_funcs[pushed..] {
+                // w118b：该 λ 捕获的可变变量按引用捕获（闭包槽存外层 cell 指针），
+                // 使 λ 体内对它们的写入回写到外层；外层声明点因此装箱这些变量。
+                let caps = lambda_caps_list
+                    .iter()
+                    .rev()
+                    .find(|(n, _)| n == &lf.name)
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_default();
+                let refs: HashSet<String> = caps
+                    .iter()
+                    .filter(|(n, _)| parent_mut.contains(n.as_str()))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                if !refs.is_empty() {
+                    localfn_refcaps
+                        .entry(lf.name.clone())
+                        .or_default()
+                        .extend(refs.iter().cloned());
+                    localfn_boxed
+                        .entry(func.name.clone())
+                        .or_default()
+                        .extend(refs.iter().cloned());
+                }
+                let (mut own_mut, _d) = collect_mut_declared_names(&lf.body);
+                own_mut.extend(refs);
+                mut_by_func.insert(lf.name.clone(), own_mut);
                 work.push(lf.clone());
                 // w91a(g08)：记录 λ 的声明点外层函数（并合成链），供后续嵌套 λ
                 // 的可见局部函数解析与降低时继承。
@@ -1739,7 +1784,12 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 }
             }
             fctx.collect_locals_from_function(lf);
-            let (mut_names, _declared) = collect_mut_declared_names(&lf.body);
+            let (mut mut_names, _declared) = collect_mut_declared_names(&lf.body);
+            // w118b：λ 按引用捕获的外层可变变量对其体内局部函数同样可变
+            //（局部函数据此按引用捕获它们，写入才能穿透 λ 的 cell 回写外层）。
+            if let Some(rs) = localfn_refcaps.get(&lf.name) {
+                mut_names.extend(rs.iter().cloned());
+            }
             let is_static = lambda_static_map.contains_key(&lf.name);
             let class_ctx = lambda_class_map
                 .get(&lf.name)
@@ -1753,6 +1803,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 &mut localfn_caps,
                 &mut localfn_refcaps,
                 &mut localfn_infos,
+                &mut localfn_by_decl,
                 &mut localfn_boxed,
                 class_ctx,
                 &mut localfn_classes,
@@ -2892,6 +2943,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             localfn_refcaps.get(&func.name).unwrap_or(&empty_set),
             localfn_boxed.get(&func.name).unwrap_or(&empty_set),
             &func_localfns,
+            &localfn_by_decl,
             &class_dispatch,
         ) {
             Ok(chir_func) => {
@@ -3477,6 +3529,8 @@ fn collect_local_funcs_closure(
     out_caps: &mut HashMap<String, Vec<(String, Type)>>,
     out_refcaps: &mut HashMap<String, HashSet<String>>,
     out_infos: &mut HashMap<String, HashMap<String, LocalFuncInfo>>,
+    // w118b：声明节点地址 → 自身合成信息（重名声明按节点区分）。
+    out_by_decl: &mut HashMap<usize, LocalFuncInfo>,
     out_boxed: &mut HashMap<String, HashSet<String>>,
     // w88b：局部函数声明点所处的类上下文 (类名, 是否 static 方法内)。
     // 实例方法内的局部函数按 λ 的规则捕获 `this` 并把合成函数降为实例上下文，
@@ -3601,6 +3655,8 @@ fn collect_local_funcs_closure(
                     .entry(synth_name.clone())
                     .or_default()
                     .extend(ref_caps.iter().cloned());
+                // w118b：按声明节点地址登记自身信息（同名声明互不覆盖）。
+                out_by_decl.insert(f as *const crate::ast::Function as usize, info.clone());
                 out_infos
                     .entry(enclosing.to_string())
                     .or_default()
@@ -3627,6 +3683,7 @@ fn collect_local_funcs_closure(
                     out_caps,
                     out_refcaps,
                     out_infos,
+                    out_by_decl,
                     out_boxed,
                     class_ctx,
                     out_classes,
@@ -3650,6 +3707,7 @@ fn collect_local_funcs_closure(
                         out_caps,
                         out_refcaps,
                         out_infos,
+                        out_by_decl,
                         out_boxed,
                         class_ctx,
                         out_classes,
@@ -5601,6 +5659,7 @@ mod tests {
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &HashMap::new(),
+            &HashMap::new(),
             &ClassDispatchInfo::default(),
         ).unwrap();
 
@@ -5651,12 +5710,42 @@ mod tests {
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
             &HashMap::new(),
+            &HashMap::new(),
             &ClassDispatchInfo::default(),
         ).unwrap();
 
         assert_eq!(chir_func.params.len(), 2);
         assert_eq!(chir_func.params[0].name, "a");
         assert_eq!(chir_func.params[1].name, "b");
+    }
+
+    #[test]
+    fn w118b_sibling_local_funcs_both_lowered() {
+        let src = "main() {\n\
+             let a = 1\n\
+             if (a > 0) {\n\
+             func f(x: Int64): Int64 { x + 1 }\n\
+             println(f(a))\n\
+             } else {\n\
+             func f(x: Int64): Int64 { x - 1 }\n\
+             println(f(a))\n\
+             }\n\
+             }\n";
+        let program = crate::pipeline::parse_source_ast(src).expect("语法解析应成功");
+        let chir = lower_program(&program).expect("lower 应成功");
+        let names: Vec<&str> = chir
+            .functions
+            .iter()
+            .filter(|f| f.name.starts_with("__localfn_") && f.name.contains("_f_"))
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "互斥分支的同名局部函数应各自合成独立函数: {:?}",
+            names
+        );
+        assert_ne!(names[0], names[1], "两个合成函数应有不同名字");
     }
 
     #[test]
@@ -5725,6 +5814,7 @@ mod tests {
             &[],
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
+            &HashMap::new(),
             &HashMap::new(),
             &ClassDispatchInfo::default(),
         ).unwrap();

@@ -344,6 +344,17 @@ fn cmd_compile(args: &[String]) {
         units.push((path_str, prog));
     }
 
+    // 6.1.2.2：静态字段初始化顺序是文件内声明顺序语义，按文件独立判定。
+    // 显式多文件编译时各文件用 parse_file_ast 仅解析，此处补做逐文件校验。
+    if multi_explicit {
+        if let Err(e) =
+            pipeline::check_static_field_init_order_per_file(units.iter().map(|(_, p)| p))
+        {
+            eprintln!("错误: {}", e);
+            std::process::exit(1);
+        }
+    }
+
     // w86b：多包可见性校验（显式多文件编译时生效；单包/单文件早退，零影响）。
     // 跨包引用非 public 顶层声明、跨包继承/实现 internal 或 sealed 类型应被拒绝。
     if multi_explicit && units.len() > 1 {

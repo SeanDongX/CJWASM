@@ -370,6 +370,13 @@ pub struct LoweringContext<'a> {
     /// w58b：本函数内声明的局部函数名 → 合成闭包函数信息（声明点据此构造闭包）。
     pub local_funcs: HashMap<String, LocalFuncInfo>,
 
+    /// w118b：局部函数声明 AST 节点地址 → 该声明自身的合成闭包信息。
+    /// `local_funcs` 按名字登记且同名声明 last-wins，同一函数内两个互斥分支
+    /// 各声明同名局部函数时，两处声明点会拿到同一（后者）信息，闭包体错配。
+    /// 声明点 lowering 用本表按节点指针优先查得自身信息（调用点仍按局部变量
+    /// 闭包指针走 call_indirect，无需改动）。
+    pub local_funcs_by_decl: HashMap<usize, LocalFuncInfo>,
+
     /// w59b：try-finally 延迟返回上下文栈。存在时，`return` 不再直接返回，而是
     /// 写入「返回值 + 返回标志」；finally 执行完后再真正返回。使嵌套块（if/while
     /// 等）内的 return 也能在 finally 之后生效（此前仅 try 体顶层 return 被延迟）。
@@ -548,6 +555,7 @@ impl<'a> LoweringContext<'a> {
             nan_key_site: 0,
             boxed_vars: std::collections::HashSet::new(),
             local_funcs: HashMap::new(),
+            local_funcs_by_decl: HashMap::new(),
             finally_ret: Vec::new(),
             loop_ctx: Vec::new(),
             pending_body_lines: None,
@@ -2345,6 +2353,95 @@ impl<'a> LoweringContext<'a> {
         let else_print = self.lower_option_print(def, r.clone(), false, fd);
         let else_block = crate::chir::CHIRBlock {
             stmts: vec![crate::chir::CHIRStmt::Expr(else_print)],
+            result: None,
+        };
+        let if_expr = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block,
+                else_block: Some(else_block),
+            },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        );
+        let mut stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: opt }];
+        stmts.push(crate::chir::CHIRStmt::Expr(if_expr));
+        if newline {
+            stmts.push(crate::chir::CHIRStmt::Expr(print(None, true)));
+        }
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: None }),
+            crate::ast::Type::Unit,
+            ValType::I32,
+        ))
+    }
+
+    /// w118a（followup 3）：`println(a ?? b)` 中 a: Option<U>，b 为非 Option 且静态
+    /// 类型与 U 不一致（如 `println(o ?? 0 == 3)`，b: Bool）。cjc 1.0.5 在泛型实参
+    /// 上下文按运行期分支打印：Some → 载荷 U 本身；None → 右值 b（按 b 自身类型
+    /// 文本化）。与 w99a 的 Option 右值路径（`lower_coalesce_print_dynamic`）并列。
+    fn lower_coalesce_print_scalar_dynamic(
+        &mut self,
+        option: &Expr,
+        default: &Expr,
+        u: &Type,
+        d: &Type,
+        newline: bool,
+        fd: i32,
+    ) -> Result<CHIRExpr, String> {
+        let opt = self.lower_expr(option)?;
+        let opt = self.insert_cast_if_needed(opt, ValType::I32);
+        let def = self.lower_expr(default)?;
+        let tmp = self.alloc_local_typed("__nc_sc_ptr".into(), ValType::I32);
+        let ptr_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
+        let tag = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 },
+            crate::ast::Type::Int32, ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Eq,
+                left: Box::new(tag),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Integer(1),
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                )),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let u_wasm = match u {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let u_align: u32 = if u_wasm == ValType::I64 || u_wasm == ValType::F64 { 3 } else { 2 };
+        let payload = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align: u_align },
+            u.clone(), u_wasm,
+        );
+        let payload_print = match self.lower_tostring_value(payload.clone(), u) {
+            Some(s) => s,
+            None => payload,
+        };
+        // None 分支：按右值自身类型文本化（RHS 仅在 None 分支求值）。
+        let default_print = match self.lower_tostring_value(def.clone(), d) {
+            Some(s) => s,
+            None => def,
+        };
+        let print = |arg: Option<Box<CHIRExpr>>, nl: bool| {
+            CHIRExpr::new(
+                CHIRExprKind::Print { arg, newline: nl, fd },
+                crate::ast::Type::Unit,
+                ValType::I32,
+            )
+        };
+        let then_block = crate::chir::CHIRBlock {
+            stmts: vec![crate::chir::CHIRStmt::Expr(print(Some(Box::new(payload_print)), false))],
+            result: None,
+        };
+        let else_block = crate::chir::CHIRBlock {
+            stmts: vec![crate::chir::CHIRStmt::Expr(print(Some(Box::new(default_print)), false))],
             result: None,
         };
         let if_expr = CHIRExpr::new(
@@ -4447,18 +4544,29 @@ impl<'a> LoweringContext<'a> {
                         // 时，cjc 的 println 按运行期分支打印（Some → 载荷本身；None →
                         // 右值 Option），与装箱后的 Option 打印不同。此形态在此单独降级。
                         if let Some(Expr::NullCoalesce { option, default }) = args.first() {
-                            let u = self
+                            let u_opt = self
                                 .expr_static_ast_ty(option)
                                 .and_then(|t| Self::option_payload_type(&t));
                             let r = self
                                 .expr_static_ast_ty(default)
                                 .and_then(|t| Self::option_payload_type(&t));
-                            if let (Some(u), Some(r)) = (u, r) {
+                            if let Some(u) = u_opt {
                                 let u_is_opt = Self::option_payload_type(&u).is_some();
                                 if !u_is_opt {
-                                    return self.lower_coalesce_print_dynamic(
-                                        option, default, &u, &r, newline, fd,
-                                    );
+                                    if let Some(r) = r {
+                                        return self.lower_coalesce_print_dynamic(
+                                            option, default, &u, &r, newline, fd,
+                                        );
+                                    }
+                                    // w118a（followup 3）：右值为非 Option 且静态类型与
+                                    // 载荷不一致（`println(o ?? 0 == 3)`）：按分支动态打印。
+                                    if let Some(d) = self.expr_static_ast_ty(default) {
+                                        if !Self::coalesce_scalar_compatible(&u, &d) {
+                                            return self.lower_coalesce_print_scalar_dynamic(
+                                                option, default, &u, &d, newline, fd,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -7964,6 +8072,14 @@ impl<'a> LoweringContext<'a> {
                     } else {
                         false
                     };
+                    // w118b：catch 体内 throw 时若本 try 带 finally，不能在 throw
+                    // 点立即向外传播（那会跳过 finally）。以 try_body_depth 标记
+                    // 「处于受 finally 保护的区域」，throw lowering 据此仅置异常
+                    // 标志；finally 执行后由本 try 末尾的未匹配异常传播路径统一抛出。
+                    let catch_protected_by_finally = finally_body.is_some();
+                    if catch_protected_by_finally {
+                        self.try_body_depth += 1;
+                    }
                     for (ci, stmt) in cbody.iter().enumerate() {
                         let is_last = ci + 1 == cb_len;
                         let s = self.lower_one_body_stmt(stmt, is_last, &result_local)?;
@@ -7980,6 +8096,9 @@ impl<'a> LoweringContext<'a> {
                         } else {
                             catch_stmts.extend(s);
                         }
+                    }
+                    if catch_protected_by_finally {
+                        self.try_body_depth -= 1;
                     }
                     if pushed_fin {
                         self.finally_ret.pop();
@@ -8777,8 +8896,19 @@ impl<'a> LoweringContext<'a> {
                     )),
                 ];
                 for (i, (cname, _cty)) in caps.iter().enumerate() {
-                    let val = self.lower_expr(&Expr::Var(cname.clone()))?;
-                    let align = match val.wasm_ty { ValType::I64 | ValType::F64 => 3u32, _ => 2 };
+                    // w118b：按引用捕获（外层可变变量，λ 体内会写入）时闭包槽存
+                    // cell 指针；合成函数序言（localfn_refcaps）按同一约定装载。
+                    let (val, align) = if self.boxed_vars.contains(cname.as_str()) {
+                        let cell = self.get_local(cname.as_str()).unwrap_or(0);
+                        (
+                            CHIRExpr::new(CHIRExprKind::Local(cell), crate::ast::Type::Int32, ValType::I32),
+                            2u32,
+                        )
+                    } else {
+                        let v = self.lower_expr(&Expr::Var(cname.clone()))?;
+                        let align = match v.wasm_ty { ValType::I64 | ValType::F64 => 3u32, _ => 2 };
+                        (v, align)
+                    };
                     stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
                         CHIRExprKind::Store {
                             ptr: Box::new(ptr_get()),
@@ -20423,6 +20553,45 @@ impl<'a> LoweringContext<'a> {
             }
             _ => None,
         }
+    }
+
+    /// w118a（followup 3）：`??` 的 Option 载荷类型 `u` 与右值静态类型 `d` 是否可在
+    /// 常规（装箱结果类型 = u）路径下安全打印。同类型、同为整数、同为浮点、
+    /// Unit/Nothing 视为相容；整数↔浮点、数值↔Bool/String 等跨类别不相容，需走
+    /// 按分支动态打印（对齐 cjc 1.0.5 泛型实参上下文的逐分支求值/打印语义）。
+    fn coalesce_scalar_compatible(u: &crate::ast::Type, d: &crate::ast::Type) -> bool {
+        use crate::ast::Type as T;
+        fn is_int(t: &T) -> bool {
+            matches!(
+                t,
+                T::Int8
+                    | T::Int16
+                    | T::Int32
+                    | T::Int64
+                    | T::IntNative
+                    | T::UInt8
+                    | T::UInt16
+                    | T::UInt32
+                    | T::UInt64
+                    | T::UIntNative
+            )
+        }
+        fn is_float(t: &T) -> bool {
+            matches!(t, T::Float16 | T::Float32 | T::Float64)
+        }
+        if u == d {
+            return true;
+        }
+        if is_int(u) && is_int(d) {
+            return true;
+        }
+        if is_float(u) && is_float(d) {
+            return true;
+        }
+        matches!(
+            (u, d),
+            (T::Unit, T::Nothing) | (T::Nothing, T::Unit)
+        )
     }
 
     /// w99a：若类型是 `Option<函数类型>`（糖形态 `Type::Option(Function)` 或显式

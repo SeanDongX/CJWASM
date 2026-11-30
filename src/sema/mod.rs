@@ -20,6 +20,12 @@ mod w113a_tests;
 mod w115a_tests;
 #[cfg(test)]
 mod w117a_tests;
+#[cfg(test)]
+mod w118a_tests;
+#[cfg(test)]
+mod w118c_tests;
+#[cfg(test)]
+mod w118b_tests;
 use std::collections::HashMap;
 
 /// 语义分析上下文：保存预分析推断出的类型信息
@@ -28552,6 +28558,183 @@ fn check_static_init_order(program: &Program, errors: &mut Vec<SemanticError>) {
                     }
                 }
             });
+        }
+    }
+}
+
+/// 6.1.2.2 / 3.3.2.2：静态变量按（同一源文件内的）声明顺序初始化。
+///
+/// 静态字段的初始化式不得读取「声明在其后（含自身）」的静态字段，否则此时该字段
+/// 尚未初始化。覆盖两类可判定引用：
+/// - 同类/同结构体内：`A.z` 或裸 `z` 指向本类型中后声明的静态字段（含自引用）；
+/// - 同类别（类→类 / 结构体→结构体）且被引用类型在本文件更后面声明。
+///
+/// 该检查按**单个源文件**语义实现：跨文件的类型相互可见、不受本文件声明顺序限制
+/// （3.2.3.1(3)），故多文件编译时由调用方逐文件调用本函数。跨类别（类↔结构体）的
+/// 先后顺序在按类别分桶的 AST 中不可得，保守放行。
+pub fn check_static_field_init_order(program: &Program, errors: &mut Vec<SemanticError>) {
+    use std::collections::{HashMap, HashSet};
+
+    // 所有类型名（用于识别 `A.z` 中 `A` 是类型而非普通标识符）。
+    let mut type_names: HashSet<&str> = HashSet::new();
+    for c in &program.classes {
+        type_names.insert(c.name.as_str());
+    }
+    for s in &program.structs {
+        type_names.insert(s.name.as_str());
+    }
+    for i in &program.interfaces {
+        type_names.insert(i.name.as_str());
+    }
+    for e in &program.enums {
+        type_names.insert(e.name.as_str());
+    }
+    for (n, _) in &program.type_aliases {
+        type_names.insert(n.as_str());
+    }
+
+    // 类型名 → (声明序号, 该类型的静态字段名集合)。用于跨类型判定时确认被引用
+    // 成员确为静态字段（静态 prop 等不参与初始化顺序）。
+    let class_static: HashMap<&str, (usize, HashSet<&str>)> = program
+        .classes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let fs: HashSet<&str> = c
+                .fields
+                .iter()
+                .filter(|f| f.is_static)
+                .map(|f| f.name.as_str())
+                .collect();
+            (c.name.as_str(), (i, fs))
+        })
+        .collect();
+    let struct_static: HashMap<&str, (usize, HashSet<&str>)> = program
+        .structs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let fs: HashSet<&str> = s
+                .fields
+                .iter()
+                .filter(|f| f.is_static)
+                .map(|f| f.name.as_str())
+                .collect();
+            (s.name.as_str(), (i, fs))
+        })
+        .collect();
+
+    for (i, c) in program.classes.iter().enumerate() {
+        check_static_field_init_order_ty(
+            &c.name,
+            i,
+            &c.fields,
+            true,
+            &class_static,
+            &struct_static,
+            &type_names,
+            errors,
+        );
+    }
+    for (i, s) in program.structs.iter().enumerate() {
+        check_static_field_init_order_ty(
+            &s.name,
+            i,
+            &s.fields,
+            false,
+            &class_static,
+            &struct_static,
+            &type_names,
+            errors,
+        );
+    }
+}
+
+/// [`check_static_field_init_order`] 的单类型实现。
+#[allow(clippy::too_many_arguments)]
+fn check_static_field_init_order_ty(
+    ty_name: &str,
+    cur_ord: usize,
+    fields: &[crate::ast::FieldDef],
+    is_class: bool,
+    class_static: &HashMap<&str, (usize, HashSet<&str>)>,
+    struct_static: &HashMap<&str, (usize, HashSet<&str>)>,
+    type_names: &HashSet<&str>,
+    errors: &mut Vec<SemanticError>,
+) {
+    if fields.is_empty() {
+        return;
+    }
+    // 本类型静态字段名 → 本类型内静态声明序号。
+    let pos_of: HashMap<&str, usize> = fields
+        .iter()
+        .filter(|f| f.is_static)
+        .enumerate()
+        .map(|(p, f)| (f.name.as_str(), p))
+        .collect();
+    for (cur_pos, f) in fields.iter().filter(|f| f.is_static).enumerate() {
+        let Some(init) = &f.default else { continue };
+        // 收集初始化式中的静态字段引用：类型限定（`A.z`）与裸标识符（`z`）。
+        let mut qualified: Vec<(&str, &str)> = Vec::new();
+        let mut bare: Vec<&str> = Vec::new();
+        walk_expr(init, &mut |e| match e {
+            Expr::Field { object, field } => {
+                if let Expr::Var(t) = object.as_ref() {
+                    if type_names.contains(t.as_str()) {
+                        qualified.push((t.as_str(), field.as_str()));
+                    }
+                }
+            }
+            Expr::Var(n) => {
+                if !type_names.contains(n.as_str()) {
+                    bare.push(n.as_str());
+                }
+            }
+            _ => {}
+        });
+        for (t, fld) in qualified {
+            if t == ty_name {
+                // 同类：仅当引用字段在本类型中后声明（或即自身）时尚未初始化。
+                if let Some(&p) = pos_of.get(fld) {
+                    if p >= cur_pos {
+                        errors.push(SemanticError {
+                            message: format!(
+                                "类型 '{}' 的静态初始化器在初始化 '{}' 前读取了本类型的静态字段 '{}'，此时尚未初始化（6.1.2.2）",
+                                ty_name, f.name, fld
+                            ),
+                        });
+                    }
+                }
+                continue;
+            }
+            let target = if is_class {
+                class_static.get(t)
+            } else {
+                struct_static.get(t)
+            };
+            if let Some(&(oj, ref fs)) = target {
+                // 仅当被引用成员确为该类型的静态字段、且该类型在本文件更后面声明时判错。
+                if oj > cur_ord && fs.contains(fld) {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "类型 '{}' 的静态初始化器读取了声明在其后的类型 '{}' 的静态成员 '{}'，此时尚未初始化（6.1.2.2）",
+                            ty_name, t, fld
+                        ),
+                    });
+                }
+            }
+        }
+        for n in bare {
+            if let Some(&p) = pos_of.get(n) {
+                if p >= cur_pos {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "类型 '{}' 的静态初始化器在初始化 '{}' 前读取了本类型的静态字段 '{}'，此时尚未初始化（6.1.2.2）",
+                            ty_name, f.name, n
+                        ),
+                    });
+                }
+            }
         }
     }
 }

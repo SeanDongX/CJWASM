@@ -838,6 +838,33 @@ fn option_syntactic_ty(e: &Expr, type_names: &HashSet<String>) -> Option<Ty> {
     }
 }
 
+/// w118a（followup 2）：沿 Option 逐层解包，取最内层载荷标量类型。
+/// 非 Option 类型原样返回；`Option<Unknown>` 返回 `Unknown`。
+fn option_deep_payload(t: &Ty) -> &Ty {
+    let mut cur = t;
+    while let Ty::Option(inner) = cur {
+        cur = inner;
+    }
+    cur
+}
+
+/// w118a（followup 2）：`Option<...>` 的 cjc 风格展示名（`Enum-Option<Float64>`）。
+fn option_display(t: &Ty) -> String {
+    match t {
+        Ty::Option(inner) => format!("Enum-Option<{}>", option_display(inner)),
+        other => other.name().to_string(),
+    }
+}
+
+/// w118a（followup 2）：数值字面量操作数的 cjc 风格展示名（字面量按默认标量类型）。
+fn literal_operand_display(t: &Ty) -> String {
+    match t {
+        Ty::IntLit => "Int64".to_string(),
+        Ty::FloatLit => "Float64".to_string(),
+        other => other.name().to_string(),
+    }
+}
+
 /// w117a：`rhs` 经 n 次 `Some(..)` 包裹后能否得到 `lhs`（cjc 的
 /// `Option<T> == T` 隐式包裹语义）。返回包裹层数：`rhs` 已与 `lhs` 同型时为
 /// 0；`rhs` 为 None 字面量（`Option<Unknown>`）时按同层 None 处理为 0。
@@ -1442,6 +1469,12 @@ struct Checker<'a> {
     /// `Box<Int64>` 等）的变量名 → 其 AST 类型（保留完整类型实参）。用于
     /// 泛型容器实参不变性判定。每个函数开始时清空。
     cur_generic_ann: HashMap<String, Type>,
+    /// w118a（followup 3）：当前是否在 `println`/`print`/`eprintln`/`eprint` 的
+    /// 实参位置求值。cjc 1.0.5 在泛型实参上下文允许 `??` 右操作数与 Option 载荷
+    /// 类型不一致（如 `println(o ?? 0 == 3)`：按运行期分支打印载荷或右值本身），
+    /// 而声明/赋值等有期望类型的上下文仍报 mismatched types。此计数用于在该上下文
+    /// 放宽 `??` 右操作数类型检查（lowering 侧对应按分支动态打印）。
+    coalesce_print_ctx: usize,
     /// 顶层函数 / 接口函数名 → 各签名的 (参数是否命名参数, 参数是否 Array 类型) 列表。
     /// 用于 6.2.2.1(3)：命名参数必须以 `名字:` 形式传入。
     /// Array 形参可经变长实参糖吸收多余的位置实参（5.3.4），其后的命名参数
@@ -1511,6 +1544,11 @@ struct Checker<'a> {
     struct_with_eq: HashSet<String>,
     /// 定义了 `operator func !=` 的结构体名集合（`!=` 亦可由 `==` 定义）。
     struct_with_ne: HashSet<String>,
+    /// 定义了 `operator func ==` 的 class 名集合（w118b：cjc 1.0.5 实测 class
+    /// 默认不支持 ==，须显式定义且沿继承链可见）。
+    class_with_eq: HashSet<String>,
+    /// 定义了 `operator func !=` 的 class 名集合（`!=` 不能由 `==` 派生）。
+    class_with_ne: HashSet<String>,
     /// 用户泛型类型（class/struct/enum）名 → (类型参数个数, 是否可由构造实参推断)。
     generic_type_arity: HashMap<String, (usize, bool)>,
     /// 全部泛型命名类型（class/struct/enum/interface）与泛型类型别名的名字集合。
@@ -2386,6 +2424,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         .collect();
     // 2.1.10.4(6)：结构体私有成员函数（脱糖为 `StructName.method` 顶层函数）。
     let struct_names_set: HashSet<&str> = program.structs.iter().map(|s| s.name.as_str()).collect();
+    let class_names_set: HashSet<&str> = program.classes.iter().map(|c| c.name.as_str()).collect();
     let mut struct_private_methods: HashMap<String, HashSet<String>> = HashMap::new();
     for f in &program.functions {
         if !matches!(f.visibility, crate::ast::Visibility::Private) {
@@ -2456,6 +2495,40 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             }
         }
     }
+    // w118b：cjc 1.0.5 实测 class 默认不支持 == / !=，且 `!=` 不能由 `==`
+    // 派生（`class C { operator func == }` 后 `a != b` 仍报 invalid binary
+    // operator）。运算符可声明在 class 体内（解析为 `C.op_eq` 顶层函数或
+    // ClassDef.methods）或经 extend 补充；子类沿继承链继承父类的运算符。
+    let mut class_with_eq: HashSet<String> = HashSet::new();
+    let mut class_with_ne: HashSet<String> = HashSet::new();
+    let mut record_class_op = |owner: &str, member: &str| {
+        if member == "op_eq" {
+            class_with_eq.insert(owner.to_string());
+        } else if member == "op_ne" {
+            class_with_ne.insert(owner.to_string());
+        }
+    };
+    for f in &program.functions {
+        if let Some((owner, member)) = f.name.rsplit_once('.') {
+            if class_names_set.contains(owner) {
+                record_class_op(owner, member);
+            }
+        }
+    }
+    for c in &program.classes {
+        for m in &c.methods {
+            record_class_op(&c.name, member_name(&m.func.name));
+        }
+    }
+    for ext in &program.extends {
+        if !class_names_set.contains(ext.target_type.as_str()) {
+            continue;
+        }
+        for m in &ext.methods {
+            record_class_op(&ext.target_type, member_name(&m.name));
+        }
+    }
+    drop(record_class_op);
     for f in &program.functions {
         let Some((owner, member)) = f.name.rsplit_once('.') else {
             continue;
@@ -3148,6 +3221,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         cur_elem_tys: HashMap::new(),
         cur_cont_tys: HashMap::new(),
         cur_generic_ann: HashMap::new(),
+        coalesce_print_ctx: 0,
         named_call_sigs: collect_named_call_sigs(program),
         user_parents,
         impl_bound_args,
@@ -3180,6 +3254,8 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         struct_members,
         struct_with_eq,
         struct_with_ne,
+        class_with_eq,
+        class_with_ne,
         generic_type_arity,
         generic_named_types,
         cur_struct: None,
@@ -7745,6 +7821,7 @@ impl<'a> Checker<'a> {
                 }
                 if let Some(t) = ty.as_ref() {
                     self.check_bad_type_spelling(t);
+                    self.check_result_type_annotation(t);
                     // w111a（n02）：泛型父接口实例化的赋值实参校验。
                     self.check_generic_impl_assign_args(t, value);
                 }
@@ -7861,6 +7938,7 @@ impl<'a> Checker<'a> {
                 }
                 if let Some(t) = ty.as_ref() {
                     self.check_bad_type_spelling(t);
+                    self.check_result_type_annotation(t);
                     // w111a（n02）：泛型父接口实例化的赋值实参校验。
                     self.check_generic_impl_assign_args(t, value);
                 }
@@ -7954,6 +8032,7 @@ impl<'a> Checker<'a> {
                 let ann_ty = ty.as_ref().map(|t| self.ty_of_ann(t));
                 if let Some(t) = ty.as_ref() {
                     self.check_bad_type_spelling(t);
+                    self.check_result_type_annotation(t);
                     // w111a（n02）：泛型父接口实例化的赋值实参校验。
                     self.check_generic_impl_assign_args(t, value);
                 }
@@ -8157,6 +8236,34 @@ impl<'a> Checker<'a> {
         // 此时该名字不能再作为类型使用（`enum A{..}; { let A: Int64; let b: A }`）。
         // 仅严格（无 import 单文件）程序、且名字确为已声明类型时判定。
         self.check_type_name_not_shadowed(ty);
+    }
+
+    /// w118a（followup 4）：cjc 1.0.5 的 std.core 没有 `Result`；`let r: Result<..>`
+    /// 等**变量声明**处即报 `undeclared type name 'Result'`（实测局部 let/var、
+    /// 形参、字段、返回值各处均拒）。程序内若显式声明了同名 enum/struct/class/
+    /// interface，则为合法用户类型，放行。仅在无 import 的单文件程序上启用（与
+    /// `check_bad_type_spelling` 同口径），避免把导入符号误判为未声明。
+    fn check_result_type_annotation(&mut self, ty: &Type) {
+        if !self.strict_scope || self.type_names.contains("Result") {
+            return;
+        }
+        fn mentions_result(t: &Type) -> bool {
+            match t {
+                Type::Result(_, _) => true,
+                Type::Struct(n, _) if n == "Result" => true,
+                Type::Array(i) | Type::Option(i) | Type::Slice(i) => mentions_result(i),
+                Type::Map(a, b) => mentions_result(a) || mentions_result(b),
+                Type::Tuple(ts) => ts.iter().any(mentions_result),
+                Type::Function { params, ret } => {
+                    params.iter().any(mentions_result)
+                        || ret.as_ref().as_ref().map_or(false, mentions_result)
+                }
+                _ => false,
+            }
+        }
+        if mentions_result(ty) {
+            self.err("undeclared type name 'Result'".to_string());
+        }
     }
 
     /// 3.2.2(3)：类型标注中的名字若被同作用域/外层作用域的值绑定遮蔽，则不能作类型用。
@@ -12827,12 +12934,24 @@ impl<'a> Checker<'a> {
                 }
                 // 3.2.3.2：无 import 单文件程序中的未声明函数调用名。
                 self.check_strict_call(name);
+                // w118a（followup 3）：打印族实参位于泛型实参上下文，cjc 允许
+                // `??` 右操作数与 Option 载荷类型不一致（按运行期分支打印）。
+                let print_ctx = matches!(
+                    name.as_str(),
+                    "print" | "println" | "eprint" | "eprintln"
+                );
+                if print_ctx {
+                    self.coalesce_print_ctx += 1;
+                }
                 let mut arg_tys: Vec<Ty> = Vec::with_capacity(args.len());
                 for a in args {
                     arg_tys.push(self.check_expr(a));
                 }
                 for (_, a) in named_args {
                     self.check_expr(a);
+                }
+                if print_ctx {
+                    self.coalesce_print_ctx -= 1;
                 }
                 // w117a：println/print 对 Result 族实参拒收（cjc 1.0.5 无内建 Result）。
                 self.check_print_result_args(name, args);
@@ -14650,7 +14769,15 @@ impl<'a> Checker<'a> {
                         // 导致 `Option<C> ?? Int8/String/Array<...>`（C 为用户类型）被放行。
                         // 用户类型之间保持宽松（可能为继承/接口关系），仅拒绝与内建
                         // 具体类型/聚合类型确定不兼容的组合。
-                        if inner.is_definite() && dt_eff.is_definite() && !compatible(inner, dt_eff) {
+                        // w118a（followup 3）：打印族实参为泛型实参上下文，cjc 1.0.5
+                        // 在此允许右操作数与载荷类型不一致（`println(o ?? 0 == 3)` 等，
+                        // 按运行期分支打印载荷或右值本身）。故该上下文跳过本拒收；
+                        // 有期望类型的声明/赋值上下文仍按 4.21(3) 拒收。
+                        if self.coalesce_print_ctx == 0
+                            && inner.is_definite()
+                            && dt_eff.is_definite()
+                            && !compatible(inner, dt_eff)
+                        {
                             self.err(format!(
                                 "空值合并运算符 '??' 的右侧类型不匹配: 左侧为 Option<{}>，右侧为 {}",
                                 inner.name(),
@@ -15170,30 +15297,123 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        // 2.1.10(5)：结构体类型默认不支持 == / !=，需显式定义对应运算符
-        // （`!=` 可由 `operator func ==` 或 `operator func !=` 提供）。
+        // 2.1.10(5)：结构体/类默认不支持 == / !=，需显式定义对应运算符。
+        // w118b：cjc 1.0.5 实测 `!=` 不能由 `==` 派生——只定义 `operator func ==`
+        // 时 `s != t` 仍报 invalid binary operator，故 `!=` 仅认自身运算符集合。
+        // 仅在两侧为同一用户类型时判定：跨类型比较可能由另一侧（如
+        // `extend UInt8 { operator func !=(x: S) }`）的运算符重载提供，静态不可
+        // 全判，保守放行以免误伤官方正例。
         if matches!(op, BinOp::Eq | BinOp::NotEq) {
-            for t in [lt, rt] {
-                if let Ty::User(tn) = t {
-                    if !self.struct_names.contains(tn) {
-                        continue;
-                    }
-                    let ok = if *op == BinOp::Eq {
-                        self.struct_with_eq.contains(tn)
-                    } else {
-                        self.struct_with_eq.contains(tn) || self.struct_with_ne.contains(tn)
-                    };
-                    if !ok {
+            let is_eq = *op == BinOp::Eq;
+            if let (Ty::User(a), Ty::User(b)) = (lt, rt) {
+                if a == b {
+                    if self.struct_names.contains(a) {
+                        let ok = if is_eq {
+                            self.struct_with_eq.contains(a)
+                        } else {
+                            self.struct_with_ne.contains(a)
+                        };
+                        // 实现 Equatable/Comparable 的 struct 由接口默认实现提供
+                        // ==/!=（cjc 1.0.5 实测：只写 compare/equals 也可比较）。
+                        if !ok && !self.implements_equatable_like(a) {
+                            self.err(format!(
+                                "结构体类型 '{}' 默认不支持 {} 比较，未定义对应 operator func（2.1.10(5)）",
+                                a,
+                                bin_symbol(op)
+                            ));
+                        }
+                    } else if matches!(self.type_kinds.get(a), Some(TypeKind::Class))
+                        && !self.class_operator_available(a, is_eq)
+                    {
+                        // w118b：cjc 1.0.5 实测 class 默认不支持 == / !=（即使定义了
+                        // `operator func ==`，`!=` 也须单独定义），运算符沿类继承链可见；
+                        // 实现 Equatable/Comparable 的类由接口默认实现提供两者。
                         self.err(format!(
-                            "结构体类型 '{}' 默认不支持 {} 比较，未定义对应 operator func（2.1.10(5)）",
-                            tn,
-                            bin_symbol(op)
+                            "invalid binary operator '{}' on type 'Class-{}' and 'Class-{}'（类默认不支持 ==/!=，未定义对应 operator func）",
+                            bin_symbol(op),
+                            lt.name(),
+                            rt.name()
                         ));
-                        break;
                     }
+                } else if !self.user_type_operator_available(a, is_eq)
+                    && !self.user_type_operator_available(b, is_eq)
+                {
+                    // 跨用户类型比较：两侧都未提供该运算符时拒收（cjc:
+                    // 2.1.10(5) 负例 `struct1 == struct2` 两个不同 struct）。
+                    // 若任一侧（或其扩展）声明了运算符则保守放行。
+                    self.err(format!(
+                        "invalid binary operator '{}' on type '{}' and '{}'（两侧均未定义对应 operator func）",
+                        bin_symbol(op),
+                        lt.name(),
+                        rt.name()
+                    ));
                 }
             }
         }
+    }
+
+    /// w118b：类型是否（传递）实现 `Equatable` 或 `Comparable`。两者的接口默认
+    /// 实现提供 == / !=（cjc 1.0.5 实测：class/struct 只实现 compare/equals 即可比较）。
+    fn implements_equatable_like(&self, tn: &str) -> bool {
+        let mut stack: Vec<&str> = vec![tn];
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            if n == "Equatable" || n == "Comparable" {
+                return true;
+            }
+            if let Some(ps) = self.user_parents.get(n) {
+                for p in ps {
+                    stack.push(p.as_str());
+                }
+            }
+        }
+        false
+    }
+
+    /// w118b：用户类型（struct/class）是否具备 == / != 能力（自身运算符或接口默认）。
+    /// 枚举/接口/未知类型保守返回 true（避免误伤）。
+    fn user_type_operator_available(&self, tn: &str, is_eq: bool) -> bool {
+        if self.struct_names.contains(tn) {
+            let own = if is_eq {
+                self.struct_with_eq.contains(tn)
+            } else {
+                self.struct_with_ne.contains(tn)
+            };
+            return own || self.implements_equatable_like(tn);
+        }
+        if matches!(self.type_kinds.get(tn), Some(TypeKind::Class)) {
+            return self.class_operator_available(tn, is_eq);
+        }
+        true
+    }
+
+    /// w118b：class（含继承链）是否声明了 `operator func ==` / `!=`。
+    fn class_operator_available(&self, tn: &str, is_eq: bool) -> bool {
+        let set = if is_eq {
+            &self.class_with_eq
+        } else {
+            &self.class_with_ne
+        };
+        let mut stack: Vec<&str> = vec![tn];
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            if set.contains(n) {
+                return true;
+            }
+            if let Some(ps) = self.user_parents.get(n) {
+                for p in ps {
+                    stack.push(p.as_str());
+                }
+            }
+        }
+        // 实现 Equatable/Comparable 的类由接口默认实现获得 ==/!=。
+        self.implements_equatable_like(tn)
     }
 
     /// 类型是否为函数类型（含经类型别名解析后的函数类型）。
@@ -15224,14 +15444,19 @@ impl<'a> Checker<'a> {
         if !matches!(op, BinOp::Eq | BinOp::NotEq) {
             return;
         }
-        // 程序内定义了该运算符重载时关闭对应规则，避免误伤合法重载。
-        if self.overloaded_ops.contains(overload_name(op)) {
-            return;
-        }
         // `as T` 的静态结果按 cjc 口径是 `Option<T>`（4.28 a26 正例：
         // `"hi" as String == s` 中左侧为 Option<String>），但本实现的 Cast 臂
         // 返回 T。可选链形态同理。这类语法形态一律保守放行。
         if expr_is_option_like(left) {
+            return;
+        }
+        // w118a（followup 1）：裸 `None` 作 `==`/`!=` 的**左操作数**时，cjc 无法
+        // 从左操作数推断 Option 的类型实参，报
+        // `generic type should be used with type argument`（实测 `None == o`、
+        // `None == None`、`None == 3` 均拒；右操作数位置的 `None` 可由接收者
+        // 补全，合法）。`Some(..)` 左操作数可推断，不受影响。
+        if matches!(left, Expr::None) {
+            self.err("generic type should be used with type argument".to_string());
             return;
         }
         // `Some(x)`/`None` 在比较上下文中的静态类型可能推断为 Unknown，
@@ -15246,6 +15471,48 @@ impl<'a> Checker<'a> {
         } else {
             rt.clone()
         };
+        // w118a（followup 2）：左为 `Option<T>`、右为数值字面量时，字面量类别须与
+        // 载荷标量类别一致（cjc 1.0.5：`Option<Float64> == 1` /
+        // `Option<Int64> == 1.0` 报 `invalid binary operator '==' ...`，而非按数值
+        // 互转；`Option<Int64> == 1`、`Option<Float64> == 1.5`、`Option<UInt8> == 200`
+        // 合法）。这里只做窄判定：不在本规则覆盖的其它不兼容仍由后续通用检查处理。
+        if matches!(lt_eff, Ty::Option(_)) && !matches!(rt_eff, Ty::Option(_)) {
+            let deep = option_deep_payload(&lt_eff);
+            let mismatch = match &rt_eff {
+                Ty::IntLit if deep.is_float() => true,
+                Ty::FloatLit if deep.is_int() => true,
+                _ => false,
+            };
+            if mismatch {
+                self.err(format!(
+                    "invalid binary operator '{}' on type '{}' and '{}'",
+                    bin_symbol(op),
+                    option_display(&lt_eff),
+                    literal_operand_display(&rt_eff)
+                ));
+                return;
+            }
+        }
+        // w118b：cjc 1.0.5 实测 Option 的 `op_eq` 仅对 `T <: Equatable<T>` 的载荷
+        // 存在：`Option<Pt>` 即便 Pt 定义了 operator func ==（未实现 Equatable）
+        // 也不能比较（`o == Some(Pt(..))` / `o == Pt(..)` 均 invalid binary
+        // operator）。该判定先于“程序定义了该运算符重载”的放行门槛——用户类型
+        // 的 == 重载不适用于 Option 接收者。
+        if let Ty::Option(inner) = &lt_eff {
+            if !self.option_payload_equatable(inner) {
+                self.err(format!(
+                    "invalid binary operator '{}' on type '{}' and '{}'（Option 载荷未实现 Equatable，2.1.9(7)）",
+                    bin_symbol(op),
+                    "Enum-Option",
+                    rt_eff.name()
+                ));
+                return;
+            }
+        }
+        // 程序内定义了该运算符重载时关闭对应规则，避免误伤合法重载。
+        if self.overloaded_ops.contains(overload_name(op)) {
+            return;
+        }
         if !matches!(lt_eff, Ty::Option(_)) && matches!(rt_eff, Ty::Option(_)) {
             if lt.is_definite() && !matches!(lt, Ty::User(_) | Ty::Func { .. }) {
                 self.err(format!(
@@ -15265,6 +15532,27 @@ impl<'a> Checker<'a> {
                 lt_eff.name(),
                 rt_eff.name()
             ));
+        }
+    }
+
+    /// w118b：Option 的 `op_eq` 要求载荷满足 `Equatable`（cjc 1.0.5 实测）。
+    /// - 内建标量/数值字面量/String/Bool/Rune/Unit/Array<..> 及嵌套 Option：满足；
+    /// - 本地 class/struct：仅当其（传递）实现 `Equatable` 时满足——仅定义
+    ///   `operator func ==` 不算；本地 enum 即使定义运算符也不满足；
+    /// - 元组不满足（cjc：`Option<(Int64,Int64)> == (..)` 拒收）；
+    /// - 未知/外部类型（std 容器 ArrayList/HashMap 等）保守放行，避免误拒。
+    fn option_payload_equatable(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Unit => true,
+            Ty::User(n) if self.type_names.contains(n) => {
+                if matches!(self.type_kinds.get(n), Some(TypeKind::Enum)) {
+                    false
+                } else {
+                    self.implements_equatable_like(n)
+                }
+            }
+            Ty::User(_) => true,
+            _ => ty_is_equatable(t, &self.user_parents),
         }
     }
 

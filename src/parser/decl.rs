@@ -691,6 +691,11 @@ impl Parser {
             self.advance(); // public
             self.advance(); // package
             let name = self.parse_package_dotted_name()?;
+            if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
+            }
             package_name = Some(name);
         }
         // protected package 仅在紧跟 package 时才按包声明处理；
@@ -728,6 +733,11 @@ impl Parser {
                     "根包不能被 protected 修饰（11.1.1）".to_string(),
                 ));
             }
+            if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
+            }
             package_name = Some(name);
         } else if self.check(&Token::Package) {
             self.advance();
@@ -748,6 +758,11 @@ impl Parser {
                     }
                 };
                 name = format!("{}.{}", name, part);
+            }
+            if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
             }
             package_name = Some(name);
         }
@@ -778,6 +793,11 @@ impl Parser {
                 };
                 name = format!("{}.{}", name, part);
             }
+            if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
+            }
             package_name = Some(name);
         }
         if self.check(&Token::Package) {
@@ -799,6 +819,11 @@ impl Parser {
                     }
                 };
                 name = format!("{}.{}", name, part);
+            }
+            if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
             }
             package_name = Some(name);
         }
@@ -927,7 +952,12 @@ impl Parser {
                     };
                     name = format!("{}.{}", name, part);
                 }
-                package_name = Some(name);
+                if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
+            }
+            package_name = Some(name);
                 continue;
             } else {
                 None
