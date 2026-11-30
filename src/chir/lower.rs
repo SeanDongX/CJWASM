@@ -744,6 +744,44 @@ pub fn struct_rtti_names(structs: &[crate::ast::StructDef]) -> Vec<String> {
     names
 }
 
+/// w104a：为给定类型（class 或 struct）的 static 字段初始化器生成
+/// `Name.__static_fields_init` 函数。函数体内按声明序对每个带默认值的 static
+/// 字段生成 `Name.field = <default>` 赋值；无此初始化器时返回 None。
+/// class 与 struct 共用本助手（此前仅 class 生成，struct 的 static 字段初值
+/// 留在 wasm 全局零值上，导致 `S.staticLet` 读到 0 而非默认值）。
+fn build_static_fields_init_func(name: &str, fields: &[crate::ast::FieldDef]) -> Option<Function> {
+    let stmts: Vec<crate::ast::Stmt> = fields.iter()
+        .filter(|f| f.is_static)
+        .filter_map(|f| f.default.as_ref().map(|d| (f.name.clone(), d.clone())))
+        .map(|(fname, def)| crate::ast::Stmt::Assign {
+            target: crate::ast::AssignTarget::Field {
+                object: name.to_string(),
+                field: fname,
+            },
+            value: def,
+        })
+        .collect();
+    if stmts.is_empty() {
+        None
+    } else {
+        Some(Function {
+            is_unsafe: false,
+            is_mut: false,
+            is_c_func: false,
+            is_const: false,
+            visibility: crate::ast::Visibility::Public,
+            name: format!("{}.__static_fields_init", name),
+            type_params: vec![],
+            constraints: vec![],
+            params: vec![],
+            return_type: Some(Type::Unit),
+            throws: None,
+            body: stmts,
+            extern_import: None,
+        })
+    }
+}
+
 /// 降低程序
 pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // w58a：若程序未自定义 `Exception` 类，注入合成基类
@@ -1406,40 +1444,17 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // w56a：为含 static 字段初始化器的类生成 `Class.__static_fields_init` 函数。
     // 该函数在 main 序言中先于用户 `.__static_init` 块调用（cjc 实测：static
     // 字段按声明顺序初始化，然后执行 static init 块）。
+    // w104a：struct 同样支持 static 字段初始化器（6.1.2.2），此前仅 class 生成，
+    // struct 的 static 字段初值未被写入（读得 wasm 全局零值）。此处 class 在前、
+    // struct 在后，各自按声明序；codegen 生成端亦按同一顺序分配全局槽。
     let static_field_init_funcs: Vec<Function> = program.classes.iter()
         .filter(|c| c.type_params.is_empty())
-        .filter_map(|c| {
-            let stmts: Vec<crate::ast::Stmt> = c.fields.iter()
-                .filter(|f| f.is_static)
-                .filter_map(|f| f.default.as_ref().map(|d| (f.name.clone(), d.clone())))
-                .map(|(fname, def)| crate::ast::Stmt::Assign {
-                    target: crate::ast::AssignTarget::Field {
-                        object: c.name.clone(),
-                        field: fname,
-                    },
-                    value: def,
-                })
-                .collect();
-            if stmts.is_empty() {
-                None
-            } else {
-                Some(Function {
-                    is_unsafe: false,
-                    is_mut: false,
-                    is_c_func: false,
-                    is_const: false,
-                    visibility: crate::ast::Visibility::Public,
-                    name: format!("{}.__static_fields_init", c.name),
-                    type_params: vec![],
-                    constraints: vec![],
-                    params: vec![],
-                    return_type: Some(Type::Unit),
-                    throws: None,
-                    body: stmts,
-                    extern_import: None,
-                })
-            }
-        })
+        .filter_map(|c| build_static_fields_init_func(&c.name, &c.fields))
+        .chain(
+            program.structs.iter()
+                .filter(|s| s.type_params.is_empty())
+                .filter_map(|s| build_static_fields_init_func(&s.name, &s.fields))
+        )
         .collect();
     all_funcs.extend(static_field_init_funcs.iter());
 
@@ -1847,6 +1862,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__hashset_iter_array",
         // w95a：HashSet<String> 内容哈希辅助（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__hashset_grow_str", "__hashset_add_str", "__hashset_contains_str", "__hashset_remove_str",
+        // w104b：Float16 算术结果 half 精度舍回（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__f16_round",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -2307,6 +2324,20 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         }
         // `static init() { ... }` 编译为 ClassName.__static_init，同样处于静态上下文。
         static_method_class.insert(format!("{}.__static_init", c.name), c.name.clone());
+    }
+    // w104a：struct 的 static 字段（`static let/var`）同样按模块级全局槽
+    // `__static_<S>_<field>` 访问。此前 static_field_types 仅登记 class，struct
+    // 的 `S.field` 读写无法解析到全局槽（读得 0、写丢失）。此处与 class 一致
+    // 登记类型表，并使 `S.__static_fields_init` 以 S 的静态上下文降低。
+    for s in &program.structs {
+        let mut sf: HashMap<String, Type> = HashMap::new();
+        for f in s.fields.iter().filter(|f| f.is_static) {
+            sf.insert(f.name.clone(), f.ty.clone());
+        }
+        if !sf.is_empty() {
+            static_field_types.insert(s.name.clone(), sf);
+            static_method_class.insert(format!("{}.__static_fields_init", s.name), s.name.clone());
+        }
     }
     // w88b：extend 的 static 成员同样处于被扩展类型的静态上下文——扩展体内
     // 裸引用被扩展类型的 static 字段/属性（`extend Foo { static func setP(v) { p = v } }`）
@@ -5780,6 +5811,42 @@ mod tests {
             }
             other => panic!("应为 static 字段赋值，实际 {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_w104a_struct_static_field_init_generated() {
+        // w104a：struct 的 static 字段初始化器应生成 `S.__static_fields_init`，
+        // 并按 `S.bump = <default>` 写入模块级全局槽 `__static_S_bump`；`S.bump`
+        // 读取解析为同一全局槽。此前仅 class 生成初始化器/全局槽，struct 的
+        // static 字段读得 wasm 全局零值（b103_p15 静默读 0 的根因）。
+        let p = parse_and_lower(
+            "struct S {\n static let bump: Int64 = 7\n var x: Int64\n init() { this.x = 0 }\n}\nmain() {\n println(S.bump)\n}",
+        );
+        let f = p.functions.iter()
+            .find(|f| f.name == "S.__static_fields_init")
+            .expect("struct static 字段初始化函数应存在");
+        // 初始化器赋值被包进「无挂起异常才写回」的守卫块（与 class 路径一致）。
+        let first = unwrap_exc_guard(&f.body.stmts[0]);
+        match first {
+            crate::chir::CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Global(g),
+                value,
+            } => {
+                assert_eq!(g, "__static_S_bump");
+                assert!(
+                    matches!(value.kind, crate::chir::CHIRExprKind::Integer(7)),
+                    "static 字段初值应为 7，实际 {:?}", value.kind
+                );
+            }
+            other => panic!("应为 static 字段赋值，实际 {:?}", other),
+        }
+        // main 中 `S.bump` 读取应解析为同一全局槽（而非零值/字段偏移）。
+        let main = p.functions.iter().find(|f| f.name == "main").expect("main 应存在");
+        let dump = format!("{:?}", main.body);
+        assert!(
+            dump.contains("__static_S_bump"),
+            "main 中 S.bump 应读取 __static_S_bump，实际函数体 {dump}"
+        );
     }
 
     #[test]

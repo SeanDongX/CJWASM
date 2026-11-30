@@ -649,38 +649,20 @@ fn derive_lex_compare(pairs: Vec<(crate::ast::Expr, crate::ast::Expr)>) -> crate
     acc
 }
 
-/// `this.__hasher` 的写入口调用：`__hasher.write(value)`。
-fn derive_hasher_write(value: crate::ast::Expr) -> crate::ast::Stmt {
-    crate::ast::Stmt::Expr(crate::ast::Expr::MethodCall {
-        object: Box::new(crate::ast::Expr::Var("__hasher".to_string())),
-        method: "write".to_string(),
-        args: vec![value],
-        named_args: vec![],
-        type_args: None,
-        optional: false,
-    })
-}
+/// 派生 hashCode 的混入种子（非零，避免首成员未混入；仅需稳定且能充分混合，
+/// 不参与可观察语义）。
+const DERIVE_HASH_SEED: i64 = 0x2545_F491_4F6C_DD1D;
 
-/// `var __hasher = DefaultHasher()`（与 std.deriving 生成的 hashCode 一致，
-/// 复用标准库 DefaultHasher 以保证 hash 口径逐位一致）。
-fn derive_hasher_var() -> crate::ast::Stmt {
-    crate::ast::Stmt::Var {
-        pattern: crate::ast::Pattern::Binding("__hasher".to_string()),
-        ty: None,
-        value: crate::ast::Expr::Call {
-            name: "DefaultHasher".to_string(),
-            type_args: None,
-            args: vec![],
-            named_args: vec![],
-        },
-    }
-}
+/// 派生 hashCode 内部累加变量名。
+const DERIVE_HASH_ACC: &str = "__hash_acc";
 
-/// `__hasher.finish()`。
-fn derive_hasher_finish() -> crate::ast::Expr {
+/// `value.hashCode()`：把成员值经各自 `hashCode` 归一为 Int64 后参与混入。
+/// 整型 hashCode 即自身、String 走内容 wyhash、嵌套派生类型走其派生 hashCode，
+/// 与 cjc `DefaultHasher.write(成员)` 的口径一致（逐成员值参与、同值同 hash）。
+fn derive_hash_code_of(value: crate::ast::Expr) -> crate::ast::Expr {
     crate::ast::Expr::MethodCall {
-        object: Box::new(crate::ast::Expr::Var("__hasher".to_string())),
-        method: "finish".to_string(),
+        object: Box::new(value),
+        method: "hashCode".to_string(),
         args: vec![],
         named_args: vec![],
         type_args: None,
@@ -688,9 +670,116 @@ fn derive_hasher_finish() -> crate::ast::Expr {
     }
 }
 
+/// 把 `value` 的 hash 混入当前累加值 `h`：`rot13(h) ^ value.hashCode()`，
+/// 其中 `rot13(h) = (h << 13) | ((h >> 51) & 0x1FFF)`。
+///
+/// w104d：改为逐成员 mix（此前派生体经 `DefaultHasher().write(..).finish()`，而
+/// DefaultHasher 无运行期实现 → hashCode 恒为同一常量，同型不同值同 hash）。
+/// 仅用移位/按位与/或/异或（不触发 checked 模式下的加/乘溢出陷阱），逐成员累积，
+/// 保证不同成员值产生不同 hash、相同输入确定性一致。
+///
+/// 注意 `h >> 51` 在 Int64 上是算术右移（高位补符号位），必须先 `& 0x1FFF`
+/// 只保留真实移入的 13 位，否则符号位会用「置 1」掩盖掉 `h << 13` 带来的低位
+/// 差异（实测会让不同成员值塌缩为同一 hash）。
+fn derive_hash_mix(h: crate::ast::Expr, value: crate::ast::Expr) -> crate::ast::Expr {
+    use crate::ast::{BinOp, Expr};
+    let right = Expr::Binary {
+        op: BinOp::BitAnd,
+        left: Box::new(Expr::Binary {
+            op: BinOp::Shr,
+            left: Box::new(h.clone()),
+            right: Box::new(Expr::Integer(51)),
+        }),
+        right: Box::new(Expr::Integer(0x1FFF)),
+    };
+    let rot = Expr::Binary {
+        op: BinOp::BitOr,
+        left: Box::new(Expr::Binary {
+            op: BinOp::Shl,
+            left: Box::new(h),
+            right: Box::new(Expr::Integer(13)),
+        }),
+        right: Box::new(right),
+    };
+    Expr::Binary {
+        op: BinOp::BitXor,
+        left: Box::new(rot),
+        right: Box::new(derive_hash_code_of(value)),
+    }
+}
+
+/// `var __hash_acc: Int64 = <seed>`（滚动累加初值）。
+fn derive_hash_acc_var() -> crate::ast::Stmt {
+    crate::ast::Stmt::Var {
+        pattern: crate::ast::Pattern::Binding(DERIVE_HASH_ACC.to_string()),
+        ty: Some(crate::ast::Type::Int64),
+        value: crate::ast::Expr::Integer(DERIVE_HASH_SEED),
+    }
+}
+
+/// `__hash_acc = rot13(__hash_acc) ^ value.hashCode()`（把 value 混入累加值）。
+fn derive_hash_accumulate(value: crate::ast::Expr) -> crate::ast::Stmt {
+    crate::ast::Stmt::Assign {
+        target: crate::ast::AssignTarget::Var(DERIVE_HASH_ACC.to_string()),
+        value: derive_hash_mix(
+            crate::ast::Expr::Var(DERIVE_HASH_ACC.to_string()),
+            value,
+        ),
+    }
+}
+
+/// w104c 合并：已归一为 Int64 的 hash 值直接混入（不再二次 `.hashCode()`），
+/// 用于泛型载荷的「插值取串 hash」路径。
+fn derive_hash_accumulate_raw(hv: crate::ast::Expr) -> crate::ast::Stmt {
+    use crate::ast::{BinOp, Expr};
+    let h = Expr::Var(DERIVE_HASH_ACC.to_string());
+    let right = Expr::Binary {
+        op: BinOp::BitAnd,
+        left: Box::new(Expr::Binary {
+            op: BinOp::Shr,
+            left: Box::new(h.clone()),
+            right: Box::new(Expr::Integer(51)),
+        }),
+        right: Box::new(Expr::Integer(0x1FFF)),
+    };
+    let rot = Expr::Binary {
+        op: BinOp::BitOr,
+        left: Box::new(Expr::Binary {
+            op: BinOp::Shl,
+            left: Box::new(h),
+            right: Box::new(Expr::Integer(13)),
+        }),
+        right: Box::new(right),
+    };
+    crate::ast::Stmt::Assign {
+        target: crate::ast::AssignTarget::Var(DERIVE_HASH_ACC.to_string()),
+        value: Expr::Binary {
+            op: BinOp::BitXor,
+            left: Box::new(rot),
+            right: Box::new(hv),
+        },
+    }
+}
+
+fn derive_enum_payload_ty(
+    payload: &Option<crate::ast::Type>,
+    idx: usize,
+) -> Option<&crate::ast::Type> {
+    match payload {
+        Some(crate::ast::Type::Tuple(ts)) => ts.get(idx),
+        other => other.as_ref(),
+    }
+}
+
+/// `return __hash_acc`。
+fn derive_hash_return() -> crate::ast::Stmt {
+    crate::ast::Stmt::Return(Some(crate::ast::Expr::Var(DERIVE_HASH_ACC.to_string())))
+}
+
 /// 生成 enum 变体的关联值模式。
 ///
 /// `bind = Some(prefix)` 时把载荷逐项绑定为 `<prefix><i>`；否则用通配符占位
+
 /// （用于「变体判别即足以决定序」的非同变体分支）。返回 (模式, 绑定变量名)。
 fn derive_enum_payload_pattern(
     payload: &Option<crate::ast::Type>,
@@ -794,25 +883,28 @@ fn build_ordering_ops(
 
 /// 生成 struct/class 的 `T.hashCode(): Int64`。
 ///
-/// 口径与 std.deriving 生成的 hashCode 一致：新建 `DefaultHasher`，按参与派生
-/// 的成员顺序 `write` 每个成员值（不预先取 hashCode），最后 `finish()`。
-/// cjc 1.0.5 实测：`S(42,"hi",true).hashCode() == DefaultHasher().write(a).write(b).write(c).finish()`。
+/// 口径与 std.deriving 一致：按参与派生的成员顺序，把每个成员值的 `hashCode`
+/// 依次混入一个 `Int64` 累加变量后返回。w104d 起改为显式逐成员 mix（不再依赖
+/// 无运行期实现的 `DefaultHasher`），使同型不同值产生不同 hash；
+/// cjc 1.0.5 实测：同型不同值 → 不同 hash，同值 → 同 hash。
 fn build_struct_hash_code(
     type_name: &str,
     type_args: &[crate::ast::Type],
+
     fields: &[crate::ast::FieldDef],
     excluded: &std::collections::HashSet<String>,
     included_props: &[String],
     order: Option<&[String]>,
 ) -> crate::ast::Function {
-    let mut body = vec![derive_hasher_var()];
+    let mut body = vec![derive_hash_acc_var()];
     for name in derive_ordered_member_names(fields, excluded, included_props, order) {
-        body.push(derive_hasher_write(derive_this_field(&name)));
+        body.push(derive_hash_accumulate(derive_this_field(&name)));
     }
-    body.push(crate::ast::Stmt::Return(Some(derive_hasher_finish())));
+    body.push(derive_hash_return());
     derive_method(
         format!("{}.hashCode", type_name),
         derive_self_ty(type_name, type_args),
+
         vec![],
         Some(crate::ast::Type::Int64),
         body,
@@ -1102,12 +1194,14 @@ fn build_enum_equatable(
 
 /// 生成 enum 的 `E.hashCode(): Int64`。
 ///
-/// 口径与 std.deriving 一致（cjc 1.0.5 实测）：先 `write` 变体判别式（0 起的
-/// 声明序号），再按顺序 `write` 各载荷与 `@DeriveInclude` 属性，最后 `finish()`。
-/// 例：`E.C("z", 9).hashCode() == DefaultHasher().write(2).write("z").write(9).finish()`。
+/// 口径与 std.deriving 一致（cjc 1.0.5 实测）：变体判别式（0 起的声明序号）
+/// 先参与混入，再按顺序混入各载荷与 `@DeriveInclude` 属性。w104d 起改为显式
+/// 逐项 mix（不再依赖无运行期实现的 `DefaultHasher`），各分支把成员混入
+/// 累加变量 `__hash_acc`，函数末尾统一返回该累加值。
 fn build_enum_hash_code(
     type_name: &str,
     type_args: &[crate::ast::Type],
+
     variants: &[crate::ast::EnumVariant],
     included_props: &[String],
 ) -> crate::ast::Function {
@@ -1115,15 +1209,37 @@ fn build_enum_hash_code(
     for (i, v) in variants.iter().enumerate() {
         let (pat, vars) = derive_enum_payload_pattern(&v.payload, Some("__hp"));
         let mut stmts: Vec<crate::ast::Stmt> =
-            vec![derive_hasher_write(crate::ast::Expr::Integer(i as i64))];
-        for var in &vars {
-            stmts.push(derive_hasher_write(crate::ast::Expr::Var(var.clone())));
+            vec![derive_hash_accumulate(crate::ast::Expr::Integer(i as i64))];
+        for (idx, var) in vars.iter().enumerate() {
+            let e = crate::ast::Expr::Var(var.clone());
+            let is_tp = matches!(
+                derive_enum_payload_ty(&v.payload, idx),
+                Some(crate::ast::Type::TypeParam(_))
+            );
+            if is_tp {
+                // 泛型载荷经插值取串 hash（w104c 技巧并入：绕开泛型接收者方法
+                // 派发缺口，String.hashCode 具体派发不依赖单态）。
+                let hv = crate::ast::Expr::MethodCall {
+                    object: Box::new(crate::ast::Expr::Interpolate(vec![
+                        crate::ast::InterpolatePart::Expr(Box::new(e)),
+                    ])),
+                    method: "hashCode".to_string(),
+                    args: vec![],
+                    named_args: vec![],
+                    type_args: None,
+                    optional: false,
+                };
+                stmts.push(derive_hash_accumulate_raw(hv));
+            } else {
+                stmts.push(derive_hash_accumulate(e));
+            }
         }
         for p in included_props {
-            stmts.push(derive_hasher_write(derive_this_field(p)));
+            stmts.push(derive_hash_accumulate(derive_this_field(p)));
         }
         arms.push(crate::ast::MatchArm {
             pattern: crate::ast::Pattern::Variant {
+
                 enum_name: type_name.to_string(),
                 variant_name: v.name.clone(),
                 payload: pat.map(Box::new),
@@ -1138,15 +1254,16 @@ fn build_enum_hash_code(
         vec![],
         Some(crate::ast::Type::Int64),
         vec![
-            derive_hasher_var(),
+            derive_hash_acc_var(),
             crate::ast::Stmt::Expr(crate::ast::Expr::Match {
                 expr: Box::new(crate::ast::Expr::Var("this".to_string())),
                 arms,
             }),
-            crate::ast::Stmt::Return(Some(derive_hasher_finish())),
+            derive_hash_return(),
         ],
     )
 }
+
 
 /// 生成 struct/class 的 `T.op_eq` / `T.op_ne`（逐字段 `==`）。
 fn build_struct_equatable(
@@ -1292,11 +1409,15 @@ pub(crate) fn expand_derives_for_enum(
     derives: &[String],
 ) -> Vec<crate::ast::Function> {
     let mut out = Vec::new();
-    if !type_params.is_empty() {
-        return out;
-    }
     let has = |n: &str| derives.iter().any(|d| d == n);
-    let type_args: Vec<crate::ast::Type> = Vec::new();
+    // w104c：泛型 enum 也展开派生。合成方法的首形参类型写成
+    // `Enum(Name, [TypeParam(T)..])`，随后由 monomorph 的泛型枚举方法特化
+    // （`Name.method` → `Name$Args.method`）按实例化代入类型实参（与泛型
+    // struct 派生同法；cjc 亦为每个可见实例化生成派生实现）。
+    let type_args: Vec<crate::ast::Type> = type_params
+        .iter()
+        .map(|t| crate::ast::Type::TypeParam(t.clone()))
+        .collect();
     if has("ToString") && !derive_has_method(&format!("{}.toString", type_name), methods, pending) {
         out.push(build_enum_to_string(
             type_name,
@@ -1739,74 +1860,116 @@ mod tests {
 
     // ---- w101a：@Derive[Hashable]/[Comparable] + class 展开单测 ----
 
-    /// `T.hashCode` 合成体：`var __hasher = DefaultHasher()` + 逐成员 `write`
-    /// + `return __hasher.finish()`。返回写入的成员表达式（源自检查 write 实参）。
-    fn hash_code_written_fields(prog: &crate::ast::Program, fq: &str) -> Option<Vec<String>> {
-        let f = prog.functions.iter().find(|f| f.name == fq)?;
-        // 首语句为 DefaultHasher 绑定
-        match f.body.first()? {
-            crate::ast::Stmt::Var { value: crate::ast::Expr::Call { name, .. }, .. }
-                if name == "DefaultHasher" => {}
-            other => panic!("首语句应为 DefaultHasher 绑定，得到 {:?}", other),
-        }
-        let mut writes = Vec::new();
-        for s in &f.body {
-            if let crate::ast::Stmt::Expr(crate::ast::Expr::MethodCall {
-                method, args, ..
-            }) = s
-            {
-                if method == "write" && args.len() == 1 {
-                    writes.push(format!("{:?}", args[0]));
+    /// 递归收集表达式树中所有无参 `.hashCode()` 调用的接收者（按出现顺序）。
+    fn collect_hash_code_receivers(e: &crate::ast::Expr, out: &mut Vec<String>) {
+        match e {
+            crate::ast::Expr::MethodCall {
+                object,
+                method,
+                args,
+                named_args,
+                ..
+            } => {
+                if method == "hashCode" && args.is_empty() && named_args.is_empty() {
+                    out.push(format!("{:?}", object));
+                }
+                collect_hash_code_receivers(object, out);
+                for a in args {
+                    collect_hash_code_receivers(a, out);
                 }
             }
+            crate::ast::Expr::Binary { left, right, .. } => {
+                collect_hash_code_receivers(left, out);
+                collect_hash_code_receivers(right, out);
+            }
+            _ => {}
         }
-        Some(writes)
+    }
+
+    /// 收集语句序列中（Assign 右值 / return 值 / match 各臂体内）的 `.hashCode()`
+    /// 接收者，按出现顺序。
+    fn collect_hash_receivers_in_stmts(stmts: &[crate::ast::Stmt], out: &mut Vec<String>) {
+        for s in stmts {
+            match s {
+                crate::ast::Stmt::Assign { value, .. } => {
+                    collect_hash_code_receivers(value, out)
+                }
+                crate::ast::Stmt::Return(Some(v)) => collect_hash_code_receivers(v, out),
+                crate::ast::Stmt::Expr(crate::ast::Expr::Match { arms, .. }) => {
+                    for arm in arms {
+                        if let crate::ast::Expr::Block(inner, _) = arm.body.as_ref() {
+                            collect_hash_receivers_in_stmts(inner, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     #[test]
-    fn test_derive_hashable_struct_writes_fields_in_order() {
+    fn test_derive_hashable_struct_mixes_fields_in_order() {
         let prog = parse_program_ok(
             "@Derive[Hashable]\nstruct S {\n    let a = 1\n    let b = \"2\"\n    @DeriveExclude\n    let c = 3\n}\n",
         );
-        let writes = hash_code_written_fields(&prog, "S.hashCode").expect("应合成 hashCode");
-        // 两个参与字段 a、b（c 被排除），按声明序写入，且不预先取 hashCode。
-        assert_eq!(writes.len(), 2, "{:?}", writes);
-        assert!(writes[0].contains("\"a\""), "{:?}", writes);
-        assert!(writes[1].contains("\"b\""), "{:?}", writes);
-        let f = prog.functions.iter().find(|f| f.name == "S.hashCode").unwrap();
+        let f = prog.functions.iter().find(|f| f.name == "S.hashCode").expect("应合成 hashCode");
+        // 首语句为 `var __hash_acc: Int64 = 种子`。
+        assert!(
+            matches!(
+                &f.body[0],
+                crate::ast::Stmt::Var {
+                    ty: Some(crate::ast::Type::Int64),
+                    ..
+                }
+            ),
+            "首语句应为 Int64 累加变量，得到 {:?}",
+            f.body[0]
+        );
+        // 末语句为 `return __hash_acc`。
+        assert!(
+            matches!(&f.body[f.body.len() - 1], crate::ast::Stmt::Return(Some(crate::ast::Expr::Var(n))) if n == "__hash_acc"),
+            "末语句应返回累加变量，得到 {:?}",
+            f.body[f.body.len() - 1]
+        );
+        let mut recv = Vec::new();
+        collect_hash_receivers_in_stmts(&f.body, &mut recv);
+        // 两个参与字段 a、b（c 被排除），按声明序经 .hashCode() 混入。
+        assert_eq!(recv.len(), 2, "{:?}", recv);
+        assert!(recv[0].contains("\"a\""), "{:?}", recv);
+        assert!(recv[1].contains("\"b\""), "{:?}", recv);
         assert_eq!(f.return_type, Some(crate::ast::Type::Int64));
     }
 
     #[test]
-    fn test_derive_hashable_enum_writes_discriminant_then_payload() {
+    fn test_derive_hashable_enum_mixes_discriminant_then_payload() {
         let prog = parse_program_ok(
             "@Derive[Hashable]\nenum E {\n    | A\n    | B\n    | C(Int64)\n}\n",
         );
         let f = prog.functions.iter().find(|f| f.name == "E.hashCode").expect("应合成 hashCode");
-        // 第二语句为 match(this) 判别 + 载荷写入。
-        let crate::ast::Stmt::Expr(crate::ast::Expr::Match { arms, .. }) = &f.body[1] else {
-            panic!("hashCode 应含 match(this)，body={:?}", f.body);
-        };
+        // 体中含 `match(this)` 语句。
+        let arms = f.body.iter().find_map(|s| match s {
+            crate::ast::Stmt::Expr(crate::ast::Expr::Match { arms, .. }) => Some(arms),
+            _ => None,
+        });
+        let arms = arms.expect("hashCode 应含 match(this)");
         assert_eq!(arms.len(), 3);
-        // 变体判别以 0/1/2 的整数写入（首个 write 实参为序号）。
+        // 每个变体先混入判别式（0/1/2），再混入载荷：首个 .hashCode() 接收者即判别式整数。
         for (i, arm) in arms.iter().enumerate() {
             let crate::ast::Expr::Block(stmts, _) = arm.body.as_ref() else {
                 panic!("match 臂体应为块");
             };
-            match &stmts[0] {
-                crate::ast::Stmt::Expr(crate::ast::Expr::MethodCall { method, args, .. }) => {
-                    assert_eq!(method, "write");
-                    assert!(
-                        matches!(args[0], crate::ast::Expr::Integer(k) if k == i as i64),
-                        "首个 write 实参应为判别式 {}，得到 {:?}",
-                        i,
-                        args[0]
-                    );
-                }
-                other => panic!("首个语句应为 write(序号)，得到 {:?}", other),
-            }
+            let mut recv = Vec::new();
+            collect_hash_receivers_in_stmts(stmts, &mut recv);
+            assert!(!recv.is_empty(), "变体 {} 混入式应含判别式", i);
+            assert!(
+                recv[0] == format!("{:?}", crate::ast::Expr::Integer(i as i64)),
+                "首个混入项应为判别式 {}，得到 {:?}",
+                i,
+                recv[0]
+            );
         }
     }
+
 
     #[test]
     fn test_derive_comparable_struct_synthesizes_compare_and_ops() {
@@ -1848,5 +2011,28 @@ mod tests {
         }
         // 不应重复落到 program.functions（避免与类方法派发口径冲突）。
         assert!(!prog.functions.iter().any(|f| f.name == "C.toString"));
+    }
+
+    #[test]
+    fn test_derive_generic_class_expands_with_type_params() {
+        // w104c：泛型 class 也展开派生，合成方法首形参类型带 TypeParam，
+        // 供 monomorph 的泛型类方法特化代入实际类型实参。
+        let prog = parse_program_ok(
+            "@Derive[ToString, Equatable]\nclass Holder<T> {\n    Holder(let item: T) {}\n}\n",
+        );
+        let cls = prog.classes.iter().find(|c| c.name == "Holder").expect("应有类 Holder");
+        let f = cls
+            .methods
+            .iter()
+            .find(|m| m.func.name == "Holder.toString")
+            .expect("泛型 class 应合成 toString");
+        assert_eq!(
+            f.func.params[0].ty,
+            crate::ast::Type::Struct(
+                "Holder".to_string(),
+                vec![crate::ast::Type::TypeParam("T".to_string())]
+            )
+        );
+        assert!(cls.methods.iter().any(|m| m.func.name == "Holder.op_eq"));
     }
 }

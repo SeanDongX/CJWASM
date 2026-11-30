@@ -5607,23 +5607,21 @@ impl Parser {
             let class_method_fns: Vec<crate::ast::Function> =
                 class_def.methods.iter().map(|m| m.func.clone()).collect();
             let empty_excluded = std::collections::HashSet::new();
-            // w103b：泛型 struct 的派生展开经 monomorph 特化；class 侧本轮不放开
-            // （泛型类派生留待后续期，保持既有行为）。
-            let synth = if class_def.type_params.is_empty() {
-                crate::parser::r#macro::expand_derives_for_struct(
-                    &class_def.name,
-                    &class_def.type_params,
-                    &class_fields,
-                    &empty_excluded,
-                    &[],
-                    None,
-                    &class_method_fns,
-                    &[],
-                    &derive_names,
-                )
-            } else {
-                Vec::new()
-            };
+            // w104c：泛型 class 的派生展开同样经 monomorph 特化。合成方法以
+            // `Class(Name, [TypeParam(T)..])` 为首形参类型放入类方法表，随后
+            // monomorph 的泛型类方法特化（build_specialized_class_method）按
+            // 实例化代入类型实参并把 this 改写为特化类名（与 struct 派生同法）。
+            let synth = crate::parser::r#macro::expand_derives_for_struct(
+                &class_def.name,
+                &class_def.type_params,
+                &class_fields,
+                &empty_excluded,
+                &[],
+                None,
+                &class_method_fns,
+                &[],
+                &derive_names,
+            );
             // 合成方法按「原生类方法」形态并入 ClassDef.methods（而非 program.functions）：
             // class 实例方法以 ClassDef.methods 为准进行 lower/派发，顶级函数形态的
             // `Class.method` 在类字段读取（尤其 Int64 字段基址/宽度）上与原生方法口径不同。

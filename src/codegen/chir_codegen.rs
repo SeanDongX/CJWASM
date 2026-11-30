@@ -144,6 +144,8 @@ const RT_OPTION_HASH_F32: &str = "__option_hash_f32";
 const RT_OPTION_EQ_F32: &str = "__option_eq_f32";
 const RT_OPTION_HASH_F64: &str = "__option_hash_f64";
 const RT_OPTION_EQ_F64: &str = "__option_eq_f64";
+// w104b：Float16 二元算术结果按 half 精度舍回（f32 → binary16 可表示值 → f32）。
+const RT_F16_ROUND: &str = "__f16_round";
 // w94a：HashSet<用户键> 的插入序元素快照（ord 表 + contains_struct 判存活）。
 const RT_HASHSET_ITER_ARRAY: &str = "__hashset_iter_array";
 // w95a：HashSet<String> 按内容去重的扩容/插入/判定/删除（对照 __hashmap_*_str）。
@@ -336,6 +338,8 @@ const RT_NAMES: &[&str] = &[
     RT_HASHSET_ITER_ARRAY,
     // w95a：HashSet<String> 内容哈希扩容/插入/判定/删除（追加于末尾；lower.rs 镜像须同步）
     RT_HASHSET_GROW_STR, RT_HASHSET_ADD_STR, RT_HASHSET_CONTAINS_STR, RT_HASHSET_REMOVE_STR,
+    // w104b：Float16 算术结果 half 精度舍回（追加于末尾；lower.rs 镜像须同步）
+    RT_F16_ROUND,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -569,6 +573,23 @@ impl CHIRCodeGen {
                 };
                 self.static_global_indices
                     .insert(format!("__static_{}_{}", cd.name, f.name), (idx, wt));
+                idx += 1;
+            }
+        }
+        // w104a：struct 的 static 字段同样需要模块级全局槽（此前遗漏，struct 的
+        // `S.staticField` 读写落到不存在的槽/零值）。class 在前、struct 在后，
+        // 与 lowering 端 `__static_fields_init` 生成顺序一致。
+        for sd in &program.structs {
+            for f in &sd.fields {
+                if !f.is_static {
+                    continue;
+                }
+                let wt = match &f.ty {
+                    Type::Unit | Type::Nothing => ValType::I32,
+                    t => t.to_wasm(),
+                };
+                self.static_global_indices
+                    .insert(format!("__static_{}_{}", sd.name, f.name), (idx, wt));
                 idx += 1;
             }
         }
@@ -1208,6 +1229,8 @@ impl CHIRCodeGen {
             (RT_HASHSET_ADD_STR, vec![ValType::I32, ValType::I32]),
             (RT_HASHSET_CONTAINS_STR, vec![ValType::I32, ValType::I32]),
             (RT_HASHSET_REMOVE_STR, vec![ValType::I32, ValType::I32]),
+            // w104b：Float16 算术结果 half 精度舍回（f32 → f32）
+            (RT_F16_ROUND, vec![ValType::F32]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -1980,6 +2003,11 @@ impl CHIRCodeGen {
         // w95a: __hashset_remove_str: (i32, i32) → ()
         functions.function(ty_i32i32_void2);
         rt_type_indices.push(ty_i32i32_void2);
+        // w104b: __f16_round: (f32) → f32
+        let ty_f32_f32 = types.len();
+        types.ty().function(vec![ValType::F32], vec![ValType::F32]);
+        functions.function(ty_f32_f32);
+        rt_type_indices.push(ty_f32_f32);
         rt_type_indices
     }
 
@@ -2216,6 +2244,8 @@ impl CHIRCodeGen {
         codes.function(&self.emit_hashset_add_str());
         codes.function(&self.emit_hashset_contains_str());
         codes.function(&self.emit_hashset_remove_str());
+        // w104b：Float16 算术结果 half 精度舍回（顺序须与 RT_NAMES 一致）
+        codes.function(&Self::build_rt_f16_round());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -13468,6 +13498,14 @@ impl CHIRCodeGen {
             (BinOp::Sub,   ValType::F32) => { func.instruction(&Instruction::F32Sub); }
             (BinOp::Mul,   ValType::F32) => { func.instruction(&Instruction::F32Mul); }
             (BinOp::Div,   ValType::F32) => { func.instruction(&Instruction::F32Div); }
+            // w104b：f32 比较（Float16/Float32 共用）。此前缺失该组，比较两个
+            // f32 时不发射指令，操作数残留栈上（"expected i32, found f32"）。
+            (BinOp::Eq,    ValType::F32) => { func.instruction(&Instruction::F32Eq); }
+            (BinOp::NotEq, ValType::F32) => { func.instruction(&Instruction::F32Ne); }
+            (BinOp::Lt,    ValType::F32) => { func.instruction(&Instruction::F32Lt); }
+            (BinOp::LtEq,  ValType::F32) => { func.instruction(&Instruction::F32Le); }
+            (BinOp::Gt,    ValType::F32) => { func.instruction(&Instruction::F32Gt); }
+            (BinOp::GtEq,  ValType::F32) => { func.instruction(&Instruction::F32Ge); }
 
             // 逻辑 And/Or：操作数已经是 i32，直接 And/Or
             (BinOp::LogicalAnd, _) => { func.instruction(&Instruction::I32And); }
@@ -15055,6 +15093,151 @@ impl CHIRCodeGen {
         f.instruction(&End);
         f.instruction(&End);
         f.instruction(&End);
+        f
+    }
+
+    /// w104b：`__f16_round(x: f32) -> f32` —— 把 f32 值按半精度（binary16）
+    /// 就近舍入（半程到偶），结果仍以 f32 表示。镜像编译期 `f32_to_f16_bits` +
+    /// `f16_bits_to_f32` 的语义：正规数保留 10 位尾数；|x| < 2^-14 时按 2^-24
+    /// 网格舍入（次正规/零）；|x| ≥ 65520 上溢为 ±inf；NaN/±inf 原样返回。
+    fn build_rt_f16_round() -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        // locals: 0=x(f32 param), 1=bits, 2=signf, 3=abs, 4=h, 5=e, 6=shift, 7=M,
+        // 8=q, 9=rem, 10=half, 11=fbits, 12=m, 13=e2, 14=exp, 15=mant, 16=r
+        let mut f = wasm_encoder::Function::new(vec![(16, ValType::I32)]);
+        // bits = reinterpret(x)
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32ReinterpretF32);
+        f.instruction(&LocalSet(1));
+        // signf = bits & 0x80000000; abs = bits & 0x7fffffff
+        f.instruction(&LocalGet(1)); f.instruction(&I32Const(0x80000000u32 as i32)); f.instruction(&I32And); f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(1)); f.instruction(&I32Const(0x7fffffff)); f.instruction(&I32And); f.instruction(&LocalSet(3));
+        // if abs >= 0x7f800000 (inf/NaN) return x
+        f.instruction(&LocalGet(3)); f.instruction(&I32Const(0x7f800000)); f.instruction(&I32GeU);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::F32)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&Else);
+        // if abs < 0x38800000 (|x| < 2^-14) → 次正规网格
+        f.instruction(&LocalGet(3)); f.instruction(&I32Const(0x38800000)); f.instruction(&I32LtU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        {
+            // e = abs >> 23; shift = 126 - e; M = (abs & 0x7fffff) | 0x800000; q = 0
+            f.instruction(&LocalGet(3)); f.instruction(&I32Const(23)); f.instruction(&I32ShrU); f.instruction(&LocalSet(5));
+            f.instruction(&I32Const(126)); f.instruction(&LocalGet(5)); f.instruction(&I32Sub); f.instruction(&LocalSet(6));
+            f.instruction(&LocalGet(3)); f.instruction(&I32Const(0x7fffff)); f.instruction(&I32And);
+            f.instruction(&I32Const(0x800000)); f.instruction(&I32Or); f.instruction(&LocalSet(7));
+            f.instruction(&I32Const(0)); f.instruction(&LocalSet(8));
+            // if shift < 25（shift ≥ 25 时 M < 2^24 ≤ half，结果必为 0）
+            f.instruction(&LocalGet(6)); f.instruction(&I32Const(25)); f.instruction(&I32LtU);
+            f.instruction(&If(wasm_encoder::BlockType::Empty));
+            {
+                // q = M >> shift
+                f.instruction(&LocalGet(7)); f.instruction(&LocalGet(6)); f.instruction(&I32ShrU); f.instruction(&LocalSet(8));
+                // rem = M & ((1 << shift) - 1)
+                f.instruction(&LocalGet(7));
+                f.instruction(&I32Const(1)); f.instruction(&LocalGet(6)); f.instruction(&I32Shl);
+                f.instruction(&I32Const(1)); f.instruction(&I32Sub);
+                f.instruction(&I32And); f.instruction(&LocalSet(9));
+                // half = 1 << (shift - 1)
+                f.instruction(&I32Const(1)); f.instruction(&LocalGet(6)); f.instruction(&I32Const(1)); f.instruction(&I32Sub);
+                f.instruction(&I32Shl); f.instruction(&LocalSet(10));
+                // if rem > half || (rem == half && (q & 1)) → q++
+                f.instruction(&LocalGet(9)); f.instruction(&LocalGet(10)); f.instruction(&I32GtU);
+                f.instruction(&LocalGet(9)); f.instruction(&LocalGet(10)); f.instruction(&I32Eq);
+                f.instruction(&LocalGet(8)); f.instruction(&I32Const(1)); f.instruction(&I32And);
+                f.instruction(&I32And);
+                f.instruction(&I32Or);
+                f.instruction(&If(wasm_encoder::BlockType::Empty));
+                f.instruction(&LocalGet(8)); f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&LocalSet(8));
+                f.instruction(&End);
+            }
+            f.instruction(&End);
+            // h = q
+            f.instruction(&LocalGet(8)); f.instruction(&LocalSet(4));
+        }
+        f.instruction(&Else);
+        {
+            // 正规：r = abs + 0xfff + ((abs >> 13) & 1)（半程到偶）
+            f.instruction(&LocalGet(3)); f.instruction(&I32Const(0xfff)); f.instruction(&I32Add);
+            f.instruction(&LocalGet(3)); f.instruction(&I32Const(13)); f.instruction(&I32ShrU);
+            f.instruction(&I32Const(1)); f.instruction(&I32And);
+            f.instruction(&I32Add); f.instruction(&LocalSet(16));
+            // if (r & 0x7f800000) >= 0x47800000 → 上溢为 inf，否则 h = (r >> 13) - 0x1c000
+            f.instruction(&LocalGet(16)); f.instruction(&I32Const(0x7f800000u32 as i32)); f.instruction(&I32And);
+            f.instruction(&I32Const(0x47800000)); f.instruction(&I32GeU);
+            f.instruction(&If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I32Const(0x7c00)); f.instruction(&LocalSet(4));
+            f.instruction(&Else);
+            f.instruction(&LocalGet(16)); f.instruction(&I32Const(13)); f.instruction(&I32ShrU);
+            f.instruction(&I32Const(0x1c000)); f.instruction(&I32Sub); f.instruction(&LocalSet(4));
+            f.instruction(&End);
+        }
+        f.instruction(&End);
+        // h |= (signf >> 16) & 0x8000
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(2)); f.instruction(&I32Const(16)); f.instruction(&I32ShrU);
+        f.instruction(&I32Const(0x8000)); f.instruction(&I32And);
+        f.instruction(&I32Or); f.instruction(&LocalSet(4));
+        // exp = (h >> 10) & 0x1f; mant = h & 0x3ff
+        f.instruction(&LocalGet(4)); f.instruction(&I32Const(10)); f.instruction(&I32ShrU);
+        f.instruction(&I32Const(0x1f)); f.instruction(&I32And); f.instruction(&LocalSet(14));
+        f.instruction(&LocalGet(4)); f.instruction(&I32Const(0x3ff)); f.instruction(&I32And); f.instruction(&LocalSet(15));
+        // half → f32 位型
+        // exp == 31：上溢编码（inf）→ f32 inf（mant 应为 0）
+        f.instruction(&LocalGet(14)); f.instruction(&I32Const(0x1f)); f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(2)); f.instruction(&I32Const(0x7f800000u32 as i32)); f.instruction(&I32Or); f.instruction(&LocalSet(11));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(14)); f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        {
+            // exp == 0：零或次正规
+            f.instruction(&LocalGet(15)); f.instruction(&I32Eqz);
+            f.instruction(&If(wasm_encoder::BlockType::Empty));
+            // 零：fbits = signf（保留 ±0）
+            f.instruction(&LocalGet(2)); f.instruction(&LocalSet(11));
+            f.instruction(&Else);
+            {
+                // 规格化：m = mant; e2 = -14; while (m & 0x400)==0 { m <<= 1; e2 -= 1 }
+                f.instruction(&LocalGet(15)); f.instruction(&LocalSet(12));
+                f.instruction(&I32Const(-14)); f.instruction(&LocalSet(13));
+                f.instruction(&Block(wasm_encoder::BlockType::Empty));
+                f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+                f.instruction(&LocalGet(12)); f.instruction(&I32Const(0x400)); f.instruction(&I32And);
+                f.instruction(&BrIf(1));
+                f.instruction(&LocalGet(12)); f.instruction(&I32Const(1)); f.instruction(&I32Shl); f.instruction(&LocalSet(12));
+                f.instruction(&LocalGet(13)); f.instruction(&I32Const(1)); f.instruction(&I32Sub); f.instruction(&LocalSet(13));
+                f.instruction(&Br(0));
+                f.instruction(&End);
+                f.instruction(&End);
+                // fbits = signf | ((e2+127)<<23) | ((m & 0x3ff) << 13)
+                f.instruction(&LocalGet(2));
+                f.instruction(&LocalGet(13)); f.instruction(&I32Const(127)); f.instruction(&I32Add);
+                f.instruction(&I32Const(23)); f.instruction(&I32Shl);
+                f.instruction(&I32Or);
+                f.instruction(&LocalGet(12)); f.instruction(&I32Const(0x3ff)); f.instruction(&I32And);
+                f.instruction(&I32Const(13)); f.instruction(&I32Shl);
+                f.instruction(&I32Or); f.instruction(&LocalSet(11));
+            }
+            f.instruction(&End);
+        }
+        f.instruction(&Else);
+        {
+            // fbits = signf | ((exp+112)<<23) | (mant<<13)
+            f.instruction(&LocalGet(2));
+            f.instruction(&LocalGet(14)); f.instruction(&I32Const(112)); f.instruction(&I32Add);
+            f.instruction(&I32Const(23)); f.instruction(&I32Shl);
+            f.instruction(&I32Or);
+            f.instruction(&LocalGet(15)); f.instruction(&I32Const(13)); f.instruction(&I32Shl);
+            f.instruction(&I32Or); f.instruction(&LocalSet(11));
+        }
+        f.instruction(&End);
+        f.instruction(&End); // 关闭 exp==31 分支
+        // return reinterpret_f32(fbits)
+        f.instruction(&LocalGet(11));
+        f.instruction(&F32ReinterpretI32);
+        f.instruction(&End); // 关闭外层 if
+        f.instruction(&End); // 关闭函数体
         f
     }
 
