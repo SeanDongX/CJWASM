@@ -9466,18 +9466,196 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// w55c: 把 ArrayList 的 i64 槽位解码为浮点值（F64；Float32 再精确降级）。
+    /// w107a：Float16 元素解码后须按 half 精度舍入（容器槽位按 f64 位型存储，
+    /// 插入时未舍入；cjc 容器内 Float16 值恒为 half 可表示值）。
     pub(crate) fn i64_slot_to_float_value(&mut self, value: CHIRExpr, elem_wasm: ValType, elem_ty: Type) -> CHIRExpr {
         let f64_val = self.i64_bits_to_f64(value);
         match elem_wasm {
-            ValType::F32 => CHIRExpr::new(
-                CHIRExprKind::Cast {
-                    expr: Box::new(f64_val),
-                    from_ty: ValType::F64, to_ty: ValType::F32,
-                },
-                elem_ty, ValType::F32,
-            ),
+            ValType::F32 => {
+                let f32_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(f64_val),
+                        from_ty: ValType::F64, to_ty: ValType::F32,
+                    },
+                    elem_ty.clone(), ValType::F32,
+                );
+                if matches!(elem_ty, Type::Float16) {
+                    if let Some(&round_idx) = self.func_indices.get("__f16_round") {
+                        return CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: round_idx, args: vec![f32_val] },
+                            elem_ty, ValType::F32,
+                        );
+                    }
+                }
+                f32_val
+            }
             _ => f64_val,
         }
+    }
+
+    /// w107a：容器快照（toArray / HashSet.toArray）元素为 Float16/Float32 时，
+    /// 槽位（f64 位型）须解码为 f32 再按元素宽度 4 字节写入；Float16 另按 half
+    /// 舍入。此前直接 I64→I32 截断，取 f64 位型低 32 位 → 垃圾值（-0.000000）。
+    fn slot_to_f32_array_elem(&mut self, slot: CHIRExpr, elem_ty: &Type) -> Option<CHIRExpr> {
+        if !matches!(elem_ty, Type::Float16 | Type::Float32) {
+            return None;
+        }
+        let f64_val = self.i64_bits_to_f64(slot);
+        let f32_val = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(f64_val),
+                from_ty: ValType::F64, to_ty: ValType::F32,
+            },
+            elem_ty.clone(), ValType::F32,
+        );
+        if matches!(elem_ty, Type::Float16) {
+            if let Some(&round_idx) = self.func_indices.get("__f16_round") {
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: round_idx, args: vec![f32_val] },
+                    elem_ty.clone(), ValType::F32,
+                ));
+            }
+        }
+        Some(f32_val)
+    }
+
+    /// w107a：HashMap keys()/values() 浮点快照修正。
+    /// 运行时 `__hashmap_keys` 的元素槽按 f64 位型存储浮点值，4 字节宽度下直接
+    /// I64→I32 截断只会取到 f64 位型的低 32 位（垃圾）。故对 Float16/Float32
+    /// 元素改以 esize=8 取原始快照（数据区为 f64 位型槽），再逐元素解码为 f32
+    ///（Float16 另按 half 舍入）写入新的 `Array<elem_ty>`。返回新数组指针。
+    fn lower_float_array_snapshot_convert(&mut self, raw: CHIRExpr, elem_ty: &Type) -> CHIRExpr {
+        use crate::ast::Type;
+        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        let src_l = self.alloc_local_typed("__fsc_src".into(), ValType::I32);
+        let dst_l = self.alloc_local_typed("__fsc_dst".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__fsc_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__fsc_i".into(), ValType::I64);
+        let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_l), Type::Int32, ValType::I32);
+        let dst_get = || CHIRExpr::new(CHIRExprKind::Local(dst_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
+        let i32_of = |e: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(e), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32, ValType::I32,
+            )
+        };
+        let n_i32 = || i32_of(n_get());
+        let len_i64 = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(src_get()), offset: 0, align: 2 },
+                    Type::Int32, ValType::I32,
+                )),
+                from_ty: ValType::I32, to_ty: ValType::I64,
+            },
+            Type::Int64, ValType::I64,
+        );
+        // total = 4 + n * 4（f32 元素）
+        let total = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Add,
+                left: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32)),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Mul,
+                        left: Box::new(n_i32()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32)) },
+                    Type::Int32, ValType::I32,
+                )) },
+            Type::Int32, ValType::I32,
+        );
+        let alloc_call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: alloc_idx, args: vec![total] },
+            Type::Int32, ValType::I32,
+        );
+        // 数组头长度字段
+        let store_len = CHIRExpr::new(
+            CHIRExprKind::Store { ptr: Box::new(dst_get()), value: Box::new(n_i32()), offset: 0, align: 2 },
+            Type::Unit, ValType::I32,
+        );
+        // src 数据区地址 = src + 4 + i*8
+        let src_addr = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Add,
+                left: Box::new(src_get()),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Add,
+                        left: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32)),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary { op: crate::ast::BinOp::Mul,
+                                left: Box::new(i32_of(i_get())),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(8), Type::Int32, ValType::I32)) },
+                            Type::Int32, ValType::I32,
+                        )) },
+                    Type::Int32, ValType::I32,
+                )) },
+            Type::Int32, ValType::I32,
+        );
+        let f64_val = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(src_addr), offset: 0, align: 3 },
+            Type::Float64, ValType::F64,
+        );
+        let mut conv = CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(f64_val), from_ty: ValType::F64, to_ty: ValType::F32 },
+            elem_ty.clone(), ValType::F32,
+        );
+        if matches!(elem_ty, Type::Float16) {
+            if let Some(&round_idx) = self.func_indices.get("__f16_round") {
+                conv = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: round_idx, args: vec![conv] },
+                    elem_ty.clone(), ValType::F32,
+                );
+            }
+        }
+        // dst 数据区地址 = dst + 4 + i*4
+        let dst_addr = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Add,
+                left: Box::new(dst_get()),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Add,
+                        left: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32)),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary { op: crate::ast::BinOp::Mul,
+                                left: Box::new(i32_of(i_get())),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32)) },
+                            Type::Int32, ValType::I32,
+                        )) },
+                    Type::Int32, ValType::I32,
+                )) },
+            Type::Int32, ValType::I32,
+        );
+        let store_elem = CHIRExpr::new(
+            CHIRExprKind::Store { ptr: Box::new(dst_addr), value: Box::new(conv), offset: 0, align: 2 },
+            Type::Unit, ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt,
+                left: Box::new(i_get()), right: Box::new(n_get()) },
+            Type::Bool, ValType::I32,
+        );
+        let incr = crate::chir::CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary { op: crate::ast::BinOp::Add,
+                    left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)) },
+                Type::Int64, ValType::I64,
+            ),
+        };
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: src_l, value: raw },
+            crate::chir::CHIRStmt::Let { local_idx: n_l, value: len_i64 },
+            crate::chir::CHIRStmt::Let { local_idx: dst_l, value: alloc_call },
+            crate::chir::CHIRStmt::Expr(store_len),
+            crate::chir::CHIRStmt::Let { local_idx: i_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64) },
+            crate::chir::CHIRStmt::While {
+                cond,
+                body: crate::chir::CHIRBlock { stmts: vec![crate::chir::CHIRStmt::Expr(store_elem), incr], result: None },
+            },
+        ];
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(dst_get())) }),
+            Type::Array(Box::new(elem_ty.clone())), ValType::I32,
+        )
     }
 
     /// 获取字段偏移（对未知结构体或未知字段均返回 0，避免 lowering 中断）
@@ -12935,14 +13113,26 @@ impl<'a> LoweringContext<'a> {
                             };
                             let obj = self.lower_expr(object)?;
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
-                            let esize = match &elem_ty {
-                                Type::Unit | Type::Nothing => 4i64,
-                                t => match t.to_wasm() {
-                                    ValType::I64 | ValType::F64 => 8,
-                                    _ => 4,
-                                },
+                            // w107a：浮点元素的槽位为 f64 位型，须以 esize=8 取原始
+                            // 快照再解码（见 lower_float_array_snapshot_convert）。
+                            let float_snap = matches!(elem_ty, Type::Float16 | Type::Float32);
+                            let esize = if float_snap {
+                                8i64
+                            } else {
+                                match &elem_ty {
+                                    Type::Unit | Type::Nothing => 4i64,
+                                    t => match t.to_wasm() {
+                                        ValType::I64 | ValType::F64 => 8,
+                                        _ => 4,
+                                    },
+                                }
                             };
-                            return Ok(Some(CHIRExpr::new(
+                            let raw_ty = if float_snap {
+                                Type::Array(Box::new(Type::Float64))
+                            } else {
+                                Type::Array(Box::new(elem_ty.clone()))
+                            };
+                            let raw = CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![
                                     obj,
                                     CHIRExpr::new(CHIRExprKind::Integer(if is_keys { 0 } else { 1 }), Type::Int32, ValType::I32),
@@ -12952,8 +13142,12 @@ impl<'a> LoweringContext<'a> {
                                         Type::Int32, ValType::I32,
                                     ),
                                 ] },
-                                Type::Array(Box::new(elem_ty)), ValType::I32,
-                            )));
+                                raw_ty, ValType::I32,
+                            );
+                            if float_snap {
+                                return Ok(Some(self.lower_float_array_snapshot_convert(raw, &elem_ty)));
+                            }
+                            return Ok(Some(raw));
                         }
                     }
                     // w65d: HashMap.clear() / HashMap.clone()。
@@ -13967,6 +14161,11 @@ impl<'a> LoweringContext<'a> {
         let store = if esize == 8 {
             CHIRExpr::new(
                 CHIRExprKind::Store { ptr: Box::new(dst_addr), value: Box::new(slot), offset: 0, align: 3 },
+                Type::Unit, ValType::I32,
+            )
+        } else if let Some(conv) = self.slot_to_f32_array_elem(slot.clone(), elem_ty) {
+            CHIRExpr::new(
+                CHIRExprKind::Store { ptr: Box::new(dst_addr), value: Box::new(conv), offset: 0, align: 2 },
                 Type::Unit, ValType::I32,
             )
         } else {
@@ -16529,6 +16728,8 @@ impl<'a> LoweringContext<'a> {
             Type::Int32, ValType::I32);
         let store = if esize == 8 {
             CHIRExpr::new(CHIRExprKind::Store { ptr: Box::new(dst_addr), value: Box::new(slot), offset: 0, align: 3 }, Type::Unit, ValType::I32)
+        } else if let Some(conv) = self.slot_to_f32_array_elem(slot.clone(), elem_ty) {
+            CHIRExpr::new(CHIRExprKind::Store { ptr: Box::new(dst_addr), value: Box::new(conv), offset: 0, align: 2 }, Type::Unit, ValType::I32)
         } else {
             let narrow = CHIRExpr::new(CHIRExprKind::Cast { expr: Box::new(slot), from_ty: ValType::I64, to_ty: ValType::I32 }, Type::Int32, ValType::I32);
             CHIRExpr::new(CHIRExprKind::Store { ptr: Box::new(dst_addr), value: Box::new(narrow), offset: 0, align: 2 }, Type::Unit, ValType::I32)
