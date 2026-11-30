@@ -49,6 +49,12 @@ pub struct Parser {
     /// 上一次 `skip_optional_attributes` 是否跳过了含 `Equatable` 的 `@Derive[...]`
     /// （自动派生 `==`/`!=`；供 2.1.11.1(9) 枚举比较检查豁免）。
     last_attr_derive_equatable: bool,
+    /// w100a：上一次 `skip_optional_attributes` 收集到的 `@Derive[...]` 全部派生名
+    /// （如 `@Derive[ToString]` → ["ToString"]，`@Derive[Hashable, Equatable]` → 两项）。
+    /// 在类型声明解析入口 `take` 消费，避免上一声明的状态泄漏到后一声明。
+    last_attr_derives: Vec<String>,
+    /// w100a：`@DeriveOrder[a, b]` 的字段顺序（在类型声明解析入口 `take`）。
+    last_attr_derive_order: Option<Vec<String>>,
     /// 顶层类声明是否带 `@Annotation`（由属性跳过逻辑置位，供类声明分派消费）。
     pending_annotation_attr: bool,
     /// 本文件中带 `@C` 的结构体名（用于字段 CType 约束校验）。
@@ -104,6 +110,8 @@ impl Parser {
             pending_attr_names: Vec::new(),
             last_attr_annotation: false,
             last_attr_derive_equatable: false,
+            last_attr_derives: Vec::new(),
+            last_attr_derive_order: None,
             pending_annotation_attr: false,
             c_structs: std::collections::HashSet::new(),
             c_struct_explicit_array_fields: Vec::new(),
@@ -576,6 +584,8 @@ impl Parser {
         self.last_attr_c = false;
         self.last_attr_annotation = false;
         self.last_attr_derive_equatable = false;
+        self.last_attr_derives.clear();
+        self.last_attr_derive_order = None;
         if self.check(&Token::At) {
             self.pending_decl_attr = true;
             // w63a：开始收集本声明的属性名（供 unittest 宏放置校验）。
@@ -674,6 +684,26 @@ impl Parser {
                         .any(|t| matches!(t, Token::Ident(n) if n == "Equatable"))
                 {
                     self.last_attr_derive_equatable = true;
+                }
+                // w100a：收集 `@Derive[...]` 的派生接口名（逗号分隔的 Ident）。
+                // 保留全量名单，供类型声明解析入口 `take` 后做 ToString/Equatable 展开。
+                if attr_name == "Derive" {
+                    for t in &collected {
+                        if let Token::Ident(n) = t {
+                            self.last_attr_derives.push(n.clone());
+                        }
+                    }
+                }
+                // w100a：收集 `@DeriveOrder[a, b, ...]` 的字段顺序。
+                if attr_name == "DeriveOrder" {
+                    let order: Vec<String> = collected
+                        .iter()
+                        .filter_map(|t| match t {
+                            Token::Ident(n) => Some(n.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    self.last_attr_derive_order = Some(order);
                 }
             }
         }

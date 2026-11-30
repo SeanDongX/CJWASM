@@ -415,6 +415,340 @@ fn is_comparison_expr(expr: &Expr) -> bool {
     )
 }
 
+// ============================================================================
+// w100a：@Derive 展开（第一期：ToString / Equatable）
+//
+// 展开策略：在解析器内部、类型声明解析结束时合成「手写等价」的方法 AST 节点，
+// 由既有 sema/CHIR 链路像用户代码一样处理（详见 .compat-run/macro-subsystem-design.md）。
+// ============================================================================
+
+/// 合成方法的第一形参类型（`Type::Struct(name, type_args)`）。
+fn derive_self_ty(type_name: &str, type_args: &[crate::ast::Type]) -> crate::ast::Type {
+    crate::ast::Type::Struct(type_name.to_string(), type_args.to_vec())
+}
+
+/// 合成方法的统一构造函数（首形参固定为 `this: <self_ty>`）。
+fn derive_method(
+    fq_name: String,
+    self_ty: crate::ast::Type,
+    extra_params: Vec<crate::ast::Param>,
+    ret: Option<crate::ast::Type>,
+    body: Vec<crate::ast::Stmt>,
+) -> crate::ast::Function {
+    let mut params = vec![crate::ast::Param {
+        name: "this".to_string(),
+        ty: self_ty,
+        default: None,
+        variadic: false,
+        is_named: false,
+        is_inout: false,
+    }];
+    params.extend(extra_params);
+    crate::ast::Function {
+        visibility: crate::ast::Visibility::Public,
+        name: fq_name,
+        type_params: vec![],
+        constraints: vec![],
+        params,
+        return_type: ret,
+        throws: None,
+        body,
+        extern_import: None,
+        is_const: false,
+        is_unsafe: false,
+        is_c_func: false,
+        is_mut: false,
+    }
+}
+
+fn derive_has_method(
+    fq_name: &str,
+    methods: &[crate::ast::Function],
+    pending: &[crate::ast::Function],
+) -> bool {
+    methods.iter().chain(pending.iter()).any(|f| f.name == fq_name)
+}
+
+/// 参与派生的实例字段（剔除 `@DeriveExclude` 与 static；按 `@DeriveOrder` 重排）。
+fn derive_ordered_fields<'a>(
+    fields: &'a [crate::ast::FieldDef],
+    excluded: &std::collections::HashSet<String>,
+    order: Option<&[String]>,
+) -> Vec<&'a crate::ast::FieldDef> {
+    let mut chosen: Vec<&crate::ast::FieldDef> = fields
+        .iter()
+        .filter(|f| !f.is_static && !excluded.contains(&f.name))
+        .collect();
+    if let Some(order) = order {
+        let mut out: Vec<&crate::ast::FieldDef> = Vec::with_capacity(chosen.len());
+        for name in order {
+            if let Some(pos) = chosen.iter().position(|f| &f.name == name) {
+                out.push(chosen.remove(pos));
+            }
+        }
+        out.extend(chosen);
+        chosen = out;
+    }
+    chosen
+}
+
+/// 字段/表达式的插值部分：`name: value`。
+fn derive_named_value_parts(name: &str, value: crate::ast::Expr) -> Vec<crate::ast::InterpolatePart> {
+    vec![
+        crate::ast::InterpolatePart::Literal(format!("{}: ", name)),
+        crate::ast::InterpolatePart::Expr(Box::new(value)),
+    ]
+}
+
+fn derive_this_field(name: &str) -> crate::ast::Expr {
+    crate::ast::Expr::Field {
+        object: Box::new(crate::ast::Expr::Var("this".to_string())),
+        field: name.to_string(),
+    }
+}
+
+/// 生成 struct/class 的 `T.toString()`（`TypeName(f1: v1, f2: v2, ...)`）。
+fn build_struct_to_string(
+    type_name: &str,
+    type_args: &[crate::ast::Type],
+    fields: &[crate::ast::FieldDef],
+    excluded: &std::collections::HashSet<String>,
+    included_props: &[String],
+    order: Option<&[String]>,
+) -> crate::ast::Function {
+    let mut parts: Vec<crate::ast::InterpolatePart> = vec![
+        crate::ast::InterpolatePart::Literal(format!("{}(", type_name)),
+    ];
+    let mut first = true;
+    for f in derive_ordered_fields(fields, excluded, order) {
+        if !first {
+            parts.push(crate::ast::InterpolatePart::Literal(", ".to_string()));
+        }
+        first = false;
+        parts.extend(derive_named_value_parts(&f.name, derive_this_field(&f.name)));
+    }
+    for p in included_props {
+        if !first {
+            parts.push(crate::ast::InterpolatePart::Literal(", ".to_string()));
+        }
+        first = false;
+        parts.extend(derive_named_value_parts(p, derive_this_field(p)));
+    }
+    parts.push(crate::ast::InterpolatePart::Literal(")".to_string()));
+    derive_method(
+        format!("{}.toString", type_name),
+        derive_self_ty(type_name, type_args),
+        vec![],
+        Some(crate::ast::Type::String),
+        vec![crate::ast::Stmt::Return(Some(crate::ast::Expr::Interpolate(
+            parts,
+        )))],
+    )
+}
+
+/// 生成 enum 的 `E.toString()`（`EnumName.Variant(p1, p2, ..., prop: v)`）。
+fn build_enum_to_string(
+    type_name: &str,
+    type_args: &[crate::ast::Type],
+    variants: &[crate::ast::EnumVariant],
+    included_props: &[String],
+) -> crate::ast::Function {
+    let mut arms: Vec<crate::ast::MatchArm> = Vec::with_capacity(variants.len());
+    for v in variants {
+        // 载荷模式：Tuple(p...) / 单值 p0 / 无。
+        let (payload_pat, payload_vars): (Option<crate::ast::Pattern>, Vec<String>) =
+            match &v.payload {
+                None => (None, vec![]),
+                Some(crate::ast::Type::Tuple(ts)) => {
+                    let vars: Vec<String> =
+                        (0..ts.len()).map(|i| format!("__dp{}", i)).collect();
+                    let pat = crate::ast::Pattern::Tuple(
+                        vars.iter()
+                            .map(|n| crate::ast::Pattern::Binding(n.clone()))
+                            .collect(),
+                    );
+                    (Some(pat), vars)
+                }
+                Some(_) => {
+                    let vars = vec!["__dp0".to_string()];
+                    (Some(crate::ast::Pattern::Binding("__dp0".to_string())), vars)
+                }
+            };
+        let mut parts: Vec<crate::ast::InterpolatePart> = vec![
+            crate::ast::InterpolatePart::Literal(format!("{}.{}", type_name, v.name)),
+        ];
+        let has_payload = !payload_vars.is_empty();
+        let need_parens = has_payload || !included_props.is_empty();
+        if need_parens {
+            parts.push(crate::ast::InterpolatePart::Literal("(".to_string()));
+        }
+        for (i, var) in payload_vars.iter().enumerate() {
+            if i > 0 {
+                parts.push(crate::ast::InterpolatePart::Literal(", ".to_string()));
+            }
+            parts.push(crate::ast::InterpolatePart::Expr(Box::new(
+                crate::ast::Expr::Var(var.clone()),
+            )));
+        }
+        for (i, p) in included_props.iter().enumerate() {
+            if has_payload || i > 0 {
+                parts.push(crate::ast::InterpolatePart::Literal(", ".to_string()));
+            }
+            parts.extend(derive_named_value_parts(p, derive_this_field(p)));
+        }
+        if need_parens {
+            parts.push(crate::ast::InterpolatePart::Literal(")".to_string()));
+        }
+        arms.push(crate::ast::MatchArm {
+            pattern: crate::ast::Pattern::Variant {
+                enum_name: type_name.to_string(),
+                variant_name: v.name.clone(),
+                payload: payload_pat.map(Box::new),
+            },
+            guard: None,
+            body: Box::new(crate::ast::Expr::Interpolate(parts)),
+        });
+    }
+    derive_method(
+        format!("{}.toString", type_name),
+        derive_self_ty(type_name, type_args),
+        vec![],
+        Some(crate::ast::Type::String),
+        vec![crate::ast::Stmt::Return(Some(crate::ast::Expr::Match {
+            expr: Box::new(crate::ast::Expr::Var("this".to_string())),
+            arms,
+        }))],
+    )
+}
+
+/// 生成 struct/class 的 `T.op_eq` / `T.op_ne`（逐字段 `==`）。
+fn build_struct_equatable(
+    type_name: &str,
+    type_args: &[crate::ast::Type],
+    fields: &[crate::ast::FieldDef],
+    excluded: &std::collections::HashSet<String>,
+) -> Vec<crate::ast::Function> {
+    let chosen = derive_ordered_fields(fields, excluded, None);
+    let mut acc: Option<crate::ast::Expr> = None;
+    for f in chosen {
+        let lhs = derive_this_field(&f.name);
+        let rhs = crate::ast::Expr::Field {
+            object: Box::new(crate::ast::Expr::Var("o".to_string())),
+            field: f.name.clone(),
+        };
+        let eq = crate::ast::Expr::Binary {
+            op: crate::ast::BinOp::Eq,
+            left: Box::new(lhs),
+            right: Box::new(rhs),
+        };
+        acc = Some(match acc {
+            None => eq,
+            Some(prev) => crate::ast::Expr::Binary {
+                op: crate::ast::BinOp::LogicalAnd,
+                left: Box::new(prev),
+                right: Box::new(eq),
+            },
+        });
+    }
+    let conj = acc.unwrap_or(crate::ast::Expr::Bool(true));
+    let other_param = || crate::ast::Param {
+        name: "o".to_string(),
+        ty: derive_self_ty(type_name, type_args),
+        default: None,
+        variadic: false,
+        is_named: false,
+        is_inout: false,
+    };
+    let op_eq = derive_method(
+        format!("{}.op_eq", type_name),
+        derive_self_ty(type_name, type_args),
+        vec![other_param()],
+        Some(crate::ast::Type::Bool),
+        vec![crate::ast::Stmt::Return(Some(conj.clone()))],
+    );
+    let op_ne = derive_method(
+        format!("{}.op_ne", type_name),
+        derive_self_ty(type_name, type_args),
+        vec![other_param()],
+        Some(crate::ast::Type::Bool),
+        vec![crate::ast::Stmt::Return(Some(crate::ast::Expr::Unary {
+            op: crate::ast::UnaryOp::Not,
+            expr: Box::new(conj),
+        }))],
+    );
+    vec![op_eq, op_ne]
+}
+
+/// struct/class 派生展开入口。`derives` 为 `@Derive[...]` 的接口名列表。
+/// 仅当类型非泛型时才展开（泛型派生留待后续期）。
+pub(crate) fn expand_derives_for_struct(
+    type_name: &str,
+    type_params: &[String],
+    fields: &[crate::ast::FieldDef],
+    excluded: &std::collections::HashSet<String>,
+    included_props: &[String],
+    order: Option<&[String]>,
+    methods: &[crate::ast::Function],
+    pending: &[crate::ast::Function],
+    derives: &[String],
+) -> Vec<crate::ast::Function> {
+    let mut out = Vec::new();
+    if !type_params.is_empty() {
+        return out;
+    }
+    let has = |n: &str| derives.iter().any(|d| d == n);
+    let type_args: Vec<crate::ast::Type> = Vec::new();
+    if has("ToString") && !derive_has_method(&format!("{}.toString", type_name), methods, pending) {
+        out.push(build_struct_to_string(
+            type_name,
+            &type_args,
+            fields,
+            excluded,
+            included_props,
+            order,
+        ));
+    }
+    if has("Equatable") {
+        let fq = format!("{}.op_eq", type_name);
+        if !derive_has_method(&fq, methods, pending) {
+            out.extend(build_struct_equatable(
+                type_name,
+                &type_args,
+                fields,
+                excluded,
+            ));
+        }
+    }
+    out
+}
+
+/// enum 派生展开入口（ToString；Equatable 走既有 `EnumDef.derives_equatable` 路径）。
+pub(crate) fn expand_derives_for_enum(
+    type_name: &str,
+    type_params: &[String],
+    variants: &[crate::ast::EnumVariant],
+    included_props: &[String],
+    methods: &[crate::ast::Function],
+    pending: &[crate::ast::Function],
+    derives: &[String],
+) -> Vec<crate::ast::Function> {
+    let mut out = Vec::new();
+    if !type_params.is_empty() {
+        return out;
+    }
+    let has = |n: &str| derives.iter().any(|d| d == n);
+    let type_args: Vec<crate::ast::Type> = Vec::new();
+    if has("ToString") && !derive_has_method(&format!("{}.toString", type_name), methods, pending) {
+        out.push(build_enum_to_string(
+            type_name,
+            &type_args,
+            variants,
+            included_props,
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,5 +985,64 @@ mod tests {
         assert!(msg.contains("Invalid syntax for @Assert"), "{}", msg);
         assert!(msg.contains("@Assert(a, b, c)"), "{}", msg);
         assert!(msg.contains("| ^"), "{}", msg);
+    }
+
+    // ---- w100a：@Derive 展开单测 ----
+
+    fn parse_program_ok(src: &str) -> crate::ast::Program {
+        let tokens = tokenize(src);
+        let mut parser = Parser::new(tokens).with_source(src);
+        parser.parse_program().expect("应解析成功")
+    }
+
+    /// 提取 `T.toString` 合成体中的字面量片段（用于检查参与字段）。
+    fn to_string_literals(prog: &crate::ast::Program, fq: &str) -> Option<Vec<String>> {
+        let f = prog.functions.iter().find(|f| f.name == fq)?;
+        let crate::ast::Stmt::Return(Some(crate::ast::Expr::Interpolate(parts))) =
+            f.body.first()?
+        else {
+            return None;
+        };
+        Some(
+            parts
+                .iter()
+                .filter_map(|p| match p {
+                    crate::ast::InterpolatePart::Literal(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn test_derive_to_string_synthesizes_method() {
+        let prog = parse_program_ok(
+            "@Derive[ToString]\nstruct S {\n    let a = 1\n    let b = \"2\"\n}\n",
+        );
+        assert!(prog.functions.iter().any(|f| f.name == "S.toString"));
+        let lits = to_string_literals(&prog, "S.toString").expect("应合成 toString 插值体");
+        assert_eq!(lits.first().map(String::as_str), Some("S("));
+        assert_eq!(lits.last().map(String::as_str), Some(")"));
+        assert!(lits.iter().any(|s| s == "a: "));
+        assert!(lits.iter().any(|s| s == "b: "));
+    }
+
+    #[test]
+    fn test_derive_exclude_skips_field() {
+        let prog = parse_program_ok(
+            "@Derive[ToString]\nstruct S {\n    let a = 1\n    @DeriveExclude\n    let b = \"2\"\n}\n",
+        );
+        let lits = to_string_literals(&prog, "S.toString").expect("应合成 toString 插值体");
+        assert!(lits.iter().any(|s| s == "a: "), "{:?}", lits);
+        assert!(!lits.iter().any(|s| s == "b: "), "被排除字段不应出现: {:?}", lits);
+    }
+
+    #[test]
+    fn test_derive_equatable_synthesizes_ops() {
+        let prog = parse_program_ok(
+            "@Derive[Equatable]\nstruct P {\n    let x = 1\n}\n",
+        );
+        assert!(prog.functions.iter().any(|f| f.name == "P.op_eq"));
+        assert!(prog.functions.iter().any(|f| f.name == "P.op_ne"));
     }
 }

@@ -238,6 +238,10 @@ pub(crate) struct MemberModifiers {
     /// 已消费的修饰符 token 个数（用于诊断重复/多个修饰符的非法组合，
     /// 如结构体主构造函数只允许一个可访问性修饰符）。
     pub count: usize,
+    /// w100a：成员声明前的 `@DeriveExclude`（字段/属性排除出派生）。
+    pub derive_exclude: bool,
+    /// w100a：成员声明前的 `@DeriveInclude`（属性加入派生）。
+    pub derive_include: bool,
 }
 
 /// w27c 3.2.3.1(4)：解析期顶层声明的**跨类别顺序**记录。
@@ -464,6 +468,48 @@ impl Parser {
                 Some(Token::Const) => {
                     self.advance();
                     m.is_const = true;
+                }
+                // w100a：字段/属性/成员位的派生属性（`@DeriveExclude` /
+                // `@DeriveInclude` / `@DeriveOrder`）。窄口径：仅消费这三个名字；
+                // 其它 `@Name` 保持既有路径（如类成员上 `@C` 的非法性诊断）。
+                Some(Token::At)
+                    if matches!(
+                        self.peek_at(1),
+                        Some(Token::Ident(n))
+                            if matches!(
+                                n.as_str(),
+                                "DeriveExclude" | "DeriveInclude" | "DeriveOrder"
+                            )
+                    ) =>
+                {
+                    self.advance(); // @
+                    let name = self.advance_ident().unwrap_or_default();
+                    match name.as_str() {
+                        "DeriveExclude" => m.derive_exclude = true,
+                        "DeriveInclude" => m.derive_include = true,
+                        _ => {}
+                    }
+                    // 可选 `[...]` / `(...)` 参数，整体平衡跳过。
+                    if self.check(&Token::LBracket) || self.check(&Token::LParen) {
+                        let mut depth = 0i32;
+                        loop {
+                            match self.advance() {
+                                Some(Token::LParen)
+                                | Some(Token::LBracket)
+                                | Some(Token::LBrace) => depth += 1,
+                                Some(Token::RParen)
+                                | Some(Token::RBracket)
+                                | Some(Token::RBrace) => {
+                                    depth -= 1;
+                                    if depth <= 0 {
+                                        break;
+                                    }
+                                }
+                                Some(_) => {}
+                                None => break,
+                            }
+                        }
+                    }
                 }
                 _ => break,
             }
@@ -874,6 +920,18 @@ impl Parser {
                 let decl_attrs = std::mem::take(&mut self.pending_attr_names);
                 // 17.1(5)：`@Annotation` 修饰的类必须提供 const init。
                 let ann_attr = std::mem::take(&mut self.pending_annotation_attr);
+                // w100a：`@Derive` 只对紧随其后的类型声明有意义；若下一声明不是
+                // struct/enum/class/interface，清掉残留状态，避免泄漏到之后的类型。
+                if !matches!(
+                    self.peek(),
+                    Some(Token::Struct)
+                        | Some(Token::Enum)
+                        | Some(Token::Class)
+                        | Some(Token::Interface)
+                ) {
+                    self.last_attr_derives.clear();
+                    self.last_attr_derive_order = None;
+                }
                 match self.peek() {
                     Some(Token::Struct) => {
                         let sd = self.parse_struct_with_visibility(visibility, c_attr)?;
@@ -1909,6 +1967,10 @@ impl Parser {
         is_c: bool,
     ) -> Result<StructDef, ParseErrorAt> {
         self.expect(Token::Struct)?;
+        // w100a：取走本声明的 `@Derive[...]` 名单与 `@DeriveOrder[...]`，
+        // 避免上一声明的派生状态泄漏到此处。
+        let derive_names: Vec<String> = std::mem::take(&mut self.last_attr_derives);
+        let derive_order: Option<Vec<String>> = self.last_attr_derive_order.take();
 
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
@@ -1985,6 +2047,10 @@ impl Parser {
         self.expect(Token::LBrace)?;
         let mut fields = Vec::new();
         let mut methods = Vec::new();
+        // w100a：`@DeriveExclude` 字段名集合与 `@DeriveInclude` 属性名（按声明序），
+        // 供 ToString/Equatable 展开时决定参与成员。
+        let mut derive_excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut derive_included_props: Vec<String> = Vec::new();
         // 结构体全部构造函数（主构造函数展开为首项）与主构造参数信息。
         let mut inits: Vec<crate::ast::InitDef> = Vec::new();
         let mut primary_params: Vec<Param> = Vec::new();
@@ -2044,6 +2110,35 @@ impl Parser {
                 // 解析 (public|private|...)? (var|let)? name[!]: Type[= default], ...
                 // 成员变量参数（带 let/var）生成字段；普通参数不生成字段。
                 while !self.check(&Token::RParen) {
+                    // w100a：形参位 `@DeriveExclude`（如 `S(@DeriveExclude let b: Int)`）。
+                    let mut param_derive_exclude = false;
+                    if self.check(&Token::At) {
+                        if matches!(self.peek_at(1), Some(Token::Ident(n)) if n == "DeriveExclude") {
+                            self.advance(); // @
+                            self.advance(); // DeriveExclude
+                            if self.check(&Token::LBracket) || self.check(&Token::LParen) {
+                                let mut depth = 0i32;
+                                loop {
+                                    match self.advance() {
+                                        Some(Token::LParen)
+                                        | Some(Token::LBracket)
+                                        | Some(Token::LBrace) => depth += 1,
+                                        Some(Token::RParen)
+                                        | Some(Token::RBracket)
+                                        | Some(Token::RBrace) => {
+                                            depth -= 1;
+                                            if depth <= 0 {
+                                                break;
+                                            }
+                                        }
+                                        Some(_) => {}
+                                        None => break,
+                                    }
+                                }
+                            }
+                            param_derive_exclude = true;
+                        }
+                    }
                     let has_vis = self.check(&Token::Public)
                         || self.check(&Token::Private)
                         || self.check(&Token::Protected)
@@ -2130,12 +2225,15 @@ impl Parser {
                         ));
                     }
                     fields.push(FieldDef { is_const: false, is_static: false, visibility: param_vis,
-                        name: param_name,
+                        name: param_name.clone(),
                         ty,
                         default,
                         is_mut: field_is_mut,
                         decl_kw: true,
                     });
+                    if param_derive_exclude && is_member {
+                        derive_excluded.insert(param_name);
+                    }
                     if !self.check(&Token::Comma) {
                         break;
                     }
@@ -2409,6 +2507,10 @@ impl Parser {
                     }
                     None => return self.bail(ParseError::UnexpectedEof),
                 };
+                // w100a：`@DeriveInclude` 的实例属性加入派生成员（静态属性不接受）。
+                if mods.derive_include && !mods.is_static {
+                    derive_included_props.push(prop_name.clone());
+                }
                 self.expect(Token::Colon)?;
                 let prop_ty = self.parse_type()?;
                 self.expect(Token::LBrace)?;
@@ -2610,12 +2712,15 @@ impl Parser {
                 // 2.1.10.4(8)：无可见性修饰符的 struct 成员仅本包（含 struct 内部）
                 // 可见，默认 internal。w98b：原默认 Public 会让跨包可见性校验漏检。
                 visibility: mods.visibility.clone().unwrap_or(crate::ast::Visibility::Internal),
-                name: field_name,
+                name: field_name.clone(),
                 ty,
                 default,
                 is_mut: field_is_mut,
                 decl_kw: has_decl_kw,
             });
+            if mods.derive_exclude {
+                derive_excluded.insert(field_name);
+            }
 
             // 成员之间允许逗号或分号分隔，也容忍 `;;`/`,;` 等重复分隔符
             while self.check(&Token::Comma) || self.check(&Token::Semicolon) {
@@ -2648,6 +2753,22 @@ impl Parser {
             }
         }
 
+        // w100a：@Derive 第一期展开（ToString / Equatable）——合成的方法与手写
+        // `func T.method(this: T, ...)` 等价，统一经 pending_struct_methods 并入 functions。
+        if !derive_names.is_empty() {
+            methods.extend(crate::parser::r#macro::expand_derives_for_struct(
+                &name,
+                &type_params,
+                &fields,
+                &derive_excluded,
+                &derive_included_props,
+                derive_order.as_deref(),
+                &methods,
+                &self.pending_struct_methods,
+                &derive_names,
+            ));
+        }
+
         // 将 struct 内部方法存入 pending_methods，在解析完成后合并到 functions
         self.pending_struct_methods.extend(methods);
 
@@ -2677,6 +2798,9 @@ impl Parser {
         visibility: Visibility,
     ) -> Result<EnumDef, ParseErrorAt> {
         self.expect(Token::Enum)?;
+        // w100a：取走本声明的 `@Derive[...]` 名单与 `@DeriveOrder[...]`。
+        let derive_names: Vec<String> = std::mem::take(&mut self.last_attr_derives);
+        let _derive_order: Option<Vec<String>> = self.last_attr_derive_order.take();
         let name = match self.advance() {
             Some(Token::Ident(n)) => n,
             // cjc: 允许关键字作为枚举名 (如 Result, Option, Tuple 等)
@@ -2815,6 +2939,8 @@ impl Parser {
         self.expect(Token::LBrace)?;
         let mut variants = Vec::new();
         let mut props: Vec<crate::ast::PropDef> = Vec::new();
+        // w100a：`@DeriveInclude` 的实例属性名（按声明序），供 ToString 展开。
+        let mut derive_included_props: Vec<String> = Vec::new();
         // 已进入“成员声明区”后，未知 Ident 若紧跟 `operator` 说明它是拼写错误的
         // 修饰符（a15_09 `punlic operator func`）；变体区内 Ident 后跟 `operator`
         // 属于合法形态（如 `enum Num { Zero, One\n operator func +(...) }`）。
@@ -2838,6 +2964,10 @@ impl Parser {
                     }
                     None => return self.bail(ParseError::UnexpectedEof),
                 };
+                // w100a：`@DeriveInclude` 的实例属性加入派生成员。
+                if mods.derive_include && !mods.is_static {
+                    derive_included_props.push(prop_name.clone());
+                }
                 let prop_ty = if self.check(&Token::Colon) {
                     self.advance();
                     Some(self.parse_type()?)
@@ -3113,6 +3243,19 @@ impl Parser {
         }
         self.expect(Token::RBrace)?;
         self.current_type_params = prev_params;
+        // w100a：@Derive 第一期展开（enum 仅 ToString；Equatable 走既有 derives_equatable 路径）。
+        if !derive_names.is_empty() {
+            let synth = crate::parser::r#macro::expand_derives_for_enum(
+                &name,
+                &type_params,
+                &variants,
+                &derive_included_props,
+                &self.pending_struct_methods,
+                &self.pending_struct_methods,
+                &derive_names,
+            );
+            self.pending_struct_methods.extend(synth);
+        }
         Ok(EnumDef {
             visibility,
             name,
@@ -3994,6 +4137,9 @@ impl Parser {
         // w63a：成员 @TestCase/@BeforeAll 等要求所在类带 @Test 或 @TestTemplate。
         let in_test_class = class_attrs.iter().any(|a| a == "Test" || a == "TestTemplate");
         self.expect(Token::Class)?;
+        // w100a：取走本声明的 `@Derive[...]` 名单与 `@DeriveOrder[...]`（避免泄漏）。
+        let _derive_names: Vec<String> = std::mem::take(&mut self.last_attr_derives);
+        let _derive_order: Option<Vec<String>> = self.last_attr_derive_order.take();
         let name = match self.advance_decl_name() {
             Some(n) => n,
             None => {

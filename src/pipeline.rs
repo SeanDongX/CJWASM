@@ -844,6 +844,150 @@ pub fn finalize_program(program: &mut Program) -> Result<(), String> {
     Ok(())
 }
 
+/// w100c：收集在「≥2 个不同包」中都声明的顶层名。
+///
+/// 多文件合并编译会把不同包的声明折叠进单一 `Program`；同名的顶层函数/类型在
+/// 不同包中各自独立（官方布局：测试包与依赖包各自定义 `func f`），合并后的
+/// 重复/冲突判定应予以放行。返回仅收录「出现在 ≥2 个不同 `package_name`」的顶层
+/// 名；同包多文件的重名不在此集合内，仍按真实重定义处理。
+pub fn cross_package_top_level_names<'a, I: IntoIterator<Item = &'a Program>>(
+    programs: I,
+) -> HashSet<String> {
+    fn add(
+        by_name: &mut std::collections::HashMap<String, HashSet<String>>,
+        pkg: &str,
+        name: &str,
+    ) {
+        if name.is_empty() || name.starts_with("__") {
+            return;
+        }
+        by_name
+            .entry(name.to_string())
+            .or_default()
+            .insert(pkg.to_string());
+    }
+    let mut by_name: std::collections::HashMap<String, HashSet<String>> =
+        std::collections::HashMap::new();
+    for prog in programs {
+        let pkg = prog.package_name.as_deref().unwrap_or("");
+        for f in &prog.functions {
+            // 仅顶层函数（成员方法以 `Type.method`/`Type::method` 形式存储）。
+            if f.name.contains('.') || f.name.contains("::") {
+                continue;
+            }
+            add(&mut by_name, pkg, &f.name);
+        }
+        for c in &prog.classes {
+            add(&mut by_name, pkg, &c.name);
+        }
+        for s in &prog.structs {
+            add(&mut by_name, pkg, &s.name);
+        }
+        for e in &prog.enums {
+            add(&mut by_name, pkg, &e.name);
+        }
+        for i in &prog.interfaces {
+            add(&mut by_name, pkg, &i.name);
+        }
+        for (n, _) in &prog.type_aliases {
+            add(&mut by_name, pkg, n);
+        }
+        for c in &prog.constants {
+            add(&mut by_name, pkg, &c.name);
+        }
+    }
+    by_name
+        .into_iter()
+        .filter(|(_, pkgs)| pkgs.len() > 1)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+
+/// w100c：收集单个 `Program`（一个文件）中，**主包顶层作用域绑定**的名字。
+///
+/// 包含：顶层声明（函数/类型/常量/type 别名）+ 本文件导入**显式绑定**的名字
+/// （`as` 别名、分组 `{A, b.C as D}` 中的项与别名）。通配导入（`pkg.*`）与普通
+/// 点分导入（`import pkg.Item`）不在此登记——它们在合并后可能引入跨包同名歧义，
+/// 保留重定义判据以拒绝真实负例。
+///
+/// 当主包与其依赖包各自声明同名顶层函数时，主包内该名解析到自身绑定，依赖包中的
+/// 同名声明属独立命名空间，因此合并后的顶层函数重定义判定可放行。
+pub fn top_level_decl_names(prog: &Program) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for f in &prog.functions {
+        if !f.name.contains('.') && !f.name.contains("::") {
+            names.insert(f.name.clone());
+        }
+    }
+    for c in &prog.classes {
+        names.insert(c.name.clone());
+    }
+    for s in &prog.structs {
+        names.insert(s.name.clone());
+    }
+    for e in &prog.enums {
+        names.insert(e.name.clone());
+    }
+    for i in &prog.interfaces {
+        names.insert(i.name.clone());
+    }
+    for (n, _) in &prog.type_aliases {
+        names.insert(n.clone());
+    }
+    for c in &prog.constants {
+        names.insert(c.name.clone());
+    }
+    // 本文件导入显式绑定的名字（`as` 别名 / 分组项与别名）。
+    for imp in &prog.imports {
+        if let Some(alias) = &imp.alias {
+            names.insert(alias.clone());
+        }
+        if let Some(items) = &imp.items {
+            for it in items {
+                if it == "*" {
+                    continue;
+                }
+                // 分组项可能带点分路径（`p3.f`），取最后一段为绑定名。
+                if let Some(seg) = it.rsplit('.').next() {
+                    if !seg.is_empty() && seg != "*" {
+                        names.insert(seg.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+/// w100c：带跨包同名信息的 `finalize_program`（多文件合并后统一语义校验）。
+///
+/// 与 `finalize_program` 唯一区别是语义校验时传入跨包同名与主包声明信息；两者为空
+/// 时行为不变。
+pub fn finalize_program_with_cross_package(
+    program: &mut Program,
+    cross_package_names: &HashSet<String>,
+    primary_decl_names: &HashSet<String>,
+) -> Result<(), String> {
+    crate::sema::validate_program_with_cross_package(
+        program,
+        cross_package_names,
+        primary_decl_names,
+    )
+    .map_err(|errs| {
+            let msgs: Vec<String> = errs.iter().map(|e| e.message.clone()).collect();
+            format!("语义错误: {}", msgs.join("; "))
+        })?;
+
+    // 静态字段“无条件 throw”初始化式接入启动序（6.1.2.2(24)）。
+    inject_static_field_throws(program);
+
+    // 实例字段“无条件 throw”默认值的构造期 trap（4.7(8)，仅 --checked）。
+    inject_instance_field_throws(program);
+
+    Ok(())
+}
+
 /// 合并多个 Program AST 为一个
 pub fn merge_programs(programs: Vec<Program>) -> Program {
     let mut merged = Program {
@@ -1201,6 +1345,7 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
     struct IfaceInfo {
         pkg: Option<String>,
         vis: Visibility,
+        sealed: bool,
         parents: Vec<String>,
         methods: Vec<String>,
     }
@@ -1507,6 +1652,7 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 .push(IfaceInfo {
                     pkg: pk.clone(),
                     vis: it.visibility.clone(),
+                    sealed: it.is_sealed,
                     parents: it.parents.clone(),
                     methods: it
                         .methods
@@ -1649,6 +1795,39 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                     "接口扩展 '{}' 为孤扩：既不在被扩展类型所在包，也不在实现接口（含继承链）所在包，禁止定义（8.1.2(15)/(18)/(19)）",
                     ext.target_type
                 ));
+            }
+        }
+    }
+
+    // w100c（6.2.1.2(6)）：sealed 接口只能在定义它的包内被继承/实现/扩展。
+    // `extend X <: I` 若 I 在别的包且被 `sealed` 修饰则拒绝（cjc 1.0.5 实测：
+    // "cannot implement imported 'sealed' interface 'I1'"）。sealed 隐含 public，
+    // 但仍不改变「仅定义包内可扩展」这一约束。
+    {
+        for (path, prog) in units {
+            let pk = pkg_key(prog);
+            if out_of_scope(path) || vendor(&pk) {
+                continue;
+            }
+            for ext in &prog.extends {
+                for iname in &ext.interfaces {
+                    let base = iname.split('<').next().unwrap_or(iname).trim();
+                    let Some(infos) = iface_info.get(base) else {
+                        continue;
+                    };
+                    let foreign_sealed = infos.iter().any(|i| i.sealed && i.pkg != pk);
+                    if !foreign_sealed {
+                        continue;
+                    }
+                    let key = format!("{}\u{0}sealed-iface\u{0}{}", path, base);
+                    if !reported.insert(key) {
+                        continue;
+                    }
+                    errors.push(format!(
+                        "不能实现/扩展其它包中 sealed 修饰的接口 '{}'（6.2.1.2(6)：sealed 接口仅在其定义包内可被继承/实现/扩展）",
+                        base
+                    ));
+                }
             }
         }
     }
@@ -2991,6 +3170,22 @@ pub fn compile_files_to_wasm(files: &[&str]) -> Result<Vec<u8>, String> {
         }
     }
 
+    // w100c：合并前收集跨包同名顶层名，供合并后的重复/冲突判定按包分组放行。
+    let cross_pkg_names = if files.len() > 1 {
+        cross_package_top_level_names(programs.iter())
+    } else {
+        HashSet::new()
+    };
+    // w100c：主包（首个输入文件）的顶层声明名——仅当主包也声明该名时放行跨包重名。
+    let primary_decl_names = if files.len() > 1 {
+        programs
+            .first()
+            .map(top_level_decl_names)
+            .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+
     let mut program = if programs.len() == 1 {
         programs.into_iter().next().unwrap()
     } else {
@@ -2998,7 +3193,12 @@ pub fn compile_files_to_wasm(files: &[&str]) -> Result<Vec<u8>, String> {
     };
 
     if files.len() > 1 {
-        crate::sema::validate_program(&program).map_err(|errs| {
+        crate::sema::validate_program_with_cross_package(
+            &program,
+            &cross_pkg_names,
+            &primary_decl_names,
+        )
+        .map_err(|errs| {
             let msgs: Vec<String> = errs.iter().map(|e| e.message.clone()).collect();
             format!("语义错误: {}", msgs.join("; "))
         })?;
@@ -3883,5 +4083,36 @@ mod w86b_visibility_tests {
         ];
         let e = errs(&units);
         assert!(!e.is_empty(), "protected ctor member cross-package should be rejected: {:?}", e);
+    }
+
+    #[test]
+    fn reject_sealed_interface_extended_cross_package() {
+        // w100c(6.2.1.2(6))：sealed 接口仅可在其定义包内被继承/实现/扩展。
+        let units = vec![
+            unit("aux.cj", "package pkg\nsealed interface I {}\n"),
+            unit(
+                "main.cj",
+                "import pkg.*\nclass A {}\nextend A <: I {}\nfunc main() {}\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("sealed") && m.contains("'I'")),
+            "sealed interface implemented cross-package should be rejected: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn accept_sealed_interface_same_package() {
+        // 同包内实现 sealed 接口合法。
+        let units = vec![unit(
+            "a.cj",
+            "package pkg\nsealed interface I {}\nclass A {}\nextend A <: I {}\nfunc main() {}\n",
+        )];
+        assert!(
+            errs(&units).is_empty(),
+            "sealed interface in same package should be accepted"
+        );
     }
 }

@@ -476,6 +476,24 @@ impl std::fmt::Display for SemanticError {
 /// 成功返回 `Ok(())`；发现错误时返回全部错误（编译应以非 0 退出）。
 /// 校验是纯只读的，不修改 AST。
 pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
+    validate_program_with_cross_package(program, &HashSet::new(), &HashSet::new())
+}
+
+/// w100c：带「跨包同名」信息的语义校验入口。
+///
+/// 多文件合并编译时，不同包的顶层声明会被折叠进同一个 `Program`。若同一顶层名
+/// 在**不同包**中都声明（官方布局：测试包与依赖包各自定义 `func f`），且**主包
+/// （首个输入文件）自身也声明了该名**，则主包内的裸引用解析到自身声明，依赖包中
+/// 的同名声明属独立命名空间，合并不产生歧义——放行顶层函数重定义判定。
+///
+/// `cross_package_names` 仅收录「≥2 个不同包」的顶层名；`primary_decl_names`
+/// 为主包（测试包）的顶层名字集合。两者为空时行为与 `validate_program` 完全一致
+/// （单文件/单包路径零影响）。
+pub fn validate_program_with_cross_package(
+    program: &Program,
+    cross_package_names: &HashSet<String>,
+    primary_decl_names: &HashSet<String>,
+) -> Result<(), Vec<SemanticError>> {
     let mut errors = Vec::new();
     let index = ProgramIndex::new(program);
 
@@ -484,7 +502,13 @@ pub fn validate_program(program: &Program) -> Result<(), Vec<SemanticError>> {
     // w29b：数组切片下标必须是 Range<Int64>（2.2.1.4(1)）。
     check_w29b_range_index(program, &mut errors);
 
-    check_function_groups(program, &index, &mut errors);
+    check_function_groups(
+        program,
+        &index,
+        cross_package_names,
+        primary_decl_names,
+        &mut errors,
+    );
     // 11.1.5.1(8)：程序入口点 main 的签名。
     check_main_signature(program, &mut errors);
     // 11.1.5(1)：根包（package default）空模块缺少程序入口（w41c，单文件可判子集）。
@@ -3088,6 +3112,8 @@ fn check_signature_group(
 fn check_function_groups(
     program: &Program,
     index: &ProgramIndex<'_>,
+    cross_package_names: &HashSet<String>,
+    primary_decl_names: &HashSet<String>,
     errors: &mut Vec<SemanticError>,
 ) {
     let mut groups: HashMap<String, Vec<Sig>> = HashMap::new();
@@ -3117,7 +3143,19 @@ fn check_function_groups(
         } else {
             owner.as_str()
         };
-        for group in by_name.values() {
+        for (name, group) in &by_name {
+            // w100c：顶层同名函数若来自不同包（各自独立命名空间），不构成重定义。
+            // 仅当**主包（首个输入文件上送测试包）自身也声明了同名顶层名**时放行——
+            // 此时主包内的裸引用解析到自身声明，依赖包中的同名声明属独立命名空间，
+            // 合并不产生歧义。主包未声明、却从多个包导入同名的情形（裸调用歧义）
+            // 仍保留重定义判据，避免把真实负例误放行。`main` 入口不参与折叠。
+            if owner.is_empty()
+                && name != "main"
+                && cross_package_names.contains(name)
+                && primary_decl_names.contains(name)
+            {
+                continue;
+            }
             check_signature_group(owner_desc, group, check_static, errors);
         }
     }
@@ -39187,6 +39225,30 @@ mod tests {
         assert_invalid(
             "func f(a: Int64) {}\nfunc f(b: Int64) {}\nmain() {}\n",
         );
+    }
+
+    #[test]
+    fn test_w100c_cross_package_duplicate_suppressed_when_primary_declares() {
+        // 主包（首个文件）声明了同名顶层函数时，依赖包中的同名函数属独立命名空间，
+        // 合并后的顶层重定义判定应放行（官方多包布局）。
+        let a = crate::pipeline::parse_source_ast("package lib\npublic func f() {}\n")
+            .expect("parse lib");
+        let mut b =
+            crate::pipeline::parse_source_ast("package app\nfunc f() {}\nmain() {}\n")
+                .expect("parse app");
+        b.functions.extend(a.functions);
+        b.imports.extend(a.imports);
+        let mut cross = std::collections::HashSet::new();
+        cross.insert("f".to_string());
+        let mut primary = std::collections::HashSet::new();
+        primary.insert("f".to_string());
+        // 主包声明 f → 放行。
+        assert!(validate_program_with_cross_package(&b, &cross, &primary).is_ok());
+        // 主包未声明 f（空集）→ 仍按真实重定义拒绝。
+        let empty = std::collections::HashSet::new();
+        let errs = validate_program_with_cross_package(&b, &cross, &empty)
+            .expect_err("dup should be rejected");
+        assert!(errs.iter().any(|e| e.message.contains("'f'")));
     }
 
 
