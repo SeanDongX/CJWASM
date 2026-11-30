@@ -19,6 +19,9 @@ pub mod lower_stmt;
 pub mod lower;
 pub mod optimize;
 
+#[cfg(test)]
+mod w112a_tests;
+
 pub use types::*;
 pub use builder::CHIRBuilder;
 pub use type_inference::TypeInferenceContext;

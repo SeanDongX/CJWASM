@@ -21962,6 +21962,14 @@ impl<'a> LoweringContext<'a> {
                 wasm_encoder::ValType::I32,
             ));
         }
+        // w112a：泛型 class 目标的运行期判型。`x is C<Int64>` 的目标静态类型是
+        // 模板名 + 实参（`Struct("C", [Int64])`），但运行期对象头写入的是**单态化
+        // 实例** `C$Int64` 的 type-id（`program.classes` 中的实例下标）。此前直接
+        // 以模板名 `C` 求 accepted_ids（模板不进入实例祖先链），命中不了任何实例
+        // id → 恒 false。此处与虚派发 `dispatch_class_name` 同源，把带实参的目标
+        // 解析到已存在的特化名；未实例化（如 `C<Bool>`）时返回模板名，accepted_ids
+        // 不含任何实例 id，保持 false（与 cjc 一致：未实例化类型不匹配）。
+        let cls = self.dispatch_class_name(ty, &cls);
         if !self.is_known_class_type(&cls) {
             return None;
         }
@@ -23698,19 +23706,30 @@ impl<'a> LoweringContext<'a> {
                 ));
             }
         }
-        if !self.is_known_class_type(&target_cls) {
+        // w112a：泛型 class `expr is C<Int64>`（非 Any 静态主体）。目标静态类型是
+        // 模板名 + 实参（`Struct("C", [Int64])`），运行期对象头却是单态化实例
+        // `C$Int64` 的 type-id；主体静态名同样已单态化为 `C$Int64`。两侧统一经
+        // `dispatch_class_name` 还原到实际实例名后再比较/建祖先链，避免模板名与
+        // 实例名恒不等（此前 `c is C<Int64>` / `c is C<String>` 均恒 false）。
+        let class_target = self.dispatch_class_name(target, &target_cls);
+        if !self.is_known_class_type(&class_target) {
             return None;
         }
         let subj = self.insert_cast_if_needed(subj, ValType::I32);
-        let static_name = if let crate::ast::Type::Struct(n, _) = &subj.ty {
+        let raw_static = if let crate::ast::Type::Struct(n, _) = &subj.ty {
             n.clone()
         } else {
             String::new()
         };
+        let static_name = if raw_static.is_empty() {
+            raw_static
+        } else {
+            self.dispatch_class_name(&subj.ty, &raw_static)
+        };
         let has_hdr = !static_name.is_empty() && self.class_has_rtti(&static_name);
         if !has_hdr {
             // 无 RTTI 头的静态类型不可能有子类/实现者，运行期类型恒等于 static_name。
-            let v = if static_name == target_cls { 1 } else { 0 };
+            let v = if static_name == class_target { 1 } else { 0 };
             return Some(CHIRExpr::new(
                 CHIRExprKind::Integer(v),
                 crate::ast::Type::Bool, ValType::I32,
@@ -23722,7 +23741,7 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Load { ptr: Box::new(recv()), offset: 0, align: 2 },
             crate::ast::Type::Int32, ValType::I32,
         );
-        let chain = self.build_is_subtype_chain(&tag, &target_cls);
+        let chain = self.build_is_subtype_chain(&tag, &class_target);
         let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: subj }];
         Some(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(chain)) }),
@@ -24029,12 +24048,16 @@ impl<'a> LoweringContext<'a> {
                 opt_ty, ValType::I32,
             ));
         }
-        if !self.is_known_class_type(&target_cls) {
+        // w112a：泛型 class 目标的单态化实例名解析（与 `is` / 虚派发同源）。
+        // `x as C<Int64>` 的目标是模板名 + 实参，运行期对象头是实例 `C$Int64`
+        // 的 type-id；主体静态名同样已单态化。统一还原到实例名后再判型。
+        let class_target = self.dispatch_class_name(target, &target_cls);
+        if !self.is_known_class_type(&class_target) {
             return None;
         }
         let subject_is_any = Self::is_any_type(&inner_chir.ty);
         let static_name = match &inner_chir.ty {
-            crate::ast::Type::Struct(n, _) => n.clone(),
+            crate::ast::Type::Struct(n, _) => self.dispatch_class_name(&inner_chir.ty, n),
             _ => return None,
         };
         let has_hdr = !subject_is_any && self.class_has_rtti(&static_name);
@@ -24109,10 +24132,10 @@ impl<'a> LoweringContext<'a> {
             );
             (cond, obj())
         } else if has_hdr {
-            (self.build_is_subtype_chain(&tag, &target_cls), recv())
+            (self.build_is_subtype_chain(&tag, &class_target), recv())
         } else {
             // 无 RTTI 头：运行期类型恒等于 static_name，直接编译期判定
-            let v = if static_name == target_cls { 1 } else { 0 };
+            let v = if static_name == class_target { 1 } else { 0 };
             (int(v), recv())
         };
         let opt_tmp = self.alloc_local_typed("__as_opt".into(), ValType::I32);
