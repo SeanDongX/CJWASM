@@ -1,6 +1,6 @@
 # GC 迁移完成度矩阵
 
-> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 19 更新 · 2026-11-30
+> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 20 更新 · 2026-11-30
 > 口径：默认路径 = 无 `CJWASM_GC`；`--gc` = `CJWASM_GC=1`（自动安全网）；
 > `proto` = 额外置 `CJWASM_GC_IFACE_PROTO=1`；`tuple` = 额外置
 > `CJWASM_GC_TUPLE_PROTO=1`。运行期判定一律以 wasmtime 51 实跑为准
@@ -49,6 +49,7 @@
 | 接口方法（struct/enum 实现者） | 线性 | 线性 | **装箱 + itable thunk 解包转发**（16a） | `$IBox$<T>.payload` → 线性 this；默认方法经接口默认体 |
 | 接口槽显式存储（`arr[i] = S(..)` / `obj.f = S(..)`） | 线性 i32 写 | 线性 i32 写 | **18a：存储点复用 16a `$IBox$` 装箱**（`array.set`/`struct.set`） | 仅 `proto_iface` 下 emit；默认/普通 `--gc` 字节零改动 |
 | 接口槽其余承载点（构造实参 / 静态字段写 / `ArrayList<接口>` 元素写 / 静态方法实参） | 线性 i32 | 线性 i32 | **19a：复用 16a/18a `$IBox$` 装箱**（NO-SIG 回退、`CHIRLValue::Global`、`anyref` 元素槽、`ClassName.method` 实参） | 仅 `proto_iface`；默认路径零字节改动（`g19_proto_boxing2.cj` 三模式 16 = cjc） |
+| `Option<接口>` Some 构造侧 | 线性 `[tag][ptr]` | 线性 `[tag][ptr]` | **20a：期望 `Option<接口>` 时载荷深拷贝 + `$IBox$` 装箱**（Some=非空 `$GObject` 子类型 ref） | 仅 `proto_iface`；默认/普通 `--gc` 零字节改动（`g20_option_iface_box.cj` 三模式 11 = cjc）；载荷值语义 alias 仍 compat 轨道 |
 | `Any` 类型测试 / 绑定 | 线性 tag | `$AnyBox` tag / ref.test | — | 10a |
 | 接口值作 `Any` 载荷 | 线性 | `$AnyBox.ref` 携带 | — | 10a |
 
@@ -112,14 +113,21 @@
    元素写、`ClassName.method(接口形参)` 静态调用实参（19a）此前在 proto 下发射
    非法 wasm，现均复用 16a `$IBox$` 装箱（`g18_proto_boxing.cj` 三模式 127、
    `g19_proto_boxing2.cj` 三模式 16，均 = cjc）。
-   仍不覆盖（已知，未修）：`Option<接口>` 的 `Some(值语义实现者)` 构造侧
-   （proto 下 Some 仍是线性 `[tag][payload]` 盒，写入可空 ref 槽非法；且载荷
-   alias 在默认路径同样存在，属 compat 轨道语义 + GC 轨道表示两层，见
-   [`STAGE19_EVALUATION.md`](STAGE19_EVALUATION.md)）、泛型类前缀静态方法
-   `Cls<T>.m(接口形参)`（w72b 路径）、`Result` 载荷。
+   仍不覆盖（已知，未修）：~~`Option<接口>` 的 `Some(值语义实现者)` 构造侧~~
+   **（阶段 20a 已关闭）**——`lower_expr_expected` 增 `Some` 分支，期望
+   `Option<接口>` 时载荷深拷贝 + `$IBox$` 装箱，Some=非空 `$GObject` 子类型 ref
+   （`g20_option_iface_box.cj` 三模式 11 = cjc）；其**载荷值语义 alias** 与
+   `ArrayList<接口>.add(变量)` 不含值拷贝仍属 compat 轨道（默认/`--gc`/proto 同错
+   vs cjc，见 [`STAGE20_EVALUATION.md`](STAGE20_EVALUATION.md)）。此外泛型类前缀
+   静态方法 `Cls<T>.m(接口形参)`（w72b 路径）、`Result` 载荷仍未覆盖。
 5. 枚举 / `Option<值类型>` / `Result` 未迁移（枚举实现者装箱已随 16a 支持）。
 6. GC 元组仅 `(String,Int64)` 单形态；其余元组形态仍线性。
 7. 宏子系统（`@Derive` 展开产物）与 GC 树的交互未系统评估。
+8. **接口方法派发（阶段 20b 新查明，compat 轨道）**：接口同时被 struct 与 enum
+   实现时，接口静态类型接收者（运行期值来自 enum）的方法调用被派发到 struct
+   实现（无 struct 实现者时正确）；与 Option 无关（`let e: I = E.B; e.val()`
+   直接复现，默认/`--gc`/proto 同错）。见
+   [`STAGE20_EVALUATION.md`](STAGE20_EVALUATION.md) §2。
 
 ## 7. 阶段 17 结论
 
@@ -174,3 +182,30 @@
   **compat 轨道**（默认/GC 表示不同，GC 轨道只做装箱/可空 ref 增量）；阶段 18
   「表示已就绪」结论需更正为「读取侧就绪、Some(struct) 构造侧未就绪」。详见
   `STAGE19_EVALUATION.md`。
+
+## 10. 阶段 20 结论
+
+- **sync #31**：合并 compat-full@fb892a8（w104a struct static + w104b Float16/
+  `__f16_round` + w104c 泛型派生 + w104d DefaultHasher）零冲突（仅 `chir_codegen.rs`
+  一处 `__f16_round` 排序：置于 GC 额外助手之前、`self.type_index` 计入
+  `gc_type_extra`）；GC 侧 `$GObject`/`$IBox$`/itable/proto 门控、17b 深拷贝、
+  18a/19a 装箱全保留。门禁：lib 1857/0、system_test 默认 197P/1F（`gc_set_apis`
+  基线 TRAP）/13S、`--gc` 198P/0F、`--gc+proto` 198P/0F、确定性 207×2 全一致、
+  conformance 正 5132/5132 负 19917/20069。默认路径 vs `/tmp/cjwasm_before20`：
+  210 例仅因全局追加 `__f16_round` 而差（Type/Func/Code +1、elem 表 +1 条，
+  import/global/export/data 一致），5 例深层（`@Derive[Hashable]` data +98B 运行
+  输出相同 / 新示例 w104a/c 类型展开）；运行输出差异 5 例均属 w104a-d 预期。
+  附 `lower_scalar_to_str` 增 `--gc` 门控 F32 分支，修复 w104b 的
+  `Array<Float16>`（及既有 `Array<Float32>`）在 `--gc` 下 `println` 的非法 wasm
+  （阶段 19 前既存），默认路径不变。
+- **20a**：`Option<接口>` Some 构造侧装箱（`lower_expr_expected` 增 `Some` 分支，
+  期望 `Option<接口>` 时载荷深拷贝 + `$IBox$` 装箱，仅 `proto_iface`）；关闭阶段 18
+  收尾可复现的非法 wasm，`g20_option_iface_box.cj` 三模式 11 = cjc，默认路径零增量。
+- **20b**：`Option<枚举实现者>` 载荷取值 10 vs cjc 12 的根因**修正阶段 19 归因**——
+  非线性 Option 盒载荷读取，而是**接口方法派发在 struct+enum 混合实现下选中 struct
+  实现**（与 Option 无关，`let e: I = E.B; e.val()` 直接复现）；归 compat 轨道。
+- **20c**：自动 proto **维持 env 门控**：proto 专属非法 wasm（Option<接口> 构造侧）
+  已由 20a 闭合，`--gc+proto` 全量示例合法、输出=`--gc`；但共享 lowering 语义缺口
+  （20b 派发、Option/容器载荷值拷贝 alias）不以 proto 为界，且 `--gc` 主干残留
+  1 例 `HashMap<Option<String>>` 键非法（`w78b_optstr`，先于本轮）。**建议**：待
+  compat 闭合共享语义缺口、`HashMap<Option<String>>` 键修好后，再评估默认开启。
