@@ -1294,3 +1294,57 @@ proto 门控，不影响 std/线性基准）。3/3 完成无 trap，线性内存
   （输出逐例一致）+ 探针 9/9 一致；18a 零默认路径差异
 - 18b 评估：`docs/gc-wasmgc/STAGE18_EVALUATION.md`（自动开启暂不推荐；
   Option<接口> 表示就绪、Result 仍线性）
+
+## 阶段 19（sync #30 + proto 其余承载点装箱 + Option Some 评估）
+
+### sync #30（compat-full@47cf485）
+合并 w103a（`resolve_struct_iface_default` + struct 候选合并 `or_else`，
+`src/chir/lower_expr.rs`）与 w103b（`expand_derives_for_struct` 泛型展开，
+`src/parser/macro.rs` + `decl.rs` class 守卫）零冲突；GC 侧 `$GObject`/`$IBox$`/
+itable/proto 门控、17b `deep_copy_iface_impl_value`、18a 装箱全保留。
+默认路径 vs `/tmp/cjwasm_before19`：201 例中 **198 逐字节一致 + 2 例 w103a 正确
+变化 + 1 例新示例旧二进制不可编译**；两例差异均为「struct 未覆写接口默认方法 +
+另有覆写实现者」误派发修复（`gc17_default_misdispatch`、`w103a_iface_default_dispatch`
+运行输出 12→105，cjc 正确值 100/5）；`probes/` 9/9 逐字节一致。
+
+### 19a（proto 其余承载点装箱，仅 `proto_iface` emit）
+复用 16a/18a `insert_cast_if_needed` → `StructBoxNew $IBox$<T>`，关闭
+STAGE18_EVALUATION §1.2 三缺口并补同类静态方法实参：
+
+| 缺口 | 位置 | 修复 |
+|---|---|---|
+| 构造器实参（init 重载消歧失败 NO-SIG 回退） | `lower_expr.rs` 构造调用 `else` 分支 | 按已解析 `func_idx` 反查唯一 init 形参表，逐参 `lower_expr_expected` + 17b 深拷贝 + `coerce_arg_to` 装箱 |
+| 静态接口字段写（`CHIRLValue::Global` 目标） | `lower_stmt.rs` `Stmt::Assign` | `expected_ast` 为空时按静态字段表（`class_static_field_global` / `static_field_global`）补齐，复用 17b/18a 既有链路 |
+| `ArrayList<接口>` 元素写（anyref 槽） | `lower_expr.rs` `gc_al_elem_arg` | 元素类型为接口且值仍线性 i32 时装箱（`add`/`append`/`set`/`contains` 共用）+ 同类 `ClassName.method(接口形参)` 静态调用实参装箱 |
+
+示例 `tests/examples/g19_proto_boxing2.cj`（三个缺口 + 组合）：默认 / `--gc` /
+`--gc+proto` 均 16，cjc 实跑同为 16。
+
+**默认路径字节确认（vs `/tmp/cjwasm_after19sync`，默认模式）**：`tests/examples`
+202 例 + `probes/` 9 例共 **211/211 逐字节一致**；对 `/tmp/cjwasm_before19` 仍为
+208 一致 + 2 例 w103a 正确变化 + 1 例新示例旧二进制不可编译（与 sync 一致，
+19a 零默认路径增量）。
+
+bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，
+原始数据 `work/results_stage19.json`；三负载无接口/装箱热点，噪声内）：
+
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | - | 9.09 | 13.98 | 4 | -0.13 | -0.15 | 52.9 | 1.54 |
+| std | mixed | 900,000 | Y | - | 23.26 | 25.84 | 4 | 7.73 | 7.71 | 72.7 | 2.47 |
+| std | control | 25,000,000 | Y | - | 171.81 | 6.87 | 4 | 0.03 | 0.01 | 49.6 | 1.49 |
+
+对照阶段 18（14.48 / 27.21 / 6.99 ns/op）：均在本机噪声内，3/3 完成无 trap、
+线性内存恒 4 页。
+
+### 阶段 19 门禁汇总
+- cargo test --lib（RUST_MIN_STACK=33554432）：1853 passed / 0 failed / 1 ignored
+- system_test 默认：192 PASS / 1 FAIL（`gc_set_apis` 基线既有 TRAP）/ 13 SKIP
+- CJWASM_GC=1 system_test：193 PASS / 0 FAIL / 13 SKIP
+- CJWASM_GC=1 CJWASM_GC_IFACE_PROTO=1 system_test：193 PASS / 0 FAIL / 13 SKIP
+- 确定性：默认 202/202、--gc 202/202（0 nondeterministic）
+- conformance（默认路径）：正 5132/5132（100%）、负 19917/20069（99.2%）
+- 默认路径 vs `/tmp/cjwasm_before19`：208 逐字节一致 + 2 例 w103a 正确变化 +
+  1 例新示例旧二进制不可编译；探针 9/9 一致；19a vs sync 211/211 零差异
+- 19b 评估：`docs/gc-wasmgc/STAGE19_EVALUATION.md`（Option<I> Some 深拷贝落
+  compat 轨道；更正阶段 18「表示已就绪」为「读取侧就绪、Some(struct) 构造侧未就绪」）

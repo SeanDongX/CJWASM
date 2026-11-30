@@ -259,7 +259,25 @@ impl<'a> LoweringContext<'a> {
                 }
                 // 已知赋值目标的静态类型时，数组字面量按目标元素类型归一化，
                 // 使写入步长与读侧（按目标静态元素类型取步长）一致。
-                let expected_ast = self.assign_target_ast_type(target);
+                let mut expected_ast = self.assign_target_ast_type(target);
+                // 阶段 19a：静态接口字段写 `C.ifaceField = S(..)`（以及静态上下文
+                // 裸名 `ifaceField = S(..)`）的目标是模块级 wasm 全局槽
+                // （`CHIRLValue::Global`），`assign_target_ast_type` 只解析实例字段
+                // 与局部/顶层变量，取不到目标静态类型 → 17b 深拷贝与 18a 装箱均不
+                // 触发，proto 下把线性 i32 写入 `(ref null $GObject)` 槽产生非法
+                // wasm（STAGE18_EVALUATION §1.2-2）。这里按静态字段表补齐目标类型。
+                // 仅 `proto_iface` 生效：默认路径 / 普通 `--gc` 接口仍线性，字节零改动。
+                if expected_ast.is_none() && self.gc_types.proto_iface {
+                    expected_ast = match target {
+                        AssignTarget::Field { object, field } => self
+                            .class_static_field_global(object, field)
+                            .map(|(_, t)| t),
+                        AssignTarget::Var(name) => {
+                            self.static_field_global(name).map(|(_, t)| t)
+                        }
+                        _ => None,
+                    };
+                }
                 let mut value_chir = self.lower_expr_expected(value, expected_ast.as_ref())?;
                 // w56a：赋给值语义 struct 变量/字段时复制对象（class 保持引用）。
                 if let Some(pt) = &expected_ast {

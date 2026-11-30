@@ -6135,6 +6135,20 @@ impl<'a> LoweringContext<'a> {
                                 let mut a = self.lower_expr_expected(arg, param_ast_tys.get(i))?;
                                 if let Some(pt) = param_ast_tys.get(i) {
                                     a = self.coerce_value_to_any(a, Some(pt));
+                                    // 阶段 19a：静态方法接口形参实参装箱（复用 16a/18a
+                                    // `insert_cast_if_needed` → `$IBox$<T>`；仅 proto）。
+                                    if self.gc_types.proto_iface
+                                        && a.wasm_ty == wasm_encoder::ValType::I32
+                                    {
+                                        if let crate::ast::Type::Struct(n, ta) = pt {
+                                            if ta.is_empty()
+                                                && self.gc_types.iface_names.contains(n.as_str())
+                                            {
+                                                let fw = self.gc_wasm_ty(pt);
+                                                a = self.insert_cast_if_needed(a, fw);
+                                            }
+                                        }
+                                    }
                                 }
                                 call_args.push(a);
                             }
@@ -6142,6 +6156,18 @@ impl<'a> LoweringContext<'a> {
                                 let mut a = self.lower_expr_expected(val, param_ast_tys.get(args.len() + j))?;
                                 if let Some(pt) = param_ast_tys.get(args.len() + j) {
                                     a = self.coerce_value_to_any(a, Some(pt));
+                                    if self.gc_types.proto_iface
+                                        && a.wasm_ty == wasm_encoder::ValType::I32
+                                    {
+                                        if let crate::ast::Type::Struct(n, ta) = pt {
+                                            if ta.is_empty()
+                                                && self.gc_types.iface_names.contains(n.as_str())
+                                            {
+                                                let fw = self.gc_wasm_ty(pt);
+                                                a = self.insert_cast_if_needed(a, fw);
+                                            }
+                                        }
+                                    }
                                 }
                                 call_args.push(a);
                             }
@@ -8591,6 +8617,37 @@ impl<'a> LoweringContext<'a> {
                     }
                 };
 
+                // 阶段 19a：构造重载消歧失败（典型「形参为接口 I、位置实参为 struct
+                // 实现者」——`init_ty_compatible` 不认接口满足，候选被过滤空，
+                // STAGE18_EVALUATION §1.2-1）时，按已解析的 func_idx 反查唯一 init
+                // 形参表，按形参静态类型逐参降级并装箱。仅 `proto_iface` 生效：
+                // 默认路径 / 普通 `--gc` 的接口仍为线性 i32，保持既有「逐个降低
+                // 位置实参」行为（字节零改动）。
+                let inferred_params: Option<Vec<crate::ast::Param>> =
+                    if init_params.is_none() && self.gc_types.proto_iface {
+                        let mut hit: Option<Vec<crate::ast::Param>> = None;
+                        let mut ambiguous = false;
+                        for (k, v) in self.func_params.iter() {
+                            if v.len() != args.len() {
+                                continue;
+                            }
+                            if self.func_indices.get(k.as_str()).copied() != Some(func_idx) {
+                                continue;
+                            }
+                            if let Some(h) = &hit {
+                                if !h.iter().zip(v.iter()).all(|(a, b)| a.ty == b.ty) {
+                                    ambiguous = true;
+                                    break;
+                                }
+                            } else {
+                                hit = Some(v.clone());
+                            }
+                        }
+                        if ambiguous { None } else { hit }
+                    } else {
+                        None
+                    };
+
                 // 按形参顺序组装实参：命名实参按名绑定；位置实参顺序填充；
                 // 缺失且有默认值的取默认值，否则补零值（与 wasm 形参零初始化一致）。
                 let args_chir: Vec<CHIRExpr> = if let Some(params) = &init_params {
@@ -8633,6 +8690,39 @@ impl<'a> LoweringContext<'a> {
                                 && matches!(&arg.ty, crate::ast::Type::Struct(n, _) if n == sname)
                             {
                                 self.copy_struct_value_typed(arg, &p.ty)?
+                            } else {
+                                arg
+                            }
+                        } else {
+                            arg
+                        };
+                        out.push(self.coerce_arg_to(arg, target_wasm));
+                    }
+                    out
+                } else if let Some(params) = &inferred_params {
+                    // 阶段 19a：按反查到的 init 形参表逐参降级，复用 17b 深拷贝 /
+                    // 18a 装箱路径（`coerce_arg_to` → `insert_cast_if_needed` →
+                    // `StructBoxNew $IBox$<T>`）。仅位置实参；命名实参等形态沿用
+                    // 既有「逐个降低」行为（本分支仅在 NO-SIG 回退时启用）。
+                    let mut out: Vec<CHIRExpr> = Vec::with_capacity(args.len());
+                    for (i, a) in args.iter().enumerate() {
+                        let pty = params.get(i).map(|p| p.ty.clone());
+                        let target_wasm = match pty.as_ref() {
+                            Some(crate::ast::Type::Unit)
+                            | Some(crate::ast::Type::Nothing)
+                            | None => ValType::I32,
+                            Some(t) => self.gc_wasm_ty(t),
+                        };
+                        let arg = self.lower_expr_expected(a, pty.as_ref())?;
+                        let arg = self.deep_copy_iface_impl_value(arg, pty.as_ref())?;
+                        let arg = self.coerce_value_to_any(arg, pty.as_ref());
+                        let arg = if let Some(pt @ crate::ast::Type::Struct(sname, _)) =
+                            pty.as_ref()
+                        {
+                            if self.is_value_struct(sname)
+                                && matches!(&arg.ty, crate::ast::Type::Struct(n, _) if n == sname)
+                            {
+                                self.copy_struct_value_typed(arg, pt)?
                             } else {
                                 arg
                             }
@@ -15897,7 +15987,23 @@ impl<'a> LoweringContext<'a> {
 
     /// 把实参值转换为元素类型的存储形态（Any 元素装箱为 GC Any 盒）。
     pub(crate) fn gc_al_elem_arg(&mut self, value: CHIRExpr, elem: &crate::ast::Type) -> CHIRExpr {
-        self.coerce_value_to_any(value, Some(elem))
+        let value = self.coerce_value_to_any(value, Some(elem));
+        // 阶段 19a：元素类型为接口时，proto 下的 `ArrayList<接口>` 是 GC array-of-ref
+        // （元素槽 `anyref`，见 `$RefArr`），而值语义 struct/枚举实现者以线性 i32
+        // 承载——直接作为实参传给 `__gc_arraylist_append$..` / `..set$..` 会发射
+        // `expected anyref, found i32`（STAGE18_EVALUATION §1.2-3）。这里复用 16a
+        // 装箱路径（`insert_cast_if_needed` → `StructBoxNew $IBox$<T>`）。
+        // 仅 `proto_iface` 且值仍为线性 i32 时生效：默认路径 / 普通 `--gc` 的接口
+        // 与 ArrayList 元素均为线性表示，字节零改动。
+        if self.gc_types.proto_iface && value.wasm_ty == ValType::I32 {
+            if let crate::ast::Type::Struct(n, a) = elem {
+                if a.is_empty() && self.gc_types.iface_names.contains(n.as_str()) {
+                    let slot = self.gc_wasm_ty(elem);
+                    return self.insert_cast_if_needed(value, slot);
+                }
+            }
+        }
+        value
     }
 
     /// 生成 `new` 空表调用。
