@@ -1063,6 +1063,52 @@ fn simple_operand(e: &Expr) -> bool {
     }
 }
 
+/// w108c：表达式是否引用了名为 `name` 的变量（用于识别换行合并伪影初始化式）。
+/// 仅覆盖可能出现在 `let` 初始化式中的常见形态；其余形态保守返回 false。
+fn expr_mentions_var(e: &Expr, name: &str) -> bool {
+    match e {
+        Expr::Var(n) => n == name,
+        Expr::Inout(inner)
+        | Expr::Try(inner)
+        | Expr::Throw(inner)
+        | Expr::PostfixIncr(inner)
+        | Expr::PostfixDecr(inner)
+        | Expr::PrefixIncr(inner)
+        | Expr::PrefixDecr(inner) => expr_mentions_var(inner, name),
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::IsType { expr, .. }
+        | Expr::TupleIndex { object: expr, .. }
+        | Expr::Field { object: expr, .. } => expr_mentions_var(expr, name),
+        Expr::Binary { left, right, .. }
+        | Expr::Index { array: left, index: right }
+        | Expr::Range { start: left, end: right, .. } => {
+            expr_mentions_var(left, name) || expr_mentions_var(right, name)
+        }
+        Expr::NullCoalesce { option, default } => {
+            expr_mentions_var(option, name) || expr_mentions_var(default, name)
+        }
+        Expr::If { cond, then_branch, else_branch } => {
+            expr_mentions_var(cond, name)
+                || expr_mentions_var(then_branch, name)
+                || else_branch.as_deref().map_or(false, |b| expr_mentions_var(b, name))
+        }
+        Expr::Call { args, named_args, .. }
+        | Expr::ConstructorCall { args, named_args, .. } => {
+            args.iter().any(|a| expr_mentions_var(a, name))
+                || named_args.iter().any(|(_, a)| expr_mentions_var(a, name))
+        }
+        Expr::MethodCall { object, args, named_args, .. } => {
+            expr_mentions_var(object, name)
+                || args.iter().any(|a| expr_mentions_var(a, name))
+                || named_args.iter().any(|(_, a)| expr_mentions_var(a, name))
+        }
+        Expr::Tuple(es) | Expr::Array(es) => es.iter().any(|a| expr_mentions_var(a, name)),
+        Expr::Some(inner) | Expr::Ok(inner) | Expr::Err(inner) => expr_mentions_var(inner, name),
+        _ => false,
+    }
+}
+
 /// “原子操作数”：字面量或裸变量。与 `simple_operand` 不同，不带任何运算符/
 /// 调用/转换外壳。用于判定用户类型的确定非法运算形态：`b ** 2` 中 `b` 是原子，
 /// 而 `(!b) ** 2` 中的 `!b` 可能是重载运算符的结果（静态类型按保守值处理），
@@ -1473,6 +1519,10 @@ struct Checker<'a> {
     /// `operator func [](Range)` 的 `x[n-10..]`。切片语法由 SliceExpr 单独
     /// 处理，不经此处；但仍需覆盖以 Range 作为自定义 `[]` 实参的情形。
     in_index_ctx: bool,
+    /// w108c：推断绑定为 Bool 但初始化式是「换行合并伪影」（下一行前导运算/
+    /// `is` 被并入本行 let 初始化式且引用自身）的变量名集合。这类变量的 Bool
+    /// 类型不代表真实操作数类型，数值转换实参检查须跳过。
+    bool_merge_suspect: HashSet<String>,
 }
 
 /// 泛型定义的类型参数与约束（实例化约束检查用）。
@@ -3030,6 +3080,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         interp_local_func_added: Vec::new(),
         interp_depth: 0,
         in_index_ctx: false,
+        bool_merge_suspect: HashSet::new(),
     };
 
     // 结构体方法被脱糖为 `StructName.method` 顶层函数：为其注入实例字段作用域，
@@ -7123,7 +7174,12 @@ impl<'a> Checker<'a> {
                 // （官方正例 04/a01/test_a01_01：`let l2: Float64` 后 `l2 = 3.2345`），
                 // 但再次赋值非法（负例 a05_12/16/…）。故 mutable 取 deferred，
                 // 同时 uninit_let 记录“尚待唯一一次初值赋值”。
+                let inferred_binding = ann_ty.is_none();
                 let bind_ty = ann_ty.unwrap_or_else(|| default_binding_ty(&value_ty));
+                // w108c：登记「换行合并伪 Bool 绑定」，避免据此拒收数值转换实参。
+                if inferred_binding {
+                    self.mark_bool_merge_suspect(pattern, value, &bind_ty);
+                }
                 let cinit = if deferred { None } else { literal_int(value) };
                 self.check_irrefutable_pattern(pattern);
                 // 记录延迟赋值 `let` 的初值赋值状态（4.2(5)），并处理同名遮蔽。
@@ -7218,7 +7274,12 @@ impl<'a> Checker<'a> {
                         self.check_enum_ctor_binding_conflict(ann, value);
                     }
                 }
+                let inferred_binding = ann_ty.is_none();
                 let bind_ty = ann_ty.unwrap_or_else(|| default_binding_ty(&value_ty));
+                // w108c：登记「换行合并伪 Bool 绑定」，避免据此拒收数值转换实参。
+                if inferred_binding {
+                    self.mark_bool_merge_suspect(pattern, value, &bind_ty);
+                }
                 let cinit = if deferred { None } else { literal_int(value) };
                 self.check_irrefutable_pattern(pattern);
                 if let Pattern::Binding(name) = pattern {
@@ -7791,6 +7852,40 @@ impl<'a> Checker<'a> {
         };
         if let Some(info) = target.get_mut(name) {
             info.explicit_bool = true;
+        }
+    }
+
+    /// w108c：登记「换行合并伪 Bool 绑定」。
+    ///
+    /// 解析器会把下一行前导运算符/`is` 并入上一行 `let` 的初始化式（官方正例
+    /// 04_17_a02_01：`let expr = 1.0` 换行 `-(-expr) is UIntNative`），使被绑定
+    /// 变量错误呈现为 Bool 且初始化式引用自身。只有「顶层为 `is`/比较/逻辑形态
+    /// 且引用自身名字」才判定为伪影，真实 `let b = true` / `let b = f()` 不受影响。
+    fn mark_bool_merge_suspect(&mut self, pattern: &Pattern, value: &Expr, bind_ty: &Ty) {
+        if !matches!(bind_ty, Ty::Bool) {
+            return;
+        }
+        let Pattern::Binding(name) = pattern else {
+            return;
+        };
+        let shape = match value {
+            Expr::IsType { .. } => true,
+            Expr::Binary { op, .. } => matches!(
+                op,
+                BinOp::Eq
+                    | BinOp::NotEq
+                    | BinOp::Lt
+                    | BinOp::Gt
+                    | BinOp::LtEq
+                    | BinOp::GtEq
+                    | BinOp::LogicalAnd
+                    | BinOp::LogicalOr
+                    | BinOp::NotIn
+            ),
+            _ => false,
+        };
+        if shape && expr_mentions_var(value, name) {
+            self.bool_merge_suspect.insert(name.clone());
         }
     }
 
@@ -13960,13 +14055,13 @@ impl<'a> Checker<'a> {
         // 解析器可能把换行后的比较表达式并入调用实参（官方正例中存在该形态），
         // 此时 AST 类型不可靠；仅对“可静态确定”的简单实参套用下面的类别规则。
         let simple = simple_operand(&args[0]);
-        // Bool 实参还要求来源明确（布尔字面量或显式 `: Bool` 标注变量），
-        // 以免把解析器换行合并造成的伪 Bool 绑定误判为真实 Bool 实参。
-        let bool_origin = match &args[0] {
-            Expr::Bool(_) => true,
-            Expr::Var(n) => self.lookup(n).map_or(false, |v| v.explicit_bool),
-            _ => false,
-        };
+        // w108c：Bool 实参的判定改为「形态判定」——换行合并伪影只出现在 `as`
+        // 转换外壳（解析器把下一行 `as` 并入实参），该形态跳过；其余形态
+        // （布尔字面量、裸变量、函数调用、比较/字段/下标等）类型可靠，Bool
+        // 实参须拒收（此前仅认字面量与显式 `: Bool` 标注变量，使
+        // `let b = true; Float16(b)` / `Float16(f())` / `Float16(1 > 0)` 漏过）。
+        // 推断 Bool 变量若由「换行合并伪影」产生（见 bool_merge_suspect），跳过。
+        let merge_unsafe = matches!(&args[0], Expr::Cast { .. });
         match &target {
             Ty::Int8
             | Ty::Int16
@@ -13986,7 +14081,11 @@ impl<'a> Checker<'a> {
                         "不支持从 Rune 到 {} 的类型转换（仅支持 Rune → UInt32）",
                         target.name()
                     ));
-                } else if simple && *at == Ty::Bool && bool_origin {
+                } else if *at == Ty::Bool
+                    && at.is_definite()
+                    && !merge_unsafe
+                    && !matches!(&args[0], Expr::Var(n) if self.bool_merge_suspect.contains(n))
+                {
                     self.err(format!(
                         "不支持 Bool 与数值类型之间的类型转换（{} → {}）",
                         at.name(),

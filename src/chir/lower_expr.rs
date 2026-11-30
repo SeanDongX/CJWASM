@@ -354,6 +354,9 @@ pub struct LoweringContext<'a> {
 
     /// w58a：当前降低的函数名（判定 `main`，用于未捕获异常的 trap 语义）。
     pub current_func_name: Option<String>,
+    /// w108c：浮点容器键 NaN 编码的站点计数器（插入/查找站点标签空间分离）。
+    pub nan_key_site: u64,
+
     /// w58b：本函数内被局部函数以「引用」捕获的可变变量名集合。这些变量在
     /// 本函数中以堆 cell 表示（局部槽存 cell 指针），读写经 Load/Store 间接访问，
     /// 从而使局部函数对 `var` 的修改能回写到外层作用域。
@@ -531,6 +534,7 @@ impl<'a> LoweringContext<'a> {
             match_payload_hint: None,
             try_body_depth: 0,
             current_func_name: None,
+            nan_key_site: 0,
             boxed_vars: std::collections::HashSet::new(),
             local_funcs: HashMap::new(),
             finally_ret: Vec::new(),
@@ -9511,6 +9515,99 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// w108c：浮点容器键的 i64 槽编码（HashMap/HashSet 键槽按 i64 位型存储）。
+    ///
+    /// 此前 `insert_cast_if_needed(key, I64)` 对浮点键走数值截断（0.1f16 → 0），
+    /// 使 HashMap<Float16/Float32,_> 的插入/查找/哈希/相等全链路失真。现改为位型
+    /// 编码（对齐 cjc 1.0.5 实测语义）：
+    /// - Float16 先按 half 精度舍入，Float32 精确提升，统一取 f64 位型
+    ///   （Float32→Float64 提升无精度损失，Float16 half 可表示值亦精确）；
+    /// - ±0.0 归一为 +0.0（cjc：0.0 与 -0.0 为同键，迭代显示 +0.000000）；
+    /// - NaN 编码为「规范 NaN 位型 | 站点标签」，插入（bit50=1）与查找（bit50=0）
+    ///   标签空间分离：NaN 键永不相遇（cjc：NaN != NaN，contains 恒 false），
+    ///   不同插入站点各自成条目（cjc 中两次 NaN 插入 size=2）。
+    fn float_key_encode(&mut self, value: CHIRExpr, key_ty: &Type, lookup: bool) -> CHIRExpr {
+        use crate::ast::{BinOp, Type};
+        let tag: u64 = {
+            self.nan_key_site = self.nan_key_site.wrapping_add(1);
+            let site = self.nan_key_site & ((1u64 << 50) - 1);
+            let space = if lookup { 0u64 } else { 1u64 << 50 };
+            0x7ff8_0000_0000_0000u64 | space | site
+        };
+        // Float16 先按 half 精度舍入；其余类型直接（精确）提升到 f64。
+        let v = match key_ty {
+            Type::Float16 => {
+                let f32v = self.insert_cast_if_needed(value, ValType::F32);
+                let rounded = if let Some(&round_idx) = self.func_indices.get("__f16_round") {
+                    CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: round_idx, args: vec![f32v] },
+                        Type::Float16, ValType::F32,
+                    )
+                } else {
+                    f32v
+                };
+                self.insert_cast_if_needed(rounded, ValType::F64)
+            }
+            _ => self.insert_cast_if_needed(value, ValType::F64),
+        };
+        let v_l = self.alloc_local_typed("__fkey_v".into(), ValType::F64);
+        let v_get = || CHIRExpr::new(CHIRExprKind::Local(v_l), Type::Float64, ValType::F64);
+        let is_zero = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: BinOp::Eq,
+                left: Box::new(v_get()),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Float(0.0), Type::Float64, ValType::F64)),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let is_nan = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: BinOp::NotEq,
+                left: Box::new(v_get()),
+                right: Box::new(v_get()),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let bits = self.f64_bits_to_i64(v_get());
+        let zero = CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64);
+        let nan = CHIRExpr::new(CHIRExprKind::Integer(tag as i64), Type::Int64, ValType::I64);
+        let inner = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(is_nan),
+                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(nan)) },
+                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(bits)) }),
+            },
+            Type::Int64, ValType::I64,
+        );
+        let outer = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(is_zero),
+                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(zero)) },
+                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(inner)) }),
+            },
+            Type::Int64, ValType::I64,
+        );
+        CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: v_l, value: v }],
+                result: Some(Box::new(outer)),
+            }),
+            Type::Int64, ValType::I64,
+        )
+    }
+
+    /// w108c：容器键槽编码统一入口 —— 浮点键按位型（见 `float_key_encode`），
+    /// 其余键类型保持数值截断/扩展。`lookup=true` 用于 get/contains/remove 等
+    /// 查找侧（NaN 标签空间与插入侧分离）。
+    pub(crate) fn encode_container_key(&mut self, key: CHIRExpr, key_ty: &Type, lookup: bool) -> CHIRExpr {
+        match key_ty {
+            Type::Float16 | Type::Float32 | Type::Float64 => {
+                self.float_key_encode(key, key_ty, lookup)
+            }
+            _ => self.insert_cast_if_needed(key, ValType::I64),
+        }
+    }
+
     /// w107a：容器快照（toArray / HashSet.toArray）元素为 Float16/Float32 时，
     /// 槽位（f64 位型）须解码为 f32 再按元素宽度 4 字节写入；Float16 另按 half
     /// 舍入。此前直接 I64→I32 截断，取 f64 位型低 32 位 → 垃圾值（-0.000000）。
@@ -9535,6 +9632,113 @@ impl<'a> LoweringContext<'a> {
             }
         }
         Some(f32_val)
+    }
+
+    /// w108c：HashMap.toArray() 浮点键修正 —— 运行时把键槽（f64 位型 i64）原样
+    /// 写入 16 字节元组的 key@0，而 `(Float16/Float32, V)` 的 key 元素按 4 字节
+    /// f32 读出（直接读低 32 位 → 垃圾）。逐元素把 key 槽解码为 f32（Float16 再
+    /// 按 half 舍入）写回 +0（val@8 不受影响）。
+    fn fix_float_key_tuple_array(&mut self, arr: CHIRExpr, k_ty: &Type) -> CHIRExpr {
+        if !matches!(k_ty, Type::Float16 | Type::Float32) {
+            return arr;
+        }
+        let arr_l = self.alloc_local_typed("__fkta_arr".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__fkta_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__fkta_i".into(), ValType::I64);
+        let tup_l = self.alloc_local_typed("__fkta_tup".into(), ValType::I32);
+        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
+        let tup_get = || CHIRExpr::new(CHIRExprKind::Local(tup_l), Type::Int32, ValType::I32);
+        let i32_of = |e: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(e), from_ty: ValType::I64, to_ty: ValType::I32 },
+            Type::Int32, ValType::I32);
+        let tup_addr = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Add,
+                left: Box::new(arr_get()),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Add,
+                        left: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32)),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Mul,
+                                left: Box::new(i32_of(i_get())),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32)),
+                            },
+                            Type::Int32, ValType::I32,
+                        )),
+                    },
+                    Type::Int32, ValType::I32,
+                )),
+            },
+            Type::Int32, ValType::I32,
+        );
+        let tup_load = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(tup_addr), offset: 0, align: 2 },
+            Type::Int32, ValType::I32,
+        );
+        let slot = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(tup_get()), offset: 0, align: 3 },
+            Type::Int64, ValType::I64,
+        );
+        let key_f32 = self.slot_to_f32_array_elem(slot.clone(), k_ty).unwrap_or_else(|| {
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(slot), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32, ValType::I32,
+            )
+        });
+        let store = CHIRExpr::new(
+            CHIRExprKind::Store { ptr: Box::new(tup_get()), value: Box::new(key_f32), offset: 0, align: 2 },
+            Type::Unit, ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(n_get()) },
+            Type::Bool, ValType::I32,
+        );
+        let incr = crate::chir::CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Add,
+                    left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                },
+                Type::Int64, ValType::I64,
+            ),
+        };
+        let out_ty = arr.ty.clone();
+        let body = CHIRBlock {
+            stmts: vec![
+                crate::chir::CHIRStmt::Let { local_idx: tup_l, value: tup_load },
+                crate::chir::CHIRStmt::Expr(store),
+                incr,
+            ],
+            result: None,
+        };
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: arr_l, value: arr },
+            crate::chir::CHIRStmt::Let {
+                local_idx: n_l,
+                value: CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Load { ptr: Box::new(arr_get()), offset: 0, align: 2 },
+                            Type::Int32, ValType::I32,
+                        )),
+                        from_ty: ValType::I32, to_ty: ValType::I64,
+                    },
+                    Type::Int64, ValType::I64,
+                ),
+            },
+            crate::chir::CHIRStmt::Let { local_idx: i_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64) },
+            crate::chir::CHIRStmt::While { cond, body },
+        ];
+        CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(arr_get())) }),
+            out_ty, ValType::I32,
+        )
     }
 
     /// w107a：HashMap keys()/values() 浮点快照修正。
@@ -10661,6 +10865,7 @@ impl<'a> LoweringContext<'a> {
         object: &Expr,
         key: &Expr,
         key_is_str: bool,
+        key_ty_ast: &Type,
         val_ty: &Type,
     ) -> Result<Option<CHIRExpr>, String> {
         let rem_rt = if key_is_str { "__hashmap_remove_str" } else { "__hashmap_remove" };
@@ -10678,7 +10883,12 @@ impl<'a> LoweringContext<'a> {
         let obj = self.lower_expr(object)?;
         let obj = self.insert_cast_if_needed(obj, ValType::I32);
         let key_e = self.lower_expr(key)?;
-        let key_e = self.insert_cast_if_needed(key_e, key_wasm);
+        let key_e = if key_is_str {
+            self.insert_cast_if_needed(key_e, key_wasm)
+        } else {
+            // w108c：浮点键查找侧按位型编码。
+            self.encode_container_key(key_e, key_ty_ast, true)
+        };
         let obj_l = self.alloc_local_typed("__hmr_obj".into(), ValType::I32);
         let key_l = self.alloc_local_typed("__hmr_key".into(), key_wasm);
         let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
@@ -11683,13 +11893,11 @@ impl<'a> LoweringContext<'a> {
                     Type::Unit | Type::Nothing => ValType::I32,
                     t => t.to_wasm(),
                 };
-                let to_i64 = |c: &mut Self, e: &Expr| -> Result<CHIRExpr, String> {
+                // w108c：HashSet 元素即键槽 —— 浮点元素按位型编码（Float16 先
+                // half 舍入、±0 归一、NaN 标签分空间），与 HashMap 键口径一致。
+                let to_i64 = |c: &mut Self, e: &Expr, lookup: bool| -> Result<CHIRExpr, String> {
                     let v = c.lower_expr(e)?;
-                    Ok(if matches!(elem_wasm, ValType::F32 | ValType::F64) {
-                        c.float_value_to_i64_slot(v)
-                    } else {
-                        c.insert_cast_if_needed(v, ValType::I64)
-                    })
+                    Ok(c.encode_container_key(v, &elem, lookup))
                 };
                 match method {
                     "add" if args.len() == 1 => {
@@ -11714,7 +11922,7 @@ impl<'a> LoweringContext<'a> {
                                 let v = self.lower_expr(&args[0])?;
                                 self.insert_cast_if_needed(v, ValType::I32)
                             } else {
-                                to_i64(self, &args[0])?
+                                to_i64(self, &args[0], false)?
                             };
                             let obj_l = self.alloc_local_typed("__hsa_obj".into(), ValType::I32);
                             let val_l = self.alloc_local_typed("__hsa_val".into(), val_wasm);
@@ -11762,7 +11970,7 @@ impl<'a> LoweringContext<'a> {
                                 let v = self.lower_expr(&args[0])?;
                                 self.insert_cast_if_needed(v, ValType::I32)
                             } else {
-                                to_i64(self, &args[0])?
+                                to_i64(self, &args[0], true)?
                             };
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj, val] },
@@ -11785,7 +11993,7 @@ impl<'a> LoweringContext<'a> {
                                 let v = self.lower_expr(&args[0])?;
                                 self.insert_cast_if_needed(v, ValType::I32)
                             } else {
-                                to_i64(self, &args[0])?
+                                to_i64(self, &args[0], true)?
                             };
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj, val] },
@@ -12835,7 +13043,8 @@ impl<'a> LoweringContext<'a> {
                             let key = if key_is_str {
                                 self.insert_cast_if_needed(key, ValType::I32)
                             } else {
-                                self.insert_cast_if_needed(key, ValType::I64)
+                                // w108c：浮点键按位型编码（数值截断会串键/丢键）。
+                                self.encode_container_key(key, &**k, false)
                             };
                             let val = self.lower_expr(&args[1])?;
                             // w106c：值语义 struct 值按值拷贝后再入表。
@@ -12869,7 +13078,11 @@ impl<'a> LoweringContext<'a> {
                             let obj = self.lower_expr(object)?;
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             let key = self.lower_expr(&args[0])?;
-                            let key = self.insert_cast_if_needed(key, key_wasm);
+                            let key = if key_is_str {
+                                self.insert_cast_if_needed(key, key_wasm)
+                            } else {
+                                self.encode_container_key(key, &**k, true)
+                            };
                             let obj_l = self.alloc_local_typed("__hmg_obj".into(), ValType::I32);
                             let key_l = self.alloc_local_typed("__hmg_key".into(), key_wasm);
                             let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
@@ -12926,7 +13139,11 @@ impl<'a> LoweringContext<'a> {
                             let obj = self.lower_expr(object)?;
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             let key = self.lower_expr(&args[0])?;
-                            let key = self.insert_cast_if_needed(key, key_wasm);
+                            let key = if key_is_str {
+                                self.insert_cast_if_needed(key, key_wasm)
+                            } else {
+                                self.encode_container_key(key, &**k, false)
+                            };
                             let val = self.lower_expr(&args[1])?;
                             // w106c：值语义 struct 值按值拷贝后再入表。
                             let val = self.copy_container_payload_value(val)?;
@@ -13004,7 +13221,8 @@ impl<'a> LoweringContext<'a> {
                             let key = if key_is_str {
                                 self.insert_cast_if_needed(key, ValType::I32)
                             } else {
-                                self.insert_cast_if_needed(key, ValType::I64)
+                                // w108c：浮点键查找侧按位型编码（NaN 标签分离）。
+                                self.encode_container_key(key, &**k, true)
                             };
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj, key] },
@@ -13023,7 +13241,7 @@ impl<'a> LoweringContext<'a> {
                                 return Ok(Some(e));
                             }
                         } else if let Some(e) = self.lower_hashmap_remove_option(
-                            object, &args[0], key_is_str, &**v,
+                            object, &args[0], key_is_str, &**k, &**v,
                         )? {
                             return Ok(Some(e));
                         }
@@ -13036,7 +13254,8 @@ impl<'a> LoweringContext<'a> {
                             let key = if key_is_str {
                                 self.insert_cast_if_needed(key, ValType::I32)
                             } else {
-                                self.insert_cast_if_needed(key, ValType::I64)
+                                // w108c：浮点键查找侧按位型编码（NaN 标签分离）。
+                                self.encode_container_key(key, &**k, true)
                             };
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj, key] },
@@ -13102,8 +13321,8 @@ impl<'a> LoweringContext<'a> {
                             } else {
                                 self.user_key_hash_eq(&k_ty).map(|(_h, e)| e)
                             };
-                            let out_ty = Type::Array(Box::new(Type::Tuple(vec![k_ty, v_ty])));
-                            return Ok(Some(CHIRExpr::new(
+                            let out_ty = Type::Array(Box::new(Type::Tuple(vec![k_ty.clone(), v_ty])));
+                            let raw = CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx: fi, args: vec![
                                     obj,
                                     CHIRExpr::new(CHIRExprKind::Integer(is_str), Type::Int32, ValType::I32),
@@ -13113,7 +13332,10 @@ impl<'a> LoweringContext<'a> {
                                     ),
                                 ] },
                                 out_ty, ValType::I32,
-                            )));
+                            );
+                            // w108c：浮点键的元组 key 元素按 4 字节读出，须把键槽
+                            //（f64 位型）解码回 f32 写回。
+                            return Ok(Some(self.fix_float_key_tuple_array(raw, &k_ty)));
                         }
                     }
                     // w56d: keys()/values() → 原生数组快照（mode 0=key,1=val）。cjc 迭代
@@ -13740,7 +13962,11 @@ impl<'a> LoweringContext<'a> {
                     CHIRExprKind::ArrayGet { array: Box::new(src_get()), index: Box::new(i_get()) },
                     src_elem.clone(), src_wasm,
                 );
-                let slot = if matches!(src_wasm, ValType::F32 | ValType::F64) {
+                let slot = if target == "HashSet" {
+                    // w108c：HashSet 元素即键槽，浮点元素按位型编码（half 舍入/
+                    // ±0 归一/NaN 标签），与 add 方法口径一致。
+                    self.encode_container_key(elem_val, &elem_ty, false)
+                } else if matches!(src_wasm, ValType::F32 | ValType::F64) {
                     self.float_value_to_i64_slot(elem_val)
                 } else {
                     self.insert_cast_if_needed(elem_val, ValType::I64)
@@ -13827,7 +14053,21 @@ impl<'a> LoweringContext<'a> {
                     CHIRExprKind::Call { func_idx: get_idx, args: vec![src_get(), i_get()] },
                     Type::Int64, ValType::I64,
                 );
-                let append = call_stmt(vec![dst_get(), as_add_arg(get)]);
+                let append = {
+                    // w108c：HashSet<float> 复制构造时，源 ArrayList 槽为 f64 位型，
+                    // 须先解码再按键槽编码（half 舍入/±0/NaN）后 add。
+                    let arg = if target == "HashSet"
+                        && matches!(elem_ty.to_wasm(), ValType::F32 | ValType::F64)
+                    {
+                        let decoded = self.i64_slot_to_float_value(
+                            get, elem_ty.to_wasm(), elem_ty.clone(),
+                        );
+                        self.encode_container_key(decoded, &elem_ty, false)
+                    } else {
+                        as_add_arg(get)
+                    };
+                    call_stmt(vec![dst_get(), arg])
+                };
                 let incr = crate::chir::CHIRStmt::Assign {
                     target: crate::chir::CHIRLValue::Local(i_l),
                     value: CHIRExpr::new(
@@ -15369,7 +15609,13 @@ impl<'a> LoweringContext<'a> {
                 k_get()
             }
         };
-        let key_decoded = self.slot_decode(key_i64(), k_ty, key_wasm);
+        // w108c：谓词形参的键须按 K 的实际 wasm 宽度解码 —— 浮点键槽为 f64 位型，
+        // 此前按 key_wasm（i64）原样传递，谓词收到 0.1 的位型整数而非 0.1。
+        let k_elem_wasm = match k_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let key_decoded = self.slot_decode(key_i64(), k_ty, k_elem_wasm);
         let key_arg = self.insert_cast_if_needed(key_decoded, kp_wasm);
         let val_decoded = self.slot_decode(vs_get(), v_ty, v_wasm);
         let val_arg = self.insert_cast_if_needed(val_decoded, vp_wasm);
@@ -19692,7 +19938,12 @@ impl<'a> LoweringContext<'a> {
         let arr = self.insert_cast_if_needed(arr, ValType::I32);
         let key = self.lower_expr(index)?;
         let key_wasm = if key_is_str { ValType::I32 } else { ValType::I64 };
-        let key = self.insert_cast_if_needed(key, key_wasm);
+        let key = if key_is_str {
+            self.insert_cast_if_needed(key, key_wasm)
+        } else {
+            // w108c：浮点键查找侧按位型编码。
+            self.encode_container_key(key, &k_ty, true)
+        };
         let arr_l = self.alloc_local_typed("__hmi_obj".into(), ValType::I32);
         let key_l = self.alloc_local_typed("__hmi_key".into(), key_wasm);
         let key_ty = if key_is_str { Type::String } else { Type::Int64 };
@@ -27290,6 +27541,67 @@ mod tests {
             other => panic!("期望 __hashmap_get_str 调用，实际 {:?}", other),
         }
         assert!(else_block.is_some(), "缺失键应走异常分支");
+    }
+
+    #[test]
+    fn test_w108c_float_key_hashmap_put_encodes_bits() {
+        // w108c：HashMap<Float32,_>.add 的键不得走数值截断（0.5 → 0），须经
+        // 位型编码 Block（f64 位型 i64 槽）。
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.add_local(
+            "m".into(),
+            Type::Map(Box::new(Type::Float32), Box::new(Type::Int64)),
+        );
+        let mut fi = HashMap::new();
+        fi.insert("__alloc".to_string(), 7u32);
+        fi.insert("__hashmap_put".to_string(), 20u32);
+        let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        ctx.alloc_local_typed("m".into(), ValType::I32);
+
+        let expr = Expr::MethodCall {
+            object: Box::new(Expr::Var("m".into())),
+            method: "add".into(),
+            args: vec![Expr::Float32(0.5), Expr::Integer(1)],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let chir = ctx.lower_expr(&expr).unwrap();
+        let CHIRExprKind::Call { func_idx, args } = &chir.kind else {
+            panic!("add 应降为 __hashmap_put 调用，实际 {:?}", chir.kind);
+        };
+        assert_eq!(*func_idx, 20);
+        assert!(
+            matches!(args[1].kind, CHIRExprKind::Block(_)),
+            "浮点键须经位型编码 Block（不得是裸数值 Cast）: {:?}",
+            args[1].kind
+        );
+        assert_eq!(args[1].wasm_ty, ValType::I64, "键槽按 i64 传递");
+    }
+
+    #[test]
+    fn test_w108c_float_key_encode_zero_and_nan() {
+        // w108c：编码口径 —— ±0 归一为 +0（Integer(0)），NaN 走规范 NaN 站点标签，
+        // 其余取 f64 位型。直接检查 lowering 结果结构。
+        let type_ctx = TypeInferenceContext::new();
+        let mut fi = HashMap::new();
+        fi.insert("__alloc".to_string(), 7u32);
+        let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let chir = ctx.float_key_encode(
+            CHIRExpr::new(CHIRExprKind::Float32(0.0), Type::Float32, ValType::F32),
+            &Type::Float32,
+            false,
+        );
+        assert_eq!(chir.wasm_ty, ValType::I64);
+        let dbg = format!("{:?}", chir);
+        // 编码结果含 ±0 归一（Eq 0.0 → Integer(0)）与 NaN 分支（NotEq）。
+        assert!(dbg.contains("NotEq"), "NaN 判定缺失: {}", dbg);
+        assert!(dbg.contains("Integer(0)"), "±0 归一缺失: {}", dbg);
+        assert!(dbg.contains("9222246"), "规范 NaN 标签缺失: {}", dbg);
     }
 
     #[test]

@@ -1880,7 +1880,8 @@ impl<'a> LoweringContext<'a> {
         let key = if key_is_str {
             self.insert_cast_if_needed(key, wasm_encoder::ValType::I32)
         } else {
-            self.insert_cast_if_needed(key, wasm_encoder::ValType::I64)
+            // w108c：浮点键按位型编码（数值截断会串键/丢键）。
+            self.encode_container_key(key, &k_ty, false)
         };
         let val = self.lower_expr(value)?;
         // w106c：值语义 struct 值按值拷贝后再入表。

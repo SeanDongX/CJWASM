@@ -39395,6 +39395,47 @@ mod tests {
         );
     }
 
+    // w108c：Bool 实参的数值转换须拒收（此前只认 Bool 字面量/显式 : Bool 标注变量，
+    // 使类型推断的 `let b = true` / 函数返回 Bool 漏过）。
+    #[test]
+    fn test_w108c_numeric_conversion_from_bool_rejected() {
+        for src in [
+            "main() {\n\
+             \x20   let b = true\n\
+             \x20   let x = Float16(b)\n\
+             \x20   println(x.toString())\n\
+             }\n",
+            "main() {\n\
+             \x20   var b = true\n\
+             \x20   let x = Float32(b)\n\
+             \x20   println(x.toString())\n\
+             }\n",
+            "func f(): Bool {\n\
+             \x20   return true\n\
+             }\n\
+             main() {\n\
+             \x20   let x = Float16(f())\n\
+             \x20   println(x.toString())\n\
+             }\n",
+        ] {
+            let errs = assert_invalid(src);
+            assert!(
+                errs.iter()
+                    .any(|e| e.message.contains("不支持 Bool 与数值类型之间的类型转换")),
+                "期望 Bool → 数值转换被拒，实际: {:?}",
+                errs
+            );
+        }
+        // 数值 → 数值仍合法。
+        assert_valid(
+            "main() {\n\
+             \x20   let x = Float16(1.5f32)\n\
+             \x20   let y = Float16(2)\n\
+             \x20   println((x + y).toString())\n\
+             }\n",
+        );
+    }
+
     // w107b：收紧后的合法形态不得误伤。
     #[test]
     fn test_w107b_sema_positive_forms() {
