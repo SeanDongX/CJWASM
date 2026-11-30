@@ -1247,3 +1247,50 @@ proto 门控，不影响 std/线性基准）。3/3 完成无 trap，线性内存
 - 默认路径 vs `/tmp/cjwasm_before17`：差异集 = sync #28 的 w101a 三例 + 新示例，
   17b 未新增任何默认路径字节差异（proto 门控生效）
 - conformance（默认路径）：正 5132/5132（100%）、负 19917/20069（99.2%）——不变
+
+## 阶段 18（sync #29 + proto 存储点装箱 + 评估）
+
+**sync #29（合并 compat-full@ee84e7b，w102a struct init 合成 `__<S>_init` +
+w102b Derive 校验族/Float16）**：merge 零冲突，GC 侧 proto 门控 / `$GObject` /
+`$IBox$` / itable / 17b 深拷贝全部保留；`validate_derive_order` 与 `__<S>_init`
+合成及调用点（`src/chir/lower.rs`）合并后 grep 确认存在。
+
+**18a（proto 显式存储点装箱，仅 `proto_iface` emit）**：`src/chir/lower_stmt.rs`
+赋值路径（`deep_copy_iface_impl_value` 之后）对「目标静态类型为接口 + 值为线性
+i32 未装箱 struct/枚举实现者」复用 16a `insert_cast_if_needed` → `StructBoxNew
+$IBox$<T>`。关闭 MIGRATION_MATRIX §6.4 的两个存储点：数组元素写
+`arr[i] = S(..)`（`array.set`）与接口字段写 `obj.f = S(..)`（`struct.set`）。
+示例 `tests/examples/g18_proto_boxing.cj`：默认 / `--gc` / `--gc+proto` 输出一致
+（校验和 127），cjc 实跑同为 127。
+
+**默认路径字节确认（vs `/tmp/cjwasm_before18`，默认模式）**：`tests/examples`
+199 例中 165 例逐字节一致；42 例差异全部为 w102a 新增的 `__<S>_init` 合成函数
+（函数名表无删除、旧/新二进制逐例运行输出一致，属 sync 正确输出变化）；旧/新
+二进制均可编译全部 199 例。`probes/` 9/9 逐字节一致。18a 对默认路径零字节增量
+（`g18_proto_boxing` 的默认产物差异仅来自其 struct 的 `__<P/_Q>_init`）。
+
+bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，
+原始数据 `work/results_stage18.json`；三负载无接口/装箱热点，预期噪声内）：
+
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | - | 9.41 | 14.48 | 4 | -0.11 | -0.13 | 52.8 | 1.59 |
+| std | mixed | 900,000 | Y | - | 24.49 | 27.21 | 4 | 7.69 | 7.67 | 72.9 | 2.60 |
+| std | control | 25,000,000 | Y | - | 174.73 | 6.99 | 4 | 0.03 | 0.01 | 49.6 | 1.51 |
+
+对照阶段 17（14.16 / 25.64 / 6.68 ns/op）：均在本机 CPU 竞争噪声内（18a 改动
+proto 门控，不影响 std/线性基准）。3/3 完成无 trap，线性内存恒 4 页。
+
+### 阶段 18 门禁汇总
+- cargo test --lib（RUST_MIN_STACK=33554432）：1851 passed / 0 failed / 1 ignored
+  （默认 8MB 栈下 `test_recursive_local_func...` 栈溢出为 HEAD/17 亦存在的既有
+  环境行为，历届门禁均以 32MB 栈口径）
+- system_test 默认：189 PASS / **1 FAIL**（gc_set_apis.cj 基线既有 TRAP）/ 13 SKIP
+- CJWASM_GC=1 system_test：190 PASS / 0 FAIL / 13 SKIP
+- CJWASM_GC=1 CJWASM_GC_IFACE_PROTO=1 system_test：190 PASS / 0 FAIL / 13 SKIP
+- 确定性：默认 199/199、--gc 199/199（0 nondeterministic）
+- conformance（默认路径）：正 5132/5132（100%）、负 19917/20069（99.2%）
+- 默认路径 vs `/tmp/cjwasm_before18`：165 逐字节一致 + 42 仅新增 `__<S>_init`
+  （输出逐例一致）+ 探针 9/9 一致；18a 零默认路径差异
+- 18b 评估：`docs/gc-wasmgc/STAGE18_EVALUATION.md`（自动开启暂不推荐；
+  Option<接口> 表示就绪、Result 仍线性）

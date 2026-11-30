@@ -2814,6 +2814,8 @@ impl Parser {
                     ));
                 }
             }
+            // w103b：泛型 struct 的参与字段类型含类型形参，无法在解析期判定
+            // toString 界，故跳过（实例化后的字段界判定暂未实现，见 batch-103 记录）。
             if type_params.is_empty() && derive_names.iter().any(|d| d == "ToString") {
                 for f in &fields {
                     if f.is_static || derive_excluded.contains(&f.name) {
@@ -5605,17 +5607,23 @@ impl Parser {
             let class_method_fns: Vec<crate::ast::Function> =
                 class_def.methods.iter().map(|m| m.func.clone()).collect();
             let empty_excluded = std::collections::HashSet::new();
-            let synth = crate::parser::r#macro::expand_derives_for_struct(
-                &class_def.name,
-                &class_def.type_params,
-                &class_fields,
-                &empty_excluded,
-                &[],
-                None,
-                &class_method_fns,
-                &[],
-                &derive_names,
-            );
+            // w103b：泛型 struct 的派生展开经 monomorph 特化；class 侧本轮不放开
+            // （泛型类派生留待后续期，保持既有行为）。
+            let synth = if class_def.type_params.is_empty() {
+                crate::parser::r#macro::expand_derives_for_struct(
+                    &class_def.name,
+                    &class_def.type_params,
+                    &class_fields,
+                    &empty_excluded,
+                    &[],
+                    None,
+                    &class_method_fns,
+                    &[],
+                    &derive_names,
+                )
+            } else {
+                Vec::new()
+            };
             // 合成方法按「原生类方法」形态并入 ClassDef.methods（而非 program.functions）：
             // class 实例方法以 ClassDef.methods 为准进行 lower/派发，顶级函数形态的
             // `Class.method` 在类字段读取（尤其 Int64 字段基址/宽度）上与原生方法口径不同。
