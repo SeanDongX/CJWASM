@@ -3427,6 +3427,22 @@ impl Parser {
         {
             self.tostring_impl_types.insert(name.clone());
         }
+        // w111a（n10）：@Derive[ToString] 使该枚举实现 ToString 接口（与 struct 的
+        // w106a 处理一致），供字符串插值 1.3.6(4) 判定。
+        if derive_names.iter().any(|d| d == "ToString") {
+            if let Some(c) = constraints.iter_mut().find(|c| c.param == name) {
+                if !c.bounds.iter().any(|b| b == "ToString") {
+                    c.bounds.push("ToString".to_string());
+                    c.bound_args.push(Vec::new());
+                }
+            } else {
+                constraints.push(crate::ast::TypeConstraint {
+                    param: name.clone(),
+                    bounds: vec!["ToString".to_string()],
+                    bound_args: vec![Vec::new()],
+                });
+            }
+        }
         Ok(EnumDef {
             visibility,
             name,

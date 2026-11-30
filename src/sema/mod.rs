@@ -12,6 +12,8 @@ use crate::ast::{BinOp, Expr, Program, Stmt, Type, TypeConstraint, UnaryOp};
 mod w82c_tests;
 #[cfg(test)]
 mod w94b_tests;
+#[cfg(test)]
+mod w111a_tests;
 use std::collections::HashMap;
 
 /// 语义分析上下文：保存预分析推断出的类型信息
@@ -10417,10 +10419,57 @@ fn check_generic_type_use_arg_counts(program: &Program, errors: &mut Vec<Semanti
     ] {
         arity.insert(name.to_string(), n);
     }
+    // w111a（n07）：本程序声明的泛型类型（class/struct/enum/interface）同样参与
+    // 使用点的类型实参个数校验（`w is SWrap<Int64, String>`，SWrap 只有 1 个
+    // 类型形参 → cjc：type argument's number does not match type parameter's number）。
+    for c in &program.classes {
+        if !c.type_params.is_empty() {
+            arity.insert(c.name.clone(), c.type_params.len());
+        }
+    }
+    for s in &program.structs {
+        if !s.type_params.is_empty() {
+            arity.insert(s.name.clone(), s.type_params.len());
+        }
+    }
+    for e in &program.enums {
+        if !e.type_params.is_empty() {
+            arity.insert(e.name.clone(), e.type_params.len());
+        }
+    }
+    for i in &program.interfaces {
+        if !i.type_params.is_empty() {
+            arity.insert(i.name.clone(), i.type_params.len());
+        }
+    }
     let mut reported: HashSet<String> = HashSet::new();
+    // 类方法的隐式 `this` 形参类型在解析器中被记为「类名 + 方法自身类型形参」
+    // （如 `class Pair<A,B> { func transform<C>() }` → `Pair<C>`）。这是合成
+    // 的接收者类型、不是用户书写的类型使用点，不参与类型实参个数校验。
+    let mut synthetic_receivers: Vec<Type> = Vec::new();
+    for cls in &program.classes {
+        for m in &cls.methods {
+            if m.func.type_params.is_empty() {
+                continue;
+            }
+            if m.func.type_params.len() != cls.type_params.len() {
+                synthetic_receivers.push(Type::Struct(
+                    cls.name.clone(),
+                    m.func
+                        .type_params
+                        .iter()
+                        .map(|t| Type::TypeParam(t.clone()))
+                        .collect(),
+                ));
+            }
+        }
+    }
     for_each_type_in_program(program, &mut |ty| {
         if let Type::Struct(name, args) = ty {
             if args.is_empty() {
+                return;
+            }
+            if synthetic_receivers.iter().any(|s| s == ty) {
                 return;
             }
             if let Some(&want) = arity.get(name.as_str()) {
