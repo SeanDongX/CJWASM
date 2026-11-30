@@ -2080,6 +2080,22 @@ impl<'a> LoweringContext<'a> {
             );
             if gc { self.gc_wrap_str(lin) } else { lin }
         };
+        // w104b / sync #31：--gc 下 Float32/Float16（wasm 层均为 f32）须先提升到
+        // f64 再文本化。否则落入下方 `_` 分支按 i32→i64 有符号扩展
+        // （type mismatch: expected i32, found f32）——`Array<Float32>` /
+        // `Array<Float16>` 的 println 逐元素文本化正走此路径。非 GC 保持既有
+        // 行为不变（默认路径 Float32 文本化走 lower_to_string 的
+        // Float16|Float32 分支），确保默认输出逐字节一致。
+        if gc && inner.wasm_ty == ValType::F32 {
+            let as_f64 = CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(inner), from_ty: ValType::F32, to_ty: ValType::F64 },
+                Type::Float64, ValType::F64,
+            );
+            return match f64_to_str {
+                Some(idx) => mk(idx, vec![as_f64]),
+                None => as_f64,
+            };
+        }
         match inner.wasm_ty {
             ValType::I64 => {
                 // 同步 #14：UInt64/UIntNative 须走无符号十进制（w85a D7 回归；
@@ -4744,6 +4760,16 @@ impl<'a> LoweringContext<'a> {
                     | crate::ast::BinOp::Gt | crate::ast::BinOp::GtEq
                 );
 
+                // w104b：Float16 的二元算术每算子后须舍回 half 精度（cjc 口径：
+                // 1.5f16 + 2.25f16 等以 binary16 计算并舍入）。wasm 无 f16 指令，
+                // 结果以 f32 计算后经 __f16_round 就近舍入（半程到偶）。
+                let f16_arith = !is_comparison
+                    && matches!(op, crate::ast::BinOp::Add | crate::ast::BinOp::Sub
+                        | crate::ast::BinOp::Mul | crate::ast::BinOp::Div)
+                    && (matches!(ty, crate::ast::Type::Float16)
+                        || matches!(left_chir.ty, crate::ast::Type::Float16)
+                        || matches!(right_chir.ty, crate::ast::Type::Float16));
+
                 // For arithmetic ops, if actual operand types are wider than
                 // what type inference says, promote the result to match
                 let effective_wasm_ty = if !is_comparison {
@@ -4790,11 +4816,28 @@ impl<'a> LoweringContext<'a> {
                     ));
                 }
 
-                CHIRExprKind::Binary {
-                    op: op.clone(),
-                    left: Box::new(left_chir),
-                    right: Box::new(right_chir),
+                let bin_expr = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: op.clone(),
+                        left: Box::new(left_chir),
+                        right: Box::new(right_chir),
+                    },
+                    ty.clone(), wasm_ty,
+                );
+                // w104b：Float16 算术结果按 half 精度舍回。运行时助手缺失时保持
+                // f32 运算（不中断编译，仅精度口径退化）。
+                if f16_arith {
+                    if let Some(&round_idx) = self.func_indices.get("__f16_round") {
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Call {
+                                func_idx: round_idx,
+                                args: vec![bin_expr],
+                            },
+                            ty.clone(), wasm_ty,
+                        ));
+                    }
                 }
+                bin_expr.kind
             }
 
             // 一元运算
@@ -12529,7 +12572,11 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
             }
-            Type::Float64 | Type::Float32 => {
+            // w104b：Float16 与 Float32 共用同一套方法实现（wasm 层同为 f32；
+            // toString/format 先提升到 f64 再走 __f64_to_str，与 cjc 输出口径一致）。
+            // 此前 Float16 不在本分支，`.toString()` 落到通用方法名查找失败返回
+            // Nop，得到空串。
+            Type::Float64 | Type::Float32 | Type::Float16 => {
                 match method {
                     "format" if args.len() == 1 => {
                         if let Some(&func_idx) = self.func_indices.get("__f64_to_str") {
@@ -22834,7 +22881,9 @@ impl<'a> LoweringContext<'a> {
                 }
                 inner
             }
-            Type::Float32 => {
+            // w104b：Float16 值以 f32 表示，打印口径同 Float32（提升到 f64 后
+            // 走 __f64_to_str 的 6 位小数格式）。此前落入 `_` 分支按整数打印。
+            Type::Float16 | Type::Float32 => {
                 let as_f64 = CHIRExpr::new(
                     CHIRExprKind::Cast { expr: Box::new(val.clone()), from_ty: ValType::F32, to_ty: ValType::F64 },
                     Type::Float64, ValType::F64,

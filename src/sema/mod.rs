@@ -35519,6 +35519,19 @@ fn w98c_key_missing_hashable(ty: &Type, program: &Program, depth: usize) -> Opti
         let (h, e) = w98c_self_constraint_ifaces(&sd.constraints, name);
         hashable = h;
         equatable = e;
+        // w104d：@Derive[Hashable, Equatable] 展开会合成 `Name.hashCode` 与
+        // `Name.op_eq`（用户手写同签名方法亦同理），据此视为已实现两接口；
+        // 二者缺一仍判为未实现（与 cjc 要求同时实现一致）。
+        let has_method = |m: &str| {
+            let fq = format!("{}.{}", name, m);
+            program.functions.iter().any(|f| f.name == fq)
+        };
+        if has_method("hashCode") {
+            hashable = true;
+        }
+        if has_method("op_eq") {
+            equatable = true;
+        }
     } else if let Some(ed) = program.enums.iter().find(|e| e.name == name) {
         if !ed.type_params.is_empty() {
             return None;
@@ -39020,6 +39033,42 @@ mod tests {
         }
     }
 
+    // w104d：@Derive[Hashable, Equatable] 合成的 hashCode/op_eq 使派生 struct 可作
+    // HashSet 元素（此前后者误报未实现 Hashable/Equatable）。未派生/未实现的普通
+    // struct 仍被拒绝。
+    #[test]
+    fn test_w104d_derived_hashable_struct_ok_as_hashset_element() {
+        assert_valid(
+            "import std.collection.*\n\
+             import std.deriving.*\n\
+             @Derive[Hashable, Equatable]\n\
+             struct P {\n\
+             \x20   P(let x: Int64, let y: Int64) {}\n\
+             }\n\
+             main() {\n\
+             \x20   let s = HashSet<P>()\n\
+             \x20   s.add(P(1, 2))\n\
+             }\n",
+        );
+    }
+
+    #[test]
+    fn test_w104d_plain_struct_rejected_as_hashset_element() {
+        let errs = assert_invalid(
+            "import std.collection.*\n\
+             struct Q {\n\
+             \x20   Q(let x: Int64) {}\n\
+             }\n\
+             main() {\n\
+             \x20   let s = HashSet<Q>()\n\
+             }\n",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("未实现接口 'Hashable'")),
+            "期望 HashSet 元素未实现 Hashable 诊断，实际: {:?}",
+            errs
+        );
+    }
 
     // w93b(NS1/NS2)：validate_program 层的类继承误接受已收紧。
     #[test]
