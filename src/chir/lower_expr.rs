@@ -26579,14 +26579,19 @@ impl<'a> LoweringContext<'a> {
             // 返回值与槽签名一致时，用「读 field0 基址 → base+slot → call_indirect」
             // 替换 ref.test 链；base==0（未登记对象）仍回落 ref.test 链兜底。
             let explicit = call_args.len().saturating_sub(1);
-            if self.gc_types.proto_iface && self.gc_types.iface_slot_count > 0 && explicit == 0 {
+            if std::env::var("CJWASM_ITABLE_DEBUG").is_ok() {
+                eprintln!(
+                    "[itable] dispatch-check {}.{} explicit={} ret_ty={:?} ret_wasm={:?}",
+                    static_cls, method, explicit, ret_ty, ret_wasm
+                );
+            }
+            if self.gc_types.proto_iface && self.gc_types.iface_slot_count > 0 {
                 if let Some(slot) = self.gc_types.iface_method_slot(static_cls, method, explicit) {
-                    let slot_ret = self
+                    let sig = self
                         .gc_types
-                        .iface_slot_ret
+                        .iface_slot_sig
                         .get(slot as usize)
-                        .copied()
-                        .flatten();
+                        .and_then(|s| s.clone());
                     let recv_ok = match recv_wasm {
                         ValType::Ref(rt) => {
                             rt.nullable
@@ -26596,8 +26601,28 @@ impl<'a> LoweringContext<'a> {
                         }
                         _ => false,
                     };
-                    if let Some(sret) = slot_ret {
-                        if recv_ok && sret == ret_wasm {
+                    // 阶段 14a：thunk 统一签名要求实参表示逐一相同、返回表示一致
+                    // （void 槽对应 Unit 调用），否则回落 ref.test 链。
+                    let args_ok = sig
+                        .as_ref()
+                        .map(|s| {
+                            s.params.len() == explicit
+                                && call_args
+                                    .iter()
+                                    .skip(1)
+                                    .zip(s.params.iter())
+                                    .all(|(a, p)| a.wasm_ty == *p)
+                        })
+                        .unwrap_or(false);
+                    let ret_ok = sig
+                        .as_ref()
+                        .map(|s| match s.ret {
+                            None => is_unit_ret,
+                            Some(r) => !is_unit_ret && r == ret_wasm,
+                        })
+                        .unwrap_or(false);
+                    {
+                        if recv_ok && args_ok && ret_ok {
                             if std::env::var("CJWASM_ITABLE_DEBUG").is_ok() {
                                 eprintln!("[itable] O(1) dispatch {}.{} slot={}", static_cls, method, slot);
                             }
@@ -26640,10 +26665,12 @@ impl<'a> LoweringContext<'a> {
                                 crate::ast::Type::Int32,
                                 ValType::I32,
                             );
+                            let mut it_args = vec![recv_local()];
+                            it_args.extend(call_args.iter().skip(1).cloned());
                             let it_call = CHIRExpr::new(
                                 CHIRExprKind::CallIndirect {
                                     type_idx: 0,
-                                    args: vec![recv_local()],
+                                    args: it_args,
                                     callee: Box::new(callee),
                                 },
                                 ret_ty.clone(),

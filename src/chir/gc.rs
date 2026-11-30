@@ -147,6 +147,50 @@ pub const GC_HASHMAP_RT_OPS: &[&str] =
 pub const GC_HASHSET_RT_OPS: &[&str] =
     &["new", "grow", "add", "contains", "remove", "size", "clear", "key_at"];
 
+/// 阶段 14a：接口方法槽的统一 wasm 签名（接口声明侧，类型已归一化）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfaceSlotSig {
+    /// 显式参数（不含接收者）的 wasm 表示。
+    pub params: Vec<ValType>,
+    /// 返回 wasm 类型；`None` = Unit/Nothing（void）。
+    pub ret: Option<ValType>,
+}
+
+/// 阶段 14a：把接口声明中因解析路径不同残留的 `Struct("<核心类型>", [])`
+/// 折叠回核心 `Type`（如 `Struct("String")` → `Type::String`、
+/// `Struct("Int64")` → `Type::Int64`），使接口签名与实现方法签名在 wasm
+/// 表示上一致（w66b_edges 曾因两者不一致触发 thunk/call_indirect 类型失配）。
+pub fn normalize_iface_ast_ty(t: &crate::ast::Type) -> crate::ast::Type {
+    use crate::ast::Type as T;
+    if let T::Struct(name, args) = t {
+        if args.is_empty() {
+            let core = match name.as_str() {
+                "String" => Some(T::String),
+                "Int8" => Some(T::Int8),
+                "Int16" => Some(T::Int16),
+                "Int32" => Some(T::Int32),
+                "Int64" => Some(T::Int64),
+                "IntNative" => Some(T::IntNative),
+                "UInt8" => Some(T::UInt8),
+                "UInt16" => Some(T::UInt16),
+                "UInt32" => Some(T::UInt32),
+                "UInt64" => Some(T::UInt64),
+                "UIntNative" => Some(T::UIntNative),
+                "Float16" => Some(T::Float16),
+                "Float32" => Some(T::Float32),
+                "Float64" => Some(T::Float64),
+                "Bool" => Some(T::Bool),
+                "Rune" => Some(T::Rune),
+                _ => None,
+            };
+            if let Some(c) = core {
+                return c;
+            }
+        }
+    }
+    t.clone()
+}
+
 /// 叶子类 → GC struct 类型表。
 #[derive(Debug, Clone, Default)]
 pub struct GcTypeMap {
@@ -222,9 +266,11 @@ pub struct GcTypeMap {
     /// `(接口名, 方法名, arity)`。为 `None`/空项表示该槽未被任何接口声明。
     /// 供 codegen 合成 per-(class,slot) thunk 与统一 `call_indirect` 签名。
     pub iface_slot_defs: Vec<(String, String, usize)>,
-    /// 阶段 13a：按槽索引排列的返回值 wasm 类型（`None` = Unit/未登记，
-    /// 不参与 O(1) 派发，回落 ref.test 链）。
-    pub iface_slot_ret: Vec<Option<ValType>>,
+    /// 阶段 14a：按槽索引排列的统一 wasm 签名（接口声明侧，类型已归一化）。
+    /// `None` = 该槽未登记。params 不含接收者；ret `None` = Unit/Nothing。
+    /// 归一化把 `Struct("String")`/`Struct("Int64")` 等解析残留形态折叠为核心
+    /// 类型，使 thunk 签名、`call_indirect` 立即类型与实现方法签名一致。
+    pub iface_slot_sig: Vec<Option<IfaceSlotSig>>,
     /// 全部 GC 子类型数量（struct + array + string + any box），用于类型段 rec group 计数。
     pub gc_type_count: u32,
 }
@@ -1675,10 +1721,10 @@ impl GcTypeMap {
             .max()
             .map(|m| m + 1)
             .unwrap_or(0);
-        // 阶段 13a：按槽索引填充槽定义与返回类型（O(1) 派发 thunk 合成所需）。
+        // 阶段 13a/14a：按槽索引填充槽定义与统一签名（O(1) 派发 thunk 合成所需）。
         let n = map.iface_slot_count as usize;
         let mut defs = vec![(String::new(), String::new(), 0usize); n];
-        let mut rets: Vec<Option<ValType>> = vec![None; n];
+        let mut sigs: Vec<Option<IfaceSlotSig>> = vec![None; n];
         for iface in &program.interfaces {
             for m in &iface.methods {
                 let key = format!("{}.{}${}", iface.name, m.name, m.params.len());
@@ -1688,26 +1734,35 @@ impl GcTypeMap {
                         continue;
                     }
                     defs[si] = (iface.name.clone(), m.name.clone(), m.params.len());
-                    // 阶段 13a：仅标量返回进入 O(1) 派发。引用返回（String/类/接口）
-                    // 的「接口声明类型」与「实现方法返回类型」在 wasm 表示上可能因
-                    // 解析归一化差异而不一致（如 Struct("String") vs Type::String），
-                    // 致 thunk 签名与 call_indirect 立即类型失配；引用返回暂回落
-                    // ref.test 链，待后续阶段统一类型归一化后再放开。
+                    // 阶段 14a：签名按接口声明侧计算并归一化核心类型残留形态
+                    // （Struct("String") 等），与实现方法签名在 wasm 表示上对齐，
+                    // 从而放开引用返回与带参方法的 O(1) 派发。
+                    let params: Vec<ValType> = m
+                        .params
+                        .iter()
+                        .map(|p| map.gc_wasm_ty(&normalize_iface_ast_ty(&p.ty)))
+                        .collect();
                     let ret = match &m.return_type {
                         Some(Type::Unit) | Some(Type::Nothing) | None => None,
-                        Some(t) => match map.gc_wasm_ty(t) {
-                            v @ (ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64) => {
-                                Some(v)
-                            }
-                            _ => None,
-                        },
+                        Some(t) => Some(map.gc_wasm_ty(&normalize_iface_ast_ty(t))),
                     };
-                    rets[si] = ret;
+                    if std::env::var("CJWASM_ITABLE_DEBUG").is_ok() {
+                        eprintln!(
+                            "[itable] slotdef {} {}.{} params={:?} ret_decl={:?} sig={:?}",
+                            si,
+                            iface.name,
+                            m.name,
+                            m.params.iter().map(|p| (&p.ty, map.gc_wasm_ty(&normalize_iface_ast_ty(&p.ty)))).collect::<Vec<_>>(),
+                            m.return_type,
+                            (&params, ret)
+                        );
+                    }
+                    sigs[si] = Some(IfaceSlotSig { params, ret });
                 }
             }
         }
         map.iface_slot_defs = defs;
-        map.iface_slot_ret = rets;
+        map.iface_slot_sig = sigs;
         map
     }
 
@@ -1804,7 +1859,7 @@ impl GcTypeMap {
             iface_method_slots: HashMap::new(),
             iface_slot_count: 0,
             iface_slot_defs: Vec::new(),
-            iface_slot_ret: Vec::new(),
+            iface_slot_sig: Vec::new(),
             gc_type_count: 0,
         };
         if !enabled {

@@ -402,8 +402,10 @@ struct ItableThunk {
     impl_idx: Option<u32>,
     /// ref.cast 目标 heap 类型（实现方法声明类）。
     cast_heap: u32,
-    /// 槽返回 wasm 类型（仅 impl_idx=Some 时有意义）。
-    ret: ValType,
+    /// 阶段 14a：统一 thunk 签名的显式参数 wasm 类型（不含接收者）。
+    params: Vec<ValType>,
+    /// 阶段 14a：槽返回 wasm 类型；None = void。
+    ret: Option<ValType>,
 }
 
 /// CHIR 代码生成器
@@ -1856,8 +1858,10 @@ impl CHIRCodeGen {
                     if slot_ty.contains_key(&slot) {
                         continue;
                     }
-                    let params = vec![gobject.clone()];
-                    let results = vec![th.ret];
+                    // 阶段 14a：thunk 签名 = (ref null $GObject, 显式参数...) -> 槽返回。
+                    let mut params = vec![gobject.clone()];
+                    params.extend(th.params.iter().copied());
+                    let results: Vec<ValType> = th.ret.map(|v| vec![v]).unwrap_or_default();
                     let key = (params.clone(), results.clone());
                     let existing = self.func_type_by_sig.borrow().get(&key).copied();
                     let idx = if let Some(ix) = existing {
@@ -2048,6 +2052,10 @@ impl CHIRCodeGen {
                     f.instruction(&Instruction::RefCastNonNull(
                         wasm_encoder::HeapType::Concrete(th.cast_heap),
                     ));
+                    // 阶段 14a：按统一签名转发显式参数（local 1..=n）。
+                    for i in 0..th.params.len() {
+                        f.instruction(&Instruction::LocalGet(i as u32 + 1));
+                    }
                     f.instruction(&Instruction::Call(fi));
                 }
                 None => {
@@ -14053,8 +14061,18 @@ impl CHIRCodeGen {
     }
 
     /// 阶段 13a（itable O(1) 派发）：在 CHIR 函数表上解析某类（含继承链）对某方法的
-    /// 实现函数索引与 `ref.cast` 目标 heap。仅接受实例方法（params.len()==1，即接收者）。
-    fn itable_resolve_impl(&self, program: &crate::chir::CHIRProgram, class: &str, method: &str) -> Option<(u32, u32)> {
+    /// 实现函数索引、`ref.cast` 目标 heap 与实现方法签名。
+    /// 阶段 14a：按 arity 接受带参方法；仅当实现方法签名与槽统一签名一致时返回
+    /// （保证 thunk 可无转换地转发参数/返回值），否则回落 ref.test 链。
+    #[allow(clippy::type_complexity)]
+    fn itable_resolve_impl(
+        &self,
+        program: &crate::chir::CHIRProgram,
+        class: &str,
+        method: &str,
+        arity: usize,
+        sig: &crate::chir::gc::IfaceSlotSig,
+    ) -> Option<(u32, u32, Vec<ValType>, Option<ValType>)> {
         let mut cur = Some(class.to_string());
         let mut seen: Vec<String> = Vec::new();
         while let Some(c) = cur {
@@ -14063,17 +14081,34 @@ impl CHIRCodeGen {
             }
             seen.push(c.clone());
             let fname = format!("{}.{}", c, method);
-            if let Some(pos) = program
-                .functions
-                .iter()
-                .position(|f| f.name == fname && f.params.len() == 1)
-            {
-                let fi = IMPORT_COUNT + pos as u32;
+            // 同名重载：按 arity + 实现签名过滤（签名必须与槽统一签名一致）。
+            let mut found: Option<(u32, Vec<ValType>, Option<ValType>)> = None;
+            for (pos, f) in program.functions.iter().enumerate() {
+                if f.name != fname || f.params.len() != arity + 1 {
+                    continue;
+                }
+                let params: Vec<ValType> = f.params[1..].iter().map(|p| p.wasm_ty).collect();
+                let ret = if matches!(f.return_ty, crate::ast::Type::Unit | crate::ast::Type::Nothing) {
+                    None
+                } else {
+                    Some(f.return_wasm_ty)
+                };
+                if params != sig.params || ret != sig.ret {
+                    continue;
+                }
+                if found.is_some() {
+                    // 同签名重载无法区分，保守放弃。
+                    found = None;
+                    break;
+                }
+                found = Some((IMPORT_COUNT + pos as u32, params, ret));
+            }
+            if let Some((fi, params, ret)) = found {
                 let heap = self
                     .gc_types
                     .type_of(&crate::ast::Type::Struct(c.clone(), vec![]))
                     .unwrap_or(self.gc_types.object_type_index.unwrap_or(crate::chir::GC_TYPE_BASE));
-                return Some((fi, heap));
+                return Some((fi, heap, params, ret));
             }
             cur = self.gc_types.layout(&c).and_then(|l| l.super_type.clone());
         }
@@ -14123,15 +14158,22 @@ impl CHIRCodeGen {
                     .get(si)
                     .cloned()
                     .unwrap_or_default();
-                let ret = self.gc_types.iface_slot_ret.get(si).copied().flatten();
+                let sig = self
+                    .gc_types
+                    .iface_slot_sig
+                    .get(si)
+                    .and_then(|s| s.clone());
                 let mut chosen: Option<ItableThunk> = None;
-                if !method.is_empty() && arity == 0 {
-                    if let Some(ret) = ret {
-                        if let Some((fi, heap)) = self.itable_resolve_impl(program, cname, &method) {
+                if !method.is_empty() {
+                    if let Some(sig) = sig {
+                        if let Some((fi, heap, params, ret)) =
+                            self.itable_resolve_impl(program, cname, &method, arity, &sig)
+                        {
                             chosen = Some(ItableThunk {
                                 slot,
                                 impl_idx: Some(fi),
                                 cast_heap: heap,
+                                params,
                                 ret,
                             });
                         }
@@ -14142,7 +14184,8 @@ impl CHIRCodeGen {
                     slot,
                     impl_idx: None,
                     cast_heap: 0,
-                    ret: ValType::I32,
+                    params: Vec::new(),
+                    ret: None,
                 }));
             }
         }
