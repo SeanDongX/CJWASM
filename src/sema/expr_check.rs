@@ -708,6 +708,116 @@ fn collect_fully_covered_variants(
     }
 }
 
+/// w99b（NS18）：收集内建 Option 模式集合中出现的 Some 载荷模式与 None 覆盖。
+/// `Some` 的载荷按 `Option<Option<T>>` 嵌套时可继续递归（见
+/// [`option_patterns_cover`]）。`|` 子模式逐一递归，守卫臂由调用方剔除。
+fn collect_option_parts<'a>(
+    p: &'a Pattern,
+    none: &mut bool,
+    somes: &mut Vec<Option<&'a Pattern>>,
+) {
+    match p {
+        Pattern::Variant {
+            variant_name,
+            payload,
+            ..
+        } if variant_name == "Some" => somes.push(payload.as_deref()),
+        Pattern::Variant { variant_name, .. } if variant_name == "None" => *none = true,
+        Pattern::Or(ps) => {
+            for q in ps {
+                collect_option_parts(q, none, somes);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// w99b（NS18）：判断一组（无守卫）模式是否穷尽内建 Option 选择子。
+/// 顶层须同时覆盖 Some 与 None。`Some` 的载荷在载荷类型为 Option（或类型未知
+/// 但模式仍呈 Some(...)/None 嵌套形态）时递归判定——例如
+/// `Some(Some(x))` + `Some(None)` 完整覆盖 `Option<Option<T>>` 的 Some 变体。
+fn option_patterns_cover(
+    pats: &[&Pattern],
+    sel: &Ty,
+    variants: &HashSet<String>,
+) -> bool {
+    let mut none = false;
+    let mut somes: Vec<Option<&Pattern>> = Vec::new();
+    for p in pats {
+        collect_option_parts(p, &mut none, &mut somes);
+    }
+    if !none || somes.is_empty() {
+        return false;
+    }
+    // 任一 Some 载荷不可反驳（含无载荷）即完整覆盖 Some。
+    if somes
+        .iter()
+        .any(|pl| pl.map_or(true, |x| pattern_payload_irrefutable(x, variants)))
+    {
+        return true;
+    }
+    // 载荷类型为 Option / 未知时，对 Some 载荷模式集合递归判定覆盖。
+    let payload_ty = match sel {
+        Ty::Option(u) => Some(u.as_ref()),
+        _ => None,
+    };
+    let recurse_ok = matches!(payload_ty, Some(Ty::Option(_)) | Some(Ty::Unknown));
+    if recurse_ok {
+        let sub: Vec<&Pattern> = somes.iter().filter_map(|pl| *pl).collect();
+        if sub.iter().any(|p| pattern_is_enum_catch_all(p, variants)) {
+            return true;
+        }
+        if let Some(inner_sel) = payload_ty {
+            return option_patterns_cover(&sub, inner_sel, variants);
+        }
+    }
+    false
+}
+
+/// w99b（NS18）：内建 Option 选择子的穷尽覆盖统计（用于错误消息的缺失项提示，
+/// 仅看顶层 Some/None）。`Some` 仅当载荷模式不可反驳时才算顶层完整覆盖。
+fn option_pattern_coverage(p: &Pattern, variants: &HashSet<String>, some: &mut bool, none: &mut bool) {
+    match p {
+        Pattern::Variant {
+            variant_name,
+            payload,
+            ..
+        } if variant_name == "Some" => {
+            let irrefutable = match payload {
+                None => true,
+                Some(pl) => pattern_payload_irrefutable(pl, variants),
+            };
+            if irrefutable {
+                *some = true;
+            }
+        }
+        Pattern::Variant { variant_name, .. } if variant_name == "None" => {
+            *none = true;
+        }
+        Pattern::Or(ps) => {
+            for q in ps {
+                option_pattern_coverage(q, variants, some, none);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// w99b（NS16）：表达式是否为「静态结果实际为 Option」的形态，避免 NS16 误伤。
+/// 本实现中 `as T` 的结果按 Option<T> 语义（Cast 臂返回 T）、`x?(...)` / `x?[i]`
+/// 的 `?` 可选链、`obj?.f` 等可选链形态的静态类型在部分路径上未携带 Option 层，
+/// 故按语法形态豁免 `??` 左操作数的非 Option 判定。
+fn expr_is_option_like(e: &Expr) -> bool {
+    match e {
+        Expr::Cast { .. } | Expr::Try(_) => true,
+        Expr::Invoke { callee, .. } => expr_is_option_like(callee),
+        Expr::Index { array, .. } => expr_is_option_like(array),
+        Expr::Field { object, .. } => expr_is_option_like(object),
+        Expr::MethodCall { object, .. } => expr_is_option_like(object),
+        _ => false,
+    }
+}
+
 /// 两类型在“同类型”意义下是否兼容（字面量可适配对应类别）。
 fn compatible(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
@@ -9087,11 +9197,29 @@ impl<'a> Checker<'a> {
             }
         }
         // v65（D20）：主体静态类型为内建 Option 时，`Some`/`None` 必须按 Option
-        // 解析。局部同名枚举（如 `enum Opt { None | Some(Int64) }`）会令下方
-        // “变体名 → 枚举”反查（variant_enum）误指向 Opt，从而对合法程序误报
-        // 未穷尽。Option 穷尽性此前未在此处判定（variant_enum 无内建 Option
-        // 条目），故此处直接跳过，恢复既有语义并消除误判。
+        // 解析，不能走下方的“变体名 → 枚举”反查（局部同名枚举会误指向）。
+        // w99b（NS18）：在此直接按内建 Option 的 `Some`/`None` 两个变体判定穷尽
+        // （cjc：`non-exhaustive patterns`，note: None is not covered）。
         if matches!(sel_ty, Ty::Option(_)) {
+            let unguarded: Vec<&Pattern> = arms
+                .iter()
+                .filter(|a| a.guard.is_none())
+                .map(|a| &a.pattern)
+                .collect();
+            if !option_patterns_cover(&unguarded, sel_ty, &self.enum_variants) {
+                // 缺失项提示：顶层无 None 臂 → None；否则视为 Some 覆盖不完整。
+                let has_none = unguarded.iter().any(|p| {
+                    matches!(
+                        p,
+                        Pattern::Variant { variant_name, .. } if variant_name == "None"
+                    )
+                });
+                let missing = if has_none { "Some" } else { "None" };
+                self.err(format!(
+                    "non-exhaustive patterns: match 表达式未穷尽枚举 'Option'：缺少 {}（4.4(14)/4.4.1.6(7)）",
+                    missing
+                ));
+            }
             return;
         }
         // w89a(D9)：选择子为元组（`match ((x, y))`）且全部臂均为同元组模式时，
@@ -11871,6 +11999,29 @@ impl<'a> Checker<'a> {
                 // w97c(NS11)：内建容器接收者的成员名按 cjc 1.0.5 真实 API 面核验
                 // （`HashSet.isSubsetOf` 等不存在的成员拒绝，真名 `subsetOf`）。
                 self.check_container_member_exists(object, method);
+                // w99b（NS17）：HashSet 的 add/contains/remove 实参类型须与元素类型
+                // 一致（cjc 1.0.5：`mismatched types: expected 'Int64', found
+                // 'String'`）。仅在接收者为本地登记的容器变量、元素与实参类型均
+                // 可确定、且非字面量适配（IntLit/FloatLit）时报错；用户类型之间
+                // 保持宽松（继承/接口关系）。此前 `s.remove("x")`（s 为
+                // HashSet<Int64>）被放行。
+                if matches!(method.as_str(), "add" | "contains" | "remove")
+                    && args.len() == 1
+                    && named_args.is_empty()
+                {
+                    if let (Some("HashSet"), Some(elem)) =
+                        (self.receiver_container_kind(object), self.receiver_elem_ty(object))
+                    {
+                        let at = self.check_expr_ty_peek(&args[0]);
+                        if elem.is_definite() && at.is_definite() && !compatible(&elem, &at) {
+                            self.err(format!(
+                                "mismatched types: expected '{}', found '{}'",
+                                elem.name(),
+                                at.name()
+                            ));
+                        }
+                    }
+                }
                 // w93b(NS3)：`removeIf` 谓词须返回 Bool（cjc：expected '(T) -> Bool'）。
                 // 仅当接收者为已登记元素类型的容器变量、且 λ 恰为单参时判定；以元素
                 // 类型绑定该形参后按 λ 体尾表达式推断返回类型，确定非 Bool 才报错。
@@ -12785,6 +12936,30 @@ impl<'a> Checker<'a> {
                 }
                 self.check_type_instantiation(name, type_args.as_deref());
                 self.check_ctor_call(name, &pos_tys, &named_tys);
+                // w99b（NS19）：`HashSet<T>(collection)` 的元素类型须与 T 一致
+                // （cjc 1.0.5：`mismatched types: expected 'Int64', found
+                // 'String'`）。此前 `HashSet<Int64>(["a", "b"])` 被放行。仅当
+                // 实参静态类型为原生数组字面量/数组值、元素类型确定时判定；字面量
+                // 适配（IntLit/FloatLit）与用户类型按不变性规则判定。
+                if name == "HashSet" && args.len() == 1 && named_args.is_empty() {
+                    if let Some(tas) = type_args.as_deref() {
+                        if tas.len() == 1 {
+                            let et = self.ty_of_ann(&tas[0]);
+                            if let Ty::Array(elem) = &pos_tys[0] {
+                                if et.is_definite()
+                                    && elem.is_definite()
+                                    && !array_elem_invariant_compatible(&et, elem)
+                                {
+                                    self.err(format!(
+                                        "mismatched types: expected '{}', found '{}'",
+                                        et.name(),
+                                        elem.name()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 // 2.1.11.2(7)/(8)：首字母大写的构造调用形态同样做枚举构造器消歧
                 // （`F2(r'z', 8_i8)` 等）。
                 self.check_enum_ctor_disambiguation(
@@ -13337,22 +13512,45 @@ impl<'a> Checker<'a> {
                             .to_string(),
                     );
                 }
+                // w99b（NS16）：`??` 左操作数必须是 Option 类型（cjc 1.0.5：
+                // "type of left operand does not support coalescing operation.
+                // coalescing is only valid for 'Option'"）。此前仅拒绝 Unit，
+                // 对 Int64/String 等确定非 Option 类型放行。`as T` 的静态结果为
+                // Option<T>（本实现 Cast 臂返回 T），故排除 Cast 形态；Unknown
+                // （泛型/调用结果）按保守原则放行。
+                if ot.is_definite()
+                    && ot != Ty::Unit
+                    && !matches!(ot, Ty::Option(_))
+                    // 字面量类型只可能来自 `a ?? b` 链中右侧默认值的类型回传
+                    // （如 `let x = nopt ?? (nn ?? -9)` 后 `x ?? 0`），语义上 x 仍
+                    // 为 Option 载荷，不在此拒绝。
+                    && !matches!(ot, Ty::IntLit | Ty::FloatLit)
+                    && !expr_is_option_like(option)
+                {
+                    self.err(
+                        "type of left operand does not support coalescing operation. \
+                         coalescing is only valid for 'Option'"
+                            .to_string(),
+                    );
+                }
                 // 4.21(3)：e1 为 Option<T> 时，e2 的类型必须为 T（或 Option<T>，此时再解一层）。
                 if let Ty::Option(inner) = &ot {
-                    let dt_eff = match &dt {
-                        Ty::Option(di) => di.as_ref(),
-                        other => other,
-                    };
-                    // 4.21(3)：e2 的类型须为 T（或可赋给 T）。此前仅对基础类型判定，
-                    // 导致 `Option<C> ?? Int8/String/Array<...>`（C 为用户类型）被放行。
-                    // 用户类型之间保持宽松（可能为继承/接口关系），仅拒绝与内建
-                    // 具体类型/聚合类型确定不兼容的组合。
-                    if inner.is_definite() && dt_eff.is_definite() && !compatible(inner, dt_eff) {
-                        self.err(format!(
-                            "空值合并运算符 '??' 的右侧类型不匹配: 左侧为 Option<{}>，右侧为 {}",
-                            inner.name(),
-                            dt.name()
-                        ));
+                    // w99a：RHS 本身为 Option 时 cjc 接受（结果保持 RHS 的 Option，
+                    // 如 Option<Int64> ?? Option<String> → Option<String>），不要求
+                    // 载荷相容；仅当 RHS 为非 Option 载荷类型时按 4.21(3) 判定。
+                    if !matches!(dt, Ty::Option(_)) {
+                        let dt_eff = &dt;
+                        // 4.21(3)：e2 的类型须为 T（或可赋给 T）。此前仅对基础类型判定，
+                        // 导致 `Option<C> ?? Int8/String/Array<...>`（C 为用户类型）被放行。
+                        // 用户类型之间保持宽松（可能为继承/接口关系），仅拒绝与内建
+                        // 具体类型/聚合类型确定不兼容的组合。
+                        if inner.is_definite() && dt_eff.is_definite() && !compatible(inner, dt_eff) {
+                            self.err(format!(
+                                "空值合并运算符 '??' 的右侧类型不匹配: 左侧为 Option<{}>，右侧为 {}",
+                                inner.name(),
+                                dt.name()
+                            ));
+                        }
                     }
                 }
                 if matches!(ot, Ty::Option(_)) {
@@ -18907,5 +19105,46 @@ mod tests {
         );
         assert_ok("main() { try { throw Exception(\"boom\") } catch (e: Exception) { println(e) } }");
         assert_ok("class E <: Exception {\n init() { super(\"e\") }\n}\nmain() { try { throw E() } catch (e: E) { println(e) } }");
+    }
+
+    // w99b（NS16-NS19）：`??` 左操作数须为 Option；HashSet 方法/构造的实参元素
+    // 类型须与元素类型一致；Option 选择子的 match 必须穷尽 Some/None。
+    #[test]
+    fn test_w99b_ns16_19_sema_stricter() {
+        // NS16：非 Option 左操作数拒绝（cjc: coalescing is only valid for 'Option'）。
+        assert_err(
+            "main() { let x: Int64 = 1\n println(x ?? 2) }",
+            "coalescing",
+        );
+        assert_ok("main() { let x: Option<Int64> = Some(1)\n println(x ?? 2) }");
+        // `as T` 的静态结果为 Option<T>，仍合法。
+        assert_ok("main() { let x: Any = 1\n println((x as Int64) ?? 0) }");
+        // NS17：HashSet.remove 实参类型须与元素类型一致。
+        assert_err(
+            "import std.collection.*\nmain() { let s = HashSet<Int64>()\n s.add(1)\n s.remove(\"x\") }",
+            "mismatched types",
+        );
+        assert_ok(
+            "import std.collection.*\nmain() { let s = HashSet<Int64>()\n s.add(1)\n s.remove(1) }",
+        );
+        // NS18：Option 选择子的 match 必须同时覆盖 Some/None。
+        assert_err(
+            "main() { let o: Option<Int64> = Some(1)\n let r = match (o) {\n case Some(v) => v\n }\n println(r) }",
+            "未穷尽",
+        );
+        assert_ok(
+            "main() { let o: Option<Int64> = Some(1)\n let r = match (o) {\n case Some(v) => v\n case None => 0\n }\n println(r) }",
+        );
+        assert_ok(
+            "main() { let o: Option<Int64> = Some(1)\n let r = match (o) {\n case Some(v) => v\n case _ => 0\n }\n println(r) }",
+        );
+        // NS19：HashSet<Int64> 由 Array<String> 构造须拒绝。
+        assert_err(
+            "import std.collection.*\nmain() { let s = HashSet<Int64>([\"a\", \"b\"])\n println(s.size) }",
+            "mismatched types",
+        );
+        assert_ok(
+            "import std.collection.*\nmain() { let s = HashSet<Int64>([1, 2])\n println(s.size) }",
+        );
     }
 }

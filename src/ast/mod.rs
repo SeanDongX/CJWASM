@@ -740,8 +740,14 @@ pub struct ExtendDef {
     /// 被扩展类型的泛型实参（如 `extend Foo<T>` 的 `<T>`；无实参时为空）。
     /// 8.1(2)/8.3(1)(3)：扩展泛型类型必须提供与声明一致的泛型参数。
     pub type_args: Vec<Type>,
-    /// 实现的接口（可选）
+    /// 实现的接口（可选）。
+    /// 仅保留首个接口以兼容既有代码生成；多接口 `extend T <: A & B & C`
+    /// 的全部接口名见 `interfaces`。
     pub interface: Option<String>,
+    /// w99c（8.6.2）：扩展实现的**全部**接口名（按声明顺序，含 `interface`）。
+    /// 跨包接口扩展的导出面/成员可见性与接口链最低可见性相关，解析器此前
+    /// 丢弃 `& Bound` 后续接口，导致该判定缺失。
+    pub interfaces: Vec<String>,
     /// 实现接口的泛型实参（如 `extend Foo<T> <: I<T>` 的 `[T]`；无实参为空）。
     /// 8.1.2(12)：用于判定对泛型接口的重复实现。
     pub interface_args: Vec<Type>,
