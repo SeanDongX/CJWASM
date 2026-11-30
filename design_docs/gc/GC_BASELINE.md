@@ -1655,3 +1655,83 @@ sha256 `b36e4a85…`）。3/3 完成、无 trap、线性内存恒 4 页、BENCH 
   （仅 `w110a_float_interp` = w110a 修复正确输出变化）/ 0 旧二进制可编译失败
 - conformance（默认路径）：正 **5132/5132**（100%）、负 **19917/20069**（99.2%）
 - 阶段 24a/24b：`docs/gc-wasmgc/STAGE24_EVALUATION.md`
+
+---
+
+## 阶段 25（sync #36 ← compat-full@b3e73e1 · w112a GC 适配 + 收官门禁复验）
+
+> 2026-12-01 · 分支 `gc-wasmgc` · 二进制 sha256 `d1aae6d31255508e…`
+> （阶段 24 收尾 `/tmp/cjwasm_before25`，sha256 `b36e4a85…`）
+> 口径同前：默认路径 = 无 `CJWASM_GC`；`--gc` = `CJWASM_GC=1`；
+> `--gc+proto` = 再加 `CJWASM_GC_IFACE_PROTO=1`。合法性以 wasmtime 51 编译/实跑为准。
+
+### 25a：w112a（泛型 class is/as 实例名归一）GC 侧适配
+
+compat w112a 把 `is`/`as` 的泛型 class 目标从模板名归一到单态化实例名
+（`dispatch_class_name`）。GC 侧三处判型路径对应适配（均 GC 门控，默认路径字节不变）：
+
+| # | 位置 | 修复 |
+|---|---|---|
+| 1 | `gc_any_test_for_type` | 取 `cls` 后先 `dispatch_class_name(ty, &cls)` 归一，再求 `accepted_ids` / 枚举 / 接口判定。此前 `x: Any is C<Int64>` 以模板名 `C` 求祖先链 → accepted_ids 为空 → 恒 false |
+| 2 | `lower_any_box_is_gc` | `GcClass`/`GcInterface` 增加 null 守卫：wasm `ref.test (ref null $T)` 对 **null 返真**，而 Any 盒仅 Ref 载荷族写 `v_ref`，非 Ref 族该槽恒 null → `x: Any = 42; x is D` 误为 true。改为 `!ref.is_null(payload) && ref.test` |
+| 3 | `lower_any_as_cast_gc` | 同一 null 守卫：避免 `x as D`（x 非对象）对 null 走非空 `ref.cast` 触发 trap（应得 None） |
+
+- `b110a_s03_gen_class_is`：默认 / `--gc` / `--gc+proto` 均 = cjc
+  `true false false true false`（修复前 `--gc` 为 `false false true true false`）。
+- 新增 `tests/examples/g25_generic_is_gc.cj`（泛型 is/as 多实例化 + 非类载荷 null
+  守卫），三模式输出一致且 = cjc（`true false true false false false true false
+  hit miss`）。
+- 未改：type-id 数值分配、`build_type_layout_info`、itable/proto 表序。
+
+### 25b：收官门禁全量复验
+
+- lib（`RUST_MIN_STACK=33554432`）：**1908 passed / 0 failed / 1 ignored**
+  （阶段 24 1894 + sync #36 的 w111a 9 + w112a 4 + w112b 1 个新单测）。
+- system_test 默认：**227 PASS / 1 FAIL**（`gc_set_apis` 基线既有 TRAP）/ 14 SKIP（共 242）
+- `CJWASM_GC=1`：**228 PASS / 0 FAIL / 14 SKIP**
+- `CJWASM_GC=1 CJWASM_GC_IFACE_PROTO=1`：**228 PASS / 0 FAIL / 14 SKIP**
+- 确定性：默认 **239/239**、`--gc` **239/239**（0 nondeterministic）
+- 默认路径逐字节（vs `/tmp/cjwasm_before25`，239 例）：**236 相同 / 3 差异** /
+  0 旧二进制编译失败。差异全部可归因：`w112a_generic_class_is`、`w112b_float16_layout`
+  （sync #36 修复的正确输出变化）与新增 `g25_generic_is_gc`（旧二进制产物停留在
+  w112a 修复前语义）。
+- 三模式运行输出（vs before25，239 例 × 3 模式）：除上述 3 例（新二进制 = cjc）
+  与天然非确定性的 `std_features`（random 行每次不同）外，其余 **235 例三模式逐行一致**。
+- conformance（默认路径）：正 **5132/5132**（100%）、负 **19917/20069**（99.2%）、
+  overall 99.4%。
+- probes 抽样 400（1090 例按字母序 step=2 取前 400；`--gc` / `--gc+proto` 双取）：
+  - 非法 wasm：新 = 旧 = **`--gc` 3 / `--gc+proto` 4**，集合完全相同、无新增
+    （`b108b_a04_hierarchy_is_as`、`b59_g02_where_multi`、`b80_u05_rune`；proto 另加
+    `b80_r05_fsm`，即阶段 24 记录的三例 proto 独有之抽样命中）。
+  - 编译失败：新 63 / 旧 54（每模式）。新独有 9 例全为负向探针
+    （`b110a_n01/n03/n05/n07/n09`、`b111a_n01/n03/n05/n09`）——sync #36 的 w111a
+    sema 缺口修复后按预期拒绝（旧二进制错误放行）。
+  - 运行输出：674 个可比对；6 处差异 = `b110a_s03` / `b112a_s01` / `b112a_s03`
+    ×（`--gc`, `--gc+proto`），新输出均 = cjc；其余一致，run-state 差异 0。
+- 全量 probes 合法性补验（1090 例 × 2 模式，编译 + wasmtime 校验）：`--gc`
+  **13** / `--gc+proto` **16** 非法 wasm，与阶段 24 基线逐一相同（新增 27 例探针
+  零新增非法）；proto 独有仍为 `b108b_n05`、`b108b_n07`、`b80_r05_fsm` 三例；
+  编译失败 214/214。
+
+- bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`）：
+  原始数据 `work/results_stage25.json`（meta.date=2026-12-01T00:32:52，二进制
+  sha256 `d1aae6d3…`）。3/3 完成、无 trap、线性内存恒 4 页、BENCH stdout 与 cjc 一致。
+
+| 模式 | 负载 | N | 完成? | guest ms | ns/op | 线性页 | 堆差 MB | RSS MB | vs v5 |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | 9.12 | 14.03 | 4 | -0.14 | 52.7 | 1.54 |
+| std | mixed | 900,000 | Y | 20.90 | 23.23 | 4 | 7.73 | 72.4 | 2.22 |
+| std | control | 25,000,000 | Y | 170.20 | 6.81 | 4 | 0.03 | 49.4 | 1.47 |
+
+对照阶段 24（13.18 / 22.24 / 6.45 ns/op）：均在本机 repeats=2 噪声内。
+
+### 阶段 25 门禁汇总
+
+- build（`CARGO_TARGET_DIR=/tmp/gc25_target cargo build --release`）：✓
+- cargo test --lib：**1908 passed / 0 failed / 1 ignored**
+- system_test 默认 227 PASS / 1 FAIL（既有 `gc_set_apis`）/ 14 SKIP；`--gc` 与
+  `--gc+proto` 均 **228 PASS / 0 FAIL / 14 SKIP**
+- 确定性 239/239（默认 + `--gc`）；conformance 正 5132/5132、负 19917/20069
+- 默认路径逐字节 236 相同 / 3 差异（w112a、w112b、g25）/ 0 旧二进制失败
+- probes 抽样 400：非法 wasm `--gc` 3 / `--gc+proto` 4（= 基线，无新增）；
+  运行输出差异仅 3 个 w112 探针且均 = cjc

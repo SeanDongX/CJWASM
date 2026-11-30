@@ -84,6 +84,8 @@
 | `g18_proto_boxing.cj` | **proto 显式存储点装箱（18a）：数组元素写 + 接口字段写 + 读回调用 + is/as**，默认/`--gc`/`--gc+proto` 输出一致（127，与 cjc 一致） |
 | `g19_proto_boxing2.cj` | **proto 其余承载点装箱（19a）：构造实参（NO-SIG 回退）+ 静态接口字段写 + `ArrayList<接口>` 元素写 + 静态方法接口实参**，默认/`--gc`/`--gc+proto` 输出一致（16 = cjc） |
 | `gc17_default_misdispatch.cj` | **默认路径接口默认方法误派发最小复现（17a 诊断，按 SKIP 处理）** |
+| `g24_b92_class_parent_iface.cj` / `g24_any_array_iter.cj` | **阶段 24a：类父类+接口安全网 / Array<Any> 迭代** |
+| `g25_generic_is_gc.cj` | **阶段 25a：泛型 class is/as 实例名归一 + 非类载荷 null 守卫**（三模式 = cjc） |
 | `gc_set_apis.cj` | 默认路径已知基线 TRAP（非本轨道） |
 
 ## 6. 已知未迁移 / 后续
@@ -339,3 +341,51 @@ w108a 改动的是「class 对象头 RTTI type-id 写入值」。逐点核对 GC
   `w110a_float_interp` 修复）/0 旧二进制失败；conformance 正 5132/5132、负
   19917/20069。bench：churn 13.18 / mixed 22.24 / control 6.45 ns/op（3/3 完成、
   4 页、噪声内）。
+
+## 14. 阶段 25 结论
+
+> sync #36 ← compat-full@b3e73e1（w112a 泛型 is 归一 + w112b Float16 布局）· 2026-12-01
+
+### 14.1 25a：w112a 的 GC 侧影响点核对与适配
+
+w112a 在 compat 侧把 `is`/`as` 的泛型 class 目标由模板名归一为单态化实例名
+（`dispatch_class_name`）。按 §12.2 的 type-id 消费点清单逐点核对 GC 侧：
+
+| 影响点 | 位置 | 结论 |
+|---|---|---|
+| ① GC Any 盒判型 `accepted_ids` 来源 | `gc_any_test_for_type` | **适配**：取 `cls` 后先 `dispatch_class_name(ty, &cls)` 归一，再求 `accepted_ids` / 枚举 / 接口分支。此前以模板名 `C` 求祖先链 → 空集 → `x: Any is C<Int64>` 恒 false |
+| ② Any 盒 `is`（GC） | `lower_any_box_is_gc` 的 `GcClass`/`GcInterface` | **适配**：null 守卫。wasm `ref.test (ref null $T)` 对 null 返真，而 Any 盒仅 Ref 载荷族写 `v_ref`，非 Ref 族该槽恒 null → `x: Any = 42; x is D` 误为 true；改为 `!ref.is_null(payload) && ref.test` |
+| ③ 非 Any 主体 `is`/`as` | `lower_is_type` / `lower_as_cast` 的 `static_name`/`class_target` | compat 侧 w112a 已改，GC 树合并即得（`c is C<Int64>` 等静态主体路径） |
+| ④ Any 盒 `as`（GC） | `lower_any_as_cast_gc` 的 `GcClass`/`GcInterface` | **适配**：同一 null 守卫，避免 `x as D`（x 非对象）对 null 走非空 `ref.cast` 触发 trap（应得 None） |
+| 不需改 | type-id 数值分配、`build_type_layout_info`、itable/proto 表序 | 仅名字归一，不涉及 id 数值与表序 |
+
+验证：
+
+- `b110a_s03_gen_class_is` 默认 / `--gc` / `--gc+proto` 均 = cjc
+  `true false false true false`（修复前 `--gc` 为 `false false true true false`）。
+- 新增 `tests/examples/g25_generic_is_gc.cj`：泛型 class 多实例化 is/as +
+  `x: Any = 42; x is D` 非类载荷，三模式输出一致且 = cjc
+  （`true false true false false false true false hit miss`）。
+- 抽样 400 probes 中同为 w112 面的 `b112a_s01_multi_inst_is` 与
+  `b112a_s03_generic_inherit_is` 的 GC 输出亦已与 cjc 对齐（旧二进制分别恒
+  false / 多处 false）。
+
+### 14.2 阶段 25 收官门禁小结
+
+- build ✓；lib **1908 passed / 0 failed / 1 ignored**。
+- system_test 默认 **227 PASS / 1 FAIL**（`gc_set_apis` 基线既有 TRAP）/ 14 SKIP；
+  `--gc` 与 `--gc+proto` 均 **228 PASS / 0 FAIL / 14 SKIP**。
+- 确定性 239/239（默认 + `--gc`）；conformance 正 5132/5132、负 19917/20069。
+- 默认路径逐字节 vs `/tmp/cjwasm_before25`：236 相同 / 3 差异（`w112a`、`w112b`、
+  新增 `g25`，均为 w112 修复语义）/ 0 旧二进制失败；三模式运行输出除上述 3 例
+  与天然非确定性的 `std_features` 外 235 例逐行一致。
+- probes 抽样 400：非法 wasm `--gc` 3 / `--gc+proto` 4，与基线集合完全相同
+  （无新增）；全量 1090 例合法性补验亦为 **13 / 16**（= 阶段 24 基线，新增探针
+  无新增非法 wasm）；
+运行输出差异仅 `b110a_s03`/`b112a_s01`/`b112a_s03`（均 = cjc）；
+  新独有 9 例编译失败均为 w111a 修复后按预期拒绝的负向探针。
+- bench（std / repeats=2 / churn,mixed,control）：**14.03 / 23.23 / 6.81 ns/op**，
+  3/3 完成、无 trap、线性内存恒 4 页（阶段 24：13.18 / 22.24 / 6.45，噪声内）。
+  详见 `GC_BASELINE.md` 阶段 25 段。
+- 阶段 24 的结论保持：`CJWASM_GC_IFACE_PROTO` 仍为 env opt-in；`Array<class>`
+  迭代仍线性（见 §13）。
