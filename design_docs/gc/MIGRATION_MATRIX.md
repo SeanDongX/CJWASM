@@ -1,6 +1,6 @@
 # GC 迁移完成度矩阵
 
-> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 17 更新 · 2026-11-30
+> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 18 更新 · 2026-11-30
 > 口径：默认路径 = 无 `CJWASM_GC`；`--gc` = `CJWASM_GC=1`（自动安全网）；
 > `proto` = 额外置 `CJWASM_GC_IFACE_PROTO=1`；`tuple` = 额外置
 > `CJWASM_GC_TUPLE_PROTO=1`。运行期判定一律以 wasmtime 51 实跑为准
@@ -15,7 +15,7 @@
 | 值 struct（无接口实现） | 线性值 | GC `struct $S`（字段全可迁移时） | 字段含 `Any`/裸类引用时排除 | G2 |
 | 枚举 | 线性 tagged | 线性 tagged（未迁移） | — | 暂列未迁移 |
 | 接口静态类型（class-only 实现者） | 线性 i32 指针 | `(ref null $GObject)` | 自动使能（9a）；env 可强制 | 7b/7c |
-| 接口静态类型（struct/枚举实现者） | 线性 i32 指针 | `(ref null $GObject)` + `$IBox$<T>` 装箱 | **仅 env 强制 proto**（16a）；自动仍回退线性 | 见 §3/§6 |
+| 接口静态类型（struct/枚举实现者） | 线性 i32 指针 | `(ref null $GObject)` + `$IBox$<T>` 装箱 | **仅 env 强制 proto**（16a）；自动仍回退线性 | 显式存储点（数组元素写 / 接口字段写）18a 补齐，见 §3/§6 |
 | 接口默认方法体 | 线性 | 线性（prototype 自动关闭该程序） | `has_default_method_iface` 阻止自动开启；env 强制 proto 已合法（16a-0） | 见 §6 |
 | `Any` | 线性 `[tag][payload]` | GC `$AnyBox` struct | 值 struct 含 Any 字段时整程序回退线性 | 阶段 10a |
 | `String` | 线性 `[len][utf8]` | GC `$Str = array (mut i8)` | 出现线性承载位置 / 未支持方法时整程序回退线性 | G8 |
@@ -47,6 +47,7 @@
 | 类虚方法（有继承） | 全局表 `call_indirect` | 同（静态解析 + vtable 槽占位） | — | 无 benchmark 热点 |
 | 接口方法（class 实现者） | 线性 vtable | ref.test 链 | **itable O(1)**（槽统一签名，14a） | 14b/14a |
 | 接口方法（struct/enum 实现者） | 线性 | 线性 | **装箱 + itable thunk 解包转发**（16a） | `$IBox$<T>.payload` → 线性 this；默认方法经接口默认体 |
+| 接口槽显式存储（`arr[i] = S(..)` / `obj.f = S(..)`） | 线性 i32 写 | 线性 i32 写 | **18a：存储点复用 16a `$IBox$` 装箱**（`array.set`/`struct.set`） | 仅 `proto_iface` 下 emit；默认/普通 `--gc` 字节零改动 |
 | `Any` 类型测试 / 绑定 | 线性 tag | `$AnyBox` tag / ref.test | — | 10a |
 | 接口值作 `Any` 载荷 | 线性 | `$AnyBox.ref` 携带 | — | 10a |
 
@@ -63,6 +64,7 @@
 | struct/enum 实现者安全网 | 9c → 16a | 自动模式仍不开启 proto；env 强制 proto 时改为装箱登记（不再整体回退） |
 | 元组安全网 | `tuple_proto_unsafe` | 元组出现在字段/枚举/非目标容器 → 关闭；15b 放宽数组元素位 |
 | 值语义深拷贝 | `deep_copy_iface_impl_value` | 仅 `proto_iface` 下对接口承载点（Let/再赋值/字面量元素/实参/返回值）的 struct 值深拷贝；默认/普通 `--gc` 零改动（17b） |
+| 接口存储点装箱 | `lower_stmt` 赋值路径（18a） | 目标静态类型为接口且值为线性 i32（未装箱 struct/枚举实现者）时复用 `insert_cast_if_needed` → `StructBoxNew`；仅 `proto_iface` 生效，默认/普通 `--gc` 零改动 |
 
 ## 5. 示例索引
 
@@ -76,6 +78,7 @@
 | `gc_iface_struct_impl.cj` | **struct/枚举接口实现者装箱 + is/as + Array<接口>**（16a） |
 | `oop_containers_2.cj` | 接口默认方法 + open 类虚方法（16a-0 修复后 `--gc+proto` 合法） |
 | `g17_value_semantics.cj` | **接口承载点值语义深拷贝（17b）：Let/再赋值/字面量元素/实参/返回值 + is/as**，默认/`--gc`/`--gc+proto` 输出一致（198） |
+| `g18_proto_boxing.cj` | **proto 显式存储点装箱（18a）：数组元素写 + 接口字段写 + 读回调用 + is/as**，默认/`--gc`/`--gc+proto` 输出一致（127，与 cjc 一致） |
 | `gc17_default_misdispatch.cj` | **默认路径接口默认方法误派发最小复现（17a 诊断，按 SKIP 处理）** |
 | `gc_set_apis.cj` | 默认路径已知基线 TRAP（非本轨道） |
 
@@ -100,10 +103,14 @@
 4. **装箱值语义**（阶段 17b 已扩展）：`deep_copy_iface_impl_value`（复用
    `copy_struct_value_typed`）在接口静态类型承载值语义 struct 实现者时深拷贝，
    覆盖 Let 绑定 / 变量再赋值 / 容器字面量元素 / 实参 / 返回值；仅 `proto_iface`
-   下 emit，默认/普通 `--gc` 沿用既有 alias 行为（字节门禁，零改动）。已知限制
-   （既有、非 17b 引入）：接口类型**字段写**与显式**数组元素写**在 proto 下基线即
-   生成非法 wasm（`array.set`/字段 set 未对 i32 struct 值装箱），故 17b 示例以
-   字面量/实参/返回值/再赋值覆盖承载点；字段/元素写的装箱修复列为后续。
+   下 emit，默认/普通 `--gc` 沿用既有 alias 行为（字节门禁，零改动）。
+   **§6.4 存储点缺口（阶段 18a 已关闭）**：接口类型**字段写** `obj.f = S(..)` 与
+   显式**数组元素写** `arr[i] = S(..)` 此前在 proto 下发射非法 wasm
+   （`array.set`/`struct.set` 未对 i32 struct 值装箱），现由 `lower_stmt` 赋值路径
+   统一补 `$IBox$` 装箱（`g18_proto_boxing.cj` 三模式 127 = cjc）。仍不覆盖的
+   既有承载点（非本缺口、未修）：构造器实参在 init 重载消歧失败回退时不装箱、
+   静态接口字段写（Global 目标）、`ArrayList<接口>` 元素写入——评估与收口顺序见
+   [`STAGE18_EVALUATION.md`](STAGE18_EVALUATION.md)。
 5. 枚举 / `Option<值类型>` / `Result` 未迁移（枚举实现者装箱已随 16a 支持）。
 6. GC 元组仅 `(String,Int64)` 单形态；其余元组形态仍线性。
 7. 宏子系统（`@Derive` 展开产物）与 GC 树的交互未系统评估。
@@ -123,3 +130,20 @@
   返回值），默认路径零字节改动；`g17_value_semantics.cj` 三模式一致（198）。
 - 剩余：接口字段写 / 显式数组元素写在 proto 下的装箱（既有缺陷，后续修复后
   17b 的深拷贝即随之生效）；枚举/Option<值类型>/Result 未迁移；宏与 GC 树交互待评估。
+
+## 8. 阶段 18 结论
+
+- **sync #29**：合并 compat-full@ee84e7b（w102a struct init 合成 `__<S>_init` +
+  w102b Derive 校验族/Float16 舍入）零冲突；GC 侧 `$GObject`/`$IBox$`/itable/proto
+  门控与 17b 深拷贝全部保留。门禁：lib 1851/0（RUST_MIN_STACK=32MB，+3 新单测）、
+  system_test 默认 189P/1F（`gc_set_apis` 基线 TRAP）/13S、`--gc` 190P/0F、
+  `--gc+proto` 190P/0F、确定性 199×2 全一致、conformance 正 5132/5132 负
+  19917/20069。默认路径 vs `/tmp/cjwasm_before18`：199 例中 165 例逐字节一致，
+  42 例差异均为 w102a 新增 `__<S>_init` 合成函数（无删除、旧/新二进制运行输出
+  逐例一致）；探针 9/9 逐字节一致；18a 对默认路径零字节增量。
+- **18a**：proto 显式存储点（数组元素写 / 接口字段写）补齐 `$IBox$` 装箱，关闭
+  §6.4 缺口；`g18_proto_boxing.cj` 默认/`--gc`/`--gc+proto` 均 127 且与 cjc 一致。
+- **18b**：评估结论——自动开启 proto 暂不推荐（构造实参/静态接口字段/
+  `ArrayList<接口>` 三处仍非法，默认方法体与 `implements` 混用自动排除未解除）；
+  `Option<接口实现者>` 表示已就绪（可空 `$GObject` + 装箱载荷），代价集中在补
+  Some 值语义深拷贝；Result 仍线性。详见 `STAGE18_EVALUATION.md`。
