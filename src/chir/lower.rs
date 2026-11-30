@@ -1335,6 +1335,74 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         .collect();
     all_funcs.extend(init_funcs_owned.iter());
 
+    // w102a：为结构体合成 `__<Name>_init` 构造函数。此前 struct 构造调用没有
+    // init 函数可解析，一律落 `StructNew`（按位置把实参映射到字段声明序），
+    // init 体被整体丢弃 —— `this.x = 42` / `this.r = a * 3` 等非形参 RHS
+    // 静默归零（b101_p14）。class 有 `__<Name>_init` 路径，struct 缺失。
+    // 合成函数复用 class 的入口约定：codegen 序言按结构体布局分配对象（含
+    // 实现接口时的 RTTI 头），lower_function 在函数内分配 `this` 局部；函数体
+    // = 字段默认值（按声明序） + init 体。仅处理「有显式构造体或字段默认值」
+    // 的非泛型结构体；无任何初始化语义的 struct 仍走既有 StructNew 路径。
+    let mut struct_init_ctor_names: Vec<String> = Vec::new();
+    let struct_init_funcs: Vec<Function> = {
+        let mut out: Vec<Function> = Vec::new();
+        for s in &program.structs {
+            if !s.type_params.is_empty() {
+                continue;
+            }
+            let field_inits: Vec<crate::ast::Stmt> = s.fields.iter()
+                .filter(|f| !f.is_static)
+                .filter_map(|f| f.default.as_ref().map(|def| (f.name.clone(), def.clone())))
+                .map(|(fname, def)| crate::ast::Stmt::Assign {
+                    target: crate::ast::AssignTarget::Field {
+                        object: "this".to_string(),
+                        field: fname,
+                    },
+                    value: def,
+                })
+                .collect();
+            let mut inits: Vec<crate::ast::InitDef> = s.inits.clone();
+            // 无显式 init 但存在字段默认值时，合成默认无参构造（cjc：`S()` 按
+            // 声明序执行字段初始化器）。
+            if inits.is_empty() && !field_inits.is_empty() {
+                inits.push(crate::ast::InitDef {
+                    params: vec![],
+                    body: vec![],
+                    member_param_flags: vec![],
+                    member_param_vis: vec![],
+                    member_param_mut: vec![],
+                    is_const: false,
+                    visibility: crate::ast::Visibility::Public,
+                });
+            }
+            if inits.is_empty() {
+                continue;
+            }
+            struct_init_ctor_names.push(format!("__{}_init", s.name));
+            for init_def in inits {
+                let mut body = field_inits.clone();
+                body.extend(init_def.body.iter().cloned());
+                out.push(Function {
+                    is_unsafe: false,
+                    is_mut: false,
+                    is_c_func: false,
+                    is_const: false,
+                    visibility: crate::ast::Visibility::Public,
+                    name: format!("__{}_init", s.name),
+                    type_params: vec![],
+                    constraints: vec![],
+                    params: init_def.params,
+                    return_type: Some(Type::Struct(s.name.clone(), vec![])),
+                    throws: None,
+                    body,
+                    extern_import: None,
+                });
+            }
+        }
+        out
+    };
+    all_funcs.extend(struct_init_funcs.iter());
+
     // w56a：为含 static 字段初始化器的类生成 `Class.__static_fields_init` 函数。
     // 该函数在 main 序言中先于用户 `.__static_init` 块调用（cjc 实测：static
     // 字段按声明顺序初始化，然后执行 static init 块）。
@@ -1469,6 +1537,12 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 }
                 if fname == format!("__{}_init", c.name) {
                     return Some(c.name.clone());
+                }
+            }
+            // w102a：结构体合成构造 `__<S>_init` 的 λ/局部函数继承结构体上下文。
+            for s in &program.structs {
+                if fname == format!("__{}_init", s.name) {
+                    return Some(s.name.clone());
                 }
             }
             for it in &program.interfaces {
@@ -1900,6 +1974,16 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         }
         let init_name = format!("__{}_init", class_def.name);
         method_class_map.insert(init_name, class_def.name.clone());
+    }
+    // w102a：结构体合成构造 `__<S>_init` 同样需要结构体上下文（`this` 绑定、
+    // 裸字段/方法按结构体解析）。
+    for init_name in &struct_init_ctor_names {
+        if let Some(owner) = init_name
+            .strip_prefix("__")
+            .and_then(|n| n.strip_suffix("_init"))
+        {
+            method_class_map.insert(init_name.clone(), owner.to_string());
+        }
     }
     // w91c：三态构造模型的 full/tail 合成函数需类上下文（this、裸字段访问、
     // 局部函数/λ 捕获 this 均按该类解析）。按构造声明序登记每个重载的合成名。
@@ -2851,6 +2935,13 @@ fn owning_class_context(program: &Program, func: &Function) -> Option<(String, b
         }
         if fname == format!("__{}_init", c.name) {
             return Some((c.name.clone(), false));
+        }
+    }
+    // w102a：结构体合成构造 `__<S>_init` 为实例上下文（局部函数须捕获 this、
+    // 解析裸字段）。
+    for s in &program.structs {
+        if fname == format!("__{}_init", s.name) {
+            return Some((s.name.clone(), false));
         }
     }
     for it in &program.interfaces {
@@ -5774,6 +5865,32 @@ mod tests {
         let dbg_b = format!("{:?}", fb);
         assert!(dbg_b.contains("offset: 0"), "B.x 偏移应为 0（无 RTTI 头）: {dbg_b}");
         assert!(dbg_b.contains("offset: 8"), "B.y 偏移应为 8（无 RTTI 头）: {dbg_b}");
+    }
+
+    #[test]
+    fn test_w102a_struct_init_body_synthesized() {
+        // w102a：struct 的 init 体必须合成为 `__<S>_init` 构造函数。此前 struct
+        // 构造一律落 StructNew（实参按字段声明序映射），init 体内的字面量/计算
+        // RHS（`this.x = 42`、`this.r = a * 3`）被整体丢弃 → 字段静默归零。
+        let src = "struct C1 { let x: Int64; init() { this.x = 42 } }\n\
+             struct C2 { let q: Int64; let r: Int64; init(a: Int64) { this.q = a; this.r = a * 3 } }\n\
+             struct C3 { let v: Int64 }\n\
+             main(): Int64 { return C1().x + C2(5).r }";
+        let p = parse_and_lower(src);
+        let names: Vec<&str> = p.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"__C1_init"), "有 init 的 struct 应合成 __C1_init: {names:?}");
+        assert!(names.contains(&"__C2_init"), "有 init 的 struct 应合成 __C2_init: {names:?}");
+        assert!(
+            !names.contains(&"__C3_init"),
+            "无 init 且无字段默认值的 struct 不应合成构造: {names:?}"
+        );
+        let c1 = p.functions.iter().find(|f| f.name == "__C1_init").unwrap();
+        let dbg1 = format!("{:?}", c1.body);
+        assert!(dbg1.contains("Integer(42)"), "C1 init 体 this.x = 42 应保留: {dbg1}");
+        let c2 = p.functions.iter().find(|f| f.name == "__C2_init").unwrap();
+        let dbg2 = format!("{:?}", c2.body);
+        assert!(dbg2.contains("Mul"), "C2 init 体 this.r = a * 3 应保留: {dbg2}");
+        assert_eq!(c1.return_ty, Type::Struct("C1".to_string(), vec![]));
     }
 
     /// w81b（R4）：确定性回归 —— 泛型递归类 + HashMap 字段的 lowering 结果不得随
