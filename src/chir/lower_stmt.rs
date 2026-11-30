@@ -13,20 +13,9 @@ impl<'a> LoweringContext<'a> {
             Stmt::Let { pattern, ty, value } => {
                 // 已知声明类型时，数组字面量按声明元素类型归一化（步长与读侧一致）
                 let mut value_chir = self.lower_expr_expected(value, ty.as_ref())?;
-                // 阶段 16a：struct/枚举值绑定到接口静态类型时，装箱须持有值拷贝
+                // 阶段 16a / 17b：struct/枚举值绑定到接口静态类型时，装箱须持有值拷贝
                 // （Cangjie 值语义：接口变量承接 struct 值后与原变量互不影响）。
-                if self.gc_types.proto_iface {
-                    if let Some(crate::ast::Type::Struct(dn, da)) = ty {
-                        if da.is_empty() && self.gc_types.iface_names.contains(dn) {
-                            if let crate::ast::Type::Struct(vn, _) = &value_chir.ty {
-                                if self.is_value_struct(vn) {
-                                    let vty = value_chir.ty.clone();
-                                    value_chir = self.copy_struct_value_typed(value_chir, &vty)?;
-                                }
-                            }
-                        }
-                    }
-                }
+                value_chir = self.deep_copy_iface_impl_value(value_chir, ty.as_ref())?;
                 let local_wasm_ty = if let Some(decl_ty) = ty {
                     // v65（D3）：声明为 Any 时把具体类型值装箱为 `[tag][payload]`。
                     if Self::is_any_type(decl_ty) && !Self::is_any_type(&value_chir.ty) {
@@ -280,6 +269,10 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                 }
+                // 阶段 17b：目标为接口静态类型（字段写 / 数组元素写 / 变量写）且
+                // 值为值语义 struct 实现者时，先深拷贝再装箱（仅 proto，默认零改动）。
+                value_chir =
+                    self.deep_copy_iface_impl_value(value_chir, expected_ast.as_ref())?;
                 // w66b：赋值目标为 Any 时把具体类型值装箱为 `[tag][payload]`。
                 value_chir = self.coerce_value_to_any(value_chir, expected_ast.as_ref());
                 let target_chir = self.lower_assign_target(target)?;
@@ -356,6 +349,9 @@ impl<'a> LoweringContext<'a> {
                     let mut val = self.lower_expr_expected(expr, ret_ast.as_ref())?;
                     // w66b：函数返回类型为 Any 时把具体类型返回值装箱为 `[tag][payload]`。
                     val = self.coerce_value_to_any(val, ret_ast.as_ref());
+                    // 阶段 17b：返回类型为接口静态类型且返回值为值语义 struct 时，
+                    // 先深拷贝再装箱（仅 proto，默认零改动）。
+                    val = self.deep_copy_iface_impl_value(val, ret_ast.as_ref())?;
                     // 确保返回值类型与函数签名一致
                     if let Some(ret_ty) = self.return_wasm_ty {
                         val = self.insert_cast_if_needed(val, ret_ty);

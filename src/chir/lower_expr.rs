@@ -1006,7 +1006,42 @@ impl<'a> LoweringContext<'a> {
                 return self.copy_struct_value_typed(val, expected);
             }
         }
-        Ok(val)
+        // 阶段 17b：容器字面量（`[Sq(1), ...]`）元素静态类型为接口时，元素 struct
+        // 值先深拷贝再装箱（仅 proto，默认零改动）。此前直接写入元素指针，接口
+        // 元素与源变量共享存储。
+        self.deep_copy_iface_impl_value(val, Some(expected))
+    }
+
+    /// 阶段 17b：接口静态类型的承载点（字段写 / 数组元素写 / 实参 / 返回值）
+    /// 承接值语义 struct 实现者时，先把底层 struct 值深拷贝再装箱，保证接口值
+    /// 与源变量互不影响（Cangjie 值语义）。接口值在 GC 原型下装箱（`StructBoxNew`）
+    /// 只保存底层 struct 对象指针；不先拷贝则与源变量共享存储（写入承载点后改源
+    /// 变量会同步改变接口值，cjc 不会）。
+    ///
+    /// 仅 `proto_iface` 下生效：默认路径 / 普通 `--gc` 的接口仍是线性 i32，沿用
+    /// 既有 alias 行为（字节级门禁，默认路径零改动）。复用 `copy_struct_value_typed`
+    /// 同一深拷贝 helper（与阶段 16 Let 绑定同一实现）。
+    pub(crate) fn deep_copy_iface_impl_value(
+        &mut self,
+        value: CHIRExpr,
+        expected: Option<&crate::ast::Type>,
+    ) -> Result<CHIRExpr, String> {
+        if !self.gc_types.proto_iface {
+            return Ok(value);
+        }
+        let Some(crate::ast::Type::Struct(dn, da)) = expected else {
+            return Ok(value);
+        };
+        if !da.is_empty() || !self.gc_types.iface_names.contains(dn) {
+            return Ok(value);
+        }
+        if let crate::ast::Type::Struct(vn, _) = &value.ty {
+            if self.is_value_struct(vn) {
+                let vty = value.ty.clone();
+                return self.copy_struct_value_typed(value, &vty);
+            }
+        }
+        Ok(value)
     }
 
     /// w65c：构造一个静态类型为 `Option<inner>` 的 None 值（`[tag=0]`）。
@@ -5273,6 +5308,9 @@ impl<'a> LoweringContext<'a> {
                             let mut args_chir: Vec<CHIRExpr> = Vec::new();
                             for (i, a) in args.iter().enumerate() {
                                 let mut ac = self.lower_expr_expected(a, param_ast_tys.get(i))?;
+                                // 阶段 17b：形参为接口静态类型且实参为值语义 struct 时
+                                // 先深拷贝再装箱（仅 proto，默认零改动）。
+                                ac = self.deep_copy_iface_impl_value(ac, param_ast_tys.get(i))?;
                                 if let Some(&tw) = param_tys.get(i) {
                                     ac = self.insert_cast_if_needed(ac, tw);
                                 }
@@ -5681,6 +5719,10 @@ impl<'a> LoweringContext<'a> {
                     let param_idx = this_offset + i;
                     // 形参的 AST 类型已知时，数组字面量实参按形参元素类型归一化
                     let mut arg_chir = self.lower_expr_expected(a, param_ast_tys.get(param_idx))?;
+                    // 阶段 17b：形参为接口静态类型且实参为值语义 struct 时先深拷贝
+                    // 再装箱（仅 proto，默认零改动）。
+                    arg_chir =
+                        self.deep_copy_iface_impl_value(arg_chir, param_ast_tys.get(param_idx))?;
                     let arg_was_unit = matches!(arg_chir.ty, crate::ast::Type::Unit | crate::ast::Type::Nothing);
                     // v65（D3）：形参为 Any 且实参不是 Any 时装箱为 `[tag][payload]`。
                     if let Some(pt) = param_ast_tys.get(param_idx) {
@@ -8491,6 +8533,9 @@ impl<'a> LoweringContext<'a> {
                             };
                             CHIRExpr::new(CHIRExprKind::Nop, sub_ty, target_wasm)
                         };
+                        // 阶段 17b：构造形参为接口静态类型且实参为值语义 struct 时
+                        // 先深拷贝再装箱（仅 proto，默认零改动）。
+                        let arg = self.deep_copy_iface_impl_value(arg, Some(&p.ty))?;
                         // w76b（D6）：形参为 Any 且实参非 Any 时装箱（`Box<Any>(42)`
                         // 经单态化 __Box$Any_init(v: Any) 构造，字段值须为 Any 盒）。
                         let arg = self.coerce_value_to_any(arg, Some(&p.ty));
