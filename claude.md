@@ -9,6 +9,32 @@
 ## 重要规则
 **禁止修改 `third_party/` 下的任何文件**
 
+## 定期清理（每半天执行一次）
+
+冲刺期间 workflow agent 的隔离 worktree 与 Rust 构建产物会持续累积（本会话曾累积 200+ 个 worktree、数十 GB target 目录）。**每半天（或在派发新 batch 前）执行一次清理**：
+
+1. **git worktree**（确认没有运行中的 workflow/agent 后执行）：
+   ```bash
+   # 列出并删除主仓库残留的 agent worktree
+   git worktree list
+   git worktree remove --force .claude/worktrees/wf_* 2>/dev/null; git worktree prune
+   rm -rf .claude/worktrees
+   # 子模块（third_party/cangjie_test）若被误建 worktree 也要清（并核对 tracked 0 修改）
+   git -C third_party/cangjie_test worktree prune && rm -rf third_party/cangjie_test/.claude
+   ```
+2. **Rust 编译过程文件**：
+   ```bash
+   # agent 的 COW 克隆与独立 target（/tmp 下）
+   rm -rf /tmp/*_repo /tmp/*_target /tmp/w9*_repo /tmp/w10*_repo /tmp/w9*_target /tmp/w10*_target
+   # 主树 target 目录过大时（>5GB）可 cargo clean 后重建（下次构建慢 2-3 分钟，换取磁盘）
+   du -sh target; cargo clean   # 仅在磁盘紧张时
+   ```
+3. **临时探针/测量产物**（不影响功能的）：
+   ```bash
+   rm -rf /tmp/probe_run_* /tmp/d1_*.wasm /tmp/d2_*.wasm /tmp/std_tmp_*.wasm /tmp/gc_stage*_*.log
+   ```
+4. **注意**：`.compat-run/`（state.json、补丁、探针、分析文档）与 `probes/` 是冲刺资产，**永不清理**；GC 树 `/Users/sean/workspace/CJWasm-gc` 按指令保留不推送。
+
 ## 常见修复流程
 
 ### Token 错误

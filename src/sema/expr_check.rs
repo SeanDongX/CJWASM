@@ -4754,7 +4754,11 @@ fn static_expr_to_ty(e: &Expr, type_names: &HashSet<String>) -> Ty {
         Expr::Float(_) => Ty::Float64,
         Expr::FloatSuffixed(_, s) => match s {
             crate::ast::FloatSuffix::F64 => Ty::Float64,
-            crate::ast::FloatSuffix::F16 | crate::ast::FloatSuffix::F32 => Ty::Float32,
+            // w100b：f16 字面量的类型是 Float16（此前误并入 Float32，与
+            // check_expr 的确定类型不一致，会误判 `1.0f16` 运算符返回类型的
+            // 复合赋值合法例）。
+            crate::ast::FloatSuffix::F16 => Ty::Float16,
+            crate::ast::FloatSuffix::F32 => Ty::Float32,
         },
         Expr::Tuple(v) if v.is_empty() => Ty::Unit,
         Expr::Cast { target_ty, .. } => ty_of_known(target_ty, type_names),
@@ -6669,6 +6673,26 @@ impl<'a> Checker<'a> {
             }
             Type::Struct(name, args) if args.is_empty() && self.type_names.contains(name) => {
                 Ty::User(name.clone())
+            }
+            // w100b：跨文件类型别名。多文件编译时 parser 逐文件解析，aux 中定义的
+            // `type X = ...` 在主文件标注里只留下 Struct("X", [])；此处按合并后的
+            // alias_types 解析到真实类型，使多元赋值等逐元素类型检查能看到别名
+            // 展开后的声明类型（否则折叠为 Unknown 而放行类型不匹配的赋值）。
+            Type::Struct(name, args) if args.is_empty() && self.alias_types.contains_key(name) => {
+                let resolved = self.resolve_alias_type(ty);
+                if matches!(&resolved, Type::Struct(n, _) if n == name) {
+                    // 解析无法推进（别名环等）：保守回退为原值，避免无限递归。
+                    ty_of(&resolved)
+                } else {
+                    self.ty_of_ann(&resolved)
+                }
+            }
+            // w100b：`Object` 是类层根类型（cjc 视作 Class-Object），不是普通未知
+            // 类型。折叠为 Unknown 会放行 `var o: Object = 1i32`、
+            // `var o: Object = "x"` 等非法赋值（cjc 报 mismatched types /
+            // cannot convert literal），故映射为名义用户类型参与可赋值性判定。
+            Type::Struct(name, args) if args.is_empty() && name == "Object" => {
+                Ty::User("Object".to_string())
             }
             // `?T` / `Option<T>`：递归解析内部类型，使 `?C` 得到
             // `Option(User("C"))`（用于可选链赋值的引用类型判定）。
@@ -11540,9 +11564,17 @@ impl<'a> Checker<'a> {
                 suffix_ty(*s)
             }
             Expr::Float(_) => Ty::FloatLit,
-            Expr::Float32(_) => Ty::FloatLit,
+            // w100b：带 f16/f32/f64 后缀的浮点字面量具有确定类型。此前一律折叠为
+            // 可适配任意浮点的 FloatLit，导致 `var v: Float16; (v, _) = (1.0f64, 1)`
+            // 等类型不匹配被放行（04_23 a30 负例）。无后缀 `Float` 仍保留 FloatLit
+            // 的可适配语义（`var x: Float32 = 1.0` 合法）。
+            Expr::Float32(_) => Ty::Float32,
             Expr::IntegerOverflow(..) => Ty::IntLit,
-            Expr::FloatSuffixed(..) => Ty::FloatLit,
+            Expr::FloatSuffixed(_, s) => match s {
+                crate::ast::FloatSuffix::F16 => Ty::Float16,
+                crate::ast::FloatSuffix::F32 => Ty::Float32,
+                crate::ast::FloatSuffix::F64 => Ty::Float64,
+            },
             Expr::Bool(_) => Ty::Bool,
             Expr::Rune(_) => Ty::Rune,
             // 字符串插值 `${expr}` 内的表达式同样要接受运算符、类型与常量溢出

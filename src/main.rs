@@ -368,6 +368,23 @@ fn cmd_compile(args: &[String]) {
         }
     }
 
+    // w100c：合并前收集「≥2 个不同包都声明」的顶层名，供合并后的重复/冲突判定
+    // 按包分组放行（仅当主包自身也声明该名时放行，见 validate_program_with_cross_package）。
+    let cross_pkg_names = if multi_explicit && units.len() > 1 {
+        pipeline::cross_package_top_level_names(units.iter().map(|(_, p)| p))
+    } else {
+        HashSet::new()
+    };
+    // w100c：主包（首个输入文件 = 上送测试包）的顶层声明名。
+    let primary_decl_names = if multi_explicit && units.len() > 1 {
+        units
+            .first()
+            .map(|(_, p)| pipeline::top_level_decl_names(p))
+            .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+
     let mut program = if units.len() == 1 {
         units.into_iter().next().unwrap().1
     } else {
@@ -378,7 +395,11 @@ fn cmd_compile(args: &[String]) {
 
     // w82c(a)：仅在显式多文件编译时对合并后的程序统一做语义校验。
     if multi_explicit {
-        if let Err(e) = pipeline::finalize_program(&mut program) {
+        if let Err(e) = pipeline::finalize_program_with_cross_package(
+            &mut program,
+            &cross_pkg_names,
+            &primary_decl_names,
+        ) {
             eprintln!("错误 ({}): {}", input_files[0], e);
             std::process::exit(1);
         }
