@@ -87,6 +87,12 @@ pub struct Parser {
     enum_names: std::collections::HashSet<String>,
     /// 声明位置注解/宏收集元数据（供语义校验阶段使用；解析阶段只登记不报错）。
     attr_meta: AttrMeta,
+    /// w102b：本文件**已解析完成**的 struct/enum/class 类型名。用于 `@Derive[ToString]`
+    /// 字段界的“本地类型”判定：字段类型为本文件早先声明且未提供 toString 的类型时
+    /// 拒绝（对齐 cjc「'toString' is not a member of ...」）；外部/后置类型放行。
+    local_derive_types: std::collections::HashSet<String>,
+    /// w102b：本文件中确实提供 `toString` 的类型名（`@Derive[ToString]` 派生或手写）。
+    tostring_impl_types: std::collections::HashSet<String>,
 }
 
 impl Parser {
@@ -124,6 +130,8 @@ impl Parser {
             suppress_shift_as: false,
             enum_names: std::collections::HashSet::new(),
             attr_meta: AttrMeta::default(),
+            local_derive_types: std::collections::HashSet::new(),
+            tostring_impl_types: std::collections::HashSet::new(),
         }
     }
 

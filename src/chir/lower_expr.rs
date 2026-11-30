@@ -6,6 +6,91 @@ use crate::chir::type_inference::{ty_has_type_param, TypeInferenceContext};
 use std::collections::HashMap;
 use wasm_encoder::ValType;
 
+/// w102b：f32 → IEEE 754 binary16（half）位型（就近舍入 ties-to-even，含
+/// 次正规 / 上溢为 inf / NaN）。Float16 在 WASM 层以 f32 表示，但字面量值须先
+/// 归约到 half 可表示精度，才能与 cjc 的 `0.1f16 → 0.099976` 口径一致。
+fn f32_to_f16_bits(value: f32) -> u16 {
+    let x = value.to_bits();
+    let sign = ((x >> 16) & 0x8000) as u16;
+    let exp = ((x >> 23) & 0xff) as i32;
+    let mant = x & 0x7f_ffff;
+    if exp == 0xff {
+        // inf / NaN：保留符号，NaN 置 quiet 位。
+        let m = if mant != 0 { 0x200u16 } else { 0 };
+        return sign | 0x7c00 | m;
+    }
+    let e = exp - 127 + 15; // half 偏置指数
+    if e >= 0x1f {
+        return sign | 0x7c00; // 上溢 → inf
+    }
+    if e <= 0 {
+        // 次正规 / 下溢：以隐含位补 1 后右移到 half 尾数区。
+        if e < -10 {
+            return sign; // 过小，舍入为 0
+        }
+        let m = mant | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let mut q = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        if rem > half || (rem == half && (q & 1) == 1) {
+            q += 1;
+        }
+        return sign | (q as u16);
+    }
+    // 正规数：尾数 23 → 10 位，就近舍入并处理进位到指数。
+    let mut m = mant >> 13;
+    let rem = mant & 0x1fff;
+    let mut e = e as u32;
+    if rem > 0x1000 || (rem == 0x1000 && (m & 1) == 1) {
+        m += 1;
+        if m == 0x400 {
+            m = 0;
+            e += 1;
+            if e >= 0x1f {
+                return sign | 0x7c00;
+            }
+        }
+    }
+    sign | ((e as u16) << 10) | (m as u16)
+}
+
+/// w102b：binary16 位型 → f32。
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h >> 15) & 1) as u32;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign << 31
+        } else {
+            // 次正规：规格化为正规 f32。
+            let mut e: i32 = -14;
+            let mut m = mant;
+            while (m & 0x400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            (sign << 31) | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        (sign << 31) | (0xff << 23) | (mant << 13)
+    } else {
+        (sign << 31) | ((exp + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// w102b：把 f64 字面量按 half 精度就近舍入后以 f32 返回。
+fn f16_round_to_f32(x: f64) -> f32 {
+    let f = x as f32;
+    if f.is_nan() {
+        return f32::NAN;
+    }
+    f16_bits_to_f32(f32_to_f16_bits(f))
+}
+
 /// 类型转换构造函数 → WASM ValType（如 Float32(x), Int64(x)）
 ///
 /// w55a: 补入窄整数（Int8/Int16/UInt8/UInt16）。此前仅覆盖 32/64 位与浮点，
@@ -2929,8 +3014,11 @@ impl<'a> LoweringContext<'a> {
             // w65c：带浮点后缀的字面量（`1.0f64`/`1.0f16`）。此前未处理，落到
             // 兜底 Nop，使 f64 后缀字面量参与算术时被当整数（除零误抛异常）。
             Expr::FloatSuffixed(f, s) => match s {
-                crate::ast::FloatSuffix::F16 | crate::ast::FloatSuffix::F32 =>
-                    CHIRExprKind::Float32(*f as f32),
+                // w102b：f16 字面量先按 half 精度就近舍入（cjc 口径），f32 原样。
+                crate::ast::FloatSuffix::F16 => {
+                    CHIRExprKind::Float32(f16_round_to_f32(*f))
+                }
+                crate::ast::FloatSuffix::F32 => CHIRExprKind::Float32(*f as f32),
                 crate::ast::FloatSuffix::F64 => CHIRExprKind::Float(*f),
             },
             Expr::Bool(b) => CHIRExprKind::Bool(*b),

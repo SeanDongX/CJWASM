@@ -484,6 +484,11 @@ impl Parser {
                 {
                     self.advance(); // @
                     let name = self.advance_ident().unwrap_or_default();
+                    // w102b：登记成员位派生宏名，供语义校验（无 import）做“未声明”判定
+                    // （b101_n12：`@DeriveExclude` 无 import 时 cjc 报 undeclared）。
+                    self.attr_meta
+                        .used_decl_attrs
+                        .push((name.clone(), false));
                     match name.as_str() {
                         "DeriveExclude" => m.derive_exclude = true,
                         "DeriveInclude" => m.derive_include = true,
@@ -1962,6 +1967,35 @@ impl Parser {
         })
     }
 
+    /// w102b：`@Derive[ToString]` 字段界校验——若 `ty` 明确指向本文件早先声明、
+    /// 但自身未提供 toString 的类型，返回该类型名（用于拒绝）；其余（内建可打印
+    /// 类型 / 外部导入类型 / 后置声明类型 / 未识别的容器）一律放行（`None`）。
+    ///
+    /// 保守口径：只对「已完成解析（在 `local_derive_types` 中）且无 toString
+    /// （不在 `tostring_impl_types` 中）」的本地类型报错，避免误伤导入/后置类型。
+    fn derive_field_missing_tostring(&self, ty: &Type) -> Option<String> {
+        match ty {
+            Type::Struct(name, _) => {
+                if self.local_derive_types.contains(name)
+                    && !self.tostring_impl_types.contains(name)
+                {
+                    Some(name.clone())
+                } else {
+                    None
+                }
+            }
+            Type::Option(inner)
+            | Type::Array(inner)
+            | Type::Slice(inner)
+            | Type::VArray(inner, _) => self.derive_field_missing_tostring(inner),
+            Type::Tuple(ts) => ts.iter().find_map(|t| self.derive_field_missing_tostring(t)),
+            Type::Result(a, b) => self
+                .derive_field_missing_tostring(a)
+                .or_else(|| self.derive_field_missing_tostring(b)),
+            _ => None,
+        }
+    }
+
     /// 解析结构体定义
     pub(crate) fn parse_struct(&mut self) -> Result<StructDef, ParseErrorAt> {
         self.parse_struct_with_visibility(Visibility::default(), false)
@@ -2762,7 +2796,37 @@ impl Parser {
 
         // w100a：@Derive 第一期展开（ToString / Equatable）——合成的方法与手写
         // `func T.method(this: T, ...)` 等价，统一经 pending_struct_methods 并入 functions。
+        //
+        // w102b：展开前做两项校验（对齐 cjc 实测）：
+        //  1) `@DeriveOrder[...]` 的成员合法性（不存在 / 重复 / 未覆盖全部参与成员）；
+        //  2) `@Derive[ToString]` 参与字段的类型须提供 toString（本地已知类型缺 toString 拒绝）。
         if !derive_names.is_empty() {
+            if let Some(order) = derive_order.as_deref() {
+                if let Err(msg) = crate::parser::r#macro::validate_derive_order(
+                    order,
+                    &fields,
+                    &derive_excluded,
+                    &derive_included_props,
+                ) {
+                    return self.bail(ParseError::UnexpectedToken(
+                        Token::Ident(name.clone()),
+                        msg,
+                    ));
+                }
+            }
+            if type_params.is_empty() && derive_names.iter().any(|d| d == "ToString") {
+                for f in &fields {
+                    if f.is_static || derive_excluded.contains(&f.name) {
+                        continue;
+                    }
+                    if let Some(bad) = self.derive_field_missing_tostring(&f.ty) {
+                        return self.bail(ParseError::UnexpectedToken(
+                            Token::Ident(f.name.clone()),
+                            format!("'toString' is not a member of struct '{}'", bad),
+                        ));
+                    }
+                }
+            }
             methods.extend(crate::parser::r#macro::expand_derives_for_struct(
                 &name,
                 &type_params,
@@ -2774,6 +2838,13 @@ impl Parser {
                 &self.pending_struct_methods,
                 &derive_names,
             ));
+        }
+        // w102b：登记本类型（供后续 @Derive[ToString] 字段界判定“本地类型/有 toString”）。
+        self.local_derive_types.insert(name.clone());
+        if derive_names.iter().any(|d| d == "ToString")
+            || methods.iter().any(|m| m.name == format!("{}.toString", name))
+        {
+            self.tostring_impl_types.insert(name.clone());
         }
 
         // 将 struct 内部方法存入 pending_methods，在解析完成后合并到 functions
@@ -3262,6 +3333,16 @@ impl Parser {
                 &derive_names,
             );
             self.pending_struct_methods.extend(synth);
+        }
+        // w102b：登记本枚举类型（供后续 @Derive[ToString] 字段界判定）。
+        self.local_derive_types.insert(name.clone());
+        if derive_names.iter().any(|d| d == "ToString")
+            || self
+                .pending_struct_methods
+                .iter()
+                .any(|m| m.name == format!("{}.toString", name))
+        {
+            self.tostring_impl_types.insert(name.clone());
         }
         Ok(EnumDef {
             visibility,
@@ -5551,6 +5632,16 @@ impl Parser {
                     func: f,
                 });
             }
+        }
+        // w102b：登记本类类型（供后续 @Derive[ToString] 字段界判定）。
+        self.local_derive_types.insert(class_def.name.clone());
+        if derive_names.iter().any(|d| d == "ToString")
+            || class_def
+                .methods
+                .iter()
+                .any(|m| m.func.name == "toString" || m.func.name.ends_with(".toString"))
+        {
+            self.tostring_impl_types.insert(class_def.name.clone());
         }
         Ok(class_def)
     }
