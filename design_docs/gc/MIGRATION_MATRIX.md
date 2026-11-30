@@ -1,6 +1,6 @@
 # GC 迁移完成度矩阵
 
-> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 16 更新 · 2026-11-30
+> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 17 更新 · 2026-11-30
 > 口径：默认路径 = 无 `CJWASM_GC`；`--gc` = `CJWASM_GC=1`（自动安全网）；
 > `proto` = 额外置 `CJWASM_GC_IFACE_PROTO=1`；`tuple` = 额外置
 > `CJWASM_GC_TUPLE_PROTO=1`。运行期判定一律以 wasmtime 51 实跑为准
@@ -62,6 +62,7 @@
 | 接口混用安全网 | 7c | 任一实现类未进入 GC → 整体退回线性接口 |
 | struct/enum 实现者安全网 | 9c → 16a | 自动模式仍不开启 proto；env 强制 proto 时改为装箱登记（不再整体回退） |
 | 元组安全网 | `tuple_proto_unsafe` | 元组出现在字段/枚举/非目标容器 → 关闭；15b 放宽数组元素位 |
+| 值语义深拷贝 | `deep_copy_iface_impl_value` | 仅 `proto_iface` 下对接口承载点（Let/再赋值/字面量元素/实参/返回值）的 struct 值深拷贝；默认/普通 `--gc` 零改动（17b） |
 
 ## 5. 示例索引
 
@@ -74,6 +75,8 @@
 | `gc_tuple_array.cj` | **元组元素级数组 + 元组 match**（15b） |
 | `gc_iface_struct_impl.cj` | **struct/枚举接口实现者装箱 + is/as + Array<接口>**（16a） |
 | `oop_containers_2.cj` | 接口默认方法 + open 类虚方法（16a-0 修复后 `--gc+proto` 合法） |
+| `g17_value_semantics.cj` | **接口承载点值语义深拷贝（17b）：Let/再赋值/字面量元素/实参/返回值 + is/as**，默认/`--gc`/`--gc+proto` 输出一致（198） |
+| `gc17_default_misdispatch.cj` | **默认路径接口默认方法误派发最小复现（17a 诊断，按 SKIP 处理）** |
 | `gc_set_apis.cj` | 默认路径已知基线 TRAP（非本轨道） |
 
 ## 6. 已知未迁移 / 后续
@@ -87,14 +90,36 @@
    sema 的 `type_ctx.functions` 中，直接调用点把 `this` 的 wasm 类型误标为 I32
    （实发 ref）→ 多实现者虚派发按线性 tag 读头部。修复为「接收者已是 GC ref 时
    保持 ref」。`oop_containers_2` 在 `--gc+proto` 下合法且输出 63。
-3. **线性路径 struct + 接口默认方法多实现**（阶段 17）：默认路径未把接口并入
-   struct supers，`struct Sq <: I` 未覆写默认方法时会静态解析到另一实现者
-   （如 Rect.describe）；proto 路径已修复（16a 按需挂 supers），默认路径保持
-   基线字节不变，暂列已知缺陷。
-4. **装箱值语义**：`let x: I = <struct 值>` 时先深拷贝 struct 值再装箱（16a），
-   与原变量互不影响；赋值语句/实参/数组元素等其它承载点仍共享底层对象（多为
-   临时值，无别名问题）。默认/普通 `--gc` 路径沿用既有 alias 行为（字节门禁），
-   完整覆盖留阶段 17。
+3. **线性路径 struct + 接口默认方法多实现**（阶段 17a 已诊断）：默认路径未把接口
+   并入 struct supers（`src/chir/lower.rs:3006` 的 `proto_iface` 门控），`struct
+   Sq <: I` 未覆写默认方法时会被静态解析到另一实现者（`Rect.f`），叠加
+   `src/chir/lower_expr.rs:27023` 单 distinct 静态直调。proto 路径已修复（16a 按需
+   挂 supers），默认路径保持基线字节不变。属 **compat 轨道缺陷**，本阶段仅诊断，
+   修复方案与字节影响见 [`STAGE17_DEFAULT_DISPATCH_ANALYSIS.md`](STAGE17_DEFAULT_DISPATCH_ANALYSIS.md)，
+   建议 batch-103 P1。
+4. **装箱值语义**（阶段 17b 已扩展）：`deep_copy_iface_impl_value`（复用
+   `copy_struct_value_typed`）在接口静态类型承载值语义 struct 实现者时深拷贝，
+   覆盖 Let 绑定 / 变量再赋值 / 容器字面量元素 / 实参 / 返回值；仅 `proto_iface`
+   下 emit，默认/普通 `--gc` 沿用既有 alias 行为（字节门禁，零改动）。已知限制
+   （既有、非 17b 引入）：接口类型**字段写**与显式**数组元素写**在 proto 下基线即
+   生成非法 wasm（`array.set`/字段 set 未对 i32 struct 值装箱），故 17b 示例以
+   字面量/实参/返回值/再赋值覆盖承载点；字段/元素写的装箱修复列为后续。
 5. 枚举 / `Option<值类型>` / `Result` 未迁移（枚举实现者装箱已随 16a 支持）。
 6. GC 元组仅 `(String,Int64)` 单形态；其余元组形态仍线性。
 7. 宏子系统（`@Derive` 展开产物）与 GC 树的交互未系统评估。
+
+## 7. 阶段 17 结论
+
+- **sync #28**：合并 compat-full@d8d7301（w101a 宏第二期 + w101b 包 identity +
+  design_docs）零冲突；GC 侧装箱/itable/proto 门控全部保留。门禁全绿：lib 1848/0、
+  system_test 默认 186P/1F（gc_set_apis 基线）/13S、`--gc` 187P/0F、
+  `--gc+proto` 187P/0F、确定性 196×2 全一致、conformance 正 5132/5132 负 19917。
+  默认路径 vs `/tmp/cjwasm_before17` 差异集 = w101a 三例（`public var` 成员参数布局 /
+  `@Derive` 展开）+ 新示例，均属 sync 语义修复，非预期差异：无。
+- **17a**：默认路径「接口默认方法 + 多实现者」静态误派发已定位到
+  `src/chir/lower.rs:3006` + `src/chir/lower_expr.rs:27023`，属 compat 轨道，
+  移交 batch-103（见 STAGE17_DEFAULT_DISPATCH_ANALYSIS.md）。
+- **17b**：接口承载点值语义深拷贝在 proto 下补齐（Let/再赋值/字面量元素/实参/
+  返回值），默认路径零字节改动；`g17_value_semantics.cj` 三模式一致（198）。
+- 剩余：接口字段写 / 显式数组元素写在 proto 下的装箱（既有缺陷，后续修复后
+  17b 的深拷贝即随之生效）；枚举/Option<值类型>/Result 未迁移；宏与 GC 树交互待评估。
