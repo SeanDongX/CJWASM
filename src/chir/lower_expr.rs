@@ -1389,6 +1389,36 @@ impl<'a> LoweringContext<'a> {
             }
             return self.lower_expr(&lam);
         }
+        // 阶段 20a：`Some(x)` 在期望类型为 `Option<接口>`（仅 proto_iface）下，
+        // 载荷 struct/枚举实现者若仍为线性 i32，须先按值语义深拷贝再装箱为
+        // `$IBox$<T>`（复用 16a/18a/19a 的 insert_cast_if_needed → $GObject），
+        // 使 Some 的表示就是该非空装箱 ref（可空 `$GObject` 槽的子类型）。
+        // 此前此处落入 `lower_expr` 的线性 `[tag][payload]` 盒分支，把 i32 写进
+        // `(ref null $GObject)` 槽 → proto 下非法 wasm（阶段 18 收尾二进制可复现）。
+        // 默认路径 / 普通 `--gc` 接口仍线性，proto_iface 门控保证零改动。
+        if self.gc_types.proto_iface {
+            if let (Expr::Some(inner), Some(exp)) = (expr, expected) {
+                let iface_payload = crate::chir::gc::option_inner(exp).and_then(|t| match t {
+                    Type::Struct(n, a)
+                        if a.is_empty() && self.gc_types.iface_names.contains(n) =>
+                    {
+                        Some((*t).clone())
+                    }
+                    _ => None,
+                });
+                if let Some(iface_ty) = iface_payload {
+                    let obj_wasm = self.gc_types.gc_wasm_ty(&iface_ty);
+                    let payload = self.lower_expr(inner)?;
+                    let payload = self.deep_copy_iface_impl_value(payload, Some(&iface_ty))?;
+                    let boxed = self.insert_cast_if_needed(payload, obj_wasm);
+                    return Ok(CHIRExpr::new(
+                        boxed.kind,
+                        Type::Option(Box::new(iface_ty)),
+                        obj_wasm,
+                    ));
+                }
+            }
+        }
         self.lower_expr(expr)
     }
 
