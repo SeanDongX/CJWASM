@@ -6,6 +6,17 @@ use crate::chir::type_inference::{ty_has_type_param, TypeInferenceContext};
 use std::collections::HashMap;
 use wasm_encoder::ValType;
 
+/// w105b：无载荷枚举实现者接口派发的运行期判别上界。
+///
+/// 无载荷枚举值在 CHIR/WASM 层以内联判别值（i32）表示，其值恒在
+/// `[0, 变体数)`；而堆分配指针（类/结构体实例，`__alloc` 返回 `block_ptr + 8`）
+/// 与数据段指针（字符串等，自 `DATA_SECTION_BASE = 128` 起）恒 `>= 128`。
+/// 故 `receiver < ENUM_DISC_LIMIT` 能可靠识别「无载荷枚举值」而绝不误伤指针，
+/// 用于在 type-id 派发链之前分流枚举实现者（d03/d05）。
+/// 约束：`ENUM_DISC_LIMIT <= DATA_SECTION_BASE`（见 codegen::chir_codegen），
+/// 且变体数须 `<= ENUM_DISC_LIMIT` 才会启用该分支；否则退回原派发（文档化限制）。
+const ENUM_DISC_LIMIT: i64 = 128;
+
 /// w102b：f32 → IEEE 754 binary16（half）位型（就近舍入 ties-to-even，含
 /// 次正规 / 上溢为 inf / NaN）。Float16 在 WASM 层以 f32 表示，但字面量值须先
 /// 归约到 half 可表示精度，才能与 cjc 的 `0.1f16 → 0.099976` 口径一致。
@@ -1069,6 +1080,148 @@ impl<'a> LoweringContext<'a> {
         Ok(val)
     }
 
+    /// w105d：`Option<T>` 的 Some 载荷值语义拷贝。cjc 中 `Some(x)` 复制值语义
+    /// 载荷（GC 阶段 19 alias.cj：struct 实现者经接口进 Option 后仍按值语义）。
+    /// - T 为值语义 struct：复用 `copy_struct_value_typed` 深拷贝（含 RTTI 头）。
+    /// - T 为带载荷 enum：枚举值以 12B 盒表示（disc@0 + payload@4），整体复制。
+    /// - class / String / Array 等引用语义：保持指针（与 cjc 引用语义一致）。
+    fn copy_option_payload_value(
+        &mut self,
+        val: CHIRExpr,
+        ty: &crate::ast::Type,
+    ) -> Result<CHIRExpr, String> {
+        if let crate::ast::Type::Struct(name, _) = ty {
+            if self.is_value_struct(name) {
+                return self.copy_struct_value_typed(val, ty);
+            }
+            if self.enum_defs.iter().any(|e| &e.name == name && e.has_payload()) {
+                return Ok(self.copy_enum_box_value(val, ty));
+            }
+        }
+        Ok(val)
+    }
+
+    /// w105d：复制带载荷枚举的 12B 值盒（disc@0 + payload@4..12）。
+    /// 载荷按浅拷贝复制（枚举值不可变；nesting 值语义由构造期拷贝保证）。
+    fn copy_enum_box_value(&mut self, src: CHIRExpr, ty: &crate::ast::Type) -> CHIRExpr {
+        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        let src_local = self.alloc_local_typed("__enum_copy_src".into(), ValType::I32);
+        let dst_local = self.alloc_local_typed("__enum_copy_dst".into(), ValType::I32);
+        let i_local = self.alloc_local_typed("__enum_copy_i".into(), ValType::I32);
+        let i32_local = |l: u32| CHIRExpr::new(CHIRExprKind::Local(l), crate::ast::Type::Int32, ValType::I32);
+        let addr = |base: u32, i: u32| CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Add,
+                left: Box::new(i32_local(base)),
+                right: Box::new(i32_local(i)),
+            },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
+        let mut stmts = vec![
+            crate::chir::CHIRStmt::Let {
+                local_idx: src_local,
+                value: self.insert_cast_if_needed(src, ValType::I32),
+            },
+            crate::chir::CHIRStmt::Let {
+                local_idx: dst_local,
+                value: CHIRExpr::new(
+                    CHIRExprKind::Call {
+                        func_idx: alloc_idx,
+                        args: vec![CHIRExpr::new(CHIRExprKind::Integer(12), crate::ast::Type::Int32, ValType::I32)],
+                    },
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                ),
+            },
+            crate::chir::CHIRStmt::Let {
+                local_idx: i_local,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
+            },
+        ];
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(i32_local(i_local)),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(12), crate::ast::Type::Int32, ValType::I32)),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let load = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(addr(src_local, i_local)), offset: 0, align: 2 },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
+        let store = crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::Store { ptr: Box::new(addr(dst_local, i_local)), value: Box::new(load), offset: 0, align: 2 },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        ));
+        let inc = crate::chir::CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Local(i_local),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Add,
+                    left: Box::new(i32_local(i_local)),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), crate::ast::Type::Int32, ValType::I32)),
+                },
+                crate::ast::Type::Int32,
+                ValType::I32,
+            ),
+        };
+        stmts.push(crate::chir::CHIRStmt::While {
+            cond,
+            body: crate::chir::CHIRBlock { stmts: vec![store, inc], result: None },
+        });
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts,
+                result: Some(Box::new(i32_local(dst_local))),
+            }),
+            ty.clone(),
+            ValType::I32,
+        )
+    }
+
+    /// w105d：显式 `Float16(x)` 转换。cjc 口径：先取 f32 表示，再按 binary16
+    /// 就近舍入（半程到偶）。常量直接折叠；非常量调用 `__f16_round`。
+    fn lower_float16_cast(&mut self, arg: &Expr) -> Result<CHIRExpr, String> {
+        let inner = self.lower_expr(arg)?;
+        if matches!(inner.ty, crate::ast::Type::Unit | crate::ast::Type::Nothing) {
+            return Ok(CHIRExpr::new(
+                CHIRExprKind::Float32(0.0),
+                crate::ast::Type::Float16,
+                ValType::F32,
+            ));
+        }
+        let inner = self.insert_cast_if_needed(inner, ValType::F32);
+        // 编译期常量折叠（f32 字面量，或 f64 字面量 → f32 的 Cast）。
+        let folded = match &inner.kind {
+            CHIRExprKind::Float32(v) => Some(*v),
+            CHIRExprKind::Cast { expr, from_ty: ValType::F64, to_ty: ValType::F32 } => match &expr.kind {
+                CHIRExprKind::Float(v) => Some(*v as f32),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(v) = folded {
+            return Ok(CHIRExpr::new(
+                CHIRExprKind::Float32(f16_round_to_f32(v as f64)),
+                crate::ast::Type::Float16,
+                ValType::F32,
+            ));
+        }
+        if let Some(&round_idx) = self.func_indices.get("__f16_round") {
+            return Ok(CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: round_idx, args: vec![inner] },
+                crate::ast::Type::Float16,
+                ValType::F32,
+            ));
+        }
+        Ok(CHIRExpr::new(inner.kind, crate::ast::Type::Float16, ValType::F32))
+    }
+
     /// w65c：构造一个静态类型为 `Option<inner>` 的 None 值（`[tag=0]`）。
     /// 供 `None` 字面量与 `Option<T>.None` 静态访问共用。
     fn lower_option_none(&mut self, inner: crate::ast::Type) -> CHIRExpr {
@@ -1291,7 +1444,74 @@ impl<'a> LoweringContext<'a> {
             }
             return self.lower_expr(&lam);
         }
+        // w105d：Float16 期望上下文——无后缀字面量、一元负与四则运算按 half 精度处理
+        //（cjc 口径：`let a: Float16 = 1.1` → 1.099609）。注意 AST 优化器会先把纯字面量
+        // 常量表达式按 f64 折叠（如 `0.1 + 0.2`），这类折叠值只能整体舍入一次；
+        // 逐算子 half 舍入覆盖含变量/调用的表达式。
+        if let Some(Type::Float16) = expected {
+            if let Some(r) = self.try_lower_float16_expected(expr)? {
+                return Ok(r);
+            }
+        }
         self.lower_expr(expr)
+    }
+
+    /// w105d：Float16 期望类型下的字面量/一元负/四则运算 lowering。
+    /// 返回 None 表示该表达式形态不由本路径特判，交回通用 `lower_expr`。
+    fn try_lower_float16_expected(&mut self, expr: &Expr) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::Type as AstType;
+        match expr {
+            // 无后缀浮点字面量（及已带浮点后缀的字面量）按 half 舍入。
+            Expr::Float(_) | Expr::Float32(_) | Expr::FloatSuffixed(..) => {
+                Ok(Some(self.lower_float16_cast(expr)?))
+            }
+            Expr::Unary { op, expr: inner } if matches!(op, crate::ast::UnaryOp::Neg) => {
+                let v = self.lower_expr_expected(inner, Some(&AstType::Float16))?;
+                let v = self.insert_cast_if_needed(v, ValType::F32);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Unary { op: op.clone(), expr: Box::new(v) },
+                    AstType::Float16,
+                    ValType::F32,
+                )))
+            }
+            Expr::Binary { op, left, right }
+                if matches!(
+                    op,
+                    crate::ast::BinOp::Add
+                        | crate::ast::BinOp::Sub
+                        | crate::ast::BinOp::Mul
+                        | crate::ast::BinOp::Div
+                ) =>
+            {
+                let l = self.lower_expr_expected(left, Some(&AstType::Float16))?;
+                let r = self.lower_expr_expected(right, Some(&AstType::Float16))?;
+                let l = self.insert_cast_if_needed(l, ValType::F32);
+                let r = self.insert_cast_if_needed(r, ValType::F32);
+                let bin = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: op.clone(),
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    },
+                    AstType::Float16,
+                    ValType::F32,
+                );
+                Ok(Some(self.wrap_f16_round(bin)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// w105d：为 f32 表达式套 `__f16_round`（运行时助手缺失时原样返回）。
+    fn wrap_f16_round(&self, e: CHIRExpr) -> CHIRExpr {
+        match self.func_indices.get("__f16_round").copied() {
+            Some(idx) => CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: idx, args: vec![e] },
+                crate::ast::Type::Float16,
+                ValType::F32,
+            ),
+            None => e,
+        }
     }
 
     /// w90b（D4）：在调用点求值默认参数表达式，并按 cjc 语义把「已绑定前序
@@ -2069,7 +2289,24 @@ impl<'a> LoweringContext<'a> {
             Type::Qualified(parts) => parts.last().cloned()?,
             _ => return None,
         };
-        let mut search = Some(cls);
+        // w105a：泛型实例的静态类型经字段布局/类型推断路径保留为
+        // `Struct("Inner", [Int64])`（模板名 + 实参），而按其实现的特化方法登记在
+        // mangled 名 `Inner$Int64` 下。插值/println 此前直接用模板名查
+        // `Inner.toString`，命中保留的泛型模板方法（载荷类型停在 TypeParam →
+        // 输出空/NUL）。这里先按派发名（与 MethodCall 的 dispatch_class_name 同源）
+        // 查特化方法，未命中再回退模板名，保持非泛型/未特化类型原行为。
+        let mangled = self.dispatch_class_name(ty, &cls);
+        if mangled != cls {
+            if let Some(found) = self.tostring_func_idx_for_cls(&mangled) {
+                return Some(found);
+            }
+        }
+        self.tostring_func_idx_for_cls(&cls)
+    }
+
+    /// w105a：`tostring_func_idx_for` 的按起始类名查找（含父类链）。
+    fn tostring_func_idx_for_cls(&self, start: &str) -> Option<(u32, Type)> {
+        let mut search = Some(start.to_string());
         while let Some(c) = search {
             let mut_arity = format!("{}.toString$1", c);
             let plain = format!("{}.toString", c);
@@ -3927,6 +4164,10 @@ impl<'a> LoweringContext<'a> {
                             ));
                         }
                     }
+                }
+                // w105d：显式 `Float16(x)` 转换（half 精度舍入，与 cjc 一致）。
+                if name == "Float16" && args.len() == 1 && named_args.is_empty() {
+                    return self.lower_float16_cast(&args[0]);
                 }
                 // 类型转换构造函数：Float32(x), Float64(x), Int32(x), Int64(x)
                 if let Some(to_wasm) = type_cast_wasm(name) {
@@ -7795,6 +8036,9 @@ impl<'a> LoweringContext<'a> {
                         ValType::I32,
                     ));
                 }
+                // w105d：值语义载荷（struct / 带载荷 enum）按值拷贝，避免 Some
+                // 载荷与源变量别名（cjc 值语义；GC 阶段 19 alias.cj 默认路径修复）。
+                let inner_chir = self.copy_option_payload_value(inner_chir, &inner_ty)?;
                 let value_wasm = inner_chir.wasm_ty;
                 let value_size: i64 = if value_wasm == ValType::I64 || value_wasm == ValType::F64 { 8 } else { 4 };
                 let total_size = 4 + value_size;
@@ -21264,6 +21508,59 @@ impl<'a> LoweringContext<'a> {
         None
     }
 
+    /// w105b：混合实现者接口中「无载荷枚举实现者」的唯一派发目标。
+    ///
+    /// 当 `static_cls`（接口）的全部枚举实现者都是无载荷枚举（值以内联判别值
+    /// `[0, 变体数)` 表示）且解析到同一实现函数时，返回 `(函数索引, 修饰名)`：
+    /// 供 `build_virtual_dispatch_args` 在 type-id 链之前插入
+    /// `receiver < ENUM_DISC_LIMIT` 分支，从而让 enum 值运行期可靠分流到枚举
+    /// 实现（d03/d05：struct/class 实现者为堆指针，与之错开）。
+    ///
+    /// 以下情况返回 None（保持既有派发行为，作为文档化限制）：
+    /// - 任一枚举实现者带载荷（值是指针，`receiver < LIMIT` 无法区分）；
+    /// - 枚举实现者解析到多个不同实现（内联判别值跨枚举重叠，无法按值区分）；
+    /// - 变体数 > `ENUM_DISC_LIMIT`（判别值可能落入指针地址区间）；
+    /// - 枚举实例无对应 `EnumDef`（如泛型单态化实例 `Box$Int64`）或解析失败。
+    fn enum_dispatch_candidate(
+        &self,
+        static_cls: &str,
+        method: &str,
+        arity: usize,
+    ) -> Option<(u32, String)> {
+        let mut fis: Vec<u32> = Vec::new();
+        let mut key: Option<String> = None;
+        for (en, iface) in &self.class_dispatch.enum_impls {
+            if !(iface.as_str() == static_cls
+                || self.class_dispatch.is_subtype(iface.as_str(), static_cls))
+            {
+                continue;
+            }
+            let Some(ed) = self.enum_defs.iter().find(|e| &e.name == en) else {
+                return None;
+            };
+            if ed.has_payload() {
+                return None;
+            }
+            if ed.variants.len() as i64 > ENUM_DISC_LIMIT {
+                return None;
+            }
+            let Some((fi, k)) = self.resolve_class_method(en, method, arity) else {
+                return None;
+            };
+            if !fis.contains(&fi) {
+                fis.push(fi);
+                if key.is_none() {
+                    key = Some(k);
+                }
+            }
+        }
+        if fis.len() == 1 {
+            Some((fis[0], key.unwrap_or_default()))
+        } else {
+            None
+        }
+    }
+
     /// w65c：严格按 arity 匹配某类（含父类链）上的方法（仅命中 `name$arity`
     /// 修饰名，不回退裸名）。用于一元运算符（`-`/`!`/`~`）与调用运算符等
     /// 「与二元同名但 arity 不同」的重载：parser 把一元 `-` 与二元 `-` 都命名
@@ -21704,11 +22001,19 @@ impl<'a> LoweringContext<'a> {
                 ret_ty, ret_wasm,
             ));
         }
+        // w105b：混合实现者中的无载荷枚举实现者（值 = 内联判别值，见 ENUM_DISC_LIMIT）。
+        // 与类/结构体候选合并入 `distinct`：若与指针候选同实现则仍可静态直调，
+        // 否则在下方 type-id 链外层追加「枚举值」分支。
+        let enum_branch: Option<(u32, String)> =
+            self.enum_dispatch_candidate(static_cls, method, arity);
         let mut distinct: Vec<u32> = cands.iter().map(|&(_, f, _)| f).collect();
+        if let Some((efi, _)) = &enum_branch {
+            distinct.push(*efi);
+        }
         distinct.sort_unstable();
         distinct.dedup();
         if distinct.len() == 1 {
-            // 所有候选解析到同一实现：直接静态调用（无需读 tag）
+            // 所有候选（含枚举实现）解析到同一实现：直接静态调用（无需读 tag）
             return Some(CHIRExpr::new(
                 CHIRExprKind::Call { func_idx: distinct[0], args: call_args },
                 ret_ty, ret_wasm,
@@ -21744,6 +22049,31 @@ impl<'a> LoweringContext<'a> {
             );
             let call = CHIRExpr::new(
                 CHIRExprKind::Call { func_idx: *fi, args: recv_args.clone() },
+                ret_ty.clone(), ret_wasm,
+            );
+            let then_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(call)) };
+            let else_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(acc)) };
+            acc = CHIRExpr::new(
+                CHIRExprKind::If { cond: Box::new(cond), then_block, else_block: Some(else_block) },
+                ret_ty.clone(), ret_wasm,
+            );
+        }
+        // w105b：枚举值（无载荷，receiver < ENUM_DISC_LIMIT）置于最外层先判定，
+        // 避免把内联判别值当指针读取 type-id 头；指针候选（>= 128）走 else 链。
+        if let Some((efi, _)) = &enum_branch {
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Lt,
+                    left: Box::new(recv_local()),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(ENUM_DISC_LIMIT),
+                        crate::ast::Type::Int32, ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool, ValType::I32,
+            );
+            let call = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: *efi, args: recv_args.clone() },
                 ret_ty.clone(), ret_wasm,
             );
             let then_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(call)) };
@@ -25936,6 +26266,31 @@ mod tests {
     }
 
     #[test]
+    fn test_tostring_func_idx_prefers_mangled_generic_instance() {
+        let type_ctx = TypeInferenceContext::new();
+        let mut fi = HashMap::new();
+        fi.insert("Inner.toString".to_string(), 10u32);
+        fi.insert("Inner$Int64.toString".to_string(), 20u32);
+        fi.insert("Plain.toString".to_string(), 30u32);
+        let fp = HashMap::new();
+        let mut so: HashMap<String, HashMap<String, u32>> = HashMap::new();
+        so.insert("Inner$Int64".to_string(), HashMap::new());
+        let co = HashMap::new();
+        let ci = HashMap::new();
+        let ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        // 泛型实例（模板名 + 实参）应解析到 mangled 特化方法，而非泛型模板。
+        let generic = crate::ast::Type::Struct("Inner".into(), vec![crate::ast::Type::Int64]);
+        assert_eq!(ctx.tostring_func_idx_for(&generic).map(|(i, _)| i), Some(20));
+        // 非泛型类型原行为。
+        let plain = crate::ast::Type::Struct("Plain".into(), vec![]);
+        assert_eq!(ctx.tostring_func_idx_for(&plain).map(|(i, _)| i), Some(30));
+        // 未登记特化的泛型实例回退模板名方法。
+        let untaken = crate::ast::Type::Struct("Inner".into(), vec![crate::ast::Type::String]);
+        assert_eq!(ctx.tostring_func_idx_for(&untaken).map(|(i, _)| i), Some(10));
+    }
+
+    #[test]
     fn test_lower_interpolate_expr() {
         let type_ctx = TypeInferenceContext::new();
         let fi = HashMap::new(); let fp = HashMap::new();
@@ -28027,5 +28382,81 @@ mod tests {
             }
             other => panic!("期望 Variant 模式，实得 {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_w105d_float16_cast_rounds_to_half() {
+        // `Float16(1.1)` 须按 binary16 就近舍入（cjc 口径 1.099609）。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let call = Expr::Call {
+            name: "Float16".to_string(),
+            type_args: None,
+            args: vec![Expr::Float(1.1)],
+            named_args: vec![],
+        };
+        let chir = ctx.lower_expr(&call).unwrap();
+        assert_eq!(chir.ty, Type::Float16);
+        assert_eq!(chir.wasm_ty, ValType::F32);
+        match chir.kind {
+            CHIRExprKind::Float32(v) => {
+                assert!((v - 1.099609375f32).abs() < 1e-7, "应舍入为 1.099609，实得 {}", v)
+            }
+            other => panic!("常量 Float16(x) 应折叠为 Float32，实得 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_w105d_float16_expected_literal_rounds() {
+        // Float16 期望上下文中的无后缀字面量同样按 half 舍入。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let chir = ctx
+            .lower_expr_expected(&Expr::Float(0.1), Some(&Type::Float16))
+            .unwrap();
+        assert_eq!(chir.ty, Type::Float16);
+        match chir.kind {
+            CHIRExprKind::Float32(v) => {
+                assert!((v - 0.0999755859375f32).abs() < 1e-9, "0.1f16 应为 0.099976，实得 {}", v)
+            }
+            other => panic!("期望 Float32 常量，实得 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_w105d_option_some_copies_value_struct() {
+        // Some(struct) 载荷须按值拷贝（copy_struct_value_typed 生成复制循环）。
+        // While 计数：main epilogue 1 + `var p = P(1)` 绑定值拷贝 1
+        // + Some 载荷拷贝 1 = 3。
+        let p = parse_and_lower(
+            "struct P {\n  var x: Int64\n  init(x: Int64) { this.x = x }\n}\nmain() {\n  var p = P(1)\n  let o: Option<P> = Some(p)\n  p.x = 9\n}\n",
+        );
+        let f = p.functions.iter().find(|f| f.name == "main").unwrap();
+        let dbg = format!("{:?}", f.body);
+        assert_eq!(dbg.matches("While").count(), 3, "Some(struct) 应额外生成值拷贝循环");
+    }
+
+    #[test]
+    fn test_w105d_option_some_scalar_no_copy() {
+        // 标量载荷不得引入复制循环（仅 main epilogue 自带的 1 个 While）。
+        let p = parse_and_lower("main() {\n  let o: Option<Int64> = Some(5)\n}\n");
+        let f = p.functions.iter().find(|f| f.name == "main").unwrap();
+        let dbg = format!("{:?}", f.body);
+        assert_eq!(dbg.matches("While").count(), 1, "Some(Int64) 不应生成复制循环");
+    }
+
+    #[test]
+    fn test_w105d_option_some_copies_payload_enum_box() {
+        // 带载荷枚举值以 12B 盒存放，Some(enum) 须复制该盒（额外 1 个 While）。
+        let p = parse_and_lower(
+            "enum E {\n  A(Int64) | B\n}\nmain() {\n  let o: Option<E> = Some(E.A(1))\n}\n",
+        );
+        let f = p.functions.iter().find(|f| f.name == "main").unwrap();
+        let dbg = format!("{:?}", f.body);
+        assert_eq!(dbg.matches("While").count(), 2, "Some(带载荷 enum) 应生成 12B 盒复制循环");
     }
 }

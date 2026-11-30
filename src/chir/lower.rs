@@ -1878,7 +1878,10 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     for struct_def in &program.structs {
         let mut offsets = HashMap::new();
         let mut offset = if struct_rtti_set.contains(&struct_def.name) { 4u32 } else { 0u32 };
-        for field in &struct_def.fields {
+        // w105c：static 字段是模块级全局槽（`__static_<S>_<f>`），不占实例布局，
+        // 从实例字段偏移计算中排除（否则会虚增实例大小、并使其后的实例字段偏移
+        // 与 cjc 不一致）。class 布局保持既有行为不动。
+        for field in struct_def.fields.iter().filter(|f| !f.is_static) {
             offsets.insert(field.name.clone(), offset);
             offset += field.ty.size() as u32;
         }
@@ -1903,7 +1906,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         let mut offsets = HashMap::new();
         let mut info = HashMap::new();
         let mut offset = if struct_rtti_set.contains(&struct_def.name) { 4u32 } else { 0u32 };
-        for field in &struct_def.fields {
+        // w105c：与上方 struct_field_offsets 保持一致，static 字段不占实例布局。
+        for field in struct_def.fields.iter().filter(|f| !f.is_static) {
             offsets.insert(field.name.clone(), offset);
             info.insert(field.name.clone(), (offset, field.ty.clone()));
             offset += field.ty.size() as u32;
@@ -2338,6 +2342,10 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             static_field_types.insert(s.name.clone(), sf);
             static_method_class.insert(format!("{}.__static_fields_init", s.name), s.name.clone());
         }
+        // w105c：struct 的 `static init() { ... }` 以 `S.__static_init` 形式存在，
+        // 体内裸引用静态字段（`x = 9`）须按 S 的静态上下文解析到 `__static_S_x`
+        // 全局槽。与 class 路径一致无条件登记（不存在该函数时映射无副作用）。
+        static_method_class.insert(format!("{}.__static_init", s.name), s.name.clone());
     }
     // w88b：extend 的 static 成员同样处于被扩展类型的静态上下文——扩展体内
     // 裸引用被扩展类型的 static 字段/属性（`extend Foo { static func setP(v) { p = v } }`）
@@ -5850,6 +5858,46 @@ mod tests {
     }
 
     #[test]
+    fn test_w105c_struct_static_init_synthesized_without_throw() {
+        // w105c：struct 的 static init 体即使不含 throw 也应合成 `S.__static_init`
+        // 并在启动序执行；体内裸引用静态字段按 S 的静态上下文降低到全局槽。
+        let p = parse_and_lower(
+            "struct S {\n static var x: Int64 = 0\n static init() { x = 9 }\n}\nmain() {\n println(S.x)\n}",
+        );
+        let f = p.functions.iter()
+            .find(|f| f.name == "S.__static_init")
+            .expect("非抛 struct static init 应合成为 S.__static_init");
+        assert!(!f.body.stmts.is_empty(), "static init 体不应为空");
+        let dump = format!("{:?}", f.body);
+        assert!(
+            dump.contains("__static_S_x"),
+            "static init 中 `x = 9` 应写入全局槽 __static_S_x，实际 {dump}"
+        );
+        assert!(
+            dump.contains("Integer(9)"),
+            "static init 应写入 9，实际 {dump}"
+        );
+    }
+
+    #[test]
+    fn test_w105c_struct_static_field_excluded_from_instance_layout() {
+        // w105c：struct static 字段不占实例布局——a@0、b@8（旧布局 b@16）。
+        let p = parse_and_lower(
+            "struct S {\n var a: Int64 = 1\n static var tag: Int64 = 2\n var b: Int64 = 3\n}\nmain() {\n let s = S()\n println(s.b)\n}",
+        );
+        let main = p.functions.iter().find(|f| f.name == "main").expect("main 应存在");
+        let dump = format!("{:?}", main.body);
+        assert!(
+            dump.contains("offset: 8"),
+            "实例字段 b 应位于偏移 8（static 字段不占槽），实际 {dump}"
+        );
+        assert!(
+            !dump.contains("offset: 16"),
+            "实例字段不应因 static 字段后移到偏移 16，实际 {dump}"
+        );
+    }
+
+    #[test]
     fn test_nested_lambda_captures_outer_param() {
         // D13：嵌套 λ 捕获外层 λ 形参 —— 内层 λ 合成函数的捕获列表应含 i。
         let p = parse_and_lower(
@@ -5913,6 +5961,43 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted, "RTTI 名集合应确定性排序");
+    }
+
+    #[test]
+    fn test_w105b_enum_default_iface_mixed_dispatch() {
+        // w105b：接口同时由 struct（覆写 f）与无载荷 enum（复用默认 f）实现时，
+        // 枚举值以内联判别值（i32）表示、struct 实例是堆指针；派发须在 type-id 链
+        // 之前以 `receiver < 128` 先分流枚举值到枚举实现（I.f），否则枚举值被当作
+        // struct 指针调用覆写者 S.f、读错字段（d03 打印 0）。
+        let src = "interface I {\n func f(): Int64 { return 100 }\n}\n\
+             enum E <: I {\n | Red\n | Blue\n }\n\
+             struct S <: I {\n let s: Int64\n init(s: Int64) { this.s = s }\n public func f(): Int64 { return s }\n }\n\
+             main(): Int64 {\n let a: I = E.Red\n let b: I = S(7)\n return a.f() + b.f()\n}";
+        let p = parse_and_lower(src);
+        const IMPORT_OFFSET: usize = 4;
+        let idx_of = |n: &str| {
+            p.functions
+                .iter()
+                .position(|f| f.name == n)
+                .map(|i| i + IMPORT_OFFSET)
+                .unwrap_or_else(|| panic!("缺少函数 {n}"))
+        };
+        let if_f = idx_of("I.f");
+        let s_f = idx_of("S.f");
+        let main = p.functions.iter().find(|f| f.name == "main").expect("main 应存在");
+        let dbg = format!("{:?}", main.body);
+        assert!(
+            dbg.contains(&format!("func_idx: {}", if_f)),
+            "枚举实现应派发到接口默认方法 I.f(func_idx={if_f})"
+        );
+        assert!(
+            dbg.contains(&format!("func_idx: {}", s_f)),
+            "struct 覆写者候选应保留 S.f(func_idx={s_f})"
+        );
+        assert!(
+            dbg.contains("Lt"),
+            "应以 `receiver < 128` 判别无载荷枚举值（首分枚举分支）: {dbg}"
+        );
     }
 
     #[test]
