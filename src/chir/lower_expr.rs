@@ -21566,9 +21566,21 @@ impl<'a> LoweringContext<'a> {
                     // 元组载荷（`Rect(w, h)`）暂不绑定（仍做 tag 测试），避免错绑。
                     if has_payload {
                         if let Some(pl) = payload {
-                            let spec_whole = ed
-                                .variant_payload(variant_name)
-                                .map(|pt| self.specialize_payload_type(pt, &ed.name, et.as_ref()));
+                            // w116a：内建 Option<T> 的合成变体定义载荷是 Int64 占位，
+                            // 元组元素位置的 `Some(x)` 子模式此前未按元素类型 T 特化，
+                            // x 被登记为 Int64 → String 载荷按整数打印指针、I64 读取
+                            // 越过 4 字节载荷（读回垃圾）。与顶层 Variant 分支一致，
+                            // Some 的载荷类型以元素内层 T 为准。
+                            let opt_inner = if variant_name == "Some" {
+                                et.as_ref().and_then(Self::option_payload_type)
+                            } else {
+                                None
+                            };
+                            let spec_whole = opt_inner.or_else(|| {
+                                ed.variant_payload(variant_name).map(|pt| {
+                                    self.specialize_payload_type(pt, &ed.name, et.as_ref())
+                                })
+                            });
                             match pl.as_ref() {
                                 crate::ast::Pattern::Binding(bname) if bname != "_" => {
                                     if let Some(pt) = spec_whole {
@@ -29915,6 +29927,26 @@ mod tests {
         let f = p.functions.iter().find(|f| f.name == "main").unwrap();
         let dbg = format!("{:?}", f.body);
         assert_eq!(dbg.matches("While").count(), 1, "Some(Int64) 不应生成复制循环");
+    }
+
+    #[test]
+    fn test_w116a_tuple_option_payload_binds_inner_type() {
+        // w116a：元组元素位置的 `Some(s)` 子模式，载荷类型须以元素内层 T 为准
+        //（内建 Option 合成定义载荷是 Int64 占位）。Option<String> 的 s 应按
+        // I32（字符串引用）绑定；此前按 Int64 → I64 读取越过 4 字节载荷，打印垃圾。
+        let p = parse_and_lower(
+            "main() {\n  let t: (Int64, Option<String>) = (7, Some(\"v\"))\n  match (t) {\n    case (n, Some(s)) => println(s)\n    case (n, None) => ()\n  }\n}\n",
+        );
+        let f = p.functions.iter().find(|f| f.name == "main").unwrap();
+        let dbg = format!("{:?}", f.body);
+        let idx = dbg.find("VariantPayload").expect("应生成元组元素变体载荷绑定");
+        let seg = &dbg[idx..(idx + 200).min(dbg.len())];
+        assert!(
+            seg.contains("wasm_ty: I32"),
+            "Option<String> 的 Some 载荷应按 I32 绑定，实得: {}",
+            seg
+        );
+        assert!(!seg.contains("wasm_ty: I64"), "不应按 I64 读取字符串载荷: {}", seg);
     }
 
     #[test]

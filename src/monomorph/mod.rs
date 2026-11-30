@@ -2403,9 +2403,21 @@ fn unify_static_tp(param: &Type, actual: &Type, bindings: &mut HashMap<String, T
 /// 方法级泛型实参并收集（与显式 `method<T>` 的收集结果合并去重）。
 fn scan_implicit_static_method_calls(
     stmts: &[Stmt],
+    params: &[Param],
     program: &Program,
     out: &mut HashSet<(String, Vec<Type>)>,
 ) {
+    // w116a：登记外层形参与带注解/可推断的局部变量类型，使隐式静态泛型调用
+    //（`Wrap<String>.wrap(n)` 的 n 为变量/构造转换）也能按实参静态类型推断
+    // 方法级类型实参。此前仅用空局部表，变量实参推断失败 → 方法实例不收集，
+    // 调用点落到泛型模板，返回值按类级实参误判（读零值/类型错配）。
+    let mut locals: HashMap<String, Type> = HashMap::new();
+    for p in params {
+        if !matches!(p.ty, Type::TypeParam(_)) {
+            locals.insert(p.name.clone(), p.ty.clone());
+        }
+    }
+    collect_annot_locals(stmts, &mut locals);
     for s in stmts {
         s.walk(&mut |e: &Expr| {
             let Expr::MethodCall {
@@ -2504,12 +2516,11 @@ fn scan_implicit_static_method_calls(
                         subst,
                     )
                 };
-            let empty_locals: HashMap<String, Type> = HashMap::new();
             let mut bindings: HashMap<String, Type> = HashMap::new();
             for (pty, a) in param_tys.iter().zip(args.iter()) {
                 let pty = substitute_type(pty, &class_subst);
-                let at = infer_static_arg_ast_type(a)
-                    .or_else(|| deep_expr_ast_ty(a, &empty_locals, program));
+                let at = deep_expr_ast_ty(a, &locals, program)
+                    .or_else(|| infer_static_arg_ast_type(a));
                 if let Some(at) = at {
                     unify_static_tp(&pty, &at, &mut bindings);
                 }
@@ -2716,6 +2727,29 @@ fn builtin_method_return_ty(recv: &Type, method: &str) -> Option<Type> {
     }
 }
 
+/// w116a：内建标量类型名 → AST 类型（用于 `Int64(x)` 之类构造调用实参推断）。
+fn core_scalar_ast_type(name: &str) -> Option<Type> {
+    match name {
+        "Int8" => Option::Some(Type::Int8),
+        "Int16" => Option::Some(Type::Int16),
+        "Int32" => Option::Some(Type::Int32),
+        "Int64" => Option::Some(Type::Int64),
+        "IntNative" => Option::Some(Type::IntNative),
+        "UInt8" => Option::Some(Type::UInt8),
+        "UInt16" => Option::Some(Type::UInt16),
+        "UInt32" => Option::Some(Type::UInt32),
+        "UInt64" => Option::Some(Type::UInt64),
+        "UIntNative" => Option::Some(Type::UIntNative),
+        "Float16" => Option::Some(Type::Float16),
+        "Float32" => Option::Some(Type::Float32),
+        "Float64" => Option::Some(Type::Float64),
+        "Bool" => Option::Some(Type::Bool),
+        "Rune" => Option::Some(Type::Rune),
+        "String" => Option::Some(Type::String),
+        _ => Option::None,
+    }
+}
+
 fn deep_expr_ast_ty(
     e: &Expr,
     locals: &HashMap<String, Type>,
@@ -2731,6 +2765,12 @@ fn deep_expr_ast_ty(
         E::Rune(_) => Option::Some(Type::Rune),
         E::String(_) | E::Interpolate(_) => Option::Some(Type::String),
         E::Cast { target_ty, .. } => Option::Some(target_ty.clone()),
+        // w116a：内建标量类型转换 `Int64(x)`/`UInt32(r)` 等（parser 归为 Call）。
+        E::Call { name, type_args: None, args, named_args }
+            if named_args.is_empty() && args.len() == 1 =>
+        {
+            core_scalar_ast_type(name)
+        }
         E::Some(inner) => {
             deep_expr_ast_ty(inner, locals, program).map(|t| Type::Option(Box::new(t)))
         }
@@ -2760,6 +2800,11 @@ fn deep_expr_ast_ty(
         }
         E::Unary { expr, .. } => deep_expr_ast_ty(expr, locals, program),
         E::ConstructorCall { name, type_args, .. } | E::StructInit { name, type_args, .. } => {
+            if type_args.is_none() {
+                if let Option::Some(t) = core_scalar_ast_type(name) {
+                    return Option::Some(t);
+                }
+            }
             match type_args {
                 Option::Some(tas) if !tas.iter().any(contains_type_param) => {
                     Option::Some(Type::Struct(name.clone(), tas.clone()))
@@ -3081,42 +3126,42 @@ fn collect_method_insts(program: &Program) -> Vec<(String, Vec<Type>)> {
     let mut raw: HashSet<(String, Vec<Type>)> = HashSet::new();
     for f in &program.functions {
         scan_method_calls(&f.body, program, &mut raw);
-        scan_implicit_static_method_calls(&f.body, program, &mut raw);
+        scan_implicit_static_method_calls(&f.body, &f.params, program, &mut raw);
     }
     for c in &program.classes {
         for m in &c.methods {
             scan_method_calls(&m.func.body, program, &mut raw);
-            scan_implicit_static_method_calls(&m.func.body, program, &mut raw);
+            scan_implicit_static_method_calls(&m.func.body, &m.func.params, program, &mut raw);
         }
         if let Some(i) = &c.init {
             scan_method_calls(&i.body, program, &mut raw);
-            scan_implicit_static_method_calls(&i.body, program, &mut raw);
+            scan_implicit_static_method_calls(&i.body, &i.params, program, &mut raw);
         }
         for i in &c.inits {
             scan_method_calls(&i.body, program, &mut raw);
-            scan_implicit_static_method_calls(&i.body, program, &mut raw);
+            scan_implicit_static_method_calls(&i.body, &i.params, program, &mut raw);
         }
         if let Some(d) = &c.deinit {
             scan_method_calls(d, program, &mut raw);
-            scan_implicit_static_method_calls(d, program, &mut raw);
+            scan_implicit_static_method_calls(d, &[], program, &mut raw);
         }
         if let Some(s) = &c.static_init {
             scan_method_calls(s, program, &mut raw);
-            scan_implicit_static_method_calls(s, program, &mut raw);
+            scan_implicit_static_method_calls(s, &[], program, &mut raw);
         }
     }
     for it in &program.interfaces {
         for m in &it.methods {
             if let Some(b) = &m.default_body {
                 scan_method_calls(b, program, &mut raw);
-                scan_implicit_static_method_calls(b, program, &mut raw);
+                scan_implicit_static_method_calls(b, &m.params, program, &mut raw);
             }
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
             scan_method_calls(&m.body, program, &mut raw);
-            scan_implicit_static_method_calls(&m.body, program, &mut raw);
+            scan_implicit_static_method_calls(&m.body, &m.params, program, &mut raw);
         }
     }
     // w75b（项 4）：`b.map { s => s.size }` —— 实例方法泛型实参由 λ 体返回类型推断
@@ -7023,6 +7068,33 @@ is_c: false,
         });
         assert!(seen.iter().any(|n| n == "cmpP"), "named arg 中的函数引用未被访问");
         assert!(seen.iter().any(|n| n == "xs"));
+    }
+
+    /// w116a：隐式静态泛型方法调用（`Wrap<String>.wrap(n)`）的实参为变量 /
+    /// 内建标量构造（`Int64(5)`）时，方法级类型实参应能由局部类型推断并收集，
+    /// 生成 `Wrap$String.wrap$Int64`（此前只认字面量，变量实参漏收集 → 调用点
+    /// 落回模板按类级实参误判返回类型）。
+    #[test]
+    fn test_w116a_implicit_static_generic_var_arg() {
+        let src = "\
+struct Wrap<T> {
+    Wrap(let v: T) {}
+    static func wrap<U>(x: U): Wrap<U> { return Wrap<U>(x) }
+}
+main() {
+    let n: Int64 = 4
+    let a = Wrap<String>.wrap(n)
+    let b = Wrap<String>.wrap(Int64(5))
+    let c: (Int64, Option<String>) = (1, Some(\"v\"))
+}
+";
+        let mut program = crate::pipeline::parse_source_ast(src).expect("语法解析应成功");
+        monomorphize_program(&mut program);
+        assert!(
+            program.functions.iter().any(|f| f.name == "Wrap$String.wrap$Int64"),
+            "变量/构造转换实参应推断出 wrap$Int64，得到函数: {:?}",
+            program.functions.iter().map(|f| f.name.as_str()).filter(|n| n.contains("Wrap")).collect::<Vec<_>>()
+        );
     }
 }
 
