@@ -23624,6 +23624,23 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Qualified(parts) => parts.last()?.clone(),
             _ => return None,
         };
+        // w114a：`r is Range<Int64>`。Range 值（字面量或变量）静态类型为
+        // `Type::Range` / `Struct("Range", ..)`，但 Range 不是 class/struct RTTI
+        // 类型，此前落入 None → 恒 false（cjc 为 true）。Range<T> 的 T 受
+        // Countable 约束（cjwasm 中仅有 Int64 Range 值），按元素类型一致判定。
+        if target_cls == "Range" {
+            if let crate::ast::Type::Struct(_, rargs) = target {
+                let subj_is_range = matches!(&subj.ty, crate::ast::Type::Range)
+                    || matches!(&subj.ty, crate::ast::Type::Struct(m, _) if m == "Range");
+                let elem_ok = rargs.is_empty()
+                    || matches!(rargs.as_slice(), [crate::ast::Type::Int64]);
+                let v = if subj_is_range && elem_ok { 1 } else { 0 };
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Integer(v),
+                    crate::ast::Type::Bool, ValType::I32,
+                ));
+            }
+        }
         // w108b：目标类型为枚举（`x is E` / `i is E` / `any is E`）。
         // 枚举类型判别此前整体缺失（落入 Nop → 恒 false，cjc 为 true）。
         if let Some((span, has_payload)) = self.enum_disc_info(&target_cls) {

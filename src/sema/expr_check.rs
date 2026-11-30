@@ -5238,6 +5238,7 @@ fn is_core_type_name(name: &str) -> bool {
         name,
         "Object"
             | "Any"
+            | "Box"
             | "Nothing"
             | "Unit"
             | "String"

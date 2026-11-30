@@ -1054,6 +1054,36 @@ impl Parser {
                             optional: false,
                         };
                     } else if self.check(&Token::Lt) && self.looks_like_generic_method_call() {
+                        // w114a：枚举构造器后不能带泛型实参（`E.Day<String, Bool>(...)`，
+                        // 2.1.11.2(13)：type arguments cannot appear after 'Day' when
+                        // enum type 'E' is given）。该形态在 w114a 前整体退化为比较链
+                        // 而偶然报语法错误；嵌套泛型调用解析会把它当普通泛型方法调用
+                        // 接受，这里显式拒绝。
+                        let enum_owner = match &expr {
+                            Expr::Var(n) if self.enum_names.contains(n.as_str()) => {
+                                Some(n.clone())
+                            }
+                            Expr::Call { name: owner, args, .. }
+                                if args.is_empty()
+                                    && self.enum_names.contains(owner.as_str()) =>
+                            {
+                                Some(owner.clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(owner) = enum_owner {
+                            if self
+                                .enum_variants
+                                .get(&owner)
+                                .map_or(false, |s| s.contains(&name))
+                            {
+                                return self.bail(ParseError::UnexpectedToken(
+                                    Token::Lt,
+                                    "枚举类型已给出时，构造器后不能再写类型实参（2.1.11.2(13)）"
+                                        .to_string(),
+                                ));
+                            }
+                        }
                         // 泛型方法调用 obj.method<T>(args)
                         // 只有当 < 后面看起来像类型参数时才解析
                         self.advance();
@@ -2629,7 +2659,12 @@ impl Parser {
                                     matches!(self.peek_at(2), Some(Token::Lt))
                                         || (lower_member && matches!(self.peek_at(2), Some(Token::LParen)))
                                 }
-                                && !self.enum_names.contains(name.as_str())
+                                && (!self.enum_names.contains(name.as_str())
+                                    // w114a：枚举前缀上的显式泛型静态方法调用
+                                    // （`E<Int64>.of<String>(...)`）也必须保留类前缀实参。
+                                    // 枚举限定访问的歧义只存在于变体形态（大写成员、无
+                                    // `<`），`.member<` 必为泛型方法调用。
+                                    || matches!(self.peek_at(2), Some(Token::Lt)))
                             {
                                 if let Some(tas) = type_args.clone() {
                                     if !tas.is_empty() {
@@ -4124,7 +4159,16 @@ impl Parser {
         // 对于标识符，只有当 <Ident> 后面紧跟 > 或 , 时才认为是泛型类型实参
         // 否则（如 < range.start）视为比较运算符
         if matches!(next, Token::Ident(_)) {
-            return matches!(self.peek_at(2), Some(Token::Gt | Token::Comma));
+            if matches!(self.peek_at(2), Some(Token::Gt | Token::Comma)) {
+                return true;
+            }
+            // w114a：标识符类型实参本身带嵌套泛型实参（`m<Gen<Int64>>(...)`）时，
+            // `<` 后的第二个 token 是 `<`。此前直接判为非泛型调用，整段被当作
+            // `<`/`>` 比较链解析（调用结果静态类型退化为 Bool，`make<Box<Int64>>`
+            // 的链式调用因此读到零值）。这里落到下方配对扫描确认完整闭合。
+            if !matches!(self.peek_at(2), Some(Token::Lt)) {
+                return false;
+            }
         }
         // 显式类型实参的合法性由语义检查保证：这里还需把 `m<1>(...)`、`m<_>(...)`、
         // `m<1 + 2>(...)` 这类“<...> 后紧接调用括号”的形态识别为泛型调用，
@@ -4132,7 +4176,10 @@ impl Parser {
         //
         // 形如 `a < b > (c)` 的链式比较在仓颉中恒为类型错误（Bool 无法与其它类型比较），
         // 因此只要匹配到配对的 `>` 且其后紧跟 `(` / `{`，即可安全判定为泛型调用。
-        let mut depth: usize = 0;
+        //
+        // w114a：depth 以 1 起（当前 `<` 即外层类型实参列表），`>>` 一次关闭两层。
+        // 嵌套泛型实参（`m<Gen<Int64>>(...)`）的 `>>` 必须同时消费内层与外层。
+        let mut depth: usize = 1;
         let mut nest: usize = 0;
         let mut i = 1usize;
         loop {
@@ -4148,7 +4195,7 @@ impl Parser {
                 Some(Token::Semicolon) if nest == 0 => return false,
                 Some(Token::Lt) if nest == 0 => depth += 1,
                 Some(Token::Gt) if nest == 0 => {
-                    if depth == 0 {
+                    if depth == 1 {
                         return matches!(
                             self.peek_at(i + 1),
                             Some(Token::LParen) | Some(Token::LBrace)
@@ -4157,18 +4204,18 @@ impl Parser {
                     depth -= 1;
                 }
                 Some(Token::Shr) if nest == 0 => {
-                    // `>>` 关闭两层泛型
-                    if depth <= 1 {
-                        if depth == 0 {
-                            return matches!(
-                                self.peek_at(i + 1),
-                                Some(Token::LParen) | Some(Token::LBrace)
-                            );
-                        }
-                        depth -= 1;
-                    } else {
-                        depth -= 2;
+                    // `>>` 关闭两层泛型（内层 + 外层在此一并闭合时，下一个 token
+                    // 就是调用括号/尾随闭包）。
+                    if depth == 2 {
+                        return matches!(
+                            self.peek_at(i + 1),
+                            Some(Token::LParen) | Some(Token::LBrace)
+                        );
                     }
+                    if depth < 2 {
+                        return false;
+                    }
+                    depth -= 2;
                 }
                 _ => {}
             }
