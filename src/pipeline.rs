@@ -1843,6 +1843,16 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
         segs: &[String],
         known: &BTreeSet<String>,
     ) -> Option<(String, Vec<String>)> {
+        // 标准库/工具库路径即使与本地包名后缀相同也不做后缀对齐（否则
+        // `import std.time.DateTime` 会误对齐到本地包 `time`）。
+        if let Some(f) = segs.first() {
+            if matches!(
+                f.as_str(),
+                "std" | "utils" | "sys" | "os" | "shutil" | "random" | "unittest"
+            ) {
+                return None;
+            }
+        }
         let mut best: Option<(usize, String)> = None; // (j, 包名)
         for j in 1..=segs.len() {
             for k in 0..j {
@@ -1855,6 +1865,166 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
             }
         }
         best.map(|(j, p)| (p, segs[j..].to_vec()))
+    }
+
+    // ── w101b：包 identity 模型（声明→所属包、引用→来源包、import/export 表）──
+    // export(P)：P 的 public 顶层声明 + P 的 `public import` 再导出项（传递闭包，
+    // 11.1.3.2(11) / 11.1.3.6）。普通 `import` 不参与导出。
+    // scope(P)：P 作用域内可见的名字（含非 public import），用于识别「存在但未导出」。
+    fn exportable(v: &Visibility, sealed: bool) -> bool {
+        sealed || matches!(v, Visibility::Public | Visibility::Protected)
+    }
+    // import 的「模块前缀」：去掉解析出的包名后缀后的剩余路径，用于区分
+    // 不同模块下同名包（11.1.3.5 a08：`m1.pkg1.C` 与 `m2.pkg1.C` 冲突）。
+    fn import_extra(q: &str, mp: &[String], brace: bool) -> String {
+        let raw: Vec<&str> = if brace {
+            mp.iter().map(|s| s.as_str()).collect()
+        } else {
+            let end = mp.len().saturating_sub(1);
+            mp[..end].iter().map(|s| s.as_str()).collect()
+        };
+        let joined = raw.join(".");
+        if joined == q {
+            String::new()
+        } else if let Some(s) = joined.strip_suffix(&format!(".{}", q)) {
+            s.to_string()
+        } else if joined.ends_with(q) {
+            String::new()
+        } else {
+            joined
+        }
+    }
+    enum PubImp {
+        Wild(Option<String>),
+        Explicit(Option<String>, Vec<(String, String)>),
+    }
+    let mut export_table: HashMap<Option<String>, HashSet<String>> = HashMap::new();
+    let mut scope_table: HashMap<Option<String>, HashSet<String>> = HashMap::new();
+    let mut pub_imps: Vec<(Option<String>, PubImp)> = Vec::new();
+    for (_, prog) in units {
+        let pk = pkg_key(prog);
+        if vendor(&pk) {
+            continue;
+        }
+        let exp = export_table.entry(pk.clone()).or_default();
+        let sc = scope_table.entry(pk.clone()).or_default();
+        if let Some(ns) = names_by_pkg.get(&pk) {
+            sc.extend(ns.iter().cloned());
+        }
+        for c in &prog.classes {
+            if exportable(&c.visibility, c.is_sealed) {
+                exp.insert(c.name.clone());
+            }
+        }
+        for s in &prog.structs {
+            if exportable(&s.visibility, false) {
+                exp.insert(s.name.clone());
+            }
+        }
+        for e in &prog.enums {
+            if exportable(&e.visibility, false) {
+                exp.insert(e.name.clone());
+            }
+        }
+        for it in &prog.interfaces {
+            if exportable(&it.visibility, it.is_sealed) {
+                exp.insert(it.name.clone());
+            }
+        }
+        for f in &prog.functions {
+            if f.extern_import.is_none() && exportable(&f.visibility, false) {
+                exp.insert(f.name.clone());
+            }
+        }
+        for cd in &prog.constants {
+            if exportable(&cd.visibility, false) {
+                exp.insert(cd.name.clone());
+            }
+        }
+        // 类型别名无可见性信息：保守视为导出与在作用域内。
+        for (n, _) in &prog.type_aliases {
+            exp.insert(n.clone());
+            sc.insert(n.clone());
+        }
+        for imp in &prog.imports {
+            let resolved = resolve_import(&imp.module_path, &known_pkgs);
+            // 所有 import（含非 public）都把名字纳入本包作用域。
+            if let Some(items) = &imp.items {
+                for it in items {
+                    let last = it.rsplit('.').next().unwrap_or(it.as_str());
+                    if last != "*" {
+                        sc.insert(last.to_string());
+                    }
+                }
+            } else if let Some((q, rest)) = &resolved {
+                if !rest.is_empty() {
+                    let orig = rest.last().cloned().unwrap_or_default();
+                    sc.insert(imp.alias.clone().unwrap_or(orig));
+                }
+                if let Some(ns) = names_by_pkg.get(&Some(q.clone())) {
+                    sc.extend(ns.iter().cloned());
+                }
+            }
+            if imp.visibility != Visibility::Public {
+                continue;
+            }
+            let Some((q, rest)) = resolved else { continue };
+            if let Some(items) = &imp.items {
+                let mut specs: Vec<(String, String)> = Vec::new();
+                let mut wild = false;
+                for it in items {
+                    let last = it.rsplit('.').next().unwrap_or(it.as_str());
+                    if last == "*" {
+                        wild = true;
+                    } else {
+                        specs.push((last.to_string(), last.to_string()));
+                    }
+                }
+                if wild {
+                    pub_imps.push((pk.clone(), PubImp::Wild(Some(q))));
+                } else if !specs.is_empty() {
+                    pub_imps.push((pk.clone(), PubImp::Explicit(Some(q), specs)));
+                }
+            } else if rest.is_empty() {
+                pub_imps.push((pk.clone(), PubImp::Wild(Some(q))));
+            } else {
+                let orig = rest.last().cloned().unwrap_or_default();
+                let local = imp.alias.clone().unwrap_or(orig.clone());
+                pub_imps.push((pk.clone(), PubImp::Explicit(Some(q), vec![(local, orig)])));
+            }
+        }
+    }
+    // export 传递闭包：public wild 再导出目标包全部导出项；public 具名再导出
+    // 仅在目标包确实导出原名时生效（别名记到本地名）。
+    loop {
+        let mut changed = false;
+        for (pk, spec) in &pub_imps {
+            let (q, pairs, wild) = match spec {
+                PubImp::Wild(q) => (q, Vec::new(), true),
+                PubImp::Explicit(q, pairs) => (q, pairs.clone(), false),
+            };
+            let qexp = q
+                .as_ref()
+                .and_then(|s| export_table.get(&Some(s.clone())).cloned())
+                .unwrap_or_default();
+            let e = export_table.entry(pk.clone()).or_default();
+            if wild {
+                for n in &qexp {
+                    if e.insert(n.clone()) {
+                        changed = true;
+                    }
+                }
+            } else if pairs.iter().any(|(_, o)| qexp.contains(o)) {
+                for (local, _) in &pairs {
+                    if e.insert(local.clone()) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
     }
 
     for (path, prog) in units {
@@ -1905,10 +2075,66 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 _ => None,
             }
         };
+        // w101b：显式导入项必须由目标包导出（public import 再导出，11.1.3.6）。
+        // 仅对单一路径形式校验（组导入含别名难以拆分，保守跳过）。
+        let import_export_error = |item: &str, pkg: &str| -> Option<String> {
+            if Some(pkg.to_string()) == pk || vendor(&Some(pkg.to_string())) || is_builtin(item) {
+                return None;
+            }
+            // 若名字就是目标包自身声明，交给 import_decl_error（它按 public /
+            // internal 子包 / protected 判定可达性），此处不重复判定再导出。
+            let declared_here = type_decls
+                .get(item)
+                .map(|cs| cs.iter().any(|d| d.pkg.as_deref() == Some(pkg)))
+                .unwrap_or(false)
+                || fn_decls
+                    .get(item)
+                    .map(|cs| cs.iter().any(|(p, _)| p.as_deref() == Some(pkg)))
+                    .unwrap_or(false);
+            if declared_here {
+                return None;
+            }
+            let qk = Some(pkg.to_string());
+            if export_table
+                .get(&qk)
+                .map(|s| s.contains(item))
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            // 名字不在目标包作用域内（如 std 未解析项）→ 交给其它检查。
+            if !scope_table
+                .get(&qk)
+                .map(|s| s.contains(item))
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            Some(format!(
+                "导入未导出声明 '{}'：包 '{}' 未将其 public 导出/再导出（普通 import 不导出，11.1.3.2(11) / 11.1.3.6）",
+                item, pkg
+            ))
+        };
         for imp in &prog.imports {
             let Some((pkg, rest)) = resolve_import(&imp.module_path, &known_pkgs) else {
                 continue;
             };
+            // 11.1.3(15)：禁止导入当前包自身的声明（导入路径须以本包名开头，
+            // 避免 `import std.time.X` 后缀对齐到本地包 time 的误判）。
+            if Some(pkg.clone()) == pk {
+                let mp = imp.module_path.join(".");
+                let self_path = mp == pkg || mp.starts_with(&format!("{}.", pkg));
+                if self_path && (imp.items.is_some() || !rest.is_empty()) {
+                    let key = format!("{}\u{0}selfimport\u{0}{}", path, pkg);
+                    if reported.insert(key) {
+                        errors.push(format!(
+                            "禁止导入当前包 '{}' 的声明（11.1.3(15)：导入本包定义为非法）",
+                            pkg
+                        ));
+                    }
+                }
+                continue;
+            }
             imported_pkgs.insert(pkg.clone());
             if let Some(items) = &imp.items {
                 for it in items {
@@ -1938,14 +2164,150 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 if let Some(e) = import_decl_error(&orig, &pkg) {
                     errors.push(e);
                 }
+                if let Some(e) = import_export_error(&orig, &pkg) {
+                    errors.push(e);
+                }
             }
         }
+
+        // w101b：可达名集合——同一包内任一源文件的 import 对本包全部文件可见
+        // （11.1.3.1(1)）。组导入按 模块路径 + 项路径 逐项解析。
+        let mut reachable: HashSet<String> = HashSet::new();
+        let mut amb_keys: HashMap<String, HashSet<(Option<String>, String)>> = HashMap::new();
+        let mut wild_qs: Vec<Option<String>> = Vec::new();
+        let pkg_units: Vec<(&String, &Program)> = units
+            .iter()
+            .filter(|(p, u)| pkg_key(u) == pk && !out_of_scope(p) && !vendor(&pk))
+            .map(|(p, u)| (p, u))
+            .collect();
+        for (upath, uprog) in &pkg_units {
+            let is_self = *upath == path;
+            for imp in &uprog.imports {
+                if let Some(items) = &imp.items {
+                    let mut group: Vec<(String, Option<(String, String)>)> = Vec::new();
+                    for it in items {
+                        let last = it.rsplit('.').next().unwrap_or(it.as_str()).to_string();
+                        let mut segs = imp.module_path.clone();
+                        segs.extend(it.split('.').map(|s| s.to_string()));
+                        let res = resolve_import(&segs, &known_pkgs);
+                        if last == "*" {
+                            if let Some((q, _)) = res {
+                                if let Some(es) = export_table.get(&Some(q.clone())) {
+                                    reachable.extend(es.iter().cloned());
+                                }
+                                if is_self {
+                                    wild_qs.push(Some(q));
+                                }
+                            }
+                            continue;
+                        }
+                        if is_self {
+                            if let Some((q, _)) = &res {
+                                let extra = import_extra(q, &segs, false);
+                                amb_keys
+                                    .entry(last.clone())
+                                    .or_default()
+                                    .insert((Some(q.clone()), extra));
+                            }
+                        }
+                        let pair =
+                            res.map(|(q, rest)| (q, rest.last().cloned().unwrap_or_default()));
+                        group.push((last, pair));
+                    }
+                    let any_ok = group.iter().any(|(_, r)| match r {
+                        Some((q, orig)) => export_table
+                            .get(&Some(q.clone()))
+                            .map(|s| s.contains(orig))
+                            .unwrap_or(false),
+                        None => true,
+                    });
+                    if any_ok {
+                        for (l, _) in &group {
+                            reachable.insert(l.clone());
+                        }
+                    }
+                } else {
+                    match resolve_import(&imp.module_path, &known_pkgs) {
+                        Some((q, rest)) if rest.is_empty() => {
+                            if let Some(es) = export_table.get(&Some(q.clone())) {
+                                reachable.extend(es.iter().cloned());
+                            }
+                            // `import p.q` 引入包名本身（用于 `p.q.X` 限定访问）。
+                            if let Some(seg) = q.rsplit('.').next() {
+                                reachable.insert(seg.to_string());
+                            }
+                            if is_self {
+                                wild_qs.push(Some(q));
+                            }
+                        }
+                        Some((q, rest)) => {
+                            let orig = rest.last().cloned().unwrap_or_default();
+                            let local = imp.alias.clone().unwrap_or(orig.clone());
+                            let qexp = export_table
+                                .get(&Some(q.clone()))
+                                .cloned()
+                                .unwrap_or_default();
+                            if qexp.contains(&orig) {
+                                reachable.insert(local.clone());
+                            }
+                            if is_self {
+                                let extra = import_extra(&q, &imp.module_path, false);
+                                amb_keys
+                                    .entry(local)
+                                    .or_default()
+                                    .insert((Some(q), extra));
+                            }
+                        }
+                        None => {
+                            // 未解析 import：只放行其显式导入的本地名。
+                            if let Some(a) = &imp.alias {
+                                reachable.insert(a.clone());
+                            } else if let Some(last) = imp.module_path.last() {
+                                reachable.insert(last.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 祖先包声明隐式可达（子包可访问祖先包声明）。
+        if let Some(r) = pk.as_deref() {
+            for (p, ns) in &names_by_pkg {
+                if let Some(d) = p.as_deref() {
+                    if r.starts_with(&format!("{}.", d)) {
+                        reachable.extend(ns.iter().cloned());
+                    }
+                }
+            }
+        }
+        let ambiguous: HashSet<String> = amb_keys
+            .into_iter()
+            .filter(|(_, s)| s.len() > 1)
+            .map(|(k, _)| k)
+            .collect();
 
         // 跨包引用非 public 顶层声明。
         let mut names: Vec<&String> = used.iter().collect();
         names.sort();
         for name in names {
             if bound.contains(name) || is_builtin(name) || same_pkg.contains(name) {
+                continue;
+            }
+            // w101b：包名限定访问（`pkg.Type.member`）要求先以 `import pkg` 引入
+            // 该包（11.1.3.6(3)）；经 public import 再导出的包名亦可（11.1.3.6(11)）。
+            if known_pkgs.contains(name)
+                && Some(name.clone()) != pk
+                && !reachable.contains(name)
+                && !type_decls.contains_key(name)
+                && !fn_decls.contains_key(name)
+            {
+                let key = format!("{}\u{0}pkgqual\u{0}{}", path, name);
+                if reported.insert(key) {
+                    errors.push(format!(
+                        "未导入的包名 '{}'：包名限定访问要求先 `import {}`，仅导入其成员不引入包名本身（11.1.3.6(3)）",
+                        name, name
+                    ));
+                }
                 continue;
             }
             // 类型声明优先；无类型声明时再看顶层函数/常量。
@@ -1967,37 +2329,68 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 }
             }
             if decl_pkgs.is_empty() {
+                // w101b：通配导入包的「作用域内但未导出」名（别名/非 public 声明，
+                // 11.1.3.2(11)）。仅当该名字确实属于某个已通配导入包的作用域时判定。
+                for q in &wild_qs {
+                    let Some(qq) = q else { continue };
+                    let in_scope = scope_table
+                        .get(&Some(qq.clone()))
+                        .map(|s| s.contains(name))
+                        .unwrap_or(false);
+                    let exported = export_table
+                        .get(&Some(qq.clone()))
+                        .map(|s| s.contains(name))
+                        .unwrap_or(false);
+                    if in_scope && !exported {
+                        let key = format!("{}\u{0}unexp\u{0}{}", path, name);
+                        if reported.insert(key) {
+                            errors.push(format!(
+                                "未导出的名字 '{}'：包 '{}' 未将其 public 导出/再导出（普通 import 不导出，11.1.3.2(11)）",
+                                name, qq
+                            ));
+                        }
+                        break;
+                    }
+                }
                 continue;
             }
-            // w98b（R2，保守版）：若本文件已 import 某包，则该包的跨包名字必须
-            // 被显式导入（原名/别名）或由 `import pkg.*` 覆盖；父包成员可隐式
-            // 访问（cjc 实测 a.b.c 可直接用 a.b 的声明）。默认根包不可从具名包
-            // 隐式访问。对“完全没 import 该包”的引用不做判定，避免误伤
-            // re-export（11.1.3.6）与本解析器的组导入缺口。
-            let covered = imported.contains(name)
-                || decl_pkgs.iter().any(|(p, _, _)| {
-                    p.as_deref()
-                        .map(|s| wild_pkgs.contains(s))
-                        .unwrap_or(false)
-                })
-                || decl_pkgs.iter().any(|(p, _, _)| match p {
-                    None => false,
-                    Some(dp) => pk
-                        .as_deref()
-                        .map(|r| r == dp.as_str() || r.starts_with(&format!("{}.", dp)))
-                        .unwrap_or(false),
-                });
+            // w101b：跨包裸名歧义（cjc `ambiguous use of 'X'`，11.1.3）：
+            // 同名裸名导入自多个不同声明包，或经多个通配包覆盖多个不同声明包。
+            {
+                let decl_pkg_set: BTreeSet<Option<String>> =
+                    decl_pkgs.iter().map(|(p, _, _)| p.clone()).collect();
+                let wild_hits = wild_qs
+                    .iter()
+                    .filter_map(|q| q.as_ref())
+                    .filter(|qq| {
+                        export_table
+                            .get(&Some((*qq).clone()))
+                            .map(|s| s.contains(name))
+                            .unwrap_or(false)
+                    })
+                    .count();
+                if ambiguous.contains(name) || (decl_pkg_set.len() >= 2 && wild_hits >= 2) {
+                    let key = format!("{}\u{0}amb\u{0}{}", path, name);
+                    if reported.insert(key) {
+                        errors.push(format!(
+                            "ambiguous use of '{}'：该名字经多个 import 从不同包（或不同模块的同名包）导入，裸名引用有歧义（11.1.3）",
+                            name
+                        ));
+                    }
+                    continue;
+                }
+            }
+            // w101b：import/export 可达性——引用名必须经本文件 import 的原名/别名，
+            // 或经由已导入包 public 再导出的名字到达（11.1.3.6）；祖先包声明隐式
+            // 可达。无任何 import 的文件沿用旧保守门限。
             let root_only = decl_pkgs.iter().all(|(p, _, _)| p.is_none());
-            let pkg_imported = decl_pkgs.iter().any(|(p, _, _)| {
-                p.as_deref()
-                    .map(|s| imported_pkgs.contains(s))
-                    .unwrap_or(false)
-            });
-            if !covered && ((pkg_imported) || (root_only && pk.is_some())) {
+            if !reachable.contains(name)
+                && (!prog.imports.is_empty() || (root_only && pk.is_some()))
+            {
                 let key = format!("{}\u{0}import\u{0}{}", path, name);
                 if reported.insert(key) {
                     errors.push(format!(
-                        "未导入的跨包名字 '{}'：该名字声明于包 {}，但当前文件未 import（11.1.3 导入规则）",
+                        "未导入的跨包名字 '{}'：该名字声明于包 {}，但当前文件既未 import 声明包，也未经由已导入包的导出面再导出（11.1.3 / 11.1.3.6）",
                         name,
                         decl_pkgs
                             .iter()
@@ -2519,6 +2912,69 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 errors.push(format!(
                     "跨包访问不可见扩展成员 '{}.{}'：子类 '{}' 方法体内裸调用，扩展未导出/未导入或成员非 public（8.2.1.1(5)）",
                     sup, n, c.name
+                ));
+            }
+        }
+        // w101b（6.3.5(1)）：跨包子类方法体内裸调用父类型继承的普通成员——默认
+        // internal / private 成员在声明包的子类中不可见；protected 对子类可见。
+        for c in &prog.classes {
+            let Some(sup) = c.extends.clone() else {
+                continue;
+            };
+            if is_builtin(&sup) {
+                continue;
+            }
+            let sup_foreign = type_decls
+                .get(&sup)
+                .map(|cs| cs.iter().all(|d| d.pkg != pk))
+                .unwrap_or(false);
+            if !sup_foreign {
+                continue;
+            }
+            let mut own: HashSet<String> = HashSet::new();
+            for m in &c.methods {
+                own.insert(
+                    m.func
+                        .name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&m.func.name)
+                        .to_string(),
+                );
+            }
+            for f in &c.fields {
+                own.insert(f.name.clone());
+            }
+            let mut names: Vec<String> = Vec::new();
+            for m in &c.methods {
+                for n in crate::sema::order_call_names_in_body(&m.func.body) {
+                    if !n.contains('.') {
+                        names.push(n);
+                    }
+                }
+            }
+            names.sort();
+            names.dedup();
+            for n in names {
+                if own.contains(&n) || is_builtin(&n) || fn_decls.contains_key(&n) {
+                    continue;
+                }
+                let Some(entries) = member_map.get(&(sup.clone(), n.clone())) else {
+                    continue;
+                };
+                let ok = entries
+                    .iter()
+                    .any(|(p, v)| accessible_member(v, &pk, p, true));
+                if ok {
+                    continue;
+                }
+                let key = format!("{}\u{0}supermem\u{0}{}\u{0}{}", path, sup, n);
+                if !reported.insert(key) {
+                    continue;
+                }
+                errors.push(format!(
+                    "跨包子类不可访问继承成员 '{}.{}'：默认 internal / private 成员对其它包的子类不可见（6.3.5(1)）",
+                    sup, n
                 ));
             }
         }
@@ -3816,6 +4272,135 @@ mod w86b_visibility_tests {
 
     fn errs(units: &[(String, Program)]) -> Vec<String> {
         check_cross_package_visibility(units)
+    }
+
+    // ── w101b：包 identity 模型（import/export 表、歧义、再导出、子类访问）──
+
+    #[test]
+    fn w101b_reject_ambiguous_two_explicit_imports() {
+        let units = vec![
+            unit("p1.cj", "package p1\npublic var x = 1\n"),
+            unit("p2.cj", "package p2\npublic var x = 2\n"),
+            unit(
+                "main.cj",
+                "package m\nimport p1.x\nimport p2.x\nfunc main() { println(x) }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("ambiguous use of 'x'")),
+            "bare name imported from two packages should be ambiguous: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w101b_accept_single_explicit_import() {
+        let units = vec![
+            unit("p1.cj", "package p1\npublic var x = 1\n"),
+            unit(
+                "main.cj",
+                "package m\nimport p1.x\nfunc main() { println(x) }\n",
+            ),
+        ];
+        assert!(errs(&units).is_empty(), "single import should be accepted");
+    }
+
+    #[test]
+    fn w101b_accept_public_reexport_chain() {
+        // 11.1.3.6(1)：public import 再导出，第三方可直接经中转包 import。
+        let units = vec![
+            unit("p1.cj", "package p1\npublic class C {}\n"),
+            unit("p2.cj", "package p2\npublic import p1.C\n"),
+            unit(
+                "main.cj",
+                "package p3\nimport p2.C\nfunc main() { let c = C() }\n",
+            ),
+        ];
+        assert!(
+            errs(&units).is_empty(),
+            "public re-export chain should be accepted"
+        );
+    }
+
+    #[test]
+    fn w101b_reject_nonpublic_import_not_reexported() {
+        // 11.1.3.6：普通 import 不导出；第三方 import 中转包的名字应被拒绝。
+        let units = vec![
+            unit("p1.cj", "package p1\npublic class C {}\n"),
+            unit("p2.cj", "package p2\nimport p1.C\n"),
+            unit(
+                "main.cj",
+                "package p3\nimport p2.C\nfunc main() { let c = C() }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("未导出") || m.contains("'C'")),
+            "non-public import must not be re-exported: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w101b_reject_subclass_internal_member() {
+        // 6.3.5(1)：默认 internal 成员跨包子类不可见。
+        let units = vec![
+            unit(
+                "aux.cj",
+                "package p03\npublic open class A {\n    func f1() { 1 }\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "package q\nimport p03.*\nclass Local <: A {\n    func check() { f1() }\n}\nfunc main() {}\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("继承成员") || m.contains("A.f1")),
+            "internal member must be invisible to cross-package subclass: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w101b_accept_subclass_public_member() {
+        let units = vec![
+            unit(
+                "aux.cj",
+                "package p03\npublic open class A {\n    public func f1() { 1 }\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "package q\nimport p03.*\nclass Local <: A {\n    func check() { f1() }\n}\nfunc main() {}\n",
+            ),
+        ];
+        assert!(
+            errs(&units).is_empty(),
+            "public member should be visible to subclass"
+        );
+    }
+
+    #[test]
+    fn w101b_reject_package_qualified_without_package_import() {
+        // 11.1.3.6(3)：仅 import 再导出项不引入包名，`pkg.Type.member` 非法。
+        let units = vec![
+            unit(
+                "p1.cj",
+                "package p1\npublic class C {\n    public static func hello(p: String) {}\n}\n",
+            ),
+            unit("p3.cj", "package p3\npublic import p1.*\n"),
+            unit(
+                "main.cj",
+                "package p4\nimport p3.*\nfunc main() { p1.C.hello(\"W\") }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("包名") || m.contains("'p1'")),
+            "package name used without import should be rejected: {:?}",
+            e
+        );
     }
 
     #[test]

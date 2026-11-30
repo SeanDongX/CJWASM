@@ -507,6 +507,249 @@ fn derive_this_field(name: &str) -> crate::ast::Expr {
     }
 }
 
+/// 合成方法第二形参 `o` 的字段访问（`o.name`，用于逐字段比较/相等）。
+fn derive_other_field(name: &str) -> crate::ast::Expr {
+    crate::ast::Expr::Field {
+        object: Box::new(crate::ast::Expr::Var("o".to_string())),
+        field: name.to_string(),
+    }
+}
+
+/// 合成方法的第二形参（`o: <self_ty>`，与 `this` 同型）。
+fn derive_other_param(type_name: &str, type_args: &[crate::ast::Type]) -> crate::ast::Param {
+    crate::ast::Param {
+        name: "o".to_string(),
+        ty: derive_self_ty(type_name, type_args),
+        default: None,
+        variadic: false,
+        is_named: false,
+        is_inout: false,
+    }
+}
+
+/// 内建 `Ordering` 枚举常量（`Ordering.LT` / `EQ` / `GT`）。
+fn derive_ordering_const(variant: &str) -> crate::ast::Expr {
+    crate::ast::Expr::VariantConst {
+        enum_name: "Ordering".to_string(),
+        variant_name: variant.to_string(),
+        arg: None,
+        type_args: None,
+    }
+}
+
+/// 内建 `Ordering` 返回类型。
+fn derive_ordering_ty() -> crate::ast::Type {
+    crate::ast::Type::Struct("Ordering".to_string(), Vec::new())
+}
+
+/// 把表达式包成块（`{ expr }`），用于 `if` 分支等需要块的位置。
+fn derive_block(expr: crate::ast::Expr) -> crate::ast::Expr {
+    crate::ast::Expr::Block(Vec::new(), Some(Box::new(expr)))
+}
+
+/// 生成逐成员字典序比较表达式（返回 `Ordering`）：
+/// 依次比较 `(l0 vs r0)`、`(l1 vs r1)`…，首个不等项决定 LT/GT，全部相等返回 EQ。
+fn derive_lex_compare(pairs: Vec<(crate::ast::Expr, crate::ast::Expr)>) -> crate::ast::Expr {
+    let mut acc = derive_ordering_const("EQ");
+    for (l, r) in pairs.into_iter().rev() {
+        let gt = crate::ast::Expr::If {
+            cond: Box::new(crate::ast::Expr::Binary {
+                op: crate::ast::BinOp::Gt,
+                left: Box::new(l.clone()),
+                right: Box::new(r.clone()),
+            }),
+            then_branch: Box::new(derive_block(derive_ordering_const("GT"))),
+            else_branch: Some(Box::new(derive_block(acc))),
+        };
+        acc = crate::ast::Expr::If {
+            cond: Box::new(crate::ast::Expr::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(l),
+                right: Box::new(r),
+            }),
+            then_branch: Box::new(derive_block(derive_ordering_const("LT"))),
+            else_branch: Some(Box::new(derive_block(gt))),
+        };
+    }
+    acc
+}
+
+/// `this.__hasher` 的写入口调用：`__hasher.write(value)`。
+fn derive_hasher_write(value: crate::ast::Expr) -> crate::ast::Stmt {
+    crate::ast::Stmt::Expr(crate::ast::Expr::MethodCall {
+        object: Box::new(crate::ast::Expr::Var("__hasher".to_string())),
+        method: "write".to_string(),
+        args: vec![value],
+        named_args: vec![],
+        type_args: None,
+        optional: false,
+    })
+}
+
+/// `var __hasher = DefaultHasher()`（与 std.deriving 生成的 hashCode 一致，
+/// 复用标准库 DefaultHasher 以保证 hash 口径逐位一致）。
+fn derive_hasher_var() -> crate::ast::Stmt {
+    crate::ast::Stmt::Var {
+        pattern: crate::ast::Pattern::Binding("__hasher".to_string()),
+        ty: None,
+        value: crate::ast::Expr::Call {
+            name: "DefaultHasher".to_string(),
+            type_args: None,
+            args: vec![],
+            named_args: vec![],
+        },
+    }
+}
+
+/// `__hasher.finish()`。
+fn derive_hasher_finish() -> crate::ast::Expr {
+    crate::ast::Expr::MethodCall {
+        object: Box::new(crate::ast::Expr::Var("__hasher".to_string())),
+        method: "finish".to_string(),
+        args: vec![],
+        named_args: vec![],
+        type_args: None,
+        optional: false,
+    }
+}
+
+/// 生成 enum 变体的关联值模式。
+///
+/// `bind = Some(prefix)` 时把载荷逐项绑定为 `<prefix><i>`；否则用通配符占位
+/// （用于「变体判别即足以决定序」的非同变体分支）。返回 (模式, 绑定变量名)。
+fn derive_enum_payload_pattern(
+    payload: &Option<crate::ast::Type>,
+    bind: Option<&str>,
+) -> (Option<crate::ast::Pattern>, Vec<String>) {
+    use crate::ast::Pattern;
+    match payload {
+        None => (None, vec![]),
+        Some(crate::ast::Type::Tuple(ts)) => {
+            match bind {
+                Some(prefix) => {
+                    let vars: Vec<String> =
+                        (0..ts.len()).map(|i| format!("{}{}", prefix, i)).collect();
+                    let pat = Pattern::Tuple(
+                        vars.iter().map(|n| Pattern::Binding(n.clone())).collect(),
+                    );
+                    (Some(pat), vars)
+                }
+                None => {
+                    let pat = Pattern::Tuple(ts.iter().map(|_| Pattern::Wildcard).collect());
+                    (Some(pat), vec![])
+                }
+            }
+        }
+        Some(_) => match bind {
+            Some(prefix) => {
+                let var = format!("{}0", prefix);
+                (Some(Pattern::Binding(var.clone())), vec![var])
+            }
+            None => (Some(Pattern::Wildcard), vec![]),
+        },
+    }
+}
+
+/// 生成 struct/class 的 `T.compare(o): Ordering`（逐字段字典序）。
+fn build_struct_compare(
+    type_name: &str,
+    type_args: &[crate::ast::Type],
+    fields: &[crate::ast::FieldDef],
+    excluded: &std::collections::HashSet<String>,
+    included_props: &[String],
+    order: Option<&[String]>,
+) -> crate::ast::Function {
+    let mut pairs: Vec<(crate::ast::Expr, crate::ast::Expr)> = Vec::new();
+    for f in derive_ordered_fields(fields, excluded, order) {
+        pairs.push((derive_this_field(&f.name), derive_other_field(&f.name)));
+    }
+    for p in included_props {
+        pairs.push((derive_this_field(p), derive_other_field(p)));
+    }
+    let cmp = derive_lex_compare(pairs);
+    derive_method(
+        format!("{}.compare", type_name),
+        derive_self_ty(type_name, type_args),
+        vec![derive_other_param(type_name, type_args)],
+        Some(derive_ordering_ty()),
+        vec![crate::ast::Stmt::Return(Some(cmp))],
+    )
+}
+
+/// 生成 `<` / `<=` / `>` / `>=` 运算符（委托 `this.compare(o)` 与 `Ordering` 判定）。
+fn build_ordering_ops(
+    type_name: &str,
+    type_args: &[crate::ast::Type],
+    methods: &[crate::ast::Function],
+    pending: &[crate::ast::Function],
+) -> Vec<crate::ast::Function> {
+    let compare_call = || crate::ast::Expr::MethodCall {
+        object: Box::new(crate::ast::Expr::Var("this".to_string())),
+        method: "compare".to_string(),
+        args: vec![crate::ast::Expr::Var("o".to_string())],
+        named_args: vec![],
+        type_args: None,
+        optional: false,
+    };
+    // (方法名, 与 Ordering 常量的比较运算符, Ordering 常量)
+    let specs = [
+        ("op_lt", crate::ast::BinOp::Eq, "LT"),
+        ("op_le", crate::ast::BinOp::NotEq, "GT"),
+        ("op_gt", crate::ast::BinOp::Eq, "GT"),
+        ("op_ge", crate::ast::BinOp::NotEq, "LT"),
+    ];
+    let mut out = Vec::new();
+    for (op_name, binop, ord) in specs {
+        let fq = format!("{}.{}", type_name, op_name);
+        if derive_has_method(&fq, methods, pending) {
+            continue;
+        }
+        let body = crate::ast::Expr::Binary {
+            op: binop,
+            left: Box::new(compare_call()),
+            right: Box::new(derive_ordering_const(ord)),
+        };
+        out.push(derive_method(
+            fq,
+            derive_self_ty(type_name, type_args),
+            vec![derive_other_param(type_name, type_args)],
+            Some(crate::ast::Type::Bool),
+            vec![crate::ast::Stmt::Return(Some(body))],
+        ));
+    }
+    out
+}
+
+/// 生成 struct/class 的 `T.hashCode(): Int64`。
+///
+/// 口径与 std.deriving 生成的 hashCode 一致：新建 `DefaultHasher`，按参与派生
+/// 的成员顺序 `write` 每个成员值（不预先取 hashCode），最后 `finish()`。
+/// cjc 1.0.5 实测：`S(42,"hi",true).hashCode() == DefaultHasher().write(a).write(b).write(c).finish()`。
+fn build_struct_hash_code(
+    type_name: &str,
+    type_args: &[crate::ast::Type],
+    fields: &[crate::ast::FieldDef],
+    excluded: &std::collections::HashSet<String>,
+    included_props: &[String],
+    order: Option<&[String]>,
+) -> crate::ast::Function {
+    let mut body = vec![derive_hasher_var()];
+    for f in derive_ordered_fields(fields, excluded, order) {
+        body.push(derive_hasher_write(derive_this_field(&f.name)));
+    }
+    for p in included_props {
+        body.push(derive_hasher_write(derive_this_field(p)));
+    }
+    body.push(crate::ast::Stmt::Return(Some(derive_hasher_finish())));
+    derive_method(
+        format!("{}.hashCode", type_name),
+        derive_self_ty(type_name, type_args),
+        vec![],
+        Some(crate::ast::Type::Int64),
+        body,
+    )
+}
+
 /// 生成 struct/class 的 `T.toString()`（`TypeName(f1: v1, f2: v2, ...)`）。
 fn build_struct_to_string(
     type_name: &str,
@@ -621,6 +864,228 @@ fn build_enum_to_string(
     )
 }
 
+/// 生成 enum 的 `E.compare(o): Ordering`。
+///
+/// 字典序：先按变体声明顺序（判别式），同变体再逐载荷、再 `@DeriveInclude` 属性。
+/// 展开为对 `this` 的 match，每个变体分支内再对 `o` 做全变体 match：
+/// 变体序号小的为 LT、大的为 GT、相同则比较载荷/属性。
+fn build_enum_compare(
+    type_name: &str,
+    type_args: &[crate::ast::Type],
+    variants: &[crate::ast::EnumVariant],
+    included_props: &[String],
+) -> crate::ast::Function {
+    let mut outer_arms: Vec<crate::ast::MatchArm> = Vec::with_capacity(variants.len());
+    for (i, vi) in variants.iter().enumerate() {
+        let (pat_i, vars_i) = derive_enum_payload_pattern(&vi.payload, Some("__dp"));
+        let mut inner_arms: Vec<crate::ast::MatchArm> = Vec::with_capacity(variants.len());
+        for (j, vj) in variants.iter().enumerate() {
+            let (pat_j, vars_j) =
+                derive_enum_payload_pattern(&vj.payload, if j == i { Some("__dq") } else { None });
+            let body_expr = if j < i {
+                derive_ordering_const("GT")
+            } else if j > i {
+                derive_ordering_const("LT")
+            } else {
+                let mut pairs: Vec<(crate::ast::Expr, crate::ast::Expr)> = Vec::new();
+                for (a, b) in vars_i.iter().zip(vars_j.iter()) {
+                    pairs.push((
+                        crate::ast::Expr::Var(a.clone()),
+                        crate::ast::Expr::Var(b.clone()),
+                    ));
+                }
+                for p in included_props {
+                    pairs.push((derive_this_field(p), derive_other_field(p)));
+                }
+                derive_lex_compare(pairs)
+            };
+            inner_arms.push(crate::ast::MatchArm {
+                pattern: crate::ast::Pattern::Variant {
+                    enum_name: type_name.to_string(),
+                    variant_name: vj.name.clone(),
+                    payload: pat_j.map(Box::new),
+                },
+                guard: None,
+                body: Box::new(derive_block(body_expr)),
+            });
+        }
+        outer_arms.push(crate::ast::MatchArm {
+            pattern: crate::ast::Pattern::Variant {
+                enum_name: type_name.to_string(),
+                variant_name: vi.name.clone(),
+                payload: pat_i.map(Box::new),
+            },
+            guard: None,
+            body: Box::new(crate::ast::Expr::Match {
+                expr: Box::new(crate::ast::Expr::Var("o".to_string())),
+                arms: inner_arms,
+            }),
+        });
+    }
+    derive_method(
+        format!("{}.compare", type_name),
+        derive_self_ty(type_name, type_args),
+        vec![derive_other_param(type_name, type_args)],
+        Some(derive_ordering_ty()),
+        vec![crate::ast::Stmt::Return(Some(crate::ast::Expr::Match {
+            expr: Box::new(crate::ast::Expr::Var("this".to_string())),
+            arms: outer_arms,
+        }))],
+    )
+}
+
+/// 生成 enum 的 `E.op_eq` / `E.op_ne`（结构相等：同变体且载荷逐项相等）。
+///
+/// `EnumDef.derives_equatable` 仅在 sema 层豁免「枚举默认不支持 ==」，运行期
+/// `==` 走到 `E.op_eq`；对带载荷变体若只靠 tag/指针比较会误判（两个独立分配的
+/// 载荷值指针不同）。此处合成结构相等，覆盖载荷与 `@DeriveInclude` 属性。
+fn build_enum_equatable(
+    type_name: &str,
+    type_args: &[crate::ast::Type],
+    variants: &[crate::ast::EnumVariant],
+    included_props: &[String],
+) -> Vec<crate::ast::Function> {
+    let mut outer_arms: Vec<crate::ast::MatchArm> = Vec::with_capacity(variants.len());
+    for (i, vi) in variants.iter().enumerate() {
+        let (pat_i, vars_i) = derive_enum_payload_pattern(&vi.payload, Some("__ep"));
+        let mut inner_arms: Vec<crate::ast::MatchArm> = Vec::with_capacity(variants.len());
+        for (j, vj) in variants.iter().enumerate() {
+            let (pat_j, vars_j) =
+                derive_enum_payload_pattern(&vj.payload, if j == i { Some("__eq") } else { None });
+            let body_expr = if j != i {
+                crate::ast::Expr::Bool(false)
+            } else {
+                // 同变体：载荷逐项 == 且 include 属性 == 的合取；无成员则为 true。
+                let mut acc: Option<crate::ast::Expr> = None;
+                let mut conj = |eq: crate::ast::Expr| {
+                    acc = Some(match acc.take() {
+                        None => eq,
+                        Some(prev) => crate::ast::Expr::Binary {
+                            op: crate::ast::BinOp::LogicalAnd,
+                            left: Box::new(prev),
+                            right: Box::new(eq),
+                        },
+                    });
+                };
+                for (a, b) in vars_i.iter().zip(vars_j.iter()) {
+                    conj(crate::ast::Expr::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(crate::ast::Expr::Var(a.clone())),
+                        right: Box::new(crate::ast::Expr::Var(b.clone())),
+                    });
+                }
+                for p in included_props {
+                    conj(crate::ast::Expr::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(derive_this_field(p)),
+                        right: Box::new(derive_other_field(p)),
+                    });
+                }
+                acc.unwrap_or(crate::ast::Expr::Bool(true))
+            };
+            inner_arms.push(crate::ast::MatchArm {
+                pattern: crate::ast::Pattern::Variant {
+                    enum_name: type_name.to_string(),
+                    variant_name: vj.name.clone(),
+                    payload: pat_j.map(Box::new),
+                },
+                guard: None,
+                body: Box::new(derive_block(body_expr)),
+            });
+        }
+        outer_arms.push(crate::ast::MatchArm {
+            pattern: crate::ast::Pattern::Variant {
+                enum_name: type_name.to_string(),
+                variant_name: vi.name.clone(),
+                payload: pat_i.map(Box::new),
+            },
+            guard: None,
+            body: Box::new(crate::ast::Expr::Match {
+                expr: Box::new(crate::ast::Expr::Var("o".to_string())),
+                arms: inner_arms,
+            }),
+        });
+    }
+    let eq_body = crate::ast::Stmt::Return(Some(crate::ast::Expr::Match {
+        expr: Box::new(crate::ast::Expr::Var("this".to_string())),
+        arms: outer_arms,
+    }));
+    let op_eq = derive_method(
+        format!("{}.op_eq", type_name),
+        derive_self_ty(type_name, type_args),
+        vec![derive_other_param(type_name, type_args)],
+        Some(crate::ast::Type::Bool),
+        vec![eq_body],
+    );
+    // op_ne = !op_eq：直接对同一 match 取反会重复展开，改为调用本类型 op_eq。
+    let op_ne = derive_method(
+        format!("{}.op_ne", type_name),
+        derive_self_ty(type_name, type_args),
+        vec![derive_other_param(type_name, type_args)],
+        Some(crate::ast::Type::Bool),
+        vec![crate::ast::Stmt::Return(Some(crate::ast::Expr::Unary {
+            op: crate::ast::UnaryOp::Not,
+            expr: Box::new(crate::ast::Expr::MethodCall {
+                object: Box::new(crate::ast::Expr::Var("this".to_string())),
+                method: "op_eq".to_string(),
+                args: vec![crate::ast::Expr::Var("o".to_string())],
+                named_args: vec![],
+                type_args: None,
+                optional: false,
+            }),
+        }))],
+    );
+    vec![op_eq, op_ne]
+}
+
+/// 生成 enum 的 `E.hashCode(): Int64`。
+///
+/// 口径与 std.deriving 一致（cjc 1.0.5 实测）：先 `write` 变体判别式（0 起的
+/// 声明序号），再按顺序 `write` 各载荷与 `@DeriveInclude` 属性，最后 `finish()`。
+/// 例：`E.C("z", 9).hashCode() == DefaultHasher().write(2).write("z").write(9).finish()`。
+fn build_enum_hash_code(
+    type_name: &str,
+    type_args: &[crate::ast::Type],
+    variants: &[crate::ast::EnumVariant],
+    included_props: &[String],
+) -> crate::ast::Function {
+    let mut arms: Vec<crate::ast::MatchArm> = Vec::with_capacity(variants.len());
+    for (i, v) in variants.iter().enumerate() {
+        let (pat, vars) = derive_enum_payload_pattern(&v.payload, Some("__hp"));
+        let mut stmts: Vec<crate::ast::Stmt> =
+            vec![derive_hasher_write(crate::ast::Expr::Integer(i as i64))];
+        for var in &vars {
+            stmts.push(derive_hasher_write(crate::ast::Expr::Var(var.clone())));
+        }
+        for p in included_props {
+            stmts.push(derive_hasher_write(derive_this_field(p)));
+        }
+        arms.push(crate::ast::MatchArm {
+            pattern: crate::ast::Pattern::Variant {
+                enum_name: type_name.to_string(),
+                variant_name: v.name.clone(),
+                payload: pat.map(Box::new),
+            },
+            guard: None,
+            body: Box::new(crate::ast::Expr::Block(stmts, None)),
+        });
+    }
+    derive_method(
+        format!("{}.hashCode", type_name),
+        derive_self_ty(type_name, type_args),
+        vec![],
+        Some(crate::ast::Type::Int64),
+        vec![
+            derive_hasher_var(),
+            crate::ast::Stmt::Expr(crate::ast::Expr::Match {
+                expr: Box::new(crate::ast::Expr::Var("this".to_string())),
+                arms,
+            }),
+            crate::ast::Stmt::Return(Some(derive_hasher_finish())),
+        ],
+    )
+}
+
 /// 生成 struct/class 的 `T.op_eq` / `T.op_ne`（逐字段 `==`）。
 fn build_struct_equatable(
     type_name: &str,
@@ -708,7 +1173,7 @@ pub(crate) fn expand_derives_for_struct(
             order,
         ));
     }
-    if has("Equatable") {
+    if has("Equatable") || has("Comparable") {
         let fq = format!("{}.op_eq", type_name);
         if !derive_has_method(&fq, methods, pending) {
             out.extend(build_struct_equatable(
@@ -716,6 +1181,33 @@ pub(crate) fn expand_derives_for_struct(
                 &type_args,
                 fields,
                 excluded,
+            ));
+        }
+    }
+    if has("Comparable") {
+        let fq = format!("{}.compare", type_name);
+        if !derive_has_method(&fq, methods, pending) {
+            out.push(build_struct_compare(
+                type_name,
+                &type_args,
+                fields,
+                excluded,
+                included_props,
+                order,
+            ));
+            out.extend(build_ordering_ops(type_name, &type_args, methods, pending));
+        }
+    }
+    if has("Hashable") {
+        let fq = format!("{}.hashCode", type_name);
+        if !derive_has_method(&fq, methods, pending) {
+            out.push(build_struct_hash_code(
+                type_name,
+                &type_args,
+                fields,
+                excluded,
+                included_props,
+                order,
             ));
         }
     }
@@ -745,6 +1237,44 @@ pub(crate) fn expand_derives_for_enum(
             variants,
             included_props,
         ));
+    }
+    // @Derive[Equatable]/[Comparable]：合成结构相等 op_eq/op_ne（带载荷变体不能
+    // 只靠 tag/指针比较；运行期 `==` 走 `E.op_eq`）。
+    if has("Equatable") || has("Comparable") {
+        let fq = format!("{}.op_eq", type_name);
+        if !derive_has_method(&fq, methods, pending) {
+            out.extend(build_enum_equatable(
+                type_name,
+                &type_args,
+                variants,
+                included_props,
+            ));
+        }
+    }
+    // @Derive[Comparable]：合成 compare + `<`/`<=`/`>`/`>=`。enum 的 `==`/`!=`
+    // 由 `EnumDef.derives_equatable` 路径处理（decl.rs 对 Comparable 同步置位）。
+    if has("Comparable") {
+        let fq = format!("{}.compare", type_name);
+        if !derive_has_method(&fq, methods, pending) {
+            out.push(build_enum_compare(
+                type_name,
+                &type_args,
+                variants,
+                included_props,
+            ));
+            out.extend(build_ordering_ops(type_name, &type_args, methods, pending));
+        }
+    }
+    if has("Hashable") {
+        let fq = format!("{}.hashCode", type_name);
+        if !derive_has_method(&fq, methods, pending) {
+            out.push(build_enum_hash_code(
+                type_name,
+                &type_args,
+                variants,
+                included_props,
+            ));
+        }
     }
     out
 }
@@ -1044,5 +1574,118 @@ mod tests {
         );
         assert!(prog.functions.iter().any(|f| f.name == "P.op_eq"));
         assert!(prog.functions.iter().any(|f| f.name == "P.op_ne"));
+    }
+
+    // ---- w101a：@Derive[Hashable]/[Comparable] + class 展开单测 ----
+
+    /// `T.hashCode` 合成体：`var __hasher = DefaultHasher()` + 逐成员 `write`
+    /// + `return __hasher.finish()`。返回写入的成员表达式（源自检查 write 实参）。
+    fn hash_code_written_fields(prog: &crate::ast::Program, fq: &str) -> Option<Vec<String>> {
+        let f = prog.functions.iter().find(|f| f.name == fq)?;
+        // 首语句为 DefaultHasher 绑定
+        match f.body.first()? {
+            crate::ast::Stmt::Var { value: crate::ast::Expr::Call { name, .. }, .. }
+                if name == "DefaultHasher" => {}
+            other => panic!("首语句应为 DefaultHasher 绑定，得到 {:?}", other),
+        }
+        let mut writes = Vec::new();
+        for s in &f.body {
+            if let crate::ast::Stmt::Expr(crate::ast::Expr::MethodCall {
+                method, args, ..
+            }) = s
+            {
+                if method == "write" && args.len() == 1 {
+                    writes.push(format!("{:?}", args[0]));
+                }
+            }
+        }
+        Some(writes)
+    }
+
+    #[test]
+    fn test_derive_hashable_struct_writes_fields_in_order() {
+        let prog = parse_program_ok(
+            "@Derive[Hashable]\nstruct S {\n    let a = 1\n    let b = \"2\"\n    @DeriveExclude\n    let c = 3\n}\n",
+        );
+        let writes = hash_code_written_fields(&prog, "S.hashCode").expect("应合成 hashCode");
+        // 两个参与字段 a、b（c 被排除），按声明序写入，且不预先取 hashCode。
+        assert_eq!(writes.len(), 2, "{:?}", writes);
+        assert!(writes[0].contains("\"a\""), "{:?}", writes);
+        assert!(writes[1].contains("\"b\""), "{:?}", writes);
+        let f = prog.functions.iter().find(|f| f.name == "S.hashCode").unwrap();
+        assert_eq!(f.return_type, Some(crate::ast::Type::Int64));
+    }
+
+    #[test]
+    fn test_derive_hashable_enum_writes_discriminant_then_payload() {
+        let prog = parse_program_ok(
+            "@Derive[Hashable]\nenum E {\n    | A\n    | B\n    | C(Int64)\n}\n",
+        );
+        let f = prog.functions.iter().find(|f| f.name == "E.hashCode").expect("应合成 hashCode");
+        // 第二语句为 match(this) 判别 + 载荷写入。
+        let crate::ast::Stmt::Expr(crate::ast::Expr::Match { arms, .. }) = &f.body[1] else {
+            panic!("hashCode 应含 match(this)，body={:?}", f.body);
+        };
+        assert_eq!(arms.len(), 3);
+        // 变体判别以 0/1/2 的整数写入（首个 write 实参为序号）。
+        for (i, arm) in arms.iter().enumerate() {
+            let crate::ast::Expr::Block(stmts, _) = arm.body.as_ref() else {
+                panic!("match 臂体应为块");
+            };
+            match &stmts[0] {
+                crate::ast::Stmt::Expr(crate::ast::Expr::MethodCall { method, args, .. }) => {
+                    assert_eq!(method, "write");
+                    assert!(
+                        matches!(args[0], crate::ast::Expr::Integer(k) if k == i as i64),
+                        "首个 write 实参应为判别式 {}，得到 {:?}",
+                        i,
+                        args[0]
+                    );
+                }
+                other => panic!("首个语句应为 write(序号)，得到 {:?}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn test_derive_comparable_struct_synthesizes_compare_and_ops() {
+        let prog = parse_program_ok(
+            "@Derive[Comparable]\nstruct S {\n    let a = 1\n    let b = 2\n}\n",
+        );
+        for n in [
+            "S.compare", "S.op_lt", "S.op_le", "S.op_gt", "S.op_ge", "S.op_eq", "S.op_ne",
+        ] {
+            assert!(prog.functions.iter().any(|f| f.name == n), "缺少 {}", n);
+        }
+        let cmp = prog.functions.iter().find(|f| f.name == "S.compare").unwrap();
+        assert_eq!(
+            cmp.return_type,
+            Some(crate::ast::Type::Struct("Ordering".to_string(), vec![]))
+        );
+    }
+
+    #[test]
+    fn test_derive_comparable_enum_synthesizes_compare_and_ops() {
+        let prog = parse_program_ok(
+            "@Derive[Comparable]\nenum E {\n    | A\n    | B(Int64)\n}\n",
+        );
+        for n in ["E.compare", "E.op_lt", "E.op_le", "E.op_gt", "E.op_ge", "E.op_eq", "E.op_ne"] {
+            assert!(prog.functions.iter().any(|f| f.name == n), "缺少 {}", n);
+        }
+    }
+
+    #[test]
+    fn test_derive_class_expands_into_class_methods() {
+        // class 派生方法按原生类方法形态并入 ClassDef.methods（非 program.functions）。
+        let prog = parse_program_ok(
+            "@Derive[ToString]\n@Derive[Comparable]\nclass C {\n    C(let a: Int64) {}\n}\n",
+        );
+        let cls = prog.classes.iter().find(|c| c.name == "C").expect("应有类 C");
+        let names: Vec<&str> = cls.methods.iter().map(|m| m.func.name.as_str()).collect();
+        for n in ["C.toString", "C.compare", "C.op_lt", "C.op_eq"] {
+            assert!(names.contains(&n), "类方法缺少 {}: {:?}", n, names);
+        }
+        // 不应重复落到 program.functions（避免与类方法派发口径冲突）。
+        assert!(!prog.functions.iter().any(|f| f.name == "C.toString"));
     }
 }

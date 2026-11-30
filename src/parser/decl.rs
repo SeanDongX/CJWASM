@@ -721,7 +721,7 @@ impl Parser {
 
         // 解析 import 语句
         while self.check(&Token::Import) {
-            imports.push(self.parse_import()?);
+            imports.push(self.parse_import(Visibility::Private)?);
         }
 
         // A 章 translationUnit 文法：顶层声明之间必须有 end（换行或分号）分隔。
@@ -1280,7 +1280,7 @@ impl Parser {
                                 "import 必须位于所有顶层声明之前（preamble）".to_string(),
                             ));
                         }
-                        imports.push(self.parse_import()?);
+                        imports.push(self.parse_import(visibility.clone())?);
                     }
                     // 单文件多 package 分段规格（harness 的 SEPARATE-FILE 用例）：
                     // 忽略后续 package 声明，各段并入同一模块继续解析。
@@ -1589,7 +1589,10 @@ impl Parser {
     }
 
     /// 解析 import 语句 (cjc: import path.to.Item 或 import path.to.*)
-    pub(crate) fn parse_import(&mut self) -> Result<Import, ParseErrorAt> {
+    pub(crate) fn parse_import(
+        &mut self,
+        visibility: Visibility,
+    ) -> Result<Import, ParseErrorAt> {
         self.expect(Token::Import)?;
 
         // cjc 也允许完全分组写法：import {a.b.*, c.d.E}
@@ -1635,6 +1638,7 @@ impl Parser {
                 module_path: first_path,
                 items: None,
                 alias: None,
+                visibility,
             });
         }
 
@@ -1665,6 +1669,7 @@ impl Parser {
                     module_path,
                     items: None,
                     alias: None,
+                    visibility,
                 });
             }
             // 检查是否为花括号导入列表 {Item1, Item2, ...}
@@ -1730,6 +1735,7 @@ impl Parser {
                     module_path,
                     items: Some(items),
                     alias: None,
+                    visibility,
                 });
             }
             let part = match self.advance() {
@@ -1759,6 +1765,7 @@ impl Parser {
             module_path,
             items: None,
             alias,
+            visibility,
         })
     }
 
@@ -3263,7 +3270,8 @@ impl Parser {
             constraints,
             variants,
             props,
-            derives_equatable: self.last_attr_derive_equatable,
+            derives_equatable: self.last_attr_derive_equatable
+                || derive_names.iter().any(|d| d == "Equatable" || d == "Comparable"),
         })
     }
 
@@ -4137,8 +4145,8 @@ impl Parser {
         // w63a：成员 @TestCase/@BeforeAll 等要求所在类带 @Test 或 @TestTemplate。
         let in_test_class = class_attrs.iter().any(|a| a == "Test" || a == "TestTemplate");
         self.expect(Token::Class)?;
-        // w100a：取走本声明的 `@Derive[...]` 名单与 `@DeriveOrder[...]`（避免泄漏）。
-        let _derive_names: Vec<String> = std::mem::take(&mut self.last_attr_derives);
+        // w100a：取走本声明的 `@Derive[...]` 名单与 `@DeriveOrder[...]`。
+        let derive_names: Vec<String> = std::mem::take(&mut self.last_attr_derives);
         let _derive_order: Option<Vec<String>> = self.last_attr_derive_order.take();
         let name = match self.advance_decl_name() {
             Some(n) => n,
@@ -5467,6 +5475,83 @@ impl Parser {
             return self.bail(ParseError::UnexpectedToken(Token::Init, msg));
         }
         // 6.1.2.1(48) 由语义阶段校验（需要“是否存在按字面量/带参实例化”的全程序信息）。
+        // w101a：class 派生展开入口放开（与 struct 共用 expand_derives_for_struct，
+        // 合成的 `Class.method` 方法在类方法派发中按 `Class.method$arity` 命中）。
+        //
+        // 成员集合：类名形式主构造函数（`C(let a: Int64) {}`）的成员变量参数由
+        // lower/类型推断侧按 member_param_flags 合成实例字段，解析期 `class_def.fields`
+        // 不含它们；故这里从主构造 `init` 的 member_param_flags 补出字段，再追加
+        // 显式字段（按名去重，保持主构造参数在前的声明序）。
+        // class 暂不支持 @DeriveInclude/@DeriveExclude/@DeriveOrder（窄口径：仅逐字段）。
+        if !derive_names.is_empty() {
+            let mut class_fields: Vec<crate::ast::FieldDef> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut push_field = |name: String,
+                                  ty: crate::ast::Type,
+                                  is_mut: bool,
+                                  fields: &mut Vec<crate::ast::FieldDef>,
+                                  seen: &mut std::collections::HashSet<String>| {
+                if seen.insert(name.clone()) {
+                    fields.push(crate::ast::FieldDef {
+                        name,
+                        ty,
+                        default: None,
+                        is_mut,
+                        is_static: false,
+                        decl_kw: true,
+                        is_const: false,
+                        visibility: crate::ast::Visibility::Internal,
+                    });
+                }
+            };
+            for init_def in &class_def.inits {
+                if !init_def.member_param_flags.iter().any(|b| *b) {
+                    continue;
+                }
+                for (i, p) in init_def.params.iter().enumerate() {
+                    if init_def.member_param_flags.get(i).copied().unwrap_or(false) {
+                        let is_mut = init_def.member_param_mut.get(i).copied().unwrap_or(false);
+                        push_field(p.name.clone(), p.ty.clone(), is_mut, &mut class_fields, &mut seen);
+                    }
+                }
+                break;
+            }
+            for f in &class_def.fields {
+                if !f.is_static {
+                    push_field(f.name.clone(), f.ty.clone(), f.is_mut, &mut class_fields, &mut seen);
+                }
+            }
+            let class_method_fns: Vec<crate::ast::Function> =
+                class_def.methods.iter().map(|m| m.func.clone()).collect();
+            let empty_excluded = std::collections::HashSet::new();
+            let synth = crate::parser::r#macro::expand_derives_for_struct(
+                &class_def.name,
+                &class_def.type_params,
+                &class_fields,
+                &empty_excluded,
+                &[],
+                None,
+                &class_method_fns,
+                &[],
+                &derive_names,
+            );
+            // 合成方法按「原生类方法」形态并入 ClassDef.methods（而非 program.functions）：
+            // class 实例方法以 ClassDef.methods 为准进行 lower/派发，顶级函数形态的
+            // `Class.method` 在类字段读取（尤其 Int64 字段基址/宽度）上与原生方法口径不同。
+            for f in synth {
+                class_def.methods.push(crate::ast::ClassMethod {
+                    override_: false,
+                    has_override_kw: false,
+                    is_static: false,
+                    is_open: false,
+                    is_abstract: false,
+                    has_body: true,
+                    is_const: false,
+                    is_prop_mut: false,
+                    func: f,
+                });
+            }
+        }
         Ok(class_def)
     }
 

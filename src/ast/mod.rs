@@ -948,6 +948,9 @@ pub struct Import {
     pub items: Option<Vec<String>>,
     /// 别名，如 import foo as bar
     pub alias: Option<String>,
+    /// 导入的可见性修饰符（w101b）：`public import` 会把导入项再导出
+    /// （11.1.3.2(11)、11.1.3.6）；无修饰的普通 import 仅本文件可用。
+    pub visibility: Visibility,
 }
 
 /// 声明位置注解/宏的收集元数据（供语义校验阶段的名字解析使用）。
