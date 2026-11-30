@@ -1472,3 +1472,60 @@ bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，原
   的已知误报（`unexpected type form (got 0x4e)`），wasmtime 实跑全通过。
 - 21b 评估：`docs/gc-wasmgc/STAGE21_EVALUATION.md`（Option<值类型>/Result 维持线性，
   与自动 proto 正交，迁移以值 struct/枚举 GC 化为前提，暂不迁移）
+
+---
+
+## 阶段 22（sync #33 ← compat-full@673a6c5 + 方案 A GC 影响核对 + G2 打包评估）
+
+### sync #33（compat-full@673a6c5）
+合并 batch-107b/c + batch-108a/b/c：w108a（class type-id 基址 1→128 = 方案 A）、
+w108c（浮点容器键位型编码）、w108b（类布局递归 / 枚举 is-as 类型模式 / Any 转型 RTTI
+祖先链 / Option 浮点载荷宽度 / fold half 递归）。冲突三处（`lower_expr.rs` Some 与类型
+模式、`types.rs` CHIRAnyTest、`chir_codegen.rs` Enum 判别），两侧语义全保留：GC 侧
+`$GObject`/`$IBox$`/itable/proto 门控、17b 深拷贝、18a/19a/20a 装箱点完整。
+
+**22a 方案 A 对 GC 的影响核对**：class RTTI type-id 迁到 128 后，GC 侧唯一的 index+1
+消费点 `gc_any_test_for_type` 的 `GcLinearClass.accepted_ids` 与 codegen 新基址失配
+（类判别恒 false，`gc_any_iface` 回归）；改为 `class_type_id(i)`。同时补齐 w108b 在
+GC 侧的缺口：`gc_any_test_for_type` 枚举分支、`lower_any_box_is_gc` /
+`lower_any_as_cast_gc` 的 `CHIRAnyTest::Enum`、枚举目标对 proto 接口 ref 主体的
+`$IBox$<E>` `ref.test` + 解包（修复 `w108b_enum_is_as` 在 `--gc+proto` 下的非法 wasm）。
+itable/proto 表序、`$GObject` 判别、struct 独立命名空间（10001 起）均未受影响。
+新增 `tests/examples/g22_typeid_base128_gc.cj`：默认 / `--gc` / `--gc+proto` 三模式
+输出 = cjc（`31 other enum rect enum true false 48 false not-enum`）。
+
+**22b G2 打包评估**：`docs/gc-wasmgc/STAGE22_EVALUATION.md`（值 struct/枚举 GC 迁移 +
+Option/Result 搭乘打包；分档「先值 struct → 无载荷枚举 → 单载荷枚举 → 混合/引用 →
+`$IBox$` 与 Option/Result」；前置三项：GC 深拷贝统一抽象、容器族收敛、
+emit_match_gc Enum/Struct 完整化；当前不启动）。
+
+**默认路径 vs `/tmp/cjwasm_before22` 逐字节（全量 tests/examples 226 例）**：
+- 105 例字节相同；120 例字节差异全部可归因 w107/w108 修复——w108a 方案 A 把 class
+  RTTI type-id 基址改到 128，含类 RTTI 的产物常量随之变化（面最广）；w107a Float16
+  容器、w108a-c 其余修复；1 例（`w107c_static_lambda_generic`）旧二进制不可编译。
+- 运行输出对比：216 例逐行一致；8 例差异 = 6 例 w107a/w108a/w108b×3/w108c 修复
+  （逐例与 cjc 一致）+ `g22_typeid_base128_gc`（新示例，新二进制 = cjc）+ 1 例
+  `std_features`（同二进制重跑即漂移，天然非确定性）。
+- `--gc` 全量新旧输出：7 例差异（同上 6 修复 + std_features），其余 217 一致；
+  `--gc+proto`：6 例差异（5 修复 + std_features），其余 218 一致。
+
+bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`；原始数据
+`work/results_stage22.json`；三负载无值 struct/枚举热点，噪声内）：
+
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | - | 8.95 | 13.77 | 4 | -0.14 | -0.16 | 52.4 | 1.51 |
+| std | mixed | 900,000 | Y | - | 21.16 | 23.51 | 4 | 7.70 | 7.68 | 72.5 | 2.25 |
+| std | control | 25,000,000 | Y | - | 169.14 | 6.77 | 4 | 0.03 | 0.01 | 49.2 | 1.46 |
+
+对照阶段 21（14.23 / 24.07 / 6.86 ns/op）：均在本机噪声内，3/3 完成无 trap、
+线性内存恒 4 页。
+
+### 阶段 22 门禁汇总
+- cargo test --lib（RUST_MIN_STACK=33554432）：**1886 passed / 0 failed / 1 ignored**
+- system_test 默认：**215 PASS / 1 FAIL**（`gc_set_apis` 基线既有 TRAP，新旧二进制均复现）/ 14 SKIP（共 230）
+- CJWASM_GC=1 system_test：**216 PASS / 0 FAIL / 14 SKIP**
+- CJWASM_GC=1 CJWASM_GC_IFACE_PROTO=1 system_test：**216 PASS / 0 FAIL / 14 SKIP**
+- 确定性：默认 **226/226**、`--gc` **226/226**（0 nondeterministic）
+- conformance（默认路径）：正 **5132/5132**（100%）、负 **19917/20069**（99.2%）
+- 阶段 22b：`docs/gc-wasmgc/STAGE22_EVALUATION.md`

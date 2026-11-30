@@ -1,6 +1,6 @@
 # GC 迁移完成度矩阵
 
-> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 21 更新 · 2026-11-30
+> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 22 更新 · 2026-11-30
 > 口径：默认路径 = 无 `CJWASM_GC`；`--gc` = `CJWASM_GC=1`（自动安全网）；
 > `proto` = 额外置 `CJWASM_GC_IFACE_PROTO=1`；`tuple` = 额外置
 > `CJWASM_GC_TUPLE_PROTO=1`。运行期判定一律以 wasmtime 51 实跑为准
@@ -10,7 +10,7 @@
 
 | Cangjie 构造 | 默认路径 | `--gc`（自动） | 门控 / 安全网 | 备注 |
 |---|---|---|---|---|
-| 叶子 / 开放类实例 | 线性 bump 分配 | GC `struct $C`（`(ref $C)`） | 安全网把含不可迁移字段的类排除 | G1/G5 |
+| 叶子 / 开放类实例 | 线性 bump 分配 | GC `struct $C`（`(ref $C)`） | 安全网把含不可迁移字段的类排除 | G1/G5；RTTI type-id 基址 `CLASS_TYPE_ID_BASE=128`（w108a 方案 A，见 §12） |
 | 类继承 | 线性 `[vtable][fields]` | flatten 子类 + `supertype_idx` | 同上 | wasm struct subtyping |
 | 值 struct（无接口实现） | 线性值 | **保持线性**（未迁移） | `gc.rs` 仅登记 class 与 `$IBox$`；G2 值 struct 迁移未启用 | 阶段 21 核实：原先「GC `struct $S`」不成立 |
 | 枚举 | 线性 tagged | 线性 tagged（未迁移） | — | 暂列未迁移 |
@@ -237,3 +237,79 @@
   结论：两者在三种模式下均为线性 tagged 盒（`i32`），与自动 proto 正交；真正
   GC 化以「值 struct / 枚举 GC 迁移」为前提，代价高、当前 bench 无热点，**暂不
   迁移**，与值 struct/枚举迁移打包为后续主题。
+
+## 12. 阶段 22 结论
+
+### 12.1 sync #33 与冲突
+
+合并 compat-full@673a6c5（batch-107b/c + batch-108a/b/c），带进：
+- **w108a 方案 A**：class RTTI type-id 基址 `1 → CLASS_TYPE_ID_BASE(=128 = ENUM_DISC_LIMIT)`，
+  使 class id `[128,…)` 与枚举盒判别值 `[0,128)` 不相交；唯一分配入口
+  `lower_expr::class_type_id(i)`，写点 `lower.rs` / `chir_codegen.rs` 与消费点
+  `any_test_for_type accepted_ids`、`build_virtual_dispatch_args`、`build_is_subtype_chain` 统一。
+- **w108c**：`HashMap/HashSet` 浮点键位型编码（`float_key_encode` / `encode_container_key`）
+  + `Float16(Bool)` sema 拒收。
+- **w108b**：类布局递归 `build_class_layout`、枚举 `is/as` 类型模式（`CHIRAnyTest::Enum`）、
+  `Any` 转型 RTTI 祖先链、`Option` 浮点载荷宽度、`fold_expr_with_ty` half 递归。
+
+冲突仅三处（`lower_expr.rs` 的 `Some` 分支与类型模式派发、`types.rs` 的 `CHIRAnyTest`
+枚举、`chir_codegen.rs` 的 `subject_is_box` 与 Enum 判别）——两侧语义全保留：GC 侧
+`$GObject`/`$IBox$`/itable/proto 门控、17b 深拷贝、18a/19a/20a 装箱与墓碑点完整；
+compat 侧 w108b 的 `Some` 重构（`lower_option_some`）保留了 GC G3 的「载荷已是 ref →
+可空 ref」分支。
+
+### 12.2 22a：方案 A 对 GC 模式的影响核对（type-id 消费点清单）
+
+w108a 改动的是「class 对象头 RTTI type-id 写入值」。逐点核对 GC 侧消费：
+
+| 消费点 | 位置 | 结论 |
+|---|---|---|
+| class type-id 分配（写 RTTI 头） | `chir_codegen.rs` `class_type_ids`（`class_type_id(id)`） | 一致，128 起 |
+| 线性 `is` 祖先链 / `as` | `build_is_subtype_chain` / `any_test_for_type` | 一致，128 起 |
+| 虚派发候选 | `build_virtual_dispatch_args`（`class_type_id(id)`） | 一致 |
+| **GC 线性安全网** `GcLinearClass.accepted_ids` | `gc_any_test_for_type` | **偏差并修复**：原 `(i+1)` 与 codegen 的 128 不匹配 → 全部类判别恒 false（`gc_any_iface` TRAP/错误输出）。改为 `class_type_id(i)`。 |
+| struct 独立命名空间 | `struct_type_ids`（10001 起） | 与 128 起 class id 不冲突，未变 |
+| itable / proto 表序 | `iface_method_slots` / `struct_boxes` | 按类型索引而非 type-id，未受影响 |
+| `$GObject` 判别 | `object_type_index` | 未受影响 |
+
+同时发现并修复 **w108b 在 GC 侧的三处缺口**（compat 代码只覆盖线性/普通路径）：
+1. `gc_any_test_for_type` 缺枚举分支 → `Any` 盒中的枚举 `is/as` 恒 false/none；
+2. `lower_any_box_is_gc` / `lower_any_as_cast_gc` 缺 `CHIRAnyTest::Enum` 分支；
+3. `lower_is_type` / `lower_as_cast` 的枚举目标对 **proto 接口 ref 主体**误 `ref`→`i32`
+   强转（非法 wasm）；新增 `$IBox$<E>` `ref.test` + `StructBoxGet` 解包路径
+   （复用抽出的 `lower_as_boxed_impl`）。
+修复后 `tests/examples/w108b_enum_is_as.cj` 在默认 / `--gc` / `--gc+proto` 三模式输出
+= cjc（`C S E E true false 7 not-e true false -1 12 true`）。
+
+**回归核对**：`--gc` 与 `--gc+proto` 全量示例新旧二进制运行输出对比，除 w107/w108
+新修复示例与天然非确定性的 `std_features` 外**零差异**；`g20`/`g21`/`gc_iface_struct_impl`
+等 proto/itable 示例在 `--gc`/`--gc+proto` 下与 sync 前一致。新增
+`tests/examples/g22_typeid_base128_gc.cj`（类+带载荷枚举混排接口数组派发、`is/as`、
+`Some` 解包），默认 / `--gc` / `--gc+proto` 三模式输出 = cjc
+（`31 other enum rect enum true false 48 false not-enum`）。
+
+### 12.3 22b：G2 打包评估
+
+详见 `STAGE22_EVALUATION.md`。要点：值 struct / 枚举 GC 化与 `Option<值类型>` /
+`Result` GC 化打包为同一主题（共享「值语义类型运行期表示迁 GC ref」前置）。建议分档
+**先值 struct（无引用）→ 无载荷枚举 → 单载荷枚举 → 混合/嵌套/引用载荷 → 接口实现者
+`$IBox$` + `Option`/`Result` 搭乘**；启动前先闭合三项前置（GC 深拷贝统一抽象、
+容器族 `family_ok` 收敛、`emit_match_gc` 的 Enum/Struct 类型模式）。当前**不启动**。
+
+### 12.4 阶段 22 门禁
+
+- lib（`RUST_MIN_STACK=33554432`）：**1886 passed / 0 failed / 1 ignored**。
+- `system_test` 默认：**215 PASS / 1 FAIL**（`gc_set_apis` 阶段 21 基线既有 TRAP，
+  新旧二进制均复现）/ 14 SKIP（共 230）。
+- `--gc`：**216 PASS / 0 FAIL / 14 SKIP**；`--gc+proto`：**216 PASS / 0 FAIL / 14 SKIP**。
+- 确定性：默认 **226/226**、`--gc` **226/226**（0 nondeterministic）。
+- conformance：正 **5132/5132**（100%）、负 **19917/20069**（99.2%）、overall 99.4%。
+- 默认路径 vs `/tmp/cjwasm_before22`（226 例）：105 例字节相同、120 例字节差异
+  （全部可归因 w107/w108：class type-id 基址 128 使含类 RTTI 的产物常量变化，及
+  w107a Float16 / w108a-c 修复——含新增 `g22_typeid_base128_gc`）、1 例旧二进制
+  不可编译（`w107c_static_lambda_generic`）。运行输出 8 例差异：6 例为 w107a/w108a/
+  w108b×3/w108c 修复（逐例与 cjc 一致）、`g22_typeid_base128_gc`（新示例，新二进制
+  = cjc）、`std_features`（同二进制重跑即漂移，天然非确定性）；其余 216 例逐行一致。
+- bench（`--mode std --repeats 2 --workloads churn,mixed,control`）：churn **13.77**、
+  mixed **23.51**、control **6.77** ns/op，3/3 完成无 trap、线性内存恒 4 页（阶段 21：
+  14.23 / 24.07 / 6.86，均在噪声内）。

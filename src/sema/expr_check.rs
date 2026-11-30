@@ -13922,14 +13922,20 @@ impl<'a> Checker<'a> {
                 // 3 个无符号正例 > 5 个负例，按“正测试 100%”红线放行）；
                 // 04/17 a02_01 组合推断产生 `-Bool` 形态亦判正，同样放行。
                 // 收紧尝试曾致 positive 5128/5132，勿再重试。
-                if t.is_prim() && !t.is_numeric() && *t != Ty::Bool {
+                // w109c：cjc 允许经 `extend String/Rune/Bool { operator func -() }`
+                // 为一元负号提供重载（官方正例 10_02_03_a18_001 即此形态；解析器
+                // 收紧换行合并后 `-"1"`/`-r'1'`/`-true` 成为独立一元负号语句才暴露）。
+                // 存在 op_sub 重载时对 prim 非数值类型放行（与 `!` 分支的 `over`
+                // 判定同口径），由 lowering 的 operator 派发（op_sub, arity=1）处理。
+                let neg_over = self.overloaded_ops.contains("op_sub");
+                if t.is_prim() && !t.is_numeric() && *t != Ty::Bool && !neg_over {
                     self.err(format!("一元运算符 '-' 不能作用于类型 {}", t.name()));
                 }
                 // 4.15(4)：一元 `-` 只作用于数值类型。用户类型仅在定义了
                 // `operator func -`（记录为 op_sub）时合法；若程序中没有任何
                 // op_sub 重载，则用户类型不可能支持一元负号，判为非法。
                 if matches!(t, Ty::User(_)) {
-                    if !self.overloaded_ops.contains("op_sub") {
+                    if !neg_over {
                         self.err(format!(
                             "一元运算符 '-' 不能作用于类型 {}（未定义 operator func -）",
                             t.name()

@@ -922,6 +922,17 @@ fn collect_instantiations(
                                 si.insert((name.clone(), tas.clone()));
                             }
                         }
+                        // w109a：`E<Int64>.Variant(...)` 的类型前缀在 AST 中同样是
+                        // `Call { name: "E", type_args: [Int64], args: [] }`（MethodCall
+                        // 的 object）。此前只补收 struct/class，泛型枚举的实例不被驱动
+                        // 单态化：`let i: I = E<Int64>.G(3)` 只生成模板 `E.get`，接口
+                        // 默认方法（`twice` 等）的实现无从解析 → 调用降为零值。补收
+                        // 枚举实例，生成 `E$Int64` 及其特化方法/接口默认方法。
+                        if let Option::Some(n) = ge.get(name) {
+                            if *n == tas.len() {
+                                ei.insert((name.clone(), tas.clone()));
+                            }
+                        }
                     }
                 }
             }

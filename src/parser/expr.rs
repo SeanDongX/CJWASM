@@ -196,6 +196,14 @@ impl Parser {
     pub(crate) fn parse_null_coalesce(&mut self) -> Result<Expr, ParseErrorAt> {
         let left = self.parse_logical_or()?;
         if matches!(self.peek(), Some(Token::QuestionQuestion)) {
+            // w109c：cjc 1.0.5 不把「换行后的前导 `??`」并入上一表达式。`?` 不能作
+            // 语句/表达式起点，换行后 `??` 由语句层在 `?` 处报 “expected expression or
+            // declaration, found '?'”（实测：`let c = o` 换行 `?? 0` 被拒；括号内
+            // `(o` 换行 `?? 0)` 亦报 unclosed delimiter）。此处不合并、把 `??` 留给
+            // 上层终结该表达式，从而与 cjc 的换行判定一致（`a ??` 行尾换行右侧仍合法）。
+            if self.newline_before_current() {
+                return Ok(left);
+            }
             self.advance();
             // 4.22：`??` 需要右操作数。若 `??` 之后换行、且下一 token 是控制转移
             // 表达式（`return`/`break`/`continue`），说明右操作数缺失；同一行内的
@@ -451,11 +459,25 @@ impl Parser {
     pub(crate) fn parse_additive(&mut self) -> Result<Expr, ParseErrorAt> {
         let mut left = self.parse_multiplicative()?;
 
-        while let Some(op) = match self.peek() {
-            Some(Token::Plus) => Some(BinOp::Add),
-            Some(Token::Minus) => Some(BinOp::Sub),
-            _ => None,
-        } {
+        loop {
+            let op = match self.peek() {
+                Some(Token::Plus) => BinOp::Add,
+                // w109c：cjc 1.0.5 不把「换行后的前导 `-`」并入上一表达式。`-` 可作
+                // 一元负号（Cangjie 无一元 `+`），故换行后的 `-` 是**新**表达式/语句
+                // 起点而非二元减法延续（实测：`let c = 3` 换行 `- 4` ⇒ c=3，`-4` 为
+                // 独立未用表达式；官方正例 04_17_a02_01 `let expr = 1.0` 换行
+                // `-(-expr) is UIntNative` 同理）。`+ * / % && || & | is as` 等无一元
+                // 形式，换行后仍是延续（cjc 合并并给出 “possibly confusing line
+                // terminator” 警告）。此前无条件合并 `-`，使 let 初始化式被下一行
+                // `-…is…` 并入而生成为自引用的 Bool 绑定（w108c bool_merge_suspect 的根因）。
+                Some(Token::Minus) => {
+                    if self.newline_before_current() {
+                        break;
+                    }
+                    BinOp::Sub
+                }
+                _ => break,
+            };
             self.advance();
             let right = self.parse_multiplicative()?;
             left = Expr::Binary {
@@ -2470,6 +2492,91 @@ impl Parser {
                         })
                     }
                     _ => {
+                        // w109a：泛型枚举带类型实参的变体构造 `GBox<Int64>.V(5)` /
+                        // `GBox<Int64>.Empty`。此前类型实参解析后即被丢弃（折叠为
+                        // `Var(name)`），枚举从不因构造点驱动单态化，其特化方法
+                        // （`GBox$Int64.kind`）与泛型接口默认方法实现缺失 → 接口
+                        // 静态类型上的派发 `resolve_class_method("GBox")` 找不到单态
+                        // 方法而降为零值。改为保留类型实参并直接构造 `VariantConst`
+                        // （与非泛型 `E.V(..)` 路径同形），使 monomorph 收集到
+                        // `(E,[Int64])` 并生成 `E$Int64`。
+                        if type_args.as_ref().map_or(false, |a| !a.is_empty())
+                            && self.enum_names.contains(name.as_str())
+                            && self.peek() == Some(&Token::Dot)
+                        {
+                            // 候选成员名（仅当确为本枚举变体才构造 VariantConst；
+                            // 否则如 `ENUM<Int8>.SCheck(...)` 是泛型静态方法引用）。
+                            let cand_variant: Option<String> = match self.peek_at(1) {
+                                Some(Token::Ident(v)) => Some(v.clone()),
+                                Some(Token::None) => Some("None".to_string()),
+                                Some(Token::Some) => Some("Some".to_string()),
+                                Some(Token::Ok) => Some("Ok".to_string()),
+                                Some(Token::Err) => Some("Err".to_string()),
+                                _ => None,
+                            };
+                            let is_known_variant = cand_variant
+                                .as_ref()
+                                .and_then(|v| self.enum_variants.get(name.as_str()).map(|s| s.contains(v)))
+                                .unwrap_or(false);
+                            // `E<Int64>.member<T>(..)` 是泛型静态方法引用，不当作变体。
+                            let followed_by_type_args = matches!(self.peek_at(2), Some(Token::Lt));
+                            if is_known_variant && !followed_by_type_args {
+                                self.advance(); // '.'
+                                let variant_name = match self.peek() {
+                                    Some(Token::Ident(v)) => {
+                                        let s = v.clone();
+                                        self.advance();
+                                        s
+                                    }
+                                    Some(Token::None) => {
+                                        self.advance();
+                                        "None".to_string()
+                                    }
+                                    Some(Token::Some) => {
+                                        self.advance();
+                                        "Some".to_string()
+                                    }
+                                    Some(Token::Ok) => {
+                                        self.advance();
+                                        "Ok".to_string()
+                                    }
+                                    Some(Token::Err) => {
+                                        self.advance();
+                                        "Err".to_string()
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                let arg = if self.check(&Token::LParen) {
+                                    self.advance();
+                                    if self.check(&Token::RParen) {
+                                        self.advance();
+                                        None
+                                    } else {
+                                        let first = self.parse_expr()?;
+                                        let e = if self.check(&Token::Comma) {
+                                            let mut elements = vec![first];
+                                            while self.check(&Token::Comma) {
+                                                self.advance();
+                                                elements.push(self.parse_expr()?);
+                                            }
+                                            Expr::Tuple(elements)
+                                        } else {
+                                            first
+                                        };
+                                        self.expect(Token::RParen)?;
+                                        Some(Box::new(e))
+                                    }
+                                } else {
+                                    None
+                                };
+                                return Ok(Expr::VariantConst {
+                                    enum_name: name,
+                                    variant_name,
+                                    arg,
+                                    type_args,
+                                });
+                            }
+                        }
                         // `Type<T>.member` 是“类型限定访问”（如 `Option<C>.None`），
                         // `f<T> { ... }` 是“泛型函数的尾随闭包调用”（如
                         // `argThat<String> { x => ... }`）——两者都不是“泛型函数名作
@@ -4502,6 +4609,60 @@ main() { Test.f<Array<Int64>>(1) }
         // 同一行的一元运算仍合法。
         parse_ok_only("main() { let a: Int64 = -8\n let b: Bool = !true }");
         parse_ok_only("main() { var i: Int64 = 0; ++i; i++ }");
+    }
+
+    #[test]
+    fn test_w109c_newline_minus_starts_new_statement() {
+        use crate::ast::{BinOp, Expr, Program, Stmt, UnaryOp};
+        use crate::lexer::Lexer;
+        use crate::parser::Parser;
+        // w109c：换行后的前导 `-` 是一元取负**新语句**，不并入上一 let 初始化式。
+        // cjc 1.0.5 实测：`let c = 3` 换行 `- 4` ⇒ c 恒为 3，`- 4` 为独立语句
+        //（官方正例 04_17_a02_01 `let expr = 1.0` 换行 `-(-expr) is UIntNative` 同）。
+        let prog = |src: &str| -> Program {
+            let tokens: Result<Vec<_>, _> = Lexer::new(src).collect();
+            let tokens = tokens.expect("lex error");
+            let mut parser = Parser::new(tokens).with_source(src);
+            parser.parse_program().expect("期望解析成功")
+        };
+        let program = prog("main() { let c = 3\n - 4 }");
+        let main = program.functions.iter().find(|f| f.name == "main").expect("main");
+        match &main.body[0] {
+            Stmt::Let { value, .. } => assert!(
+                matches!(value, Expr::Integer(3)),
+                "let c 的初始化式应为 3（不被下一行 `- 4` 并入），实际 {:?}",
+                value
+            ),
+            other => panic!("首句应为 let，实际 {:?}", other),
+        }
+        assert!(
+            matches!(
+                main.body.get(1),
+                Some(Stmt::Expr(Expr::Unary { op: UnaryOp::Neg, .. }))
+            ),
+            "第二句应为独立的一元取负语句，实际 {:?}",
+            main.body.get(1)
+        );
+
+        // `+` 无一元前缀形式（cjc 拒绝 `let x = +y`）→ 换行后仍是延续，初始化式为 `1 + 2`。
+        let program = prog("main() { let a = 1\n + 2 }");
+        let main = program.functions.iter().find(|f| f.name == "main").expect("main");
+        match &main.body[0] {
+            Stmt::Let { value, .. } => assert!(
+                matches!(value, Expr::Binary { op: BinOp::Add, .. }),
+                "let a 的初始化式应为 `1 + 2`，实际 {:?}",
+                value
+            ),
+            other => panic!("首句应为 let，实际 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_w109c_newline_question_question_rejected() {
+        // w109c：换行后的前导 `??` 被 cjc 拒绝（`?` 不能起始语句），CJWasm 同样拒绝。
+        parse_err_only("main() { let o = Some(1)\n ?? 0 }");
+        // 同一行或行尾 `??` 的合法延续仍接受。
+        parse_ok_only("main() { let o = Some(1)\n let c = o ?? 0 }");
     }
 
     #[test]
