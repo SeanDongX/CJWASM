@@ -1,6 +1,6 @@
-# GC 迁移完成度矩阵（初版，阶段 15c）
+# GC 迁移完成度矩阵
 
-> 分支 `gc-wasmgc` · 阶段 15 · 2026-11-30
+> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 16 更新 · 2026-11-30
 > 口径：默认路径 = 无 `CJWASM_GC`；`--gc` = `CJWASM_GC=1`（自动安全网）；
 > `proto` = 额外置 `CJWASM_GC_IFACE_PROTO=1`；`tuple` = 额外置
 > `CJWASM_GC_TUPLE_PROTO=1`。运行期判定一律以 wasmtime 51 实跑为准
@@ -15,7 +15,8 @@
 | 值 struct（无接口实现） | 线性值 | GC `struct $S`（字段全可迁移时） | 字段含 `Any`/裸类引用时排除 | G2 |
 | 枚举 | 线性 tagged | 线性 tagged（未迁移） | — | 暂列未迁移 |
 | 接口静态类型（class-only 实现者） | 线性 i32 指针 | `(ref null $GObject)` | 自动使能（9a）；env 可强制 | 7b/7c |
-| 接口默认方法体 | 线性 | 线性（prototype 自动关闭该程序） | `has_default_method_iface` 阻止自动开启 | 见 §6 |
+| 接口静态类型（struct/枚举实现者） | 线性 i32 指针 | `(ref null $GObject)` + `$IBox$<T>` 装箱 | **仅 env 强制 proto**（16a）；自动仍回退线性 | 见 §3/§6 |
+| 接口默认方法体 | 线性 | 线性（prototype 自动关闭该程序） | `has_default_method_iface` 阻止自动开启；env 强制 proto 已合法（16a-0） | 见 §6 |
 | `Any` | 线性 `[tag][payload]` | GC `$AnyBox` struct | 值 struct 含 Any 字段时整程序回退线性 | 阶段 10a |
 | `String` | 线性 `[len][utf8]` | GC `$Str = array (mut i8)` | 出现线性承载位置 / 未支持方法时整程序回退线性 | G8 |
 | `Option<类/接口/String/Any>` | 线性 `[tag][ptr]` | 可空 typed ref（None=null） | 载荷族不可迁移时回退线性 | G3 / 2.2 |
@@ -45,7 +46,7 @@
 |---|---|---|---|---|
 | 类虚方法（有继承） | 全局表 `call_indirect` | 同（静态解析 + vtable 槽占位） | — | 无 benchmark 热点 |
 | 接口方法（class 实现者） | 线性 vtable | ref.test 链 | **itable O(1)**（槽统一签名，14a） | 14b/14a |
-| 接口方法（struct/enum 实现者） | 线性 | 线性 | **强制线性**（安全网） | 装箱未做，见 §6 |
+| 接口方法（struct/enum 实现者） | 线性 | 线性 | **装箱 + itable thunk 解包转发**（16a） | `$IBox$<T>.payload` → 线性 this；默认方法经接口默认体 |
 | `Any` 类型测试 / 绑定 | 线性 tag | `$AnyBox` tag / ref.test | — | 10a |
 | 接口值作 `Any` 载荷 | 线性 | `$AnyBox.ref` 携带 | — | 10a |
 
@@ -59,7 +60,7 @@
 | String 安全网 | `string_must_fallback` | 线性承载位置 / 未支持方法 → 整程序线性 String |
 | 类安全网 | `mark_unsafe_ty` | 字段/容器承载不可迁移引用 → 排除该类 |
 | 接口混用安全网 | 7c | 任一实现类未进入 GC → 整体退回线性接口 |
-| struct/enum 实现者安全网 | 9c | 存在即强制线性接口表示（15a 拟移除） |
+| struct/enum 实现者安全网 | 9c → 16a | 自动模式仍不开启 proto；env 强制 proto 时改为装箱登记（不再整体回退） |
 | 元组安全网 | `tuple_proto_unsafe` | 元组出现在字段/枚举/非目标容器 → 关闭；15b 放宽数组元素位 |
 
 ## 5. 示例索引
@@ -71,16 +72,29 @@
 | `gc_arraylist_refs.cj` / `gc_hashmap_refs.cj` / `gc_hashset_refs.cj` | 引用容器 |
 | `gc_tuple_proto.cj` | 元组 (String,Int64) 值级（14b） |
 | `gc_tuple_array.cj` | **元组元素级数组 + 元组 match**（15b） |
+| `gc_iface_struct_impl.cj` | **struct/枚举接口实现者装箱 + is/as + Array<接口>**（16a） |
+| `oop_containers_2.cj` | 接口默认方法 + open 类虚方法（16a-0 修复后 `--gc+proto` 合法） |
 | `gc_set_apis.cj` | 默认路径已知基线 TRAP（非本轨道） |
 
-## 6. 已知未迁移 / 后续（阶段 16 建议）
+## 6. 已知未迁移 / 后续
 
-1. **struct/enum 实现者装箱**（15a 方案 A）：本阶段未落地——值类型/枚举实现接口时
-   仍在接口存在时整体强制线性（`struct_enum_impl_iface`）。装箱需 box struct +
-   itable 转发 + 值语义定义，风险高。
-2. **接口默认方法体 + GC 原型**：自动开启被 `has_default_method_iface` 保守排除；
-   强制 `proto` 时 `oop_containers_2` 仍产生非法 wasm（默认方法 `this` 表示失配），
-   阶段 15 未修复。
-3. 枚举 / `Option<值类型>` / `Result` 未迁移。
-4. GC 元组仅 `(String,Int64)` 单形态；其余元组形态仍线性。
-5. 宏子系统（`@Derive` 展开产物）与 GC 树的交互未系统评估。
+1. **struct/enum 实现者装箱（16a 已落地，env 强制 proto）**：`$IBox$<T>` GC struct
+   （supertype `$GObject`，布局 `[itable][$vtable][$payload]`，payload 为线性值指针）
+   承载接口槽；itable thunk 解包 payload 后调用实现方法；接口默认方法经接口默认体
+   转发。自动开启仍保守（`struct_enum_impl_iface` 不触发 proto），默认/普通 `--gc`
+   路径字节不变。
+2. **接口默认方法体 + GC 原型（16a-0 已修复）**：根因是合成默认方法 `I.f` 不在
+   sema 的 `type_ctx.functions` 中，直接调用点把 `this` 的 wasm 类型误标为 I32
+   （实发 ref）→ 多实现者虚派发按线性 tag 读头部。修复为「接收者已是 GC ref 时
+   保持 ref」。`oop_containers_2` 在 `--gc+proto` 下合法且输出 63。
+3. **线性路径 struct + 接口默认方法多实现**（阶段 17）：默认路径未把接口并入
+   struct supers，`struct Sq <: I` 未覆写默认方法时会静态解析到另一实现者
+   （如 Rect.describe）；proto 路径已修复（16a 按需挂 supers），默认路径保持
+   基线字节不变，暂列已知缺陷。
+4. **装箱值语义**：`let x: I = <struct 值>` 时先深拷贝 struct 值再装箱（16a），
+   与原变量互不影响；赋值语句/实参/数组元素等其它承载点仍共享底层对象（多为
+   临时值，无别名问题）。默认/普通 `--gc` 路径沿用既有 alias 行为（字节门禁），
+   完整覆盖留阶段 17。
+5. 枚举 / `Option<值类型>` / `Result` 未迁移（枚举实现者装箱已随 16a 支持）。
+6. GC 元组仅 `(String,Int64)` 单形态；其余元组形态仍线性。
+7. 宏子系统（`@Derive` 展开产物）与 GC 树的交互未系统评估。

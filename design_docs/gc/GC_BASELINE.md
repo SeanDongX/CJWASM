@@ -858,69 +858,330 @@ conformance 5132/5132 正、19917/20069 负。
   148 非 gc_ 逐字节相同）；9a/9c 后默认路径相对 dc2ae44 **0/168 差异**
 - conformance：正 5132/5132（100%）、负 19917/20069（99.2%）— 全程不变
 
-## 阶段 10 —— Any 盒承载接口值 / 大程序 GC 压测 / 阶段基准
+---
 
-> 分支 `gc-wasmgc` · 基 HEAD `3bbea3e`（sync #21 ← compat@ea6be32）· 2026-11-30
-> 环境：Node v25.9.0 · wasmtime 51.0.0（GC 产物判定一律实跑，`wasm-validate` 1.0.42
-> 对 rec group 误报 0x4e 不可用）· cjc 1.0.5（SDKROOT=MacOSX14.4.sdk，
-> DYLD_LIBRARY_PATH=.../darwin_aarch64_cjnative）· macOS arm64
+### 阶段 11 —— 通用 itable 槽（结构基座）+ GC 元组评估 + bench
 
-### 10a —— Any/AnyBox 承载接口值（`GcInterface` / `DirectInterface`）
+> 分支 `gc-wasmgc` · 基 `175d094`（sync #22 ← compat@ca06a84）· 2026-11-30
+> 设计/评估全文：`docs/gc-wasmgc/STAGE11_ITABLE_TUPLE.md`。
 
-- 表示：接口 GC 原型开启时接口静态类型 = `(ref null $GObject)`。接口值入 `Any`
-  盒时，`box_value_to_any_gc` 按值实际 wasm 槽类型选 `Ref` 族，直接存 `$GObject`
-  ref（无额外 box）。取回三路统一：
-  - `any is I` / `case x: I` → 对全部（传递）实现类 `ref.test` 任一命中
-    （wasm 无交叉类型；实现类集合由 `class_dispatch` 静态确定）；绑定
-    `ref.cast $GObject`。新增 `CHIRAnyTest::GcInterface` / `DirectInterface`。
-  - `any as I` → 同判别；命中 `ref.cast $GObject`，否则 `ref.null $GObject`
-    （`Option<接口>` = 可空 `$GObject` ref）。
-  - 静态接口 ref 主体 `is I`/match → `DirectInterface`（直接对主体 ref.test）。
-- `??` 结果 wasm 类型修正：`Option<接口> ?? 实现类值` 此前沿用 default 表达式的
-  非空具体 ref 类型，else 分支 `RefAsNonNull($GObject)` 与之不符（非法 wasm）；
-  改为取载荷类型自身的 GC 表示（可空 ref）。
-- 安全网不变：自动 proto 仍需「全部实现类 GC 候选且无 struct/枚举实现者」。
-  示例 `tests/examples/gc_any_iface.cj`（is / match 绑定 / 无关接口负例，
-  默认与 --gc 输出逐行一致：true false false 9 true 10 true t）。
+**11a（已落地，结构基座）**：`$GObject` 头新增 `itable: i32` 槽（默认 0 = 未登记）；
+全部 GC class/struct 以 `$GObject` 为传递 supertype，故每个 class struct 在自身布局字段前
+**重声明**该槽（wasm struct subtyping 前缀要求），`gc_field_ops` 对 class 布局字段下标统一
++1。`StructNew` GC 路径先压 `i32.const 0`。虚调用**继续走 G7 ref.test 链**（itable 恒 0 →
+兜底），本步为纯结构增量：`--gc` 语义不变，默认路径（gc=false）完全不进入该分支。O(1)
+`call_indirect` 方法表派发为下一小步（设计见文档 §2.2）。
 
-### 10b —— 大程序 GC 压测：`probes/b94_m1_textindex.cj`（1043 行文本索引引擎）
+**11b（评估，未改码）**：元组现为线性 8 字节槽 scratch 表示；迁 GC struct `$GTuple` 触碰
+`gc.rs`+`chir_codegen.rs`+`lower_expr.rs` 三核心文件且与 `__arr_zip`/`__hashmap_to_array`
+助手布局强耦合（>3 文件），按任务边界只交评估；建议阶段 12 以 `(String,Int64)` 单形态原型先行。
 
-- 负载：HashMap 用户键/迭代/闭包/元组密集（w94c m1，默认路径已验与 cjc 逐字节一致）。
-- **默认 vs --gc stdout 55 行逐字节一致**；--gc 4 次运行输出一致，编译两轮产物一致。
-- GC 覆盖实测（`CJWASM_GC_DEBUG=1`）：类 `Doc`/`Index`/`Query` 进入 GC struct 堆；
-  `string_gc=false` —— 程序使用 `String.split`（G8c 未实现子集）→ 整程序 String
-  回退线性（安全网按设计触发，非差异）；`HashMap` 因键为线性 String 亦保持线性
-  （`unsafe={"HashMap"}`）；`proto_iface=false`（程序无接口）。`safety scan bad={}`。
-- 结论：首次大程序真实压测无回退致错、无输出差异；GC 面覆盖对象层（类实例
-  分配/继承/方法派发），容器/String 面受 G8c 子集限制仍线性。
+**11c（bench，2 轮中位数）**：`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`
+（itable 槽为零成本、派发未切换，故仅跑 3 负载；strings/survive 沿用阶段 10，预期噪声内不变）。
+原始数据 `work/results_stage11.json`。
 
-### 10c —— bench（2 轮中位数；`--workloads strings,mixed,churn,control --mode both --repeats 2`）
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| std | churn | 650,000 | Y | - | 9.75 | 15.00 | 4 | -0.14 | -0.16 | 52.7 | 1.65 |
+| std | mixed | 900,000 | Y | - | 22.67 | 25.19 | 4 | 7.71 | 7.69 | 72.8 | 2.41 |
+| std | control | 25,000,000 | Y | - | 169.19 | 6.77 | 4 | 0.03 | 0.01 | 49.6 | 1.46 |
 
-原始数据：`work/results_stage10.json`（meta.date=2026-11-30T05:00:28，二进制
-sha256 `e9a6bf12…`）。8/8 负载完成且 `consistent_with_cjc=True`（BENCH 行与 cjc 一致），
-线性内存恒 4 页。
+3/3 负载完成且 `consistent_with_cjc=True`，线性内存恒 4 页。
 
-| 模式 | 负载 | N | 完成 | guest ms | **cjwasm ns/op** | 线性页 | 堆ΔMB | vs v5 | cjc wall ms | cjc rss MB |
-|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
-| stress | strings | 2,000,000 | Y | 80.12 | 40.06 | 4 | 0.95 | 0.99 | 398.54 | 122.4 |
-| stress | mixed | 4,000,000 | Y | 104.57 | 26.14 | 4 | 27.20 | 2.50 | 327.76 | 74.5 |
-| stress | churn | 4,000,000 | Y | 51.49 | 12.87 | 4 | -0.32 | 1.41 | 317.80 | 76.2 |
-| stress | control | 25,000,000 | Y | 173.72 | 6.95 | 4 | 0.03 | 1.50 | 628.97 | 4.3 |
-| std | strings | 200,000 | Y | 9.68 | 48.41 | 4 | -0.16 | 1.19 | 289.08 | 18.1 |
-| std | mixed | 900,000 | Y | 22.51 | 25.01 | 4 | 7.70 | 2.39 | 283.13 | 21.5 |
-| std | churn | 650,000 | Y | 9.51 | 14.63 | 4 | -0.12 | 1.61 | 281.08 | 19.2 |
-| std | control | 25,000,000 | Y | 173.87 | 6.95 | 4 | 0.03 | 1.51 | 628.97 | 4.3 |
+### 阶段 11 门禁汇总
+- cargo test --lib（RUST_MIN_STACK=33554432）：1802 passed / 0 failed（默认栈溢出为 HEAD
+  既有深递归测试，非本阶段）
+- system_test 默认：166 PASS / **1 FAIL** / 11 SKIP —— 唯一 FAIL = gc_set_apis.cj（默认路径
+  TRAP），系 **compat@ca06a84 w95a 既有 bug**（`HashSet<String>` 在 `contains` 后调
+  `subsetOf` → `__str_hash` 越界 0x40000），已在 pristine compat-full@ca06a84 二进制上逐位
+  复现，非本阶段/合并引入；本阶段 itable 改动前后默认结果不变（同 166/1/11）。
+- CJWASM_GC=1 system_test：**167 PASS / 0 FAIL** / 11 SKIP
+- --gc 确定性：174/174（0 nondeterministic）
+- 默认路径 vs /tmp/cjwasm_before11：仅 compat 新增 4 个无条件 RT 函数（hello 143→147 函数、
+  +682B），itable 改动后默认产物与 sync 提交逐字节一致（gc-gated）
+- conformance（默认路径，sync 提交实测）：正 5132/5132、负 19917/20069；itable 为 gc-gated，
+  默认路径判定不变
 
-口径同阶段 9：cjc wall 含 ~0.3–0.6s 进程启动固定开销，仅 control（两侧同 N）
-近似可比：cjc 25.2 vs cjwasm 6.95 ns/op（cjwasm ≈0.28× 墙钟/op，注意 cjc 为原生
-执行 + 启动，非纯执行口径）。相对上一阶段同一 cjwasm 口径（stage9 control
-28.47→6.95 属脚本/N 口径差异，勿跨阶段直比 ns/op 绝对值；本轮内部 8/8 一致）。
+---
 
-### 阶段 10 门禁汇总（每步全绿）
-- cargo test --lib（RUST_MIN_STACK=33554432）：1797 passed / 0 failed
-- system_test 默认：164 PASS / 0 FAIL / 11 SKIP
-- CJWASM_GC=1 system_test：164 PASS / 0 FAIL / 11 SKIP
-- --gc 确定性：0/179 nondeterministic
-- 默认路径逐字节：相对 sync#21 基线 **179/179 逐字节一致**（10a/10b 均 GC-only 代码路径）
-- conformance：正 5132/5132（100%）、负 19917/20069（99.2%）、overall 99.4%；
-  extended 28431/28984
+### 阶段 12 —— itable O(1) 派发结构基座 + GC 元组评估 + bench
+
+> 分支 `gc-wasmgc` · 基 `927fed3`（sync #23 ← compat-full@7695cbb）· 2026-11-30
+> 设计/评估全文：`docs/gc-wasmgc/STAGE12_ITABLE_O1.md`。
+
+**12a（结构基座已落地，派发切换设计已 WAT 验证，阶段 13 落地）**：新增
+`GcTypeMap.iface_method_slots`（`<iface>.<method>$<arity>` → 全局槽），按
+`(接口名, 方法名, arity)` 字典序确定性分配；同接口全部实现类共享槽布局，同名异 arity /
+异接口同名分槽，多次编译槽位稳定。单元测试 `iface_slots_are_deterministic` 覆盖。
+本步不改派发行为（虚调用仍走 G7 ref.test 链兜底），默认/`--gc` 产物零改动。O(1)
+`call_indirect` 切换设计经 3 个最小 WAT 实测验证核心假设：(1) `call_indirect` 要求精确
+函数类型（统一 `$GObject` 签名对具体类实现 → `indirect call type mismatch`）；
+(2) 统一签名 thunk（`ref.cast $C; call $impl`）可被正确 `call_indirect`；(3) 现有表
+`table[i]==func i`，故 thunk 的 wasm 函数索引即表索引，按「类块连续、槽序」排列即得
+`table[base_C+slot]`。落地还需修 `init` 序言 field 0（itable 与 $vtable 冲突）、
+StructNewDefault 补写基址、新增读 itable 字段 0 的 CHIR 操作——4 文件、独立小步。
+
+**12b（评估，未改码）**：`(String,Int64)` GC 元组原型触碰 `gc.rs`+`chir_codegen.rs`+
+`lower_expr.rs` 三核心文件且与 `__arr_zip`/`__hashmap_to_array` 布局强耦合（>3 文件），
+按任务边界只交评估；建议阶段 13 先对 `HashMap<String,Int64>` for-in/toArray 单形态试点。
+
+**12c（示例 + bench）**：新增 `gc_iface_itable.cj`（3 实现 × 3 方法，覆盖参数/字段/数组
+元素/容器迭代/直接变量五种接收者，期望 237，默认与 --gc 实跑均 237）。
+
+bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，原始数据
+`work/results_stage12.json`；itable 槽与槽映射为零成本、派发未切换，故 3 负载预期噪声内）：
+
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| std | churn | 650,000 | Y | - | 8.64 | 13.29 | 4 | -0.12 | -0.15 | 52.5 | 1.46 |
+| std | mixed | 900,000 | Y | - | 20.52 | 22.80 | 4 | 7.70 | 7.68 | 72.5 | 2.18 |
+| std | control | 25,000,000 | Y | - | 164.95 | 6.60 | 4 | 0.03 | 0.01 | 49.4 | 1.43 |
+
+3/3 负载完成，线性内存恒 4 页。
+
+### 阶段 12 门禁汇总
+- cargo test --lib（RUST_MIN_STACK=33554432）：1804 passed / 0 failed
+- system_test 默认：169 PASS / **1 FAIL** / 11 SKIP —— 唯一 FAIL = gc_set_apis.cj 默认路径
+  TRAP，系 compat w95a 既有缺陷（基线 `/tmp/cjwasm_before12` function 146 / fault 0x40000
+  逐位复现），非本阶段引入
+- CJWASM_GC=1 system_test：全 PASS / 0 FAIL
+- --gc 确定性：177/177（0 nondeterministic）
+- 默认路径 vs /tmp/cjwasm_before12(_rel)：177/177 差异全部可归因 compat（无条件发射的
+  `__hashset_add_str`/`__hashset_remove_str` 助手体 + 使用 w96a 新语法的示例用户函数）；
+  12a 槽映射与示例新增不改任何既有默认产物
+- conformance（默认路径）：正 5132/5132（100%）、负 19917/20069（99.2%）——不变
+
+---
+
+### 阶段 13 —— itable O(1) 派发落地 + GC 元组评估 + 示例/bench
+
+> 分支 `gc-wasmgc` · 基 `1ac29e1`（sync #24 ← compat-full@c1f9975）· 2026-11-30
+> 设计/评估全文：`docs/gc-wasmgc/STAGE13_ITABLE_DISPATCH.md`。
+
+**sync #24（compat-full@c1f9975）**：w97a HashSet 后向簇重排删除 + NullCoalesce 推断；
+w97b emit_match 字面量 arm guard + find_init_overload；w97c NS11-15 sema + 示例 API 迁移。
+三方合并零冲突；GC 示例 `.append/.set/.map` 迁移为 `.add`/`[]=`/loop+add（w97c 收紧
+非 cjc 1.0.5 容器成员）。门禁：lib 1813/0；system_test 171 PASS/1 FAIL(pre-existing
+gc_set_apis)/11 SKIP；CJWASM_GC=1 全 PASS；--gc 确定性 180/180；默认路径 vs
+`/tmp/cjwasm_before13` 180/180 差异全部可归因 compat（仅 `__hashset_remove`/
+`__hashset_remove_str` 两助手体 +146/+155 字节，逐函数核验）；conformance 5132/19917 不变。
+
+**13a（itable O(1) 派发，已落地）**：阶段 12a 槽结构基座之上接入 funcref 表 thunk +
+对象 itable 基址。每 GC 类按 type_index 升序分块（宽 = 全局槽数），thunk 索引 =
+`THUNK_BASE + block*slot_count + slot`，与恒等函数表 `table[i]=func i` 对齐；thunk
+统一签名 `(ref null $GObject) -> ret`、体 `ref.cast $DeclaringClass; call impl`；
+StructNew/init 序言把 field 0 由 0/type_index 改写为本类块基址。派发在 proto 门控 +
+「零显式参数 + 标量返回 + 接口静态接收者」下走 `读基址 → base+slot → call_indirect`，
+`base==0` 回落 ref.test 链兜底；引用返回/带参方法暂回落（待类型归一化，阶段 14）。
+实测：`gc_iface_itable_dispatch` classes=5 slots=4 thunks=20，area/kind/perimeter 共
+9 处派发点全部 O(1)，默认/`--gc` 实跑均 596。
+
+**13b（GC 元组 `(String,Int64)` 原型，评估未落地）**：触碰 `gc.rs`+`chir_codegen.rs`+
+`lower_expr.rs` 三核心文件且与 `__arr_zip`/`__hashmap_to_array` 8/16B 布局强耦合，
+按任务边界（单形态、≤3 文件、带安全网）本阶段不落地；阶段 14 建议仅对
+`HashMap<String,Int64>` for-in `(k,v)` 与 `toArray()` 单点试点。
+
+**13c（示例 + bench）**：`tests/examples/gc_iface_itable_dispatch.cj`（4 实现 × 4 方法 ×
+7 接收者形态，期望 596，默认/`--gc` 实跑均 596）。
+
+bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，原始数据
+`work/results_stage13.json`；O(1) 派发对三负载（无接口虚派发热点）预期噪声内）：
+
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | - | 9.18 | 14.12 | 4 | -0.13 | -0.15 | 52.7 | 1.55 |
+| std | mixed | 900,000 | Y | - | 22.35 | 24.83 | 4 | 7.72 | 7.69 | 73.3 | 2.37 |
+| std | control | 25,000,000 | Y | - | 167.16 | 6.69 | 4 | 0.03 | 0.01 | 49.3 | 1.45 |
+
+3/3 负载完成，线性内存恒 4 页。
+
+### 阶段 13 门禁汇总
+- cargo test --lib（RUST_MIN_STACK=33554432）：1813 passed / 0 failed
+- system_test 默认：172 PASS / **1 FAIL** / 11 SKIP —— 唯一 FAIL = gc_set_apis.cj 默认路径
+  TRAP，系 compat w95a 既有缺陷（基线 `/tmp/cjwasm_before13` 逐位复现），非本阶段引入
+- CJWASM_GC=1 system_test：全 PASS / 0 FAIL
+- --gc 确定性：181/181（0 nondeterministic）
+- 默认路径 vs /tmp/cjwasm_after_sync24：181/181 逐字节一致（13a 全 gc+proto 门控）
+- --gc 产物：171 不变，10 个接口派发程序增量（gc_iface_* / oop_dispatch / w66b_edges /
+  w74a_generic_dispatch / w79b_dispatch_ctor / w81b_scope_names / w92c_iface_open_pkg），
+  均实跑正确
+- conformance（默认路径）：正 5132/5132（100%）、负 19917/20069（99.2%）——不变
+
+---
+
+### 阶段 14 —— 同步 #25 + itable 范围扩展 + GC 元组原型（(String, Int64)）
+
+> 分支 `gc-wasmgc` · 基 `65a1c53` → sync #25 `ddde00f`（← compat-full@631c947）· 2026-11-30
+> 设计/评估全文：`docs/gc-wasmgc/STAGE14_ITABLE_TUPLE.md`。
+
+**sync #25（compat-full@631c947）**：w98b 跨包可见性 + struct 未标注字段默认
+internal；w98c NS8/9/12 sema 推广（NS9 用户键 Hashable+Equatable）。三方合并零
+冲突；GC 用户键示例补 `@Derive` 后行为不变。门禁：lib 1822/0；system_test
+175 PASS/1 FAIL（gc_set_apis 基线既有）/11 SKIP；CJWASM_GC=1 全 PASS；--gc
+确定性 183/183；默认路径 vs `/tmp/cjwasm_before14` 183/183 一致；conformance
+5132/19917 不变。
+
+**14a（itable 范围扩展，已落地）**：槽统一签名 `IfaceSlotSig{params,ret}` +
+`normalize_iface_ast_ty`（`Struct("String")` 等解析残留折叠为核心类型，消解
+w66b_edges 的 thunk/call_indirect 失配）。thunk 签名含显式参数与 ref/void
+返回；`itable_resolve_impl` 按 arity + 实现签名逐项匹配；派发条件放宽为
+「实参表示逐一对齐 + 返回表示一致」。扩展后的 `gc_iface_itable_dispatch`
+6 槽（含 `label(): String`、`tagged(String): String`）全部走 O(1)，默认 /
+`--gc` / `--gc+proto` 实跑均 620；w66b_edges 输出不变。
+
+**14b（GC 元组原型，已落地、env 门控）**：`$GTuple$Str$I64`（rec group 末项），
+`TupleNew`/`TupleGet` 走 `struct.new`/`struct.get`，解构走引用语义，String 分量
+相等改 `__gc_str_eq`；HashMap for-in `(k,v)` 单形态试点经 GC 元组中转。仅
+`CJWASM_GC=1 CJWASM_GC_TUPLE_PROTO=1` 且程序实际使用目标元组、安全网通过时
+开启；默认路径/普通 `--gc` 产物不含该类型（未使用即不登记）。
+
+**14c（示例 + bench）**：`gc_iface_itable_dispatch.cj` 期望 596 → **620**（新增
+ref 返回/ref 参数槽）；新增 `gc_tuple_proto.cj`（末行 703，三种模式一致）。
+
+bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，
+原始数据 `work/results_stage14.json`；三负载均无接口/元组热点，预期噪声内）：
+
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | - | 9.14 | 14.07 | 4 | -0.12 | -0.14 | 52.5 | 1.55 |
+| std | mixed | 900,000 | Y | - | 21.38 | 23.75 | 4 | 7.72 | 7.70 | 72.8 | 2.27 |
+| std | control | 25,000,000 | Y | - | 169.11 | 6.76 | 4 | 0.03 | 0.01 | 49.4 | 1.46 |
+
+对照阶段 13（14.12 / 24.83 / 6.69 ns/op）：churn/control 噪声内，mixed 略降。
+3/3 完成且与 cjc 一致，线性内存恒 4 页。
+
+### 阶段 14 门禁汇总
+- cargo test --lib（RUST_MIN_STACK=33554432）：1822 passed / 0 failed
+- system_test 默认：176 PASS / **1 FAIL**（gc_set_apis.cj 基线既有 TRAP）/ 11 SKIP / 188
+- CJWASM_GC=1 system_test：177 PASS / 0 FAIL / 11 SKIP
+- CJWASM_GC=1 CJWASM_GC_TUPLE_PROTO=1 system_test：177 PASS / 0 FAIL
+- CJWASM_GC=1 CJWASM_GC_IFACE_PROTO=1 system_test：176 PASS / 1 FAIL（oop_containers_2
+  proto 无效 wasm，14a 前逐字节相同，非本阶段引入）
+- 确定性：默认 / --gc / --gc+iface_proto / --gc+tuple_proto 全量两跑逐字节一致
+- 默认路径 vs `/tmp/cjwasm_before14`：既有示例全部逐字节一致，唯一差异为有意扩展的
+  `gc_iface_itable_dispatch.cj`；`gc_tuple_proto.cj` 为新增
+- conformance（默认路径）：正 5132/5132（100%）、负 19917/20069（99.2%）——不变
+
+---
+
+### 阶段 15 —— 同步 #26 + struct/枚举实现者装箱（未落地）+ GC 元组元素级推广 + 迁移矩阵初版
+
+> 分支 `gc-wasmgc` · sync #26 `5af35a3`（← compat-full@a9d1c20）· 2026-11-30
+> 迁移矩阵：`docs/gc-wasmgc/MIGRATION_MATRIX.md`。
+
+**sync #26（compat-full@a9d1c20，w99a/b/c）**：唯一冲突 `src/chir/lower_expr.rs`
+两处（GC 侧 `emit_copy_loop` / `infer_lambda_ret_with_param` 与 w99a 新增
+`lower_coalesce_print_dynamic` / `option_function_inner`+`lower_optional_method_call`
+相邻），保留 HEAD 函数并在其后并入 w99a 新函数。w99b HashSet 48B 头/LIFO 空闲栈
+改动的是**无条件发射的运行时助手**，故默认路径全部示例字节变化均可归因 compat
+（对照 `/tmp/cjwasm_before15`：186/187 仅助手体变化，5 例 named 函数变化为 w99b
+插入序语义；对照 compat@a9d1c20 参照二进制 182/187 逐字节一致，6 例 `gc_*` 为
+合并前既有 GC 结构性差异且 main 未变）。`__gc_hash*` 独立布局未受影响。
+
+**15a（struct/枚举实现者装箱）——未落地，延后阶段 16**：按
+`STAGE9_IFACE_IMPL_DECISION.md` 方案 A 的装箱需 box struct + itable 转发 + 值语义
+定义，牵动 gc.rs/lower_expr/codegen 全部接口值产生点，风险高。本阶段实测：
+`oop_containers_2` 在强制 `CJWASM_GC_IFACE_PROTO=1` 下仍产生非法 wasm
+（`expected i32, found (ref null $type)`），且最小化后「接口默认方法 + open 类虚方法」
+组合触发，非单一构造；自动开启仍由 `has_default_method_iface` /
+`struct_enum_impl_iface` 安全网保守关闭，默认与普通 `--gc` 输出正确。装箱留待阶段 16。
+
+**15b（GC 元组元素级推广，已落地、env 门控）**：
+- 新增 `$GArr$GTuple$Str$I64 = (array (mut (ref null $GTuple$Str$I64)))`，紧跟元组
+  struct 之后登记（仅当程序实际使用 `Array<(String,Int64)>`/`VArray<...,N>`）。
+- `array_index_of`/`gc_wasm_ty` 覆盖元组数组；`ArrayLiteral`/`ArrayNew`/`ArrayGet`/
+  `ArraySet` 经既有 GC array 分派自动生效；for-in 新增元组数组走 `lower_for_gc_array`。
+- 元组 match 模式（`case (a, b)`，含 I64 常量条件）在 `emit_match_gc` 按
+  `struct.get` 逐分量读取；pattern 绑定局部类型改按 GC 表示（`gc_wasm_ty`）。
+- 安全网第一档放宽：`tuple_proto_pos_unsafe` 允许元组数组作元素位置；
+  `string_must_fallback` 在「env + 使用 + 安全网通过」时豁免元组数组的 String 分量；
+  `emit_zero_gc` 识别元组数组（函数返回非空数组 ref 的零值改 `array.new_default`）。
+- 示例 `gc_tuple_array.cj`（构造/下标读/下标写/size/for-in 解构/元组 match，末行 624，
+  默认 / `--gc` / `--gc+tuple_proto` 三模式一致）。
+
+bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，
+原始数据 `work/results_stage15.json`；三负载均无接口/元组热点，预期噪声内）：
+
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | - | 8.69 | 13.37 | 4 | -0.12 | -0.15 | 52.3 | 1.47 |
+| std | mixed | 900,000 | Y | - | 22.64 | 25.15 | 4 | 7.72 | 7.70 | 72.6 | 2.40 |
+| std | control | 25,000,000 | Y | - | 167.18 | 6.69 | 4 | 0.03 | 0.01 | 49.6 | 1.45 |
+
+对照阶段 14（14.07 / 23.75 / 6.76 ns/op）：churn/control 噪声内，mixed 在 repeats=2
+口径下略升（25.15，首次并发跑受 conformance 争用达 39.08；顺序重跑回到噪声带）。
+3/3 完成且与 cjc 一致，线性内存恒 4 页。
+
+### 阶段 15 门禁汇总
+- cargo test --lib（RUST_MIN_STACK=33554432）：1830 passed / 0 failed
+- system_test 默认：180 PASS / **1 FAIL**（gc_set_apis.cj 基线既有 TRAP）/ 11 SKIP / 192
+- CJWASM_GC=1 system_test：181 PASS / 0 FAIL / 11 SKIP
+- CJWASM_GC=1 CJWASM_GC_TUPLE_PROTO=1 system_test：181 PASS / 0 FAIL / 11 SKIP
+- --gc 确定性：188/188（0 nondeterministic）
+- 默认路径：与 compat@a9d1c20 参照二进制 182/187 逐字节一致（6 例 gc_* 为合并前既有
+  GC 结构性差异）；15b 未改变默认路径（compare 前后差异集合不变）
+- conformance（默认路径）：正 5132/5132（100%）、负 19917/20069（99.2%）——不变
+
+---
+
+### 阶段 16 —— 同步 #27 + 接口默认方法 tV1 修复 + struct/枚举实现者装箱
+
+> 分支 `gc-wasmgc` · sync #27 `d74a03e`（← compat-full@0ef8e6c）· 2026-11-30
+> 迁移矩阵：`docs/gc-wasmgc/MIGRATION_MATRIX.md`。
+
+**sync #27（compat-full@0ef8e6c，w100a/b/c）**：三方合并零冲突（12 文件，含
+claude.md 清理条目随 compat 一并带入）。门禁：lib 1836/0；system_test
+182P/1F（基线 gc_set_apis）/12S；CJWASM_GC=1 全 PASS；默认/--gc 确定性
+191/191；默认路径 vs `/tmp/cjwasm_before16` 仅 `w100a_derive`（新示例，旧二进制
+不可编译），差异集 ⊂ compat 参照（其余 6 例 gc_* 为合并前既有结构性差异）；
+conformance 正 5132/5132、负 19917/20069。
+
+**16a-0（V1 根因修复）**：强制 `CJWASM_GC_IFACE_PROTO=1` 下 `oop_containers_2`
+非法 wasm（`expected i32, found (ref null $type)`）根因：接口默认方法 `I.f` 是
+lower_program 合成的 CHIR 函数，不在 sema `type_ctx.functions` 中；直接调用点
+查不到签名 → `param_tys` 空 → 接收者被默认转 I32（实发 ref），随后多实现者虚
+派发按线性 tag 读头部。最小复现：接口默认方法 + 另一实现者覆写该方法 + 经接口
+值调用默认方法（单独各自通过）。修复：接收者已是 GC ref 时保持 ref。修复后
+`oop_containers_2 --gc+proto` 输出 63，且 tV1 组合走 itable O(1) 派发。
+
+**16a（struct/枚举实现者装箱，env 强制 proto）**：
+- `GcTypeMap.struct_boxes`：每个 struct/枚举实现者登记 `$IBox$<T>` GC struct，
+  supertype `$GObject`，布局 `[itable][$vtable][payload]`（payload = 线性值指针）。
+- `insert_cast_if_needed`：线性 struct/枚举值 → 接口槽时发 `StructBoxNew`
+  （`struct.new $IBox$<T>`，field0 写 itable 基址）。
+- itable 计划：装箱块解析底层实现方法；thunk `ref.cast $IBox` + `struct.get 2`
+  取 payload 作为 this；未覆写时回退接口默认体 `I.method`（接收者 ref）。
+- 派发：接口接收者的单候选/枚举唯一实现者路径先解包 payload 再调用；
+  gc_cands 为空（全 struct/枚举实现者）时仍允许 itable O(1)。
+- `is`/`as`：`is <实现者>` = `ref.test $IBox$<T>`；`as <实现者>` 命中取 payload，
+  否则 None（线性 Option 盒）。
+- 7c 安全网不再因 struct/枚举实现者整体回退；自动开启仍保守（不变）。
+- 线性默认路径字节不变；proto 下按需把接口并入 struct supers，使默认方法可解析
+  （默认路径保持基线行为，已知缺陷见矩阵 §6.3）。
+- 值语义：`let x: I = <struct 值>` 在装箱前深拷贝 struct（与原变量隔离）。
+
+**16b（示例 + 矩阵 + bench）**：新增 `gc_iface_struct_impl.cj`（Array<接口> 混合
+struct、is/as、枚举实现接口），默认 / `--gc` / `--gc+proto` 三模式输出一致（54）。
+矩阵更新类型/派发/安全网/示例/后续各节。
+
+bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，
+原始数据 `work/results_stage16.json`；三负载无接口/装箱热点，预期噪声内）：
+
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | - | 8.64 | 13.30 | 4 | -0.11 | -0.13 | 52.7 | 1.46 |
+| std | mixed | 900,000 | Y | - | 19.79 | 21.99 | 4 | 7.71 | 7.69 | 72.5 | 2.10 |
+| std | control | 25,000,000 | Y | - | 161.41 | 6.46 | 4 | 0.03 | 0.01 | 49.5 | 1.40 |
+
+对照阶段 15（13.37 / 25.15 / 6.69 ns/op）：churn/control 噪声内，mixed 略降。
+3/3 完成且与 cjc 一致，线性内存恒 4 页。
+
+### 阶段 16 门禁汇总
+- cargo test --lib（RUST_MIN_STACK=33554432）：1836 passed / 0 failed
+- system_test 默认：183 PASS / **1 FAIL**（gc_set_apis.cj 基线既有 TRAP）/ 12 SKIP
+- CJWASM_GC=1 system_test：184 PASS / 0 FAIL / 12 SKIP
+- CJWASM_GC=1 CJWASM_GC_IFACE_PROTO=1 system_test：184 PASS / 0 FAIL / 12 SKIP
+- 确定性：默认 192/192、--gc 192/192（0 nondeterministic）
+- 默认路径 vs `/tmp/cjwasm_before16`：仅新增 `w100a_derive`（同步 #27 带来），
+  其余 192 例逐字节一致；`--gc` 同理
+- conformance（默认路径）：正 5132/5132（100%）、负 19917/20069（99.2%）——不变
