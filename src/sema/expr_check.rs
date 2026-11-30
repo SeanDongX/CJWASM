@@ -3035,6 +3035,11 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
     // 结构体方法被脱糖为 `StructName.method` 顶层函数：为其注入实例字段作用域，
     // 以便检查“给不可变成员赋值”等（2.1.10.4）。普通主构造参数不是成员，排除。
     let mut struct_scopes: Vec<(String, String, HashMap<String, VarInfo>)> = Vec::new();
+    // w105c：struct 的 `static init` 体以 `S.__static_init` 形状并入顶层函数。
+    // 与 class 路径一致，static init 内允许为“无默认初始化器的 static let 字段”
+    // 首次赋值（6.1.2.2(16)：static 成员可由 static 初始化器初始化），故该作用域
+    // 下这类字段视为可写；其余字段保持声明可变性。
+    let mut struct_static_init_scopes: Vec<(String, HashMap<String, VarInfo>)> = Vec::new();
     for s in &program.structs {
         let regular: HashSet<&str> = s
             .primary_ctor_params
@@ -3063,6 +3068,28 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             })
             .collect();
         struct_scopes.push((s.name.clone(), format!("{}.", s.name), scope));
+        let si_scope: HashMap<String, VarInfo> = s
+            .fields
+            .iter()
+            .filter(|f| !regular.contains(f.name.as_str()))
+            .map(|f| {
+                let deferred_static_let =
+                    !f.is_mut && f.is_static && f.default.is_none();
+                (
+                    f.name.clone(),
+                    VarInfo {
+                        is_const: false,
+                        ty: field_ty(f),
+                        mutable: f.is_mut || deferred_static_let,
+                        const_int: None,
+                        explicit_bool: false,
+                        uninit_let: false,
+                        const_decl: false,
+                    },
+                )
+            })
+            .collect();
+        struct_static_init_scopes.push((s.name.clone(), si_scope));
     }
     for func in &program.functions {
         // `Type.method` 形态（结构体/枚举/扩展方法）记录所属类型，供严格作用域
@@ -3075,6 +3102,13 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             .iter()
             .find(|(_, prefix, _)| func.name.starts_with(prefix.as_str()))
         {
+            // w105c：`S.__static_init` 使用 static init 专用字段作用域（允许首次
+            // 赋值无默认值的 static let）；普通 struct 方法保持原作用域。
+            let scope = struct_static_init_scopes
+                .iter()
+                .find(|(n, _)| func.name.ends_with(".__static_init") && n == st_name)
+                .map(|(_, s)| s)
+                .unwrap_or(scope);
             let prev = checker.cur_struct.replace(st_name.clone());
             let prev_c = checker.in_const_ctx;
             checker.in_const_ctx = func.is_const;

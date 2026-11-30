@@ -2411,32 +2411,28 @@ impl Parser {
                             "static init 中不能调用构造函数 this(...)".to_string(),
                         ));
                     }
-                    // w43b：结构体 static init 体若为无条件 throw，将其合成为
-                    // `StructName.__static_init` 函数（与 class 路径一致），由程序
-                    // 启动序调用以终止程序（6.1.2.2(24)：static init 抛异常终止程序）。
-                    // 此前 struct 路径仅收集函数体做校验、未生成函数，导致 throw 被
-                    // 丢弃。仅对“恰好含顶层 throw”的体生成，避免影响带非平凡 static
-                    // init 的既有（正）用例，默认模式其余输出不变。
-                    if body
-                        .iter()
-                        .any(|s| matches!(s, Stmt::Expr(Expr::Throw(_))))
-                    {
-                        methods.push(Function {
-                            visibility: Visibility::Internal,
-                            name: format!("{}.__static_init", name),
-                            type_params: vec![],
-                            constraints: vec![],
-                            params: vec![],
-                            return_type: None,
-                            throws: None,
-                            body: body.clone(),
-                            extern_import: None,
-                            is_const: false,
-                            is_unsafe: false,
-                            is_c_func: false,
-                            is_mut: false,
-                        });
-                    }
+                    // w43b：结构体 static init 体合成为 `StructName.__static_init`
+                    // 函数（与 class 路径一致），由程序启动序在静态字段初始化器之后
+                    // 调用（6.1.2.2(24)：static init 在程序启动时执行；抛异常则终止）。
+                    // w105c：此前仅当顶层含 `throw` 时才生成，非抛体被丢弃，导致
+                    // `static init() { S.x = 9 }` 的写入不生效（cjc 9 vs cjwasm 0）。
+                    // static init 是初始化语句块而非普通方法体，任何体都须执行，故
+                    // 现在总是生成（空体亦生成无害的空函数，与 class 路径一致）。
+                    methods.push(Function {
+                        visibility: Visibility::Internal,
+                        name: format!("{}.__static_init", name),
+                        type_params: vec![],
+                        constraints: vec![],
+                        params: vec![],
+                        return_type: None,
+                        throws: None,
+                        body: body.clone(),
+                        extern_import: None,
+                        is_const: false,
+                        is_unsafe: false,
+                        is_c_func: false,
+                        is_mut: false,
+                    });
                     continue;
                 }
                 // init 构造函数参数均为普通参数（无成员变量参数）。
@@ -2847,6 +2843,25 @@ impl Parser {
             || methods.iter().any(|m| m.name == format!("{}.toString", name))
         {
             self.tostring_impl_types.insert(name.clone());
+        }
+        // w106a：@Derive[ToString] 使该 struct 实现 ToString 接口（与手写
+        // `<: ToString` 等价）。cjc 1.0.5 实测：仅有同名 toString 方法而无
+        // 接口时，字符串插值仍被拒（"should implement interface 'ToString'"）；
+        // 而 @Derive[ToString] 则允许。将 ToString 并入以本类型名为 param 的
+        // 约束（不存在则新建），供 sema 插值判定（1.3.6(4)）使用。
+        if derive_names.iter().any(|d| d == "ToString") {
+            if let Some(c) = constraints.iter_mut().find(|c| c.param == name) {
+                if !c.bounds.iter().any(|b| b == "ToString") {
+                    c.bounds.push("ToString".to_string());
+                    c.bound_args.push(Vec::new());
+                }
+            } else {
+                constraints.push(crate::ast::TypeConstraint {
+                    param: name.clone(),
+                    bounds: vec!["ToString".to_string()],
+                    bound_args: vec![Vec::new()],
+                });
+            }
         }
 
         // 将 struct 内部方法存入 pending_methods，在解析完成后合并到 functions
@@ -4243,7 +4258,7 @@ impl Parser {
         let prev_params = std::mem::replace(&mut self.current_type_params, type_params.clone());
         // cjc: 使用 <: 表示继承 (class Foo <: Base & Interface1 & Interface2)
         let mut supertype_args: Vec<(String, Vec<Type>)> = Vec::new();
-        let (extends, implements) = if self.check(&Token::SubType) {
+        let (extends, mut implements) = if self.check(&Token::SubType) {
             self.advance();
             let mut types = Vec::new();
             loop {
@@ -5490,6 +5505,15 @@ impl Parser {
         }
         self.expect(Token::RBrace)?;
         self.current_type_params = prev_params;
+        // w106a：@Derive[ToString] 使 class 实现 ToString 接口（与手写
+        // `<: ToString` 等价；插值 1.3.6(4) 判定需要）。派生合成的 toString
+        // 方法稍后并入 ClassDef.methods，此处仅登记接口实现关系。
+        if derive_names.iter().any(|d| d == "ToString")
+            && !implements.iter().any(|i| i == "ToString")
+        {
+            implements.push("ToString".to_string());
+            supertype_args.push(("ToString".to_string(), Vec::new()));
+        }
         let mut class_def = crate::ast::ClassDef {
             visibility,
             name,

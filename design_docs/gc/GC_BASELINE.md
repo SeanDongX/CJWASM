@@ -1348,3 +1348,64 @@ bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，
   1 例新示例旧二进制不可编译；探针 9/9 一致；19a vs sync 211/211 零差异
 - 19b 评估：`docs/gc-wasmgc/STAGE19_EVALUATION.md`（Option<I> Some 深拷贝落
   compat 轨道；更正阶段 18「表示已就绪」为「读取侧就绪、Some(struct) 构造侧未就绪」）
+
+## 阶段 20（sync #31 + Option<接口> Some 构造侧装箱 + 枚举载荷/自动 proto 复评）
+
+### sync #31（compat-full@fb892a8）
+合并 w104a（struct static 字段 lowering）/ w104b（Float16 运算比较 + `__f16_round`）/
+w104c（泛型 class/enum 派生展开）/ w104d（DefaultHasher 值位）。冲突仅
+`src/codegen/chir_codegen.rs` 一处：`__f16_round`（`RT_NAMES` 末位）的类型登记与
+函数体发射置于 GC 额外助手之前，与 `RT_NAMES`/`lower.rs` 镜像同序，
+`self.type_index` 计入 `gc_type_extra`。GC 侧 `$GObject`/`$IBox$`/itable/proto 门控、
+17b 深拷贝、18a/19a 装箱全保留。
+
+GC 兼容修复（随 sync）：`lower_scalar_to_str` 增 `--gc` 门控 F32 分支——w104b 的
+`Array<Float16>` 与既有 `Array<Float32>` 在 `--gc` 下 `println(arr)` 逐元素文本化
+时 f32 落入 `_` 分支按 i32→i64 扩展（「expected i32, found f32」非法 wasm，阶段 19
+前既存、`before20 --gc` 同样 trap）；改为提升 f64 再 `__f64_to_str`，默认路径不变。
+
+**默认路径 vs `/tmp/cjwasm_before20` 逐字节（全量 tests/examples + probes）**：
+- 统一增量 210 例：仅因全局追加 `__f16_round` —— Type/Func/Code 各 +1、elem 段函数
+  索引表 +1 条，import/global/export/data 逐字节一致（运行期无影响，不可回退）。
+- 深层差异 5 例（均预期）：`gc_hashmap_refs`/`gc_hashset_refs`/`w103b_generic_derive`
+  的 data 段 +98B（均 `@Derive[Hashable]`，w104d 派生哈希静态数据，运行输出相同）；
+  `w104a_struct_mut_field` Type +2、`w104c_generic_derive_ce` Type +27（新示例展开）。
+- 运行输出差异 5 例：w104a/b/c 新示例（旧二进制错误结果）、`std_features`（w104d
+  派生 hashCode 数值）、`gc_set_apis`（基线 TRAP，前后 exit134）；`w104d_hasher_value_bits`
+  旧二进制不可编译。
+
+### 20a（Option<接口> Some 构造侧装箱，仅 `proto_iface` emit）
+`lower_expr_expected` 增 `Some` 分支：期望 `Option<接口>` 时载荷经 17b 深拷贝 +
+`insert_cast_if_needed` → `$IBox$<T>`（`$GObject` 子类型），Some 表示为该非空装箱
+ref；默认路径 / 普通 `--gc` 不变。示例 `tests/examples/g20_option_iface_box.cj`
+（Option<I>=Some(P)+match+None+`ArrayList<I>.add(变量)` 读回）三模式均 11，cjc 亦 11。
+`ArrayList<接口>.add(变量)` 值拷贝核对：不含拷贝（alias，三模式一致 vs cjc 有差），
+归 compat 轨道，不改（见 STAGE20_EVALUATION §1.2）。
+
+bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`，
+原始数据 `work/results_stage20.json`；三负载无接口/装箱热点，噪声内）：
+
+| 模式 | 负载 | N | 完成? | trap@ | guest ms | ns/op | 线性内存页 | 堆差 MB | 堆空间差 MB | RSS MB | vs v5 |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | - | 8.86 | 13.63 | 4 | -0.14 | -0.16 | 52.5 | 1.50 |
+| std | mixed | 900,000 | Y | - | 21.59 | 23.99 | 4 | 7.70 | 7.68 | 72.5 | 2.29 |
+| std | control | 25,000,000 | Y | - | 168.27 | 6.73 | 4 | 0.03 | 0.01 | 49.3 | 1.46 |
+
+对照阶段 19（13.98 / 25.84 / 6.87 ns/op）：均在本机噪声内，3/3 完成无 trap、
+线性内存恒 4 页。
+
+### 阶段 20 门禁汇总
+- cargo test --lib（RUST_MIN_STACK=33554432）：1857 passed / 0 failed / 1 ignored
+  （= 阶段 19 的 1853 + w104b_chir 4 例）
+- system_test 默认：197 PASS / 1 FAIL（`gc_set_apis` 基线既有 TRAP）/ 13 SKIP
+- CJWASM_GC=1 system_test：198 PASS / 0 FAIL / 13 SKIP
+- CJWASM_GC=1 CJWASM_GC_IFACE_PROTO=1 system_test：198 PASS / 0 FAIL / 13 SKIP
+- 确定性：默认 207/207、--gc 207/207（0 nondeterministic）
+- conformance（默认路径）：正 5132/5132（100%）、负 19917/20069（99.2%）
+- 默认路径 vs `/tmp/cjwasm_before20`：210 例仅因 `__f16_round` 全局增量；5 例深层
+  （w104c/w104d 派生/新示例）；运行输出 5 例差异（见上）
+- probes wasm 合法性（`--gc`/`--gc+proto`）：8/9 合法；`w78b_optstr`
+  （`HashMap<Option<String>>` 键）先于本轮非法（`--gc` 即复现），独立 followup
+- 20b/20c 评估：`docs/gc-wasmgc/STAGE20_EVALUATION.md`
+  （enum-接口派发错误落 compat 轨道、与 Option 无关；自动 proto 维持 env 门控，
+  proto 专属非法 wasm 已由 20a 闭合，残余为共享 lowering 语义缺口）
