@@ -1588,3 +1588,70 @@ bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`；原
 - 确定性：默认 **232/232**、`--gc` **232/232**（0 nondeterministic）
 - conformance（默认路径）：正 **5132/5132**（100%）、负 **19917/20069**（99.2%）
 - 阶段 23a：`docs/gc-wasmgc/STAGE23_EVALUATION.md`
+
+## 阶段 24（sync #35 ← compat-full@45d59b1 + b92 缺口闭合 + 自动 proto 翻转复评）
+
+> 分支 `gc-wasmgc` · 基 HEAD `c29686a`（阶段 23 收尾）· 2026-11-30
+> 环境：Node v25.9.0 · wasmtime 51.0.0（GC 产物判定一律实跑）· cjc 1.0.5
+> （SDKROOT=macOSX14.4.sdk，DYLD_LIBRARY_PATH=.../darwin_aarch64_cjnative）· macOS arm64
+
+### sync #35（compat-full@45d59b1，tip 1653e6d = docs 快照）
+
+合并 batch-110 w110a（Float32/Float16 插值截断修复：`Expr::Interpolate` F32 arm
+提升 F64 走 `__f64_to_str`；`src/chir/lower_expr.rs` +14 行）+ `tests/w110a_chir.rs`
+3 单测 + `tests/examples/w110a_float_interp.cj`。冲突纪律：GC 侧
+`$GObject`/`$IBox$`/itable/proto 门控、17b 深拷贝、18a-21a 装箱与墓碑点、
+22a `class_type_id`/`CHIRAnyTest::Enum` 全保留。合并后 grep 确认 F32 arm 与
+`__f64_to_str` 路径存在且被调用；`w110a_float_interp` 默认输出 100→111111。
+
+### 24a b92 缺口闭合（GC 门控，默认路径字节不变）
+
+- **b92**（`class G <: M<Int64> & Tagged`）：解析器把接口记入 `implements`，
+  类因此保持线性；7c 安全网只查 `extends` 指向接口的实现者，强制 proto 下线性
+  指针入 ref 接口槽（`expected ref, found i32`）。修复：7c 口径统一为
+  `extends` **或** `implements` 指接口 → 整体回退线性接口表示。
+- **b110a_big**：并非上述形态，而是 `Array<Any>`（`$GArr$AnyBox`）迭代仍走线性
+  头路径 → `any_ref_leak` → Any 盒回退 → `Node` 进线性 Any 盒被移出 GC，而
+  接口 proto 仍开 → ref/线性混用。修复：`Array<Any>` 走
+  `lower_for_gc_array`；并新增 `retreat_proto_if_impl_excluded`（落地后安全网
+  排除接口实现类时关闭 proto 重降）作为防御。`Array<class>` 迭代保持线性
+  （其基类方法体内虚派发尚未 GC 化，w67a_dispatch 为回归靶）。
+- 新增回归示例 `tests/examples/g24_b92_class_parent_iface.cj`（157）、
+  `tests/examples/g24_any_array_iter.cj`（45），三模式输出一致且 = cjc。
+- 两者三模式输出与默认路径逐字节一致（b92 3 行、b110a_big 68 行）。
+
+### 24b 自动开启 proto 复评 → 维持 env 门控（不默认置 1）
+
+全量 probes（`.compat-run/diff-findings/probes` 1063 例，非抽样）：
+`--gc` 非法 wasm 13，`--gc+proto` 16；proto 独有 3 例且均为阶段 23 前既有
+（基线二进制同报）：`b108b_n05_dispatch_in_generic_body`、
+`b108b_n07_generic_class_static_dispatch`、`b80_r05_fsm`。b92/b110a_big 已转绿。
+tests/examples 三模式全绿；`--gc+proto` 在 `w103a`/`w106c` 输出偏离默认
+（基线同样如此；`--gc` 与默认一致）。故硬门槛「probes proto 非法 wasm 归零」未达，
+**保持 opt-in**。详见 `docs/gc-wasmgc/STAGE24_EVALUATION.md`。
+
+### bench（`run_gc.py --mode std --repeats 2 --workloads churn,mixed,control`）
+
+原始数据：`work/results_stage24.json`（meta.date=2026-11-30T22:57:19，二进制
+sha256 `b36e4a85…`）。3/3 完成、无 trap、线性内存恒 4 页、BENCH stdout 与 cjc 一致。
+
+| 模式 | 负载 | N | 完成? | guest ms | ns/op | 线性页 | 堆差 MB | RSS MB | vs v5 |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|
+| std | churn | 650,000 | Y | 8.57 | 13.18 | 4 | -0.15 | 52.5 | 1.45 |
+| std | mixed | 900,000 | Y | 20.01 | 22.24 | 4 | 7.68 | 72.7 | 2.12 |
+| std | control | 25,000,000 | Y | 161.28 | 6.45 | 4 | 0.03 | 49.3 | 1.40 |
+
+对照阶段 23（14.16 / 25.32 / 6.92 ns/op）：均在本机噪声内（repeats=2）。
+
+### 阶段 24 门禁汇总
+
+- build（`CARGO_TARGET_DIR=/tmp/gc24_target cargo build --release`）：✓
+- cargo test --lib（RUST_MIN_STACK=33554432）：**1894 passed / 0 failed / 1 ignored**
+- system_test 默认：**224 PASS / 1 FAIL**（`gc_set_apis` 基线既有 TRAP）/ 14 SKIP（共 239）
+- CJWASM_GC=1 system_test：**225 PASS / 0 FAIL / 14 SKIP**
+- CJWASM_GC=1 CJWASM_GC_IFACE_PROTO=1 system_test：**225 PASS / 0 FAIL / 14 SKIP**
+- 确定性：默认 **235/235**、`--gc` **235/235**（0 nondeterministic）
+- 默认路径逐字节（vs `/tmp/cjwasm_before24`，235 例）：**234 相同 / 1 差异**
+  （仅 `w110a_float_interp` = w110a 修复正确输出变化）/ 0 旧二进制可编译失败
+- conformance（默认路径）：正 **5132/5132**（100%）、负 **19917/20069**（99.2%）
+- 阶段 24a/24b：`docs/gc-wasmgc/STAGE24_EVALUATION.md`

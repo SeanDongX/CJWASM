@@ -1,6 +1,6 @@
 # GC 迁移完成度矩阵
 
-> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 23 更新 · 2026-11-30
+> 分支 `gc-wasmgc` · 阶段 15c 初版 / 阶段 24 更新 · 2026-11-30
 > 口径：默认路径 = 无 `CJWASM_GC`；`--gc` = `CJWASM_GC=1`（自动安全网）；
 > `proto` = 额外置 `CJWASM_GC_IFACE_PROTO=1`；`tuple` = 额外置
 > `CJWASM_GC_TUPLE_PROTO=1`。运行期判定一律以 wasmtime 51 实跑为准
@@ -16,7 +16,7 @@
 | 枚举 | 线性 tagged | 线性 tagged（未迁移） | — | 暂列未迁移 |
 | `Result` | 线性 tagged（`Type::Result` → `i32`） | 线性 tagged（未迁移） | — | 阶段 21b；`Ok/Err` 按枚举变体构造，见 `STAGE21_EVALUATION.md` |
 | 接口静态类型（class-only 实现者） | 线性 i32 指针 | `(ref null $GObject)` | 自动使能（9a）；env 可强制 | 7b/7c |
-| 接口静态类型（struct/枚举实现者） | 线性 i32 指针 | `(ref null $GObject)` + `$IBox$<T>` 装箱 | **仅 env 强制 proto**（16a）；自动仍回退线性；阶段 23 全量三模式已验证 | 显式存储点（数组元素写 / 接口字段写）18a、构造实参 / 静态字段写 / `ArrayList<接口>` 元素写 / 静态方法实参 19a 补齐，见 §3/§6。阶段 23：232 例 tests/examples 三模式 0 非法 wasm、`--gc+proto` 输出=默认（除随机数），并修正 `--gc` 既有偏差 `w103a`/`w106c`；probes 仍有 2 例 proto 独有非法 wasm（`class <: 泛型父类 & 接口` + 接口方法读继承字段），故仍 env 门控、不默认置 1（`STAGE23_EVALUATION.md`） |
+| 接口静态类型（struct/枚举实现者） | 线性 i32 指针 | `(ref null $GObject)` + `$IBox$<T>` 装箱 | **仅 env 强制 proto**（16a）；自动仍回退线性；阶段 24 全量 probes 复验 | 显式存储点（数组元素写 / 接口字段写）18a、构造实参 / 静态字段写 / `ArrayList<接口>` 元素写 / 静态方法实参 19a 补齐，见 §3/§6。阶段 24：b92 缺口闭合——7c 安全网口径扩为 `extends` **或** `implements` 指接口（`class <: 父类 & 接口` 整体回退线性）；`Array<Any>` 迭代改走 GC array 路径，b110a_big 级联缺口消除；全量 probes 1063 例仍有 3 例 proto 独有非法 wasm（`b108b_n05`/`b108b_n07`/`b80_r05_fsm`，阶段 23 前既有），故仍 env 门控、不默认置 1（`STAGE24_EVALUATION.md`） |
 | 接口默认方法体 | 线性 | 线性（prototype 自动关闭该程序） | `has_default_method_iface` 阻止自动开启；env 强制 proto 已合法（16a-0）；阶段 23 三模式复验 | 见 §6 |
 | `Any` | 线性 `[tag][payload]` | GC `$AnyBox` struct | 值 struct 含 Any 字段时整程序回退线性 | 阶段 10a |
 | `String` | 线性 `[len][utf8]` | GC `$Str = array (mut i8)` | 出现线性承载位置 / 未支持方法时整程序回退线性 | G8 |
@@ -313,3 +313,29 @@ w108a 改动的是「class 对象头 RTTI type-id 写入值」。逐点核对 GC
 - bench（`--mode std --repeats 2 --workloads churn,mixed,control`）：churn **13.77**、
   mixed **23.51**、control **6.77** ns/op，3/3 完成无 trap、线性内存恒 4 页（阶段 21：
   14.23 / 24.07 / 6.86，均在噪声内）。
+
+## 13. 阶段 24 结论
+
+> sync #35 ← compat-full@45d59b1（w110a 插值 F32 修复）· 2026-11-30
+
+- **b92 缺口闭合**：`class G <: M<Int64> & Tagged` 之类「类父类 + 接口」形态下，
+  解析器把接口记入 `implements`，该类保持线性；阶段 7c 安全网原仅检查 `extends`
+  指向接口的实现者，强制 proto 时线性指针入 `(ref null $GObject)` 槽 → 非法 wasm。
+  现 7c 口径统一为 `extends` 或 `implements` 指接口，命中即整体回退线性接口表示。
+- **b110a_big 根因不同**：`Array<Any>` 迭代落到线性头路径 → `any_ref_leak` →
+  Any 盒回退 → `Any` 中的 GC 类被移出 GC，而接口 proto 仍开 → ref/线性混用。
+  `Array<Any>` 现走 `lower_for_gc_array`；新增 `retreat_proto_if_impl_excluded`
+  作为落地后排除接口实现类的防御。`Array<class>` 迭代仍线性（其基类方法体内虚派发
+  尚未 GC 化，w67a_dispatch 为回归靶）。
+- **自动 proto 翻转复评：仍不可翻转，维持 `CJWASM_GC_IFACE_PROTO` env 门控。**
+  全量 probes 1063 例：`--gc` 13 / `--gc+proto` 16 非法 wasm，proto 独有 3 例
+  （`b108b_n05_dispatch_in_generic_body`、`b108b_n07_generic_class_static_dispatch`、
+  `b80_r05_fsm`），均为阶段 23 前既有；tests/examples 三模式全绿，但 `--gc+proto`
+  在 `w103a`/`w106c` 输出偏离默认（`--gc` 一致，基线同）。详见
+  `STAGE24_EVALUATION.md`。
+- 门禁：lib **1894 passed / 0 failed**；system_test 默认 224 PASS/1 FAIL（既有
+  `gc_set_apis` TRAP）/14 SKIP、`--gc` 与 `--gc+proto` 均 **225 PASS/0 FAIL/14 SKIP**；
+  确定性 235/235（默认 + `--gc`）；默认路径逐字节 234 相同/1 差异（仅
+  `w110a_float_interp` 修复）/0 旧二进制失败；conformance 正 5132/5132、负
+  19917/20069。bench：churn 13.18 / mixed 22.24 / control 6.45 ns/op（3/3 完成、
+  4 页、噪声内）。
