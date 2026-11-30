@@ -504,9 +504,11 @@ impl CHIRCodeGen {
             self.class_has_vtable.insert(cd.name.clone(), true);
         }
         // w56b：类型 id = program.classes 中的下标（与 lowering 端一致）
-        // w66b：id 从 1 起（0 作为「无 RTTI 头」哨兵，与 lowering 端一致）。
+        // w108a（方案 A）：基址从 1 迁到 CLASS_TYPE_ID_BASE（=128），与 lowering 端一致，
+        // 使 class id 恒 >= 128，不再落进带载荷枚举盒头判别值区间 `[0, 变体数)`。
+        // 0 仍保留为「无 RTTI 头」哨兵。
         for (id, cd) in program.classes.iter().enumerate() {
-            self.class_type_ids.insert(cd.name.clone(), (id + 1) as u32);
+            self.class_type_ids.insert(cd.name.clone(), crate::chir::lower_expr::class_type_id(id));
         }
         // 类字段偏移（父类字段在前）
         let class_extends: HashMap<String, Option<String>> = program.classes.iter()

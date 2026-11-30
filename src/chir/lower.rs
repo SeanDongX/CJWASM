@@ -2556,10 +2556,12 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let mut class_dispatch = ClassDispatchInfo::default();
     for (i, c) in program.classes.iter().enumerate() {
         class_dispatch.all_classes.push(c.name.clone());
-        // w66b：type id 从 1 起（0 作为「无 RTTI 头」哨兵）。无头的类实例（如仅作为
-        // 普通数据、未实现任何接口且无子类）obj+0 读到 0 时不会与任何真实类 id
-        // 碰撞，避免 `case p: I` 对非实现类误判（接口模式 D2）。
-        class_dispatch.type_ids.insert(c.name.clone(), (i + 1) as u32);
+        // w108a（方案 A）：type id 基址从 1 迁到 CLASS_TYPE_ID_BASE（=128），使 class id
+        // 恒 >= 128、与带载荷枚举盒头判别值 `[0, 变体数) < 128` 天然不相交
+        // （此前从 1 起会落进判别值区间，触发 w106b 歧义保护放弃枚举分支）。
+        // 0 仍保留为「无 RTTI 头」哨兵。无头类实例（如仅作为普通数据、未实现任何
+        // 接口且无子类）obj+0 读到 0 时不会与任何真实类 id 碰撞（接口模式 D2）。
+        class_dispatch.type_ids.insert(c.name.clone(), crate::chir::lower_expr::class_type_id(i));
         // w72c：泛型模板类（type_params 非空）不可实例化，运行期不会出现其
         // 类型 id；记录之，供虚派发候选枚举跳过（D1）。
         if !c.type_params.is_empty() {

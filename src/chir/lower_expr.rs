@@ -15,7 +15,25 @@ use wasm_encoder::ValType;
 /// 用于在 type-id 派发链之前分流枚举实现者（d03/d05）。
 /// 约束：`ENUM_DISC_LIMIT <= DATA_SECTION_BASE`（见 codegen::chir_codegen），
 /// 且变体数须 `<= ENUM_DISC_LIMIT` 才会启用该分支；否则退回原派发（文档化限制）。
-const ENUM_DISC_LIMIT: i64 = 128;
+pub const ENUM_DISC_LIMIT: i64 = 128;
+
+/// w108a（方案 A）：class 对象头 RTTI type-id 的基址。
+///
+/// 类实例头 `head@0` 存 RTTI type-id；带载荷枚举盒头 `head@0` 存判别值
+/// `[0, 变体数)`。若 class type-id 从 1 起，二者在 `[0, 变体数)` 区间重叠，
+/// w106b 的派发歧义保护只能放弃枚举分支（b107_e1/e01/e06 DIVERGENT）。
+/// 把 class type-id 基址迁到 `ENUM_DISC_LIMIT`（=128），使 class id 恒
+/// `>= 128` 而判别值恒 `< 128`，两者天然不相交，`head < ENUM_DISC_LIMIT`
+/// 兜底即可可靠分流带载荷枚举盒（tag@0 < 128）与 class/struct 对象
+/// （tag@0 >= 128 / 10001+）。枚举表示与内存布局均不变（零布局变化）。
+/// 注意：`0` 仍保留为「无 RTTI 头」哨兵。
+pub const CLASS_TYPE_ID_BASE: u32 = ENUM_DISC_LIMIT as u32;
+
+/// w108a：class 下标（`program.classes` 声明序）→ 运行期 RTTI type-id。
+/// 唯一分配点，lowering 与 codegen 两侧必须一致（见 `lower.rs`/`chir_codegen.rs`）。
+pub fn class_type_id(index: usize) -> u32 {
+    (index as u32) + CLASS_TYPE_ID_BASE
+}
 
 /// w102b：f32 → IEEE 754 binary16（half）位型（就近舍入 ties-to-even，含
 /// 次正规 / 上溢为 inf / NaN）。Float16 在 WASM 层以 f32 表示，但字面量值须先
@@ -177,7 +195,7 @@ pub struct ClassDispatchInfo {
     /// 调用时可与类一样按运行期 type-id 派发；本表仍用于收集候选实现。
     pub struct_impls: Vec<(String, String)>,
     /// w74d：直接实现至少一个接口的结构体名 → 独立命名空间的类型 id
-    /// （从 10001 起，与 1 起的 class type-id 不冲突）。仅这些结构体在对象头
+    /// （从 10001 起，与 128 起的 class type-id 不冲突）。仅这些结构体在对象头
     /// offset 0 写 type-id，字段偏移整体 +4。
     pub struct_type_ids: HashMap<String, u32>,
     /// w74d：结构体名 → 直接实现的（接口名, 泛型实参）。用于静态类型带泛型实参
@@ -21527,7 +21545,7 @@ impl<'a> LoweringContext<'a> {
         }
         let mut accepted_ids: Vec<i32> = self.class_dispatch.all_classes.iter().enumerate()
             .filter(|(_, c)| self.class_dispatch.is_subtype(c, &cls))
-            .map(|(i, _)| (i as i32) + 1)
+            .map(|(i, _)| class_type_id(i) as i32)
             .collect();
         // w74d：直接实现接口的结构体（独立 type-id 命名空间）也参与类型判别。
         if let Some(&sid) = self.class_dispatch.struct_type_ids.get(&cls) {
@@ -22142,7 +22160,7 @@ impl<'a> LoweringContext<'a> {
                 }
             }
             if let Some((fi, key)) = self.resolve_class_method(c, method, arity) {
-                cands.push(((id as i64) + 1, fi, key));
+                cands.push((class_type_id(id) as i64, fi, key));
             }
         }
         // w74d：静态类型为接口时，合并「直接实现该接口的结构体」候选。这些结构体
@@ -22306,6 +22324,10 @@ impl<'a> LoweringContext<'a> {
         // w106b：带载荷枚举值的 head 判别值可能与某个 class/struct 候选的
         // type-id 区间重叠——精确 type-id 分支在前，无法再按判别值兜底；此类
         // 歧义放弃枚举分支，保持既有派发行为（文档化限制）。
+        // w108a（方案 A）：class type-id 基址已迁到 128，候选 id 恒 >= 128 而
+        // span（变体数）<= ENUM_DISC_LIMIT，故 `id < span` 恒 false，此保护在
+        // 新基址下自然不再触发；保留为防御性不变量（若基址回退或新增小 id
+        // 命名空间仍能兜住）。
         let enum_branch = enum_branch.filter(|(_, _, boxed, span)| {
             !*boxed || !cands.iter().any(|(id, _, _)| *id >= 0 && *id < *span)
         });
@@ -22967,7 +22989,7 @@ impl<'a> LoweringContext<'a> {
         let mut ids: Vec<i64> = Vec::new();
         for (id, c) in self.class_dispatch.all_classes.iter().enumerate() {
             if self.class_dispatch.is_subtype(c, target_cls) {
-                ids.push((id as i64) + 1);
+                ids.push(class_type_id(id) as i64);
             }
         }
         // w74d：直接实现接口的结构体（独立 type-id 命名空间）同样纳入判型链。
@@ -27394,6 +27416,20 @@ mod tests {
         assert!(d.is_subtype("Dog", "Base"));
         assert!(!d.is_subtype("Base", "Dog"));
         assert!(!d.is_subtype("V", "Base"));
+    }
+
+    #[test]
+    fn test_w108a_class_type_id_base128() {
+        // w108a（方案 A）：class type-id 基址 = ENUM_DISC_LIMIT(128)，首个类的
+        // RTTI id 为 128，故 head@0 < 128 的兜底分流绝不会误伤类对象
+        // （判别值区间 [0,128) 与 class id 区间 [128, ...) 不相交）。
+        assert_eq!(CLASS_TYPE_ID_BASE, 128);
+        assert_eq!(CLASS_TYPE_ID_BASE as i64, ENUM_DISC_LIMIT);
+        assert_eq!(class_type_id(0), 128);
+        assert_eq!(class_type_id(1), 129);
+        // 类 id 恒 >= 判别上界，且不落进结构体独立命名空间（10001 起）。
+        assert!(class_type_id(0) as i64 >= ENUM_DISC_LIMIT);
+        assert!(class_type_id(0) < 10001);
     }
 
     #[test]
