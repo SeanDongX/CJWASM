@@ -1971,6 +1971,13 @@ impl<'a> LoweringContext<'a> {
     /// `ANY_TAG_OBJECT`，payload 存放对象指针。
     pub fn box_value_to_any(&mut self, value: CHIRExpr) -> CHIRExpr {
         let src_ty = value.ty.clone();
+        // w115a：Range 值（堆指针，无 RTTI 头）用独立 tag 装箱，使 `Any 盒中的
+        // Range is Range<Int64>` 能与类实例区分。
+        let is_range = matches!(&src_ty, crate::ast::Type::Range)
+            || matches!(&src_ty, crate::ast::Type::Struct(n, _) if n == "Range");
+        if is_range {
+            return self.box_value_to_any_with_tag(value, crate::chir::ANY_TAG_RANGE, ValType::I32);
+        }
         let (tag, val_wasm) = match Self::any_builtin_tag(&src_ty) {
             Some(t) => {
                 let w = match t {
@@ -1983,6 +1990,16 @@ impl<'a> LoweringContext<'a> {
             }
             None => (crate::chir::ANY_TAG_OBJECT, ValType::I32),
         };
+        self.box_value_to_any_with_tag(value, tag, val_wasm)
+    }
+
+    /// w115a：按给定 tag/载荷宽度把值装箱为 `Any` 盒（`[tag: i32][payload @4]`）。
+    fn box_value_to_any_with_tag(
+        &mut self,
+        value: CHIRExpr,
+        tag: i32,
+        val_wasm: wasm_encoder::ValType,
+    ) -> CHIRExpr {
         let value = self.insert_cast_if_needed(value, val_wasm);
         let value_size: i64 = if val_wasm == ValType::I64 || val_wasm == ValType::F64 { 8 } else { 4 };
         let total_size = 4 + value_size;
@@ -21948,6 +21965,21 @@ impl<'a> LoweringContext<'a> {
         };
         if is_option {
             return Some((CHIRAnyTest::Tag(crate::chir::ANY_TAG_OBJECT), wasm_encoder::ValType::I32));
+        }
+        // w115a：Range 目标。Range 值以独立 tag 装箱（见 box_value_to_any），
+        // `Any 盒中的 x is Range<Int64>` 按 tag 判别。cjwasm 仅支持 Int64 元素
+        // 的 Range（Countable 约束），其它元素类型恒不命中。
+        let is_range = matches!(ty, crate::ast::Type::Range)
+            || matches!(ty, crate::ast::Type::Struct(n, _) if n == "Range");
+        if is_range {
+            let elem_ok = match ty {
+                crate::ast::Type::Struct(_, args) => {
+                    args.is_empty() || matches!(args.as_slice(), [crate::ast::Type::Int64])
+                }
+                _ => true,
+            };
+            let t = if elem_ok { crate::chir::ANY_TAG_RANGE } else { -1 };
+            return Some((CHIRAnyTest::Tag(t), wasm_encoder::ValType::I32));
         }
         let cls = match ty {
             crate::ast::Type::Struct(n, _) => n.clone(),

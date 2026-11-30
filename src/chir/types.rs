@@ -328,6 +328,14 @@ pub enum CHIRAnyTest {
 /// Any 盒中类实例的 tag（其余内建 tag 见 lower_expr 的 `any_builtin_tag`）。
 pub const ANY_TAG_OBJECT: i32 = 200;
 
+/// w115a：Any 盒中 Range 值的 tag。
+///
+/// Range 是堆指针 `[start:i64][end:i64][step:i64][inclusive:i64]`，无内建标量
+/// tag、也无类对象的 RTTI 头；若与类实例共用 [`ANY_TAG_OBJECT`]，`Any 盒中的
+/// Range is Range<Int64>` 无法与「任意对象」区分。故装箱为独立 tag，使 `is`
+/// 判型（及类型模式）能精确命中。
+pub const ANY_TAG_RANGE: i32 = 201;
+
 /// 元组模式的单个元素。
 #[derive(Debug, Clone)]
 pub enum CHIRTuplePatElem {

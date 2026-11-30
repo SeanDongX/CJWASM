@@ -1369,6 +1369,10 @@ struct Checker<'a> {
     /// → 容器名。用于按 cjc 1.0.5 的真实成员面拒绝不存在的成员调用
     /// （如 `HashSet.isSubsetOf`，真名为 `subsetOf`）。每个函数开始时清空。
     cur_cont_tys: HashMap<String, String>,
+    /// w115a：当前函数内绑定到泛型容器/泛型类型（`ArrayList<Getter<String>>`、
+    /// `Box<Int64>` 等）的变量名 → 其 AST 类型（保留完整类型实参）。用于
+    /// 泛型容器实参不变性判定。每个函数开始时清空。
+    cur_generic_ann: HashMap<String, Type>,
     /// 顶层函数 / 接口函数名 → 各签名的 (参数是否命名参数, 参数是否 Array 类型) 列表。
     /// 用于 6.2.2.1(3)：命名参数必须以 `名字:` 形式传入。
     /// Array 形参可经变长实参糖吸收多余的位置实参（5.3.4），其后的命名参数
@@ -1397,6 +1401,13 @@ struct Checker<'a> {
     static_method_returns: HashMap<(String, String), Ty>,
     /// (类型名, 静态方法名) → 该方法的类型参数与约束（显式类型实参检查，6.1.2.4(24)）。
     static_method_generics: HashMap<(String, String), GenericDef>,
+    /// w115a：(类型名, 静态方法名) → 该静态方法的位置形参 AST 类型。
+    /// 用于显式类型实参调用 `S.id<Int64>("hi")` 的实参类型核验（6.1.2.4(24)）。
+    /// 仅登记可唯一确定的重载（同名重载或含命名/变长形参者保守移除）。
+    static_method_param_types: HashMap<(String, String), Vec<Type>>,
+    /// w115a：用户命名类型（class/struct/enum）→ 类型形参名列表。用于
+    /// `Type<Args>.method<MArgs>(...)` 前缀调用时把类级类型实参代入方法形参。
+    type_type_params: HashMap<String, Vec<String>>,
     /// 当前函数声明的返回类型（用于 `return expr` 类型检查）
     ret_ty: Option<Ty>,
     /// 属于多构造器枚举的变体名集合：不可反驳绑定（let/var）不可使用这些变体模式。
@@ -1619,10 +1630,17 @@ struct FreeFuncSig {
     positional_defaults: Vec<bool>,
     /// 每个位置形参的类型（按声明顺序）
     positional_types: Vec<Ty>,
+    /// w115a：每个位置形参的原始 AST 类型（按声明顺序）。用于泛型容器实参
+    /// 不变性判定（`ArrayList<Getter<String>>` 不能赋给
+    /// `ArrayList<Getter<Int64>>`，cjc 报 mismatched types）。
+    positional_ast_types: Vec<Type>,
     /// 是否含变长（Array 变长实参糖）形参
     variadic: bool,
     /// 类型形参个数（显式类型实参计数检查，w26c/10.1.2.1 a24_03）
     type_params: usize,
+    /// w115a：类型形参名列表（用于泛型容器实参不变性判定时识别无法静态
+    /// 判定的形参类型，从而保守跳过）。
+    type_param_names: Vec<String>,
     /// 是否含命名形参（`p.is_named`）。含命名形参时位置计数无法判定整体可接受性，
     /// 显式类型实参计数检查对此类重载保守跳过。
     has_named: bool,
@@ -2186,6 +2204,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         let mut required = 0usize;
         let mut positional_defaults: Vec<bool> = Vec::new();
         let mut positional_types: Vec<Ty> = Vec::new();
+        let mut positional_ast_types: Vec<Type> = Vec::new();
         let mut variadic = false;
         let mut has_named = false;
         for p in &f.params {
@@ -2206,6 +2225,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             }
             positional_defaults.push(has_def);
             positional_types.push(ty_of_known(&p.ty, &type_names));
+            positional_ast_types.push(p.ty.clone());
         }
         free_func_sigs
             .entry(f.name.clone())
@@ -2215,8 +2235,10 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                 required,
                 positional_defaults,
                 positional_types,
+                positional_ast_types,
                 variadic,
                 type_params: f.type_params.len(),
+                type_param_names: f.type_params.clone(),
                 has_named,
             });
     }
@@ -3056,6 +3078,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         cur_iface_static: false,
         cur_elem_tys: HashMap::new(),
         cur_cont_tys: HashMap::new(),
+        cur_generic_ann: HashMap::new(),
         named_call_sigs: collect_named_call_sigs(program),
         user_parents,
         impl_bound_args,
@@ -3065,6 +3088,8 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         iface_default_returns,
         static_method_returns,
         static_method_generics: collect_static_method_generics(program),
+        static_method_param_types: collect_static_method_param_types(program),
+        type_type_params: collect_type_params(program),
         ret_ty: None,
         multi_variant_names,
         multi_variant_enums,
@@ -4918,6 +4943,70 @@ fn subst_type_params_local(ty: &Type, subst: &HashMap<String, Type>) -> Type {
     }
 }
 
+/// w115a：类型 → (头名, 类型实参表)。仅具名/容器/数组等可拆分形态返回 Some。
+fn ast_head_args(t: &Type) -> Option<(String, Vec<Type>)> {
+    match t {
+        Type::Struct(n, a) => Some((n.clone(), a.clone())),
+        Type::Array(i) => Some(("Array".to_string(), vec![(**i).clone()])),
+        Type::VArray(i, _) => Some(("Array".to_string(), vec![(**i).clone()])),
+        Type::Option(i) => Some(("Option".to_string(), vec![(**i).clone()])),
+        Type::Slice(i) => Some(("Slice".to_string(), vec![(**i).clone()])),
+        Type::Tuple(ts) => Some(("Tuple".to_string(), ts.clone())),
+        _ => None,
+    }
+}
+
+/// w115a：两个 AST 类型的泛型实参是否满足不变性（cjc：泛型容器类型实参严格
+/// 相等，`ArrayList<B>` 不能赋给 `ArrayList<A>` 即使 `B <: A`）。
+///
+/// 返回 `Some(true)` 确定一致、`Some(false)` 确定不一致、`None` 无法判定
+/// （含类型形参）。类型实参位置要求严格同名同实参：头名不同即判不等
+/// （外层头名不同可能经接口实现合法，由调用点预先跳过）。
+fn generic_args_invariant(
+    p: &Type,
+    a: &Type,
+    is_tp: &dyn Fn(&str) -> bool,
+) -> Option<bool> {
+    let unknown_tp = |t: &Type| match t {
+        Type::TypeParam(_) => true,
+        Type::Struct(n, args) if args.is_empty() => is_tp(n),
+        _ => false,
+    };
+    if unknown_tp(p) || unknown_tp(a) {
+        return None;
+    }
+    match (ast_head_args(p), ast_head_args(a)) {
+        (Some((ph, pa)), Some((ah, aa))) => {
+            if pa.is_empty() && aa.is_empty() {
+                return Some(ph == ah);
+            }
+            // 类型实参位置要求不变性：头名不同即不同类型（`ArrayList<GBox<Int64>>`
+            // 不能赋给 `ArrayList<Getter<Int64>>`，即使 GBox<Int64> <: Getter<Int64>）。
+            if ph != ah {
+                return Some(false);
+            }
+            if pa.len() != aa.len() {
+                return Some(false);
+            }
+            let mut known = true;
+            for (x, y) in pa.iter().zip(aa.iter()) {
+                match generic_args_invariant(x, y, is_tp) {
+                    Some(false) => return Some(false),
+                    None => known = false,
+                    Some(true) => {}
+                }
+            }
+            if known {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        (None, None) => Some(p == a),
+        _ => None,
+    }
+}
+
 /// 从运算符函数体做保守返回类型推断。
 ///
 /// 只识别能精确确定返回类型的形态：构造调用（`C()`）、基础类型转换
@@ -5232,7 +5321,90 @@ fn collect_static_method_generics(
     out
 }
 
-/// 语言内建/核心类型名（非用户声明，但可作为合法类型实参）。
+/// w115a：构建 (类型名, 静态方法名) → 位置形参 AST 类型表，用于显式类型实参
+/// 静态调用 `S.id<Int64>(...)` 的实参类型核验（6.1.2.4(24)）。
+///
+/// 只登记静态成员；含命名/变长形参者、以及同名重载无法唯一确定者保守省略。
+fn collect_static_method_param_types(
+    program: &Program,
+) -> HashMap<(String, String), Vec<Type>> {
+    fn insert(
+        out: &mut HashMap<(String, String), Vec<Type>>,
+        dup: &mut HashSet<(String, String)>,
+        key: (String, String),
+        params: &[crate::ast::Param],
+    ) {
+        if dup.contains(&key) {
+            return;
+        }
+        let mut tys: Vec<Type> = Vec::new();
+        for p in params {
+            if p.name == "this" || p.name == "self" {
+                continue;
+            }
+            // 命名/变长形参使位置一一对应不可靠，保守跳过整条签名。
+            if p.is_named || p.variadic {
+                if out.remove(&key).is_some() {
+                    dup.insert(key);
+                }
+                return;
+            }
+            tys.push(p.ty.clone());
+        }
+        if out.contains_key(&key) {
+            out.remove(&key);
+            dup.insert(key);
+            return;
+        }
+        out.insert(key, tys);
+    }
+    let mut out: HashMap<(String, String), Vec<Type>> = HashMap::new();
+    let mut dup: HashSet<(String, String)> = HashSet::new();
+    // 仅 struct / enum 的静态成员：它们被脱糖为 `Type.method` 顶层函数。
+    // class 的静态成员可能经接口静态继承形成完整重载集（`JImpl.f` 解析到
+    // 接口 J 的 `f(Rune,Rune)` 等），按单一声明核验会误伤正例，故保守不纳入。
+    for f in &program.functions {
+        let Some((owner, member)) = f.name.rsplit_once('.') else {
+            continue;
+        };
+        if f
+            .params
+            .first()
+            .map_or(false, |p| p.name == "this" || p.name == "self")
+        {
+            continue;
+        }
+        insert(
+            &mut out,
+            &mut dup,
+            (owner.to_string(), member.to_string()),
+            &f.params,
+        );
+    }
+    out
+}
+
+/// w115a：用户命名类型（class/struct/enum）→ 类型形参名列表。
+fn collect_type_params(program: &Program) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for c in &program.classes {
+        if !c.type_params.is_empty() {
+            out.insert(c.name.clone(), c.type_params.clone());
+        }
+    }
+    for s in &program.structs {
+        if !s.type_params.is_empty() {
+            out.insert(s.name.clone(), s.type_params.clone());
+        }
+    }
+    for e in &program.enums {
+        if !e.type_params.is_empty() {
+            out.insert(e.name.clone(), e.type_params.clone());
+        }
+    }
+    out
+}
+
 fn is_core_type_name(name: &str) -> bool {
     matches!(
         name,
@@ -6501,6 +6673,206 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w115a：类型名是否可能作为泛型容器/用户泛型类型的头名。用于限定泛型
+    /// 实参不变性判定的适用范围（只比较确有类型实参的容器/用户泛型类型）。
+    fn is_generic_container_head(&self, name: &str) -> bool {
+        container_kind_of_name(name).is_some()
+            || matches!(
+                name,
+                "ArrayList" | "ArrayStack" | "LinkedList" | "Deque"
+                    | "ArrayDeque" | "PriorityQueue" | "TreeSet" | "TreeMap"
+                    | "LinkedHashSet" | "LinkedHashMap"
+            )
+            || self.type_names.contains(name)
+    }
+
+    /// w115a：表达式是否具有可静态确定的泛型 AST 类型（仅变量与显式类型实参
+    /// 的构造/调用），用于泛型实参不变性判定。
+    fn generic_ann_from_expr(&self, e: &Expr) -> Option<Type> {
+        match e {
+            Expr::Var(n) => self.cur_generic_ann.get(n).cloned(),
+            Expr::ConstructorCall {
+                name,
+                type_args: Some(tas),
+                ..
+            }
+            | Expr::Call {
+                name,
+                type_args: Some(tas),
+                ..
+            } if !tas.is_empty() && self.is_generic_container_head(name) => {
+                Some(Type::Struct(name.clone(), tas.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// w115a：绑定声明的泛型 AST 类型（标注优先，其次初始化式推断）。
+    fn generic_ann_from(&self, ann: Option<&Type>, value: &Expr) -> Option<Type> {
+        if let Some(Type::Struct(n, args)) = ann {
+            if !args.is_empty() && self.is_generic_container_head(n) {
+                return Some(ann.unwrap().clone());
+            }
+        }
+        self.generic_ann_from_expr(value)
+    }
+
+    /// w115a：单个实参的泛型容器实参不变性判定（cjc 口径）。
+    fn check_generic_container_arg_at(
+        &mut self,
+        ctx: &str,
+        param: &Type,
+        arg: &Expr,
+        callee_tps: &HashSet<String>,
+    ) {
+        let Some(arg_ast) = self.generic_ann_from_expr(arg) else {
+            return;
+        };
+        let param = self.resolve_alias_type(param);
+        let arg_ast = self.resolve_alias_type(&arg_ast);
+        let Some((ph, pa)) = ast_head_args(&param) else {
+            return;
+        };
+        if pa.is_empty() || !self.is_generic_container_head(&ph) {
+            return;
+        }
+        // 外层头名不同：可能经接口实现等子类型关系合法，保守跳过（不变性只在
+        // 同一类型构造器的类型实参之间比较）。
+        let Some((ah, _)) = ast_head_args(&arg_ast) else {
+            return;
+        };
+        if ah != ph {
+            return;
+        }
+        let verdict = {
+            let active = &self.active_tp_bounds;
+            generic_args_invariant(&param, &arg_ast, &|n| {
+                callee_tps.contains(n) || active.contains_key(n)
+            })
+        };
+        if verdict == Some(false) {
+            self.err(format!(
+                "{}：实参类型 {} 与形参类型 {} 的泛型实参不一致（泛型类型实参不变性）",
+                ctx,
+                fmt_type_local(&arg_ast),
+                fmt_type_local(&param)
+            ));
+        }
+    }
+
+    /// w115a：自由函数调用的泛型容器实参不变性核验（同 `check_free_func_arity`
+    /// 的完整性门槛；仅当被调签名唯一可确定时判定）。
+    fn check_free_generic_container_args(&mut self, name: &str, args: &[Expr]) {
+        if name.contains('.') {
+            return;
+        }
+        if matches!(args.last(), Some(Expr::Lambda { .. })) {
+            return;
+        }
+        if self.type_names.contains(name)
+            || self.enum_names.contains(name)
+            || self.globals.contains_key(name)
+            || self.local_func_names.contains(name)
+            || self.is_known_member_name(name)
+            || self.has_any_method_named(name)
+            || is_builtin_free_call_name(name)
+        {
+            return;
+        }
+        let Some(sigs) = self.free_func_sigs.get(name) else {
+            return;
+        };
+        let cands: Vec<FreeFuncSig> = sigs
+            .iter()
+            .filter(|s| !s.variadic && !s.has_named && s.positional == args.len())
+            .cloned()
+            .collect();
+        if cands.len() != 1 {
+            return;
+        }
+        let sig = &cands[0];
+        let tps: HashSet<String> = sig.type_param_names.iter().cloned().collect();
+        for (p_ty, arg) in sig.positional_ast_types.iter().zip(args.iter()) {
+            self.check_generic_container_arg_at(
+                &format!("函数 '{}' 调用", name),
+                p_ty,
+                arg,
+                &tps,
+            );
+        }
+    }
+
+    /// w115a：类型限定静态泛型调用 `T.m<Args>(...)` 的实参类型核验：把显式
+    /// 类型实参代入方法形参后，与实参静态类型做可赋值性判定。仅当签名唯一、
+    /// 位置实参一一对应且无命名/变长/lambda 时判定（6.1.2.4(24)）。
+    fn check_static_generic_call_args(
+        &mut self,
+        type_name: &str,
+        class_args: Option<&[Type]>,
+        method: &str,
+        type_args: &[Type],
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) {
+        if !named_args.is_empty() {
+            return;
+        }
+        if matches!(args.last(), Some(Expr::Lambda { .. })) {
+            return;
+        }
+        let key = (type_name.to_string(), method.to_string());
+        let Some(def) = self.static_method_generics.get(&key).cloned() else {
+            return;
+        };
+        if def.type_params.is_empty() || def.type_params.len() != type_args.len() {
+            return;
+        }
+        let Some(params) = self.static_method_param_types.get(&key).cloned() else {
+            return;
+        };
+        if params.len() != args.len() {
+            return;
+        }
+        let mut subst: HashMap<String, Type> = HashMap::new();
+        // 类级类型实参（`Type<Args>.method<MArgs>`）：代入形参中的类类型形参。
+        if let Some(cas) = class_args {
+            let Some(tps) = self.type_type_params.get(type_name) else {
+                return;
+            };
+            if tps.len() != cas.len() {
+                return;
+            }
+            for (p, a) in tps.iter().zip(cas.iter()) {
+                subst.insert(p.clone(), a.clone());
+            }
+        }
+        // 方法级类型实参。
+        for (p, a) in def.type_params.iter().zip(type_args.iter()) {
+            subst.insert(p.clone(), a.clone());
+        }
+        let mut mismatch: Option<(String, String)> = None;
+        for (p_ty, arg) in params.iter().zip(args.iter()) {
+            let sub_p = subst_type_params_local(p_ty, &subst);
+            let p_ty_l = ty_of_known(&sub_p, &self.type_names);
+            if !p_ty_l.is_definite() {
+                continue;
+            }
+            let a_ty = self.check_expr_ty_peek(arg);
+            if !a_ty.is_definite() {
+                continue;
+            }
+            if !compatible(&a_ty, &p_ty_l) && mismatch.is_none() {
+                mismatch = Some((fmt_type_local(&sub_p), a_ty.name().to_string()));
+            }
+        }
+        if let Some((p, a)) = mismatch {
+            self.err(format!(
+                "静态泛型函数 '{}.{}' 的实参类型 {} 与形参类型 {} 不匹配（6.1.2.4(24)）",
+                type_name, method, a, p
+            ));
+        }
+    }
+
     /// 2.1.11.2(8)：声明类型为枚举 E 的初始化式若为“E 的构造器名与同名顶层
     /// 函数并存”的裸调用，则名字解析到函数而非构造器，不可能得到 E 值。
     fn check_enum_ctor_binding_conflict(&mut self, ann: &Ty, value: &Expr) {
@@ -7174,6 +7546,8 @@ impl<'a> Checker<'a> {
         self.cur_elem_tys.clear();
         // w97c(NS11)：容器接收者种类表同样按函数作用域重置。
         self.cur_cont_tys.clear();
+        // w115a：泛型容器标注表按函数作用域重置。
+        self.cur_generic_ann.clear();
         // w98c(NS12 推广)：类型参数变量表按函数作用域重置，避免前一方法的
         // 同名形参（`x: T`）在另一方法体的同名无类型变量上误触发。
         self.tp_vars.clear();
@@ -7194,6 +7568,13 @@ impl<'a> Checker<'a> {
                 if let Type::Struct(name, _) = &p.ty {
                     if let Some(kind) = container_kind_of_name(name) {
                         self.cur_cont_tys.insert(p.name.clone(), kind.to_string());
+                    }
+                }
+                // w115a：登记形参的泛型容器 AST 类型（保留完整类型实参），
+                // 供函数体内转发调用时的泛型实参不变性判定。
+                if let Type::Struct(n, args) = &p.ty {
+                    if !args.is_empty() && self.is_generic_container_head(n) {
+                        self.cur_generic_ann.insert(p.name.clone(), p.ty.clone());
                     }
                 }
             }
@@ -7283,6 +7664,11 @@ impl<'a> Checker<'a> {
                     // w97c(NS11)：登记容器种类，供成员名核验。
                     if let Some(kind) = self.container_kind_from(ty.as_ref(), value) {
                         self.cur_cont_tys.insert(bn.clone(), kind.to_string());
+                    }
+                    // w115a：登记绑定的泛型容器 AST 类型（保留完整类型实参），
+                    // 供后续调用实参的泛型实参不变性判定。
+                    if let Some(gt) = self.generic_ann_from(ty.as_ref(), value) {
+                        self.cur_generic_ann.insert(bn.clone(), gt);
                     }
                 }
                 if ann_ty.is_none() {
@@ -7394,6 +7780,11 @@ impl<'a> Checker<'a> {
                     // w97c(NS11)：登记容器种类，供成员名核验。
                     if let Some(kind) = self.container_kind_from(ty.as_ref(), value) {
                         self.cur_cont_tys.insert(bn.clone(), kind.to_string());
+                    }
+                    // w115a：登记绑定的泛型容器 AST 类型（保留完整类型实参），
+                    // 供后续调用实参的泛型实参不变性判定。
+                    if let Some(gt) = self.generic_ann_from(ty.as_ref(), value) {
+                        self.cur_generic_ann.insert(bn.clone(), gt);
                     }
                 }
                 if ann_ty.is_none() {
@@ -12350,6 +12741,9 @@ impl<'a> Checker<'a> {
                 self.check_builtin_conversion(name, args, &arg_tys);
                 // 10.1.2.1：自由函数重载集完整时，位置实参个数/类型无法匹配任一重载则报错。
                 self.check_free_func_arity(name, &arg_tys, args, named_args);
+                // w115a：泛型容器类型实参不变性（ArrayList<Getter<String>> 不能
+                // 赋给 ArrayList<Getter<Int64>>，cjc 报 mismatched types）。
+                self.check_free_generic_container_args(name, args);
                 // 2.1.11.2(7)/(8)：枚举构造器使用点消歧（候选表 + 实参元数/类型）。
                 self.check_enum_ctor_disambiguation(
                     name,
@@ -12576,6 +12970,34 @@ impl<'a> Checker<'a> {
                 if let (Some(tas), Expr::Var(type_name)) = (type_args.as_deref(), &**object) {
                     if self.type_names.contains(type_name) {
                         self.check_static_type_args(type_name, method, tas);
+                        // w115a：静态泛型调用实参类型核验（代入显式类型实参后
+                        // 与实参静态类型比对，`S.id<Int64>("hi")` 应拒收）。
+                        self.check_static_generic_call_args(
+                            type_name, None, method, tas, args, named_args,
+                        );
+                    }
+                }
+                // `Type<Args>.method<MArgs>(...)`：类级 + 方法级类型实参均代入。
+                if let (Some(tas), Expr::Call {
+                    name: pref,
+                    type_args: Some(cls_tas),
+                    args: cls_args,
+                    named_args: cls_named,
+                    ..
+                }) = (type_args.as_deref(), &**object)
+                {
+                    if cls_args.is_empty()
+                        && cls_named.is_empty()
+                        && self.type_names.contains(pref)
+                    {
+                        self.check_static_generic_call_args(
+                            pref,
+                            Some(cls_tas),
+                            method,
+                            tas,
+                            args,
+                            named_args,
+                        );
                     }
                 }
                 // 5.3.2(5)：实例方法调用的显式类型实参 `obj.m<T>(...)` 须满足
