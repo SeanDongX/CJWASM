@@ -9130,6 +9130,20 @@ impl<'a> LoweringContext<'a> {
                                             )
                                         } else { inner }
                                     }
+                                    // w110a：Float32/Float16 的 WASM 表示均为 F32。此前落入
+                                    // `_` 兜底按 I64 截断（`"${0.5f32}"` → "0"）。cjc 对
+                                    // Float32/Float16 插值统一按 Float64 六位小数文本化；
+                                    // 值本身已是 f32（Float16 已就近舍入为半精度可表示值），
+                                    // 提升到 F64 后走 f64_to_str 与 cjc 逐字节一致。
+                                    ValType::F32 => {
+                                        if let Some(idx) = f64_to_str {
+                                            let cast = self.insert_cast_if_needed(inner, ValType::F64);
+                                            CHIRExpr::new(
+                                                CHIRExprKind::Call { func_idx: idx, args: vec![cast] },
+                                                Type::String, ValType::I32,
+                                            )
+                                        } else { inner }
+                                    }
                                     _ => {
                                         if matches!(inner.ty, Type::Bool) {
                                             if let Some(idx) = bool_to_str {
