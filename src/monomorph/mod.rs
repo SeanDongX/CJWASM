@@ -529,6 +529,15 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                 })
                 .collect(),
         ),
+        // w113a：泛型模板体内的 `x is C<T>`。目标静态类型是「模板名 + 类型实参」
+        // （`Struct("C", [TypeParam T])`），若不代换，单态化后仍带 TypeParam T，
+        // `dispatch_class_name` 回落模板名 `C` → 判型恒 false。这里对 `target_ty`
+        // 做与 `Cast` 同口径的类型形参代换（`C<T>` → `C<Int64>`），交由下游
+        // `dispatch_class_name` 解析到单态化实例名 `C$Int64`。
+        IsType { expr, target_ty } => IsType {
+            expr: Box::new(substitute_expr(*expr, subst, rewrites)),
+            target_ty: substitute_type(&target_ty, subst),
+        },
         Expr::None => Expr::None,
         e => e,
     }

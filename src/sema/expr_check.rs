@@ -1130,6 +1130,9 @@ fn atom_operand(e: &Expr) -> bool {
             | Expr::Rune(_)
             | Expr::String(_)
             | Expr::Var(_)
+            // w113a（n05）：`E.A + E.B`——限定枚举变体构造是确定枚举值，
+            // 无运算符重载时不能参与算术/关系运算。
+            | Expr::VariantConst { .. }
     )
 }
 
@@ -1155,6 +1158,11 @@ fn definite_operand(e: &Expr) -> bool {
         }
         Expr::IsType { .. } => true,
         Expr::Tuple(elems) if elems.is_empty() => true,
+        // w113a（n04/n05）：`Some(1) + 1`（Option 值算术）与 `E.A + E.B`（枚举
+        // 变体构造算术）的操作数类型恒可静态确定（Option/Result/枚举，均非数值），
+        // 可安全纳入算术/关系运算门槛判定。
+        Expr::Some(_) | Expr::None | Expr::Ok(_) | Expr::Err(_) => true,
+        Expr::VariantConst { .. } => true,
         _ => simple_operand(e),
     }
 }
@@ -13636,6 +13644,31 @@ impl<'a> Checker<'a> {
                 type_args,
             } => {
                 let arg_ty = arg.as_ref().map(|a| self.check_expr(a));
+                // w113a（n07）：带关联值（载荷）的枚举变体必须提供实参；无关联值
+                // 变体不得带实参。cjc：`E<Int64>.A()` → missing argument for
+                // parameter list；`E.B(1)` → no matching function for call。
+                // 仅对本文件声明的枚举判定（内建 Option 的 Some/None 另路处理）。
+                let payload_presence: Option<bool> = if self.enum_names.contains(enum_name) {
+                    self.enum_ctor_candidates
+                        .get(variant_name.as_str())
+                        .and_then(|cands| cands.iter().find(|c| &c.enum_name == enum_name))
+                        .map(|sig| sig.payload_ty.is_some())
+                } else {
+                    None
+                };
+                if let Some(has_payload) = payload_presence {
+                    if has_payload && arg.is_none() {
+                        self.err(format!(
+                            "枚举构造器 '{}' 缺少关联值实参（enum constructor must be used with arguments）",
+                            variant_name
+                        ));
+                    } else if !has_payload && arg.is_some() {
+                        self.err(format!(
+                            "枚举构造器 '{}' 不接受关联值实参（no matching function for call）",
+                            variant_name
+                        ));
+                    }
+                }
                 // w93b(NS4)：显式限定枚举变体构造 `E.A(x)` 的关联值类型须与声明
                 // 匹配（cjc：`expected 'Int64', found 'Struct-String'`）。仅在
                 // 两边类型均可静态确定且不兼容时报错，泛型载荷（Unknown）放行。
@@ -14945,6 +14978,19 @@ impl<'a> Checker<'a> {
                     ));
                     return Ty::Unknown;
                 }
+                // w113a（n02/n04）：Option 值不能参与算术运算
+                // （cjc：`invalid binary operator '+' on type 'Enum-Option<Int64>' and 'Int64'`）。
+                // Option 恒为枚举值且 std 未为其定义算术运算符；程序内定义对应
+                // operator func 时已在 check_binary 入口整体跳过，故可直接拒绝。
+                if matches!(lt, Ty::Option(_)) || matches!(rt, Ty::Option(_)) {
+                    self.err(format!(
+                        "invalid binary operator '{}' on type '{}' and '{}'（Enum 值未定义对应 operator func）",
+                        bin_symbol(op),
+                        lt.name(),
+                        rt.name()
+                    ));
+                    return Ty::Unknown;
+                }
                 // w97c(NS12)/w98c：类型参数上的算术运算需由上界提供。
                 self.check_generic_tp_arith(op, left, right, lt, rt);
                 self.require_same_numeric(op, lt, rt);
@@ -14969,6 +15015,20 @@ impl<'a> Checker<'a> {
                     self.err(format!(
                         "运算符 '{}' 未对 Unit 类型定义（Unit 仅支持 == 与 !=）",
                         bin_symbol(op)
+                    ));
+                    return Ty::Bool;
+                }
+                // w113a（n03）：Option 值不支持关系运算（cjc：
+                // `invalid binary operator '>' on type 'Enum-Option<Int64>' and 'Int64'`）。
+                // 相等/不等（==/!=）由 Option 的 Equatable 支持，不在此列。
+                if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq)
+                    && (matches!(lt, Ty::Option(_)) || matches!(rt, Ty::Option(_)))
+                {
+                    self.err(format!(
+                        "invalid binary operator '{}' on type '{}' and '{}'（Option 未定义关系运算）",
+                        bin_symbol(op),
+                        lt.name(),
+                        rt.name()
                     ));
                     return Ty::Bool;
                 }

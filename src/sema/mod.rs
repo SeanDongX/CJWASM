@@ -14,6 +14,8 @@ mod w82c_tests;
 mod w94b_tests;
 #[cfg(test)]
 mod w111a_tests;
+#[cfg(test)]
+mod w113a_tests;
 use std::collections::HashMap;
 
 /// 语义分析上下文：保存预分析推断出的类型信息
@@ -900,6 +902,14 @@ pub fn validate_program_with_cross_package(
 
     // 7.1(4)：as 的目标泛型类型必须带类型实参。
     check_as_generic_without_args(program, &index, &mut errors);
+
+    // w113a（n01）：`is` 的右操作数若是泛型类型，必须带类型实参
+    // （bare `x is E` → cjc: generic type should be used with type argument）。
+    check_is_generic_type_args(program, &index, &mut errors);
+
+    // w113a（n06）：static 字段不能依赖所属类型的泛型形参
+    // （cjc: static member cannot depend on generic parameter）。
+    check_static_field_no_type_param(program, &mut errors);
 
     // A.2.4(8)：局部变量类型标注中的用户泛型类型必须带类型实参（`var v: Class2`）。
     check_declared_generic_type_args(program, &index, &mut errors);
@@ -27569,6 +27579,133 @@ fn check_as_generic_without_args(
         for m in &ext.methods {
             scan(&m.body, errors);
         }
+    }
+}
+
+/// w113a（n01）：`is` 右操作数裸泛型名校验。
+///
+/// cjc 1.0.5：`x is E`（E 为泛型枚举/类/结构体）、`x is Option` 等**不带类型实参**
+/// 的泛型类型名一律拒绝「generic type should be used with type argument」。cjwasm
+/// 此前仅在 `is` 目标带实参时校验实参个数（`check_generic_type_use_arg_counts`），
+/// 裸名（零实参）被放行。此处覆盖：程序内声明的泛型类型（经 `index.type_params`）
+/// 及内建泛型容器（Option/Range/Array/...）作为 `is` 目标且未写实参的形态。
+///
+/// 注意：`Type::Range` 是裸 `Range` 的解析产物（`Range<T>` 为 `Struct("Range",[T])`），
+/// 一并判为缺少类型实参。
+fn check_is_generic_type_args(
+    program: &Program,
+    index: &ProgramIndex<'_>,
+    errors: &mut Vec<SemanticError>,
+) {
+    // 内建泛型容器：`is` 目标裸名同样需要类型实参（Option/Range/Array/...）。
+    const PREDECLARED_GENERIC: &[&str] = &[
+        "Option", "Range", "Array", "VArray", "ArrayList", "HashMap", "HashSet", "Result",
+        "Map", "Slice", "Tuple",
+    ];
+    let is_generic_name = |name: &str| -> bool {
+        PREDECLARED_GENERIC.contains(&name)
+            || index
+                .type_params
+                .get(name)
+                .map_or(false, |tps| !tps.is_empty())
+    };
+    let scan = |body: &[Stmt], errors: &mut Vec<SemanticError>| {
+        walk_stmts(body, &mut |e| {
+            let target = match e {
+                Expr::IsType { target_ty, .. } => target_ty,
+                _ => return,
+            };
+            let bare_name: Option<&str> = match target {
+                Type::Struct(name, args) if args.is_empty() => Some(name.as_str()),
+                // 裸 `Range` 解析为 Type::Range（泛型 `Range<T>` 是 Struct）。
+                Type::Range => Some("Range"),
+                _ => None,
+            };
+            if let Some(name) = bare_name {
+                if is_generic_name(name) {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "'is' 的右操作数泛型类型 '{}' 必须指定类型实参（generic type should be used with type argument）",
+                            name
+                        ),
+                    });
+                }
+            }
+        });
+    };
+    for f in &program.functions {
+        scan(&f.body, errors);
+    }
+    for c in &program.classes {
+        for init in &c.inits {
+            scan(&init.body, errors);
+        }
+        for m in &c.methods {
+            scan(&m.func.body, errors);
+        }
+    }
+    for s in &program.structs {
+        for init in &s.inits {
+            scan(&init.body, errors);
+        }
+    }
+    for ext in &program.extends {
+        for m in &ext.methods {
+            scan(&m.body, errors);
+        }
+    }
+}
+
+/// w113a（n06）：static 成员变量不能依赖所属类型的泛型形参。
+///
+/// cjc 1.0.5：`class C<T> { static let x: T }` 报
+/// 「static member cannot depend on generic parameter 'Generics-T'」——static 成员
+/// 在所有实例化间共享，不存在可用于确定 T 的实例上下文。此前 cjwasm 仅对初始化式
+/// 做值类别检查，类型形参作 static 字段类型被放行。此处仅覆盖 static **字段**
+/// （含 struct/class 的 `fields`），static 函数形参使用类类型形参 cjc 允许，不在此列。
+fn check_static_field_no_type_param(program: &Program, errors: &mut Vec<SemanticError>) {
+    // 类型中是否引用给定的名字（TypeParam 或单大写字母解析成的 Struct("T",[])）。
+    fn mentions(ty: &Type, tps: &[String]) -> Option<String> {
+        match ty {
+            Type::TypeParam(n) if tps.iter().any(|t| t == n) => Some(n.clone()),
+            Type::Struct(n, args) if args.is_empty() && tps.iter().any(|t| t == n) => {
+                Some(n.clone())
+            }
+            Type::Struct(_, args) => args.iter().find_map(|t| mentions(t, tps)),
+            Type::Array(t) | Type::Option(t) | Type::Slice(t) | Type::VArray(t, _) => {
+                mentions(t, tps)
+            }
+            Type::Result(a, b) | Type::Map(a, b) => {
+                mentions(a, tps).or_else(|| mentions(b, tps))
+            }
+            Type::Tuple(ts) => ts.iter().find_map(|t| mentions(t, tps)),
+            Type::Function { params, ret } => params
+                .iter()
+                .find_map(|t| mentions(t, tps))
+                .or_else(|| ret.as_ref().as_ref().and_then(|r| mentions(r, tps))),
+            _ => None,
+        }
+    }
+    let scan = |owner: &str, tps: &[String], fields: &[crate::ast::FieldDef], errors: &mut Vec<SemanticError>| {
+        if tps.is_empty() {
+            return;
+        }
+        for f in fields.iter().filter(|f| f.is_static) {
+            if let Some(tp) = mentions(&f.ty, tps) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "static 成员变量 '{}' 不能依赖泛型形参 '{}'（static member cannot depend on generic parameter，类型 '{}' 的 static 成员）",
+                        f.name, tp, owner
+                    ),
+                });
+            }
+        }
+    };
+    for c in &program.classes {
+        scan(&c.name, &c.type_params, &c.fields, errors);
+    }
+    for s in &program.structs {
+        scan(&s.name, &s.type_params, &s.fields, errors);
     }
 }
 

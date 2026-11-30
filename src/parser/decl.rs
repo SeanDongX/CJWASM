@@ -242,6 +242,10 @@ pub(crate) struct MemberModifiers {
     pub derive_exclude: bool,
     /// w100a：成员声明前的 `@DeriveInclude`（属性加入派生）。
     pub derive_include: bool,
+    /// w113a：成员位 `@DeriveOrder[a, b, ...]` 的顺序列表。cjc 允许把 `@DeriveOrder`
+    /// 写在成员上（等价于声明位），此前成员位参数被整体跳过 → 合法顺序被忽略、
+    /// 非法（未列全/重复）也不拒。这里记录下来由类型声明回填并校验。
+    pub derive_order: Option<Vec<String>>,
 }
 
 /// w27c 3.2.3.1(4)：解析期顶层声明的**跨类别顺序**记录。
@@ -494,9 +498,12 @@ impl Parser {
                         "DeriveInclude" => m.derive_include = true,
                         _ => {}
                     }
-                    // 可选 `[...]` / `(...)` 参数，整体平衡跳过。
+                    // 可选 `[...]` / `(...)` 参数，整体平衡跳过；w113a：成员位
+                    // `@DeriveOrder[a, b, ...]` 的标识符列表需保留（供回填校验）。
                     if self.check(&Token::LBracket) || self.check(&Token::LParen) {
                         let mut depth = 0i32;
+                        let want_order = name == "DeriveOrder";
+                        let mut order: Vec<String> = Vec::new();
                         loop {
                             match self.advance() {
                                 Some(Token::LParen)
@@ -510,9 +517,15 @@ impl Parser {
                                         break;
                                     }
                                 }
+                                Some(Token::Ident(n)) if want_order && depth == 1 => {
+                                    order.push(n);
+                                }
                                 Some(_) => {}
                                 None => break,
                             }
+                        }
+                        if want_order {
+                            m.derive_order = Some(order);
                         }
                     }
                 }
@@ -2077,7 +2090,8 @@ impl Parser {
         // w100a：取走本声明的 `@Derive[...]` 名单与 `@DeriveOrder[...]`，
         // 避免上一声明的派生状态泄漏到此处。
         let derive_names: Vec<String> = std::mem::take(&mut self.last_attr_derives);
-        let derive_order: Option<Vec<String>> = self.last_attr_derive_order.take();
+        // w113a：可变——成员位 `@DeriveOrder` 会在成员循环中回填。
+        let mut derive_order: Option<Vec<String>> = self.last_attr_derive_order.take();
 
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
@@ -2179,6 +2193,18 @@ impl Parser {
             }
             // 成员修饰符可任意顺序组合（public static var / static public var / ...）
             let mods = self.parse_member_modifiers();
+            // w113a：成员位 `@DeriveOrder[...]` 等价于声明位顺序，回填到类型级；
+            // cjc：重复应用（声明位 + 成员位，或两个成员位）报
+            // 「DeriveOrder should be only applied once」。
+            if let Some(member_order) = mods.derive_order.clone() {
+                if derive_order.is_some() {
+                    return self.bail(ParseError::UnexpectedToken(
+                        Token::Ident("DeriveOrder".to_string()),
+                        "DeriveOrder should be only applied once".to_string(),
+                    ));
+                }
+                derive_order = Some(member_order);
+            }
             // cjc 兼容: struct 主构造函数 StructName(var a: T, var b: U) { } — 参数即字段
             if matches!(self.peek(), Some(Token::Ident(ref n)) if n == &name)
                 && matches!(self.peek_next(), Some(Token::LParen))
