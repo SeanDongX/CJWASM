@@ -253,6 +253,12 @@ pub struct GcTypeMap {
     /// `(ref null $GObject)`，故一个 array 族即可承载任意 `Array<接口>`）。
     /// 仅在原型开启时登记；排在全部既有 GC 类型之后、`$RefArr` 之前。
     pub iface_array_type_index: Option<u32>,
+    /// 阶段 16a（struct/枚举实现者装箱）：原 struct/枚举名 → 装箱 GC struct
+    /// 类型索引。装箱 struct 以 `$GObject` 为 supertype、布局
+    /// `[itable i32][$vtable i32][payload i32]`，payload 为线性 struct/枚举值指针。
+    /// 接口静态槽统一为 `(ref null $GObject)`，实现者值经此盒进入接口槽。
+    /// 仅 `proto_iface` 开启时登记；默认路径/普通 `--gc` 恒为空。
+    pub struct_boxes: HashMap<String, u32>,
     /// 阶段 14b（GC 元组原型，单形态 `(String, Int64)`）：开关。仅 `--gc` +
     /// GC String + env `CJWASM_GC_TUPLE_PROTO=1` + 安全网通过时为 true。
     pub tuple_proto: bool,
@@ -2081,6 +2087,24 @@ impl GcTypeMap {
         if std::env::var("CJWASM_GC_DEBUG").is_ok() {
             eprintln!("[gc] proto_iface={}", proto_iface);
         }
+        // 阶段 16a：原型开启且存在 struct/枚举实现者时，为每个实现者登记一个
+        // 装箱 GC struct（阶段 9 方案 A）。自动开启仍保持保守（struct 实现者不
+        // 触发 proto）；env 强制 proto 时经装箱使混合实现者程序合法。
+        let mut boxed_impls: Vec<String> = Vec::new();
+        if proto_iface && enabled {
+            for sd in &program.structs {
+                if impl_via_constraint(&sd.name, &sd.constraints) {
+                    boxed_impls.push(sd.name.clone());
+                }
+            }
+            for ed in &program.enums {
+                if impl_via_constraint(&ed.name, &ed.constraints) {
+                    boxed_impls.push(ed.name.clone());
+                }
+            }
+            boxed_impls.sort();
+            boxed_impls.dedup();
+        }
         {
             let iface_names: HashSet<&str> =
                 program.interfaces.iter().map(|i| i.name.as_str()).collect();
@@ -2109,6 +2133,7 @@ impl GcTypeMap {
             arraylist_elems,
             hashmap_pairs,
             hashset_elems,
+            boxed_impls,
         );
         // 阶段 7c 安全网：接口 GC 原型要求「整程序全部接口实现类均为 GC 候选」，
         // 否则 GC ref 与线性指针会在接口静态槽中混用 → 非法 wasm。若存在任何
@@ -2129,7 +2154,9 @@ impl GcTypeMap {
                 })
                 .map(|c| c.name.clone())
                 .collect();
-            if !bad.is_empty() || struct_enum_impl_iface {
+            // 阶段 16a：struct/枚举实现者不再触发整体回退——送达 proto 时其值经
+            // 装箱 GC struct（$IBox$<T>）进入接口槽，与 class 实现者的 ref 同域。
+            if !bad.is_empty() {
                 // 连同已进 GC 的实现类一起排除，保证全线性一致。
                 let mut all_impl: HashSet<String> = program
                     .classes
@@ -2254,6 +2281,7 @@ impl GcTypeMap {
             arraylist_elems,
             hashmap_pairs,
             hashset_elems,
+            Vec::new(),
         )
     }
 
@@ -2277,7 +2305,7 @@ impl GcTypeMap {
     pub fn build_from_classes(classes: &[ClassDef], enabled: bool) -> Self {
         Self::build_from_classes_with(
             classes, enabled, &HashSet::new(), true, true, &HashSet::new(), false,
-            Vec::new(), Vec::new(), Vec::new(),
+            Vec::new(), Vec::new(), Vec::new(), Vec::new(),
         )
     }
 
@@ -2293,6 +2321,7 @@ impl GcTypeMap {
         arraylist_elems: Vec<Type>,
         hashmap_pairs: Vec<(Type, Type)>,
         hashset_elems: Vec<Type>,
+        boxed_impls: Vec<String>,
     ) -> Self {
         let mut map = GcTypeMap {
             enabled,
@@ -2315,6 +2344,7 @@ impl GcTypeMap {
             iface_names: iface_names.clone(),
             proto_iface,
             iface_array_type_index: None,
+            struct_boxes: HashMap::new(),
             tuple_proto: false,
             str_i64_tuple_type_index: None,
             str_i64_tuple_array_type_index: None,
@@ -2661,6 +2691,39 @@ impl GcTypeMap {
                     size,
                 },
             );
+            next_index += 1;
+        }
+        // 阶段 16a：struct/枚举实现者装箱 GC struct（排在 class structs 之后、
+        // Any 盒之前）。布局与 class struct 同形：field0 为继承自 `$GObject` 的
+        // itable 槽，随后是 `$vtable`(线性偏移 0) 与 `$payload`(偏移 4，i32 线性
+        // struct/枚举值指针)。supertype 置 None → codegen 挂到 `$GObject`。
+        for name in &boxed_impls {
+            let key = Self::struct_box_key(name);
+            map.structs.insert(
+                key,
+                GcStructLayout {
+                    type_index: next_index,
+                    fields: vec![
+                        GcField {
+                            name: "$vtable".to_string(),
+                            offset: 0,
+                            ty: Type::Int32,
+                            storage_override: None,
+                        },
+                        GcField {
+                            name: "$payload".to_string(),
+                            offset: 4,
+                            ty: Type::Int32,
+                            storage_override: None,
+                        },
+                    ],
+                    super_type: None,
+                    has_vtable: true,
+                    has_subtype: false,
+                    size: 8,
+                },
+            );
+            map.struct_boxes.insert(name.clone(), next_index);
             next_index += 1;
         }
         // §10（A1）：`Any` 装箱盒的 GC struct 类型，排在全部 class struct 之后、
@@ -3347,6 +3410,16 @@ impl GcTypeMap {
     /// 阶段 7b：名字是否为「接口静态类型」（原型开启时用于 codegen 判断根挂接）。
     pub fn is_iface(&self, name: &str) -> bool {
         self.proto_iface && self.iface_names.contains(name)
+    }
+
+    /// 阶段 16a：struct/枚举实现者的装箱 GC struct 键名。
+    pub fn struct_box_key(name: &str) -> String {
+        format!("$IBox${}", name)
+    }
+
+    /// 阶段 16a：struct/枚举实现者的装箱类型索引（未装箱/未启用为 None）。
+    pub fn struct_box_index(&self, name: &str) -> Option<u32> {
+        self.struct_boxes.get(name).copied()
     }
 
     pub fn gc_wasm_ty(&self, ty: &Type) -> ValType {

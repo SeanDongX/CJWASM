@@ -106,6 +106,19 @@ pub enum CHIRExprKind {
     /// （wasm field 0，i32 基址）。仅 `--gc` + 接口原型派发路径使用；结果 i32。
     /// 基址为 0 表示对象未经 itable 登记 → 调用方回落 ref.test 链兜底。
     ItableBase(Box<CHIRExpr>),
+    /// 阶段 16a（struct/枚举实现者装箱）：把线性 struct/枚举值（i32 指针）装入
+    /// `$IBox$<T>` GC struct（supertype `$GObject`，布局 `[itable][$vtable][payload]`）。
+    /// 结果为非空 `(ref $IBox$<T>)`（`$GObject` 子类型，可直接入接口槽）。
+    StructBoxNew {
+        struct_name: String,
+        value: Box<CHIRExpr>,
+    },
+    /// 阶段 16a：从接口值（`$GObject` ref）读取装箱载荷（i32 线性值指针）。
+    /// 仅用于 `as <struct/enum 实现者>`：调用方先 ref.test 判型。
+    StructBoxGet {
+        box_ref: Box<CHIRExpr>,
+        struct_name: String,
+    },
 
     // §10：`Any` 装箱盒的 GC struct 操作（`--gc` 路径）。
     /// `struct.new_default $AnyBox` + `struct.set` 各字段，返回盒 ref。

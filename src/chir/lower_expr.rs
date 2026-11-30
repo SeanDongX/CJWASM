@@ -6264,6 +6264,21 @@ impl<'a> LoweringContext<'a> {
                     }
                     let mangled_method = resolved_method;
 
+                    // 阶段 16a：接口接收者的直接静态调用在 struct/枚举装箱实现者下
+                    // 不成立——实现方法 this 为线性值（i32），接口值却是装箱 GC ref。
+                    // 统一交给虚派发（itable thunk 负责解包）。
+                    let recv_ref_local = match object.as_ref() {
+                        crate::ast::Expr::Var(vn) => matches!(
+                            self.local_map.get(vn).and_then(|&i| self.get_local_ty(i)),
+                            Some(ValType::Ref(_))
+                        ),
+                        _ => false,
+                    };
+                    let iface_recv = self.gc_types.proto_iface
+                        && matches!(&obj_ty, crate::ast::Type::Struct(n, _)
+                            if self.gc_types.iface_names.contains(n)
+                                || (recv_ref_local && self.gc_types.struct_box_index(n).is_some()));
+                    let func_idx = if iface_recv { None } else { func_idx };
                     if let Some(func_idx) = func_idx {
                         // 查询方法签名以获取参数 WASM 类型（含 this）
                         let mut param_tys: Vec<ValType> = {
@@ -6292,7 +6307,17 @@ impl<'a> LoweringContext<'a> {
 
                         // receiver 作为第一个参数（this）
                         let receiver_chir = self.lower_expr(object)?;
-                        let receiver_target = param_tys.get(0).copied().unwrap_or(ValType::I32);
+                        // 合成函数（接口默认方法 `I.f` 等）不在 sema 的 type_ctx 中，
+                        // param_tys 为空。此时若接收者已是 GC typed ref，不得按默认
+                        // I32 插入转换——否则表达式仍发 LocalGet(ref) 而 wasm_ty 被
+                        // 标成 I32，后续虚派发按线性 tag 读头部 → 非法 wasm。
+                        let receiver_target = param_tys.get(0).copied().unwrap_or_else(|| {
+                            match receiver_chir.wasm_ty {
+                                ValType::Ref(_) => receiver_chir.wasm_ty,
+                                _ => ValType::I32,
+                            }
+                        });
+
                         let receiver_chir = if matches!(receiver_target, ValType::Ref(_)) {
                             receiver_chir
                         } else {
@@ -10550,6 +10575,39 @@ impl<'a> LoweringContext<'a> {
 
         if expr.wasm_ty == target_ty {
             return expr;
+        }
+
+        // 阶段 16a：struct/枚举值（线性 i32）→ 接口静态类型（`(ref null $GObject)`）
+        // 时，装入 `$IBox$<T>` 装箱 GC struct（阶段 9 方案 A）。
+        if self.gc_types.proto_iface && expr.wasm_ty == ValType::I32 {
+            if let ValType::Ref(rt) = target_ty {
+                let to_object = matches!(
+                    rt.heap_type,
+                    wasm_encoder::HeapType::Concrete(i)
+                        if Some(i) == self.gc_types.object_type_index
+                );
+                if to_object {
+                    if let crate::ast::Type::Struct(n, a) = &expr.ty {
+                        if a.is_empty() {
+                            if let Some(box_idx) = self.gc_types.struct_box_index(n) {
+                                let wasm = ValType::Ref(wasm_encoder::RefType {
+                                    nullable: false,
+                                    heap_type: wasm_encoder::HeapType::Concrete(box_idx),
+                                });
+                                let ast_ty = expr.ty.clone();
+                                return CHIRExpr::new(
+                                    CHIRExprKind::StructBoxNew {
+                                        struct_name: n.clone(),
+                                        value: Box::new(expr),
+                                    },
+                                    ast_ty,
+                                    wasm,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let from_ty = expr.wasm_ty;
@@ -26885,6 +26943,7 @@ impl<'a> LoweringContext<'a> {
         if cands.is_empty() && !self.class_dispatch.type_ids.contains_key(static_cls) {
             let mut enum_fis: Vec<u32> = Vec::new();
             let mut enum_key: Option<String> = None;
+            let mut enum_name: Option<String> = None;
             for (en, iface) in &self.class_dispatch.enum_impls {
                 if iface.as_str() == static_cls
                     || self.class_dispatch.is_subtype(iface.as_str(), static_cls)
@@ -26894,6 +26953,9 @@ impl<'a> LoweringContext<'a> {
                             enum_fis.push(fi);
                             if enum_key.is_none() {
                                 enum_key = Some(key);
+                            }
+                            if enum_name.is_none() {
+                                enum_name = Some(en.clone());
                             }
                         }
                     }
@@ -26915,8 +26977,33 @@ impl<'a> LoweringContext<'a> {
                     }
                     None => (ret_ty, ret_wasm),
                 };
+                // 阶段 16a：接口值已装箱时，调用枚举实现方法前先解包载荷
+                // （枚举方法 this 为线性 i32）。
+                let mut args = call_args;
+                if self.gc_types.proto_iface && matches!(args[0].wasm_ty, ValType::Ref(_)) {
+                    if let Some(en) = enum_name.as_deref() {
+                        let own_method = enum_key
+                            .as_deref()
+                            .map(|k| k.starts_with(&format!("{}.", en)))
+                            .unwrap_or(false);
+                        if own_method && self.gc_types.struct_box_index(en).is_some() {
+                            let inner = std::mem::replace(
+                                &mut args[0],
+                                CHIRExpr::new(CHIRExprKind::Nop, crate::ast::Type::Unit, ValType::I32),
+                            );
+                            args[0] = CHIRExpr::new(
+                                CHIRExprKind::StructBoxGet {
+                                    box_ref: Box::new(inner),
+                                    struct_name: en.to_string(),
+                                },
+                                crate::ast::Type::Struct(en.to_string(), vec![]),
+                                ValType::I32,
+                            );
+                        }
+                    }
+                }
                 return Some(CHIRExpr::new(
-                    CHIRExprKind::Call { func_idx: enum_fis[0], args: call_args },
+                    CHIRExprKind::Call { func_idx: enum_fis[0], args },
                     ety, ewasm,
                 ));
             }
@@ -26983,6 +27070,45 @@ impl<'a> LoweringContext<'a> {
                             cand_wasm,
                         );
                     }
+                } else {
+                    // 阶段 16a：唯一实现者是 struct/枚举（装箱进接口槽）→ 调用其
+                    // 线性实现方法前先解包载荷（this 为 i32）。
+                    let mut names: Vec<String> = self
+                        .class_dispatch
+                        .struct_impls
+                        .iter()
+                        .map(|(s, _)| s.clone())
+                        .collect();
+                    names.sort();
+                    for sname in names {
+                        let hit = self
+                            .resolve_class_method(&sname, method, arity)
+                            .map(|(fi, key)| {
+                                fi == distinct[0] && key.starts_with(&format!("{}.", sname))
+                            })
+                            .unwrap_or(false);
+                        if hit && self.gc_types.struct_box_index(&sname).is_some() {
+                            {
+                                let inner = std::mem::replace(
+                                    &mut args[0],
+                                    CHIRExpr::new(
+                                        CHIRExprKind::Nop,
+                                        crate::ast::Type::Unit,
+                                        ValType::I32,
+                                    ),
+                                );
+                                args[0] = CHIRExpr::new(
+                                    CHIRExprKind::StructBoxGet {
+                                        box_ref: Box::new(inner),
+                                        struct_name: sname.clone(),
+                                    },
+                                    crate::ast::Type::Struct(sname.clone(), vec![]),
+                                    ValType::I32,
+                                );
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             return Some(CHIRExpr::new(
@@ -27014,9 +27140,9 @@ impl<'a> LoweringContext<'a> {
                     gc_cands.push((self.class_depth(c), gc_idx, fi, c.clone()));
                 }
             }
-            if gc_cands.is_empty() {
-                return None;
-            }
+            // 阶段 16a：接口的候选可实现者可能全是 struct/枚举（经装箱 GC struct
+            // 进入同一 ref 域），此时 gc_cands 为空但 itable O(1) 派发仍可用。
+            // 兜底表达式取返回值零值（仅 base==0 的未登记对象路径会命中）。
             gc_cands.sort_by(|a, b| b.0.cmp(&a.0)); // 深→浅
             // 接收者静态类型对应的 heap 索引（根候选）。若分支的候选类与静态
             // 类型不同，须先 `ref.cast` 到子类 ref，否则把 `(ref 基类)` 传给
@@ -27038,9 +27164,20 @@ impl<'a> LoweringContext<'a> {
                 }
                 CHIRExpr::new(CHIRExprKind::Call { func_idx: fi, args }, ret_ty.clone(), ret_wasm)
             };
-            // acc = 最浅（根）候选，无条件兜底
-            let last = gc_cands.last().unwrap();
-            let mut acc: CHIRExpr = call_to(last.2, last.1, &last.3);
+            // acc = 最浅（根）候选，无条件兜底；无候选（struct/枚举实现者经装箱）
+            // 时取返回值零值。
+            let mut acc: CHIRExpr = if let Some(last) = gc_cands.last() {
+                call_to(last.2, last.1, &last.3)
+            } else if is_unit_ret {
+                CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts: vec![], result: None }),
+                    crate::ast::Type::Unit,
+                    ValType::I32,
+                )
+            } else {
+                self.gc_val_zero(&ret_ty)
+                    .unwrap_or_else(|| self.chir_zero(ret_wasm))
+            };
             // 从次浅到最深逐层外包 If(ref.test(c)){call c} else acc
             for (_d, gidx, fi, cname) in gc_cands.iter().rev().skip(1) {
                 let cond = CHIRExpr::new(
@@ -27901,6 +28038,15 @@ impl<'a> LoweringContext<'a> {
         // 天然表达继承链（Derived is Base ⇔ ref.test 成功），无需读线性头。
         // 复用上方已降低的 subj（compat 的 Any 盒分支已提前降低，避免二次副作用）。
         if matches!(subj.wasm_ty, ValType::Ref(_)) {
+            // 阶段 16a：接口值 → struct/枚举实现者，判型即判其装箱 GC struct。
+            if self.gc_types.proto_iface {
+                if let Some(idx) = self.gc_types.struct_box_index(&target_cls) {
+                    return Some(CHIRExpr::new(
+                        CHIRExprKind::RefTest { expr: Box::new(subj), heap_idx: idx },
+                        crate::ast::Type::Bool, ValType::I32,
+                    ));
+                }
+            }
             // 阶段 10a：接口目标 + 接口 GC 原型开启 → 主体 $GObject ref 对全部
             // 实现类 ref.test 任一命中（wasm 无交叉类型；实现类集合静态可定）。
             if self.gc_types.proto_iface && self.gc_types.iface_names.contains(&target_cls) {
@@ -27910,6 +28056,19 @@ impl<'a> LoweringContext<'a> {
                         if self.class_dispatch.is_subtype(c, &target_cls) {
                             let cty = crate::ast::Type::Struct(c.clone(), vec![]);
                             if let Some(idx) = self.gc_types.type_of(&cty) {
+                                heap_indices.push(idx);
+                            }
+                        }
+                    }
+                    // 阶段 16a：struct/枚举实现者经装箱 GC struct 进入同一接口
+                    // 值域，`is 接口` 须一并判其装箱类型。
+                    for (sname, impl_iface) in &self.class_dispatch.struct_impls {
+                        if impl_iface.as_str() == target_cls
+                            || self
+                                .class_dispatch
+                                .is_subtype(impl_iface.as_str(), &target_cls)
+                        {
+                            if let Some(idx) = self.gc_types.struct_box_index(sname) {
                                 heap_indices.push(idx);
                             }
                         }
@@ -28642,6 +28801,66 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Struct(n, _) => n.clone(),
             _ => return None,
         };
+        // 阶段 16a：接口值 → struct/枚举实现者。`ref.test` 装箱类型命中 →
+        // 线性 Option 盒承载解包后的线性值指针；否则 None。
+        if self.gc_types.proto_iface && matches!(inner_chir.wasm_ty, ValType::Ref(_)) {
+            if let Some(box_idx) = self.gc_types.struct_box_index(&target_cls) {
+                let alloc_idx = self.func_indices.get("__alloc").copied()?;
+                let subj_wasm = inner_chir.wasm_ty;
+                let subj_ty = inner_chir.ty.clone();
+                let tmp = self.alloc_local_typed("__as_box_recv".into(), subj_wasm);
+                let recv = || CHIRExpr::new(CHIRExprKind::Local(tmp), subj_ty.clone(), subj_wasm);
+                let opt_tmp = self.alloc_local_typed("__as_box_opt".into(), ValType::I32);
+                let opt = || CHIRExpr::new(CHIRExprKind::Local(opt_tmp), crate::ast::Type::Int32, ValType::I32);
+                let cond = || CHIRExpr::new(
+                    CHIRExprKind::RefTest { expr: Box::new(recv()), heap_idx: box_idx },
+                    crate::ast::Type::Bool, ValType::I32,
+                );
+                let unboxed = || CHIRExpr::new(
+                    CHIRExprKind::StructBoxGet {
+                        box_ref: Box::new(recv()),
+                        struct_name: target_cls.clone(),
+                    },
+                    crate::ast::Type::Struct(target_cls.clone(), vec![]),
+                    ValType::I32,
+                );
+                let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32);
+                let val = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond()),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(unboxed())) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(zero())) }),
+                    },
+                    crate::ast::Type::Int32, ValType::I32,
+                );
+                let alloc = CHIRExpr::new(
+                    CHIRExprKind::Call {
+                        func_idx: alloc_idx,
+                        args: vec![CHIRExpr::new(CHIRExprKind::Integer(8), crate::ast::Type::Int32, ValType::I32)],
+                    },
+                    crate::ast::Type::Int32, ValType::I32,
+                );
+                let store_tag = CHIRExpr::new(
+                    CHIRExprKind::Store { ptr: Box::new(opt()), value: Box::new(cond()), offset: 0, align: 2 },
+                    crate::ast::Type::Unit, ValType::I32,
+                );
+                let store_val = CHIRExpr::new(
+                    CHIRExprKind::Store { ptr: Box::new(opt()), value: Box::new(val), offset: 4, align: 2 },
+                    crate::ast::Type::Unit, ValType::I32,
+                );
+                let stmts = vec![
+                    crate::chir::CHIRStmt::Let { local_idx: tmp, value: inner_chir },
+                    crate::chir::CHIRStmt::Let { local_idx: opt_tmp, value: alloc },
+                    crate::chir::CHIRStmt::Expr(store_tag),
+                    crate::chir::CHIRStmt::Expr(store_val),
+                ];
+                let opt_ty = crate::ast::Type::Option(Box::new(target.clone()));
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(opt())) }),
+                    opt_ty, ValType::I32,
+                ));
+            }
+        }
         // G7：GC typed ref 主体 as 一个未登记（线性表示）的目标类/接口：表示域
         // 不相交，恒 None。Option<目标> 为线性盒 → 生成 [tag=0][val=0]。
         if matches!(inner_chir.wasm_ty, ValType::Ref(_)) && self.gc_types.type_of(target).is_none() {

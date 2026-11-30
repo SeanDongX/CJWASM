@@ -13,6 +13,20 @@ impl<'a> LoweringContext<'a> {
             Stmt::Let { pattern, ty, value } => {
                 // 已知声明类型时，数组字面量按声明元素类型归一化（步长与读侧一致）
                 let mut value_chir = self.lower_expr_expected(value, ty.as_ref())?;
+                // 阶段 16a：struct/枚举值绑定到接口静态类型时，装箱须持有值拷贝
+                // （Cangjie 值语义：接口变量承接 struct 值后与原变量互不影响）。
+                if self.gc_types.proto_iface {
+                    if let Some(crate::ast::Type::Struct(dn, da)) = ty {
+                        if da.is_empty() && self.gc_types.iface_names.contains(dn) {
+                            if let crate::ast::Type::Struct(vn, _) = &value_chir.ty {
+                                if self.is_value_struct(vn) {
+                                    let vty = value_chir.ty.clone();
+                                    value_chir = self.copy_struct_value_typed(value_chir, &vty)?;
+                                }
+                            }
+                        }
+                    }
+                }
                 let local_wasm_ty = if let Some(decl_ty) = ty {
                     // v65（D3）：声明为 Any 时把具体类型值装箱为 `[tag][payload]`。
                     if Self::is_any_type(decl_ty) && !Self::is_any_type(&value_chir.ty) {

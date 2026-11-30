@@ -2999,7 +2999,18 @@ fn lower_program_with(
         // 确定性：按 (结构体名, 接口名) 排序，避免 HashMap 迭代序影响派发选择。
         struct_impls.sort();
         struct_impls.dedup();
-        class_dispatch.struct_impls = struct_impls;
+        class_dispatch.struct_impls = struct_impls.clone();
+        // 阶段 16a（仅接口 GC 原型）：把实现接口并入 struct 的 supers，使
+        // `resolve_class_method(struct, method)` 在结构体未覆写时能解析到接口
+        // 默认方法体（`I.method`）。默认路径保持既有行为不变（字节级门禁）。
+        if gc_types.proto_iface {
+            for (sname, iface) in &struct_impls {
+                let ss = class_dispatch.supers.entry(sname.clone()).or_insert_with(Vec::new);
+                if !ss.iter().any(|x| x == iface) {
+                    ss.push(iface.clone());
+                }
+            }
+        }
         // w74d：为直接实现接口的结构体分配独立 type-id 命名空间（10001 起，
         // 与 1 起的 class type-id 不冲突）。编号顺序与 codegen 端一致，均取
         // struct_rtti_names 的确定性排序。

@@ -406,6 +406,10 @@ struct ItableThunk {
     params: Vec<ValType>,
     /// 阶段 14a：槽返回 wasm 类型；None = void。
     ret: Option<ValType>,
+    /// 阶段 16a：实现者是 struct/枚举装箱时，装箱 GC struct 的类型索引
+    /// （thunk 先 `ref.cast` 到该类型、`struct.get` 取 payload 再调用实现方法）。
+    /// None = 普通 class 实现者（按 `cast_heap` ref.cast）。
+    box_idx: Option<u32>,
 }
 
 /// CHIR 代码生成器
@@ -2112,9 +2116,21 @@ impl CHIRCodeGen {
             match th.impl_idx {
                 Some(fi) => {
                     f.instruction(&Instruction::LocalGet(0));
-                    f.instruction(&Instruction::RefCastNonNull(
-                        wasm_encoder::HeapType::Concrete(th.cast_heap),
-                    ));
+                    if let Some(idx) = th.box_idx {
+                        // 阶段 16a：装箱块 → ref.cast 到 `$IBox$<T>`，取 payload
+                        // （wasm field 2，线性值指针）作为实现方法的 this。
+                        f.instruction(&Instruction::RefCastNonNull(
+                            wasm_encoder::HeapType::Concrete(idx),
+                        ));
+                        f.instruction(&Instruction::StructGet {
+                            struct_type_index: idx,
+                            field_index: 2,
+                        });
+                    } else {
+                        f.instruction(&Instruction::RefCastNonNull(
+                            wasm_encoder::HeapType::Concrete(th.cast_heap),
+                        ));
+                    }
                     // 阶段 14a：按统一签名转发显式参数（local 1..=n）。
                     for i in 0..th.params.len() {
                         f.instruction(&Instruction::LocalGet(i as u32 + 1));
@@ -14179,8 +14195,14 @@ impl CHIRCodeGen {
                 let mut chosen: Option<ItableThunk> = None;
                 if !method.is_empty() {
                     if let Some(sig) = sig {
+                        // 阶段 16a：装箱块（`$IBox$<T>`）按底层 struct/枚举名解析
+                        // 实现方法（`T.method`，this 为线性值指针）。
+                        let (box_idx, resolve_cls) = match cname.strip_prefix("$IBox$") {
+                            Some(orig) => (Some(*_ti), orig.to_string()),
+                            None => (None, cname.clone()),
+                        };
                         if let Some((fi, heap, params, ret)) =
-                            self.itable_resolve_impl(program, cname, &method, arity, &sig)
+                            self.itable_resolve_impl(program, &resolve_cls, &method, arity, &sig)
                         {
                             chosen = Some(ItableThunk {
                                 slot,
@@ -14188,7 +14210,23 @@ impl CHIRCodeGen {
                                 cast_heap: heap,
                                 params,
                                 ret,
+                                box_idx,
                             });
+                        } else if box_idx.is_some() && !iface.is_empty() {
+                            // 阶段 16a：实现者未覆写该接口默认方法 → 转发到接口
+                            // 默认体 `I.method`（接收者为接口 ref，无需解包）。
+                            if let Some((fi, heap, params, ret)) =
+                                self.itable_resolve_impl(program, &iface, &method, arity, &sig)
+                            {
+                                chosen = Some(ItableThunk {
+                                    slot,
+                                    impl_idx: Some(fi),
+                                    cast_heap: heap,
+                                    params,
+                                    ret,
+                                    box_idx: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -14199,6 +14237,7 @@ impl CHIRCodeGen {
                     cast_heap: 0,
                     params: Vec::new(),
                     ret: None,
+                    box_idx: None,
                 }));
             }
         }
@@ -15054,6 +15093,37 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::StructGet {
                     struct_type_index: obj_idx,
                     field_index: 0,
+                });
+            }
+
+            CHIRExprKind::StructBoxNew { struct_name, value } => {
+                // 阶段 16a：`struct.new $IBox$<T>`（字段序：itable 基址、$vtable、
+                // payload=线性值指针）。Box 类型 supertype 为 `$GObject`，结果
+                // 非空 ref 可直接作为 `(ref null $GObject)` 使用。
+                let key = crate::chir::gc::GcTypeMap::struct_box_key(struct_name);
+                let box_idx = self
+                    .gc_types
+                    .struct_box_index(struct_name)
+                    .unwrap_or(u32::MAX);
+                let base = self.itable_base_by_class.get(&key).copied().unwrap_or(0);
+                func.instruction(&Instruction::I32Const(base as i32));
+                func.instruction(&Instruction::I32Const(0));
+                self.emit_expr(value, func);
+                func.instruction(&Instruction::StructNew(box_idx));
+            }
+            CHIRExprKind::StructBoxGet { box_ref, struct_name } => {
+                // 阶段 16a：`struct.get $IBox$<T> 2`（payload，i32 线性值指针）。
+                let box_idx = self
+                    .gc_types
+                    .struct_box_index(struct_name)
+                    .unwrap_or(u32::MAX);
+                self.emit_expr(box_ref, func);
+                func.instruction(&Instruction::RefCastNonNull(
+                    wasm_encoder::HeapType::Concrete(box_idx),
+                ));
+                func.instruction(&Instruction::StructGet {
+                    struct_type_index: box_idx,
+                    field_index: 2,
                 });
             }
 
