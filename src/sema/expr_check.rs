@@ -505,6 +505,10 @@ fn static_expr_ty(e: &Expr) -> Ty {
         Expr::String(_) | Expr::Interpolate(_) => Ty::String,
         // 14.1：quote(...) 的结果为 Tokens。
         Expr::Quote { .. } => Ty::Tokens,
+        // w111a：`Enum.Variant` / `Enum.Variant(x)` 的静态类型为所属枚举。
+        // 顶层无标注 `var C = A.B` 此前折叠为 Unknown 后退化为占位的 Int64，
+        // 使后续 `C = A.C(true)` 被误判为「Int64 赋枚举值」（02/…/a11 正例）。
+        Expr::VariantConst { enum_name, .. } => Ty::User(enum_name.clone()),
         // `Some(x)`：Option<x 的类型>（顶层 `let c1 = Some(c)` 的可选链来源）。
         Expr::Some(inner) => match &**inner {
             Expr::ConstructorCall { name, .. } => {
@@ -1365,6 +1369,10 @@ struct Checker<'a> {
     /// 用户类型名 → 直接父类型名（类继承 + 接口实现 + 接口继承）。
     /// 用于判断运算符返回类型是否为左操作数类型的子类型。
     user_parents: HashMap<String, Vec<String>>,
+    /// w111a（n02）：(实现类型名, 接口名) → 各父接口声明的 (实现类型形参名,
+    /// 父接口类型实参模板)。用于校验 `let g: Getter<Int64> = E<String>.G(...)`：
+    /// E<T> <: Getter<T> 时，以 T:=String 代换得 Getter<String> ≠ Getter<Int64>。
+    impl_bound_args: HashMap<(String, String), Vec<(Vec<String>, Vec<Type>)>>,
     /// 可由 `T()` 直接构造的用户类型（class/struct），用于推断构造调用结果类型。
     ctor_types: HashSet<String>,
     /// (接收者类型名, 运算符方法名) → 该运算符声明的返回类型。
@@ -1437,6 +1445,10 @@ struct Checker<'a> {
     lambda_ret_ctx: Option<Ty>,
     /// 全部 enum 变体名（`E1 = E1` 这类构造值不可赋值，4.23(15)）。
     enum_variants: HashSet<String>,
+    /// w111a（n03/n09）：(枚举名, 变体名) → 关联值的静态类型（泛型形参折叠为
+    /// Unknown）。用于 match 模式绑定变量的类型化（`case Box.B(v)` 中 `v` 的
+    /// 类型），使守卫 Bool 判定与解包值运算检查能看到真实类型。
+    enum_variant_payload_tys: HashMap<(String, String), Ty>,
     /// 以 `Type.method` 形式记录的所有成员函数名（class/struct/extend）。
     /// 用于识别 `obj.method = ...` 这类“把方法当变量赋值”的非法目标。
     qualified_methods: HashSet<String>,
@@ -1563,8 +1575,16 @@ struct CtorSig {
 struct EnumCtorSig {
     /// 所属枚举名。
     enum_name: String,
-    /// 关联值形参类型（无关联值为空）。
+    /// 关联值形参类型（无关联值为空；泛型形参以 `Unknown` 占位）。
     params: Vec<Ty>,
+    /// w111a（n01）：关联值声明的原始类型（泛型形参未被替换）。在
+    /// `Enum<Int64>.V(...)` 这类**显式类型实参**构造处，用所属枚举的类型形参
+    /// 替换后再据此校验实参类型。此前 `params` 中泛型形参折叠为 `Unknown`，
+    /// 使 `GBox<Int64>.V("str")` 被放行（cjc：expected 'Int64', found
+    /// 'Struct-String'）。
+    payload_ty: Option<Type>,
+    /// 所属枚举的类型形参名（无泛型时为空）。
+    enum_type_params: Vec<String>,
 }
 
 /// 一个成员方法的“位置实参接受能力”签名（10.1.2.1 方法调用元数判定，
@@ -2455,6 +2475,8 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                 .push(EnumCtorSig {
                     enum_name: e.name.clone(),
                     params,
+                    payload_ty: v.payload.clone(),
+                    enum_type_params: e.type_params.clone(),
                 });
         }
     }
@@ -2984,6 +3006,10 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
     // 判定“属性访问 / 非 const 成员方法调用”不是常量表达式。
     let (type_methods, type_props) = collect_type_methods_props(program, &type_names);
 
+    // w111a（n03/n09）：match 模式绑定变量的类型化所需的变体载荷类型表。
+    let enum_variant_payload_tys = collect_enum_variant_payload_tys(program, &type_names);
+    // w111a（n02）：泛型父接口实参的声明模板表。
+    let impl_bound_args = collect_impl_bound_args(program);
     let mut checker = Checker {
         globals,
         funcs,
@@ -3000,6 +3026,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         func_value_tys,
         enum_variant_sets,
         variant_enum,
+        enum_variant_payload_tys,
         class_fields,
         class_members,
         type_kinds,
@@ -3023,6 +3050,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         cur_cont_tys: HashMap::new(),
         named_call_sigs: collect_named_call_sigs(program),
         user_parents,
+        impl_bound_args,
         ctor_types,
         operator_returns,
         operator_params,
@@ -4812,6 +4840,76 @@ fn ty_of_known(ty: &Type, type_names: &HashSet<String>) -> Ty {
     t
 }
 
+/// w111a：类型的简短展示（诊断信息用）。
+fn fmt_type_local(ty: &Type) -> String {
+    match ty {
+        Type::Struct(name, args) if !args.is_empty() => format!(
+            "{}<{}>",
+            name,
+            args.iter().map(fmt_type_local).collect::<Vec<_>>().join(", ")
+        ),
+        Type::Struct(name, _) => name.clone(),
+        Type::TypeParam(n) => n.clone(),
+        Type::Array(inner) => format!("Array<{}>", fmt_type_local(inner)),
+        Type::Option(inner) => format!("Option<{}>", fmt_type_local(inner)),
+        Type::Tuple(ts) => format!(
+            "({})",
+            ts.iter().map(fmt_type_local).collect::<Vec<_>>().join(", ")
+        ),
+        other => format!("{:?}", other),
+    }
+}
+
+/// w111a：把类型中的类型形参替换为具体类型（用于显式类型实参下的关联值/父接口
+/// 实参比较）。
+///
+/// 与 `sema::mod` 的 `subst_type` 同语义；解析器在部分上下文把类型参数记为不带
+/// 实参的 `Struct`，此处一并按替换表处理。
+fn subst_type_params_local(ty: &Type, subst: &HashMap<String, Type>) -> Type {
+    match ty {
+        Type::TypeParam(n) => subst.get(n).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Struct(n, args) if args.is_empty() && subst.contains_key(n) => {
+            subst.get(n).cloned().unwrap()
+        }
+        Type::Struct(n, args) => Type::Struct(
+            n.clone(),
+            args.iter().map(|a| subst_type_params_local(a, subst)).collect(),
+        ),
+        Type::Array(inner) => Type::Array(Box::new(subst_type_params_local(inner, subst))),
+        Type::VArray(inner, n) => {
+            Type::VArray(Box::new(subst_type_params_local(inner, subst)), *n)
+        }
+        Type::Option(inner) => Type::Option(Box::new(subst_type_params_local(inner, subst))),
+        Type::Slice(inner) => Type::Slice(Box::new(subst_type_params_local(inner, subst))),
+        Type::Tuple(items) => Type::Tuple(
+            items
+                .iter()
+                .map(|t| subst_type_params_local(t, subst))
+                .collect(),
+        ),
+        Type::Result(a, b) => Type::Result(
+            Box::new(subst_type_params_local(a, subst)),
+            Box::new(subst_type_params_local(b, subst)),
+        ),
+        Type::Map(a, b) => Type::Map(
+            Box::new(subst_type_params_local(a, subst)),
+            Box::new(subst_type_params_local(b, subst)),
+        ),
+        Type::Function { params, ret } => Type::Function {
+            params: params
+                .iter()
+                .map(|t| subst_type_params_local(t, subst))
+                .collect(),
+            ret: Box::new(
+                ret.as_ref()
+                    .as_ref()
+                    .map(|t| subst_type_params_local(t, subst)),
+            ),
+        },
+        _ => ty.clone(),
+    }
+}
+
 /// 从运算符函数体做保守返回类型推断。
 ///
 /// 只识别能精确确定返回类型的形态：构造调用（`C()`）、基础类型转换
@@ -5256,8 +5354,74 @@ fn collect_static_method_returns(
 }
 
 /// 构建用户类型继承图：类型名 → 直接父类型名，同时返回可构造类型集合。
-fn collect_user_graph(program: &Program) -> (HashMap<String, Vec<String>>, HashSet<String>) {
-    let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+/// w111a（n03/n09）：(枚举名, 变体名) → 关联值静态类型。泛型形参折叠为
+/// `Unknown`（`Ty::User` 不携带类型实参，无法在此替换），仅供非泛型载荷使用。
+fn collect_enum_variant_payload_tys(
+    program: &Program,
+    type_names: &HashSet<String>,
+) -> HashMap<(String, String), Ty> {
+    let mut map: HashMap<(String, String), Ty> = HashMap::new();
+    for e in &program.enums {
+        for v in &e.variants {
+            if let Some(p) = &v.payload {
+                map.insert((e.name.clone(), v.name.clone()), ty_of_known(p, type_names));
+            }
+        }
+    }
+    map
+}
+
+/// w111a（n02）：收集「实现类型 → 父接口」的泛型实参声明模板。
+///
+/// 仅登记在声明处**写出了类型实参**的父接口（`<: Getter<T>` / `I<Int64>`）；
+/// 未写实参的父接口无从判断实例化匹配，保守跳过。类的父接口实参来自
+/// `supertype_args`，struct/enum 来自约束的 `bound_args`。
+fn collect_impl_bound_args(
+    program: &Program,
+) -> HashMap<(String, String), Vec<(Vec<String>, Vec<Type>)>> {
+    let mut map: HashMap<(String, String), Vec<(Vec<String>, Vec<Type>)>> = HashMap::new();
+    let mut add = |name: &str,
+                   tps: &[String],
+                   cons: &[TypeConstraint],
+                   map: &mut HashMap<(String, String), Vec<(Vec<String>, Vec<Type>)>>| {
+        for c in cons {
+            if c.param != name {
+                continue;
+            }
+            for (i, b) in c.bounds.iter().enumerate() {
+                let args = match c.bound_args.get(i) {
+                    Some(a) if !a.is_empty() => a.clone(),
+                    _ => continue,
+                };
+                map.entry((name.to_string(), b.clone()))
+                    .or_default()
+                    .push((tps.to_vec(), args));
+            }
+        }
+    };
+    for e in &program.enums {
+        add(&e.name, &e.type_params, &e.constraints, &mut map);
+    }
+    for s in &program.structs {
+        add(&s.name, &s.type_params, &s.constraints, &mut map);
+    }
+    for c in &program.classes {
+        if c.type_params.is_empty() {
+            continue;
+        }
+        for (b, args) in &c.supertype_args {
+            if args.is_empty() {
+                continue;
+            }
+            map.entry((c.name.clone(), b.clone()))
+                .or_default()
+                .push((c.type_params.clone(), args.clone()));
+        }
+    }
+    map
+}
+
+fn collect_user_graph(program: &Program) -> (HashMap<String, Vec<String>>, HashSet<String>) {    let mut parents: HashMap<String, Vec<String>> = HashMap::new();
     let mut ctor_types: HashSet<String> = HashSet::new();
     for cls in &program.classes {
         let mut ps: Vec<String> = Vec::new();
@@ -6785,6 +6949,13 @@ impl<'a> Checker<'a> {
             Type::Struct(name, args) if name == "Option" && args.len() == 1 => {
                 Ty::Option(Box::new(self.ty_of_ann(&args[0])))
             }
+            // w111a（n09）：本地泛型类型的标注（`Box<Int64>`、`Option<Box<Int64>>`
+            // 的内层）保留名义类型名。此前带实参的用户类型折叠为 Unknown，使
+            // `match (o) { case Some(v) => v + 1 }` 中解包值的类型无法判定。
+            // `Ty::User` 不携带类型实参，仅供名义类别/成员/运算符判定使用。
+            Type::Struct(name, args) if !args.is_empty() && self.type_names.contains(name) => {
+                Ty::User(name.clone())
+            }
             // 元组/数组内部同样需要识别用户类型名（2.1.7 / 2.2.1）。
             Type::Tuple(ts) if ts.is_empty() => Ty::Unit,
             Type::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.ty_of_ann(t)).collect()),
@@ -7110,6 +7281,8 @@ impl<'a> Checker<'a> {
                 }
                 if let Some(t) = ty.as_ref() {
                     self.check_bad_type_spelling(t);
+                    // w111a（n02）：泛型父接口实例化的赋值实参校验。
+                    self.check_generic_impl_assign_args(t, value);
                 }
                 // 解析器可能把下一行前导运算符并入本行初始化式，形成对自身名字的
                 // “伪引用”（`let x = 1.0` 换行 `-x`）。仅当初始化式不是裸同名变量
@@ -7219,6 +7392,8 @@ impl<'a> Checker<'a> {
                 }
                 if let Some(t) = ty.as_ref() {
                     self.check_bad_type_spelling(t);
+                    // w111a（n02）：泛型父接口实例化的赋值实参校验。
+                    self.check_generic_impl_assign_args(t, value);
                 }
                 let suppress_self = match pattern {
                     Pattern::Binding(n) if !matches!(value, Expr::Var(v) if v == n) => {
@@ -7310,6 +7485,8 @@ impl<'a> Checker<'a> {
                 let ann_ty = ty.as_ref().map(|t| self.ty_of_ann(t));
                 if let Some(t) = ty.as_ref() {
                     self.check_bad_type_spelling(t);
+                    // w111a（n02）：泛型父接口实例化的赋值实参校验。
+                    self.check_generic_impl_assign_args(t, value);
                 }
                 if let Some(ann) = ann_ty.as_ref() {
                     self.check_assignable(ann, &value_ty, "常量初始化");
@@ -7838,6 +8015,96 @@ impl<'a> Checker<'a> {
 
     fn bind_pattern(&mut self, pattern: &Pattern, ty: Ty, mutable: bool) {
         self.bind_pattern_const(pattern, ty, mutable, None, false, false)
+    }
+
+    /// w111a（n03/n09）：按选择子静态类型为 match 模式中的绑定变量登记类型。
+    ///
+    /// 此前一律以 `Unknown` 登记，导致 `case n where n`（n 绑定到 Int64）的守卫
+    /// 非 Bool、以及 `case Some(v) => v + 1`（v 为枚举值）的非法运算被放行。
+    /// 只在选择子类型可确定且载荷类型已知时收紧；其余形态退回 Unknown（保守）。
+    fn bind_pattern_typed(
+        &self,
+        pattern: &Pattern,
+        ty: &Ty,
+        scope: &mut HashMap<String, VarInfo>,
+        mutable: bool,
+    ) {
+        match pattern {
+            Pattern::Binding(name) => {
+                scope.insert(
+                    name.clone(),
+                    VarInfo {
+                        is_const: false,
+                        ty: ty.clone(),
+                        mutable,
+                        const_int: None,
+                        explicit_bool: false,
+                        uninit_let: false,
+                        const_decl: false,
+                    },
+                );
+            }
+            Pattern::Tuple(ps) => {
+                if let Ty::Tuple(elems) = ty {
+                    if elems.len() == ps.len() {
+                        for (p, e) in ps.iter().zip(elems.iter()) {
+                            self.bind_pattern_typed(p, e, scope, mutable);
+                        }
+                        return;
+                    }
+                }
+                for p in ps {
+                    bind_pattern_unknown_mut(p, scope, mutable);
+                }
+            }
+            Pattern::Variant {
+                variant_name,
+                payload,
+                ..
+            } => {
+                let inner: Option<Ty> = match ty {
+                    // `Option<T>` 的 Some 载荷为 T；None 无载荷。
+                    Ty::Option(inner) if variant_name == "Some" => Some((**inner).clone()),
+                    Ty::Option(_) if variant_name == "None" => None,
+                    Ty::User(en) => self
+                        .enum_variant_payload_tys
+                        .get(&(en.clone(), variant_name.clone()))
+                        .cloned(),
+                    _ => None,
+                };
+                match (payload, inner) {
+                    (Some(p), Some(pt)) => self.bind_pattern_typed(p, &pt, scope, mutable),
+                    (Some(p), None) => bind_pattern_unknown_mut(p, scope, mutable),
+                    _ => {}
+                }
+            }
+            Pattern::Struct { fields, .. } => {
+                for (_, p) in fields {
+                    bind_pattern_unknown_mut(p, scope, mutable);
+                }
+            }
+            Pattern::Or(ps) => {
+                // `|` 连接的子模式中的绑定本身已非法（4.4.1.3(7)/(8)），保守登记。
+                for p in ps {
+                    bind_pattern_unknown_mut(p, scope, mutable);
+                }
+            }
+            Pattern::TypeTest { binding, .. } => {
+                scope.insert(
+                    binding.clone(),
+                    VarInfo {
+                        is_const: false,
+                        ty: Ty::Unknown,
+                        mutable,
+                        const_int: None,
+                        explicit_bool: false,
+                        uninit_let: false,
+                        const_decl: false,
+                    },
+                );
+            }
+            _ => {}
+        }
     }
 
     /// 将刚绑定的简单变量标记为“显式 `: Bool` 标注”（仅用于区分解析器
@@ -10876,6 +11143,60 @@ impl<'a> Checker<'a> {
         ));
     }
 
+    /// w111a（n02）：显式实例化的构造值赋给泛型接口标注时，校验实现的父接口
+    /// 在类型实参代换后与标注一致（E<T> <: Getter<T>，故 E<String> 不是
+    /// Getter<Int64>）。仅处理值侧带**显式类型实参**的变体/构造调用。
+    fn check_generic_impl_assign_args(&mut self, ann: &Type, value: &Expr) {
+        let Type::Struct(pname, pargs) = ann else {
+            return;
+        };
+        if pargs.is_empty() {
+            return;
+        }
+        let (child, targs): (&str, &[Type]) = match value {
+            Expr::VariantConst {
+                enum_name,
+                type_args: Some(tas),
+                ..
+            } if !tas.is_empty() => (enum_name.as_str(), tas.as_slice()),
+            Expr::ConstructorCall {
+                name,
+                type_args: Some(tas),
+                ..
+            } if !tas.is_empty() => (name.as_str(), tas.as_slice()),
+            _ => return,
+        };
+        let entries = match self.impl_bound_args.get(&(child.to_string(), pname.clone())) {
+            Some(e) => e.clone(),
+            None => return,
+        };
+        for (tps, bargs) in &entries {
+            if tps.len() != targs.len() {
+                continue;
+            }
+            let subst: HashMap<String, Type> =
+                tps.iter().cloned().zip(targs.iter().cloned()).collect();
+            let expected: Vec<Type> = bargs
+                .iter()
+                .map(|b| subst_type_params_local(b, &subst))
+                .collect();
+            if expected.len() != pargs.len() {
+                continue;
+            }
+            if expected.iter().zip(pargs.iter()).all(|(e, a)| e == a) {
+                return;
+            }
+            self.err(format!(
+                "变量初始化类型不匹配: 声明类型 {}<{}> 与值类型 {}<{}>（泛型父接口的类型实参不匹配，2(1)）",
+                pname,
+                pargs.iter().map(fmt_type_local).collect::<Vec<_>>().join(", "),
+                child,
+                targs.iter().map(fmt_type_local).collect::<Vec<_>>().join(", "),
+            ));
+            return;
+        }
+    }
+
     fn check_assignable(&mut self, target: &Ty, value: &Ty, ctx: &str) {
         if !target.is_concrete() || !value.is_definite() {
             return;
@@ -10954,6 +11275,21 @@ impl<'a> Checker<'a> {
                 target.name()
             ));
             return;
+        }
+        // w111a（n05）：Option<T> 值不能赋给非 Option 的确定内建类型
+        // （cjc：`mismatched types: expected 'Int64', found 'Enum-Option<Int64>'`）。
+        // `compatible` 为比较上下文保留了 T 与 Option<T> 的隐式包装规则，这里在
+        // 赋值上下文单独收紧；用户类型（可能是 Option 实现的接口）保守放行。
+        if let Ty::Option(_) = value {
+            if target.is_concrete() && !matches!(target, Ty::Option(_) | Ty::User(_)) {
+                self.err(format!(
+                    "{}类型不匹配: 声明类型 {} 与值类型 {}（mismatched types）",
+                    ctx,
+                    target.name(),
+                    value.name()
+                ));
+                return;
+            }
         }
         if !compatible(target, value) {
             self.err(format!(
@@ -11434,7 +11770,7 @@ impl<'a> Checker<'a> {
         }
         if !matches!(
             self.type_kinds.get(name),
-            Some(TypeKind::Class) | Some(TypeKind::Struct)
+            Some(TypeKind::Class) | Some(TypeKind::Struct) | Some(TypeKind::Enum)
         ) {
             return;
         }
@@ -12385,6 +12721,13 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+                // w111a（n04/n05）：内建容器已知返回类型（HashSet.remove→Bool、
+                // HashMap.addIfAbsent→Option<V> 等），供赋值可赋值性检查使用。
+                if let Some(kind) = self.receiver_container_kind(object) {
+                    if let Some(ret) = container_method_return(kind, method) {
+                        return ret;
+                    }
+                }
                 Ty::Unknown
             }
 
@@ -13290,25 +13633,56 @@ impl<'a> Checker<'a> {
                 enum_name,
                 variant_name,
                 arg,
-                ..
+                type_args,
             } => {
                 let arg_ty = arg.as_ref().map(|a| self.check_expr(a));
                 // w93b(NS4)：显式限定枚举变体构造 `E.A(x)` 的关联值类型须与声明
                 // 匹配（cjc：`expected 'Int64', found 'Struct-String'`）。仅在
                 // 两边类型均可静态确定且不兼容时报错，泛型载荷（Unknown）放行。
+                // w111a（n01）：`GBox<Int64>.V("str")` 带显式类型实参时，先把所属
+                // 枚举的类型形参替换为实参再校验载荷类型（此前泛型载荷恒为
+                // Unknown 而漏判）。
                 if self.enum_names.contains(enum_name) {
                     if let (Some(aty), Some(cands)) =
                         (arg_ty.as_ref(), self.enum_ctor_candidates.get(variant_name.as_str()))
                     {
                         if let Some(sig) = cands.iter().find(|c| &c.enum_name == enum_name) {
-                            let mismatch = if sig.params.len() == 1 {
-                                sig.params[0].is_definite()
+                            let params: Vec<Ty> = match type_args.as_ref() {
+                                Some(tas)
+                                    if !tas.is_empty()
+                                        && !sig.enum_type_params.is_empty()
+                                        && tas.len() == sig.enum_type_params.len() =>
+                                {
+                                    let subst: HashMap<String, Type> = sig
+                                        .enum_type_params
+                                        .iter()
+                                        .cloned()
+                                        .zip(tas.iter().cloned())
+                                        .collect();
+                                    let declared: Vec<Type> = match sig.payload_ty.as_ref() {
+                                        None => Vec::new(),
+                                        Some(Type::Tuple(ts)) => ts.clone(),
+                                        Some(t) => vec![t.clone()],
+                                    };
+                                    declared
+                                        .iter()
+                                        .map(|t| {
+                                            ty_of_known(
+                                                &subst_type_params_local(t, &subst),
+                                                &self.type_names,
+                                            )
+                                        })
+                                        .collect()
+                                }
+                                _ => sig.params.clone(),
+                            };
+                            let mismatch = if params.len() == 1 {
+                                params[0].is_definite()
                                     && aty.is_definite()
-                                    && !compatible(&sig.params[0], aty)
-                            } else if sig.params.len() > 1 {
+                                    && !compatible(&params[0], aty)
+                            } else if params.len() > 1 {
                                 match aty {
-                                    Ty::Tuple(tys) if tys.len() == sig.params.len() => sig
-                                        .params
+                                    Ty::Tuple(tys) if tys.len() == params.len() => params
                                         .iter()
                                         .zip(tys.iter())
                                         .any(|(p, a)| {
@@ -13322,10 +13696,18 @@ impl<'a> Checker<'a> {
                                 false
                             };
                             if mismatch {
+                                let expected = if params.len() == 1 {
+                                    params[0].name().to_string()
+                                } else {
+                                    params
+                                        .iter()
+                                        .map(|p| p.name())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
                                 self.err(format!(
                                     "枚举构造器 '{}' 的关联值类型不匹配（mismatched types，expected '{}'）",
-                                    variant_name,
-                                    sig.params[0].name()
+                                    variant_name, expected
                                 ));
                             }
                         }
@@ -13343,7 +13725,13 @@ impl<'a> Checker<'a> {
                         variant_name
                     ));
                 }
-                Ty::Unknown
+                // w111a（n10）：本地枚举构造值保留名义类型名（此前恒为 Unknown，
+                // 使插值 ToString 检查等无法看到枚举类型）。
+                if self.enum_names.contains(enum_name) {
+                    Ty::User(enum_name.clone())
+                } else {
+                    Ty::Unknown
+                }
             }
 
             Expr::Match { expr, arms } => {
@@ -13416,6 +13804,8 @@ impl<'a> Checker<'a> {
                     let mut scope = HashMap::new();
                     // 4.4.1.3(4)：绑定模式引入的变量不可变。
                     bind_pattern_unknown_mut(&arm.pattern, &mut scope, false);
+                    // w111a（n03/n09）：按选择子类型登记绑定变量的类型。
+                    self.bind_pattern_typed(&arm.pattern, &sel_ty, &mut scope, false);
                     // 4.4.1.3(7)/(8)：绑定模式不得出现在 `|` 连接的子模式中。
                     if or_pattern_has_binding(&arm.pattern, &self.enum_variants) {
                         self.err(
@@ -14539,6 +14929,22 @@ impl<'a> Checker<'a> {
                 {
                     return Ty::String;
                 }
+                // w111a（n09）：用户类型（class/struct/enum）未定义对应运算符重载时
+                // 不能参与算术运算（cjc：`invalid binary operator '+' on type
+                // 'Enum-Box<Int64>' and 'Int64'`）。程序内定义了该运算符重载时已在
+                // check_binary 入口整体跳过；这里仅在原子操作数（字面量/裸变量）
+                // 上判定，复合表达式可能是重载结果，保守放行。
+                let bad_user = (matches!(lt, Ty::User(_)) && atom_operand(left))
+                    || (matches!(rt, Ty::User(_)) && atom_operand(right));
+                if bad_user {
+                    self.err(format!(
+                        "invalid binary operator '{}' on type '{}' and '{}'（未定义对应 operator func）",
+                        bin_symbol(op),
+                        lt.name(),
+                        rt.name()
+                    ));
+                    return Ty::Unknown;
+                }
                 // w97c(NS12)/w98c：类型参数上的算术运算需由上界提供。
                 self.check_generic_tp_arith(op, left, right, lt, rt);
                 self.require_same_numeric(op, lt, rt);
@@ -15418,6 +15824,23 @@ fn bind_pattern_unknown_mut(
 }
 
 /// w97c(NS11)：内建容器名识别（仅 HashSet/ArrayList/HashMap）。
+/// w111a（n04/n05）：cjc 1.0.5 std.collection 内建容器方法的返回类型（仅登记
+/// 已由 cjc 实测确认的成员；其余成员仍返回 `Unknown`，不参与赋值判定）。
+///
+/// * `HashSet.add/remove/contains` 返回 `Bool`；
+/// * `HashMap.addIfAbsent/remove/get` 返回 `Option<V>`（此处值类型保守折叠为
+///   `Unknown`，足以让「赋给非 Option 类型」被判为不匹配）；`contains` 返回 `Bool`。
+fn container_method_return(kind: &str, method: &str) -> Option<Ty> {
+    match (kind, method) {
+        ("HashSet", "add" | "remove" | "contains") => Some(Ty::Bool),
+        ("HashMap", "addIfAbsent" | "remove" | "get") => {
+            Some(Ty::Option(Box::new(Ty::Unknown)))
+        }
+        ("HashMap", "contains") => Some(Ty::Bool),
+        _ => None,
+    }
+}
+
 fn container_kind_of_name(name: &str) -> Option<&'static str> {
     match name {
         "HashSet" => Some("HashSet"),
