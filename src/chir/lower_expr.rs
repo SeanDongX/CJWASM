@@ -27527,6 +27527,16 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Qualified(parts) => parts.last()?.clone(),
             _ => return None,
         };
+        // 阶段 25a（w112a GC 侧）：泛型 class 目标的运行期判型。`x is C<Int64>`
+        // 的目标静态类型是模板名 + 实参（`Struct("C", [Int64])`），但运行期对象头
+        // 写入的是**单态化实例** `C$Int64` 的 type-id（`program.classes` 中的实例
+        // 下标）。此前直接以模板名 `C` 求 accepted_ids（模板不进入实例祖先链），
+        // 命中不了任何实例 id → 恒 false。此处与线性路径 `any_test_for_type` /
+        // 虚派发 `dispatch_class_name` 同源，把带实参的目标解析到已存在的特化名；
+        // 未实例化时返回模板名，accepted_ids 不含任何实例 id，保持 false（与 cjc
+        // 一致：未实例化类型不匹配）。必须在枚举/接口分支前归一，使 `E<Int64>`
+        // 等泛型枚举同样落到 mangled 实例名。
+        let cls = self.dispatch_class_name(ty, &cls);
         // w108b（GC 侧）：枚举目标类型。Any GC 盒的 I32 载荷承载枚举线性表示
         // （带载荷为 `[判别值@0]` 盒指针，无载荷为内联判别值）；`lower_any_box_is_gc`
         // / `lower_any_as_cast_gc` 及 match 类型模式共用此判别源。
@@ -30026,13 +30036,33 @@ impl<'a> LoweringContext<'a> {
         );
         let cond = match test {
             CHIRAnyTest::Gc { tag, .. } => eq(box_tag(), int(*tag as i64)),
-            CHIRAnyTest::GcClass { heap_idx } => CHIRExpr::new(
-                CHIRExprKind::RefTest {
-                    expr: Box::new(payload(AnyBoxFamily::Ref)),
-                    heap_idx: *heap_idx,
-                },
-                bool_ty.clone(), ValType::I32,
-            ),
+            CHIRAnyTest::GcClass { heap_idx } => {
+                // 阶段 25a：`ref.test (ref null $T)` 对 **null 返真**（null 本身
+                // 是任意可空 ref 类型的值）。Any 盒只有 Ref 载荷族才会写入
+                // `v_ref`，非 Ref 族（如装箱的 Int64）该槽恒为 null——直接
+                // ref.test 会把「盒里根本不是类对象」误判为命中
+                // （`x: Any = 42; x is D` → true）。先显式排除 null 再判型。
+                let p = payload(AnyBoxFamily::Ref);
+                let nonnull = eq(
+                    CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(p.clone())),
+                        crate::ast::Type::Int32, ValType::I32,
+                    ),
+                    int(0),
+                );
+                let test = CHIRExpr::new(
+                    CHIRExprKind::RefTest { expr: Box::new(p), heap_idx: *heap_idx },
+                    bool_ty.clone(), ValType::I32,
+                );
+                CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::LogicalAnd,
+                        left: Box::new(nonnull),
+                        right: Box::new(test),
+                    },
+                    bool_ty.clone(), ValType::I32,
+                )
+            }
             CHIRAnyTest::GcLinearClass { accepted_ids } => {
                 if accepted_ids.is_empty() {
                     zero()
@@ -30065,11 +30095,21 @@ impl<'a> LoweringContext<'a> {
                 if heap_indices.is_empty() {
                     zero()
                 } else {
+                    // 阶段 25a：同 GcClass——可空 ref.test 对 null 返真，须先排除
+                    // 非 Ref 载荷族（`v_ref` = null）的盒。
+                    let anyref = payload(AnyBoxFamily::Ref);
+                    let nonnull = eq(
+                        CHIRExpr::new(
+                            CHIRExprKind::RefIsNull(Box::new(anyref.clone())),
+                            crate::ast::Type::Int32, ValType::I32,
+                        ),
+                        int(0),
+                    );
                     let mut acc: Option<CHIRExpr> = None;
                     for idx in heap_indices {
                         let c = CHIRExpr::new(
                             CHIRExprKind::RefTest {
-                                expr: Box::new(payload(AnyBoxFamily::Ref)),
+                                expr: Box::new(anyref.clone()),
                                 heap_idx: *idx,
                             },
                             bool_ty.clone(), ValType::I32,
@@ -30079,7 +30119,14 @@ impl<'a> LoweringContext<'a> {
                             Some(prev) => or(prev, c),
                         });
                     }
-                    acc.unwrap()
+                    CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::LogicalAnd,
+                            left: Box::new(nonnull),
+                            right: Box::new(acc.unwrap()),
+                        },
+                        bool_ty.clone(), ValType::I32,
+                    )
                 }
             }
             // w108b（GC 侧）：Any GC 盒中的枚举值（盒 tag = ANY_TAG_OBJECT，I32
@@ -30307,8 +30354,23 @@ impl<'a> LoweringContext<'a> {
             CHIRAnyTest::GcClass { heap_idx } => {
                 let anyref = bget(
                     AnyBoxFamily::Ref, None, any_ty.clone(), AnyBoxFamily::Ref.wasm_ty());
-                let cond = CHIRExpr::new(
+                // 阶段 25a：可空 ref.test 对 null 返真；Any 盒的非 Ref 载荷族
+                // `v_ref` 恒为 null，若不先排除会误判命中并让下面的非空 ref.cast
+                // 对 null 触发 trap（`x: Any = 42; x as D` 应得 None）。
+                let non_null = eq(
+                    CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(anyref.clone())),
+                        Type::Int32, ValType::I32),
+                    int(0));
+                let test = CHIRExpr::new(
                     CHIRExprKind::RefTest { expr: Box::new(anyref), heap_idx },
+                    bool_ty.clone(), ValType::I32);
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::LogicalAnd,
+                        left: Box::new(non_null),
+                        right: Box::new(test),
+                    },
                     bool_ty, ValType::I32);
                 let nonnull = ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(heap_idx) });
                 let null_ty = ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(heap_idx) });
@@ -30368,7 +30430,20 @@ impl<'a> LoweringContext<'a> {
                             bool_ty.clone(), ValType::I32);
                         acc = Some(match acc { None => c, Some(prev) => or(prev, c) });
                     }
-                    acc.unwrap()
+                    // 阶段 25a：排除 null（非 Ref 载荷族的盒 `v_ref` = null；
+                    // 可空 ref.test 对 null 返真，会让下面的非空 ref.cast trap）。
+                    let non_null = eq(
+                        CHIRExpr::new(
+                            CHIRExprKind::RefIsNull(Box::new(anyref)),
+                            Type::Int32, ValType::I32),
+                        int(0));
+                    CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::LogicalAnd,
+                            left: Box::new(non_null),
+                            right: Box::new(acc.unwrap()),
+                        },
+                        bool_ty.clone(), ValType::I32)
                 };
                 let nonnull = ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(cast_idx) });
                 let null_ty = ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(cast_idx) });
