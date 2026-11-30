@@ -2142,16 +2142,23 @@ impl GcTypeMap {
         if map.proto_iface {
             let iface: HashSet<String> =
                 program.interfaces.iter().map(|i| i.name.clone()).collect();
+            // 阶段 24a：接口实现者有两条语法路径——`class C <: I`（首超类型记入
+            // `extends`）与 `class C <: Base & I`（接口记入 `implements`）。后者因
+            // `cd.implements` 非空在 GC 候选中被整体排除（保持线性），若此处漏检，
+            // 强制 proto 下会把线性实现类的指针存入 `(ref null $GObject)` 接口槽 →
+            // 非法 wasm（`expected ref, found i32`，b92_a2_grandparent_iface）。
+            // 安全网口径统一为「extends 或 implements 指向接口」。
+            let implements_iface = |c: &crate::ast::ClassDef| {
+                c.extends
+                    .as_deref()
+                    .map(|p| iface.contains(p))
+                    .unwrap_or(false)
+                    || c.implements.iter().any(|p| iface.contains(p.as_str()))
+            };
             let bad: HashSet<String> = program
                 .classes
                 .iter()
-                .filter(|c| {
-                    c.extends
-                        .as_deref()
-                        .map(|p| iface.contains(p))
-                        .unwrap_or(false)
-                        && !map.structs.contains_key(&c.name)
-                })
+                .filter(|c| implements_iface(c) && !map.structs.contains_key(&c.name))
                 .map(|c| c.name.clone())
                 .collect();
             // 阶段 16a：struct/枚举实现者不再触发整体回退——送达 proto 时其值经
@@ -2161,12 +2168,7 @@ impl GcTypeMap {
                 let mut all_impl: HashSet<String> = program
                     .classes
                     .iter()
-                    .filter(|c| {
-                        c.extends
-                            .as_deref()
-                            .map(|p| iface.contains(p))
-                            .unwrap_or(false)
-                    })
+                    .filter(|c| implements_iface(c))
                     .map(|c| c.name.clone())
                     .collect();
                 all_impl.extend(bad);
@@ -3621,6 +3623,69 @@ impl GcTypeMap {
         self.any_box_type_index
     }
 
+    /// 阶段 24a：落地后的安全网回退可能把某个「接口实现类」移出 GC（G6 exclude），
+    /// 但接口原型仍开着 → 该类指针会流入 `(ref null $GObject)` 接口槽（非法 wasm）。
+    /// 典型触发链：`Array<Any>` 线性盒回退 → 存入其中的 GC 类泄漏进线性槽被
+    /// 排除 → 若该类同时实现接口则 ref/线性混用（b110a_big / combo 探针）。
+    /// 若 `excluded` 命中任一接口实现类，则关闭接口原型并把全部实现类一并移出，
+    /// 退回全线性接口表示；返回 true 表示调用方应重降。
+    pub fn retreat_proto_if_impl_excluded(
+        &mut self,
+        program: &Program,
+        excluded: &HashSet<String>,
+    ) -> bool {
+        if !self.proto_iface {
+            return false;
+        }
+        let iface: HashSet<&str> =
+            program.interfaces.iter().map(|i| i.name.as_str()).collect();
+        let is_impl = |c: &ClassDef| {
+            c.extends
+                .as_deref()
+                .map(|p| iface.contains(p))
+                .unwrap_or(false)
+                || c.implements.iter().any(|p| iface.contains(p.as_str()))
+        };
+        // 沿继承链上溯：被排除的类自身或任一祖先实现接口即视为「接口实现类」
+        //（子类继承接口实现，`extends` 记的是父类而非接口）。
+        let by_name: HashMap<&str, &ClassDef> =
+            program.classes.iter().map(|c| (c.name.as_str(), c)).collect();
+        let mut hits = false;
+        for name in excluded {
+            let mut cur = name.as_str();
+            let mut guard = 0;
+            while let Some(c) = by_name.get(cur) {
+                if is_impl(c) {
+                    hits = true;
+                    break;
+                }
+                match c.extends.as_deref() {
+                    Some(p) if by_name.contains_key(p) && guard < 64 => {
+                        cur = p;
+                        guard += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if hits {
+                break;
+            }
+        }
+        if !hits {
+            return false;
+        }
+        let all_impl: HashSet<String> = program
+            .classes
+            .iter()
+            .filter(|c| is_impl(c))
+            .map(|c| c.name.clone())
+            .collect();
+        self.proto_iface = false;
+        self.iface_names.clear();
+        self.exclude(&all_impl);
+        true
+    }
+
     /// §10（A4）：安全网——整程序把 `Any` 回退为线性 `[tag][payload]` 盒。
     /// 盒类型在 class struct 之后、array 之前，移除后需把 array/String 索引整体减一，
     /// 保证 lowering 与 codegen 两端仍按同序分配。
@@ -4075,5 +4140,55 @@ main(): Int64 { return 0 }
         assert!(map.hashmaps.is_empty());
         assert!(map.hashsets.is_empty());
         assert!(map.gc_hash_rt_names().is_empty());
+    }
+
+    // ─── 阶段 24a：接口实现类被安全网移出 GC 后 proto 必须回退 ───
+
+    #[test]
+    fn retreat_proto_when_impl_class_excluded() {
+        let src = r#"
+interface I { func f(): Int64 }
+class D <: I { init() {} public func f(): Int64 { return 1 } }
+class Plain { init() {} }
+main(): Int64 { return 0 }
+"#;
+        let program = crate::pipeline::parse_source(src).expect("parse ok");
+        let iface: HashSet<String> =
+            program.interfaces.iter().map(|i| i.name.clone()).collect();
+        assert!(iface.contains("I"));
+        let build = |proto: bool| {
+            GcTypeMap::build_from_classes_with(
+                &program.classes,
+                true,
+                &HashSet::new(),
+                true,
+                true,
+                &iface,
+                proto,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        // proto 开启时 extends 指向接口的实现类 D 进入 GC 候选。
+        let map0 = build(true);
+        assert!(map0.structs.contains_key("D"), "D should be a GC candidate");
+
+        // 动态回退：D 被安全网移出 GC → proto 关闭且 D 不再登记。
+        let mut map = build(true);
+        let mut excluded = HashSet::new();
+        excluded.insert("D".to_string());
+        assert!(map.retreat_proto_if_impl_excluded(&program, &excluded));
+        assert!(!map.proto_iface);
+        assert!(map.iface_names.is_empty());
+        assert!(!map.structs.contains_key("D"));
+
+        // 非实现类被移出不会触发 proto 回退。
+        let mut map2 = build(true);
+        let mut plain = HashSet::new();
+        plain.insert("Plain".to_string());
+        assert!(!map2.retreat_proto_if_impl_excluded(&program, &plain));
+        assert!(map2.proto_iface);
     }
 }

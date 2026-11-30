@@ -887,6 +887,10 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         if std::env::var("CJWASM_GC_DEBUG").is_ok() {
             eprintln!("[gc] safety scan bad={:?}", bad);
         }
+        // 调试：安全网命中时转储本轮 CHIR（定位泄漏源，输出量大，按需开启）。
+        if !bad.is_empty() && std::env::var("CJWASM_GC_DUMP_CHIR_BAD").is_ok() {
+            eprintln!("{:#?}", chir);
+        }
         if bad.is_empty() {
             if std::env::var("CJWASM_DUMP_CHIR").is_ok() {
                 eprintln!("{:#?}", chir);
@@ -937,7 +941,13 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 continue;
             }
         }
+        let excluded = bad.clone();
         gc_types.exclude(&bad);
+        // 阶段 24a：若刚移出 GC 的类实现接口而接口原型仍开着，ref/线性混用 →
+        // 关闭原型并整体重降（b110a_big 的 Array<Any> 回退级联）。
+        if gc_types.retreat_proto_if_impl_excluded(program, &excluded) {
+            continue;
+        }
     }
     lower_program_with(program, &type_ctx, &gc_types)
 }

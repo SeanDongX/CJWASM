@@ -1007,13 +1007,24 @@ impl<'a> LoweringContext<'a> {
                         None => self.lower_expr(iterable)?,
                     };
                     // 阶段 6（6b-1）：`Array<String>`（`$GArr$Str`）以
-                    // array.len / array.get 迭代（线性头布局不适用）。class/Any
-                    // 的 GC array 保持既有线性迭代路径（阶段 6 范围外）。
+                    // array.len / array.get 迭代（线性头布局不适用）。
                     if (matches!(&arr_chir.ty, crate::ast::Type::Array(e) if matches!(**e, crate::ast::Type::String))
                         || matches!(&arr_chir.ty, crate::ast::Type::Struct(n, a)
                             if n == "Array" && a.len() == 1 && matches!(a[0], crate::ast::Type::String)))
                         && self.gc_types.array_index_of(&arr_chir.ty).is_some()
                     {
+                        let stmt = self.lower_for_gc_array(var, arr_chir, body)?;
+                        return Ok(stmt);
+                    }
+                    // 阶段 24a：`Array<Any>`（`$GArr$AnyBox`）元素为 Any 盒 ref，
+                    // 也必须走 array.len/array.get 迭代。此前 class/Any 的 GC array
+                    // 落到线性头迭代，把 `$GArr$AnyBox` ref 强制转 i32 读长度头 →
+                    // 安全网 any_ref_leak（整程序 Any 盒回退；若类实例经 Any 承载，
+                    // 该类还会被移出 GC，而接口原型仍开着 → 非法 wasm，b110a_big）。
+                    // class 元素数组仍保持既有线性迭代（其方法派发路径尚未 GC 化）。
+                    let any_elem = matches!(&arr_chir.ty, crate::ast::Type::Array(e)
+                        if matches!(&**e, crate::ast::Type::Struct(n, a) if n == "Any" && a.is_empty()));
+                    if any_elem && self.gc_types.array_index_of(&arr_chir.ty).is_some() {
                         let stmt = self.lower_for_gc_array(var, arr_chir, body)?;
                         return Ok(stmt);
                     }
