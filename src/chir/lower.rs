@@ -931,6 +931,30 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 }
             }
         }
+        // w109a：泛型枚举实现泛型接口（`enum E<T> <: Getter<T>`）同样需要按实现
+        // 实参合成默认方法 `E$Int64.twice`。枚举未登记到 supers 的接口默认方法解析
+        // （resolve_class_method 从枚举自身出发只查 `E.twice`，缺失 → 接口静态类型
+        // 上的默认方法调用降为零值）。枚举的接口实现记录在 constraints（param =
+        // 枚举名，bounds = 接口名），与 struct 同形；单态化实例 `E$Int64` 的
+        // constraints 已重建（param = mangled 名、bound_args 为具体实参）。
+        for en in &program.enums {
+            for cst in &en.constraints {
+                if cst.param != en.name {
+                    continue;
+                }
+                for (bi, b) in cst.bounds.iter().enumerate() {
+                    let args = cst.bound_args.get(bi).cloned().unwrap_or_default();
+                    if args.iter().any(iface_arg_contains_type_param) {
+                        continue;
+                    }
+                    if program.interfaces.iter().any(|i| {
+                        &i.name == b && !i.type_params.is_empty() && i.type_params.len() == args.len()
+                    }) {
+                        insts.push((b.clone(), args, en.name.clone()));
+                    }
+                }
+            }
+        }
         insts.sort_by(|a, b| {
             (a.2.as_str(), a.0.as_str())
                 .cmp(&(b.2.as_str(), b.0.as_str()))
@@ -2682,6 +2706,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // 调用（`greet()` 内 `name()`）判定 `cls_is_interface` 并生成派发。
     {
         let mut enum_ifaces: HashMap<String, Vec<String>> = HashMap::new();
+        // w109a：枚举名 → 直接实现接口的（接口名, 泛型实参），供接口静态类型带
+        // 泛型实参时过滤枚举实现者候选（避免同一泛型枚举不同实例化混入）。
+        let mut enum_iface_args: HashMap<String, Vec<(String, Vec<Type>)>> = HashMap::new();
         for en in &program.enums {
             for c in &en.constraints {
                 if c.param == en.name {
@@ -2690,6 +2717,10 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                         if !v.iter().any(|x| x == b) {
                             v.push(b.clone());
                         }
+                    }
+                    let va = enum_iface_args.entry(en.name.clone()).or_default();
+                    for (bi, b) in c.bounds.iter().enumerate() {
+                        va.push((b.clone(), c.bound_args.get(bi).cloned().unwrap_or_default()));
                     }
                 }
             }
@@ -2730,6 +2761,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             }
         }
         class_dispatch.enum_impls = enum_impls;
+        class_dispatch.enum_supertype_args = enum_iface_args;
     }
 
     // 预计算每个函数中的 lambda 数量，以便正确分配全局 lambda 索引

@@ -85,6 +85,11 @@ pub struct Parser {
     /// 变体名，如 `Type<Bool,Bool>.idPackage`）不能被折叠为静态方法 receiver，
     /// 否则枚举变体构造落入静态方法解析（sema 报“构造函数不能作为成员调用”）。
     enum_names: std::collections::HashSet<String>,
+    /// w109a：本文件声明的枚举 → 变体名集合。用于区分泛型枚举的
+    /// `Enum<Args>.Variant`（变体构造）与 `Enum<Args>.StaticFunc`（静态方法引用）：
+    /// 仅当成员名确为该枚举的变体时才构造 `VariantConst`（保留类型实参以驱动
+    /// 单态化），否则维持静态方法引用路径（避免把 `ENUM<Int8>.SCheck(...)` 误判）。
+    enum_variants: std::collections::HashMap<String, std::collections::HashSet<String>>,
     /// 声明位置注解/宏收集元数据（供语义校验阶段使用；解析阶段只登记不报错）。
     attr_meta: AttrMeta,
     /// w102b：本文件**已解析完成**的 struct/enum/class 类型名。用于 `@Derive[ToString]`
@@ -129,6 +134,7 @@ impl Parser {
             pattern_int_suffixes: Vec::new(),
             suppress_shift_as: false,
             enum_names: std::collections::HashSet::new(),
+            enum_variants: std::collections::HashMap::new(),
             attr_meta: AttrMeta::default(),
             local_derive_types: std::collections::HashSet::new(),
             tostring_impl_types: std::collections::HashSet::new(),

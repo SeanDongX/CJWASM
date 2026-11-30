@@ -206,6 +206,11 @@ pub struct ClassDispatchInfo {
     /// 无法按 type-id 派发；仅当静态类型为接口且无类/结构体实现候选时，按
     /// 「唯一实现者静态回退」解析到枚举实现。
     pub enum_impls: Vec<(String, String)>,
+    /// w109a：枚举名（含单态化名 `E$Int64`）→ 直接实现的（接口名, 泛型实参）。
+    /// 用于静态类型带泛型实参（`Getter<Int64>`）时过滤枚举实现者候选，避免同一
+    /// 泛型枚举的不同实例化（`E$Int64` / `E$String`）混入，按错误实参的默认方法
+    /// 派发（返回类型宽度不符 → 非法 wasm / 读错值）。
+    pub enum_supertype_args: HashMap<String, Vec<(String, Vec<crate::ast::Type>)>>,
     /// w72c：泛型模板类名（`class GenBox<T>` 等，type_params 非空）。这些模板本身
     /// 不可实例化，运行期对象头只会出现其单态化名（`GenBox$Int64`）的类型 id；
     /// 虚派发候选枚举必须跳过模板，否则会选中模板的「未解析类型参数」方法，
@@ -392,6 +397,12 @@ pub struct LoweringContext<'a> {
     /// 默认值表达式求值时非空，供 `infer_expr` 叠加到临时克隆的推断上下文，
     /// 使默认值表达式中引用的前序形参按真实形参类型推断。
     pub default_param_ty_overlay: HashMap<String, crate::ast::Type>,
+
+    /// w109b：match 臂绑定名的词法作用域类型覆盖。`type_ctx.locals` 是函数级按名
+    /// 合并的（预收集全部臂绑定，后写覆盖），同名绑定跨 match 复用时会被后续臂
+    /// 的类型污染。降级单个臂期间，本表记录该臂绑定名的真实类型（取自
+    /// `local_ast_types`），供 `infer_expr` 叠加到临时克隆的推断上下文，臂结束恢复。
+    pub match_binding_ty_overlay: HashMap<String, crate::ast::Type>,
 }
 
 /// w59b：一层 try-finally 的延迟返回上下文。
@@ -542,6 +553,7 @@ impl<'a> LoweringContext<'a> {
             pending_body_lines: None,
             current_stmt_line: 0,
             default_param_ty_overlay: HashMap::new(),
+            match_binding_ty_overlay: HashMap::new(),
         }
     }
 
@@ -3294,11 +3306,17 @@ impl<'a> LoweringContext<'a> {
         // w90b（D4）：默认值表达式求值期间，把前序形参类型叠加到临时克隆的推断
         // 上下文（调用方 type_ctx 不含被调形参名），使 `b = a + 1` 中 `a` 按真实
         // 形参类型推断而非保守 Int32（否则 Int64 运算被截断为 i32）。
-        let mut ty = if self.default_param_ty_overlay.is_empty() {
+        let mut ty = if self.default_param_ty_overlay.is_empty()
+            && self.match_binding_ty_overlay.is_empty()
+        {
             self.type_ctx.infer_expr(expr)?
         } else {
             let mut overlay_ctx = self.type_ctx.clone();
             for (n, t) in &self.default_param_ty_overlay {
+                overlay_ctx.locals.insert(n.clone(), t.clone());
+            }
+            // w109b：match 臂绑定名的词法作用域覆盖，避免同名绑定跨臂互串。
+            for (n, t) in &self.match_binding_ty_overlay {
                 overlay_ctx.locals.insert(n.clone(), t.clone());
             }
             overlay_ctx.infer_expr(expr)?
@@ -4241,6 +4259,23 @@ impl<'a> LoweringContext<'a> {
                     ) {
                         return Ok(e);
                     }
+                }
+                // w109c：一元 `-`/`~` 的结果类型恒等于**操作数**类型（非运算符重载时）。
+                // 顶部 `ty` 由 infer_expr 给出，而 `Expr::Cast` 的推断保守返回 Int32
+                // （见 type_inference：非 Any 源一律 Int32），使 `-(x as Int64)` 的外层
+                // 被记为 I32，却对 i64 操作数套 i32.neg → wasm 校验 "expected i32, found
+                // i64"。此处按操作数实际槽类型定型（`!` 恒为 Bool，走下方默认路径）。
+                // 该形态由 parser 换行修复后（`let expr = 1.0` 换行 `-expr as Int64`
+                // 成为独立语句）在官方正例 04_17_a02_01 中暴露。
+                if matches!(op, crate::ast::UnaryOp::Neg | crate::ast::UnaryOp::BitNot) {
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::Unary {
+                            op: op.clone(),
+                            expr: Box::new(inner_chir.clone()),
+                        },
+                        inner_chir.ty.clone(),
+                        inner_chir.wasm_ty,
+                    ));
                 }
                 CHIRExprKind::Unary {
                     op: op.clone(),
@@ -12016,9 +12051,18 @@ impl<'a> LoweringContext<'a> {
                             return Ok(Some(e));
                         }
                         // w95a（NF20）：String 元素按内容删除。
+                        // w109c：cjc 1.0.5 的 `HashSet.remove(e): Bool`（是否移除成功）——
+                        // 先判 contained（存局部），再执行删除，返回 contained。
                         let is_str = Self::is_string_elem_ty(&elem);
-                        let name = if is_str { "__hashset_remove_str" } else { "__hashset_remove" };
-                        if let Some(&func_idx) = self.func_indices.get(name) {
+                        let (con_name, rem_name, val_wasm) = if is_str {
+                            ("__hashset_contains_str", "__hashset_remove_str", ValType::I32)
+                        } else {
+                            ("__hashset_contains", "__hashset_remove", ValType::I64)
+                        };
+                        if let (Some(&con_idx), Some(&rem_idx)) = (
+                            self.func_indices.get(con_name),
+                            self.func_indices.get(rem_name),
+                        ) {
                             let obj = self.lower_expr(object)?;
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             let val = if is_str {
@@ -12027,9 +12071,30 @@ impl<'a> LoweringContext<'a> {
                             } else {
                                 to_i64(self, &args[0], true)?
                             };
+                            let obj_l = self.alloc_local_typed("__hsr_obj".into(), ValType::I32);
+                            let val_l = self.alloc_local_typed("__hsr_val".into(), val_wasm);
+                            let c_l = self.alloc_local_typed("__hsr_c".into(), ValType::I32);
+                            let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+                            let val_get = || CHIRExpr::new(CHIRExprKind::Local(val_l), Type::Int64, val_wasm);
+                            // 先判 contained（__hashset_contains 返回 0/1），再删除。
+                            let contained = CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx: con_idx, args: vec![obj_get(), val_get()] },
+                                Type::Bool, ValType::I32);
+                            let rem_call = CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx: rem_idx, args: vec![obj_get(), val_get()] },
+                                Type::Unit, ValType::I32);
+                            let res = CHIRExpr::new(CHIRExprKind::Local(c_l), Type::Bool, ValType::I32);
                             return Ok(Some(CHIRExpr::new(
-                                CHIRExprKind::Call { func_idx, args: vec![obj, val] },
-                                Type::Unit, ValType::I32,
+                                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                    stmts: vec![
+                                        crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                                        crate::chir::CHIRStmt::Let { local_idx: val_l, value: val },
+                                        crate::chir::CHIRStmt::Let { local_idx: c_l, value: contained },
+                                        crate::chir::CHIRStmt::Expr(rem_call),
+                                    ],
+                                    result: Some(Box::new(res)),
+                                }),
+                                Type::Bool, ValType::I32,
                             )));
                         }
                     }
@@ -13151,8 +13216,9 @@ impl<'a> LoweringContext<'a> {
                             )));
                         }
                     }
-                    // w84b(D6)：addIfAbsent(k, v) —— 键不存在才插入；返回该键当前值
-                    // （已存在 → 旧值；新插入 → v）。此前落到 Nop，新键被丢弃。
+                    // w109c：cjc 1.0.5 的 `HashMap.addIfAbsent(k, v): Option<V>`——
+                    // 键已存在 → Some(旧值)（不插入）；键不存在 → 先 put(v) 再返回 None。
+                    // （w84b 曾返回裸 V「旧值/新值」，与 cjc 宽度不符。）
                     "addIfAbsent" if args.len() == 2 && !key_is_struct => {
                         let put_rt = if key_is_str { "__hashmap_put_str" } else { "__hashmap_put" };
                         let con_rt = if key_is_str { "__hashmap_contains_str" } else { "__hashmap_contains" };
@@ -13171,10 +13237,11 @@ impl<'a> LoweringContext<'a> {
                             let obj = self.lower_expr(object)?;
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             let key = self.lower_expr(&args[0])?;
+                            // 查找侧键编码（非 NaN 键与插入侧位型一致；NaN 标签空间分离）。
                             let key = if key_is_str {
                                 self.insert_cast_if_needed(key, key_wasm)
                             } else {
-                                self.encode_container_key(key, &**k, false)
+                                self.encode_container_key(key, &**k, true)
                             };
                             let val = self.lower_expr(&args[1])?;
                             // w106c：值语义 struct 值按值拷贝后再入表。
@@ -13190,14 +13257,13 @@ impl<'a> LoweringContext<'a> {
                                 CHIRExprKind::Call { func_idx: con_idx, args: vec![obj_get(), key_get()] },
                                 Type::Bool, ValType::I32,
                             );
-                            let absent = CHIRExpr::new(
-                                CHIRExprKind::Binary {
-                                    op: crate::ast::BinOp::Eq,
-                                    left: Box::new(contains),
-                                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
-                                },
-                                Type::Bool, ValType::I32,
+                            let raw = CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx: get_idx, args: vec![obj_get(), key_get()] },
+                                Type::Int64, ValType::I64,
                             );
+                            let decoded = self.slot_decode(raw, &val_ty, val_wasm);
+                            let some = self.wrap_value_in_option(decoded, val_ty.clone());
+                            let none = self.make_option_none(&val_ty);
                             let put_call = CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx: put_idx, args: vec![
                                     obj_get(),
@@ -13206,33 +13272,31 @@ impl<'a> LoweringContext<'a> {
                                 ] },
                                 Type::Unit, ValType::I32,
                             );
-                            let put_if = CHIRExpr::new(
+                            // 键已存在 → Some(旧值)；键不存在 → put(v) 后 None。
+                            let ife = CHIRExpr::new(
                                 CHIRExprKind::If {
-                                    cond: Box::new(absent),
+                                    cond: Box::new(contains),
                                     then_block: crate::chir::CHIRBlock {
-                                        stmts: vec![crate::chir::CHIRStmt::Expr(put_call)],
-                                        result: None,
+                                        stmts: vec![],
+                                        result: Some(Box::new(some)),
                                     },
-                                    else_block: None,
+                                    else_block: Some(crate::chir::CHIRBlock {
+                                        stmts: vec![crate::chir::CHIRStmt::Expr(put_call)],
+                                        result: Some(Box::new(none)),
+                                    }),
                                 },
-                                Type::Unit, ValType::I32,
+                                Type::Option(Box::new(val_ty.clone())), ValType::I32,
                             );
-                            let raw = CHIRExpr::new(
-                                CHIRExprKind::Call { func_idx: get_idx, args: vec![obj_get(), key_get()] },
-                                Type::Int64, ValType::I64,
-                            );
-                            let decoded = self.slot_decode(raw, &val_ty, val_wasm);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Block(crate::chir::CHIRBlock {
                                     stmts: vec![
                                         crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
                                         crate::chir::CHIRStmt::Let { local_idx: key_l, value: key },
                                         crate::chir::CHIRStmt::Let { local_idx: val_l, value: val },
-                                        crate::chir::CHIRStmt::Expr(put_if),
                                     ],
-                                    result: Some(Box::new(decoded)),
+                                    result: Some(Box::new(ife)),
                                 }),
-                                val_ty, val_wasm,
+                                Type::Option(Box::new(val_ty)), ValType::I32,
                             )));
                         }
                     }
@@ -21095,12 +21159,41 @@ impl<'a> LoweringContext<'a> {
         for n in &bound {
             self.boxed_vars.remove(n.as_str());
         }
+        // w109b：类型推断上下文 `type_ctx.locals` 是函数级按名合并的——
+        // `collect_locals_from_expr` 预收集全部 match 臂绑定（后写覆盖）。同一函数内
+        // 多个 match 的类型模式/载荷绑定复用同名变量且静态类型不同时，臂内
+        // `x + x` 等二元表达式的推断类型 `ty` 会被后续臂的类型污染（Float32 绑定按
+        // Float16 推断 → 误走 f16 舍入，0.2 得 0.199951）。此处按分支作用域把本臂
+        // 绑定名的真实类型（lower_pattern 写入 local_ast_types）压入覆盖表，供本臂
+        // guard/body 期间的 `infer_expr` 叠加；臂结束恢复外层覆盖。
+        let mut saved_ctx_ty: Vec<(String, Option<Type>)> = Vec::new();
+        for n in &bound {
+            if n == "_" {
+                continue;
+            }
+            if let Some(t) = self.local_ast_types.get(n.as_str()).cloned() {
+                saved_ctx_ty.push((
+                    n.clone(),
+                    self.match_binding_ty_overlay.insert(n.clone(), t),
+                ));
+            }
+        }
         let guard = if let Some(guard_expr) = &arm.guard {
             Some(self.lower_expr(guard_expr)?)
         } else {
             None
         };
         let body = self.lower_expr_to_block(&arm.body)?;
+        for (n, old) in saved_ctx_ty {
+            match old {
+                Some(t) => {
+                    self.match_binding_ty_overlay.insert(n, t);
+                }
+                None => {
+                    self.match_binding_ty_overlay.remove(&n);
+                }
+            }
+        }
         for (n, idx, ty, boxed) in saved {
             match idx {
                 Some(i) => { self.local_map.insert(n.clone(), i); }
@@ -22094,6 +22187,81 @@ impl<'a> LoweringContext<'a> {
         None
     }
 
+    /// w109a：解析接口派发中枚举实现者的方法。泛型枚举经构造点单态化为
+    /// `E$Int64`（`$` 分隔类型实参）。
+    ///
+    /// - 静态类型**不带**泛型实参（如非泛型接口 `I`）：同一模板的多个实例化
+    ///   （`E$Int64` / `E$String`）运行期无法区分，优先解析泛型模板方法
+    ///   `E.method`（对全部实例化通用、且把它们合并到同一函数；仅适用于与 T
+    ///   无关的方法体）。
+    /// - 静态类型**带**泛型实参（如 `Getter<Int64>`）：调用方已按实参过滤出对应
+    ///   实例化（`E$Int64`），必须解析**特化**方法——模板方法体的载荷按未代入的
+    ///   TypeParam 读取，会把 String 载荷当整数指针读错。特化缺失时再退回模板。
+    fn resolve_enum_impl_method(
+        &self,
+        en: &str,
+        method: &str,
+        arity: usize,
+        static_args: &[crate::ast::Type],
+    ) -> Option<(u32, String)> {
+        if let Some(pos) = en.find('$') {
+            let base = &en[..pos];
+            if static_args.is_empty() {
+                // 无实参：模板优先（合并多实例化候选）。
+                if let Some(r) = self.resolve_class_method(base, method, arity) {
+                    return Some(r);
+                }
+            } else {
+                // 有实参：特化优先（载荷类型正确），模板兜底。
+                if let Some(r) = self.resolve_class_method(en, method, arity) {
+                    return Some(r);
+                }
+                return self.resolve_class_method(base, method, arity);
+            }
+        }
+        self.resolve_class_method(en, method, arity)
+    }
+
+    /// w109a：枚举实现者 `en` 实现的接口 `static_cls` 的泛型实参是否与静态类型
+    /// 实参 `static_args` 相容。用于静态类型为带实参的泛型接口（`Getter<Int64>`）
+    /// 时，只保留该实参对应的泛型枚举实例化（`E$Int64`），避免不同实参的实例化
+    /// （`E$String`）以错误的默认方法实现参与派发。`static_args` 为空不限制。
+    fn enum_args_compatible(
+        &self,
+        en: &str,
+        static_cls: &str,
+        static_args: &[crate::ast::Type],
+    ) -> bool {
+        if static_args.is_empty() {
+            return true;
+        }
+        let Some(supers) = self.class_dispatch.enum_supertype_args.get(en) else {
+            return false;
+        };
+        let direct = supers
+            .iter()
+            .find(|(n, _)| n.as_str() == static_cls)
+            .map(|(_, a)| a.clone());
+        let cand = match direct {
+            Some(a) => Some(a),
+            None => supers
+                .iter()
+                .find(|(n, a)| {
+                    self.class_dispatch.is_subtype(n.as_str(), static_cls)
+                        && a.len() == static_args.len()
+                })
+                .map(|(_, a)| a.clone()),
+        };
+        let Some(cand) = cand else {
+            return false;
+        };
+        cand.len() == static_args.len()
+            && static_args
+                .iter()
+                .zip(cand.iter())
+                .all(|(sa, ca)| Self::types_compatible(sa, ca))
+    }
+
     /// w103a：结构体实现接口但未覆写某方法时，沿「结构体所实现的接口链」解析
     /// 接口默认方法实现。结构体未登记到 `class_dispatch.supers`，`resolve_class_method`
     /// 从结构体自身出发查不到接口默认体；接口静态类型上的多实现者派发会因该结构体
@@ -22147,6 +22315,7 @@ impl<'a> LoweringContext<'a> {
     fn enum_dispatch_candidate(
         &self,
         static_cls: &str,
+        static_args: &[crate::ast::Type],
         method: &str,
         arity: usize,
     ) -> Option<(u32, String, bool, i64)> {
@@ -22158,6 +22327,11 @@ impl<'a> LoweringContext<'a> {
             if !(iface.as_str() == static_cls
                 || self.class_dispatch.is_subtype(iface.as_str(), static_cls))
             {
+                continue;
+            }
+            // w109a：静态类型带泛型实参时，只保留与之相容的实例化（避免 E$String
+            // 以错误实参的默认方法实现参与 E<Int64> 的派发）。
+            if !self.enum_args_compatible(en, static_cls, static_args) {
                 continue;
             }
             let Some(ed) = self.enum_defs.iter().find(|e| &e.name == en) else {
@@ -22173,7 +22347,7 @@ impl<'a> LoweringContext<'a> {
                 _ => boxed = Some(this_boxed),
             }
             span = span.max(vc);
-            let Some((fi, k)) = self.resolve_class_method(en, method, arity) else {
+            let Some((fi, k)) = self.resolve_enum_impl_method(en, method, arity, static_args) else {
                 return None;
             };
             if !fis.contains(&fi) {
@@ -22589,10 +22763,11 @@ impl<'a> LoweringContext<'a> {
             let mut enum_fis: Vec<u32> = Vec::new();
             let mut enum_key: Option<String> = None;
             for (en, iface) in &self.class_dispatch.enum_impls {
-                if iface.as_str() == static_cls
-                    || self.class_dispatch.is_subtype(iface.as_str(), static_cls)
+                if (iface.as_str() == static_cls
+                    || self.class_dispatch.is_subtype(iface.as_str(), static_cls))
+                    && self.enum_args_compatible(en, static_cls, static_args)
                 {
-                    if let Some((fi, key)) = self.resolve_class_method(en, method, arity) {
+                    if let Some((fi, key)) = self.resolve_enum_impl_method(en, method, arity, static_args) {
                         if !enum_fis.contains(&fi) {
                             enum_fis.push(fi);
                             if enum_key.is_none() {
@@ -22635,7 +22810,7 @@ impl<'a> LoweringContext<'a> {
         // 指针。与类/结构体候选合并入 `distinct`：若与指针候选同实现则仍可静态
         // 直调，否则在下方 type-id 链追加「枚举值」分支。
         let enum_branch: Option<(u32, String, bool, i64)> =
-            self.enum_dispatch_candidate(static_cls, method, arity);
+            self.enum_dispatch_candidate(static_cls, static_args, method, arity);
         // w106b：带载荷枚举值的 head 判别值可能与某个 class/struct 候选的
         // type-id 区间重叠——精确 type-id 分支在前，无法再按判别值兜底；此类
         // 歧义放弃枚举分支，保持既有派发行为（文档化限制）。
@@ -23471,6 +23646,40 @@ impl<'a> LoweringContext<'a> {
                 let v = if self.enum_implements(sn, &target_cls) { 1 } else { 0 };
                 return Some(CHIRExpr::new(
                     CHIRExprKind::Integer(v),
+                    crate::ast::Type::Bool, ValType::I32,
+                ));
+            }
+        }
+        // w109a：非多态结构体值类型的 `is` 在编译期判定。未实现接口、无 RTTI
+        // 头的结构体是具体值类型，运行期类型恒等于静态类型；`x is T` 等价于静态
+        // 类型与目标类型相等（含泛型实参——`SWrap<Int64> is SWrap<Int64>` → true，
+        // `is SWrap<String>` → false）。此前此类目标 `is_known_class_type` 为
+        // false，落入 Nop（恒 false/空输出），cjc 为编译期 true/false。
+        if let crate::ast::Type::Struct(sn, _) = &subj.ty {
+            if matches!(target, crate::ast::Type::Struct(..))
+                && self.enum_disc_info(sn).is_none()
+                // 排除类、带 RTTI 头的结构体（实现接口者）与接口名——它们有运行期
+                // 子类型关系，须走下方 type-id 判别；仅无 RTTI 的具体结构体值类型
+                // 在编译期即可定判。
+                && !self.is_known_class_type(sn)
+            {
+                // 泛型结构体实例的静态类型名被单态化为 `SWrap$Int64`（类型实参
+                // 另存于第二字段），与用户书写的模板名 `SWrap<Int64>` 直接比较
+                // 恒不等。比较前把两侧名字还原为模板名（`$` 前部分），再比类型实参。
+                let base = |t: &crate::ast::Type| -> (String, Vec<crate::ast::Type>) {
+                    match t {
+                        crate::ast::Type::Struct(n, a) => (
+                            n.split('$').next().unwrap_or(n.as_str()).to_string(),
+                            a.clone(),
+                        ),
+                        _ => (String::new(), Vec::new()),
+                    }
+                };
+                let (sb, sa) = base(&subj.ty);
+                let (tb, ta) = base(target);
+                let eq = sb == tb && sa == ta;
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Integer(if eq { 1 } else { 0 }),
                     crate::ast::Type::Bool, ValType::I32,
                 ));
             }
@@ -25528,6 +25737,84 @@ mod tests {
         // 臂结束后外层名字映射已恢复。
         assert_eq!(ctx.get_local("n"), Some(outer));
         assert_eq!(ctx.local_ast_types.get("n"), Some(&Type::Int64));
+    }
+
+    /// w109b：同一函数内多个 match 的载荷绑定复用同名变量且静态类型不同时，
+    /// 臂内二元表达式的推断类型不得被后续臂污染。首臂 `x + x`（x: Float32）
+    /// 的 Binary 静态类型须为 Float32，而非后一个 match 的 Float16（此前会被
+    /// 按 Float16 推断 → 误走 f16 舍入，0.2 得 0.199951）。
+    #[test]
+    fn test_w109b_match_binding_type_scoped_per_arm() {
+        let chir = parse_and_lower(
+            "enum E32 {\n  | C(Float32)\n  | D\n}\n\
+             enum E16 {\n  | A(Float16)\n  | B\n}\n\
+             func f(a: E32, b: E16) {\n\
+             match (a) {\n  case C(x) => x + x\n  case D => 0.0f32\n }\n\
+             match (b) {\n  case A(x) => x + x\n  case B => 0.0f16\n }\n\
+             }\n\
+             main() { f(C(0.1f32), A(0.1f16)) }\n",
+        );
+        let f = chir
+            .functions
+            .iter()
+            .find(|fun| fun.name == "f" || fun.name.ends_with(".f"))
+            .expect("应生成函数 f");
+        // 递归收集函数体内每个 match 首臂体的结果表达式（match 可能被异常检查
+        // 等 If/Block 包裹）。
+        fn scan_block(b: &CHIRBlock, out: &mut Vec<CHIRExpr>) {
+            for s in &b.stmts {
+                match s {
+                    CHIRStmt::Expr(e) | CHIRStmt::Let { value: e, .. }
+                    | CHIRStmt::Return(Some(e)) => scan_expr(e, out),
+                    CHIRStmt::While { cond, body } => {
+                        scan_expr(cond, out);
+                        scan_block(body, out);
+                    }
+                    CHIRStmt::Loop { body } => scan_block(body, out),
+                    _ => {}
+                }
+            }
+            if let Some(r) = &b.result {
+                scan_expr(r, out);
+            }
+        }
+        fn scan_expr(e: &CHIRExpr, out: &mut Vec<CHIRExpr>) {
+            match &e.kind {
+                CHIRExprKind::Match { arms, .. } => {
+                    if let Some(r) = &arms[0].body.result {
+                        out.push((**r).clone());
+                    }
+                    for a in arms {
+                        scan_block(&a.body, out);
+                    }
+                }
+                CHIRExprKind::Block(b) => scan_block(b, out),
+                CHIRExprKind::If { then_block, else_block, .. } => {
+                    scan_block(then_block, out);
+                    if let Some(b) = else_block {
+                        scan_block(b, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 首臂体可能是裸 Binary，也可能被 f16 舍入 Call（Float16 臂）或 Block 包裹。
+        fn first_binary_ty(e: &CHIRExpr) -> Option<Type> {
+            match &e.kind {
+                CHIRExprKind::Binary { .. } => Some(e.ty.clone()),
+                CHIRExprKind::Block(b) => b.result.as_ref().and_then(|r| first_binary_ty(r)),
+                CHIRExprKind::Call { args, .. } => args.iter().find_map(first_binary_ty),
+                _ => None,
+            }
+        }
+        let mut bodies = Vec::new();
+        scan_block(&f.body, &mut bodies);
+        let tys: Vec<Type> = bodies.iter().filter_map(first_binary_ty).collect();
+        assert_eq!(
+            tys,
+            vec![Type::Float32, Type::Float16],
+            "首臂 `x + x` 应为 Float32，次臂为 Float16；此前首臂被污染为 Float16"
+        );
     }
 
     /// w91a(NF4)：元素含调用的数组字面量须先把元素溢出到独立局部再构造
@@ -28203,6 +28490,69 @@ mod tests {
         assert_eq!(chir.wasm_ty, ValType::I32);
         assert!(matches!(chir.kind, CHIRExprKind::Block(_)),
             "类 is 应降级为读 type id 的 Block，实际 {:?}", chir.kind);
+    }
+
+    #[test]
+    fn test_w109a_struct_generic_is_compile_time() {
+        // w109a：非多态结构体值类型（无 RTTI 头）的 `is` 编译期判定，含泛型实参。
+        // 注意泛型结构体实例的静态类型名为单态化名 `SWrap$Int64`（实参另存）。
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.add_local("w".into(), Type::Struct("SWrap$Int64".into(), vec![Type::Int64]));
+        type_ctx.add_local("s".into(), Type::Struct("S".into(), vec![]));
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        ctx.alloc_local_typed("w".into(), ValType::I32);
+        ctx.alloc_local_typed("s".into(), ValType::I32);
+        let mk = |v: &str, target: Type| Expr::IsType {
+            expr: Box::new(Expr::Var(v.into())),
+            target_ty: target,
+        };
+        // `SWrap<Int64>` is `SWrap<Int64>` → true（单态名还原模板名后比实参）
+        assert!(matches!(
+            ctx.lower_expr(&mk("w", Type::Struct("SWrap".into(), vec![Type::Int64]))).unwrap().kind,
+            CHIRExprKind::Integer(1)
+        ));
+        // `SWrap<Int64>` is `SWrap<String>` → false
+        assert!(matches!(
+            ctx.lower_expr(&mk("w", Type::Struct("SWrap".into(), vec![Type::String]))).unwrap().kind,
+            CHIRExprKind::Integer(0)
+        ));
+        // 非泛型具体结构体 `S is S` → true
+        assert!(matches!(
+            ctx.lower_expr(&mk("s", Type::Struct("S".into(), vec![]))).unwrap().kind,
+            CHIRExprKind::Integer(1)
+        ));
+    }
+
+    #[test]
+    fn test_w109a_enum_impl_method_template_first() {
+        // w109a：接口派发中枚举实现者优先解析泛型模板方法（合并多实例化候选），
+        // 模板缺失时退回特化方法（泛型接口默认方法仅在特化实例上合成）。
+        let type_ctx = TypeInferenceContext::new();
+        let mut fi = HashMap::new();
+        fi.insert("E.kind".to_string(), 5u32);
+        fi.insert("E$Int64.kind".to_string(), 6u32);
+        fi.insert("E$Int64.get".to_string(), 7u32);
+        let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        assert_eq!(
+            ctx.resolve_enum_impl_method("E$Int64", "kind", 1, &[]),
+            Some((5, "E.kind".to_string())),
+            "无泛型实参时应优先解析到泛型模板方法（合并多实例化候选）"
+        );
+        assert_eq!(
+            ctx.resolve_enum_impl_method("E$Int64", "get", 1, &[]),
+            Some((7, "E$Int64.get".to_string())),
+            "模板缺失时应退回特化方法"
+        );
+        // 带泛型实参时特化优先（模板方法体按未代入 TypeParam 读数会读错）
+        assert_eq!(
+            ctx.resolve_enum_impl_method("E$Int64", "kind", 1, &[Type::Int64]),
+            Some((6, "E$Int64.kind".to_string())),
+            "带泛型实参时应优先解析到特化方法"
+        );
     }
 
     #[test]

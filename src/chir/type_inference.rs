@@ -1511,6 +1511,8 @@ impl TypeInferenceContext {
                 "get" => return Ok(Type::Option(v.clone())),
                 // w73b（项 1）：cjc 的 HashMap.remove 同样返回 Option<V>。
                 "remove" => return Ok(Type::Option(v.clone())),
+                // w109c：cjc 的 HashMap.addIfAbsent 返回 Option<V>（已存在→Some，插入→None）。
+                "addIfAbsent" => return Ok(Type::Option(v.clone())),
                 "clone" => return Ok(obj_ty.clone()),
                 "toArray" => return Ok(Type::Array(v.clone())),
                 _ => {}
@@ -1526,6 +1528,8 @@ impl TypeInferenceContext {
                     "get" => return Ok(Type::Option(Box::new(a[1].clone()))),
                     // w73b（项 1）：remove → Option<V>。
                     "remove" => return Ok(Type::Option(Box::new(a[1].clone()))),
+                    // w109c：addIfAbsent → Option<V>（cjc 1.0.5）。
+                    "addIfAbsent" => return Ok(Type::Option(Box::new(a[1].clone()))),
                     "clone" => return Ok(obj_ty.clone()),
                     _ => {}
                 }
@@ -1543,6 +1547,8 @@ impl TypeInferenceContext {
                     "clone" => return Ok(obj_ty.clone()),
                     "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
                     "subsetOf" | "isEmpty" => return Ok(Type::Bool),
+                    // w109c：cjc 的 HashSet.remove 返回 Bool（是否移除成功）。
+                    "remove" => return Ok(Type::Bool),
                     "removeIf" | "retain" => return Ok(Type::Unit),
                     _ => {}
                 },
@@ -2294,8 +2300,14 @@ impl TypeInferenceContext {
                     self.collect_pattern_bindings(p, ty);
                 }
             }
-            Pattern::TypeTest { binding, .. } => {
-                self.add_local(binding.clone(), ty.clone());
+            Pattern::TypeTest { binding, ty: bind_ty } => {
+                // w109b：类型模式 `case x: T` 的绑定类型取模式自身声明的 T，而非
+                // 匹配主体静态类型。此前传的是 subject_ty（`match (anyv)` 时为 Any），
+                // 使 λ/局部函数捕获按 Any(i32) 处理 Float16/Float32 绑定，读到 f32
+                // 槽的位型垃圾。与 lowering 的 `local_ast_types[binding] = T` 对齐。
+                if binding != "_" {
+                    self.add_local(binding.clone(), bind_ty.clone());
+                }
             }
             _ => {}
         }
@@ -2956,6 +2968,32 @@ mod tests {
         );
         assert_eq!(ctx.infer_expr(&mk("isEmpty")).unwrap(), Type::Bool);
         assert_eq!(ctx.infer_expr(&mk("contains")).unwrap(), Type::Bool);
+    }
+
+    #[test]
+    fn test_infer_w109c_container_method_widths() {
+        // w109c：cjc 1.0.5 的 HashSet.remove 返回 Bool（是否移除成功），
+        // HashMap.addIfAbsent 返回 Option<V>（已存在→Some，新插入→None）。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.locals
+            .insert("s".into(), Type::Struct("HashSet".into(), vec![Type::Int64]));
+        let call = |recv: &str, method: &str| Expr::MethodCall {
+            object: Box::new(Expr::Var(recv.into())),
+            method: method.into(),
+            args: vec![],
+            type_args: None,
+            named_args: vec![],
+            optional: false,
+        };
+        assert_eq!(ctx.infer_expr(&call("s", "remove")).unwrap(), Type::Bool);
+        ctx.locals.insert(
+            "m".into(),
+            Type::Struct("HashMap".into(), vec![Type::String, Type::Int64]),
+        );
+        assert_eq!(
+            ctx.infer_expr(&call("m", "addIfAbsent")).unwrap(),
+            Type::Option(Box::new(Type::Int64))
+        );
     }
 
     #[test]
@@ -3974,5 +4012,28 @@ mod tests_w97a {
             ctx.infer_expr(&expr).unwrap(),
             Type::Option(Box::new(Type::Int64))
         );
+    }
+
+    /// w109b：`case x: T` 类型模式的绑定类型应取模式自身的 T，而非匹配主体
+    /// 静态类型（`match (anyv)` 时为 Any），否则 λ/局部函数捕获按 Any(i32) 处理
+    /// Float16/Float32 绑定，读到 f32 槽的位型垃圾。
+    #[test]
+    fn test_w109b_typetest_binding_uses_declared_type() {
+        let mut ctx = TypeInferenceContext::new();
+        let pat = crate::ast::Pattern::TypeTest {
+            binding: "x".into(),
+            ty: Type::Float32,
+        };
+        ctx.collect_match_bindings(&pat, Some(&Type::Struct("Any".into(), vec![])));
+        assert_eq!(ctx.get_local("x"), Some(&Type::Float32));
+
+        // 匿名类型模式 `_: T` 不登记绑定。
+        let mut ctx2 = TypeInferenceContext::new();
+        let anon = crate::ast::Pattern::TypeTest {
+            binding: "_".into(),
+            ty: Type::Float16,
+        };
+        ctx2.collect_match_bindings(&anon, Some(&Type::Struct("Any".into(), vec![])));
+        assert_eq!(ctx2.get_local("_"), None);
     }
 }

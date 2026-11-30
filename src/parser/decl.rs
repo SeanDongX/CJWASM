@@ -577,6 +577,72 @@ impl Parser {
                 }
             }
         }
+        // w109a：预扫描各枚举的变体名集合（供 `Enum<Args>.Variant` 与
+        // `Enum<Args>.StaticFunc` 的解析期区分）。变体位于枚举体 `{` 之后、
+        // 成员函数之前，以 `|` 分隔，可选载荷 `(...)`。
+        self.enum_variants.clear();
+        {
+            let toks = &self.tokens;
+            let n = toks.len();
+            let mut i = 0;
+            while i < n {
+                let mut handled = false;
+                if matches!(toks[i].1, Token::Enum) && i + 1 < n {
+                    if let Token::Ident(ename) = &toks[i + 1].1 {
+                        let ename = ename.clone();
+                        let mut j = i + 2;
+                        while j < n && !matches!(toks[j].1, Token::LBrace) {
+                            j += 1;
+                        }
+                        if j < n {
+                            j += 1; // 越过 '{'
+                            let mut set = std::collections::HashSet::new();
+                            loop {
+                                while j < n && matches!(toks[j].1, Token::Pipe) {
+                                    j += 1;
+                                }
+                                if j >= n {
+                                    break;
+                                }
+                                match &toks[j].1 {
+                                    Token::Ident(v) => {
+                                        set.insert(v.clone());
+                                        j += 1;
+                                        // 可选载荷 `(...)`：跳过配平括号
+                                        if j < n && matches!(toks[j].1, Token::LParen) {
+                                            let mut depth = 0i32;
+                                            while j < n {
+                                                match toks[j].1 {
+                                                    Token::LParen => depth += 1,
+                                                    Token::RParen => {
+                                                        depth -= 1;
+                                                        if depth == 0 {
+                                                            j += 1;
+                                                            break;
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                                j += 1;
+                                            }
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if !set.is_empty() {
+                                self.enum_variants.insert(ename, set);
+                            }
+                        }
+                        i = j; // 跳过整个枚举体，避免把成员方法中的标识符当变体
+                        handled = true;
+                    }
+                }
+                if !handled {
+                    i += 1;
+                }
+            }
+        }
         let mut package_name = None;
         let mut imports = Vec::new();
         let mut structs = Vec::new();
