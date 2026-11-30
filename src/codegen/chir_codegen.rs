@@ -528,6 +528,19 @@ impl CHIRCodeGen {
                 fields.entry(f.name.clone()).or_insert((offset, f.ty.clone()));
                 offset += f.ty.size();
             }
+            // w101a：类名形式主构造函数的成员变量参数（`C(let a: Int64) {}`）隐式
+            // 定义实例字段，parser 为与 sema 6.1.2.1(16) 兼容未写入 `cd.fields`，改由
+            // lowering 端按 member_param_flags 合成偏移。此处对象大小/偏移表此前只统计
+            // `cd.fields`，导致这类字段未计入分配大小（写入越界，堆活动后被覆盖，表现为
+            // Int64 字段读出乱码）。按 lowering 端同一口径把成员参数补入布局。
+            for init in cd.init.iter().chain(cd.inits.iter()) {
+                for (p, flag) in init.params.iter().zip(init.member_param_flags.iter()) {
+                    if *flag && !fields.contains_key(&p.name) {
+                        fields.insert(p.name.clone(), (offset, p.ty.clone()));
+                        offset += p.ty.size();
+                    }
+                }
+            }
             self.class_object_sizes.insert(cd.name.clone(), offset);
             self.class_field_offsets.insert(cd.name.clone(), fields);
         }
