@@ -3571,6 +3571,8 @@ impl Parser {
         // 可选: 实现的接口 (cjc: extend Type <: InterfaceName 或 <: InterfaceName<T>)
         // 兼容: <: 为 SubType；或 < 与 : 分开为 Lt+Colon；或误写为 < InterfaceName 即 Lt+Ident
         let mut interface_args: Vec<Type> = Vec::new();
+        // w99c（8.6.2）：收集实现接口链上的全部接口名（`extend T <: A & B & C`）。
+        let mut interfaces: Vec<String> = Vec::new();
         let interface = if self.check(&Token::Colon)
             || self.check(&Token::SubType)
             || (self.check(&Token::Lt) && matches!(self.peek_next(), Some(Token::Colon)))
@@ -3615,7 +3617,9 @@ impl Parser {
             while self.check(&Token::And) {
                 self.advance();
                 let _ = match self.advance_ident() {
-                    Some(_) => (),
+                    Some(n) => {
+                        interfaces.push(n);
+                    }
                     None => {
                         let tok = self.advance().unwrap_or(Token::Semicolon);
                         return self
@@ -3645,6 +3649,9 @@ impl Parser {
         } else {
             None
         };
+        if let Some(n) = &interface {
+            interfaces.push(n.clone());
+        }
         // cjc: extend Type where T <: Bound { ... }
         // w27d：非泛型扩展（无 extend<...> 类型形参）不允许携带 where 约束子句，
         // 官方报 "unexpected 'where' in non-generic declaration"。
@@ -3913,6 +3920,7 @@ impl Parser {
             constraints: extend_constraints,
             type_args,
             interface,
+            interfaces,
             interface_args,
             assoc_type_bindings,
             methods,

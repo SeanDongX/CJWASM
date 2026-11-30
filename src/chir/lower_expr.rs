@@ -1137,11 +1137,13 @@ impl<'a> LoweringContext<'a> {
         // w91b(NF1)：`let x: ?(A) -> R = None` —— 期望类型为 Option<函数类型> 时
         // None 采用可空指针表示（0），而非装箱 [tag=0]（其非空指针使 x.isSome()
         // 误判 Some，且 x?() 会把 tag 当表槽调用）。
-        if let (Expr::None, Some(Type::Option(inner))) = (expr, expected) {
-            if matches!(inner.as_ref(), Type::Function { .. }) {
+        if let (Expr::None, Some(exp)) = (expr, expected) {
+            // w99a：糖形态 Type::Option(Function) 与显式注解 Struct("Option",[Function])
+            // 都按可空闭包指针处理（None = 0）。
+            if let Some(fn_ty) = Self::option_function_inner(exp) {
                 return Ok(CHIRExpr::new(
                     CHIRExprKind::Integer(0),
-                    Type::Option(inner.clone()),
+                    Type::Option(Box::new(fn_ty)),
                     ValType::I32,
                 ));
             }
@@ -1149,7 +1151,7 @@ impl<'a> LoweringContext<'a> {
         // w91b(NF1)：`None`/`Some(f)` 的分支需继承 `Option<函数类型>` 期望，才能
         // 采用可空指针表示。把期望类型下放到 if/else 各分支再降级。
         if let (Expr::If { cond, then_branch, else_branch }, Some(exp)) = (expr, expected) {
-            if matches!(exp, Type::Option(i) if matches!(i.as_ref(), Type::Function { .. })) {
+            if Self::option_function_inner(exp).is_some() {
                 return self.lower_if_expected(cond, then_branch, else_branch, exp);
             }
         }
@@ -1807,6 +1809,92 @@ impl<'a> LoweringContext<'a> {
         CHIRExpr::new(CHIRExprKind::Block(CHIRBlock { stmts, result: None }), unit, ValType::I32)
     }
 
+    /// w99a：直接 `println(a ?? b)`（a: Option<U> 且 U 非 Option；b: Option<R>）。
+    /// cjc 的打印按运行期分支：Some 时打印载荷 U 本身（不包 `Some(...)`），None 时
+    /// 按右值 Option 打印 `Some(R)`/`None`。这与 `let r: Option<..> = a ?? b` 的
+    /// 类型上下文不同（后者装箱为 Some），故仅在 println 路径单独降级以对齐 cjc。
+    fn lower_coalesce_print_dynamic(
+        &mut self,
+        option: &Expr,
+        default: &Expr,
+        u: &Type,
+        r: &Type,
+        newline: bool,
+        fd: i32,
+    ) -> Result<CHIRExpr, String> {
+        let opt = self.lower_expr(option)?;
+        let opt = self.insert_cast_if_needed(opt, ValType::I32);
+        let def = self.lower_expr(default)?;
+        let tmp = self.alloc_local_typed("__nc_print_ptr".into(), ValType::I32);
+        let ptr_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
+        let tag = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 },
+            crate::ast::Type::Int32, ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Eq,
+                left: Box::new(tag),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Integer(1),
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                )),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let u_wasm = match u {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let u_align: u32 = if u_wasm == ValType::I64 || u_wasm == ValType::F64 { 3 } else { 2 };
+        let payload = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align: u_align },
+            u.clone(), u_wasm,
+        );
+        let payload_print = match self.lower_tostring_value(payload.clone(), u) {
+            Some(s) => s,
+            None => payload,
+        };
+        let print = |arg: Option<Box<CHIRExpr>>, nl: bool| {
+            CHIRExpr::new(
+                CHIRExprKind::Print { arg, newline: nl, fd },
+                crate::ast::Type::Unit,
+                ValType::I32,
+            )
+        };
+        let then_block = crate::chir::CHIRBlock {
+            stmts: vec![crate::chir::CHIRStmt::Expr(print(Some(Box::new(payload_print)), false))],
+            result: None,
+        };
+        // None 分支：按右值 Option 打印（Some(R)/None），RHS 仅在此分支求值。
+        let else_print = self.lower_option_print(def, r.clone(), false, fd);
+        let else_block = crate::chir::CHIRBlock {
+            stmts: vec![crate::chir::CHIRStmt::Expr(else_print)],
+            result: None,
+        };
+        let if_expr = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block,
+                else_block: Some(else_block),
+            },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        );
+        let mut stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: opt }];
+        stmts.push(crate::chir::CHIRStmt::Expr(if_expr));
+        if newline {
+            stmts.push(crate::chir::CHIRStmt::Expr(print(None, true)));
+        }
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: None }),
+            crate::ast::Type::Unit,
+            ValType::I32,
+        ))
+    }
+
     /// w59b：字符串插值中的 Option<T> 文本化（与 println 的 lower_option_print 同源语义：
     /// `Some(<value>)` / `None`，嵌套 Option 递归）。与 print 路径不同，本函数产出
     /// 一个 String 值（经 __str_concat 拼接），供插值 / `+` 拼接使用。
@@ -2000,6 +2088,20 @@ impl<'a> LoweringContext<'a> {
                 }
                 self.var_ast_type(n)
             }
+            // w99a：可选链方法调用 `recv?.m(args)` 的静态类型为 Option<返回类型>。
+            Expr::MethodCall { object, method, args, optional: true, .. } => {
+                let recv = self.expr_static_ast_ty(object)?;
+                let inner = Self::option_payload_type(&recv)?;
+                let ret = if let Type::Struct(cls, _) = &inner {
+                    let dispatch_cls = self.dispatch_class_name(&inner, cls);
+                    self.resolve_class_method(&dispatch_cls, method, 1 + args.len())
+                        .and_then(|(_, key)| self.func_return_types.get(&key).cloned())
+                } else {
+                    None
+                }
+                .or_else(|| self.type_ctx.infer_method_return(&inner, method, args).ok())?;
+                Some(Type::Option(Box::new(ret)))
+            }
             Expr::MethodCall { object, method, args, .. } => {
                 let recv = self.expr_static_ast_ty(object)?;
                 if let Type::Struct(cls, _) = &recv {
@@ -2028,10 +2130,28 @@ impl<'a> LoweringContext<'a> {
                     _ => None,
                 }
             }
-            Expr::Try(inner) => match self.expr_static_ast_ty(inner) {
-                Some(Type::Option(t)) => Some(*t),
-                other => other,
-            },
+            Expr::Try(inner) => {
+                let it = self.expr_static_ast_ty(inner)?;
+                // w99a：显式注解 `Option<(T)->R>` 解析为 Struct("Option",[Function])，
+                // 与糖形态 Type::Option(Function) 同为「可空闭包指针」，`f?` 的静
+                // 态类型须为函数类型（不是 Option 外壳），否则调用点按箱指针派发。
+                if let Some(f) = Self::option_function_inner(&it) {
+                    return Some(f);
+                }
+                match it {
+                    Type::Option(t) => Some(*t),
+                    other => Some(other),
+                }
+            }
+            // w99a：`f ?? g`（f 为 Option<函数类型>）——取函数值，静态类型为函数类型。
+            Expr::NullCoalesce { option, .. } => {
+                if let Some(t) = self.expr_static_ast_ty(option) {
+                    if let Some(f) = Self::option_function_inner(&t) {
+                        return Some(f);
+                    }
+                }
+                self.type_ctx.infer_expr(e).ok()
+            }
             Expr::Field { object, field } => {
                 let base = self.expr_static_ast_ty(object)?;
                 self.field_value_type(&base, field)
@@ -3776,6 +3896,25 @@ impl<'a> LoweringContext<'a> {
                     "println" | "print" | "eprintln" | "eprint" => {
                         let newline = matches!(name.as_str(), "println" | "eprintln");
                         let fd = if matches!(name.as_str(), "eprint" | "eprintln") { 2 } else { 1 };
+                        // w99a：直接打印 `a ?? b`（a: Option<U>，U 非 Option；b: Option<R>）
+                        // 时，cjc 的 println 按运行期分支打印（Some → 载荷本身；None →
+                        // 右值 Option），与装箱后的 Option 打印不同。此形态在此单独降级。
+                        if let Some(Expr::NullCoalesce { option, default }) = args.first() {
+                            let u = self
+                                .expr_static_ast_ty(option)
+                                .and_then(|t| Self::option_payload_type(&t));
+                            let r = self
+                                .expr_static_ast_ty(default)
+                                .and_then(|t| Self::option_payload_type(&t));
+                            if let (Some(u), Some(r)) = (u, r) {
+                                let u_is_opt = Self::option_payload_type(&u).is_some();
+                                if !u_is_opt {
+                                    return self.lower_coalesce_print_dynamic(
+                                        option, default, &u, &r, newline, fd,
+                                    );
+                                }
+                            }
+                        }
                         let arg = if args.is_empty() {
                             None
                         } else {
@@ -4746,7 +4885,22 @@ impl<'a> LoweringContext<'a> {
             }
 
             // 方法调用：解析为 ClassName.methodName 的直接调用
-            Expr::MethodCall { object, method, args, named_args, .. } => {
+            Expr::MethodCall { object, method, args, named_args, optional, .. } => {
+                // w99a：可选链方法调用 `recv?.method(args)`（recv: Option<用户类>）。
+                // 装箱表示 [tag@0][payload@4]：Some → 解包调用并把结果包成 Some(R)；
+                // None → None（不经 direct dispatch，避免把箱指针当对象指针）。
+                if *optional {
+                    if let Some(payload) = self
+                        .expr_static_ast_ty(object)
+                        .and_then(|t| Self::option_payload_type(&t))
+                    {
+                        if matches!(payload, crate::ast::Type::Struct(..)) {
+                            return self.lower_optional_method_call(
+                                object, &payload, method, args, &named_args,
+                            );
+                        }
+                    }
+                }
                 // w65c：core `Option<T>.Some(v)` 静态构造。parser 折叠为
                 // MethodCall{object: Var("Option"), method:"Some"}，此前被当作
                 // 内建 Option 枚举变体构造（结果类型 Struct("Option",[])），
@@ -4975,6 +5129,13 @@ impl<'a> LoweringContext<'a> {
                     // 已能正确解析，局部推导可能因 extend<T> 特化函数名缺项退化，
                     // 故不覆盖（避免 w74a 类派发回归）。
                     t
+                } else if let Expr::MethodCall { optional: true, .. } = object.as_ref() {
+                    // w99a：`(recv?.m(args)).isSome()` —— 可选链方法调用结果是
+                    // Option<R>，按其静态类型分派外层 Option 内建方法。
+                    match self.expr_static_ast_ty(object) {
+                        Some(t) => t,
+                        None => self.type_ctx.infer_expr(object)?,
+                    }
                 } else {
                     self.type_ctx.infer_expr(object)?
                 };
@@ -7561,6 +7722,10 @@ impl<'a> LoweringContext<'a> {
                 if let Some(r) = self.try_lower_optcall_nullcoalesce(option, default)? {
                     return Ok(r);
                 }
+                // w99a：`f ?? g`（f: Option<函数类型>）——见 try_lower_option_fn_coalesce。
+                if let Some(r) = self.try_lower_option_fn_coalesce(option, default)? {
+                    return Ok(r);
+                }
                 let opt_chir = self.lower_expr(option)?;
                 let default_chir = self.lower_expr(default)?;
                 // 结果类型 = option 的载荷类型 T（而非 default 的类型）。
@@ -7576,6 +7741,23 @@ impl<'a> LoweringContext<'a> {
                     }
                 };
                 let result_ty = option_inner(&opt_chir.ty).unwrap_or_else(|| default_chir.ty.clone());
+                // w99a：RHS 本身是 Option、且左载荷 U 不是 Option 时，结果保持 Option
+                //（cjc 4.21(3)）：Some 分支把载荷包成 Some(U)，None 分支返回 RHS。
+                // 异构 RHS（Option<Int64> ?? Option<String>）取 RHS 载荷（p12）。
+                let default_inner = option_inner(&default_chir.ty);
+                let opt_payload = option_inner(&opt_chir.ty);
+                let wrap_payload = default_inner.is_some()
+                    && opt_payload
+                        .as_ref()
+                        .map_or(false, |u| option_inner(u).is_none());
+                let result_ty = if wrap_payload {
+                    let u = opt_payload.clone().unwrap();
+                    let r = default_inner.clone().unwrap();
+                    let inner = if matches!(r, crate::ast::Type::Nothing) { u } else { r };
+                    crate::ast::Type::Option(Box::new(inner))
+                } else {
+                    result_ty
+                };
                 let result_wasm = match &result_ty {
                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
                     t => t.to_wasm(),
@@ -7587,10 +7769,29 @@ impl<'a> LoweringContext<'a> {
                     CHIRExprKind::Load { ptr: Box::new(tmp_get()), offset: 0, align: 2 },
                     crate::ast::Type::Int32, ValType::I32,
                 );
-                let value_load = CHIRExpr::new(
-                    CHIRExprKind::Load { ptr: Box::new(tmp_get()), offset: 4, align: value_align },
-                    result_ty.clone(), result_wasm,
-                );
+                // w99a：wrap_payload 时 Some 分支载荷是 U（非 Option），按 U 的宽度
+                // 读取后再包成 Some(U)；否则按结果类型直接读取载荷。
+                let (_value_load, then_value) = if wrap_payload {
+                    let u = opt_payload.clone().unwrap();
+                    let u_wasm = match &u {
+                        crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                        t => t.to_wasm(),
+                    };
+                    let u_align: u32 =
+                        if u_wasm == ValType::I64 || u_wasm == ValType::F64 { 3 } else { 2 };
+                    let pload = CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(tmp_get()), offset: 4, align: u_align },
+                        u.clone(), u_wasm,
+                    );
+                    let wrapped = self.wrap_value_in_option(pload.clone(), u);
+                    (pload, wrapped)
+                } else {
+                    let vl = CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(tmp_get()), offset: 4, align: value_align },
+                        result_ty.clone(), result_wasm,
+                    );
+                    (vl.clone(), vl)
+                };
                 let cond = CHIRExpr::new(
                     CHIRExprKind::Binary {
                         op: crate::ast::BinOp::Eq,
@@ -7614,7 +7815,7 @@ impl<'a> LoweringContext<'a> {
                 } else {
                     default_chir
                 };
-                let then_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(value_load)) };
+                let then_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then_value)) };
                 let else_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(default_expr)) };
                 let stmts = vec![
                     crate::chir::CHIRStmt::Let { local_idx: tmp, value: opt_chir },
@@ -7796,9 +7997,9 @@ impl<'a> LoweringContext<'a> {
                 let opt_fn_callee = matches!(
                     callee.as_ref(),
                     Expr::Try(inner)
-                        if matches!(self.expr_static_ast_ty(inner),
-                            Some(crate::ast::Type::Option(t))
-                                if matches!(t.as_ref(), crate::ast::Type::Function { .. }))
+                        if self.expr_static_ast_ty(inner)
+                            .and_then(|t| Self::option_function_inner(&t))
+                            .is_some()
                 );
                 // w89b：可选调用后缀 `obj?()` —— callee 为 `Try(obj)` 且 obj 是
                 // 定义了 `operator func()()` 的类实例时，语义为「obj 非空则调用
@@ -8476,11 +8677,10 @@ impl<'a> LoweringContext<'a> {
             //（None 为空指针，由赋值/调用点守卫处理）。其余 `expr?`（提前返回
             // 语义）暂保持 Nop 既有行为。
             Expr::Try(inner) => {
-                let is_opt_fn = matches!(
-                    self.expr_static_ast_ty(inner),
-                    Some(crate::ast::Type::Option(t))
-                        if matches!(t.as_ref(), crate::ast::Type::Function { .. })
-                );
+                let is_opt_fn = self
+                    .expr_static_ast_ty(inner)
+                    .and_then(|t| Self::option_function_inner(&t))
+                    .is_some();
                 if is_opt_fn {
                     return self.lower_expr(inner);
                 }
@@ -10990,7 +11190,7 @@ impl<'a> LoweringContext<'a> {
                         return Ok(Some(self.lower_hashset_filter(object, &args[0], &elem, 0)?));
                     }
                     "clear" if args.is_empty() => {
-                        return Ok(Some(self.lower_collection_clear(object, false)?));
+                        return Ok(Some(self.lower_collection_clear(object, false, true)?));
                     }
                     "isEmpty" if args.is_empty() => {
                         let obj = self.lower_expr(object)?;
@@ -11641,7 +11841,7 @@ impl<'a> LoweringContext<'a> {
                                         )?));
                                     }
                                     "clear" if args.is_empty() => {
-                                        return Ok(Some(self.lower_collection_clear(object, false)?));
+                                        return Ok(Some(self.lower_collection_clear(object, false, false)?));
                                     }
                                     _ => {}
                                 }
@@ -11776,7 +11976,7 @@ impl<'a> LoweringContext<'a> {
                                         )?));
                                     }
                                     "clear" if args.is_empty() => {
-                                        return Ok(Some(self.lower_collection_clear(object, false)?));
+                                        return Ok(Some(self.lower_collection_clear(object, false, false)?));
                                     }
                                     _ => {}
                                 }
@@ -12311,7 +12511,7 @@ impl<'a> LoweringContext<'a> {
                     }
                     // w65d: HashMap.clear() / HashMap.clone()。
                     "clear" if args.is_empty() => {
-                        return Ok(Some(self.lower_collection_clear(object, true)?));
+                        return Ok(Some(self.lower_collection_clear(object, true, false)?));
                     }
                     "clone" if args.is_empty() => {
                         return Ok(Some(self.lower_hashmap_clone(object, key_is_str)?));
@@ -15809,6 +16009,33 @@ impl<'a> LoweringContext<'a> {
                 ));
             }
         }
+        // w99b（NFC5）：i64 标量键同样走插入序快照（cjc toArray = 插入序）。
+        // Float32/Float16 的元素槽按 f64 位型存储，4 字节快照无法还原，保留下方
+        // 桶扫描路径（其迭代序不影响本批目标）。
+        {
+            let ew = elem_ty.to_wasm();
+            let ordered_ok = !matches!(elem_ty, Type::Float16 | Type::Float32)
+                && matches!(ew, ValType::I32 | ValType::I64 | ValType::F64);
+            if ordered_ok {
+                if let Some(&fi) = self.func_indices.get("__hashset_iter_array") {
+                    let (_, esize) = Self::array_elem_kind(elem_ty);
+                    let obj = self.lower_expr(object)?;
+                    let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::Call {
+                            func_idx: fi,
+                            args: vec![
+                                obj,
+                                CHIRExpr::new(CHIRExprKind::Integer(esize as i64), Type::Int32, ValType::I32),
+                                CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                            ],
+                        },
+                        Type::Array(Box::new(elem_ty.clone())),
+                        ValType::I32,
+                    ));
+                }
+            }
+        }
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let (_, esize) = Self::array_elem_kind(elem_ty);
         let obj = self.lower_expr(object)?;
@@ -16212,7 +16439,12 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// HashSet / HashMap 的 clear()：size 归零并清空全部桶状态位。
-    fn lower_collection_clear(&mut self, object: &Expr, is_map: bool) -> Result<CHIRExpr, String> {
+    fn lower_collection_clear(
+        &mut self,
+        object: &Expr,
+        is_map: bool,
+        is_set: bool,
+    ) -> Result<CHIRExpr, String> {
         use crate::ast::Type;
         let obj = self.lower_expr(object)?;
         let obj = self.insert_cast_if_needed(obj, ValType::I32);
@@ -16282,6 +16514,16 @@ impl<'a> LoweringContext<'a> {
                 CHIRExprKind::Store { ptr: Box::new(obj_get()),
                     value: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
                     offset: 24, align: 2 },
+                Type::Unit, ValType::I32)));
+        }
+        if is_set {
+            // w99b（NFC4）：HashSet.clear() 还需清空空闲槽栈深度（set[32]）。
+            // 否则清空后重插会弹出清空前遗留的槽号（相对新 olen 越界），
+            // 元素写入不可见槽位，迭代/toArray 丢失新元素。
+            stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Store { ptr: Box::new(obj_get()),
+                    value: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                    offset: 32, align: 2 },
                 Type::Unit, ValType::I32)));
         }
         Ok(CHIRExpr::new(
@@ -18862,6 +19104,65 @@ impl<'a> LoweringContext<'a> {
         r
     }
 
+    /// w99a：`f ?? g`（f: Option<函数类型>）—— 可空闭包指针：ptr != 0 取 f，否则取
+    /// g（函数值/闭包指针）。结果静态类型为函数类型，供外层 Invoke 直接
+    /// call_indirect（cjc：Some(f) 用 f，None 用 g）。返回 Ok(None) 表示非该形态。
+    fn try_lower_option_fn_coalesce(
+        &mut self,
+        option: &Expr,
+        default: &Expr,
+    ) -> Result<Option<CHIRExpr>, String> {
+        let fn_ty = match self
+            .expr_static_ast_ty(option)
+            .and_then(|t| Self::option_function_inner(&t))
+        {
+            Some(f) => f,
+            None => return Ok(None),
+        };
+        let opt_chir = self.lower_expr(option)?;
+        let opt_chir = self.insert_cast_if_needed(opt_chir, ValType::I32);
+        let default_chir = self.lower_expr(default)?;
+        let default_chir = self.insert_cast_if_needed(default_chir, ValType::I32);
+        let tmp = self.alloc_local_typed("__optfn_ptr".into(), ValType::I32);
+        let tmp_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::NotEq,
+                left: Box::new(tmp_get()),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Integer(0),
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                )),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let if_expr = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(tmp_get())),
+                },
+                else_block: Some(crate::chir::CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(default_chir)),
+                }),
+            },
+            fn_ty.clone(),
+            ValType::I32,
+        );
+        Ok(Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: opt_chir }],
+                result: Some(Box::new(if_expr)),
+            }),
+            fn_ty,
+            ValType::I32,
+        )))
+    }
+
     /// w91b(NF1)：`f?(args) ?? default` —— `f` 为 `Option<函数类型>` 时可空调用
     /// 与空值合并。`f?(args)` 的语义是「f 为 Some 则调用取返回值，否则为 None」，
     /// 与 `??` 组合即「f 为空指针则取 default，否则 call_indirect 取结果」。
@@ -18878,10 +19179,13 @@ impl<'a> LoweringContext<'a> {
         let Expr::Try(inner) = callee.as_ref() else {
             return Ok(None);
         };
-        // 仅处理 inner 静态类型为 Option<函数类型> 的形态。
+        // 仅处理 inner 静态类型为 Option<函数类型> 的形态（糖与显式注解两种表示）。
         let fn_ty = match self.expr_static_ast_ty(inner) {
-            Some(Type::Option(t)) if matches!(t.as_ref(), Type::Function { .. }) => (*t).clone(),
-            _ => return Ok(None),
+            Some(t) => match Self::option_function_inner(&t) {
+                Some(f) => f,
+                None => return Ok(None),
+            },
+            None => return Ok(None),
         };
         let Type::Function { ret, .. } = fn_ty else {
             return Ok(None);
@@ -18957,6 +19261,144 @@ impl<'a> LoweringContext<'a> {
             }
             _ => None,
         }
+    }
+
+    /// w99a：若类型是 `Option<函数类型>`（糖形态 `Type::Option(Function)` 或显式
+    /// 注解 `Option<(T)->R>` 解析出的 `Struct("Option",[Function])`），返回函数类型。
+    /// 两种形态运行时都采用「可空闭包指针」表示（None = 0，Some(f) = f 闭包指针）。
+    fn option_function_inner(ty: &crate::ast::Type) -> Option<crate::ast::Type> {
+        match ty {
+            crate::ast::Type::Option(inner)
+                if matches!(inner.as_ref(), crate::ast::Type::Function { .. }) =>
+            {
+                Some((**inner).clone())
+            }
+            crate::ast::Type::Struct(name, args)
+                if name == "Option"
+                    && args.len() == 1
+                    && matches!(&args[0], crate::ast::Type::Function { .. }) =>
+            {
+                Some(args[0].clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// w99a：可选链方法调用 `recv?.method(args)`（recv: Option<用户类> 的装箱表示
+    /// `[tag@0][payload@4]`）。Some → 解包 payload 作为接收者调用方法，并把返回值
+    /// 包成 `Some(R)`；None → `None`（cjc：`Some(Box)?.score(2)` → `Some(12)`，
+    /// `None?.score(2)` → `None`，RHS 实参不执行）。
+    ///
+    /// 实现方式：把解包得到的 payload 登记为合成局部变量，再以它为接收者合成
+    /// 普通 `MethodCall`（optional=false）交给既有方法派发路径降低，从而复用
+    /// 重载/虚派发/泛型单态化逻辑。
+    fn lower_optional_method_call(
+        &mut self,
+        object: &Expr,
+        payload_ty: &crate::ast::Type,
+        method: &str,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) -> Result<CHIRExpr, String> {
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let ptr = self.alloc_local_typed("__optmc_ptr".into(), ValType::I32);
+        let ptr_get = || CHIRExpr::new(CHIRExprKind::Local(ptr), crate::ast::Type::Int32, ValType::I32);
+        let tag = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 },
+            crate::ast::Type::Int32, ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Eq,
+                left: Box::new(tag),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Integer(1),
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                )),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let recv = self.alloc_local_typed("__optmc_recv".into(), ValType::I32);
+        let recv_load = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align: 2 },
+            payload_ty.clone(),
+            ValType::I32,
+        );
+        // 合成接收者局部变量（唯一名，避免与用户变量冲突）。
+        let recv_name = format!("__optmc_recv_{}", recv);
+        self.local_map.insert(recv_name.clone(), recv);
+        self.local_ast_types.insert(recv_name.clone(), payload_ty.clone());
+        let call_ast = Expr::MethodCall {
+            object: Box::new(Expr::Var(recv_name)),
+            method: method.to_string(),
+            args: args.to_vec(),
+            named_args: named_args.to_vec(),
+            type_args: None,
+            optional: false,
+        };
+        let call = self.lower_expr(&call_ast)?;
+        let ret_ty = call.ty.clone();
+        if matches!(ret_ty, crate::ast::Type::Unit | crate::ast::Type::Nothing) {
+            // Unit 返回：Some 时调用、None 时跳过；结果按 Unit（不构造 Option<Unit>）。
+            let then_block = crate::chir::CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: recv, value: recv_load }],
+                result: Some(Box::new(call)),
+            };
+            let if_expr = CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(cond),
+                    then_block,
+                    else_block: Some(crate::chir::CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(0),
+                            crate::ast::Type::Unit,
+                            ValType::I32,
+                        ))),
+                    }),
+                },
+                crate::ast::Type::Unit,
+                ValType::I32,
+            );
+            return Ok(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Let { local_idx: ptr, value: obj }],
+                    result: Some(Box::new(if_expr)),
+                }),
+                crate::ast::Type::Unit,
+                ValType::I32,
+            ));
+        }
+        let some = self.wrap_value_in_option(call, ret_ty.clone());
+        let none = self.lower_option_none(ret_ty.clone());
+        let result_ty = crate::ast::Type::Option(Box::new(ret_ty));
+        let then_block = crate::chir::CHIRBlock {
+            stmts: vec![crate::chir::CHIRStmt::Let { local_idx: recv, value: recv_load }],
+            result: Some(Box::new(some)),
+        };
+        let if_expr = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block,
+                else_block: Some(crate::chir::CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(none)),
+                }),
+            },
+            result_ty.clone(),
+            ValType::I32,
+        );
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: ptr, value: obj }],
+                result: Some(Box::new(if_expr)),
+            }),
+            result_ty,
+            ValType::I32,
+        ))
     }
 
     /// w54c: 降低 Option<T> 的内建方法 isSome / isNone / map。
@@ -26353,6 +26795,64 @@ mod tests {
         let chir = ctx.lower_expr(&expr).unwrap();
         assert_eq!(chir.ty, crate::ast::Type::Option(Box::new(crate::ast::Type::Int64)));
         assert_eq!(chir.wasm_ty, ValType::I32);
+    }
+
+    // w99a：`Option<Int64> ?? Option<Int64>` 结果保持 Option（不再固定取载荷 Int64）。
+    #[test]
+    fn test_w99a_coalesce_option_rhs_keeps_option() {
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.add_local(
+            "a".to_string(),
+            crate::ast::Type::Option(Box::new(crate::ast::Type::Int64)),
+        );
+        type_ctx.add_local(
+            "b".to_string(),
+            crate::ast::Type::Option(Box::new(crate::ast::Type::Int64)),
+        );
+        let fi = HashMap::new();
+        let fp = HashMap::new();
+        let so = HashMap::new();
+        let co = HashMap::new();
+        let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        ctx.enum_defs = vec![];
+
+        let expr = Expr::NullCoalesce {
+            option: Box::new(Expr::Var("a".to_string())),
+            default: Box::new(Expr::Var("b".to_string())),
+        };
+        let chir = ctx.lower_expr(&expr).unwrap();
+        assert_eq!(
+            chir.ty,
+            crate::ast::Type::Option(Box::new(crate::ast::Type::Int64))
+        );
+        assert_eq!(chir.wasm_ty, ValType::I32);
+    }
+
+    // w99a：`Option<函数类型>` 的糖形态与显式注解形态都识别为函数类型。
+    #[test]
+    fn test_w99a_option_function_inner_forms() {
+        let fn_ty = crate::ast::Type::Function {
+            params: vec![crate::ast::Type::Int64],
+            ret: Box::new(Some(crate::ast::Type::Int64)),
+        };
+        assert_eq!(
+            LoweringContext::option_function_inner(&crate::ast::Type::Option(Box::new(fn_ty.clone()))),
+            Some(fn_ty.clone())
+        );
+        assert_eq!(
+            LoweringContext::option_function_inner(&crate::ast::Type::Struct(
+                "Option".to_string(),
+                vec![fn_ty.clone()],
+            )),
+            Some(fn_ty)
+        );
+        assert_eq!(
+            LoweringContext::option_function_inner(&crate::ast::Type::Option(Box::new(
+                crate::ast::Type::Int64
+            ))),
+            None
+        );
     }
 
     #[test]

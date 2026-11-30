@@ -1174,6 +1174,39 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
     // ClassDef.visibility）。
     let mut ctor_map: HashMap<String, Vec<(Option<String>, Visibility, usize, usize)>> =
         HashMap::new();
+    // w99c（8.6 扩展导出）：扩展成员表。扩展成员自身的修饰符不足以判定跨包
+    // 可见性——还取决于扩展的导出面（被扩展类型 + 泛型约束 + 接口链的最低
+    // 可见性，8.6.1(2)/(3)、8.6.2(1)/(2)）与使用方 import。
+    #[derive(Clone)]
+    struct ExtMember {
+        /// 扩展声明所在包。
+        ext_pkg: Option<String>,
+        /// 成员自身修饰符（扩展方法）或 Public（经接口实现的成员）。
+        vis: Visibility,
+        /// 扩展的 where 约束类型名。
+        constraints: Vec<String>,
+        /// 扩展实现的全部接口名（空 = 直接扩展）。
+        interfaces: Vec<String>,
+        /// 被扩展的类型名。
+        target: String,
+        /// 是否为接口扩展体中自定义的成员（8.6.2(3)：仅接口成员随扩展导出）。
+        iface_own: bool,
+    }
+    let mut ext_members: HashMap<(String, String), Vec<ExtMember>> = HashMap::new();
+    // w99c：类型名（含 type alias）-> 候选声明包（扩展目标归属判定）。
+    let mut type_pkg_index: HashMap<String, Vec<Option<String>>> = HashMap::new();
+    // w99c：接口名 -> 候选声明（包、可见性、父接口名、成员名），用于接口扩展
+    // 的接口链可见性/成员映射。
+    #[derive(Clone)]
+    struct IfaceInfo {
+        pkg: Option<String>,
+        vis: Visibility,
+        parents: Vec<String>,
+        methods: Vec<String>,
+    }
+    let mut iface_info: HashMap<String, Vec<IfaceInfo>> = HashMap::new();
+    // w99c：类名 -> 父类名（扩展成员在子类接收者上的查找）。
+    let mut class_super: HashMap<String, Option<String>> = HashMap::new();
     // 位置实参区间：默认值必须位于尾部（cjc 语法约束），首个带默认值的参数之前
     // 为必需参数个数。
     fn ctor_arity_range(params: &[crate::ast::Param]) -> (usize, usize) {
@@ -1283,11 +1316,25 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
             }
         }
         for ext in &prog.extends {
+            // w99c（8.6）：扩展成员不进入普通成员表——其跨包可见性取决于扩展
+            // 导出面（类型/约束/接口链最低可见性）与使用方 import，单独记录。
+            let cons: Vec<String> = ext
+                .constraints
+                .iter()
+                .flat_map(|tc| tc.bounds.iter().cloned())
+                .collect();
             for m in &ext.methods {
-                member_map
+                ext_members
                     .entry((ext.target_type.clone(), base(&m.name)))
                     .or_default()
-                    .push((pk.clone(), m.visibility.clone()));
+                    .push(ExtMember {
+                        ext_pkg: pk.clone(),
+                        vis: m.visibility.clone(),
+                        constraints: cons.clone(),
+                        interfaces: ext.interfaces.clone(),
+                        target: ext.target_type.clone(),
+                        iface_own: !ext.interfaces.is_empty(),
+                    });
             }
         }
         // w98b：类/结构体主构造的成员变量参数（`protected var x` 等）不进入
@@ -1428,7 +1475,97 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
     }
 
     // w98b：全编译单元类型名集合（跨包接收者类型推断用）。
-    let known_type_names: HashSet<String> = type_decls.keys().cloned().collect();
+    // w99c（8.6）：扩展目标归属索引（含 type alias，`extend MyType` 常见于
+    // 别名）与接口声明索引（接口链可见性/成员映射）。
+    for (_, prog) in units {
+        let pk = pkg_key(prog);
+        if vendor(&pk) {
+            continue;
+        }
+        for name in prog
+            .classes
+            .iter()
+            .map(|c| &c.name)
+            .chain(prog.structs.iter().map(|s| &s.name))
+            .chain(prog.enums.iter().map(|e| &e.name))
+            .chain(prog.interfaces.iter().map(|i| &i.name))
+        {
+            type_pkg_index.entry(name.clone()).or_default().push(pk.clone());
+        }
+        for (n, _) in &prog.type_aliases {
+            type_pkg_index.entry(n.clone()).or_default().push(pk.clone());
+        }
+        for c in &prog.classes {
+            class_super
+                .entry(c.name.clone())
+                .or_insert_with(|| c.extends.clone());
+        }
+        for it in &prog.interfaces {
+            iface_info
+                .entry(it.name.clone())
+                .or_default()
+                .push(IfaceInfo {
+                    pkg: pk.clone(),
+                    vis: it.visibility.clone(),
+                    parents: it.parents.clone(),
+                    methods: it
+                        .methods
+                        .iter()
+                        .map(|m| m.name.rsplit('.').next().unwrap_or(&m.name).to_string())
+                        .collect(),
+                });
+        }
+    }
+    // w99c：接口扩展派生成员（8.6.2）——实现接口（含继承链）的成员在扩展目标
+    // 类型上可见。成员自身按 Public 记录，可见性由扩展导出面决定。
+    for (_, prog) in units {
+        let pk = pkg_key(prog);
+        if vendor(&pk) {
+            continue;
+        }
+        for ext in &prog.extends {
+            if ext.interfaces.is_empty() {
+                continue;
+            }
+            let cons: Vec<String> = ext
+                .constraints
+                .iter()
+                .flat_map(|tc| tc.bounds.iter().cloned())
+                .collect();
+            let mut stack: Vec<String> = ext.interfaces.clone();
+            let mut visited: HashSet<String> = HashSet::new();
+            while let Some(iname) = stack.pop() {
+                if !visited.insert(iname.clone()) {
+                    continue;
+                }
+                let Some(infos) = iface_info.get(&iname) else {
+                    continue;
+                };
+                for info in infos {
+                    for mname in &info.methods {
+                        ext_members
+                            .entry((ext.target_type.clone(), mname.clone()))
+                            .or_default()
+                            .push(ExtMember {
+                                ext_pkg: pk.clone(),
+                                vis: Visibility::Public,
+                                constraints: cons.clone(),
+                                interfaces: vec![iname.clone()],
+                                target: ext.target_type.clone(),
+                                iface_own: false,
+                            });
+                    }
+                    stack.extend(info.parents.iter().cloned());
+                }
+            }
+        }
+    }
+
+    let known_type_names: HashSet<String> = type_decls
+        .keys()
+        .chain(type_pkg_index.keys())
+        .cloned()
+        .collect();
 
     // internal 可见范围：声明所在包自身及其子包（cjc 1.0.5 实测：a.b 的
     // internal 声明可被 a.b.c 访问；反过来 a.b 不能访问 a.b.c 的 internal）。
@@ -1464,6 +1601,57 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
 
     let mut errors: Vec<String> = Vec::new();
     let mut reported: HashSet<String> = HashSet::new();
+
+    // w99c（8.1.2(15)/(18)/(19)）：孤扩禁止——接口扩展既不在被扩展类型所在包，
+    // 也不在实现接口（含全部继承链接口）所在包时必须拒绝。
+    {
+        for (path, prog) in units {
+            let pk = pkg_key(prog);
+            if out_of_scope(path) || vendor(&pk) {
+                continue;
+            }
+            for ext in &prog.extends {
+                if ext.interfaces.is_empty() {
+                    continue;
+                }
+                let Some(tps) = type_pkg_index.get(&ext.target_type) else {
+                    continue;
+                };
+                if tps.iter().any(|p| p == &pk) {
+                    continue;
+                }
+                let mut stack: Vec<String> = ext.interfaces.clone();
+                let mut visited: HashSet<String> = HashSet::new();
+                let mut bad = false;
+                while let Some(iname) = stack.pop() {
+                    if !visited.insert(iname.clone()) {
+                        continue;
+                    }
+                    let Some(infos) = iface_info.get(&iname) else {
+                        continue;
+                    };
+                    if !infos.iter().any(|i| i.pkg == pk) {
+                        bad = true;
+                        break;
+                    }
+                    for i in infos {
+                        stack.extend(i.parents.iter().cloned());
+                    }
+                }
+                if !bad {
+                    continue;
+                }
+                let key = format!("{}\u{0}orphan\u{0}{}", path, ext.target_type);
+                if !reported.insert(key) {
+                    continue;
+                }
+                errors.push(format!(
+                    "接口扩展 '{}' 为孤扩：既不在被扩展类型所在包，也不在实现接口（含继承链）所在包，禁止定义（8.1.2(15)/(18)/(19)）",
+                    ext.target_type
+                ));
+            }
+        }
+    }
 
     // w98b：import 路径解析。`package_name` 不含模块名前缀（`@Module mn`），故用
     // 已知包名做后缀对齐，切出 `(包, 尾部项路径)`。`import a.b.*` 与 `import a.b`
@@ -1821,12 +2009,178 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
             Visibility::Internal | Visibility::Private => is_sub_or_same(refp, declp),
         }
     }
+    // w99c（8.6）：扩展导出面判定辅助。
+    // 包所属模块 = 包名首段。cjc 1.0.5 实测：a.b 的 protected 顶层类型/约束在
+    // a.c 可用，而在无关包 d 报 `'I1' is not accessible in package 'a.b'`。
+    fn module_of(p: &Option<String>) -> Option<String> {
+        p.as_ref()
+            .map(|s| s.split('.').next().unwrap_or(s).to_string())
+    }
+    fn same_module(a: &Option<String>, b: &Option<String>) -> bool {
+        module_of(a) == module_of(b)
+    }
+    fn accessible_export(
+        vis: &Visibility,
+        refp: &Option<String>,
+        declp: &Option<String>,
+    ) -> bool {
+        match vis {
+            Visibility::Public => true,
+            Visibility::Protected => same_module(refp, declp),
+            Visibility::Internal => is_sub_or_same(refp, declp),
+            Visibility::Private => refp == declp,
+        }
+    }
+    fn import_sets(
+        prog: &Program,
+        known: &BTreeSet<String>,
+    ) -> (HashSet<String>, HashSet<String>) {
+        let mut imported: HashSet<String> = HashSet::new();
+        let mut wild: HashSet<String> = HashSet::new();
+        for imp in &prog.imports {
+            let Some((pkg, rest)) = resolve_import(&imp.module_path, known) else {
+                continue;
+            };
+            if let Some(items) = &imp.items {
+                for it in items {
+                    let last = it.rsplit('.').next().unwrap_or(it.as_str());
+                    if last == "*" {
+                        wild.insert(pkg.clone());
+                    } else {
+                        imported.insert(last.to_string());
+                    }
+                }
+            } else if rest.is_empty() {
+                wild.insert(pkg.clone());
+            } else {
+                let orig = rest.last().cloned().unwrap_or_default();
+                match &imp.alias {
+                    Some(a) => {
+                        imported.insert(a.clone());
+                    }
+                    None => {
+                        imported.insert(orig);
+                    }
+                }
+            }
+        }
+        (imported, wild)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn ext_export_ok(
+        e: &ExtMember,
+        refp: &Option<String>,
+        imported: &HashSet<String>,
+        wild: &HashSet<String>,
+        type_decls: &HashMap<String, Vec<PkgDecl>>,
+        type_pkg_index: &HashMap<String, Vec<Option<String>>>,
+        iface_info: &HashMap<String, Vec<IfaceInfo>>,
+    ) -> bool {
+        // 同扩展包直接可用（成员自身修饰符由调用方另判）。
+        if refp == &e.ext_pkg {
+            return true;
+        }
+        let in_ext_tree = is_sub_or_same(refp, &e.ext_pkg);
+        let tps = type_pkg_index.get(&e.target);
+        let target_builtin = tps.is_none();
+        let same_pkg_as_type = target_builtin
+            || tps
+                .map(|v| v.iter().any(|p| p == &e.ext_pkg))
+                .unwrap_or(false);
+        if e.interfaces.is_empty() && !same_pkg_as_type {
+            // 8.6.1(3)：直接扩展与类型不在同一包 → 不导出，仅扩展包（含子包）内可用。
+            return in_ext_tree;
+        }
+        if e.iface_own && !same_pkg_as_type {
+            // 8.6.2(3)：接口扩展体中自定义的成员不随扩展导出，仅扩展包内可用。
+            return in_ext_tree;
+        }
+        // 被扩展类型可见性（类型声明于扩展包时按扩展包判定）。
+        if same_pkg_as_type {
+            if let Some(cands) = type_decls.get(&e.target) {
+                let ok = cands.iter().any(|d| {
+                    d.pkg == e.ext_pkg && accessible_export(&d.vis, refp, &d.pkg)
+                });
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        let covered = |name: &str, cands: &[Option<String>]| -> bool {
+            imported.contains(name)
+                || cands.iter().any(|p| match p {
+                    Some(s) => wild.contains(s),
+                    None => false,
+                })
+                || cands.iter().any(|p| p == refp)
+        };
+        // 泛型约束：全部可见且已导入（8.6.1(2)/8.6.2(2) 的约束可见性）。
+        for c in &e.constraints {
+            if is_builtin(c) {
+                continue;
+            }
+            let Some(cands) = type_decls.get(c) else {
+                continue;
+            };
+            if !cands
+                .iter()
+                .any(|d| accessible_export(&d.vis, refp, &d.pkg))
+            {
+                return false;
+            }
+            let pkgs: Vec<Option<String>> = cands.iter().map(|d| d.pkg.clone()).collect();
+            if !covered(c, &pkgs) {
+                return false;
+            }
+        }
+        // 8.6.2(2)：不同包的接口扩展——接口链全部可见且已导入。
+        if !e.interfaces.is_empty() && !same_pkg_as_type {
+            let mut stack: Vec<String> = e.interfaces.clone();
+            let mut visited: HashSet<String> = HashSet::new();
+            while let Some(iname) = stack.pop() {
+                if !visited.insert(iname.clone()) {
+                    continue;
+                }
+                let Some(infos) = iface_info.get(&iname) else {
+                    continue;
+                };
+                if !infos
+                    .iter()
+                    .any(|i| accessible_export(&i.vis, refp, &i.pkg))
+                {
+                    return false;
+                }
+                let pkgs: Vec<Option<String>> = infos.iter().map(|i| i.pkg.clone()).collect();
+                if !covered(&iname, &pkgs) {
+                    return false;
+                }
+                for i in infos {
+                    stack.extend(i.parents.iter().cloned());
+                }
+            }
+        }
+        true
+    }
+    // 扩展成员跨包可见性：仅 public 跨包可见；protected/internal 仅子包；
+    // private 仅同包（cjc 1.0.5 实测：子类内通过对象引用访问父类型的 protected
+    // 扩展属性亦报 `can not access field`）。
+    fn accessible_ext_member(
+        vis: &Visibility,
+        refp: &Option<String>,
+        declp: &Option<String>,
+    ) -> bool {
+        match vis {
+            Visibility::Public => true,
+            Visibility::Protected | Visibility::Internal | Visibility::Private => {
+                is_sub_or_same(refp, declp)
+            }
+        }
+    }
     for (path, prog) in units {
         let pk = pkg_key(prog);
         if out_of_scope(path) || vendor(&pk) {
             continue;
         }
-        // 本文件声明的父类型集合（用于 protected 成员的子类豁免）。
         let mut unit_supers: HashSet<String> = HashSet::new();
         for c in &prog.classes {
             if let Some(e) = &c.extends {
@@ -1837,21 +2191,71 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
         for it in &prog.interfaces {
             unit_supers.extend(it.parents.iter().cloned());
         }
+        let (imported, wild) = import_sets(prog, &known_pkgs);
         for (ty, mem) in crate::sema::collect_member_accesses(prog, &known_type_names) {
             if is_builtin(&ty) {
                 continue;
             }
-            let Some(entries) = member_map.get(&(ty.clone(), mem.clone())) else {
-                continue;
-            };
             let has_subtype = unit_supers.contains(&ty);
-            if entries
-                .iter()
-                .any(|(p, v)| accessible_member(v, &pk, p, has_subtype))
-            {
+            let normal_ok = member_map
+                .get(&(ty.clone(), mem.clone()))
+                .map(|es| {
+                    es.iter()
+                        .any(|(p, v)| accessible_member(v, &pk, p, has_subtype))
+                })
+                .unwrap_or(false);
+            if normal_ok {
                 continue;
             }
-            let mut cand: Vec<String> = entries.iter().map(|(p, _)| pkg_disp(p)).collect();
+            // 扩展可附着在接收者类型的父类型上（子类接收者访问父类型扩展成员）。
+            let mut chain: Vec<String> = vec![ty.clone()];
+            let mut cur = class_super.get(&ty).cloned().flatten();
+            let mut guard = 0;
+            while let Some(s) = cur {
+                if guard >= 8 || chain.contains(&s) {
+                    break;
+                }
+                chain.push(s.clone());
+                cur = class_super.get(&s).cloned().flatten();
+                guard += 1;
+            }
+            let ext_ok = chain.iter().any(|t| {
+                ext_members
+                    .get(&(t.clone(), mem.clone()))
+                    .map(|es| {
+                        es.iter().any(|e| {
+                            accessible_ext_member(&e.vis, &pk, &e.ext_pkg)
+                                && ext_export_ok(
+                                    e,
+                                    &pk,
+                                    &imported,
+                                    &wild,
+                                    &type_decls,
+                                    &type_pkg_index,
+                                    &iface_info,
+                                )
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+            if ext_ok {
+                continue;
+            }
+            let normal_entries = member_map.get(&(ty.clone(), mem.clone()));
+            let mut ext_entries: Vec<&ExtMember> = Vec::new();
+            for t in &chain {
+                if let Some(es) = ext_members.get(&(t.clone(), mem.clone())) {
+                    ext_entries.extend(es.iter());
+                }
+            }
+            if normal_entries.is_none() && ext_entries.is_empty() {
+                continue;
+            }
+            let mut cand: Vec<String> = Vec::new();
+            if let Some(es) = normal_entries {
+                cand.extend(es.iter().map(|(p, _)| pkg_disp(p)));
+            }
+            cand.extend(ext_entries.iter().map(|e| pkg_disp(&e.ext_pkg)));
             cand.sort();
             cand.dedup();
             let key = format!("{}\u{0}mem\u{0}{}\u{0}{}", path, ty, mem);
@@ -1865,6 +2269,79 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 cand.join("/"),
                 pkg_disp(&pk)
             ));
+        }
+        // w99c（8.2.1.1(5)）：子类方法体内对父类型扩展成员的裸调用（this 接收者）。
+        // 仅判定扩展成员，避免误伤同包子类型自身的局部函数/方法。
+        for c in &prog.classes {
+            let Some(sup) = c.extends.clone() else {
+                continue;
+            };
+            if is_builtin(&sup) {
+                continue;
+            }
+            let mut own: HashSet<String> = HashSet::new();
+            for m in &c.methods {
+                own.insert(
+                    m.func
+                        .name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&m.func.name)
+                        .to_string(),
+                );
+            }
+            for f in &c.fields {
+                own.insert(f.name.clone());
+            }
+            let mut names: Vec<String> = Vec::new();
+            for m in &c.methods {
+                for n in crate::sema::order_call_names_in_body(&m.func.body) {
+                    if !n.contains('.') {
+                        names.push(n);
+                    }
+                }
+            }
+            names.sort();
+            names.dedup();
+            for n in names {
+                if own.contains(&n) || is_builtin(&n) {
+                    continue;
+                }
+                if names_by_pkg
+                    .get(&pk)
+                    .map(|s| s.contains(&n))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Some(es) = ext_members.get(&(sup.clone(), n.clone())) else {
+                    continue;
+                };
+                let ok = es.iter().any(|e| {
+                    // 裸调用接收者为 this（子类），protected 成员对子类可见。
+                    accessible_member(&e.vis, &pk, &e.ext_pkg, true)
+                        && ext_export_ok(
+                            e,
+                            &pk,
+                            &imported,
+                            &wild,
+                            &type_decls,
+                            &type_pkg_index,
+                            &iface_info,
+                        )
+                });
+                if ok {
+                    continue;
+                }
+                let key = format!("{}\u{0}bare\u{0}{}\u{0}{}", path, sup, n);
+                if !reported.insert(key) {
+                    continue;
+                }
+                errors.push(format!(
+                    "跨包访问不可见扩展成员 '{}.{}'：子类 '{}' 方法体内裸调用，扩展未导出/未导入或成员非 public（8.2.1.1(5)）",
+                    sup, n, c.name
+                ));
+            }
         }
     }
 
@@ -3172,6 +3649,104 @@ mod w86b_visibility_tests {
         ];
         let e = errs(&units);
         assert!(!e.is_empty(), "private member cross-package should be rejected: {:?}", e);
+    }
+
+    #[test]
+    fn w99c_reject_direct_ext_protected_constraint_cross_module() {
+        // 8.6.1(2)：扩展导出面 = 类型与泛型约束的最低可见性；protected 约束
+        // 仅同模块可见（cjc 1.0.5 实测 package d 报 `'I1' is not accessible`）。
+        let units = vec![
+            unit(
+                "aux.cj",
+                "package a.b\npublic interface I1 {}\nprotected interface I2 {}\n\
+                 public class C<T> {}\nextend<T> C<T> where T <: I1 & I2 {\n    public func f(): Int64 { 1 }\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "package d\nimport a.b.{C,I1,I2}\nfunc main() { let c = C<Int64>(); print(c.f()) }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            !e.is_empty(),
+            "protected constraint should block cross-module extension use: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w99c_reject_ext_constraint_not_imported() {
+        // cjc 1.0.5：跨包使用扩展时，约束类型必须 import（note: import 'Interface-I3'）。
+        let aux = "package a.b\npublic interface I1 {}\npublic class C<T> {}\n\
+                   extend<T> C<T> where T <: I1 {\n    public func f(): Int64 { 1 }\n}\n";
+        let units = vec![
+            unit("aux.cj", aux),
+            unit(
+                "main.cj",
+                "package a.c\nimport a.b.C\nfunc main() { let c = C<Int64>(); print(c.f()) }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            !e.is_empty(),
+            "extension use without importing constraint should be rejected: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w99c_accept_ext_constraints_imported() {
+        let aux = "package a.b\npublic interface I1 {}\nprotected interface I2 {}\npublic class C<T> {}\n\
+                   extend<T> C<T> where T <: I1 & I2 {\n    public func f(): Int64 { 1 }\n}\n";
+        let units = vec![
+            unit("aux.cj", aux),
+            unit(
+                "main.cj",
+                "package a.c\nimport a.b.{C,I1,I2}\nfunc main() { let c = C<Int64>(); print(c.f()) }\n",
+            ),
+        ];
+        assert!(
+            errs(&units).is_empty(),
+            "imported constraints in same module should be accepted"
+        );
+    }
+
+    #[test]
+    fn w99c_reject_direct_ext_defined_in_other_package() {
+        // 8.6.1(3)：直接扩展与类型不在同一包 → 不导出。
+        let units = vec![
+            unit("t.cj", "package pkg1\npublic class A {}\n"),
+            unit(
+                "e.cj",
+                "package pkg2\nimport pkg1.*\nextend A {\n    public func f(): Int64 { 2 }\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "package pkg3\nimport pkg1.*\nimport pkg2.*\n\
+                 func main() { let a = A(); print(a.f()) }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            !e.is_empty(),
+            "extension from a different package must not be exported: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w99c_reject_orphan_interface_extension() {
+        // 8.1.2(15)/(18)/(19)：接口扩展必须与类型或某接口同包。
+        let units = vec![
+            unit("t.cj", "package pkg1\npublic class A {}\n"),
+            unit("i.cj", "package pkg2\npublic interface I {}\n"),
+            unit(
+                "e.cj",
+                "package pkg3\nimport pkg1.*\nimport pkg2.*\nextend A <: I {}\nfunc main() {}\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(!e.is_empty(), "orphan interface extension should be rejected: {:?}", e);
     }
 
     #[test]

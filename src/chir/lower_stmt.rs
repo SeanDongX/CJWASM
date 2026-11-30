@@ -866,6 +866,57 @@ impl<'a> LoweringContext<'a> {
                                     crate::ast::Type::Array(Box::new(elem.clone())),
                                     wasm_encoder::ValType::I32,
                                 ));
+                            } else if self.func_indices.contains_key("__hashset_iter_array") {
+                                // w99b（NFC5）：i64 标量键（Int64/UInt64/Float64 等）同样
+                                // 按插入序快照迭代（cjc 迭代 = 插入序）。Float32/Float16
+                                // 元素槽按 f64 位型存储，4 字节快照无法直接还原，保留旧
+                                // 桶扫描路径。
+                                let ew = elem.to_wasm();
+                                let ordered_ok = !matches!(
+                                    elem,
+                                    crate::ast::Type::Float16 | crate::ast::Type::Float32
+                                ) && matches!(
+                                    ew,
+                                    wasm_encoder::ValType::I32
+                                        | wasm_encoder::ValType::I64
+                                        | wasm_encoder::ValType::F64
+                                );
+                                if ordered_ok {
+                                    let fi = self.func_indices["__hashset_iter_array"];
+                                    let esize = if matches!(
+                                        ew,
+                                        wasm_encoder::ValType::I64 | wasm_encoder::ValType::F64
+                                    ) {
+                                        8i64
+                                    } else {
+                                        4i64
+                                    };
+                                    let set_i32 = self.insert_cast_if_needed(
+                                        set_chir,
+                                        wasm_encoder::ValType::I32,
+                                    );
+                                    set_ord_arr = Some(crate::chir::CHIRExpr::new(
+                                        crate::chir::CHIRExprKind::Call {
+                                            func_idx: fi,
+                                            args: vec![
+                                                set_i32,
+                                                crate::chir::CHIRExpr::int_const(
+                                                    esize,
+                                                    crate::ast::Type::Int32,
+                                                ),
+                                                crate::chir::CHIRExpr::int_const(
+                                                    0,
+                                                    crate::ast::Type::Int32,
+                                                ),
+                                            ],
+                                        },
+                                        crate::ast::Type::Array(Box::new(elem.clone())),
+                                        wasm_encoder::ValType::I32,
+                                    ));
+                                } else {
+                                    let stmt = self.lower_for_hashset(var, set_chir, elem, body)?;
+                                    return Ok(stmt);
+                                }
                             } else {
                                 let stmt = self.lower_for_hashset(var, set_chir, elem, body)?;
                                 return Ok(stmt);
