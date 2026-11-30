@@ -1777,6 +1777,8 @@ impl<'a> LoweringContext<'a> {
                 let idx = self.lower_expr(index)?;
                 let idx = self.insert_cast_if_needed(idx, wasm_encoder::ValType::I64);
                 let val = self.lower_expr(value)?;
+                // w106c：值语义 struct 元素按值拷贝后再写入。
+                let val = self.copy_container_payload_value(val)?;
                 // w55c: 浮点元素按位重解释为 i64 槽。
                 let val = if matches!(elem_wasm, wasm_encoder::ValType::F32 | wasm_encoder::ValType::F64) {
                     self.float_value_to_i64_slot(val)
@@ -1881,6 +1883,8 @@ impl<'a> LoweringContext<'a> {
             self.insert_cast_if_needed(key, wasm_encoder::ValType::I64)
         };
         let val = self.lower_expr(value)?;
+        // w106c：值语义 struct 值按值拷贝后再入表。
+        let val = self.copy_container_payload_value(val)?;
         let val = if matches!(val_wasm, wasm_encoder::ValType::F32 | wasm_encoder::ValType::F64) {
             self.float_value_to_i64_slot(val)
         } else {

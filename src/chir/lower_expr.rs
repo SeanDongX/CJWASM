@@ -1080,6 +1080,29 @@ impl<'a> LoweringContext<'a> {
         Ok(val)
     }
 
+    /// w106c：容器插入点（ArrayList/ArrayStack/LinkedList 的 add/append/push、
+    /// `list[i] = v`、`map[k] = v` / `map.put` 的值）的值语义载荷拷贝。cjc 容器
+    /// 按值保存 struct 元素（GC 阶段 20：`ArrayList<接口>.add(变量)` 元素会随源
+    /// 变量改动而变）。按实参静态类型判定：仅值语义 struct 复制对象；class /
+    /// String / 数组等引用语义保持指针。接口元素以「RTTI 头 + 字段块」表示，
+    /// 复制整块即得到独立的接口值（只对值类型实现者成立，class 不被判定为
+    /// 值语义 struct，天然跳过）。
+    pub(crate) fn copy_container_payload_value(
+        &mut self,
+        val: CHIRExpr,
+    ) -> Result<CHIRExpr, String> {
+        let struct_ty = match &val.ty {
+            crate::ast::Type::Struct(name, args) if self.is_value_struct(name) => {
+                Some(crate::ast::Type::Struct(name.clone(), args.clone()))
+            }
+            _ => None,
+        };
+        if let Some(ty) = struct_ty {
+            return self.copy_struct_value_typed(val, &ty);
+        }
+        Ok(val)
+    }
+
     /// w105d：`Option<T>` 的 Some 载荷值语义拷贝。cjc 中 `Some(x)` 复制值语义
     /// 载荷（GC 阶段 19 alias.cj：struct 实现者经接口进 Option 后仍按值语义）。
     /// - T 为值语义 struct：复用 `copy_struct_value_typed` 深拷贝（含 RTTI 头）。
@@ -1529,6 +1552,9 @@ impl<'a> LoweringContext<'a> {
         default_expr: &crate::ast::Expr,
         param_defs: &[crate::ast::Param],
         args_chir: &mut [CHIRExpr],
+        // w106d：默认值形参的 Float16 期望上下文（仅 Float16 时传入，其余保持
+        // 既有按通用 `lower_expr` 求值的行为）。
+        f16_expected: Option<&crate::ast::Type>,
     ) -> Result<CHIRExpr, String> {
         let mut used: Vec<String> = Vec::new();
         crate::chir::lower::collect_used_vars_expr(default_expr, &mut used);
@@ -1568,7 +1594,7 @@ impl<'a> LoweringContext<'a> {
         }
         // 注入类型覆盖，求值默认值表达式，再恢复现场。
         let prev_overlay = std::mem::replace(&mut self.default_param_ty_overlay, overlay);
-        let result = self.lower_expr(default_expr);
+        let result = self.lower_expr_expected(default_expr, f16_expected);
         self.default_param_ty_overlay = prev_overlay;
         for (name, prev_slot, prev_ty) in saved {
             match prev_slot {
@@ -5131,7 +5157,13 @@ impl<'a> LoweringContext<'a> {
                                 self.lower_expr_expected(val_expr, Some(&param_def.ty))?
                             } else if let Some(default_expr) = &param_def.default {
                                 // 使用参数的默认值（w90b D4：前序形参绑定到实参值）
-                                self.lower_default_param_expr(default_expr, param_defs, &mut args_chir)?
+                                self.lower_default_param_expr(
+                                    default_expr,
+                                    param_defs,
+                                    &mut args_chir,
+                                    matches!(param_def.ty, crate::ast::Type::Float16)
+                                        .then_some(&param_def.ty),
+                                )?
                             } else {
                                 // 无默认值：生成对应类型零值
                                 let wt = param_def.ty.to_wasm();
@@ -5175,7 +5207,13 @@ impl<'a> LoweringContext<'a> {
                                     self.lower_expr(val_expr)?
                                 } else if let Some(default_expr) = &param_def.default {
                                     // w90b D4：前序形参绑定到已求值实参
-                                    self.lower_default_param_expr(default_expr, param_defs, &mut args_chir)?
+                                    self.lower_default_param_expr(
+                                        default_expr,
+                                        param_defs,
+                                        &mut args_chir,
+                                        matches!(param_def.ty, crate::ast::Type::Float16)
+                                            .then_some(&param_def.ty),
+                                    )?
                                 } else {
                                     let wt = param_def.ty.to_wasm();
                                     let sub_ty = match wt {
@@ -7372,7 +7410,12 @@ impl<'a> LoweringContext<'a> {
                             self.lower_expr_expected(a, Some(&p.ty))?
                         } else if let Some(def) = &p.default {
                             // w90b D4：构造参数默认值同样按已绑定前序形参求值
-                            self.lower_default_param_expr(def, params, &mut out)?
+                            self.lower_default_param_expr(
+                                def,
+                                params,
+                                &mut out,
+                                matches!(p.ty, crate::ast::Type::Float16).then_some(&p.ty),
+                            )?
                         } else {
                             let sub_ty = match target_wasm {
                                 ValType::I64 => crate::ast::Type::Int64,
@@ -10087,6 +10130,12 @@ impl<'a> LoweringContext<'a> {
         let obj = self.lower_expr(object)?;
         let obj = self.insert_cast_if_needed(obj, ValType::I32);
         let val = self.lower_expr(val)?;
+        // w106c：add 时值语义 struct 元素按值拷贝（contains/remove 只读不拷贝）。
+        let val = if kind == 0 {
+            self.copy_container_payload_value(val)?
+        } else {
+            val
+        };
         let val = self.insert_cast_if_needed(val, ValType::I64);
         let obj_l = self.alloc_local_typed("__hss_obj".into(), ValType::I32);
         let val_l = self.alloc_local_typed("__hss_val".into(), ValType::I64);
@@ -10175,6 +10224,8 @@ impl<'a> LoweringContext<'a> {
         match kind {
             0 => {
                 let val_e = self.lower_expr(val.ok_or_else(|| "HashMap.put 缺少值".to_string())?)?;
+                // w106c：值语义 struct 值按值拷贝后再入表。
+                let val_e = self.copy_container_payload_value(val_e)?;
                 let val_e = match val_ty.map(|t| t.to_wasm()) {
                     Some(ValType::F32) | Some(ValType::F64) => self.float_value_to_i64_slot(val_e),
                     _ => self.insert_cast_if_needed(val_e, ValType::I64),
@@ -11769,6 +11820,8 @@ impl<'a> LoweringContext<'a> {
                             let obj = self.lower_expr(object)?;
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             let arg = self.lower_expr(&args[0])?;
+                            // w106c：值语义 struct 元素按值拷贝（接口/直接元素均适用）。
+                            let arg = self.copy_container_payload_value(arg)?;
                             // w76b（D6）：元素类型 Any 时装箱（`ArrayList<Any>.add(1)`
                             // 须存 Any 盒，后续下标取出的 `as` 才能按盒 tag 判型）。
                             let arg = self.coerce_value_to_any(arg, Some(&elem));
@@ -11824,6 +11877,8 @@ impl<'a> LoweringContext<'a> {
                             let obj = self.lower_expr(object)?;
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             let arg = self.lower_expr(&args[0])?;
+                            // w106c：值语义 struct 元素按值拷贝。
+                            let arg = self.copy_container_payload_value(arg)?;
                             // w76b（D6）：ArrayList<Any>.append 同样按元素类型装箱。
                             let arg = self.coerce_value_to_any(arg, Some(&elem));
                             let arg = if matches!(elem_wasm, ValType::F32 | ValType::F64) {
@@ -11882,6 +11937,8 @@ impl<'a> LoweringContext<'a> {
                             let idx = self.lower_expr(&args[0])?;
                             let idx = self.insert_cast_if_needed(idx, ValType::I64);
                             let val = self.lower_expr(&args[1])?;
+                            // w106c：值语义 struct 元素按值拷贝。
+                            let val = self.copy_container_payload_value(val)?;
                             let val = if matches!(elem_wasm, ValType::F32 | ValType::F64) {
                                 self.float_value_to_i64_slot(val)
                             } else {
@@ -12184,6 +12241,8 @@ impl<'a> LoweringContext<'a> {
                                             let obj = self.lower_expr(object)?;
                                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                                             let val = self.lower_expr(&args[0])?;
+                                            // w106c：值语义 struct 元素按值拷贝。
+                                            let val = self.copy_container_payload_value(val)?;
                                             let val = self.insert_cast_if_needed(val, ValType::I64);
                                             return Ok(Some(CHIRExpr::new(
                                                 CHIRExprKind::Call { func_idx, args: vec![obj, val] },
@@ -12217,6 +12276,8 @@ impl<'a> LoweringContext<'a> {
                                     "append" | "addLast" if args.len() == 1 => {
                                         if let Some(&func_idx) = self.func_indices.get("__arraylist_append") {
                                             let val = self.lower_expr(&args[0])?;
+                                            // w106c：值语义 struct 元素按值拷贝。
+                                            let val = self.copy_container_payload_value(val)?;
                                             let val = self.insert_cast_if_needed(val, ValType::I64);
                                             return Ok(Some(CHIRExpr::new(
                                                 CHIRExprKind::Call { func_idx, args: vec![obj, val] },
@@ -12233,6 +12294,8 @@ impl<'a> LoweringContext<'a> {
                                             self.func_indices.get("__arraylist_set"),
                                         ) {
                                             let val = self.lower_expr(&args[0])?;
+                                            // w106c：值语义 struct 元素按值拷贝。
+                                            let val = self.copy_container_payload_value(val)?;
                                             let val = self.insert_cast_if_needed(val, ValType::I64);
                                             let ptr_local = self.alloc_local_typed(format!("__tmp_{}", self.next_local), ValType::I32);
                                             let val_local = self.alloc_local_typed(format!("__tmp_{}", self.next_local), ValType::I64);
@@ -12562,6 +12625,8 @@ impl<'a> LoweringContext<'a> {
                                 self.insert_cast_if_needed(key, ValType::I64)
                             };
                             let val = self.lower_expr(&args[1])?;
+                            // w106c：值语义 struct 值按值拷贝后再入表。
+                            let val = self.copy_container_payload_value(val)?;
                             let val = self.insert_cast_if_needed(val, ValType::I64);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj, key, val] },
@@ -12650,6 +12715,8 @@ impl<'a> LoweringContext<'a> {
                             let key = self.lower_expr(&args[0])?;
                             let key = self.insert_cast_if_needed(key, key_wasm);
                             let val = self.lower_expr(&args[1])?;
+                            // w106c：值语义 struct 值按值拷贝后再入表。
+                            let val = self.copy_container_payload_value(val)?;
                             let val = self.insert_cast_if_needed(val, ValType::I64);
                             let obj_l = self.alloc_local_typed("__hmai_obj".into(), ValType::I32);
                             let key_l = self.alloc_local_typed("__hmai_key".into(), key_wasm);
@@ -21508,27 +21575,34 @@ impl<'a> LoweringContext<'a> {
         None
     }
 
-    /// w105b：混合实现者接口中「无载荷枚举实现者」的唯一派发目标。
+    /// w105b / w106b：混合实现者接口中「枚举实现者」的唯一派发目标。
     ///
-    /// 当 `static_cls`（接口）的全部枚举实现者都是无载荷枚举（值以内联判别值
-    /// `[0, 变体数)` 表示）且解析到同一实现函数时，返回 `(函数索引, 修饰名)`：
-    /// 供 `build_virtual_dispatch_args` 在 type-id 链之前插入
-    /// `receiver < ENUM_DISC_LIMIT` 分支，从而让 enum 值运行期可靠分流到枚举
-    /// 实现（d03/d05：struct/class 实现者为堆指针，与之错开）。
+    /// 返回 `(函数索引, 修饰名, boxed, span)`：
+    /// - `boxed=false`：无载荷枚举，值以内联判别值 `[0, 变体数)` 表示；
+    ///   `build_virtual_dispatch_args` 在 type-id 链**外层**插入
+    ///   `receiver < ENUM_DISC_LIMIT` 分支（d03/d05：struct/class 实现者是堆指针）。
+    /// - `boxed=true`：含载荷枚举，值是指向 `[判别值@0][载荷@4]` 堆块的指针；
+    ///   调用方在 type-id 链**内层兜底**插入 `load(receiver+0) < ENUM_DISC_LIMIT`
+    ///   分支（精确 type-id 分支在前，故不会与 class/struct 候选混淆；w106b：
+    ///   此前带载荷枚举被整体排除出候选集，`distinct` 塌缩为 struct 单实现后
+    ///   静态直派到 struct，枚举值被当成 struct 指针读字段）。
+    /// - `span`：枚举变体数上界（boxed 时须与候选 type-id 区间做碰撞检查）。
     ///
     /// 以下情况返回 None（保持既有派发行为，作为文档化限制）：
-    /// - 任一枚举实现者带载荷（值是指针，`receiver < LIMIT` 无法区分）；
-    /// - 枚举实现者解析到多个不同实现（内联判别值跨枚举重叠，无法按值区分）；
+    /// - 枚举实现者解析到多个不同实现（判别值跨枚举重叠，无法按值区分）；
     /// - 变体数 > `ENUM_DISC_LIMIT`（判别值可能落入指针地址区间）；
+    /// - 枚举实现者表示混合（内联与带载荷并存，单一分支无法同时覆盖）；
     /// - 枚举实例无对应 `EnumDef`（如泛型单态化实例 `Box$Int64`）或解析失败。
     fn enum_dispatch_candidate(
         &self,
         static_cls: &str,
         method: &str,
         arity: usize,
-    ) -> Option<(u32, String)> {
+    ) -> Option<(u32, String, bool, i64)> {
         let mut fis: Vec<u32> = Vec::new();
         let mut key: Option<String> = None;
+        let mut boxed: Option<bool> = None;
+        let mut span: i64 = 0;
         for (en, iface) in &self.class_dispatch.enum_impls {
             if !(iface.as_str() == static_cls
                 || self.class_dispatch.is_subtype(iface.as_str(), static_cls))
@@ -21538,12 +21612,16 @@ impl<'a> LoweringContext<'a> {
             let Some(ed) = self.enum_defs.iter().find(|e| &e.name == en) else {
                 return None;
             };
-            if ed.has_payload() {
+            let vc = ed.variants.len() as i64;
+            if vc > ENUM_DISC_LIMIT {
                 return None;
             }
-            if ed.variants.len() as i64 > ENUM_DISC_LIMIT {
-                return None;
+            let this_boxed = ed.has_payload();
+            match boxed {
+                Some(b) if b != this_boxed => return None,
+                _ => boxed = Some(this_boxed),
             }
+            span = span.max(vc);
             let Some((fi, k)) = self.resolve_class_method(en, method, arity) else {
                 return None;
             };
@@ -21555,7 +21633,7 @@ impl<'a> LoweringContext<'a> {
             }
         }
         if fis.len() == 1 {
-            Some((fis[0], key.unwrap_or_default()))
+            Some((fis[0], key.unwrap_or_default(), boxed.unwrap_or(false), span))
         } else {
             None
         }
@@ -22001,13 +22079,20 @@ impl<'a> LoweringContext<'a> {
                 ret_ty, ret_wasm,
             ));
         }
-        // w105b：混合实现者中的无载荷枚举实现者（值 = 内联判别值，见 ENUM_DISC_LIMIT）。
-        // 与类/结构体候选合并入 `distinct`：若与指针候选同实现则仍可静态直调，
-        // 否则在下方 type-id 链外层追加「枚举值」分支。
-        let enum_branch: Option<(u32, String)> =
+        // w105b / w106b：混合实现者中的枚举实现者。无载荷枚举值为内联判别值
+        // （< ENUM_DISC_LIMIT）；带载荷枚举值是指向 `[判别值@0][载荷@4]` 堆块的
+        // 指针。与类/结构体候选合并入 `distinct`：若与指针候选同实现则仍可静态
+        // 直调，否则在下方 type-id 链追加「枚举值」分支。
+        let enum_branch: Option<(u32, String, bool, i64)> =
             self.enum_dispatch_candidate(static_cls, method, arity);
+        // w106b：带载荷枚举值的 head 判别值可能与某个 class/struct 候选的
+        // type-id 区间重叠——精确 type-id 分支在前，无法再按判别值兜底；此类
+        // 歧义放弃枚举分支，保持既有派发行为（文档化限制）。
+        let enum_branch = enum_branch.filter(|(_, _, boxed, span)| {
+            !*boxed || !cands.iter().any(|(id, _, _)| *id >= 0 && *id < *span)
+        });
         let mut distinct: Vec<u32> = cands.iter().map(|&(_, f, _)| f).collect();
-        if let Some((efi, _)) = &enum_branch {
+        if let Some((efi, _, _, _)) = &enum_branch {
             distinct.push(*efi);
         }
         distinct.sort_unstable();
@@ -22038,6 +22123,33 @@ impl<'a> LoweringContext<'a> {
         } else {
             self.chir_zero(ret_wasm)
         };
+        // w106b：带载荷枚举值（boxed）兜底——精确 type-id 分支均未命中后，再按
+        // head 判别值分流（判别值恒在 [0, 变体数) < ENUM_DISC_LIMIT；class/struct
+        // 对象的 head 是其 type-id，已在上方精确分支命中）。置于 type-id 链
+        // **内层**，故不与小 type-id 的 class 候选混淆。
+        if let Some((efi, _, true, _)) = &enum_branch {
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Lt,
+                    left: Box::new(tag()),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(ENUM_DISC_LIMIT),
+                        crate::ast::Type::Int32, ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool, ValType::I32,
+            );
+            let call = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: *efi, args: recv_args.clone() },
+                ret_ty.clone(), ret_wasm,
+            );
+            let then_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(call)) };
+            let else_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(acc)) };
+            acc = CHIRExpr::new(
+                CHIRExprKind::If { cond: Box::new(cond), then_block, else_block: Some(else_block) },
+                ret_ty.clone(), ret_wasm,
+            );
+        }
         for (id, fi, _key) in cands.iter().rev() {
             let cond = CHIRExpr::new(
                 CHIRExprKind::Binary {
@@ -22058,9 +22170,9 @@ impl<'a> LoweringContext<'a> {
                 ret_ty.clone(), ret_wasm,
             );
         }
-        // w105b：枚举值（无载荷，receiver < ENUM_DISC_LIMIT）置于最外层先判定，
-        // 避免把内联判别值当指针读取 type-id 头；指针候选（>= 128）走 else 链。
-        if let Some((efi, _)) = &enum_branch {
+        // w105b：无载荷枚举值（内联判别值，receiver < ENUM_DISC_LIMIT）置于最外层
+        // 先判定，避免把内联判别值当指针读取 type-id 头；指针候选（>= 128）走 else 链。
+        if let Some((efi, _, false, _)) = &enum_branch {
             let cond = CHIRExpr::new(
                 CHIRExprKind::Binary {
                     op: crate::ast::BinOp::Lt,
@@ -28458,5 +28570,46 @@ mod tests {
         let f = p.functions.iter().find(|f| f.name == "main").unwrap();
         let dbg = format!("{:?}", f.body);
         assert_eq!(dbg.matches("While").count(), 2, "Some(带载荷 enum) 应生成 12B 盒复制循环");
+    }
+
+    #[test]
+    fn test_w106c_arraylist_add_copies_value_struct() {
+        // w106c：ArrayList.add(struct 变量) 须按值拷贝元素（While 计数：
+        // main epilogue 1 + `var p = P(1)` 绑定拷贝 1 + add 元素拷贝 1 = 3）。
+        let p = parse_and_lower(
+            "struct P {\n  var x: Int64\n  init(x: Int64) { this.x = x }\n}\nmain() {\n  var p = P(1)\n  var l = ArrayList<P>()\n  l.add(p)\n}\n",
+        );
+        let f = p.functions.iter().find(|f| f.name == "main").unwrap();
+        let dbg = format!("{:?}", f.body);
+        assert_eq!(dbg.matches("While").count(), 3, "ArrayList.add(struct) 应额外生成值拷贝循环");
+    }
+
+    #[test]
+    fn test_w106c_arraylist_add_scalar_no_copy() {
+        // 标量元素不得引入复制循环（仅 main epilogue 自带的 1 个 While）。
+        let p = parse_and_lower("main() {\n  var l = ArrayList<Int64>()\n  l.add(5)\n}\n");
+        let f = p.functions.iter().find(|f| f.name == "main").unwrap();
+        let dbg = format!("{:?}", f.body);
+        assert_eq!(dbg.matches("While").count(), 1, "ArrayList<Int64>.add 不应生成复制循环");
+    }
+
+    #[test]
+    fn test_w106c_hashmap_index_assign_copies_value_struct() {
+        // w106c：HashMap[k] = struct 变量须按值拷贝值槽（epilogue 1 + 绑定 1 + 值拷贝 1）。
+        let p = parse_and_lower(
+            "struct P {\n  var x: Int64\n  init(x: Int64) { this.x = x }\n}\nmain() {\n  var p = P(1)\n  let m = HashMap<Int64, P>()\n  m[0] = p\n}\n",
+        );
+        let f = p.functions.iter().find(|f| f.name == "main").unwrap();
+        let dbg = format!("{:?}", f.body);
+        assert_eq!(dbg.matches("While").count(), 3, "HashMap[k]=struct 应额外生成值拷贝循环");
+    }
+
+    #[test]
+    fn test_w106c_hashmap_index_assign_scalar_no_copy() {
+        // 标量值槽不得引入复制循环（仅 main epilogue 自带的 1 个 While）。
+        let p = parse_and_lower("main() {\n  let m = HashMap<Int64, Int64>()\n  m[0] = 5\n}\n");
+        let f = p.functions.iter().find(|f| f.name == "main").unwrap();
+        let dbg = format!("{:?}", f.body);
+        assert_eq!(dbg.matches("While").count(), 1, "HashMap<Int64,Int64>[k]=v 不应生成复制循环");
     }
 }

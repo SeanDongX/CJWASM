@@ -21,12 +21,12 @@ pub fn optimize_program(program: &mut crate::ast::Program) {
         }
         if let Some(ref mut init) = class.init {
             for stmt in &mut init.body {
-                fold_stmt(stmt);
+                fold_stmt(stmt, false);
             }
         }
         if let Some(ref mut deinit) = class.deinit {
             for stmt in deinit {
-                fold_stmt(stmt);
+                fold_stmt(stmt, false);
             }
         }
     }
@@ -144,15 +144,22 @@ fn infer_untyped_field_types(program: &mut crate::ast::Program) {
 }
 
 fn optimize_function(func: &mut crate::ast::Function) {
+    // w106d：Float16 返回上下文——`return 0.1 + 0.2` 的纯字面量常量表达式
+    // 不能在 f64 域折叠（只做一次终末舍入会得到与 cjc 不同的 half 值），
+    // 交由 lowering 逐算子按 binary16 舍入。
+    let ret_f16 = matches!(func.return_type, Some(crate::ast::Type::Float16));
     // Pass 1: 常量折叠
     for stmt in &mut func.body {
-        fold_stmt(stmt);
+        fold_stmt(stmt, ret_f16);
     }
     for param in &mut func.params {
         if let Some(ref mut default) = param.default {
-            *default = fold_expr(default.clone());
+            // w106d：Float16 形参默认值同样按 half 上下文处理。
+            let f16 = matches!(param.ty, crate::ast::Type::Float16);
+            *default = fold_expr_ctx(default.clone(), f16);
         }
     }
+
     // Pass 2: 死代码消除 (return/break/continue 后的语句)
     eliminate_dead_code(&mut func.body);
     // Pass 3: 尾递归优化
@@ -261,34 +268,45 @@ fn optimize_tail_recursion(func: &mut crate::ast::Function) {
     ];
 }
 
-fn fold_stmt(stmt: &mut Stmt) {
+/// w106d：`ty` 是否为 Float16 上下文类型（决定常量折叠是否按 f64 域进行）。
+fn is_f16_ctx(ty: &Option<crate::ast::Type>) -> bool {
+    matches!(ty, Some(crate::ast::Type::Float16))
+}
+
+fn fold_stmt(stmt: &mut Stmt, ret_f16: bool) {
     match stmt {
-        Stmt::Let { value, .. } => *value = fold_expr(value.clone()),
-        Stmt::Var { value, .. } => *value = fold_expr(value.clone()),
+        Stmt::Let { ty, value, .. } => {
+            let f16 = is_f16_ctx(ty);
+            *value = fold_expr_ctx(value.clone(), f16)
+        }
+        Stmt::Var { ty, value, .. } => {
+            let f16 = is_f16_ctx(ty);
+            *value = fold_expr_ctx(value.clone(), f16)
+        }
         Stmt::Assign { value, .. } => *value = fold_expr(value.clone()),
         Stmt::Expr(e) => *e = fold_expr(e.clone()),
-        Stmt::Return(Some(e)) => *e = fold_expr(e.clone()),
+        Stmt::Return(Some(e)) => *e = fold_expr_ctx(e.clone(), ret_f16),
         Stmt::While { cond, body } => {
             *cond = fold_expr(cond.clone());
             for s in body {
-                fold_stmt(s);
+                fold_stmt(s, false);
             }
         }
         Stmt::WhileLet { expr, body, .. } => {
             *expr = Box::new(fold_expr((**expr).clone()));
             for s in body {
-                fold_stmt(s);
+                fold_stmt(s, false);
             }
         }
         Stmt::For { iterable, body, .. } => {
             *iterable = fold_expr(iterable.clone());
             for s in body {
-                fold_stmt(s);
+                fold_stmt(s, false);
             }
         }
         Stmt::Loop { body } => {
             for s in body {
-                fold_stmt(s);
+                fold_stmt(s, false);
             }
         }
         _ => {}
@@ -296,17 +314,31 @@ fn fold_stmt(stmt: &mut Stmt) {
 }
 
 fn fold_expr(expr: Expr) -> Expr {
+    fold_expr_ctx(expr, false)
+}
+
+/// w106d：类型感知常量折叠。`f16` 为真表示表达式处于 Float16 期望上下文
+/// （`let b: Float16 = ...` / Float16 返回 / Float16 形参默认值）：此时纯字面量
+/// 浮点二元运算不在此按 f64 折叠，而交由 CHIR lowering 逐算子按 binary16 舍入
+/// （cjc 口径：`0.1 + 0.2` → 0.299805，而非 f64 折叠后 0.300049）。
+fn fold_expr_ctx(expr: Expr, f16: bool) -> Expr {
     use crate::ast::Expr::*;
     match expr {
         Binary { op, left, right } => {
-            let left = fold_expr(*left);
-            let right = fold_expr(*right);
+            let left = fold_expr_ctx(*left, f16);
+            let right = fold_expr_ctx(*right, f16);
             match (&left, &right) {
                 (Integer(a), Integer(b)) => fold_binary_int(*a, *b, &op).unwrap_or(Binary {
                     op: op.clone(),
                     left: Box::new(left),
                     right: Box::new(right),
                 }),
+                // w106d：Float16 上下文禁用浮点常量折叠（见函数注释）。
+                (Float(_), Float(_)) if f16 => Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                },
                 (Float(x), Float(y)) => fold_binary_float(*x, *y, &op).unwrap_or(Binary {
                     op: op.clone(),
                     left: Box::new(left),
@@ -320,7 +352,7 @@ fn fold_expr(expr: Expr) -> Expr {
             }
         }
         Unary { op, expr } => {
-            let inner = fold_expr(*expr);
+            let inner = fold_expr_ctx(*expr, f16);
             match (&op, &inner) {
                 (UnaryOp::Neg, Integer(n)) => Integer(n.saturating_neg()),
                 (UnaryOp::Not, Bool(b)) => Bool(!b),
@@ -336,8 +368,8 @@ fn fold_expr(expr: Expr) -> Expr {
             else_branch,
         } => If {
             cond: Box::new(fold_expr(*cond)),
-            then_branch: Box::new(fold_expr(*then_branch)),
-            else_branch: else_branch.map(|e| Box::new(fold_expr(*e))),
+            then_branch: Box::new(fold_expr_ctx(*then_branch, f16)),
+            else_branch: else_branch.map(|e| Box::new(fold_expr_ctx(*e, f16))),
         },
         IfLet {
             pattern,
@@ -347,18 +379,18 @@ fn fold_expr(expr: Expr) -> Expr {
         } => IfLet {
             pattern,
             expr: Box::new(fold_expr(*expr)),
-            then_branch: Box::new(fold_expr(*then_branch)),
-            else_branch: else_branch.map(|e| Box::new(fold_expr(*e))),
+            then_branch: Box::new(fold_expr_ctx(*then_branch, f16)),
+            else_branch: else_branch.map(|e| Box::new(fold_expr_ctx(*e, f16))),
         },
         Block(stmts, tail) => {
             let stmts: Vec<Stmt> = stmts
                 .into_iter()
                 .map(|mut s| {
-                    fold_stmt(&mut s);
+                    fold_stmt(&mut s, false);
                     s
                 })
                 .collect();
-            let tail = tail.map(|e| Box::new(fold_expr(*e)));
+            let tail = tail.map(|e| Box::new(fold_expr_ctx(*e, f16)));
             Block(stmts, tail)
         }
         Call { name, type_args, args, named_args } => Call {
@@ -414,7 +446,7 @@ fn fold_expr(expr: Expr) -> Expr {
                 .into_iter()
                 .map(|arm| crate::ast::MatchArm {
                     guard: arm.guard.map(|g| Box::new(fold_expr(*g))),
-                    body: Box::new(fold_expr(*arm.body)),
+                    body: Box::new(fold_expr_ctx(*arm.body, f16)),
                     ..arm
                 })
                 .collect(),
@@ -449,14 +481,14 @@ fn fold_expr(expr: Expr) -> Expr {
             let body: Vec<Stmt> = body
                 .into_iter()
                 .map(|mut s| {
-                    fold_stmt(&mut s);
+                    fold_stmt(&mut s, false);
                     s
                 })
                 .collect();
             let catch_body: Vec<Stmt> = catch_body
                 .into_iter()
                 .map(|mut s| {
-                    fold_stmt(&mut s);
+                    fold_stmt(&mut s, false);
                     s
                 })
                 .collect();
@@ -464,7 +496,7 @@ fn fold_expr(expr: Expr) -> Expr {
                 stmts
                     .into_iter()
                     .map(|mut s| {
-                        fold_stmt(&mut s);
+                        fold_stmt(&mut s, false);
                         s
                     })
                     .collect()
@@ -484,7 +516,7 @@ fn fold_expr(expr: Expr) -> Expr {
                         body: c.body
                             .into_iter()
                             .map(|mut s| {
-                                fold_stmt(&mut s);
+                                fold_stmt(&mut s, false);
                                 s
                             })
                             .collect(),
@@ -844,5 +876,83 @@ mod tests {
         } else {
             panic!("Expected TryBlock");
         }
+    }
+
+    // w106d：Float16 上下文禁用浮点常量折叠（逐算子 half 舍入由 lowering 完成）。
+    fn f16_binary_add() -> Expr {
+        Expr::Binary {
+            op: BinOp::Add,
+            left: Box::new(Expr::Float(0.1)),
+            right: Box::new(Expr::Float(0.2)),
+        }
+    }
+
+    #[test]
+    fn fold_float16_let_not_folded() {
+        use crate::ast::{Pattern, Stmt, Type};
+        let mut stmt = Stmt::Let {
+            pattern: Pattern::Binding("b".to_string()),
+            ty: Some(Type::Float16),
+            value: f16_binary_add(),
+        };
+        fold_stmt(&mut stmt, false);
+        let Stmt::Let { value, .. } = stmt else { panic!("Expected Let") };
+        assert!(
+            matches!(value, Expr::Binary { op: BinOp::Add, .. }),
+            "Float16 上下文的 0.1 + 0.2 不得按 f64 折叠"
+        );
+    }
+
+    #[test]
+    fn fold_float64_let_still_folded() {
+        use crate::ast::{Pattern, Stmt, Type};
+        let mut stmt = Stmt::Let {
+            pattern: Pattern::Binding("b".to_string()),
+            ty: Some(Type::Float64),
+            value: f16_binary_add(),
+        };
+        fold_stmt(&mut stmt, false);
+        let Stmt::Let { value, .. } = stmt else { panic!("Expected Let") };
+        assert!(
+            matches!(value, Expr::Float(v) if (v - 0.30000000000000004).abs() < 1e-18),
+            "Float64 上下文仍应按 f64 折叠为 0.1 + 0.2 的 f64 值"
+        );
+    }
+
+    #[test]
+    fn fold_float16_return_not_folded() {
+        use crate::ast::Stmt;
+        let mut ret = Stmt::Return(Some(f16_binary_add()));
+        fold_stmt(&mut ret, true);
+        let Stmt::Return(Some(v)) = ret else { panic!("Expected Return") };
+        assert!(
+            matches!(v, Expr::Binary { op: BinOp::Add, .. }),
+            "Float16 返回上下文的纯字面量常量表达式不得按 f64 折叠"
+        );
+        // 非 Float16 返回上下文照常折叠。
+        let mut ret2 = Stmt::Return(Some(f16_binary_add()));
+        fold_stmt(&mut ret2, false);
+        let Stmt::Return(Some(v2)) = ret2 else { panic!("Expected Return") };
+        assert!(matches!(v2, Expr::Float(_)), "非 Float16 返回上下文应折叠");
+    }
+
+    #[test]
+    fn fold_float16_preserves_nested_arith() {
+        // 0.1 + 0.2 * 0.3：整棵 f16 树都不得折叠（任一子式折叠都会改变舍入）。
+        let e = Expr::Binary {
+            op: BinOp::Add,
+            left: Box::new(Expr::Float(0.1)),
+            right: Box::new(Expr::Binary {
+                op: BinOp::Mul,
+                left: Box::new(Expr::Float(0.2)),
+                right: Box::new(Expr::Float(0.3)),
+            }),
+        };
+        let folded = fold_expr_ctx(e, true);
+        let Expr::Binary { right, .. } = &folded else { panic!("Expected Binary") };
+        assert!(
+            matches!(**right, Expr::Binary { op: BinOp::Mul, .. }),
+            "Float16 上下文嵌套乘加不得部分折叠"
+        );
     }
 }

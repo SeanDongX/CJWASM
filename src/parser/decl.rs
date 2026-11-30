@@ -2844,6 +2844,25 @@ impl Parser {
         {
             self.tostring_impl_types.insert(name.clone());
         }
+        // w106a：@Derive[ToString] 使该 struct 实现 ToString 接口（与手写
+        // `<: ToString` 等价）。cjc 1.0.5 实测：仅有同名 toString 方法而无
+        // 接口时，字符串插值仍被拒（"should implement interface 'ToString'"）；
+        // 而 @Derive[ToString] 则允许。将 ToString 并入以本类型名为 param 的
+        // 约束（不存在则新建），供 sema 插值判定（1.3.6(4)）使用。
+        if derive_names.iter().any(|d| d == "ToString") {
+            if let Some(c) = constraints.iter_mut().find(|c| c.param == name) {
+                if !c.bounds.iter().any(|b| b == "ToString") {
+                    c.bounds.push("ToString".to_string());
+                    c.bound_args.push(Vec::new());
+                }
+            } else {
+                constraints.push(crate::ast::TypeConstraint {
+                    param: name.clone(),
+                    bounds: vec!["ToString".to_string()],
+                    bound_args: vec![Vec::new()],
+                });
+            }
+        }
 
         // 将 struct 内部方法存入 pending_methods，在解析完成后合并到 functions
         self.pending_struct_methods.extend(methods);
@@ -4239,7 +4258,7 @@ impl Parser {
         let prev_params = std::mem::replace(&mut self.current_type_params, type_params.clone());
         // cjc: 使用 <: 表示继承 (class Foo <: Base & Interface1 & Interface2)
         let mut supertype_args: Vec<(String, Vec<Type>)> = Vec::new();
-        let (extends, implements) = if self.check(&Token::SubType) {
+        let (extends, mut implements) = if self.check(&Token::SubType) {
             self.advance();
             let mut types = Vec::new();
             loop {
@@ -5486,6 +5505,15 @@ impl Parser {
         }
         self.expect(Token::RBrace)?;
         self.current_type_params = prev_params;
+        // w106a：@Derive[ToString] 使 class 实现 ToString 接口（与手写
+        // `<: ToString` 等价；插值 1.3.6(4) 判定需要）。派生合成的 toString
+        // 方法稍后并入 ClassDef.methods，此处仅登记接口实现关系。
+        if derive_names.iter().any(|d| d == "ToString")
+            && !implements.iter().any(|i| i == "ToString")
+        {
+            implements.push("ToString".to_string());
+            supertype_args.push(("ToString".to_string(), Vec::new()));
+        }
         let mut class_def = crate::ast::ClassDef {
             visibility,
             name,

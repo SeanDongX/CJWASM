@@ -2346,6 +2346,21 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // 体内裸引用静态字段（`x = 9`）须按 S 的静态上下文解析到 `__static_S_x`
         // 全局槽。与 class 路径一致无条件登记（不存在该函数时映射无副作用）。
         static_method_class.insert(format!("{}.__static_init", s.name), s.name.clone());
+        // w106a：struct 的常规 static 方法（如 `Store.put`）同样处于该 struct 的
+        // 静态上下文——体内裸引用 static 字段须解析到 `__static_<S>_<f>` 全局槽。
+        // 实例方法首参为 this/self，不登记（其裸字段走实例布局）；与 class 路径
+        // 一致只登记 static 方法，避免把实例方法误当静态上下文。
+        let prefix = format!("{}.", s.name);
+        for f in &program.functions {
+            if f.name.starts_with(&prefix)
+                && !f
+                    .params
+                    .first()
+                    .map_or(false, |p| p.name == "this" || p.name == "self")
+            {
+                static_method_class.insert(f.name.clone(), s.name.clone());
+            }
+        }
     }
     // w88b：extend 的 static 成员同样处于被扩展类型的静态上下文——扩展体内
     // 裸引用被扩展类型的 static 字段/属性（`extend Foo { static func setP(v) { p = v } }`）
@@ -2981,6 +2996,21 @@ fn owning_class_context(program: &Program, func: &Function) -> Option<(String, b
     for s in &program.structs {
         if fname == format!("__{}_init", s.name) {
             return Some((s.name.clone(), false));
+        }
+    }
+    // w106d：struct 普通 static func（`S.f`，无 this 接收者）为 (S, static) 上下文，
+    // 使体内合成的局部函数继承静态作用域（裸引用 static 字段/属性按 S 解析）。
+    if !func
+        .params
+        .first()
+        .map(|p| p.name == "this" || p.name == "self")
+        .unwrap_or(false)
+    {
+        if let Some(dot) = fname.find('.') {
+            let prefix = &fname[..dot];
+            if program.structs.iter().any(|s| s.name == prefix) {
+                return Some((prefix.to_string(), true));
+            }
         }
     }
     for it in &program.interfaces {
@@ -5898,6 +5928,30 @@ mod tests {
     }
 
     #[test]
+    fn test_w106a_struct_static_func_static_field_global() {
+        // w106a：struct 的常规 static 方法体内裸引用 static 字段须解析为模块级
+        // 全局槽 `__static_<S>_<field>`（此前 lowering 报「变量未定义: slot」，
+        // 因 struct static 方法未登记到该 struct 的静态上下文）。
+        let p = parse_and_lower(
+            "struct Store {\n static var count: Int64 = 0\n static var slot: Int64 = 0\n static func put(v: Int64) {\n slot = v\n count = count + 1\n }\n}\nmain() {\n Store.put(3)\n println(Store.count)\n}",
+        );
+        let put = p
+            .functions
+            .iter()
+            .find(|f| f.name == "Store.put")
+            .expect("Store.put 应存在");
+        let dump = format!("{:?}", put.body);
+        assert!(
+            dump.contains("__static_Store_slot"),
+            "static 字段 slot 应降为全局槽，实际 {dump}"
+        );
+        assert!(
+            dump.contains("__static_Store_count"),
+            "static 字段 count 应降为全局槽，实际 {dump}"
+        );
+    }
+
+    #[test]
     fn test_nested_lambda_captures_outer_param() {
         // D13：嵌套 λ 捕获外层 λ 形参 —— 内层 λ 合成函数的捕获列表应含 i。
         let p = parse_and_lower(
@@ -5998,6 +6052,73 @@ mod tests {
             dbg.contains("Lt"),
             "应以 `receiver < 128` 判别无载荷枚举值（首分枚举分支）: {dbg}"
         );
+    }
+
+    #[test]
+    fn test_w106b_struct_enum_iface_double_dispatch() {
+        // w106b：接口同时由 struct 与无载荷 enum 实现且二者都覆写方法时，候选集
+        // 须同时保留 S.val 与 E.val，并以 `receiver < 128` 分流枚举值；不得因
+        // struct 单一候选把枚举值静态直派到 S.val（b106_d1：误读为 struct 字段）。
+        let src = "interface I {\n func val(): Int64\n}\n\
+             struct S <: I {\n let n: Int64\n init(n: Int64) { this.n = n }\n public func val(): Int64 { return n }\n }\n\
+             enum E <: I {\n | A\n | B\n public func val(): Int64 { match (this) { case A => 10 case B => 20 } }\n }\n\
+             main(): Int64 {\n let x: I = E.B\n let y: I = S(7)\n return x.val() + y.val()\n}";
+        let p = parse_and_lower(src);
+        const IMPORT_OFFSET: usize = 4;
+        let idx_of = |n: &str| {
+            p.functions
+                .iter()
+                .position(|f| f.name == n)
+                .map(|i| i + IMPORT_OFFSET)
+                .unwrap_or_else(|| panic!("缺少函数 {n}"))
+        };
+        let s_val = idx_of("S.val");
+        let e_val = idx_of("E.val");
+        let main = p.functions.iter().find(|f| f.name == "main").expect("main 应存在");
+        let dbg = format!("{:?}", main.body);
+        assert!(
+            dbg.contains(&format!("func_idx: {}", e_val)),
+            "枚举侧实现 E.val(func_idx={e_val}) 应在派发候选集内: {dbg}"
+        );
+        assert!(
+            dbg.contains(&format!("func_idx: {}", s_val)),
+            "struct 侧实现 S.val(func_idx={s_val}) 应在派发候选集内: {dbg}"
+        );
+        assert!(dbg.contains("Lt"), "应以 `receiver < 128` 分流无载荷枚举值: {dbg}");
+    }
+
+    #[test]
+    fn test_w106b_payload_enum_iface_mixed_dispatch() {
+        // w106b：带载荷枚举值是指向 [判别值@0][载荷@4] 的堆指针，不会落入
+        // `receiver < 128`；候选集此前把带载荷枚举整体排除，`distinct` 塌缩为
+        // struct 单实现后静态直派到 S.val。修复后按 `load(receiver+0) < 128`
+        // 兜底分流到 E.val。
+        let src = "interface I {\n func val(): Int64\n}\n\
+             struct S <: I {\n let n: Int64\n init(n: Int64) { this.n = n }\n public func val(): Int64 { return n + 1000 }\n }\n\
+             enum E <: I {\n | A(Int64)\n | B(Int64)\n public func val(): Int64 { match (this) { case A(v) => v case B(v) => v * 10 } }\n }\n\
+             main(): Int64 {\n let x: I = E.B(20)\n let y: I = S(7)\n return x.val() + y.val()\n}";
+        let p = parse_and_lower(src);
+        const IMPORT_OFFSET: usize = 4;
+        let idx_of = |n: &str| {
+            p.functions
+                .iter()
+                .position(|f| f.name == n)
+                .map(|i| i + IMPORT_OFFSET)
+                .unwrap_or_else(|| panic!("缺少函数 {n}"))
+        };
+        let s_val = idx_of("S.val");
+        let e_val = idx_of("E.val");
+        let main = p.functions.iter().find(|f| f.name == "main").expect("main 应存在");
+        let dbg = format!("{:?}", main.body);
+        assert!(
+            dbg.contains(&format!("func_idx: {}", e_val)),
+            "带载荷枚举实现 E.val(func_idx={e_val}) 应进入派发候选集: {dbg}"
+        );
+        assert!(
+            dbg.contains(&format!("func_idx: {}", s_val)),
+            "struct 侧实现 S.val(func_idx={s_val}) 应保留: {dbg}"
+        );
+        assert!(dbg.contains("Lt"), "应按 head 判别值 `< 128` 兜底分流带载荷枚举值: {dbg}");
     }
 
     #[test]
