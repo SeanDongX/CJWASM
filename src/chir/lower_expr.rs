@@ -3749,25 +3749,44 @@ impl<'a> LoweringContext<'a> {
                 let base = self.expr_static_ast_ty(object)?;
                 self.field_value_type(&base, field)
             }
-            Expr::Index { array, index } => match self.expr_static_ast_ty(array)? {
-                Type::Array(el) => Some(*el),
-                Type::String => Some(Type::UInt8),
-                Type::Tuple(ts) => {
-                    let idx = match index.as_ref() {
-                        Expr::Integer(n) => *n as usize,
-                        _ => 0,
-                    };
-                    ts.get(idx).cloned()
+            Expr::Index { array, index } => {
+                let arr = self.expr_static_ast_ty(array)?;
+                // w134c：`a[r]`（r 为 Range 值/变量）是区间切片，静态类型仍为
+                // Array<elem>，不是单元素 elem。否则 `a[r].size` / `a[r][0]`
+                // 会把视图指针当标量（.size 读到视图头 len|0x80000000）。
+                let idx_is_range = matches!(index.as_ref(), Expr::Range { .. })
+                    || matches!(self.expr_static_ast_ty(index), Some(Type::Range))
+                    || matches!(
+                        self.expr_static_ast_ty(index),
+                        Some(Type::Struct(ref n, _)) if n == "Range"
+                    )
+                    || matches!(self.type_ctx.infer_expr(index), Ok(Type::Range));
+                match arr {
+                    Type::Array(el) => {
+                        if idx_is_range {
+                            Some(Type::Array(el))
+                        } else {
+                            Some(*el)
+                        }
+                    }
+                    Type::String => Some(Type::UInt8),
+                    Type::Tuple(ts) => {
+                        let idx = match index.as_ref() {
+                            Expr::Integer(n) => *n as usize,
+                            _ => 0,
+                        };
+                        ts.get(idx).cloned()
+                    }
+                    Type::Struct(n, a)
+                        if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList" =>
+                    {
+                        a.first().cloned()
+                    }
+                    Type::Struct(n, a) if n == "HashMap" && a.len() >= 2 => a.get(1).cloned(),
+                    Type::Map(_, v) => Some(*v),
+                    _ => None,
                 }
-                Type::Struct(n, a)
-                    if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList" =>
-                {
-                    a.first().cloned()
-                }
-                Type::Struct(n, a) if n == "HashMap" && a.len() >= 2 => a.get(1).cloned(),
-                Type::Map(_, v) => Some(*v),
-                _ => None,
-            },
+            }
             _ => self.type_ctx.infer_expr(e).ok(),
         }
     }
@@ -8317,6 +8336,19 @@ impl<'a> LoweringContext<'a> {
                     return Ok(self.insert_cast_if_needed(i32_load, ValType::I64));
                 }
 
+                // w134b：StringBuilder.capacity（cjc 1.0.5 实测空串 32，超出后按
+                // 1.5x 增长：32→48→72→108…）。cjwasm 的 StringBuilder 以
+                // `[str_ptr]` 表示、无独立容量字段，故按内部字符串长度推导该增长
+                // 序列（`capacity = 32; while capacity < len { capacity += capacity/2 }`）。
+                // 显式 `StringBuilder(cap)` / `StringBuilder(str)` 的初始容量 cjc
+                // 分别取 cap / 32+len，此处不建模（数值分歧已在报告申报）。
+                if field == "capacity"
+                    && matches!(&obj_ty, crate::ast::Type::Struct(n, _) if n == "StringBuilder")
+                    && !self.is_user_declared_type_name("StringBuilder")
+                {
+                    return Ok(self.lower_stringbuilder_capacity(object)?);
+                }
+
                 // w133b：集合容量 `c.capacity`（cjc 1.0.5 实测 ArrayList/
                 // ArrayStack/HashMap/HashSet 接受；LinkedList/Array/String/Range
                 // 拒收）。四者运行时头布局均为 [len/size@0][cap@4][data/buckets@8]，
@@ -8503,6 +8535,25 @@ impl<'a> LoweringContext<'a> {
                 // 对象 4 字节头部当数组长度，元素读成零值/垃圾）。
                 let obj_ast_ty = self.expr_static_ast_ty(array)
                     .or_else(|| self.type_ctx.infer_expr(array).ok());
+
+                // w134c：`a[r]`（r 为 Range 变量/表达式）此前被当作标量下标，
+                // 把 Range 对象指针当索引 → 运行期 IndexOutOfBounds（索引为垃圾值）。
+                // cjc 1.0.5 对 `let r = 1..5; a[r]` 按区间切片处理（含端范围
+                // `1..=4` 切出 4 个元素）。区间字面量 `a[1..5]` 已由 parser 产出
+                // SliceExpr，这里只处理非字面量的 Range 值。
+                if matches!(obj_ast_ty, Some(crate::ast::Type::Array(_)))
+                    && !matches!(index.as_ref(), Expr::Range { .. })
+                {
+                    let idx_ast_ty = self
+                        .expr_static_ast_ty(index)
+                        .or_else(|| self.type_ctx.infer_expr(index).ok());
+                    let is_range = matches!(idx_ast_ty, Some(crate::ast::Type::Range))
+                        || matches!(&idx_ast_ty, Some(crate::ast::Type::Struct(n, _)) if n == "Range");
+                    if is_range {
+                        let obj_ty = obj_ast_ty.clone().unwrap();
+                        return self.lower_array_range_var_slice(array, &obj_ty, index);
+                    }
+                }
 
                 // w56b：下标运算符重载 —— 被索引对象是类/结构体实例且定义了
                 // `operator []`（op_index）时，降级为 `obj.op_index(i)` 调用。
@@ -14847,14 +14898,35 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                     // w81b（R3）：接收者守卫，防按名劫持用户 `get(k)`。
+                    // w134b：ArrayList/Array 的 `get` 按 cjc 1.0.5 语义返回
+                    // `Option<T>`（越界/负下标 → None；实测 ArrayList.get(-1)/
+                    // get(len) 与动态越界 Array.get 均为 None）。ArrayStack/
+                    // LinkedList 在 cjc 中并无 get 成员（既有假接受），保留旧裸元素
+                    // 行为并在报告申报。
                     "get" if args.len() == 1
-                        && (matches!(obj_ty, Type::Struct(n, _)
-                            if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList")) =>
+                        && (matches!(obj_ty, Type::Array(_))
+                            || matches!(obj_ty, Type::Struct(n, _)
+                                if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList")) =>
                     {
+                        let elem = match obj_ty {
+                            Type::Array(e) => (**e).clone(),
+                            Type::Struct(_, a) => a.first().cloned().unwrap_or(Type::Int64),
+                            _ => Type::Int64,
+                        };
+                        let option_get = matches!(obj_ty, Type::Array(_))
+                            || matches!(obj_ty, Type::Struct(n, _) if n == "ArrayList");
+                        if option_get {
+                            let native_array = matches!(obj_ty, Type::Array(_));
+                            if let (Some(&get_idx), Some(&size_idx)) = (
+                                self.func_indices.get("__arraylist_get"),
+                                self.func_indices.get("__arraylist_size"),
+                            ) {
+                                return Ok(Some(self.lower_indexed_get_option(
+                                    object, &args[0], &elem, get_idx, size_idx, native_array,
+                                )?));
+                            }
+                        }
                         if let Some(&func_idx) = self.func_indices.get("__arraylist_get") {
-                            let elem = if let Type::Struct(_, a) = obj_ty {
-                                a.first().cloned().unwrap_or(Type::Int64)
-                            } else { Type::Int64 };
                             let elem_wasm = match &elem {
                                 Type::Unit | Type::Nothing => ValType::I32,
                                 t => t.to_wasm(),
@@ -16219,6 +16291,104 @@ impl<'a> LoweringContext<'a> {
     // ── w65d: std 容器 / StringBuilder lowering 助手 ─────────────────────
 
     /// 将 i64 槽位按元素类型反解为值（与 ArrayList.get 一致）。
+    /// w134b：ArrayList/Array 的 `get(i)` → `Option<T>`（cjc 1.0.5：
+    /// 0 <= i < size → Some(elem)，否则 None；不做 trap）。容器与下标按顺序
+    /// 求值一次；底层仍复用 `__arraylist_get` 的 i64 槽读取，再按元素类型解码
+    /// 并包成 Option 盒（与 HashMap.get 的 Some/None 表示一致）。
+    fn lower_indexed_get_option(
+        &mut self,
+        object: &Expr,
+        index: &Expr,
+        elem: &crate::ast::Type,
+        get_idx: u32,
+        size_idx: u32,
+        native_array: bool,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let elem_wasm = match elem {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let idx = self.lower_expr(index)?;
+        let idx = self.insert_cast_if_needed(idx, ValType::I64);
+        let obj_l = self.alloc_local_typed("__get_opt_obj".into(), ValType::I32);
+        let idx_l = self.alloc_local_typed("__get_opt_idx".into(), ValType::I64);
+        let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+        let idx_get = || CHIRExpr::new(CHIRExprKind::Local(idx_l), Type::Int64, ValType::I64);
+        let i64_c = |n: i64| CHIRExpr::new(CHIRExprKind::Integer(n), Type::Int64, ValType::I64);
+        let size = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: size_idx, args: vec![obj_get()] },
+            Type::Int64, ValType::I64,
+        );
+        let nonneg = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::GtEq,
+                left: Box::new(idx_get()),
+                right: Box::new(i64_c(0)),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let in_range = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(idx_get()),
+                right: Box::new(size),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::LogicalAnd,
+                left: Box::new(nonneg),
+                right: Box::new(in_range),
+            },
+            Type::Bool, ValType::I32,
+        );
+        // 原生 Array 的元素数据基址在 offset 4（ArrayList 在 offset 8），必须走
+        // ArrayGet 按元素步长读取；ArrayList 家族走 `__arraylist_get` 槽读取。
+        let raw = if native_array {
+            self.array_get_with_line(
+                CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32),
+                idx_get(),
+                elem.clone(),
+                elem_wasm,
+            )
+        } else {
+            CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: get_idx, args: vec![obj_get(), idx_get()] },
+                Type::Int64, ValType::I64,
+            )
+        };
+        let decoded = if native_array {
+            raw
+        } else {
+            self.slot_decode(raw, elem, elem_wasm)
+        };
+        let some = self.wrap_value_in_option(decoded, elem.clone());
+        let none = self.lower_option_none(elem.clone());
+        let opt_ty = Type::Option(Box::new(elem.clone()));
+        let ife = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(some)) },
+                else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(none)) }),
+            },
+            opt_ty.clone(), ValType::I32,
+        );
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                    crate::chir::CHIRStmt::Let { local_idx: idx_l, value: idx },
+                ],
+                result: Some(Box::new(ife)),
+            }),
+            opt_ty, ValType::I32,
+        ))
+    }
+
     fn slot_decode(&mut self, slot: CHIRExpr, elem_ty: &crate::ast::Type, elem_wasm: ValType) -> CHIRExpr {
         use crate::ast::Type;
         match elem_wasm {
@@ -19301,6 +19471,78 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
+    /// w134b：StringBuilder.capacity。cjc 1.0.5 实测容量从 32 起按 1.5x 增长
+    ///（空串 32；33 字符→48；49→72；73→108；109→162）。cjwasm 的 StringBuilder
+    /// 运行时仅有 `[str_ptr:i32]`，没有独立容量字段，故按当前内部字符串字节长度
+    /// 逆推 cjc 的容量增长序列。
+    fn lower_stringbuilder_capacity(
+        &mut self,
+        object: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let obj = self.lower_field_base_raw_optcall(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let str_ptr = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(obj), offset: 0, align: 2 },
+            Type::Int32, ValType::I32,
+        );
+        let len_l = self.alloc_local_typed("__sb_cap_len".into(), ValType::I64);
+        let cap_l = self.alloc_local_typed("__sb_cap_val".into(), ValType::I64);
+        let len_get = || CHIRExpr::new(CHIRExprKind::Local(len_l), Type::Int64, ValType::I64);
+        let cap_get = || CHIRExpr::new(CHIRExprKind::Local(cap_l), Type::Int64, ValType::I64);
+        let i32_len = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(str_ptr), offset: 0, align: 2 },
+            Type::Int32, ValType::I32,
+        );
+        let len_val = CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(i32_len), from_ty: ValType::I32, to_ty: ValType::I64 },
+            Type::Int64, ValType::I64,
+        );
+        let init_cap = CHIRExpr::new(CHIRExprKind::Integer(32), Type::Int64, ValType::I64);
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(cap_get()),
+                right: Box::new(len_get()),
+            },
+            Type::Bool, ValType::I32,
+        );
+        // capacity += capacity / 2（整数除法，镜像 cjc 的 1.5x 增长）。
+        let grow = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Add,
+                left: Box::new(cap_get()),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Div,
+                        left: Box::new(cap_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(2), Type::Int64, ValType::I64)),
+                    },
+                    Type::Int64, ValType::I64,
+                )),
+            },
+            Type::Int64, ValType::I64,
+        );
+        let body = crate::chir::CHIRBlock {
+            stmts: vec![crate::chir::CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Local(cap_l),
+                value: grow,
+            }],
+            result: None,
+        };
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    crate::chir::CHIRStmt::Let { local_idx: len_l, value: len_val },
+                    crate::chir::CHIRStmt::Let { local_idx: cap_l, value: init_cap },
+                    crate::chir::CHIRStmt::While { cond, body },
+                ],
+                result: Some(Box::new(cap_get())),
+            }),
+            Type::Int64, ValType::I64,
+        ))
+    }
+
     /// StringBuilder 构造：以 [str_ptr:i32] 表示（append 时重建字符串）。
     fn lower_sb_new(&mut self, init: Option<CHIRExpr>) -> CHIRExpr {
         use crate::ast::Type;
@@ -21730,13 +21972,27 @@ impl<'a> LoweringContext<'a> {
         let i32_get = |l: u32| CHIRExpr::new(CHIRExprKind::Local(l), Type::Int32, ValType::I32);
         let i64_get = |l: u32| CHIRExpr::new(CHIRExprKind::Local(l), Type::Int64, ValType::I64);
         let load_len = |l: u32| {
+            // w134c：视图头为 `len | 0x80000000`（`a[1..3]` 切片经 __arr_slice
+            // 构造），直接取 offset0 会带最高位标记，导致切片与普通数组/字面量
+            // 的 == 在长度比较处即判不等（cjc：内容相等为 true）。与 .size /
+            // __arr_slice_guard 一致，先屏蔽最高位再转 i64。
             CHIRExpr::new(
                 CHIRExprKind::Cast {
                     expr: Box::new(CHIRExpr::new(
-                        CHIRExprKind::FieldGet {
-                            object: Box::new(i32_get(l)),
-                            field_offset: 0,
-                            field_ty: Type::Int32,
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::BitAnd,
+                            left: Box::new(CHIRExpr::new(
+                                CHIRExprKind::FieldGet {
+                                    object: Box::new(i32_get(l)),
+                                    field_offset: 0,
+                                    field_ty: Type::Int32,
+                                },
+                                Type::Int32, ValType::I32,
+                            )),
+                            right: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(i32::MAX as i64),
+                                Type::Int32, ValType::I32,
+                            )),
                         },
                         Type::Int32, ValType::I32,
                     )),
@@ -22817,6 +23073,123 @@ impl<'a> LoweringContext<'a> {
     /// 语义对齐 `slice(start, len)`，`len = end - start`（含端上界 parser 已 +1）。
     /// open 上界（`a[start..]`）parser 以 `Expr::Integer(i64::MAX)` 哨兵表示，
     /// 此时 `len = a.size - start`（先取数组头部长度）。
+    /// w134c：`a[r]`（r 为 Range 值，非字面量）→ 区间切片。
+    ///
+    /// Range 对象布局（见 lower_range_eq / Range 构造）：[start@0][end@8]
+    /// [step@16][inclusive@24]，均为 i64 槽。T 含端范围 inclusive 为 1，end 按
+    /// cjc 语义 +inclusive 后作为开区间上界；随后复用 `__arr_slice_guard`（mode=0）
+    /// 与 `__arr_slice`，与字面量区间切片完全同路径。
+    /// 残余：`step != 1` 时 cjc 抛 IllegalArgumentException（"Illegal step …"），
+    /// 本实现暂未发射该运行期检查（见 batch-134 报告）。
+    fn lower_array_range_var_slice(
+        &mut self,
+        object: &Expr,
+        obj_ty: &Type,
+        range: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let elem = match obj_ty {
+            Type::Array(e) => (**e).clone(),
+            _ => Type::Int64,
+        };
+        let (_, esize) = Self::array_elem_kind(&elem);
+        let func_idx = *self
+            .func_indices
+            .get("__arr_slice")
+            .ok_or_else(|| "缺少 __arr_slice 运行时助手".to_string())?;
+        let guard_idx = if self.checked {
+            self.func_indices.get("__arr_slice_guard").copied()
+        } else {
+            None
+        };
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let rng = self.lower_expr(range)?;
+        let rng = self.insert_cast_if_needed(rng, ValType::I32);
+        let obj_l = self.alloc_local_typed("__rslice_arr".into(), ValType::I32);
+        let rng_l = self.alloc_local_typed("__rslice_rng".into(), ValType::I32);
+        let start_l = self.alloc_local_typed("__rslice_start".into(), ValType::I64);
+        let end_l = self.alloc_local_typed("__rslice_end".into(), ValType::I64);
+        let l32 = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int32, ValType::I32);
+        let l64 = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int64, ValType::I64);
+        let load_field = |off: u32| {
+            CHIRExpr::new(
+                CHIRExprKind::Load {
+                    ptr: Box::new(l32(rng_l)),
+                    offset: off,
+                    align: 3,
+                },
+                Type::Int64,
+                ValType::I64,
+            )
+        };
+        let start_val = load_field(0);
+        // end' = end + (inclusive ? 1 : 0)
+        let end_val = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Add,
+                left: Box::new(load_field(8)),
+                right: Box::new(load_field(24)),
+            },
+            Type::Int64,
+            ValType::I64,
+        );
+        let mk_call = |args: Vec<CHIRExpr>| {
+            CHIRExpr::new(
+                CHIRExprKind::Call { func_idx, args },
+                Type::Array(Box::new(elem.clone())),
+                ValType::I32,
+            )
+        };
+        let esize_chir = CHIRExpr::new(
+            CHIRExprKind::Integer(esize as i64),
+            Type::Int32,
+            ValType::I32,
+        );
+        let len_chir = || {
+            CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Sub,
+                    left: Box::new(l64(end_l)),
+                    right: Box::new(l64(start_l)),
+                },
+                Type::Int64,
+                ValType::I64,
+            )
+        };
+        let mut stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+            crate::chir::CHIRStmt::Let { local_idx: rng_l, value: rng },
+            crate::chir::CHIRStmt::Let { local_idx: start_l, value: start_val },
+            crate::chir::CHIRStmt::Let { local_idx: end_l, value: end_val },
+        ];
+        if let Some(guard_idx) = guard_idx {
+            let guard = CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: guard_idx,
+                    args: vec![
+                        l32(obj_l),
+                        l64(start_l),
+                        l64(end_l),
+                        CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                    ],
+                },
+                Type::Unit,
+                ValType::I32,
+            );
+            stmts.push(crate::chir::CHIRStmt::Expr(guard));
+        }
+        let call = mk_call(vec![l32(obj_l), l64(start_l), len_chir(), esize_chir]);
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts,
+                result: Some(Box::new(call)),
+            }),
+            Type::Array(Box::new(elem)),
+            ValType::I32,
+        ))
+    }
+
     fn lower_array_range_slice(
         &mut self,
         object: &Expr,
@@ -23763,7 +24136,11 @@ impl<'a> LoweringContext<'a> {
             // 沿用列表类的既有 Option 载荷 lowering。
             crate::ast::Type::Struct(name, args) => match field {
                 "size" => Self::is_optional_size_collection(name),
-                "capacity" => Self::is_capacity_collection(name),
+                // w134b：`Option<StringBuilder>?.capacity`（cjc 1.0.5：Some(32)/
+                // None→None）。容量由 lowering 按内置增长序列推导。
+                "capacity" => Self::is_capacity_collection(name)
+                    || (name == "StringBuilder"
+                        && !self.is_user_declared_type_name(name)),
                 "first" | "last" => {
                     let is_list =
                         matches!(name.as_str(), "ArrayList" | "ArrayStack" | "LinkedList");
@@ -34223,6 +34600,71 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[test]
+    fn test_w134b_stringbuilder_optional_capacity_lowered() {
+        // w134b：`Option<StringBuilder>?.capacity` → Option<Int64>；容量由内部
+        // 字符串长度按 cjc 的 32→1.5x 增长序列循环推导。
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.locals.insert(
+            "sb".to_string(),
+            Type::Option(Box::new(Type::Struct("StringBuilder".to_string(), vec![]))),
+        );
+        let fi = HashMap::new();
+        let fp = HashMap::new();
+        let so = HashMap::new();
+        let co = HashMap::new();
+        let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let expr = Expr::OptionalChain {
+            object: Box::new(Expr::Var("sb".to_string())),
+            field: "capacity".to_string(),
+            type_args: None,
+        };
+        let chir = ctx
+            .lower_expr(&expr)
+            .expect("`Option<StringBuilder>?.capacity` 应可降低");
+        assert_eq!(chir.ty, Type::Option(Box::new(Type::Int64)));
+        let dbg = format!("{:?}", chir.kind);
+        assert!(
+            dbg.contains("While"),
+            "StringBuilder 容量应按 1.5x 增长循环推导，实际 {dbg}"
+        );
+    }
+
+    #[test]
+    fn test_w134b_arraylist_get_returns_option() {
+        // w134b：ArrayList.get → Option<T>（越界/负下标 None，不再裸读）。
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.locals.insert(
+            "a".to_string(),
+            Type::Struct("ArrayList".to_string(), vec![Type::Int64]),
+        );
+        let mut fi = HashMap::new();
+        fi.insert("__arraylist_get".to_string(), 7u32);
+        fi.insert("__arraylist_size".to_string(), 8u32);
+        fi.insert("__alloc".to_string(), 9u32);
+        let fp = HashMap::new();
+        let so = HashMap::new();
+        let co = HashMap::new();
+        let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let expr = Expr::MethodCall {
+            object: Box::new(Expr::Var("a".to_string())),
+            method: "get".to_string(),
+            args: vec![Expr::Integer(0)],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let chir = ctx.lower_expr(&expr).expect("ArrayList.get 应可降低");
+        assert_eq!(chir.ty, Type::Option(Box::new(Type::Int64)));
+        let dbg = format!("{:?}", chir.kind);
+        assert!(
+            dbg.contains("If") && dbg.contains("Call"),
+            "get 应按上下界守卫分支并读取元素槽，实际 {dbg}"
+        );
     }
 
     #[test]

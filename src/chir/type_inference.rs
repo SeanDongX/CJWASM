@@ -1006,7 +1006,24 @@ impl TypeInferenceContext {
             Expr::Index { array, index } => {
                 let arr_ty = self.infer_expr(array)?;
                 match arr_ty {
-                    Type::Array(elem_ty) => Ok(*elem_ty),
+                    Type::Array(elem_ty) => {
+                        // w134c：`a[r]`（r 为 Range 值/变量）是区间切片，结果仍为
+                        // Array<elem>（cjc 1.0.5：`let r = 1..5; a[r].size == 4`）。
+                        // 此前一律按单元素下标推断为 elem，使 `a[r].size` 走普通
+                        // 字段偏移（读到视图头 len|0x80000000），`a[r][0]` 也因
+                        // 接收者被当作标量而无法继续下标。
+                        let idx_is_range = matches!(index.as_ref(), Expr::Range { .. })
+                            || matches!(self.infer_expr(index), Ok(Type::Range))
+                            || matches!(
+                                self.infer_expr(index),
+                                Ok(Type::Struct(ref n, _)) if n == "Range"
+                            );
+                        if idx_is_range {
+                            Ok(Type::Array(elem_ty))
+                        } else {
+                            Ok(*elem_ty)
+                        }
+                    }
                     // w54b: String 下标 —— 区间切片返回新 String（UTF-8 字节切片），
                     // 单下标返回 UInt8（cjc 语义：`"abc"[0]` → 97）。
                     Type::String => {
@@ -1612,6 +1629,8 @@ impl TypeInferenceContext {
         if let Type::Array(elem) = obj_ty {
             match method {
                 "indexOf" | "lastIndexOf" => return Ok(Type::Option(Box::new(Type::Int64))),
+                // w134b：cjc 1.0.5 的 Array.get 返回 Option<T>（动态越界 → None）。
+                "get" => return Ok(Type::Option(elem.clone())),
                 "contains" => return Ok(Type::Bool),
                 "reverse" | "fill" => return Ok(Type::Unit),
                 "slice" | "concat" | "clone" => return Ok(Type::Array(elem.clone())),
@@ -1668,6 +1687,8 @@ impl TypeInferenceContext {
             match n.as_str() {
                 "ArrayList" if a.len() == 1 => match method {
                     "clone" | "slice" => return Ok(obj_ty.clone()),
+                    // w134b：cjc 1.0.5 的 ArrayList.get 返回 Option<T>。
+                    "get" => return Ok(Type::Option(Box::new(a[0].clone()))),
                     "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
                     "contains" | "isEmpty" => return Ok(Type::Bool),
                     "removeIf" | "sort" => return Ok(Type::Unit),
@@ -1850,7 +1871,9 @@ impl TypeInferenceContext {
         match (obj_type_name, method) {
             // ArrayList
             ("ArrayList", "append" | "add" | "set" | "clear") => return Ok(Type::Unit),
-            ("ArrayList", "get" | "remove" | "size") => return Ok(Type::Int64),
+            // w134b：无类型实参的 `ArrayList()` 退回到此；get 仍为 Option<Int64>。
+            ("ArrayList", "get") => return Ok(Type::Option(Box::new(Type::Int64))),
+            ("ArrayList", "remove" | "size") => return Ok(Type::Int64),
             ("ArrayList", "isEmpty") => return Ok(Type::Bool),
             // HashMap
             ("HashMap", "put" | "clear") => return Ok(Type::Unit),
@@ -1863,7 +1886,8 @@ impl TypeInferenceContext {
             // Array
             ("Array", "toString") => return Ok(Type::String),
             ("Array", "push" | "append" | "set" | "clear") => return Ok(Type::Unit),
-            ("Array", "get" | "size" | "length") => return Ok(Type::Int64),
+            ("Array", "get") => return Ok(Type::Option(Box::new(Type::Int64))),
+            ("Array", "size" | "length") => return Ok(Type::Int64),
             ("Array", "isEmpty") => return Ok(Type::Bool),
             _ => {}
         }

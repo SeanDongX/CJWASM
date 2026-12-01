@@ -407,6 +407,17 @@ fn cmd_compile(args: &[String]) {
         HashSet::new()
     };
 
+    // w134a：合并前收集各文件的包声明名（merge_programs 只保留首个 package_name，
+    // 逐文件包名会丢失；包限定构造归一变需要「完整名/末段名」集合）。
+    let declared_packages: HashSet<String> = if multi_explicit {
+        units
+            .iter()
+            .filter_map(|(_, p)| p.package_name.clone())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
     let mut program = if units.len() == 1 {
         units.into_iter().next().unwrap().1
     } else {
@@ -414,6 +425,11 @@ fn cmd_compile(args: &[String]) {
         eprintln!("合并 {} 个文件...", file_count);
         pipeline::merge_programs(units.into_iter().map(|(_, p)| p).collect())
     };
+
+    // w134a：包限定构造 `pkg.Type()` 归一（多文件显式编译，合并后、语义校验前）。
+    if multi_explicit && !declared_packages.is_empty() {
+        pipeline::resolve_package_qualified_ctors(&mut program, &declared_packages);
+    }
 
     // w82c(a)：仅在显式多文件编译时对合并后的程序统一做语义校验。
     if multi_explicit {

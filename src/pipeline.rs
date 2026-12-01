@@ -1205,6 +1205,512 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
     merged
 }
 
+/// w134a：包限定构造 `pkg.Type()` / `pkg.Type<T>()` 归一为 `ConstructorCall`。
+///
+/// 多文件显式编译时 cjwasm 把各文件/包合并为扁平 `Program`（不做真实包命名
+/// 空间）。表达式位置的点分构造此前被解析为 `MethodCall { object: Var("pkg"),
+/// method: "Type" }`，语义层按「构造函数不能作为成员方法调用（2.1.10.2(3)）」
+/// 拒收。本遍在合并后、语义校验前，按「导入绑定的包标识符集合」+「合并后用户
+/// 类型名集合」把该形态改写为 `ConstructorCall`，使 sema / monomorph / CHIR
+/// 统一走构造路径。
+///
+/// cjc 1.0.5 实测语义（详见 batch-134/w134a.md 矩阵）：
+/// - 包标识符仅在 `import pkg` / `import {pkg, ...}`（pkg 确为包）时绑定；
+///   `import pkg.Type`、`import pkg.*` 不绑定 `pkg`（`pkg.Type()` 报
+///   “undeclared identifier 'pkg'”）；
+/// - 嵌套包 `package a.b` 以 `import a.b` 导入后绑定末段 `b`（`b.C()` 合法，
+///   `a.b.C()` 报 undeclared 'a'）；
+/// - 局部变量与包同名时局部变量遮蔽包名（`let p1 = ...; p1.C()` 按成员调用
+///   检查，报“'C' is not a member”）。本遍不感知局部作用域，因此对同名局部
+///   变量场景保持改写（扁平模型无法完全复现该负例），已在该场景外的语料验证
+///   无回归。
+pub fn resolve_package_qualified_ctors(
+    program: &mut Program,
+    declared_packages: &HashSet<String>,
+) {
+    use crate::ast::{Expr, Stmt, Type};
+    use std::collections::HashSet;
+
+    if program.imports.is_empty() {
+        return;
+    }
+
+    // 包声明的完整名与末段名（`package a.b` 导入后绑定 `b`）。
+    let mut pkg_suffixes: HashSet<String> = HashSet::new();
+    for p in declared_packages {
+        pkg_suffixes.insert(p.clone());
+        if let Some(last) = p.rsplit('.').next() {
+            pkg_suffixes.insert(last.to_string());
+        }
+    }
+    // 包名约定为小写开头；大写开头视作类型/成员名（不绑定为包标识符）。
+    let pkg_like = |s: &str| !s.chars().next().map_or(true, |c| c.is_ascii_uppercase());
+
+    let mut pkg_names: HashSet<String> = HashSet::new();
+    for imp in &program.imports {
+        if imp.wildcard {
+            continue;
+        }
+        match &imp.items {
+            None => {
+                // `import a.b` 绑定 b；`import a.b.C` 末段大写，绑定的是类型 C。
+                if let Some(last) = imp.module_path.last() {
+                    if let Some(alias) = &imp.alias {
+                        if pkg_like(alias) {
+                            pkg_names.insert(alias.clone());
+                        }
+                    } else if pkg_like(last) {
+                        pkg_names.insert(last.clone());
+                    }
+                }
+            }
+            Some(items) => {
+                // 分组导入 `import {p1, p1.Add}`：无点且确为某已声明包末段的项
+                // 视为包标识符绑定（11_packages a05_03 形态）。
+                if !imp.module_path.is_empty() {
+                    continue;
+                }
+                for it in items {
+                    if !it.contains('.') && pkg_like(it) && pkg_suffixes.contains(it) {
+                        pkg_names.insert(it.clone());
+                    }
+                }
+            }
+        }
+    }
+    if pkg_names.is_empty() {
+        return;
+    }
+
+    let type_names: HashSet<String> = program
+        .classes
+        .iter()
+        .map(|c| c.name.clone())
+        .chain(program.structs.iter().map(|s| s.name.clone()))
+        .chain(program.enums.iter().map(|e| e.name.clone()))
+        .collect();
+    if type_names.is_empty() {
+        return;
+    }
+
+    fn rewrite_expr(e: &mut Expr, pkgs: &HashSet<String>, types: &HashSet<String>) {
+        // 节点级改写：MethodCall{Var(pkg), Type, args} -> ConstructorCall{Type, args}
+        let mut replacement: Option<(
+            String,
+            Option<Vec<Type>>,
+            Vec<Expr>,
+            Vec<(String, Expr)>,
+        )> = None;
+        if let Expr::MethodCall {
+            object,
+            method,
+            args,
+            named_args,
+            type_args,
+            optional,
+        } = e
+        {
+            if !*optional && types.contains(method.as_str()) {
+                if let Expr::Var(n) = &**object {
+                    if pkgs.contains(n) {
+                        replacement = Some((
+                            method.clone(),
+                            type_args.take(),
+                            std::mem::take(args),
+                            std::mem::take(named_args),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((name, type_args, args, named_args)) = replacement {
+            *e = Expr::ConstructorCall {
+                name,
+                type_args,
+                args,
+                named_args,
+            };
+        }
+        rewrite_children(e, pkgs, types);
+    }
+
+    fn rewrite_children(e: &mut Expr, pkgs: &HashSet<String>, types: &HashSet<String>) {
+        use crate::ast::InterpolatePart;
+        match e {
+            Expr::Interpolate(parts) => {
+                for p in parts {
+                    if let InterpolatePart::Expr(x) = p {
+                        rewrite_expr(x, pkgs, types);
+                    }
+                }
+            }
+            Expr::Unary { expr, .. } => rewrite_expr(expr, pkgs, types),
+            Expr::Binary { left, right, .. } => {
+                rewrite_expr(left, pkgs, types);
+                rewrite_expr(right, pkgs, types);
+            }
+            Expr::Call { args, named_args, .. } => {
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+                for (_, a) in named_args {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::MethodCall {
+                object,
+                args,
+                named_args,
+                ..
+            } => {
+                rewrite_expr(object, pkgs, types);
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+                for (_, a) in named_args {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::SuperCall { args, named_args, .. } => {
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+                for (_, a) in named_args {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                rewrite_expr(cond, pkgs, types);
+                rewrite_expr(then_branch, pkgs, types);
+                if let Some(x) = else_branch {
+                    rewrite_expr(x, pkgs, types);
+                }
+            }
+            Expr::IfLet {
+                pattern,
+                expr,
+                then_branch,
+                else_branch,
+            } => {
+                rewrite_pattern(pattern, pkgs, types);
+                rewrite_expr(expr, pkgs, types);
+                rewrite_expr(then_branch, pkgs, types);
+                if let Some(x) = else_branch {
+                    rewrite_expr(x, pkgs, types);
+                }
+            }
+            Expr::Block(stmts, tail) => {
+                rewrite_stmts(stmts, pkgs, types);
+                if let Some(x) = tail {
+                    rewrite_expr(x, pkgs, types);
+                }
+            }
+            Expr::Tuple(xs) | Expr::Array(xs) => {
+                for x in xs {
+                    rewrite_expr(x, pkgs, types);
+                }
+            }
+            Expr::TupleIndex { object, .. } => rewrite_expr(object, pkgs, types),
+            Expr::Index { array, index } => {
+                rewrite_expr(array, pkgs, types);
+                rewrite_expr(index, pkgs, types);
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, x) in fields {
+                    rewrite_expr(x, pkgs, types);
+                }
+            }
+            Expr::ConstructorCall {
+                args, named_args, ..
+            } => {
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+                for (_, a) in named_args {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::Field { object, .. } | Expr::OptionalChain { object, .. } => {
+                rewrite_expr(object, pkgs, types)
+            }
+            Expr::Range {
+                start, end, step, ..
+            } => {
+                rewrite_expr(start, pkgs, types);
+                rewrite_expr(end, pkgs, types);
+                if let Some(s) = step {
+                    rewrite_expr(s, pkgs, types);
+                }
+            }
+            Expr::VariantConst { arg, .. } => {
+                if let Some(a) = arg {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::Match { expr, arms } => {
+                rewrite_expr(expr, pkgs, types);
+                for arm in arms {
+                    rewrite_pattern(&mut arm.pattern, pkgs, types);
+                    if let Some(g) = &mut arm.guard {
+                        rewrite_expr(g, pkgs, types);
+                    }
+                    rewrite_expr(&mut arm.body, pkgs, types);
+                }
+            }
+            Expr::Cast { expr, .. }
+            | Expr::IsType { expr, .. }
+            | Expr::Some(expr)
+            | Expr::Ok(expr)
+            | Expr::Err(expr)
+            | Expr::Try(expr)
+            | Expr::Throw(expr)
+            | Expr::PostfixIncr(expr)
+            | Expr::PostfixDecr(expr)
+            | Expr::PrefixIncr(expr)
+            | Expr::PrefixDecr(expr) => rewrite_expr(expr, pkgs, types),
+            Expr::Lambda { body, .. } => rewrite_expr(body, pkgs, types),
+            Expr::NullCoalesce { option, default } => {
+                rewrite_expr(option, pkgs, types);
+                rewrite_expr(default, pkgs, types);
+            }
+            Expr::Return(opt) => {
+                if let Some(x) = opt {
+                    rewrite_expr(x, pkgs, types);
+                }
+            }
+            Expr::TryBlock {
+                resources,
+                body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                for (_, x) in resources {
+                    rewrite_expr(x, pkgs, types);
+                }
+                rewrite_stmts(body, pkgs, types);
+                rewrite_stmts(catch_body, pkgs, types);
+                if let Some(b) = finally_body {
+                    rewrite_stmts(b, pkgs, types);
+                }
+            }
+            Expr::SliceExpr { array, start, end } => {
+                rewrite_expr(array, pkgs, types);
+                rewrite_expr(start, pkgs, types);
+                rewrite_expr(end, pkgs, types);
+            }
+            Expr::MapLiteral { entries } => {
+                for (k, v) in entries {
+                    rewrite_expr(k, pkgs, types);
+                    rewrite_expr(v, pkgs, types);
+                }
+            }
+            Expr::Spawn { body } => rewrite_stmts(body, pkgs, types),
+            Expr::Synchronized { lock, body } => {
+                rewrite_expr(lock, pkgs, types);
+                rewrite_stmts(body, pkgs, types);
+            }
+            Expr::TrailingClosure {
+                callee,
+                args,
+                closure,
+            } => {
+                rewrite_expr(callee, pkgs, types);
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+                rewrite_expr(closure, pkgs, types);
+            }
+            Expr::Invoke {
+                callee,
+                args,
+                named_args,
+            } => {
+                rewrite_expr(callee, pkgs, types);
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+                for (_, a) in named_args {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::Macro { args, .. } => {
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::Inout(inner) => rewrite_expr(inner, pkgs, types),
+            _ => {}
+        }
+    }
+
+    fn rewrite_pattern(
+        p: &mut crate::ast::Pattern,
+        pkgs: &HashSet<String>,
+        types: &HashSet<String>,
+    ) {
+        use crate::ast::Pattern;
+        match p {
+            Pattern::Struct { fields, .. } => {
+                for (_, sub) in fields {
+                    rewrite_pattern(sub, pkgs, types);
+                }
+            }
+            Pattern::Tuple(items) | Pattern::Or(items) => {
+                for sub in items {
+                    rewrite_pattern(sub, pkgs, types);
+                }
+            }
+            Pattern::Variant { payload, .. } => {
+                if let Some(sub) = payload {
+                    rewrite_pattern(sub, pkgs, types);
+                }
+            }
+            Pattern::Guard(e) => rewrite_expr(e, pkgs, types),
+            _ => {}
+        }
+    }
+
+    fn rewrite_assign_target(
+        t: &mut crate::ast::AssignTarget,
+        pkgs: &HashSet<String>,
+        types: &HashSet<String>,
+    ) {
+        use crate::ast::AssignTarget;
+        match t {
+            AssignTarget::Index { index, .. } | AssignTarget::IndexPath { index, .. } => {
+                rewrite_expr(index, pkgs, types)
+            }
+            AssignTarget::ExprIndex { expr, index } => {
+                rewrite_expr(expr, pkgs, types);
+                rewrite_expr(index, pkgs, types);
+            }
+            AssignTarget::ExprField { object, .. } => rewrite_expr(object, pkgs, types),
+            AssignTarget::OptionalField { object, .. } => rewrite_expr(object, pkgs, types),
+            AssignTarget::Slice {
+                array, start, end, ..
+            } => {
+                rewrite_expr(array, pkgs, types);
+                rewrite_expr(start, pkgs, types);
+                rewrite_expr(end, pkgs, types);
+            }
+            AssignTarget::Tuple(items) => {
+                for sub in items {
+                    rewrite_assign_target(sub, pkgs, types);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rewrite_stmts(stmts: &mut [Stmt], pkgs: &HashSet<String>, types: &HashSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { pattern, value, .. } | Stmt::Var { pattern, value, .. } => {
+                    rewrite_pattern(pattern, pkgs, types);
+                    rewrite_expr(value, pkgs, types);
+                }
+                Stmt::Assign { target, value } => {
+                    rewrite_assign_target(target, pkgs, types);
+                    rewrite_expr(value, pkgs, types);
+                }
+                Stmt::Expr(e) => rewrite_expr(e, pkgs, types),
+                Stmt::Return(opt) => {
+                    if let Some(x) = opt {
+                        rewrite_expr(x, pkgs, types);
+                    }
+                }
+                Stmt::While { cond, body } => {
+                    rewrite_expr(cond, pkgs, types);
+                    rewrite_stmts(body, pkgs, types);
+                }
+                Stmt::WhileLet {
+                    pattern,
+                    expr,
+                    body,
+                } => {
+                    rewrite_pattern(pattern, pkgs, types);
+                    rewrite_expr(expr, pkgs, types);
+                    rewrite_stmts(body, pkgs, types);
+                }
+                Stmt::DoWhile { body, cond } => {
+                    rewrite_stmts(body, pkgs, types);
+                    rewrite_expr(cond, pkgs, types);
+                }
+                Stmt::For { iterable, body, .. } => {
+                    rewrite_expr(iterable, pkgs, types);
+                    rewrite_stmts(body, pkgs, types);
+                }
+                Stmt::Loop { body } | Stmt::UnsafeBlock { body } => {
+                    rewrite_stmts(body, pkgs, types)
+                }
+                Stmt::Assert { left, right, .. } | Stmt::Expect { left, right, .. } => {
+                    rewrite_expr(left, pkgs, types);
+                    rewrite_expr(right, pkgs, types);
+                }
+                Stmt::Const { value, .. } => rewrite_expr(value, pkgs, types),
+                Stmt::LocalFunc(func) => {
+                    for p in &mut func.params {
+                        if let Some(d) = &mut p.default {
+                            rewrite_expr(d, pkgs, types);
+                        }
+                    }
+                    rewrite_stmts(&mut func.body, pkgs, types);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for f in &mut program.functions {
+        rewrite_stmts(&mut f.body, &pkg_names, &type_names);
+    }
+    for c in &mut program.classes {
+        for fld in &mut c.fields {
+            if let Some(d) = &mut fld.default {
+                rewrite_expr(d, &pkg_names, &type_names);
+            }
+        }
+        for init in &mut c.inits {
+            rewrite_stmts(&mut init.body, &pkg_names, &type_names);
+        }
+        if let Some(init) = &mut c.init {
+            rewrite_stmts(&mut init.body, &pkg_names, &type_names);
+        }
+        if let Some(body) = &mut c.deinit {
+            rewrite_stmts(body, &pkg_names, &type_names);
+        }
+        if let Some(body) = &mut c.static_init {
+            rewrite_stmts(body, &pkg_names, &type_names);
+        }
+        for m in &mut c.methods {
+            rewrite_stmts(&mut m.func.body, &pkg_names, &type_names);
+        }
+    }
+    for s in &mut program.structs {
+        for fld in &mut s.fields {
+            if let Some(d) = &mut fld.default {
+                rewrite_expr(d, &pkg_names, &type_names);
+            }
+        }
+        for init in &mut s.inits {
+            rewrite_stmts(&mut init.body, &pkg_names, &type_names);
+        }
+    }
+    for ext in &mut program.extends {
+        for m in &mut ext.methods {
+            rewrite_stmts(&mut m.body, &pkg_names, &type_names);
+        }
+    }
+    for k in &mut program.constants {
+        rewrite_expr(&mut k.init, &pkg_names, &type_names);
+    }
+}
+
 /// 多文件包结构校验（仅当多文件编译且显式请求 `--check-packages` 时调用）。
 ///
 /// 覆盖 11 章多文件负例的包规则（这些规则只在把 aux `.cj` 一并交给编译器时
@@ -5207,5 +5713,94 @@ mod w86b_visibility_tests {
             "internal 类型别名在同包内使用应被接受: {:?}",
             errs(&units)
         );
+    }
+
+    // ── w134a：包限定构造 `pkg.Type()` 归一变 ──
+    use super::{merge_programs, resolve_package_qualified_ctors};
+    use std::collections::HashSet;
+
+    fn w134a_first_ctor_name(prog: &Program) -> Option<(String, bool)> {
+        // 返回 main 首个语句中构造调用的类型名与是否为 ConstructorCall。
+        use crate::ast::Stmt;
+        let main = prog.functions.iter().find(|f| f.name == "main")?;
+        for s in &main.body {
+            if let Stmt::Let { value, .. } | Stmt::Var { value, .. } = s {
+                return match value {
+                    crate::ast::Expr::ConstructorCall { name, .. } => Some((name.clone(), true)),
+                    crate::ast::Expr::MethodCall { method, .. } => {
+                        Some((method.clone(), false))
+                    }
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn w134a_pkg_qualified_ctor_rewritten() {
+        // `import p1`（包导入）+ `p1.C()` → ConstructorCall{C}。
+        let pkg = parse_source_ast("package p1\npublic class C { public init() {} }\n").unwrap();
+        let user = parse_source_ast(
+            "package pm\nimport p1\nmain() { let c = p1.C() }\n",
+        )
+        .unwrap();
+        let mut prog = merge_programs(vec![user, pkg]);
+        let declared: HashSet<String> = ["p1".to_string()].into_iter().collect();
+        resolve_package_qualified_ctors(&mut prog, &declared);
+        assert_eq!(w134a_first_ctor_name(&prog), Some(("C".to_string(), true)));
+    }
+
+    #[test]
+    fn w134a_generic_pkg_ctor_rewritten() {
+        // `import a02` + `a02.AT<Int64>()` → ConstructorCall{AT, type_args:[Int64]}。
+        use crate::ast::Stmt;
+        let pkg = parse_source_ast("package a02\nopen public class AT<T> {}\n").unwrap();
+        let user = parse_source_ast(
+            "package pm\nimport a02\nmain() { let x = a02.AT<Int64>() }\n",
+        )
+        .unwrap();
+        let mut prog = merge_programs(vec![user, pkg]);
+        let declared: HashSet<String> = ["a02".to_string()].into_iter().collect();
+        resolve_package_qualified_ctors(&mut prog, &declared);
+        let main = prog.functions.iter().find(|f| f.name == "main").unwrap();
+        match &main.body[0] {
+            Stmt::Let { value, .. } => match value {
+                crate::ast::Expr::ConstructorCall { name, type_args, .. } => {
+                    assert_eq!(name, "AT");
+                    assert_eq!(type_args.as_ref().map(|v| v.len()), Some(1));
+                }
+                other => panic!("期望 ConstructorCall，实际 {:?}", other),
+            },
+            other => panic!("期望 Let，实际 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn w134a_import_item_binds_type_not_package() {
+        // `import p1.C`（末段大写）绑定类型 C 而非包 p1；`p1.C()` 不应改写。
+        let pkg = parse_source_ast("package p1\npublic class C { public init() {} }\n").unwrap();
+        let user = parse_source_ast(
+            "package pm\nimport p1.C\nmain() { let c = p1.C() }\n",
+        )
+        .unwrap();
+        let mut prog = merge_programs(vec![user, pkg]);
+        let declared: HashSet<String> = ["p1".to_string()].into_iter().collect();
+        resolve_package_qualified_ctors(&mut prog, &declared);
+        assert_eq!(w134a_first_ctor_name(&prog), Some(("C".to_string(), false)));
+    }
+
+    #[test]
+    fn w134a_brace_import_binds_declared_package() {
+        // `import {p1, p1.C}`：无点且为已声明包末段的项绑定包标识符。
+        let pkg = parse_source_ast("package p1\npublic class C { public init() {} }\n").unwrap();
+        let user = parse_source_ast(
+            "package pm\nimport {p1, p1.C}\nmain() { let c = p1.C() }\n",
+        )
+        .unwrap();
+        let mut prog = merge_programs(vec![user, pkg]);
+        let declared: HashSet<String> = ["p1".to_string()].into_iter().collect();
+        resolve_package_qualified_ctors(&mut prog, &declared);
+        assert_eq!(w134a_first_ctor_name(&prog), Some(("C".to_string(), true)));
     }
 }

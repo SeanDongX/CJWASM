@@ -3988,7 +3988,9 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         // 4.1(1)：顶层显式类型注解与字面量类别一致（`let f: Float64 = 1` 等）。
         checker.check_toplevel_literal_annotation(&c.ty, &c.init);
         if c.is_const {
-            checker.check_const_initializer(None, &c.init, &c.name);
+            // w134c：传入标注类型（含 VArray），使 16.2(4) 的 Array 字面量判定
+            // 对顶层 `const V: VArray<...> = [...]` 正确放行。
+            checker.check_const_initializer(Some(&c.ty), &c.init, &c.name);
         }
     }
     // w70b（项 5）：Array<T>.indexOf/contains 的 Equatable 约束（AST 级补充）。
@@ -9753,8 +9755,14 @@ impl<'a> Checker<'a> {
     /// 16.1(2)/16.2：检查 const 变量的初始化式是否为一个常量表达式。
     fn check_const_initializer(&mut self, ty: Option<&Type>, value: &Expr, name: &str) {
         // 16.2(4)：数组字面量（类型为 Array）不是常量表达式。VArray 字面量的
-        // 标注类型为 VArray，不受此限制。
-        if matches!(ty, Some(Type::Array(_))) && matches!(value, Expr::Array(_)) {
+        // 标注类型为 VArray，不受此限制。w134c：判定不再依赖标注类型——顶层
+        // `const A = [1,2]`、`const T = (1,[2])`、类内 `static const A = [1]`
+        // 的标注均为 None，此前漏检；cjc 1.0.5 实测一律报
+        // 「expected 'const' expression guaranteed to be evaluated at compile time」。
+        // 任意嵌套位置（元组/运算/if 分支等）的数组字面量同样非常量。
+        if !matches!(ty, Some(Type::VArray(..)))
+            && Self::const_expr_has_array_literal(value)
+        {
             self.err(format!(
                 "const 变量 '{}' 不能用 Array 数组字面量初始化（16.2(4)）",
                 name
@@ -9765,6 +9773,47 @@ impl<'a> Checker<'a> {
                 "const 变量 '{}' 的初始化式不是常量表达式（16.1(2)/16.2）",
                 name
             ));
+        }
+    }
+
+    /// 初始化式中是否在任意（可静态遍历的）子位置出现 Array 数组字面量。
+    /// 仅用于 16.2(4) 判定；无法遍历的形态保守返回 false（交 is_const_expr）。
+    fn const_expr_has_array_literal(e: &Expr) -> bool {
+        match e {
+            Expr::Array(_) => true,
+            Expr::Inout(inner) | Expr::Unary { expr: inner, .. } => {
+                Self::const_expr_has_array_literal(inner)
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::const_expr_has_array_literal(left)
+                    || Self::const_expr_has_array_literal(right)
+            }
+            Expr::Tuple(es) => es.iter().any(Self::const_expr_has_array_literal),
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                Self::const_expr_has_array_literal(cond)
+                    || Self::const_expr_has_array_literal(then_branch)
+                    || else_branch
+                        .as_ref()
+                        .map_or(false, |b| Self::const_expr_has_array_literal(b))
+            }
+            Expr::Block(stmts, tail) => {
+                stmts.iter().any(|s| match s {
+                    crate::ast::Stmt::Expr(x) => Self::const_expr_has_array_literal(x),
+                    crate::ast::Stmt::Let { value: x, .. }
+                    | crate::ast::Stmt::Var { value: x, .. }
+                    | crate::ast::Stmt::Const { value: x, .. } => {
+                        Self::const_expr_has_array_literal(x)
+                    }
+                    _ => false,
+                }) || tail
+                    .as_ref()
+                    .map_or(false, |t| Self::const_expr_has_array_literal(t))
+            }
+            _ => false,
         }
     }
 
@@ -10538,6 +10587,12 @@ impl<'a> Checker<'a> {
                     self.check_field_target(base, &fields[0]);
                     self.check_instance_field_target(base, &fields[0]);
                     self.mark_this_field_assigned(base, &fields[0]);
+                } else {
+                    // w134c：`o.a.b = v` 的嵌套字段链此前不做可变性/字段可写核验，
+                    // `let o = O(); o.i.x = 5` 与 `o.c.immutX = 2` 被误接受。
+                    // cjc 1.0.5：值类型 struct 链要求基础绑定可变且沿途 struct
+                    // 字段可写；遇到 class 引用后仅要求后续字段可写。
+                    self.check_field_path_target(base, &fields);
                 }
             }
             // 16.1(14)：const 实例的所有成员（含成员数组/值数组的元素）均为 const，
@@ -12637,6 +12692,74 @@ impl<'a> Checker<'a> {
         } else if let Some(fields) = class_map {
             if fields.get(field) == Some(&false) {
                 self.err(format!("不可变字段 '{}.{}' 不能被重新赋值", ty, field));
+            }
+        }
+    }
+
+    /// w134c：`base.f1.f2... = v` 嵌套字段赋值目标的写路径核验。
+    ///
+    /// cjc 1.0.5 实测规则：
+    /// - struct 为值类型：写末层字段时，其接收者必须是“可变位置”——基础绑定为
+    ///   `var`，且沿途每个 **struct 值字段** 均可写（`var`）；在路径中遇到
+    ///   class 引用后，写的是引用对象自身的字段，绑定不可变不再受限
+    ///   （`let o = O(); o.c.x = 1`，O 为 struct、c 为 class 字段，合法）。
+    /// - 末层字段本身必须是可变字段（`var`），class/struct 同理。
+    /// - 中间字段类型未知时保守放行（仅依据可静态确定的类型判定）。
+    fn check_field_path_target(&mut self, base: &str, fields: &[String]) {
+        let Some(info) = self.lookup(base).cloned() else {
+            return;
+        };
+        let mut cur_ty = info.ty.clone();
+        let mut place_mutable = match &cur_ty {
+            Ty::User(n) if self.struct_names.contains(n) => info.mutable,
+            Ty::User(_) => true,
+            _ => return,
+        };
+        for (i, field) in fields.iter().enumerate() {
+            let last = i + 1 == fields.len();
+            let Ty::User(tn) = cur_ty.clone() else {
+                return;
+            };
+            let is_struct_recv = self.struct_names.contains(&tn);
+            let next_ty = if last {
+                None
+            } else {
+                match self.user_field_ty(&cur_ty, field) {
+                    Some(t) => Some(t),
+                    None => return,
+                }
+            };
+            let next_is_struct = matches!(&next_ty, Some(Ty::User(n)) if self.struct_names.contains(n));
+            // 写入发生在 struct 值内部（末层为 struct 字段，或中间字段本身是
+            // struct 值、后续还要继续写入其中）时，要求当前接收者是可变位置。
+            if is_struct_recv && (last || next_is_struct) && !place_mutable {
+                self.err(format!(
+                    "不可变结构体值 '{}' 的成员不能被赋值（4.23(15)）",
+                    base
+                ));
+                return;
+            }
+            // 末层：字段必须可写；中间字段仅当写会落进该字段（struct 值或
+            // 末层）时才要求可变；中间 class 引用字段只是读取，不受可变性限制。
+            if last || next_is_struct {
+                if let Some(false) = self.field_mutability(&tn, field) {
+                    self.err(format!(
+                        "不可变字段 '{}.{}' 不能被重新赋值（4.23(15)）",
+                        tn, field
+                    ));
+                    return;
+                }
+            }
+            match next_ty {
+                Some(t) => {
+                    // 路径中出现 class 引用后，后续写入作用于引用对象，基础绑定
+                    // 不再是限制条件。
+                    if !matches!(&t, Ty::User(n) if self.struct_names.contains(n)) {
+                        place_mutable = true;
+                    }
+                    cur_ty = t;
+                }
+                None => return,
             }
         }
     }
@@ -23679,6 +23802,46 @@ mod tests {
             "class C { public var field: S = S(1) }\n\
              struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
              main() { var f = C().field\n f.x = 5\n println(f.x) }",
+        );
+    }
+
+    // w134c：16.2(4) Array 数组字面量不是常量表达式（任意标注/嵌套位置）；
+    // VArray 字面量仍合法。cjc 1.0.5 实测。
+    #[test]
+    fn test_w134c_const_array_literal_rejected() {
+        assert_err("const A = [1,2]\nmain() { println(A.size) }", "数组字面量");
+        assert_err(
+            "main() { const A: Array<Int64> = [1]; println(A.size) }",
+            "数组字面量",
+        );
+        assert_err(
+            "const T = (1, [2,3])\nmain() { println(\"ok\") }",
+            "数组字面量",
+        );
+        assert_ok("const V: VArray<Int64, $3> = [1,2,3]\nmain() { println(V[0]) }");
+    }
+
+    // w134c：嵌套字段写路径的 struct 可变性传播（4.23(15)）。
+    #[test]
+    fn test_w134c_nested_field_path_mutability() {
+        assert_err(
+            "struct I { var x: Int64 = 0 }\nstruct O { var i: I = I() }\n\
+             main() { let o = O(); o.i.x = 5 }",
+            "不可变结构体值",
+        );
+        assert_ok(
+            "struct I { var x: Int64 = 0 }\nstruct O { var i: I = I() }\n\
+             main() { var o = O(); o.i.x = 5 }",
+        );
+        // 路径中出现 class 引用后，绑定不可变不再限制（写的是引用对象字段）。
+        assert_ok(
+            "class C { var x: Int64 = 0 }\nstruct O { var c: C = C() }\n\
+             main() { let o = O(); o.c.x = 4 }",
+        );
+        assert_err(
+            "class C { let x: Int64 = 0 }\nstruct O { var c: C = C() }\n\
+             main() { let o = O(); o.c.x = 4 }",
+            "不可变字段",
         );
     }
 
