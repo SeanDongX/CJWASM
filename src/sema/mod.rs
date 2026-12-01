@@ -34,6 +34,8 @@ mod w119a_tests;
 mod w120a_tests;
 #[cfg(test)]
 mod w121c_tests;
+#[cfg(test)]
+mod w122a_tests;
 use std::collections::HashMap;
 
 /// 语义分析上下文：保存预分析推断出的类型信息
@@ -4839,6 +4841,7 @@ fn is_builtin_user_attr(name: &str) -> bool {
             | "Derive"
             | "Annotation"
             | "OverflowWrapping"
+            | "OverflowSaturating"
             | "CallingConv"
             | "Deprecated"
             | "Frozen"
@@ -10386,7 +10389,8 @@ fn check_extend_interface_implementation<'a>(
             continue;
         };
         if parents.iter().any(|p| p.abstract_) {
-            let direct: Vec<String> = supers.iter().map(|(n, _)| (*n).to_string()).collect();
+            let direct: Vec<(String, Vec<Type>)> =
+                supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
             check_abstract_methods_implemented(
                 target, own, &parents, index, errors, &direct,
             );
@@ -10394,7 +10398,8 @@ fn check_extend_interface_implementation<'a>(
             // 6.2.4.1(9)：多接口默认实现冲突同样适用于 extend 实现。
             // w119b：直接父接口名单用于菱形路径检查（经不同父接口路径继承同一
             // 默认实现同样要求自行实现）。
-            let direct: Vec<String> = supers.iter().map(|(n, _)| (*n).to_string()).collect();
+            let direct: Vec<(String, Vec<Type>)> =
+                supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
             check_multiple_default_conflicts(
                 target, &own, &parents, index, errors, "类型", &direct,
             );
@@ -10837,6 +10842,18 @@ fn check_interface_default_inheritance(
         .filter(|m| m.default_body.is_some() && !is_synthetic_member(&m.name))
         .map(sig_of_interface_method)
         .collect();
+    let direct: Vec<(String, Vec<Type>)> = iface
+        .parents
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let args = match iface.parent_types.get(i) {
+                Some(Type::Struct(_, a)) => a.clone(),
+                _ => Vec::new(),
+            };
+            (n.clone(), args)
+        })
+        .collect();
     check_multiple_default_conflicts(
         &iface.name,
         &own_defaults,
@@ -10844,7 +10861,7 @@ fn check_interface_default_inheritance(
         index,
         errors,
         "接口",
-        &iface.parents,
+        &direct,
     );
 }
 
@@ -12994,7 +13011,7 @@ fn check_abstract_methods_implemented(
     parents: &[ParentMethod],
     index: &ProgramIndex<'_>,
     errors: &mut Vec<SemanticError>,
-    direct_ifaces: &[String],
+    direct_iface_args: &[(String, Vec<Type>)],
 ) {
     // 真实实现：实现类型自身的方法 + 父类（非接口）方法 + extend 方法。
     let mut real_impls: Vec<Sig> = own_impls;
@@ -13070,20 +13087,32 @@ fn check_abstract_methods_implemented(
         index,
         errors,
         "类型",
-        direct_ifaces,
+        direct_iface_args,
     );
 }
 
 /// w119b：class 的直接接口父类型名单（`extends` 位置若为接口也计入，其后接
 /// `implements` 列表）。用于默认实现的菱形路径冲突检查。
-fn class_direct_interfaces(cls: &ClassDef, index: &ProgramIndex<'_>) -> Vec<String> {
+fn class_direct_interfaces(
+    cls: &ClassDef,
+    index: &ProgramIndex<'_>,
+) -> Vec<(String, Vec<Type>)> {
+    let args_of = |name: &str| -> Vec<Type> {
+        cls.supertype_args
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default()
+    };
     let mut out = Vec::new();
     if let Some(p) = cls.extends.as_deref() {
         if index.interfaces.contains_key(p) {
-            out.push(p.to_string());
+            out.push((p.to_string(), args_of(p)));
         }
     }
-    out.extend(cls.implements.iter().cloned());
+    for name in &cls.implements {
+        out.push((name.clone(), args_of(name)));
+    }
     out
 }
 
@@ -13099,7 +13128,7 @@ fn check_multiple_default_conflicts(
     index: &ProgramIndex<'_>,
     errors: &mut Vec<SemanticError>,
     kind: &str,
-    direct_ifaces: &[String],
+    direct_iface_args: &[(String, Vec<Type>)],
 ) {
     let mut defaults: HashMap<(String, String, bool), (HashSet<String>, Sig)> = HashMap::new();
     for p in parents {
@@ -13151,13 +13180,16 @@ fn check_multiple_default_conflicts(
     // 的默认体且 D 未覆写），实现类型同样必须自行实现（cjc 实测：
     // `interface function 'm' must be implemented in 'D'`）。collect_parent_methods
     // 按接口名去重，路径信息丢失，故此处按直接父接口分别展开闭包判定。
-    if direct_ifaces.len() >= 2 {
+    if direct_iface_args.len() >= 2 {
         let mut providers: HashMap<(String, String, bool), (Vec<&str>, Sig)> = HashMap::new();
-        for root in direct_ifaces {
+        for (root, root_args) in direct_iface_args {
             let Some(root_def) = index.interfaces.get(root.as_str()) else {
                 continue;
             };
-            for (key, sig) in iface_path_defaults(root_def, index) {
+            // w122a：按调用点写出的父接口类型实参（`class C <: I1<Int64> & I2<Int64>`）
+            // 代入默认实现签名——否则泛型接口的默认成员签名仍带 TypeParam（`#0`），
+            // 类自身已提供的具体实现被误判为缺失，产生虚假的“多默认实现冲突”。
+            for (key, sig) in iface_path_defaults(root_def, root_args, index) {
                 let e = providers
                     .entry(key)
                     .or_insert_with(|| (Vec::new(), sig));
@@ -13192,27 +13224,46 @@ fn check_multiple_default_conflicts(
 /// 只声明无体的重声明使该路径不再提供默认实现）。
 fn iface_path_defaults(
     root: &InterfaceDef,
+    root_args: &[Type],
     index: &ProgramIndex<'_>,
 ) -> HashMap<(String, String, bool), Sig> {
     let mut out: HashMap<(String, String, bool), Sig> = HashMap::new();
     let mut decided: HashSet<(String, String, bool)> = HashSet::new();
-    let mut level: Vec<&str> = vec![root.name.as_str()];
-    let mut seen: HashSet<&str> = HashSet::new();
+    // w122a：按 (接口名, 该路径上的类型实参) 逐层展开，接口级形参在声明处即时
+    // 代入（`interface I1<T> <: J<T>`，`I1<Int64>` 路径上的 `J<Int64>`）。
+    let mut level: Vec<(String, Vec<Type>)> = vec![(root.name.clone(), root_args.to_vec())];
+    let mut seen: HashSet<String> = HashSet::new();
     while !level.is_empty() {
-        let mut next: Vec<&str> = Vec::new();
+        let mut next: Vec<(String, Vec<Type>)> = Vec::new();
         let mut level_decl: HashMap<(String, String, bool), (Sig, bool)> = HashMap::new();
-        for n in &level {
-            if !seen.insert(n) {
+        for (n, args) in &level {
+            if !seen.insert(n.clone()) {
                 continue;
             }
-            let Some(def) = index.interfaces.get(n) else {
+            let Some(def) = index.interfaces.get(n.as_str()) else {
                 continue;
             };
+            let subst: Option<HashMap<String, Type>> =
+                if def.type_params.len() == args.len() && !args.is_empty() {
+                    Some(
+                        def.type_params
+                            .iter()
+                            .cloned()
+                            .zip(args.iter().cloned())
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
             for m in &def.methods {
                 if is_synthetic_member(&m.name) {
                     continue;
                 }
                 let mut sig = sig_of_interface_method_tp(m, &def.type_params);
+                if let Some(sp) = &subst {
+                    sig.params = sig.params.iter().map(|t| subst_type(t, sp)).collect();
+                    sig.ret = sig.ret.as_ref().map(|t| subst_type(t, sp));
+                }
                 if sig.ret.is_none() {
                     if let Some(body) = m.default_body.as_deref() {
                         if let Some(r) = infer_simple_return_ty(body, index) {
@@ -13236,9 +13287,22 @@ fn iface_path_defaults(
                     }
                 }
             }
-            for p in &def.parents {
-                if index.interfaces.contains_key(p.as_str()) {
-                    next.push(p.as_str());
+            // 优先用 parent_types（保留泛型实参）组合代入；旧构造路径为空时
+            // 回退到父接口名（无实参）。
+            if !def.parent_types.is_empty() {
+                for pt in &def.parent_types {
+                    if let Type::Struct(pn, pa) = pt {
+                        let pargs: Vec<Type> = if let Some(sp) = &subst {
+                            pa.iter().map(|t| subst_type(t, sp)).collect()
+                        } else {
+                            pa.clone()
+                        };
+                        next.push((pn.clone(), pargs));
+                    }
+                }
+            } else {
+                for p in &def.parents {
+                    next.push((p.clone(), Vec::new()));
                 }
             }
         }
@@ -13504,7 +13568,8 @@ fn check_struct_interfaces<'a>(
         }
     }
     check_impl_visibility(&st.name, &own_impls, &parents, index, errors);
-    let direct: Vec<String> = supers.iter().map(|(n, _)| (*n).to_string()).collect();
+    let direct: Vec<(String, Vec<Type>)> =
+        supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
     if parents.iter().any(|p| p.abstract_) {
         check_abstract_methods_implemented(
             &st.name, own_impls.clone(), &parents, index, errors, &direct,
@@ -13699,7 +13764,8 @@ fn check_enum_interfaces<'a>(
     };
     let mut parents = parents;
     // w119b：直接父接口名单（菱形默认实现路径检查用）。
-    let direct: Vec<String> = supers.iter().map(|(n, _)| (*n).to_string()).collect();
+    let direct: Vec<(String, Vec<Type>)> =
+        supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
     let has_abstract = parents
         .iter()
         .filter(|p| !is_property_method_name(&p.sig.name))
@@ -21720,38 +21786,6 @@ fn member_key(name: &str, is_static: bool, params: &[crate::ast::Param]) -> Memb
     (base.to_string(), is_static, effective_param_types(params))
 }
 
-/// 收集接口（含传递父接口，不含自身）中带默认实现的成员。
-/// 计算接口 `name` 的「成员键 → 默认实现提供者」映射（就近声明遮蔽父接口，
-/// 即本接口的声明优先于父接口同名声明；无 body 的声明记为 None，同样遮蔽）。
-fn iface_default_map<'a>(
-    name: &str,
-    index: &ProgramIndex<'a>,
-    seen: &mut HashSet<String>,
-) -> HashMap<MemberKey, Option<String>> {
-    let mut map: HashMap<MemberKey, Option<String>> = HashMap::new();
-    if !seen.insert(name.to_string()) {
-        return map;
-    }
-    let Some(iface) = index.interfaces.get(name) else {
-        return map;
-    };
-    for m in &iface.methods {
-        let key = member_key(&m.name, m.is_static, &m.params);
-        let val = if m.default_body.is_some() {
-            Some(iface.name.clone())
-        } else {
-            None
-        };
-        map.entry(key).or_insert(val);
-    }
-    for p in &iface.parents {
-        for (k, v) in iface_default_map(p, index, seen) {
-            map.entry(k).or_insert(v);
-        }
-    }
-    map
-}
-
 /// 接口 `name` 的传递父接口集合。
 fn iface_ancestors(name: &str, index: &ProgramIndex<'_>) -> HashSet<String> {
     let mut out: HashSet<String> = HashSet::new();
@@ -21772,17 +21806,22 @@ fn iface_ancestors(name: &str, index: &ProgramIndex<'_>) -> HashSet<String> {
 
 /// 给定一组「直接」接口，计算其中存在多个**互不包含**的默认实现提供者、
 /// 因而必须由子类型自行实现的成员键。
-fn conflicting_default_keys(
-    direct: &[String],
+/// w122a：`conflicting_default_keys` 的代入感知版本。父接口以调用点写出的
+/// 类型实参（`I1<Int64>`、`I2<String>`）展开，使同名但**代入后签名不同**的
+/// 静态默认方法（`f(x: Int64)` 与 `f(x: String)`）不被误判为冲突（cjc 实测
+/// 该形态可由同一类直接实现、无需自行提供实现）。
+fn conflicting_default_keys_args(
+    direct: &[(String, Vec<Type>)],
     index: &ProgramIndex<'_>,
 ) -> Vec<MemberKey> {
     let mut owners: HashMap<MemberKey, HashSet<String>> = HashMap::new();
-    for d in direct {
-        let mut seen = HashSet::new();
-        for (k, v) in iface_default_map(d, index, &mut seen) {
-            if let Some(owner) = v {
-                owners.entry(k).or_default().insert(owner);
-            }
+    for (d, args) in direct {
+        let Some(def) = index.interfaces.get(d.as_str()) else {
+            continue;
+        };
+        for (_k, sig) in iface_path_defaults(def, args, index) {
+            let mk: MemberKey = (sig.name.clone(), sig.is_static, sig.params.clone());
+            owners.entry(mk).or_default().insert(d.clone());
         }
     }
     let mut result: Vec<MemberKey> = Vec::new();
@@ -21833,7 +21872,19 @@ fn check_interface_default_conflicts(
 
     // 接口层：父接口（含传递）默认实现冲突。
     for iface in &program.interfaces {
-        let keys = conflicting_default_keys(&iface.parents, index);
+        let direct: Vec<(String, Vec<Type>)> = iface
+            .parents
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let args = match iface.parent_types.get(i) {
+                    Some(Type::Struct(_, a)) => a.clone(),
+                    _ => Vec::new(),
+                };
+                (n.clone(), args)
+            })
+            .collect();
+        let keys = conflicting_default_keys_args(&direct, index);
         if keys.is_empty() {
             continue;
         }
@@ -21850,31 +21901,74 @@ fn check_interface_default_conflicts(
         }
     }
 
+    // w122a：解析器把接口的泛型构造参数记为裸 `Struct("T", [])`（不是
+    // `TypeParam`），因此判断“成员键是否仍含接口级类型参数”需对照直接父接口
+    // 声明的类型参数名。
+    fn ty_mentions_names(t: &Type, names: &HashSet<String>) -> bool {
+        match t {
+            Type::TypeParam(_) => true,
+            Type::Struct(n, a) if a.is_empty() => names.contains(n),
+            Type::Struct(_, a) => a.iter().any(|x| ty_mentions_names(x, names)),
+            Type::Array(i) | Type::Option(i) | Type::Slice(i) => ty_mentions_names(i, names),
+            Type::Map(a, b) | Type::Result(a, b) => {
+                ty_mentions_names(a, names) || ty_mentions_names(b, names)
+            }
+            Type::Tuple(ts) => ts.iter().any(|x| ty_mentions_names(x, names)),
+            Type::Function { params, ret } => {
+                params.iter().any(|x| ty_mentions_names(x, names))
+                    || ret
+                        .as_ref()
+                        .as_ref()
+                        .map_or(false, |r| ty_mentions_names(r, names))
+            }
+            _ => false,
+        }
+    }
+    fn generic_names_of(direct: &[String], index: &ProgramIndex<'_>) -> HashSet<String> {
+        let mut s: HashSet<String> = HashSet::new();
+        for d in direct {
+            if let Some(i) = index.interfaces.get(d.as_str()) {
+                s.extend(i.type_params.iter().cloned());
+            }
+        }
+        s
+    }
+
     // 类型层：class/struct/enum 必须自行实现冲突成员。
     let report_type = |owner: &str,
                        impls: &HashSet<MemberKey>,
                        keys: &[MemberKey],
+                       generic_names: &HashSet<String>,
                        errors: &mut Vec<SemanticError>| {
         for k in keys {
-            if !impls.contains(k) {
+            if impls.contains(k) {
+                continue;
+            }
+            // w122a：泛型接口（`I1<T>`/`I2<T>`）的成员键参数仍是接口级形参，
+            // 与实现类型的已代入签名（`f(x: Int64)`）不等。实现类型提供同名、
+            // 同 static、同实参数量的成员即视为已自行实现（参数类型的严格核验
+            // 由 check_abstract_methods_implemented 的签名匹配负责），避免把
+            // 具体实现误判为“依赖多个父接口默认实现”。
+            let generic_fallback = k
+                .2
+                .iter()
+                .any(|t| ty_mentions_names(t, generic_names))
+                && impls
+                    .iter()
+                    .any(|im| im.0 == k.0 && im.1 == k.1 && im.2.len() == k.2.len());
+            if !generic_fallback {
                 report(&format!("类型 '{}' ", owner), k, errors);
             }
         }
     };
 
     for cls in &program.classes {
-        let mut direct: Vec<String> = Vec::new();
         // `<: I1 & I2` 中第一个父类型被解析为 extends（若为接口亦计入）。
-        if let Some(p) = cls.extends.as_deref() {
-            if index.interfaces.contains_key(p) {
-                direct.push(p.to_string());
-            }
-        }
-        direct.extend(cls.implements.iter().cloned());
+        let direct = class_direct_interfaces(cls, index);
         if direct.is_empty() {
             continue;
         }
-        let keys = conflicting_default_keys(&direct, index);
+        let keys = conflicting_default_keys_args(&direct, index);
         if keys.is_empty() {
             continue;
         }
@@ -21901,20 +21995,29 @@ fn check_interface_default_conflicts(
             }
             cur = parent.extends.clone();
         }
-        report_type(&cls.name, &impls, &keys, errors);
+        let direct_names: Vec<String> = direct.iter().map(|(n, _)| n.clone()).collect();
+        let generic_names = generic_names_of(&direct_names, index);
+        report_type(&cls.name, &impls, &keys, &generic_names, errors);
     }
 
     for st in &program.structs {
-        let bounds: Vec<String> = st
+        let bounds: Vec<(String, Vec<Type>)> = st
             .constraints
             .iter()
             .filter(|c| c.param == st.name)
-            .flat_map(|c| c.bounds.iter().cloned())
+            .flat_map(|c| {
+                c.bounds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        (b.clone(), c.bound_args.get(i).cloned().unwrap_or_default())
+                    })
+            })
             .collect();
         if bounds.is_empty() {
             continue;
         }
-        let keys = conflicting_default_keys(&bounds, index);
+        let keys = conflicting_default_keys_args(&bounds, index);
         if keys.is_empty() {
             continue;
         }
@@ -21931,20 +22034,29 @@ fn check_interface_default_conflicts(
             impls.insert((b.clone(), false, p.clone()));
             impls.insert((b, true, p));
         }
-        report_type(&st.name, &impls, &keys, errors);
+        let bound_names: Vec<String> = bounds.iter().map(|(n, _)| n.clone()).collect();
+        let generic_names = generic_names_of(&bound_names, index);
+        report_type(&st.name, &impls, &keys, &generic_names, errors);
     }
 
     for en in &program.enums {
-        let bounds: Vec<String> = en
+        let bounds: Vec<(String, Vec<Type>)> = en
             .constraints
             .iter()
             .filter(|c| c.param == en.name)
-            .flat_map(|c| c.bounds.iter().cloned())
+            .flat_map(|c| {
+                c.bounds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        (b.clone(), c.bound_args.get(i).cloned().unwrap_or_default())
+                    })
+            })
             .collect();
         if bounds.is_empty() {
             continue;
         }
-        let keys = conflicting_default_keys(&bounds, index);
+        let keys = conflicting_default_keys_args(&bounds, index);
         if keys.is_empty() {
             continue;
         }
@@ -21971,7 +22083,9 @@ fn check_interface_default_conflicts(
                 impls.insert((b, true, vec![prop.ty.clone()]));
             }
         }
-        report_type(&en.name, &impls, &keys, errors);
+        let bound_names: Vec<String> = bounds.iter().map(|(n, _)| n.clone()).collect();
+        let generic_names = generic_names_of(&bound_names, index);
+        report_type(&en.name, &impls, &keys, &generic_names, errors);
     }
 }
 

@@ -1689,6 +1689,9 @@ struct Checker<'a> {
     /// 用户类型名 → 字段名 → 静态类型（4.13.4 可选链推导 / 复杂左值成员检查）。
     /// 仅登记可静态确定类型的字段；无法推断的字段不出现（保守跳过）。
     field_types: HashMap<String, HashMap<String, Ty>>,
+    /// w122b：字段的**完整 AST 声明类型**（保留泛型实参），供右值静态类型判定
+    /// 解析“class 字段的容器元素类型”（如 `getC().al[0]` → `S`）。
+    field_ast_tys: HashMap<String, HashMap<String, crate::ast::Type>>,
     /// (类名, 无参成员方法名) → 推断的返回类型。用于 `obj.method().field` 这类
     /// 复杂赋值目标的成员可变性检查（4.23(15)）。
     method_returns: HashMap<(String, String), Ty>,
@@ -1767,6 +1770,11 @@ struct Checker<'a> {
     /// 当前处于第几层循环体。用于 4.2(5)：延迟 `let` 不能在循环体内赋值
     /// （循环可能执行 0 次或多次，无法保证“恰好一次初值赋值”）。
     loop_depth: usize,
+    /// w122c：正在检查含端切片（`a[..=e]`）的上界 `e+1` 合成表达式。
+    /// 解析器为不含 inclusive 字段的 SliceExpr 把上界改写为 `end+1`；该合成
+    /// 加法在 `end == Int64.Max` 时按语言语义不应报编译期溢出（cjc 接受
+    /// `a[..=maxInt]`），故在此上下文跳过常量算术溢出拒收。
+    in_slice_end_synth: bool,
     /// 延迟赋值 `let` 的初值赋值状态：0=尚未赋值，1=可能已赋值（条件分支内），
     /// 2=确定已赋值（直线代码）。再次的直线赋值视为非法重赋值。
     deferred_state: HashMap<String, u8>,
@@ -3424,6 +3432,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
 
     // 字段静态类型表与零参成员方法返回类型（4.13.4 可选链推导 / 4.23(15) 复杂左值）。
     let field_types = collect_field_types(program, &type_names);
+    let field_ast_tys = collect_field_ast_types(program);
     let method_returns = collect_method_returns(program, &type_names, &field_types);
 
     // 3.2.3.2：未定义标识符严格检查仅在**完全无 import**且未声明 package 的单文件
@@ -3507,6 +3516,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         struct_names,
         struct_fields,
         field_types,
+        field_ast_tys,
         method_returns,
         expected_ty: None,
         lambda_ret_ctx: None,
@@ -3545,6 +3555,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         generic_funcs,
         cond_depth: 0,
         loop_depth: 0,
+        in_slice_end_synth: false,
         deferred_state: HashMap::new(),
         deferred_var: HashSet::new(),
         deferred_owner: HashMap::new(),
@@ -4981,6 +4992,32 @@ fn collect_field_types(
     out
 }
 
+/// w122b：收集用户类型（class/struct）非静态字段的完整 AST 声明类型表。
+/// 与 [`collect_field_types`] 不同，这里保留 `ArrayList<S>` 等泛型的完整实参，
+/// 供 `rvalue_static_ty` 解析容器元素的值类型。
+fn collect_field_ast_types(
+    program: &Program,
+) -> HashMap<String, HashMap<String, crate::ast::Type>> {
+    let mut out: HashMap<String, HashMap<String, crate::ast::Type>> = HashMap::new();
+    let mut add = |owner: &str, fields: &[crate::ast::FieldDef]| {
+        let mut m: HashMap<String, crate::ast::Type> = HashMap::new();
+        for f in fields {
+            if f.is_static {
+                continue;
+            }
+            m.insert(f.name.clone(), f.ty.clone());
+        }
+        out.insert(owner.to_string(), m);
+    };
+    for c in &program.classes {
+        add(&c.name, &c.fields);
+    }
+    for s in &program.structs {
+        add(&s.name, &s.fields);
+    }
+    out
+}
+
 /// 收集零参成员方法的返回类型（显式标注优先，否则从方法体尾表达式保守推断）。
 /// 供 `obj.method().field` 这类复杂左值目标的成员可变性检查使用。
 fn collect_method_returns(
@@ -5283,6 +5320,25 @@ fn ty_of_known(ty: &Type, type_names: &HashSet<String>) -> Ty {
         }
     }
     t
+}
+
+/// w122b：容器 AST 类型的元素（值）类型。
+/// `ArrayList<S>`/`ArrayStack<S>` 等单实参容器取第一个实参；`HashMap<K, V>`
+/// 取第二个；`Array<S>` 取元素类型。非容器形态返回 None。
+fn container_elem_of_ast_ty(ty: &Type, type_names: &HashSet<String>) -> Option<Ty> {
+    match ty {
+        Type::Array(inner) | Type::VArray(inner, _) => {
+            Some(resolve_ann_ty(inner, type_names))
+        }
+        Type::Struct(name, args) if !args.is_empty() => {
+            if name == "HashMap" && args.len() == 2 {
+                Some(ty_of_known(&args[1], type_names))
+            } else {
+                Some(ty_of_known(&args[0], type_names))
+            }
+        }
+        _ => None,
+    }
 }
 
 /// w111a：类型的简短展示（诊断信息用）。
@@ -8223,7 +8279,16 @@ impl<'a> Checker<'a> {
                 // 但再次赋值非法（负例 a05_12/16/…）。故 mutable 取 deferred，
                 // 同时 uninit_let 记录“尚待唯一一次初值赋值”。
                 let inferred_binding = ann_ty.is_none();
-                let bind_ty = ann_ty.unwrap_or_else(|| default_binding_ty(&value_ty));
+                let bind_ty = ann_ty.unwrap_or_else(|| {
+                    // w122b：字段访问/方法调用结果拷贝出的本地 struct 绑定登记其
+                    // 静态类型（let 不可变 → 后续 `f.x = v` 按不可变值拒收）。
+                    let t = default_binding_ty(&value_ty);
+                    if t == Ty::Unknown {
+                        self.user_value_binding_ty(value).unwrap_or(t)
+                    } else {
+                        t
+                    }
+                });
                 // w108c：登记「换行合并伪 Bool 绑定」，避免据此拒收数值转换实参。
                 if inferred_binding {
                     self.mark_bool_merge_suspect(pattern, value, &bind_ty);
@@ -8331,7 +8396,16 @@ impl<'a> Checker<'a> {
                     }
                 }
                 let inferred_binding = ann_ty.is_none();
-                let bind_ty = ann_ty.unwrap_or_else(|| default_binding_ty(&value_ty));
+                let bind_ty = ann_ty.unwrap_or_else(|| {
+                    // w122b：字段访问/方法调用结果拷贝出的本地 struct 绑定登记其
+                    // 静态类型（let 不可变 → 后续 `f.x = v` 按不可变值拒收）。
+                    let t = default_binding_ty(&value_ty);
+                    if t == Ty::Unknown {
+                        self.user_value_binding_ty(value).unwrap_or(t)
+                    } else {
+                        t
+                    }
+                });
                 // w108c：登记「换行合并伪 Bool 绑定」，避免据此拒收数值转换实参。
                 if inferred_binding {
                     self.mark_bool_merge_suspect(pattern, value, &bind_ty);
@@ -10022,6 +10096,33 @@ impl<'a> Checker<'a> {
         None
     }
 
+    /// w122b：在用户类型（含父类型）中查找字段的**完整 AST 声明类型**。
+    /// 与 [`Self::user_field_ty`] 不同，保留 `ArrayList<S>` 等泛型实参，供
+    /// `rvalue_static_ty` 解析容器元素类型（`getC().al[0]` → `S`）。
+    fn user_field_ast_ty(&self, recv: &Ty, field: &str) -> Option<&crate::ast::Type> {
+        let Ty::User(name) = recv else {
+            return None;
+        };
+        let mut stack: Vec<&str> = vec![name.as_str()];
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            if let Some(m) = self.field_ast_tys.get(t) {
+                if let Some(ty) = m.get(field) {
+                    return Some(ty);
+                }
+            }
+            if let Some(ps) = self.user_parents.get(t) {
+                for p in ps {
+                    stack.push(p.as_str());
+                }
+            }
+        }
+        None
+    }
+
     /// 在用户类型（含父类型/接口实现链）中查找零参成员方法的返回类型。
     fn user_iface_default_method_ty(&self, recv: &Ty, method: &str) -> Option<Ty> {
         let Ty::User(name) = recv else {
@@ -11179,6 +11280,26 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w122b：局部绑定初始化式为“用户类型字段访问 / 零参成员方法调用结果”且其
+    /// 静态类型为本地 struct 时，返回该类型供绑定登记。
+    ///
+    /// `let f = c.field`（c 为 class 引用）拷贝出 struct 值；cjc 将 `f` 视为
+    /// 不可变 struct 变量，`f.x = v` 报 cannot assign to immutable value。
+    /// 此前该绑定类型恒为 Unknown，赋值检查放行。
+    fn user_value_binding_ty(&self, value: &crate::ast::Expr) -> Option<Ty> {
+        use crate::ast::Expr as E;
+        if !matches!(
+            value,
+            E::Field { .. } | E::OptionalChain { .. } | E::MethodCall { .. } | E::Call { .. }
+        ) {
+            return None;
+        }
+        match strip_option_ty(self.rvalue_static_ty(value)) {
+            Ty::User(n) if self.struct_names.contains(&n) => Some(Ty::User(n)),
+            _ => None,
+        }
+    }
+
     /// 表达式作为右值时的静态类型（用于“非左值字段写入”判定）。仅覆盖能静态
     /// 确定的形态；无法确定时返回 [`Ty::Unknown`]（保守放行）。
     fn rvalue_static_ty(&self, e: &crate::ast::Expr) -> Ty {
@@ -11235,6 +11356,19 @@ impl<'a> Checker<'a> {
                         }
                     }
                     return Ty::Unknown;
+                }
+                // w122b：非变量数组（如 `getC().al`）的容器元素类型：按用户类型
+                // 字段的完整 AST 声明类型解析（保留 `ArrayList<S>` 实参），用于
+                // 判定 `getC().al[0].x = v` 的接收者是 struct 临时值。
+                if let E::Field { object, field }
+                | E::OptionalChain { object, field, .. } = &**array
+                {
+                    let recv = strip_option_ty(self.rvalue_static_ty(object));
+                    if let Some(at) = self.user_field_ast_ty(&recv, field) {
+                        if let Some(t) = container_elem_of_ast_ty(at, &self.type_names) {
+                            return t;
+                        }
+                    }
                 }
                 match self.rvalue_static_ty(array) {
                     Ty::Array(el) => (*el).clone(),
@@ -13252,6 +13386,14 @@ impl<'a> Checker<'a> {
                 Some(ty_of_known(&tas[0], &self.type_names))
             }
             Expr::Array(es) if !es.is_empty() => Some(static_expr_ty(&es[0])),
+            // w122b：`let/var a = obj.field` 且字段为容器类型时，按字段的完整
+            // AST 声明类型登记元素类型（`var al = getC().al; al[0].x = v` 拒收）。
+            Expr::Field { object, field }
+            | Expr::OptionalChain { object, field, .. } => {
+                let recv = strip_option_ty(self.rvalue_static_ty(object));
+                self.user_field_ast_ty(&recv, field)
+                    .and_then(|at| container_elem_of_ast_ty(at, &self.type_names))
+            }
             _ => None,
         }
     }
@@ -15693,7 +15835,12 @@ impl<'a> Checker<'a> {
                 self.check_slice_bound_ty(start);
                 self.check_slice_bound_ty(end);
                 self.check_expr(start);
+                // w122c：含端切片的上界被解析器改写为 `end+1`；该合成加法的
+                // 常量溢出（end == Int64.Max）按 cjc 语义接受。
+                let saved_synth = self.in_slice_end_synth;
+                self.in_slice_end_synth = true;
                 self.check_expr(end);
+                self.in_slice_end_synth = saved_synth;
                 Ty::Unknown
             }
 
@@ -17188,6 +17335,11 @@ impl<'a> Checker<'a> {
     /// 无符号后缀的字面量在词法阶段被按位折叠为 i64，这里通过 `as u64`
     /// 还原其真实数值。
     fn check_const_arith_overflow(&mut self, op: &BinOp, left: &Expr, right: &Expr) {
+        // w122c：含端切片上界合成的 `end+1`（end 可能为 Int64.Max）不参与
+        // 编译期溢出拒收（cjc 接受 `a[..=maxInt]`）。
+        if self.in_slice_end_synth {
+            return;
+        }
         if matches!(op, BinOp::Pow) {
             // 4.15(62)/(65)：整数幂的编译期溢出（`-2 ** 65`）。
             let Some((lv, lt)) = self.const_int_operand(left) else {
@@ -17211,7 +17363,9 @@ impl<'a> Checker<'a> {
                     None => true,
                 }
             };
-            if over {
+            // w122c：`@OverflowWrapping`/`@OverflowSaturating` 上下文按宏策略处理，
+            // 不做编译期溢出拒收（cjc 1.0.5 实测允许，运行期按环绕/饱和求值）。
+            if over && !self.overflow_attr_ctx {
                 self.err(format!(
                     "常量算术表达式溢出：{} ** {} 的结果超出类型 {} 的取值范围（4.15(62)/(65)）",
                     lv,
@@ -17235,9 +17389,32 @@ impl<'a> Checker<'a> {
         let Some((rv, rt)) = self.const_int_operand(right) else {
             return;
         };
-        if lt != rt {
+        // w122c：无后缀整数字面量向另一侧的具体整型适配（cjc 通常算术转换）。
+        // 此前 `let a: Int32 = 2147483647; a + 1` 因字面量默认 Int64、两侧类型
+        // 不同而整体跳过，漏报 Int32/Int8/UIntN 等类型的常量溢出。仅当一侧为
+        // 无后缀字面量（值落在对侧类型范围内）时适配，两侧均为具体类型仍要求
+        // 相等（不同具体类型是类型错误，另有检查）。
+        let (lv, lt, rv, rt) = if lt == rt {
+            (lv, lt, rv, rt)
+        } else if is_unsuffixed_int_lit(right) {
+            let Some((lo, hi)) = int_ty_range(&lt) else {
+                return;
+            };
+            if rv < lo || rv > hi {
+                return;
+            }
+            (lv, lt.clone(), rv, lt)
+        } else if is_unsuffixed_int_lit(left) {
+            let Some((lo, hi)) = int_ty_range(&rt) else {
+                return;
+            };
+            if lv < lo || lv > hi {
+                return;
+            }
+            (lv, rt.clone(), rv, rt)
+        } else {
             return;
-        }
+        };
         let Some((lo, hi)) = int_ty_range(&lt) else {
             return;
         };
@@ -17263,7 +17440,8 @@ impl<'a> Checker<'a> {
             }
             _ => false,
         };
-        if over {
+        // w122c：溢出宏（环绕/饱和）上下文按 cjc 宏策略接受，不做编译期拒收。
+        if over && !self.overflow_attr_ctx {
             self.err(format!(
                 "常量算术表达式溢出：{} {} {} 的结果超出类型 {} 的取值范围（4.15(62)/(65)）",
                 lv,
@@ -17296,7 +17474,14 @@ impl<'a> Checker<'a> {
             Expr::Var(n) => {
                 let info = self.lookup(n)?;
                 if info.mutable {
-                    return None;
+                    // w122c：顶层可变变量不折叠；局部可变变量在直线/条件作用域
+                    // 内其当前值仍确定（cjc 1.0.5 实测 `var a: Int32 = MAX; a += 1`
+                    // 于直线与 if 内编译期拒收，于循环内不折叠——循环跨迭代值会变化，
+                    // 交由运行期溢出异常）。循环内一律不折叠，避免跨迭代误判。
+                    let local = self.scopes.iter().any(|s| s.contains_key(n));
+                    if !local || self.loop_depth > 0 {
+                        return None;
+                    }
                 }
                 let v = info.const_int?;
                 if int_ty_range(&info.ty).is_some() {
@@ -19179,8 +19364,12 @@ mod tests {
         assert_ok("main() { let x = 32766i16 + 1i16 }");
         assert_ok("main() { let x = 127i8 * 1i8 }");
         assert_ok("main() { let x = 255u8 * 1u8 }");
-        // 变量参与的运行时运算不能在编译期判定，应通过。
-        assert_ok("main() { var a: Int16 = 32767\n var b: Int16 = 1\n let x = a + b }");
+        // 直线代码中局部可变变量按当前常量值参与折叠（cjc 1.0.5 实测：
+        // `var a: Int16 = 32767; var b: Int16 = 1; a + b` 编译期报溢出）。
+        assert_err(
+            "main() { var a: Int16 = 32767\n var b: Int16 = 1\n let x = a + b }",
+            "溢出",
+        );
     }
 
 
@@ -19213,6 +19402,52 @@ mod tests {
         assert_ok("var G: Int64 = -9223372036854775808\nmain() { let x = G / -1 }");
         // 重新赋值后常量值失效。
         assert_ok("main() { var a: Int64 = 1\n a = -9223372036854775808\n let x = a / -1 }");
+    }
+
+    #[test]
+    fn test_w122c_const_arith_overflow_narrow_types() {
+        // w122c：无后缀整数字面量向另一侧具体整型适配后，Int32/Int8/UIntN 等
+        // 类型的常量算术溢出编译期拒收（cjc 1.0.5：arithmetic operation overflow）。
+        assert_err(
+            "main() { let a: Int32 = 2147483647\n let x = a + 1 }",
+            "溢出",
+        );
+        assert_err("main() { let a: Int8 = 127\n let x = a + 1 }", "溢出");
+        assert_err("main() { let a: UInt8 = 255\n let x = a + 1 }", "溢出");
+        assert_err(
+            "main() { let a: Int16 = 32767\n let x = a * 2 }",
+            "溢出",
+        );
+        assert_err(
+            "main() { let a: UInt32 = 4294967295\n let x = a + 1 }",
+            "溢出",
+        );
+        assert_err(
+            "main() { let a: Int32 = -2147483648\n let x = a - 1 }",
+            "溢出",
+        );
+        // 复合赋值与 if 内的局部可变变量按当前常量值折叠（cjc 同）。
+        assert_err("main() { var a: Int32 = 2147483647\n a += 1 }", "溢出");
+        assert_err(
+            "main() { var a: Int32 = 2147483647\n if (true) { a += 1 } }",
+            "溢出",
+        );
+        // 非溢出/不可确定情形放行。
+        assert_ok("main() { let a: Int32 = 100\n let x = a + 1 }");
+        assert_ok("main() { let a: Int8 = 100\n let x = a + 27 }");
+        // 循环内不折叠局部可变变量（跨迭代值会变化，cjc 交运行期异常）。
+        assert_ok(
+            "main() { var a: Int32 = 2147483647\n while (false) { a += 1 } }",
+        );
+        // 顶层可变变量不折叠。
+        assert_ok("var G: Int32 = 2147483647\nmain() { let x = G + 1 }");
+        // 重新赋值后常量值失效。
+        assert_ok(
+            "main() { var a: Int32 = 2147483647\n a = 0\n let x = a + 1 }",
+        );
+        // 溢出宏上下文（环绕/饱和）不做编译期拒收（按 cjc 宏策略）。
+        assert_ok("@OverflowWrapping\nmain() { let a: Int32 = 2147483647\n let x = a + 1 }");
+        assert_ok("@OverflowSaturating\nmain() { let a: Int32 = 2147483647\n let x = a + 1 }");
     }
 
 
@@ -21892,6 +22127,77 @@ mod tests {
         );
         assert_ok(
             "import std.collection.*\nmain() { let s = HashSet<Int64>([1, 2])\n println(s.size) }",
+        );
+    }
+
+    // w122b：局部 struct 绑定的静态类型登记（let 不可变 → 字段写入拒收）。
+    #[test]
+    fn test_w122b_let_struct_copy_field_write_rejected() {
+        assert_err(
+            "class C { public var field: S = S(1) }\n\
+             struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
+             main() { let c = C()\n let f = c.field\n f.x = 5 }",
+            "不可变结构体值",
+        );
+        assert_err(
+            "struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
+             func getS(): S { return S(3) }\n\
+             main() { let f = getS()\n f.x = 11 }",
+            "不可变结构体值",
+        );
+    }
+
+    #[test]
+    fn test_w122b_var_struct_copy_field_write_ok() {
+        assert_ok(
+            "class C { public var field: S = S(1) }\n\
+             struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
+             main() { var f = C().field\n f.x = 5\n println(f.x) }",
+        );
+    }
+
+    // w122b：class 字段容器元素（ArrayList<S>/Array<S>）为 struct 临时值 → 字段写入拒收。
+    #[test]
+    fn test_w122b_classfield_container_elem_write_rejected() {
+        assert_err(
+            "import std.collection.*\n\
+             struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
+             class C { public var al: ArrayList<S> = ArrayList<S>() }\n\
+             func getC(): C { return C() }\n\
+             main() { getC().al[0].x = 5 }",
+            "不可变值",
+        );
+        assert_err(
+            "struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
+             class C { public var arr: Array<S> = Array<S>(1, repeat: S(0)) }\n\
+             func getC(): C { return C() }\n\
+             main() { getC().arr[0].x = 5 }",
+            "不可变值",
+        );
+    }
+
+    #[test]
+    fn test_w122b_ref_chain_write_ok() {
+        assert_ok(
+            "import std.collection.*\n\
+             struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
+             class Inner { public var x: Int64 = 0 }\n\
+             class C { public var al: ArrayList<S> = ArrayList<S>()\n public var inner: Inner = Inner() }\n\
+             func getC(): C { return C() }\n\
+             main() { getC().inner.x = 5\n var v = getC().al[0]\n v.x = 7\n getC().al[0] = S(9) }",
+        );
+    }
+
+    // w122b：@OverflowSaturating / @OverflowWrapping 为内建注解（无 import 单文件合法）。
+    #[test]
+    fn test_w122b_overflow_attr_recognized() {
+        assert_ok(
+            "@OverflowSaturating\nfunc f(): Int64 { let a: Int64 = Int64.Min\n return a / -1 }\n\
+             main() { println(f()) }",
+        );
+        assert_ok(
+            "@OverflowWrapping\nfunc f(): Int64 { return Int64.Min / -1 }\n\
+             main() { println(f()) }",
         );
     }
 }

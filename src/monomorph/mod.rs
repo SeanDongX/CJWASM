@@ -4096,6 +4096,170 @@ fn expand_insts_from_method_insts(
     }
 }
 
+
+/// w122a：接口静态方法 owner 实例合成函数的**体内泛型实例**补收。
+///
+/// owner 实例（`I<Int64>.make(...)`、实现类 `C.boxed(...)`）的函数体在
+/// `collect_instantiations` / `expand_insts_from_method_insts` 之后才按 owner 链
+/// 与方法级类型实参代入合成。若体内构造/返回的是泛型结构体（`Holder<T>` 代入
+/// 后为 `Holder<Int64>`/`Holder<String>`），不在此补入 `struct_insts`，则
+/// `Holder$Int64`/`Holder$String` 不被单态化，调用点只能拿到泛型模板布局
+/// （字段按 TypeParam 处理 → String 载荷读垃圾；Int64 恰好同宽度而不暴露）。
+/// 此处以合成时相同的替换表重扫形参/返回/体，迭代到不动点。
+fn expand_iface_owner_func_insts(
+    program: &Program,
+    owner_calls: &[IfaceStaticOwnerCall],
+    struct_insts: &mut HashSet<(String, Vec<Type>)>,
+    enum_insts: &mut HashSet<(String, Vec<Type>)>,
+    class_insts: &mut HashSet<(String, Vec<Type>)>,
+) {
+    let gs: HashMap<String, usize> = program
+        .structs
+        .iter()
+        .filter(|s| !s.type_params.is_empty())
+        .map(|s| (s.name.clone(), s.type_params.len()))
+        .collect();
+    let ge: HashMap<String, usize> = program
+        .enums
+        .iter()
+        .filter(|e| !e.type_params.is_empty())
+        .map(|e| (e.name.clone(), e.type_params.len()))
+        .collect();
+    let gc: HashMap<String, usize> = program
+        .classes
+        .iter()
+        .filter(|c| !c.type_params.is_empty())
+        .map(|c| (c.name.clone(), c.type_params.len()))
+        .collect();
+
+    fn collect_ty(
+        ty: &Type,
+        gs: &HashMap<String, usize>,
+        ge: &HashMap<String, usize>,
+        gc: &HashMap<String, usize>,
+        si: &mut HashSet<(String, Vec<Type>)>,
+        ei: &mut HashSet<(String, Vec<Type>)>,
+        ci: &mut HashSet<(String, Vec<Type>)>,
+    ) {
+        match ty {
+            Type::Struct(name, args) if !args.is_empty() => {
+                if !args.iter().any(contains_type_param) {
+                    if gs.get(name) == Some(&args.len()) {
+                        si.insert((name.clone(), args.clone()));
+                    }
+                    if ge.get(name) == Some(&args.len()) {
+                        ei.insert((name.clone(), args.clone()));
+                    }
+                    if gc.get(name) == Some(&args.len()) {
+                        ci.insert((name.clone(), args.clone()));
+                    }
+                }
+                for a in args {
+                    collect_ty(a, gs, ge, gc, si, ei, ci);
+                }
+            }
+            Type::Array(i) | Type::Option(i) | Type::Slice(i) => {
+                collect_ty(i, gs, ge, gc, si, ei, ci)
+            }
+            Type::Map(k, v) => {
+                collect_ty(k, gs, ge, gc, si, ei, ci);
+                collect_ty(v, gs, ge, gc, si, ei, ci);
+            }
+            Type::Result(a, b) => {
+                collect_ty(a, gs, ge, gc, si, ei, ci);
+                collect_ty(b, gs, ge, gc, si, ei, ci);
+            }
+            Type::Tuple(ts) => {
+                for t in ts {
+                    collect_ty(t, gs, ge, gc, si, ei, ci);
+                }
+            }
+            Type::Function { params, ret } => {
+                for p in params {
+                    collect_ty(p, gs, ge, gc, si, ei, ci);
+                }
+                if let Some(r) = ret.as_ref() {
+                    collect_ty(r, gs, ge, gc, si, ei, ci);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let empty = RewriteMap {
+        func_rewrites: HashMap::new(),
+        struct_rewrites: HashMap::new(),
+        struct_pattern_rewrites: HashMap::new(),
+        method_renames: HashMap::new(),
+        bare_static_renames: HashMap::new(),
+        iface_prefix_names: HashSet::new(),
+    };
+
+    for _round in 0..32 {
+        let before = struct_insts.len() + enum_insts.len() + class_insts.len();
+        for call in owner_calls {
+            let Some(it) = program.interfaces.iter().find(|i| i.name == call.iface) else {
+                continue;
+            };
+            let Some(m) = it.methods.iter().find(|m| {
+                m.is_static
+                    && m.name == call.method
+                    && m.type_params.len() == call.margs.len()
+                    && m.default_body.is_some()
+            }) else {
+                continue;
+            };
+            let mut subst = call.subst.clone();
+            for (tp, ta) in m.type_params.iter().zip(call.margs.iter()) {
+                subst.insert(tp.clone(), ta.clone());
+            }
+            for p in &m.params {
+                collect_ty(
+                    &substitute_type(&p.ty, &subst),
+                    &gs, &ge, &gc, struct_insts, enum_insts, class_insts,
+                );
+            }
+            if let Some(r) = &m.return_type {
+                collect_ty(
+                    &substitute_type(r, &subst),
+                    &gs, &ge, &gc, struct_insts, enum_insts, class_insts,
+                );
+            }
+            let body_sub: Vec<Stmt> = m
+                .default_body
+                .as_ref()
+                .unwrap()
+                .iter()
+                .cloned()
+                .map(|s| substitute_stmt(s, &subst, &empty))
+                .collect();
+            for s in &body_sub {
+                s.walk(&mut |e: &Expr| match e {
+                    Expr::ConstructorCall { name, type_args: Some(tas), .. }
+                    | Expr::StructInit { name, type_args: Some(tas), .. }
+                    | Expr::Call { name, type_args: Some(tas), .. } => {
+                        if !tas.is_empty() && !tas.iter().any(contains_type_param) {
+                            if gs.get(name) == Some(&tas.len()) {
+                                struct_insts.insert((name.clone(), tas.clone()));
+                            }
+                            if ge.get(name) == Some(&tas.len()) {
+                                enum_insts.insert((name.clone(), tas.clone()));
+                            }
+                            if gc.get(name) == Some(&tas.len()) {
+                                class_insts.insert((name.clone(), tas.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                });
+            }
+        }
+        if struct_insts.len() + enum_insts.len() + class_insts.len() == before {
+            break;
+        }
+    }
+}
+
 /// w93a(NF13)：泛型类特化时修正隐式接收者形参（`this`/`self`）的类型。
 ///
 /// parser 为泛型类方法插入的 `this` 形参写作 `Struct("Box", [])`（类名不带
@@ -4344,6 +4508,16 @@ pub fn monomorphize_program(program: &mut Program) {
             &mut class_insts,
         );
     }
+
+    // w122a：owner 实例合成函数的形参/返回/体内出现的具体泛型结构体/枚举/类
+    // 实例补入实例集合（否则泛型结构体返回值无单态布局，调用点读垃圾）。
+    expand_iface_owner_func_insts(
+        program,
+        &iface_owner_calls,
+        &mut struct_insts,
+        &mut enum_insts,
+        &mut class_insts,
+    );
 
     // w64c：实例集合的迭代顺序受随机哈希种子影响。所有会生成程序节点
     // （结构体/枚举/类/函数）或影响其发射顺序的遍历都改用按单态化名稳定排序的
@@ -8119,6 +8293,61 @@ main() {
         assert_eq!(id.params.len(), 1);
         assert_eq!(id.params[0].ty, Type::Int64);
         assert_eq!(id.return_type, Some(Type::Int64));
+    }
+
+    #[test]
+    fn test_w122a_iface_owner_generic_struct_instance() {
+        // w122a：接口静态方法 owner 实例（`I<Int64>.make`/实现类 `C.make`）体/
+        // 返回中出现的泛型结构体实例必须补入 struct_insts，否则 `Holder$String`
+        // 无单态布局，调用点读到泛型模板（字段按 TypeParam 处理）→ 垃圾值。
+        let src = "\
+struct Holder<T> {
+    public let v: T
+    public init(v: T) { this.v = v }
+}
+interface Pair<T> {
+    static func make(x: T): Holder<T> { return Holder<T>(x) }
+}
+class C <: Pair<String> {
+    public init() {}
+}
+main() {
+    let h = Pair<String>.make(\"ok\")
+    println(h.v)
+    let h2 = C.make(\"hi\")
+    println(h2.v)
+}
+";
+        let mut program = crate::pipeline::parse_source_ast(src).expect("语法解析应成功");
+        monomorphize_program(&mut program);
+        let holder_str = mangle_name("Holder", &[Type::String]);
+        assert!(
+            program.structs.iter().any(|s| s.name == holder_str),
+            "w122a 应生成泛型结构体实例 {}，得到: {:?}",
+            holder_str,
+            program.structs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
+        );
+        // owner 实例函数体内的构造已重写为具体单态名（令牌/布局与调用点一致）。
+        let mk = program
+            .functions
+            .iter()
+            .find(|f| f.name == "Pair$String.make" || f.name == "C.make")
+            .expect("owner 实例函数应合成");
+        let mut found = false;
+        for st in &mk.body {
+            st.walk(&mut |e: &Expr| {
+                if let Expr::ConstructorCall { name, .. } = e {
+                    if name == &holder_str {
+                        found = true;
+                    }
+                }
+            });
+        }
+        assert!(
+            found,
+            "{} 体内应构造 {}，实际体: {:?}",
+            mk.name, holder_str, mk.body
+        );
     }
 }
 

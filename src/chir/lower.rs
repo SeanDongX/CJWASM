@@ -389,6 +389,8 @@ pub fn lower_function(
     // w118b：局部函数声明节点地址 → 自身合成信息（同名声明互不覆盖）。
     localfn_by_decl: &HashMap<usize, LocalFuncInfo>,
     class_dispatch: &ClassDispatchInfo,
+    // w122b：`@OverflowSaturating`/`@OverflowWrapping` 上下文下的运行期溢出策略。
+    overflow_mode: crate::chir::lower_expr::OverflowMode,
 ) -> Result<CHIRFunction, String> {
     // 为每个函数创建局部类型推断上下文（包含参数和局部变量）
     let mut type_ctx = base_type_ctx.clone();
@@ -487,6 +489,7 @@ pub fn lower_function(
     ctx.current_static_class = current_static_class.map(|s| s.to_string());
     ctx.class_dispatch = class_dispatch.clone();
     ctx.current_func_name = Some(func.name.clone());
+    ctx.overflow_mode = overflow_mode;
     // w58b：局部函数声明点构造闭包所需的合成信息，以及外层可变变量的装箱集合。
     ctx.local_funcs = localfn_infos.clone();
     ctx.local_funcs_by_decl = localfn_by_decl.clone();
@@ -838,6 +841,20 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     };
     // 构建类型推断上下文
     let mut type_ctx = TypeInferenceContext::from_program(program);
+
+    // w122b：`@OverflowSaturating`/`@OverflowWrapping` 文件级溢出策略
+    //（与语义阶段 `overflow_attr_ctx` 的判定范围一致）。
+    let overflow_mode = {
+        use crate::chir::lower_expr::OverflowMode;
+        let attrs = &program.attr_meta.used_decl_attrs;
+        if attrs.iter().any(|(n, _)| n == "OverflowSaturating") {
+            OverflowMode::Saturating
+        } else if attrs.iter().any(|(n, _)| n == "OverflowWrapping") {
+            OverflowMode::Wrapping
+        } else {
+            OverflowMode::Normal
+        }
+    };
 
     // 构建函数索引表（偏移 4 跳过 WASI 导入：fd_write=0, proc_exit=1, clock_time_get=2, random_get=3）
     // 同名不同参数的函数（重载）使用 "name$arity" 修饰名，优先精确匹配
@@ -2976,6 +2993,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             &func_localfns,
             &localfn_by_decl,
             &class_dispatch,
+            overflow_mode,
         ) {
             Ok(chir_func) => {
                 chir_functions.push(chir_func);
@@ -5709,6 +5727,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &ClassDispatchInfo::default(),
+            crate::chir::lower_expr::OverflowMode::Normal,
         ).unwrap();
 
         assert_eq!(chir_func.name, "test");
@@ -5760,6 +5779,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &ClassDispatchInfo::default(),
+            crate::chir::lower_expr::OverflowMode::Normal,
         ).unwrap();
 
         assert_eq!(chir_func.params.len(), 2);
@@ -5865,6 +5885,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &ClassDispatchInfo::default(),
+            crate::chir::lower_expr::OverflowMode::Normal,
         ).unwrap();
 
         assert_eq!(chir_func.name, "Counter.getN");

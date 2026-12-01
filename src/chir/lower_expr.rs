@@ -175,6 +175,34 @@ fn signed_int_min(ty: &crate::ast::Type) -> Option<i64> {
     }
 }
 
+/// 有符号整数类型最大值（饱和除法的溢出结果）。w122b。
+fn signed_int_max(ty: &crate::ast::Type) -> Option<i64> {
+    use crate::ast::Type;
+    match ty {
+        Type::Int8 => Some(i8::MAX as i64),
+        Type::Int16 => Some(i16::MAX as i64),
+        Type::Int32 => Some(i32::MAX as i64),
+        Type::Int64 | Type::IntNative => Some(i64::MAX),
+        _ => None,
+    }
+}
+
+/// w122b：`@OverflowSaturating` / `@OverflowWrapping` 声明属性下的运行期
+/// 整数溢出策略（cjc 1.0.5 实测：`INT_MIN / -1` 分别得 INT_MAX / INT_MIN）。
+///
+/// 沿用 w120a 的**文件级**粗粒度模型：任一声明使用该属性即整个编译单元
+/// 按此策略降低（与语义阶段 `overflow_attr_ctx` 的判定范围一致）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum OverflowMode {
+    /// 默认：溢出抛 OverflowException（既有行为）。
+    #[default]
+    Normal,
+    /// 饱和：溢出取该类型最大值。
+    Saturating,
+    /// 回绕：溢出取该类型最小值（wrapping）。
+    Wrapping,
+}
+
 /// 若语句是产生非 Unit 值的表达式语句（`Stmt::Expr(e)`），返回其结果类型与 WASM 类型。
 ///
 /// w54d：用于 try/catch 块的“末表达式即块值”语义（try 表达式值）。
@@ -375,6 +403,10 @@ pub struct LoweringContext<'a> {
 
     /// w58a：当前降低的函数名（判定 `main`，用于未捕获异常的 trap 语义）。
     pub current_func_name: Option<String>,
+
+    /// w122b：`@OverflowSaturating` / `@OverflowWrapping` 下的运行期整数
+    /// 溢出策略（见 [`OverflowMode`]）。
+    pub overflow_mode: OverflowMode,
     /// w108c：浮点容器键 NaN 编码的站点计数器（插入/查找站点标签空间分离）。
     pub nan_key_site: u64,
 
@@ -586,6 +618,7 @@ impl<'a> LoweringContext<'a> {
             match_payload_hint: None,
             try_body_depth: 0,
             current_func_name: None,
+            overflow_mode: OverflowMode::Normal,
             nan_key_site: 0,
             boxed_vars: std::collections::HashSet::new(),
             local_funcs: HashMap::new(),
@@ -2752,6 +2785,36 @@ impl<'a> LoweringContext<'a> {
                 Some(Type::Option(Box::new(ret)))
             }
             Expr::MethodCall { object, method, args, .. } => {
+                // w122a：显式泛型 owner 静态调用 `I<Int64>.m(...)` 的返回类型。
+                // `I<Int64>` 在 AST 中是空实参的类型前缀 `Call{name:"I",type_args}`，
+                // 既不是局部变量也不是类型名，此处直接按单态实例名查返回类型
+                // （`I$Int64.m` / 方法级实参 `I$Int64.m$U$arity`），使 `… .field`
+                // 链式访问得到正确字段布局（否则 String 载荷按 Int64 读取 → 垃圾）。
+                if let Expr::Call {
+                    name,
+                    type_args: Some(tas),
+                    args: ca,
+                    named_args: cn,
+                } = object.as_ref()
+                {
+                    if ca.is_empty() && cn.is_empty() && !tas.is_empty() {
+                        let mangled_cls = crate::monomorph::mangle_name(name, tas);
+                        let mangled = format!("{}.{}", mangled_cls, method);
+                        if let Some((full, sig)) =
+                            self.resolve_specialized_call(&mangled, args)
+                        {
+                            if let Some(t) = self.func_return_types.get(&full).cloned() {
+                                return Some(t);
+                            }
+                            if !matches!(sig.return_ty, Type::Unit) {
+                                return Some(sig.return_ty);
+                            }
+                        }
+                        if let Some(t) = self.func_return_types.get(&mangled).cloned() {
+                            return Some(t);
+                        }
+                    }
+                }
                 let recv = self.expr_static_ast_ty(object)?;
                 if let Type::Struct(cls, _) = &recv {
                     let dispatch_cls = self.dispatch_class_name(&recv, cls);
@@ -4061,6 +4124,9 @@ impl<'a> LoweringContext<'a> {
                         crate::ast::Type::Int8 | crate::ast::Type::Int16 | crate::ast::Type::Int32
                         | crate::ast::Type::Int64 | crate::ast::Type::IntNative);
                     let mut checks: Vec<(CHIRExpr, CHIRExpr)> = Vec::new();
+                    // w122b：`@OverflowSaturating`/`@OverflowWrapping` 上下文不抛错，
+                    // 而是把 INT_MIN/-1 的结果改为类型最大值/最小值。
+                    let mut div_override: Option<(CHIRExpr, CHIRExpr)> = None;
                     match chk_op {
                         crate::ast::BinOp::Shl | crate::ast::BinOp::Shr => {
                             let bits: i64 = if target == ValType::I64 { 64 } else { 32 };
@@ -4102,7 +4168,23 @@ impl<'a> LoweringContext<'a> {
                                         CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalAnd,
                                             left: Box::new(a_min), right: Box::new(b_neg1) },
                                         Type::Bool, ValType::I32);
-                                    checks.push((ovf, self.build_raise_exc_block("div", "OverflowException")));
+                                    match self.overflow_mode {
+                                        OverflowMode::Normal => checks.push((
+                                            ovf,
+                                            self.build_raise_exc_block("div", "OverflowException"),
+                                        )),
+                                        mode => {
+                                            // Saturating → INT_MAX；Wrapping → INT_MIN。
+                                            let val = if mode == OverflowMode::Saturating {
+                                                signed_int_max(&ty).unwrap_or(min_v)
+                                            } else {
+                                                min_v
+                                            };
+                                            let v = CHIRExpr::new(
+                                                CHIRExprKind::Integer(val), ty.clone(), target);
+                                            div_override = Some((ovf, v));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4118,6 +4200,24 @@ impl<'a> LoweringContext<'a> {
                     let do_op = CHIRExpr::new(
                         CHIRExprKind::Binary { op: chk_op.clone(), left: Box::new(a_g()), right: Box::new(b_g()) },
                         ty.clone(), target);
+                    // w122b：溢出策略非 Normal 时，用条件表达式选择饱和/回绕结果。
+                    let do_op = if let Some((cond, ovf_val)) = div_override {
+                        CHIRExpr::new(
+                            CHIRExprKind::If {
+                                cond: Box::new(cond),
+                                then_block: crate::chir::CHIRBlock {
+                                    stmts: vec![],
+                                    result: Some(Box::new(ovf_val)),
+                                },
+                                else_block: Some(crate::chir::CHIRBlock {
+                                    stmts: vec![],
+                                    result: Some(Box::new(do_op)),
+                                }),
+                            },
+                            ty.clone(), target)
+                    } else {
+                        do_op
+                    };
                     // 嵌套 if/else：逐条检查，命中即抛出；全部通过才执行 do_op 赋值。
                     let mut else_block = Some(crate::chir::CHIRBlock {
                         stmts: vec![crate::chir::CHIRStmt::Assign {
@@ -4415,6 +4515,51 @@ impl<'a> LoweringContext<'a> {
                 } else {
                     wasm_ty
                 };
+                // w122c：无后缀整数字面量向另一侧的具体 32 位整型适配，不把
+                // Int32/UInt32 算术提升到 i64。此前 `func f(a: Int32): Int32 {
+                // return a + 1 }` 因字面量默认 i64 而整式按 i64 计算：Int32 溢出
+                // （MAX+1、MIN-1、MAX*2 等）被静默回绕而非抛 OverflowException，
+                // 与 cjc 不符。仅对加/减/乘/除/取模/位运算且字面量落在对侧类型
+                // 范围时适配；移位不在此列（左操作数类型决定移位结果类型）。
+                let mut effective_wasm_ty = effective_wasm_ty;
+                if !is_comparison
+                    && effective_wasm_ty == ValType::I64
+                    && matches!(
+                        *op,
+                        crate::ast::BinOp::Add
+                            | crate::ast::BinOp::Sub
+                            | crate::ast::BinOp::Mul
+                            | crate::ast::BinOp::Div
+                            | crate::ast::BinOp::Mod
+                            | crate::ast::BinOp::BitAnd
+                            | crate::ast::BinOp::BitOr
+                            | crate::ast::BinOp::BitXor
+                    )
+                {
+                    let lit_fits_i32 = |lit: &Expr, other: &CHIRExpr| -> bool {
+                        let v = match lit {
+                            Expr::Integer(v) => *v,
+                            Expr::Unary {
+                                op: crate::ast::UnaryOp::Neg,
+                                expr,
+                            } => match &**expr {
+                                Expr::Integer(v) if *v >= 0 => -*v,
+                                _ => return false,
+                            },
+                            _ => return false,
+                        };
+                        match &other.ty {
+                            crate::ast::Type::Int32 => {
+                                v >= i32::MIN as i64 && v <= i32::MAX as i64
+                            }
+                            crate::ast::Type::UInt32 => v >= 0 && v <= u32::MAX as i64,
+                            _ => false,
+                        }
+                    };
+                    if lit_fits_i32(left, &right_chir) || lit_fits_i32(right, &left_chir) {
+                        effective_wasm_ty = ValType::I32;
+                    }
+                }
 
                 let (left_chir, right_chir) = if is_comparison {
                     let operand_ty = if left_chir.wasm_ty == ValType::I64 || right_chir.wasm_ty == ValType::I64 {
