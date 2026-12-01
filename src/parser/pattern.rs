@@ -186,10 +186,12 @@ impl Parser {
                 self.advance();
                 Ok(Pattern::Literal(Literal::Integer(b as i64)))
             }
+            // w133a：单引号字符模式是 1 字符 String 模式（cjc 1.0.5），与 `r'a'`
+            // （RuneLit → Literal::Rune）可区分：String 选择子下 `case r'a'` 被拒收。
             Some(Token::CharLit(c)) => {
                 let c = *c;
                 self.advance();
-                Ok(Pattern::Literal(Literal::Rune(c)))
+                Ok(Pattern::Literal(Literal::String(c.to_string())))
             }
             Some(Token::RuneLit(c)) => {
                 let c = *c;

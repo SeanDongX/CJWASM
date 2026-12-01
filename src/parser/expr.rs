@@ -1964,7 +1964,10 @@ impl Parser {
                 }
             }
             Some(Token::ByteLit(b)) => Ok(Expr::Integer(b as i64)),
-            Some(Token::CharLit(c)) => Ok(Expr::Rune(c)),
+            // w133a：单引号单字符字面量 `'a'` 在 cjc 1.0.5 中是 1 字符 String（非 Rune）。
+            // 仅 `r'a'` 前缀字面量（RuneLit）才是 Rune；两者的隐式转换只在
+            // 初始化/赋值/模式三处由 sema 放行、CHIR 按码点降低。
+            Some(Token::CharLit(c)) => Ok(Expr::String(c.to_string())),
             Some(Token::RuneLit(c)) => Ok(Expr::Rune(c)),
             Some(Token::True) => Ok(Expr::Bool(true)),
             Some(Token::False) => Ok(Expr::Bool(false)),

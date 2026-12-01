@@ -4127,13 +4127,32 @@ impl Parser {
             Vec::new()
         };
         // 扩展目标可为普通类型名或类型关键字（extend Unit / Nothing / Tuple / Array<T> ...）
-        let target_type = match self.advance_type_name() {
+        // w133c：8.1(2) extendType 允许包限定的点分路径 `identifier DOT identifier`，
+        // 如 `extend a02.A { ... }`（限定符为包名最后一段）。此前只消费首段标识符，
+        // 随后在 Dot 处误报“期望 LBrace”。这里消费**至多一段**点分路径，取最后一段
+        // 作为被扩展类型名（cjwasm 的包符号模型按裸名登记类型）。
+        // cjc 1.0.5 实测：`extend b.C`（import a.b）接受；`extend a.b.C` 报
+        // “undeclared type name 'a'”；无 Dot 的 `extend a02 A` 报语法错。
+        let mut target_type = match self.advance_type_name() {
             Some(n) => n,
             None => {
                 let tok = self.advance().unwrap_or(Token::Semicolon);
                 return self.bail(ParseError::UnexpectedToken(tok, "类型名".to_string()));
             }
         };
+        if self.check(&Token::Dot) {
+            self.advance(); // Dot
+            match self.advance_type_name() {
+                Some(n) => target_type = n,
+                None => {
+                    let tok = self.advance().unwrap_or(Token::Semicolon);
+                    return self.bail(ParseError::UnexpectedToken(
+                        tok,
+                        "扩展目标路径段名".to_string(),
+                    ));
+                }
+            }
+        }
         // 目标类型的泛型实参 Array<T>（8.3：扩展泛型类型必须保留实参以便校验）
         let type_args = self.parse_opt_type_args()?.unwrap_or_default();
         // 可选: 实现的接口 (cjc: extend Type <: InterfaceName 或 <: InterfaceName<T>)

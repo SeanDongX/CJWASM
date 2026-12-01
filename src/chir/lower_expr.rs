@@ -2473,6 +2473,16 @@ impl<'a> LoweringContext<'a> {
             // w128a（S3）：隐式 `T → ?T` 按目标深度递归包装（此前只包一层）。
             return self.lift_value_to_option_depth(val, expected.unwrap());
         }
+        // w133a：单引号/双引号 1 字符字符串字面量在 Rune 期望上下文中按码点降低。
+        // 只由「初始化 / 赋值 / 模式」三处惰性上下文传入 expected=Rune；其余上下文
+        // 的类型检查已在 sema 拒收，不会走到这里。复用 `r'a'`（Expr::Rune）既有路径，
+        // 保证位型与 Rune 完全一致。
+        if let (Expr::String(s), Some(Type::Rune)) = (expr, expected) {
+            let mut it = s.chars();
+            if let (Some(c), None) = (it.next(), it.next()) {
+                return self.lower_expr(&Expr::Rune(c));
+            }
+        }
         self.lower_expr(expr)
     }
 
@@ -2863,15 +2873,42 @@ impl<'a> LoweringContext<'a> {
     fn ast_ty_display(ty: &crate::ast::Type) -> String {
         use crate::ast::Type as T;
         match ty {
-            T::Struct(n, _) => n.clone(),
+            T::Int8 => "Int8".to_string(),
+            T::Int16 => "Int16".to_string(),
+            T::Int32 => "Int32".to_string(),
+            T::Int64 => "Int64".to_string(),
+            T::IntNative => "IntNative".to_string(),
+            T::UInt8 => "UInt8".to_string(),
+            T::UInt16 => "UInt16".to_string(),
+            T::UInt32 => "UInt32".to_string(),
+            T::UInt64 => "UInt64".to_string(),
+            T::UIntNative => "UIntNative".to_string(),
+            T::Float16 => "Float16".to_string(),
+            T::Float32 => "Float32".to_string(),
+            T::Float64 => "Float64".to_string(),
+            T::Bool => "Bool".to_string(),
+            T::Rune => "Rune".to_string(),
+            T::Unit => "Unit".to_string(),
+            T::Nothing => "Nothing".to_string(),
+            T::Range => "Range".to_string(),
+            T::Struct(n, args) if args.is_empty() => n.clone(),
+            T::Struct(n, args) => format!(
+                "{}<{}>",
+                n,
+                args.iter().map(Self::ast_ty_display).collect::<Vec<_>>().join(", ")
+            ),
             T::Tuple(ts) => format!(
                 "Tuple<{}>",
                 ts.iter().map(Self::ast_ty_display).collect::<Vec<_>>().join(", ")
             ),
             T::Array(e) => format!("Array<{}>", Self::ast_ty_display(e)),
             T::Option(e) => format!("Option<{}>", Self::ast_ty_display(e)),
-            T::String => "String".to_string(),
-            other => format!("{:?}", other.to_wasm()),
+            T::Map(k, v) => format!(
+                "HashMap<{}, {}>",
+                Self::ast_ty_display(k),
+                Self::ast_ty_display(v)
+            ),
+            other => format!("{:?}", other),
         }
     }
 
@@ -3836,7 +3873,11 @@ impl<'a> LoweringContext<'a> {
     pub fn assign_target_ast_type(&self, target: &crate::ast::AssignTarget) -> Option<Type> {
         use crate::ast::AssignTarget;
         match target {
-            AssignTarget::Var(name) => self.var_ast_type(name),
+            // w133a：顶层绑定的初始化在 `__init_globals` 中以 `Assign` 降低，目标不在
+            // 局部表内；回退到全局类型表，才能把 Rune 期望下放给 1 字符字面量。
+            AssignTarget::Var(name) => self
+                .var_ast_type(name)
+                .or_else(|| self.type_ctx.globals.get(name.as_str()).cloned()),
             AssignTarget::Field { object, field } => {
                 let base = self.var_ast_type(object)?;
                 self.field_value_type(&base, field)
@@ -8276,6 +8317,30 @@ impl<'a> LoweringContext<'a> {
                     return Ok(self.insert_cast_if_needed(i32_load, ValType::I64));
                 }
 
+                // w133b：集合容量 `c.capacity`（cjc 1.0.5 实测 ArrayList/
+                // ArrayStack/HashMap/HashSet 接受；LinkedList/Array/String/Range
+                // 拒收）。四者运行时头布局均为 [len/size@0][cap@4][data/buckets@8]，
+                // 统一读 offset 4 的 i32 再扩为 Int64。用户同名类型不接管。
+                if field == "capacity" {
+                    let is_cap = match &obj_ty {
+                        crate::ast::Type::Struct(n, _) => {
+                            Self::is_capacity_collection(n)
+                                && !self.is_user_declared_type_name(n)
+                        }
+                        crate::ast::Type::Map(_, _) => true,
+                        _ => false,
+                    };
+                    if is_cap {
+                        let obj_chir = self.lower_field_base_raw_optcall(object)?;
+                        let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
+                        let cap = CHIRExpr::new(
+                            CHIRExprKind::Load { ptr: Box::new(obj_chir), offset: 4, align: 2 },
+                            crate::ast::Type::Int32, ValType::I32,
+                        );
+                        return Ok(self.insert_cast_if_needed(cap, ValType::I64));
+                    }
+                }
+
                 // prop getter（`Cls.__get_propName`）读取。
                 let class_name = match &obj_ty {
                     crate::ast::Type::Struct(name, _) => Some(name.clone()),
@@ -10708,6 +10773,19 @@ impl<'a> LoweringContext<'a> {
                     _ => None,
                 };
                 if let Some(inner) = inner_ty {
+                    // w133b：`recv?.length` 假成员在 lowering 层拒收（cjc 1.0.5
+                    // 核心类型均无 `.length` 字段）。sema 侧对 ArrayList 等 std
+                    // 泛型容器的载荷类型折叠为 Unknown（ty_of 不识别 std 容器），
+                    // 无法在不扩大 Ty 模型的前提下核验成员，故统一落在 lowering。
+                    if field == "length" {
+                        if let Some(msg) = self.optional_chain_length_reject_msg(&inner) {
+                            return Err(msg);
+                        }
+                    } else if field == "capacity" {
+                        if let Some(msg) = self.optional_chain_capacity_reject_msg(&inner) {
+                            return Err(msg);
+                        }
+                    }
                     if let crate::ast::Type::Struct(cname, cargs) = &inner {
                         let names = Self::resolve_type_names(cname, cargs);
                         let found = names.iter().find_map(|n| {
@@ -23554,6 +23632,103 @@ impl<'a> LoweringContext<'a> {
         )
     }
 
+    /// w133b：`.capacity` 白名单（cjc 1.0.5 实测 ArrayList/ArrayStack/
+    /// HashMap/HashSet 接受；LinkedList/Array/String/Range 均报“不是成员”）。
+    /// 这四个容器的运行时头布局均为 `[len/size@0][cap@4][data/buckets@8]`。
+    fn is_capacity_collection(name: &str) -> bool {
+        matches!(name, "ArrayList" | "ArrayStack" | "HashMap" | "HashSet")
+    }
+
+    /// w133b：`recv?.length` 假成员拒收文案（cjc 1.0.5 实测核心类型均无
+    /// `.length` 字段：String 报 `can not access field 'length'`，Array/Range
+    /// 报 `'length' is not a member of struct '...'`，集合类报
+    /// `'length' is not a member of class '...'`）。
+    ///
+    /// 返回 `Some(msg)` 表示该载荷上的 `?.length` 必被 cjc 拒收。用户在同一编译
+    /// 单元内定义了同名类型（其布局表存在）时不接管，避免误伤。
+    fn optional_chain_length_reject_msg(&self, payload: &crate::ast::Type) -> Option<String> {
+        use crate::ast::Type as T;
+        match payload {
+            T::String => Some("can not access field 'length'".to_string()),
+            T::Array(elem) => Some(format!(
+                "'length' is not a member of struct 'Array<{}>'",
+                Self::ast_ty_display(elem)
+            )),
+            T::Range => {
+                Some("'length' is not a member of struct 'Range'".to_string())
+            }
+            // 显式 `Range<T>` 标注解析为 Struct("Range", [T])，属内建 Range；
+            // lowering 的 struct_field_offsets 恒登记内建 "Range" 布局，故此处
+            // 不以“用户声明类型”为豁免（否则会误放行 ?.length）。
+            T::Struct(name, _) if name == "Range" => {
+                Some("'length' is not a member of struct 'Range'".to_string())
+            }
+            T::Struct(name, _) => {
+                if !self.is_user_declared_type_name(name)
+                    && matches!(
+                        name.as_str(),
+                        "ArrayList"
+                            | "ArrayStack"
+                            | "LinkedList"
+                            | "HashMap"
+                            | "HashSet"
+                            | "StringBuilder"
+                    )
+                {
+                    Some(format!(
+                        "'length' is not a member of class '{}'",
+                        Self::ast_ty_display(payload)
+                    ))
+                } else {
+                    None
+                }
+            }
+            T::Map(_, _) => {
+                Some("'length' is not a member of class 'HashMap'".to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// w133b：`recv?.capacity` 假成员拒收文案（cjc 1.0.5 实测仅 ArrayList/
+    /// ArrayStack/HashMap/HashSet 有 `.capacity`；String/Array、Range、LinkedList
+    /// 均报“不是成员”）。用户同名类型不接管。
+    fn optional_chain_capacity_reject_msg(&self, payload: &crate::ast::Type) -> Option<String> {
+        use crate::ast::Type as T;
+        match payload {
+            T::String => {
+                Some("'capacity' is not a member of struct 'String'".to_string())
+            }
+            T::Array(elem) => Some(format!(
+                "'capacity' is not a member of struct 'Array<{}>'",
+                Self::ast_ty_display(elem)
+            )),
+            T::Range => {
+                Some("'capacity' is not a member of struct 'Range'".to_string())
+            }
+            T::Struct(name, _) if name == "Range" => {
+                Some("'capacity' is not a member of struct 'Range'".to_string())
+            }
+            T::Struct(name, _) => {
+                if !self.is_user_declared_type_name(name) && name == "LinkedList" {
+                    Some(format!(
+                        "'capacity' is not a member of class '{}'",
+                        Self::ast_ty_display(payload)
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// w133b：名字是否为当前编译单元内用户声明的类型（struct/class）。
+    fn is_user_declared_type_name(&self, name: &str) -> bool {
+        self.struct_field_offsets.contains_key(name)
+            || self.class_field_offsets.contains_key(name)
+    }
+
     /// w131a：可选链内建成员字段读 `recv?.size`（recv: Option<String> /
     /// Option<Array<T>>）。装箱 `[tag@0][payload@4]`：Some → 解包 payload 交给既有
     /// Field lowering 计算 `.size/.length` 再包成 `Some(R)`；None → `None`（cjc 实测
@@ -23568,14 +23743,41 @@ impl<'a> LoweringContext<'a> {
         payload_ty: &crate::ast::Type,
         field: &str,
     ) -> Result<Option<CHIRExpr>, String> {
+        // 返回载荷类型：size/capacity → Int64；first/last → Option<elem>
+        //（cjc 1.0.5：`Option<容器>?.first` 得 Option<Option<elem>>，外层再包一层）。
+        let mut ret_ty = crate::ast::Type::Int64;
         let supported = match payload_ty {
             crate::ast::Type::String => field == "size",
-            // cjc 1.0.5：Array 只有 `.size`（`.length` 被拒收），故此处只接管 size。
-            crate::ast::Type::Array(_) => field == "size",
+            // cjc 1.0.5：Array 有 `.size`/`.first`/`.last`（`.length`/`.capacity` 拒收）。
+            crate::ast::Type::Array(elem) => match field {
+                "size" => true,
+                "first" | "last" => {
+                    ret_ty = crate::ast::Type::Option(elem.clone());
+                    true
+                }
+                _ => false,
+            },
             // 集合类载荷同为 4 字节对象指针；`.size` 由既有 Field lowering 计算。
-            crate::ast::Type::Struct(name, _) => {
-                field == "size" && Self::is_optional_size_collection(name)
-            }
+            // w133b：`.capacity` 仅 ArrayList/ArrayStack/HashMap/HashSet（cjc 实测
+            // LinkedList 拒收），字段 lowering 统一读 offset 4；`.first/.last`
+            // 沿用列表类的既有 Option 载荷 lowering。
+            crate::ast::Type::Struct(name, args) => match field {
+                "size" => Self::is_optional_size_collection(name),
+                "capacity" => Self::is_capacity_collection(name),
+                "first" | "last" => {
+                    let is_list =
+                        matches!(name.as_str(), "ArrayList" | "ArrayStack" | "LinkedList");
+                    if is_list {
+                        ret_ty = crate::ast::Type::Option(Box::new(
+                            args.first().cloned().unwrap_or(crate::ast::Type::Int64),
+                        ));
+                    }
+                    is_list
+                }
+                _ => false,
+            },
+            // 无标注的 `Some(HashMap<...>())` 载荷推断为 Map。
+            crate::ast::Type::Map(_, _) => field == "capacity",
             _ => false,
         };
         if !supported {
@@ -23619,10 +23821,14 @@ impl<'a> LoweringContext<'a> {
             field: field.to_string(),
         };
         let fval = self.lower_expr(&field_ast)?;
-        // String.size / Array.size 的官方类型均为 Int64；显式归一到 I64 宽度，
-        // 确保 Some 载荷按 8 字节写入（避免裸类型上下文下退化为 Int32 载荷）。
-        let fval = self.insert_cast_if_needed(fval, ValType::I64);
-        let ret_ty = crate::ast::Type::Int64;
+        // size/capacity 的官方类型均为 Int64；显式归一到 I64 宽度，确保 Some 载荷
+        // 按 8 字节写入（避免裸类型上下文下退化为 Int32 载荷）。first/last 的载荷
+        // 本身是 Option<T> 盒指针（I32），保持 4 字节。
+        let fval = if matches!(ret_ty, crate::ast::Type::Int64) {
+            self.insert_cast_if_needed(fval, ValType::I64)
+        } else {
+            self.insert_cast_if_needed(fval, ValType::I32)
+        };
         let some = self.wrap_value_in_option(fval, ret_ty.clone());
         let none = self.lower_option_none(ret_ty.clone());
         let result_ty = crate::ast::Type::Option(Box::new(ret_ty));
@@ -24532,6 +24738,7 @@ impl<'a> LoweringContext<'a> {
         path: &[u32],
         out: &mut Vec<crate::chir::PayloadBind>,
         nested: &mut Vec<crate::chir::NestedTagCheck>,
+        lits: &mut Vec<crate::chir::PayloadLitCheck>,
     ) {
         match pat {
             crate::ast::Pattern::Binding(name) => {
@@ -24569,6 +24776,19 @@ impl<'a> LoweringContext<'a> {
                     value_off: 4,
                 });
             }
+            // w133a：载荷位置的常量模式（`case Some('a')` / `case A('a')`）。
+            // 解析层把单引号字面量记为 Literal::String；载荷类型为 Rune 时按码点
+            // 整数比较。整数/Bool/Rune 字面量同路径支持。
+            crate::ast::Pattern::Literal(lit) => {
+                if let Some((value, wasm)) = Self::payload_lit_value(lit, payload_ty) {
+                    lits.push(crate::chir::PayloadLitCheck {
+                        ptr_path: path.to_vec(),
+                        value_off: 4,
+                        value,
+                        wasm_ty: wasm,
+                    });
+                }
+            }
             crate::ast::Pattern::Tuple(pats) => {
                 let elem_types: Option<Vec<Type>> = match payload_ty {
                     Some(crate::ast::Type::Tuple(ts)) => Some(ts.clone()),
@@ -24593,6 +24813,15 @@ impl<'a> LoweringContext<'a> {
                             ptr_path: tpath.clone(),
                             value_off: (i * 8) as u32,
                         });
+                    } else if let crate::ast::Pattern::Literal(lit) = p {
+                        if let Some((value, wasm)) = Self::payload_lit_value(lit, et.as_ref()) {
+                            lits.push(crate::chir::PayloadLitCheck {
+                                ptr_path: tpath.clone(),
+                                value_off: (i * 8) as u32,
+                                value,
+                                wasm_ty: wasm,
+                            });
+                        }
                     }
                 }
             }
@@ -24640,10 +24869,44 @@ impl<'a> LoweringContext<'a> {
                 ipath.push(4);
                 nested.push(crate::chir::NestedTagCheck { ptr_path: ipath.clone(), discriminant: disc, deref: inner_has_payload });
                 if let Some(inner) = payload {
-                    self.collect_payload_binds(inner, inner_ty.as_ref(), &ipath, out, nested);
+                    self.collect_payload_binds(inner, inner_ty.as_ref(), &ipath, out, nested, lits);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// w133a：载荷常量模式的比较值（整数语义）。载荷类型为 Rune 时，1 字符字符串
+    /// 字面量（单引号/双引号）转码点；String 载荷的字符串常量比较暂不支持（返回
+    /// None，维持既有「不校验」行为）。返回 (期望整数, 读取宽度)。
+    fn payload_lit_value(
+        lit: &crate::ast::Literal,
+        payload_ty: Option<&Type>,
+    ) -> Option<(i64, wasm_encoder::ValType)> {
+        use crate::ast::Literal;
+        let payload_is_rune = matches!(payload_ty, Some(crate::ast::Type::Rune));
+        // 读取宽度按载荷类型（而非字面量类别）决定，避免 int32 载荷按 i64 越界读。
+        let int_wasm = match payload_ty {
+            Some(
+                crate::ast::Type::Int64
+                | crate::ast::Type::IntNative
+                | crate::ast::Type::UInt64
+                | crate::ast::Type::UIntNative,
+            ) => wasm_encoder::ValType::I64,
+            _ => wasm_encoder::ValType::I32,
+        };
+        match lit {
+            Literal::Integer(n) => Some((*n, int_wasm)),
+            Literal::Bool(b) => Some((if *b { 1 } else { 0 }, wasm_encoder::ValType::I32)),
+            Literal::Rune(c) => Some((*c as i64, wasm_encoder::ValType::I32)),
+            Literal::String(s) if payload_is_rune => {
+                let mut it = s.chars();
+                match (it.next(), it.next()) {
+                    (Some(c), None) => Some((c as i64, wasm_encoder::ValType::I32)),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -24901,6 +25164,7 @@ impl<'a> LoweringContext<'a> {
                                 payload_binds: Vec::new(),
                                 enum_has_payload,
                                 nested_checks: Vec::new(),
+                                payload_lit_checks: Vec::new(),
                             });
                         }
                     }
@@ -24926,6 +25190,17 @@ impl<'a> LoweringContext<'a> {
                 let chir_lit = match lit {
                     crate::ast::Literal::Integer(n) => crate::chir::CHIRLiteral::Integer(*n),
                     crate::ast::Literal::Bool(b) => crate::chir::CHIRLiteral::Bool(*b),
+                    // w133a：主体为 Rune 时，1 字符字符串字面量模式（`case 'a'`，解析层
+                    // Literal::String）按 Unicode 码点整数比较；否则按字符串常量比较。
+                    crate::ast::Literal::String(s)
+                        if matches!(subject_ty, Some(crate::ast::Type::Rune)) =>
+                    {
+                        let mut it = s.chars();
+                        match (it.next(), it.next()) {
+                            (Some(c), None) => crate::chir::CHIRLiteral::Integer(c as i64),
+                            _ => crate::chir::CHIRLiteral::String(s.clone()),
+                        }
+                    }
                     crate::ast::Literal::String(s) => crate::chir::CHIRLiteral::String(s.clone()),
                     // v65（D6）：Rune 常量模式按 Unicode 码点（UInt32）比较，此前落入
                     // 兜底 `Integer(0)` 导致 `case r'a'` 永不匹配。
@@ -24994,6 +25269,7 @@ impl<'a> LoweringContext<'a> {
                 });
                 let mut payload_binds = Vec::new();
                 let mut nested_checks = Vec::new();
+                let mut payload_lit_checks = Vec::new();
                 if let Some(payload_pat) = payload {
                     self.collect_payload_binds(
                         payload_pat,
@@ -25001,9 +25277,10 @@ impl<'a> LoweringContext<'a> {
                         &[],
                         &mut payload_binds,
                         &mut nested_checks,
+                        &mut payload_lit_checks,
                     );
                 }
-                Ok(CHIRPattern::Variant { discriminant, payload_binds, enum_has_payload, nested_checks })
+                Ok(CHIRPattern::Variant { discriminant, payload_binds, enum_has_payload, nested_checks, payload_lit_checks })
             }
             crate::ast::Pattern::Tuple(pats) => {
                 let elem_types: Option<Vec<Type>> = match subject_ty {
@@ -32181,12 +32458,14 @@ mod tests {
         ctx.enum_defs = vec![color_enum()];
         let mut out = Vec::new();
         let mut nested = Vec::new();
+        let mut lits = Vec::new();
         ctx.collect_payload_binds(
             &crate::ast::Pattern::Binding("Green".to_string()),
             Some(&Type::Struct("Color".to_string(), vec![])),
             &[],
             &mut out,
             &mut nested,
+            &mut lits,
         );
         assert_eq!(nested.len(), 1);
         assert_eq!(nested[0].discriminant, 1);
@@ -32909,6 +33188,51 @@ mod tests {
         match chir {
             CHIRPattern::Literal(crate::chir::CHIRLiteral::Integer(v)) => assert_eq!(v, 97),
             other => panic!("Rune 常量模式应降为 Integer(97)，实际 {:?}", other),
+        }
+    }
+
+    // ─── w133a: CharLit（1 字符 String）在 Rune 期望上下文按码点降低 ───
+
+    #[test]
+    fn test_w133a_char_str_expected_rune_lowers_to_codepoint() {
+        // `let r: Rune = 'a'` 的初始化式在 CHIR 中应降为 Rune 值（码点 97）。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let chir = ctx
+            .lower_expr_expected(&Expr::String("a".into()), Some(&Type::Rune))
+            .unwrap();
+        assert_eq!(chir.ty, Type::Rune);
+        match chir.kind {
+            CHIRExprKind::Rune(c) => assert_eq!(c, 'a'),
+            other => panic!("期望 Rune 上下文下降为 Rune 值，实际 {:?}", other),
+        }
+        // 多字符字符串不转换（保持 String）。
+        let chir = ctx
+            .lower_expr_expected(&Expr::String("ab".into()), Some(&Type::Rune))
+            .unwrap();
+        assert_eq!(chir.ty, Type::String);
+    }
+
+    #[test]
+    fn test_w133a_string_pattern_on_rune_subject_lowers_to_codepoint() {
+        // `match (r: Rune) { case 'a' }` 的模式字面量（解析为 Literal::String）
+        // 在 Rune 主体下按码点 97 整数比较；String 主体下仍为字符串常量。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let pat = crate::ast::Pattern::Literal(crate::ast::Literal::String("a".into()));
+        let chir = ctx.lower_pattern(&pat, Some(&Type::Rune), None).unwrap();
+        match chir {
+            CHIRPattern::Literal(crate::chir::CHIRLiteral::Integer(v)) => assert_eq!(v, 97),
+            other => panic!("Rune 主体下的字符模式应降为 Integer(97)，实际 {:?}", other),
+        }
+        let chir = ctx.lower_pattern(&pat, Some(&Type::String), None).unwrap();
+        match chir {
+            CHIRPattern::Literal(crate::chir::CHIRLiteral::String(s)) => assert_eq!(s, "a"),
+            other => panic!("String 主体下的字符模式应保持字符串常量，实际 {:?}", other),
         }
     }
 
@@ -33879,5 +34203,102 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[test]
+    fn test_w133b_capacity_collection_whitelist() {
+        // w133b：`.capacity` 白名单（cjc 1.0.5 实测四类容器接受；LinkedList/
+        // Array/String/Range 报不是成员）。
+        for name in ["ArrayList", "ArrayStack", "HashMap", "HashSet"] {
+            assert!(
+                LoweringContext::is_capacity_collection(name),
+                "{} 应在 .capacity 白名单内",
+                name
+            );
+        }
+        for name in ["LinkedList", "Array", "String", "Range", "TreeMap", "Foo"] {
+            assert!(
+                !LoweringContext::is_capacity_collection(name),
+                "{} 不应在 .capacity 白名单内",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn test_w133b_optional_chain_length_rejected() {
+        // w133b：`recv?.length` 在 lowering 层拒收（cjc 1.0.5 核心类型均无该字段）。
+        let cases: Vec<(Type, &str)> = vec![
+            (Type::String, "can not access field 'length'"),
+            (Type::Array(Box::new(Type::Int64)), "'length' is not a member of struct 'Array<"),
+            (
+                Type::Struct("ArrayList".to_string(), vec![Type::Int64]),
+                "'length' is not a member of class 'ArrayList",
+            ),
+            (
+                Type::Struct("HashMap".to_string(), vec![Type::String, Type::Int64]),
+                "'length' is not a member of class 'HashMap",
+            ),
+        ];
+        for (payload, needle) in cases {
+            let mut type_ctx = TypeInferenceContext::new();
+            type_ctx
+                .locals
+                .insert("o".to_string(), Type::Option(Box::new(payload)));
+            let fi = HashMap::new();
+            let fp = HashMap::new();
+            let so = HashMap::new();
+            let co = HashMap::new();
+            let ci = HashMap::new();
+            let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+            let expr = Expr::OptionalChain {
+                object: Box::new(Expr::Var("o".to_string())),
+                field: "length".to_string(),
+                type_args: None,
+            };
+            let err = ctx
+                .lower_expr(&expr)
+                .expect_err("`?.length` 应被拒收");
+            assert!(err.contains(needle), "拒收文案应含 {:?}，实得: {}", needle, err);
+        }
+    }
+
+    #[test]
+    fn test_w133b_optional_capacity_lowered() {
+        // w133b：`recv?.capacity` → Option<Int64>（ArrayList 等在白名单内）。
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.locals.insert(
+            "o".to_string(),
+            Type::Option(Box::new(Type::Struct(
+                "ArrayList".to_string(),
+                vec![Type::Int64],
+            ))),
+        );
+        let fi = HashMap::new();
+        let fp = HashMap::new();
+        let so = HashMap::new();
+        let co = HashMap::new();
+        let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let expr = Expr::OptionalChain {
+            object: Box::new(Expr::Var("o".to_string())),
+            field: "capacity".to_string(),
+            type_args: None,
+        };
+        let chir = ctx
+            .lower_expr(&expr)
+            .expect("`Option<ArrayList>?.capacity` 应可降低");
+        assert_eq!(chir.ty, Type::Option(Box::new(Type::Int64)));
+        let CHIRExprKind::Block(b) = &chir.kind else {
+            panic!("可选链 capacity 应降为 Block，实际 {:?}", chir.kind);
+        };
+        let Some(result) = &b.result else {
+            panic!("Block 应有结果");
+        };
+        assert!(
+            matches!(result.kind, CHIRExprKind::If { .. }),
+            "应按 tag 守卫分支，实际 {:?}",
+            result.kind
+        );
     }
 }

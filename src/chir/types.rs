@@ -252,6 +252,9 @@ pub enum CHIRPattern {
         enum_has_payload: bool,
         /// v65：载荷本身是嵌套枚举/嵌套 Option 时的内层 tag 判别链
         nested_checks: Vec<NestedTagCheck>,
+        /// w133a：载荷位置的常量模式（`case Some('a')` / `case A('a')`）。
+        /// 在 tag 判别通过后按常量整数比较（Rune 载荷按码点）。
+        payload_lit_checks: Vec<PayloadLitCheck>,
     },
     /// v65：`case n: T` 类型模式（subject 为 Any 盒 `[tag: i32][payload @4]`）。
     TypeTest {
@@ -299,6 +302,17 @@ pub struct NestedTagCheck {
     /// （deref=false）。此前一律解引用，把内联 tag 当指针读，导致
     /// `match (Option<E>) { case Some(A) ...; case Some(B) ... }` 中 B 误命中 A。
     pub deref: bool,
+}
+
+/// w133a：枚举载荷位置的常量模式检查（`case Some('a')` / `case A('a')`）。
+/// `ptr_path` 语义同 [`PayloadBind::ptr_path`]；在末端指针 + `value_off` 处按
+/// `wasm_ty` 读取并与 `value` 整数比较。
+#[derive(Debug, Clone)]
+pub struct PayloadLitCheck {
+    pub ptr_path: Vec<u32>,
+    pub value_off: u32,
+    pub value: i64,
+    pub wasm_ty: wasm_encoder::ValType,
 }
 
 /// v65：`case n: T` 类型模式对 Any 盒的判别方式。

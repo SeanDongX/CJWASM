@@ -542,6 +542,31 @@ fn is_numeric_literal_operand(e: &Expr) -> bool {
     }
 }
 
+/// w133a：判断表达式是否为「恰含 1 个字符的字符串字面量」（单引号 `'a'` 或双引号
+/// `"a"`）。cjc 1.0.5 仅在**初始化 / 赋值 / 模式**三处惰性上下文允许其隐式转成
+/// Rune；实参/返回/lambda 体/数组元素/构造器参数/元组解构等位置一律不转换。
+/// 该 helper 只做字面量形态判定，具体上下文由各调用点保证。
+fn is_single_char_string_literal(e: &Expr) -> bool {
+    match e {
+        Expr::String(s) => {
+            let mut it = s.chars();
+            it.next().is_some() && it.next().is_none()
+        }
+        _ => false,
+    }
+}
+
+/// w133a：字面量模式的「恰 1 字符字符串」判定（Rune 选择子下 `case 'a'` 隐式转换）。
+fn literal_is_single_char_string(l: &Literal) -> bool {
+    match l {
+        Literal::String(s) => {
+            let mut it = s.chars();
+            it.next().is_some() && it.next().is_none()
+        }
+        _ => false,
+    }
+}
+
 /// 不需要作用域即可推断的静态表达式类型（用于顶层常量初始化）。
 fn static_expr_ty(e: &Expr) -> Ty {
     match e {
@@ -4413,7 +4438,11 @@ fn check_struct_type_rules(
                 continue;
             }
             let value = static_expr_ty(d);
-            if target.is_concrete() && value.is_definite() && !compatible(&target, &value) {
+            // w133a：Rune 字段默认值允许 1 字符字符串字面量隐式转 Rune。
+            let rune_char_lit = matches!(target, Ty::Rune) && is_single_char_string_literal(d);
+            if target.is_concrete() && value.is_definite() && !compatible(&target, &value)
+                && !rune_char_lit
+            {
                 errors.push(SemanticError {
                     message: format!(
                         "结构体 '{}' 的成员变量 '{}' 初始化表达式类型与声明类型不匹配（2.1.10.1(1)）：{} 与 {}",
@@ -4639,7 +4668,10 @@ fn check_class_field_defaults(
                 continue;
             }
             let value = static_expr_ty(d);
-            if value.is_definite() && value.is_prim() && !compatible(&target, &value) {
+            let rune_char_lit = matches!(target, Ty::Rune) && is_single_char_string_literal(d);
+            if value.is_definite() && value.is_prim() && !compatible(&target, &value)
+                && !rune_char_lit
+            {
                 errors.push(SemanticError {
                     message: format!(
                         "类 '{}' 的成员变量 '{}' 初始化表达式类型与声明类型不匹配（2.1.6(1)）：{} 与 {}",
@@ -8727,7 +8759,13 @@ impl<'a> Checker<'a> {
                         if !(matches!(ty.as_ref(), Some(Type::Array(_)))
                             && matches!(value, Expr::Array(_)))
                         {
-                            self.check_assignable(ann, &value_ty, "变量初始化");
+                            // w133a：带 Rune 标注的初始化允许 1 字符字符串字面量
+                            // 隐式转 Rune（cjc 1.0.5 三处惰性上下文之一）。
+                            let rune_char_lit =
+                                matches!(ann, Ty::Rune) && is_single_char_string_literal(value);
+                            if !rune_char_lit {
+                                self.check_assignable(ann, &value_ty, "变量初始化");
+                            }
                         }
                         self.check_array_literal_elems(ann, value);
                         self.check_literal_range(ann, value);
@@ -8853,7 +8891,13 @@ impl<'a> Checker<'a> {
                         if !(matches!(ty.as_ref(), Some(Type::Array(_)))
                             && matches!(value, Expr::Array(_)))
                         {
-                            self.check_assignable(ann, &value_ty, "变量初始化");
+                            // w133a：带 Rune 标注的初始化允许 1 字符字符串字面量
+                            // 隐式转 Rune（cjc 1.0.5 三处惰性上下文之一）。
+                            let rune_char_lit =
+                                matches!(ann, Ty::Rune) && is_single_char_string_literal(value);
+                            if !rune_char_lit {
+                                self.check_assignable(ann, &value_ty, "变量初始化");
+                            }
                         }
                         self.check_array_literal_elems(ann, value);
                         self.check_literal_range(ann, value);
@@ -8914,7 +8958,10 @@ impl<'a> Checker<'a> {
                     self.check_generic_impl_assign_args(t, value);
                 }
                 if let Some(ann) = ann_ty.as_ref() {
-                    self.check_assignable(ann, &value_ty, "常量初始化");
+                    // w133a：Rune 标注的 const 初始化允许 1 字符字符串字面量隐式转 Rune。
+                    if !(matches!(ann, Ty::Rune) && is_single_char_string_literal(value)) {
+                        self.check_assignable(ann, &value_ty, "常量初始化");
+                    }
                     self.check_literal_range(ann, value);
                     self.check_literal_annotation(ann, value);
                 }
@@ -8950,7 +8997,7 @@ impl<'a> Checker<'a> {
                 // 判定复用。官方 cjc 即以此检出 `var step=5; step-=5; …:step` 的
                 // 步长为 0（见 02_08_01 a06_03 的 `step cannot be zero`）。
                 let propagated = self.compound_assign_const(target, value);
-                self.check_assign_target(target, &value_ty);
+                self.check_assign_target(target, &value_ty, Some(value));
                 self.check_compound_operator_return(target, value);
                 // 仅在直线上下文中保留折叠结果：条件/循环分支内（cond_depth>0）的
                 // 复合赋值可能不执行，分支合流后常量不可靠，故此时维持 clear_const
@@ -10196,6 +10243,9 @@ impl<'a> Checker<'a> {
         // 顶层无类型注解的 let/var 以 Int64 占位（解析器约定），此时 `ann` 并非真实
         // 标注类型，故下述非数值字面量检查一律跳过 Int64，避免误报。
         let explicit_ann = !matches!(ann, Ty::Int64 | Ty::Unknown);
+        // w133a：Rune 标注 + 1 字符字符串字面量是 cjc 1.0.5 允许的隐式转换
+        //（`let r: Rune = 'a'` / `= "a"`），不按字符串字面量类别冲突处理。
+        let rune_char_lit = matches!(ann, Ty::Rune) && is_single_char_string_literal(v);
         if ann.is_float() && is_int_lit {
             self.err(format!(
                 "变量初始化类型不匹配: 浮点类型 {} 不能用整数字面量初始化（4.1(1)）",
@@ -10208,6 +10258,7 @@ impl<'a> Checker<'a> {
             ));
         } else if explicit_ann
             && is_str_lit
+            && !rune_char_lit
             && (ann.is_int() || ann.is_float() || matches!(ann, Ty::Bool | Ty::Rune))
         {
             self.err(format!(
@@ -10240,7 +10291,7 @@ impl<'a> Checker<'a> {
         } else if explicit_ann && ann.is_prim() {
             // 兜底：其它字面量类别（如整数字面量初始化 String）与标注类型不兼容。
             let vt = static_expr_ty(v);
-            if vt.is_definite() && vt.is_prim() && !compatible(&ann, &vt) {
+            if vt.is_definite() && vt.is_prim() && !compatible(&ann, &vt) && !rune_char_lit {
                 self.err(format!(
                     "变量初始化类型不匹配: {} 不能用 {} 初始化（3.3.1(1)）",
                     ann.name(),
@@ -10387,7 +10438,12 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_assign_target(&mut self, target: &crate::ast::AssignTarget, value_ty: &Ty) {
+    fn check_assign_target(
+        &mut self,
+        target: &crate::ast::AssignTarget,
+        value_ty: &Ty,
+        value_expr: Option<&Expr>,
+    ) {
         use crate::ast::AssignTarget;
         match target {
             AssignTarget::Var(name) => {
@@ -10436,7 +10492,13 @@ impl<'a> Checker<'a> {
                     } else if !info.mutable {
                         self.err(format!("不可变变量 '{}' 不能被重新赋值", name));
                     }
-                    self.check_assignable(&info.ty, value_ty, "赋值");
+                    // w133a：对 Rune 左值的再赋值允许 1 字符字符串字面量隐式转 Rune
+                    // （cjc 1.0.5 三处惰性上下文之一）。其余 String 值仍按类型拒收。
+                    let rune_char_lit = matches!(info.ty, Ty::Rune)
+                        && value_expr.map_or(false, is_single_char_string_literal);
+                    if !rune_char_lit {
+                        self.check_assignable(&info.ty, value_ty, "赋值");
+                    }
                 } else if self.enum_variants.contains(name) {
                     // 4.23(15)：enum 构造值不是左值（`E1 = E1`）。
                     self.err(format!("enum 构造值 '{}' 不可被赋值", name));
@@ -10594,7 +10656,7 @@ impl<'a> Checker<'a> {
                     // 左值可变性等其它检查仍按 Unknown 走原路径，避免重复报错。
                     let decl_ty = self.assign_target_decl_ty(t);
                     self.check_multi_assign_elem(&decl_ty, &elem_ty);
-                    self.check_assign_target(t, &Ty::Unknown);
+                    self.check_assign_target(t, &Ty::Unknown, None);
                 }
             }
             // 2.2.1.4(8)：切片赋值时右值须为元素类型，或为数组/切片整体。
@@ -13911,6 +13973,27 @@ impl<'a> Checker<'a> {
             }
         }
         let Some(ret_ty) = self.operator_return_for(&target_ty, op) else {
+            // w133a：CharLit 迁移后 `var a = '1'` 的 a 是 String（基线为 Rune）。若程序
+            // 在别的类型（如 Rune）上 extend 了该运算符，`overloaded_ops` 会令二元
+            // 检查整体跳过；但该重载不适用于 String 接收者。String 原生仅支持
+            // `+=`（右值 String）与 `*=`（右值整数），其余复合赋值组合按 cjc 拒收。
+            if matches!(target_ty, Ty::String) && self.overloaded_ops.contains(overload_name(op)) {
+                let rhs_ty = self.check_expr_ty_peek(right);
+                let native_ok = match op {
+                    BinOp::Add => matches!(rhs_ty, Ty::String),
+                    BinOp::Mul => rhs_ty.is_int(),
+                    _ => false,
+                };
+                // `()` 空元组表达式在类型窥探中可能不可确定，按 Unit 实参直接拒收。
+                let rhs_is_unit = matches!(&**right, Expr::Tuple(es) if es.is_empty());
+                if rhs_is_unit || (rhs_ty.is_definite() && !native_ok) {
+                    self.err(format!(
+                        "复合赋值运算符 '{}=' 不能用于 String 与 {}（4.23(27)）",
+                        bin_symbol(op),
+                        rhs_ty.name()
+                    ));
+                }
+            }
             return;
         };
         if !ret_ty.is_definite() {
@@ -18143,7 +18226,11 @@ impl<'a> Checker<'a> {
         match pat {
             Pattern::Literal(lit) => {
                 let lt = pattern_literal_ty(lit);
-                if !compatible(sel, &lt) {
+                // w133a：主体为 Rune 时允许 1 字符字符串字面量模式隐式转 Rune
+                // （cjc 1.0.5 三处惰性上下文之一，如 `match (r: Rune) { case 'a' }`）。
+                // 反向（String 主体 + `case r'a'`）不转换，仍按类型不一致拒收。
+                let rune_char_lit = matches!(sel, Ty::Rune) && literal_is_single_char_string(lit);
+                if !compatible(sel, &lt) && !rune_char_lit {
                     self.err(format!(
                         "常量模式的字面量类型 {} 与选择子类型 {} 不一致（4.4.1.1(2)）",
                         lt.name(),
@@ -18267,6 +18354,20 @@ impl<'a> Checker<'a> {
                 // 只要任一侧为 String 即按字符串拼接处理（仓颉允许
                 // String 与其它可显示类型的拼接），不再限制另一侧类型。
                 if *op == BinOp::Add && (*lt == Ty::String || *rt == Ty::String) {
+                    // w133a：String 与 Rune 不能相加（cjc 1.0.5：
+                    // `invalid binary operator '+' on type 'Struct-String' and 'Rune'`）。
+                    // CharLit 迁移为 String 后，此前 Rune+CharLit（基线拒收）可能经
+                    // 该分支被误放行；显式拒收以保持严格性。插值上下文另有
+                    // check_interp_string_concat 规则，不在此收紧。
+                    if self.interp_depth == 0 {
+                        let other = if *lt == Ty::String { rt } else { lt };
+                        if matches!(other, Ty::Rune) {
+                            self.err(format!(
+                                "invalid binary operator '{}' on type 'String' and 'Rune'（4.15）",
+                                bin_symbol(op)
+                            ));
+                        }
+                    }
                     // 插值上下文：`String + x` 仅接受 String / Rune，其余内建类型
                     // 拼接非法（官方 1.3.6(4) 负例：String 与 Int32/Bool/UInt64/
                     // Float 等拼接）。非内建类型（用户类型/泛型/未知）保守放行。
@@ -20248,7 +20349,7 @@ mod tests {
         );
         assert_err(
             "extend Rune { operator func ^(x: Unit) { 1i32 } }\n\
-             main() { var a = '1'; a ^= () }",
+             main() { var a: Rune = '1'; a ^= () }",
             "运算符返回类型",
         );
         assert_err(
@@ -20267,8 +20368,8 @@ mod tests {
              main() { var a = true; a |= () }",
         );
         assert_ok(
-            "extend Rune { operator func ^(x: Unit) { '1' } }\n\
-             main() { var a = '1'; a ^= () }",
+            "extend Rune { operator func ^(x: Unit) { r'1' } }\n\
+             main() { var a: Rune = '1'; a ^= () }",
         );
         assert_ok(
             "extend String { operator func +(x: Unit) { \"2\" } }\n\
@@ -20352,8 +20453,8 @@ mod tests {
         assert_err("main() { let b = Bool(5) }", "Bool");
         assert_ok("main() { var b: Bool = true; b = Bool(true) }");
         // 2.3.1(1)：Rune 只能转 UInt32。
-        assert_err("main() { let a = 'o'; let x = Int8(a) }", "Rune");
-        assert_ok("main() { let a = 'o'; let x = UInt32(a) }");
+        assert_err("main() { let a = 'o'; let x = Int8(a) }", "不是数值类型");
+        assert_ok("main() { let a: Rune = 'o'; let x = UInt32(a) }");
         // 2.3.1(5)：Rune(常量) 必须落在 Unicode 标量值范围。
         assert_err("main() { let r = Rune(-1) }", "Rune");
         assert_ok("main() { let r = Rune(65) }");
@@ -22088,7 +22189,7 @@ mod tests {
 
     #[test]
     fn test_w14d_toplevel_literal_annotation_mismatch() {
-        assert_err("let x: Int32 = 'A'\nmain() {}", "不能用 Rune 字面量初始化");
+        assert_err("let x: Int32 = 'A'\nmain() {}", "不能用字符串字面量初始化");
         assert_err("var x: Int32 = \"12\"\nmain() {}", "不能用字符串字面量初始化");
         assert_err("let s: String = true\nmain() {}", "不能用布尔字面量初始化");
         // 一致与无注解（Int64 占位）的情形不得误报。
@@ -23650,6 +23751,39 @@ mod tests {
              func g(a: Base): Int64 { 1 }\n\
              func g(a: Sub): Int64 { 2 }\n\
              main() { f(g, Sub()); println(\"ok\") }",
+        );
+    }
+
+    // w133a：单引号 CharLit 是 1 字符 String；隐式转 Rune 仅限
+    // 「初始化 / 赋值 / 模式」三处惰性上下文。
+    #[test]
+    fn test_w133a_charlit_rune_conversion_ok() {
+        assert_ok("main() { let r: Rune = 'a' }");
+        assert_ok("main() { var r: Rune = 'a'; r = 'b' }");
+        assert_ok("const C: Rune = 'z'\nmain() { }");
+        assert_ok("main() { let r: Rune = \"a\" }");
+        assert_ok("struct S { let r: Rune = 'a' }\nmain() { }");
+        assert_ok("main() { let r: Rune = 'a'; match (r) { case 'a' => 1; case _ => 0 } }");
+        // 单引号字面量本身按 String 使用。
+        assert_ok("main() { let s = 'a'; let n = s.size }");
+        assert_ok("main() { let s: String = 'a' }");
+        // r 前缀字面量保持 Rune（与 String 选择子不可混用）。
+        assert_ok("main() { let r: Rune = r'a' }");
+    }
+
+    #[test]
+    fn test_w133a_charlit_no_conversion_contexts_err() {
+        // 数组元素 / 元组解构不转换（expr_check 直接报类型不匹配）。
+        assert_err("main() { let a: Array<Rune> = ['a'] }", "不匹配");
+        assert_err("main() { let (a, b): (Rune, Int64) = ('a', 1) }", "不匹配");
+        // 实参 / 返回 / 构造参数不转换由 sema 调用/返回/构造匹配 pass 拒收，
+        // 见 conformance 与 b133a 探针（n01/n02/n05），此处不重复断言。
+        // 多字符字符串不能转 Rune。
+        assert_err("main() { let r: Rune = \"ab\" }", "不匹配");
+        // String 主体下 r 前缀模式不可用。
+        assert_err(
+            "main() { let s = 'a'; match (s) { case r'a' => 1; case _ => 0 } }",
+            "不一致",
         );
     }
 }

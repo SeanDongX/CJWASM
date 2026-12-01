@@ -898,6 +898,41 @@ mod tests {
         );
     }
 
+    // w133c：8.1(2) extendType 允许包限定的点分路径
+    // `identifier DOT identifier`，如 `extend a02.A { ... }`。
+    // 被扩展类型取路径最后一段（cjwasm 的包符号模型按裸名登记类型）。
+    #[test]
+    fn test_w133c_dotted_extend_target() {
+        let source = "package p\nimport a.b\nextend b.C {\n    func f(): Int64 { 1 }\n}\nmain() { }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        assert_eq!(program.extends.len(), 1);
+        assert_eq!(program.extends[0].target_type, "C");
+    }
+
+    // w133c：无中间 Dot 的 `extend a02 A {}` 仍须拒收（官方负例 08_01_a02_05）。
+    #[test]
+    fn test_w133c_dotted_extend_requires_dot() {
+        let source = "package p\nimport a02.A\nextend a02 A {}\nmain() { }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        assert!(parser.parse_program().is_err());
+    }
+
+    // w133c：cjc 1.0.5 只接受单段包名限定（`b.C`），完整路径 `a.b.C` 报
+    // "undeclared type name 'a'"；解析器保持同样的至多一段点分形态。
+    #[test]
+    fn test_w133c_dotted_extend_single_segment_only() {
+        let source = "package p\nimport a.b\nextend a.b.C {}\nmain() { }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        assert!(parser.parse_program().is_err());
+    }
+
     // w124b：限定类型名可带类型实参（A.2.4(8) `pkg.Type<T>`，官方正例
     // `package11.Class2<IntNative>`）。
     #[test]

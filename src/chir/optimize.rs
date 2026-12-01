@@ -494,7 +494,7 @@ fn subst_pattern(pattern: CHIRPattern, param_count: u32, caller_next_local: u32)
     };
     match pattern {
         CHIRPattern::Binding(idx) => CHIRPattern::Binding(remap(idx)),
-        CHIRPattern::Variant { discriminant, payload_binds, enum_has_payload, nested_checks } => {
+        CHIRPattern::Variant { discriminant, payload_binds, enum_has_payload, nested_checks, payload_lit_checks } => {
             CHIRPattern::Variant {
                 discriminant,
                 payload_binds: payload_binds.into_iter().map(|b| crate::chir::PayloadBind {
@@ -505,6 +505,7 @@ fn subst_pattern(pattern: CHIRPattern, param_count: u32, caller_next_local: u32)
                 }).collect(),
                 enum_has_payload,
                 nested_checks,
+                payload_lit_checks,
             }
         }
         CHIRPattern::TypeTest { binding, binding_wasm_ty, test } => CHIRPattern::TypeTest {

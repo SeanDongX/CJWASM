@@ -14109,7 +14109,7 @@ impl CHIRCodeGen {
                         emit_zero(result_ty, func);
                     }
                 }
-                CHIRPattern::Variant { discriminant, payload_binds, enum_has_payload, nested_checks } => {
+                CHIRPattern::Variant { discriminant, payload_binds, enum_has_payload, nested_checks, payload_lit_checks } => {
                     // v65：外层 tag 判别 → then 分支内再做内层 tag 判别/载荷绑定/守卫，
                     // 整条判定链产出一个 i32 条件供最终 if 使用（失败落到后续分支）。
                     if *enum_has_payload {
@@ -14126,7 +14126,7 @@ impl CHIRCodeGen {
                     func.instruction(&Instruction::I32Eq);
                     // 外层命中后才允许走指针链/读载荷，避免在错配 tag 上解引用垃圾指针。
                     func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
-                    self.emit_variant_inner_cond(nested_checks, payload_binds, arm.guard.as_ref(), 0, func);
+                    self.emit_variant_inner_cond(nested_checks, payload_binds, payload_lit_checks, arm.guard.as_ref(), 0, func);
                     func.instruction(&Instruction::Else);
                     func.instruction(&Instruction::I32Const(0));
                     func.instruction(&Instruction::End);
@@ -14607,6 +14607,7 @@ impl CHIRCodeGen {
         &self,
         checks: &[crate::chir::NestedTagCheck],
         binds: &[crate::chir::PayloadBind],
+        lit_checks: &[crate::chir::PayloadLitCheck],
         guard: Option<&CHIRExpr>,
         idx: usize,
         func: &mut wasm_encoder::Function,
@@ -14629,7 +14630,7 @@ impl CHIRCodeGen {
             func.instruction(&Instruction::I32Const(c.discriminant));
             func.instruction(&Instruction::I32Eq);
             func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
-            self.emit_variant_inner_cond(checks, binds, guard, idx + 1, func);
+            self.emit_variant_inner_cond(checks, binds, lit_checks, guard, idx + 1, func);
             func.instruction(&Instruction::Else);
             func.instruction(&Instruction::I32Const(0));
             func.instruction(&Instruction::End);
@@ -14637,10 +14638,56 @@ impl CHIRCodeGen {
             for b in binds {
                 self.emit_payload_bind(b, func);
             }
+            // w133a：载荷常量模式（`case Some('a')` / `case A('a')`）在 tag 判别
+            // 通过后按整数比较；与守卫条件依次逻辑与。
+            let mut have_cond = false;
+            for c in lit_checks {
+                self.emit_payload_lit_check(c, func);
+                if have_cond {
+                    func.instruction(&Instruction::I32And);
+                }
+                have_cond = true;
+            }
             if let Some(g) = guard {
                 self.emit_guard_cond(g, func);
-            } else {
+                if have_cond {
+                    func.instruction(&Instruction::I32And);
+                }
+            } else if !have_cond {
                 func.instruction(&Instruction::I32Const(1));
+            }
+        }
+    }
+
+    /// w133a：emit 载荷常量比较（`ptr_path` 定位指针，末端 `value_off` 处按
+    /// `wasm_ty` 读值并与常量相等比较），结果为一个 i32 条件。
+    fn emit_payload_lit_check(
+        &self,
+        c: &crate::chir::PayloadLitCheck,
+        func: &mut wasm_encoder::Function,
+    ) {
+        const MATCH_SAVE: i32 = 60;
+        func.instruction(&Instruction::I32Const(MATCH_SAVE));
+        func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+        for off in &c.ptr_path {
+            func.instruction(&Instruction::I32Const(*off as i32));
+            func.instruction(&Instruction::I32Add);
+            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+        }
+        if c.value_off != 0 {
+            func.instruction(&Instruction::I32Const(c.value_off as i32));
+            func.instruction(&Instruction::I32Add);
+        }
+        match c.wasm_ty {
+            ValType::I64 => {
+                func.instruction(&Instruction::I64Load(MemArg { offset: 0, align: 3, memory_index: 0 }));
+                func.instruction(&Instruction::I64Const(c.value));
+                func.instruction(&Instruction::I64Eq);
+            }
+            _ => {
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::I32Const(c.value as i32));
+                func.instruction(&Instruction::I32Eq);
             }
         }
     }
