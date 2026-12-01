@@ -875,6 +875,8 @@ pub fn validate_program_with_cross_package(
     check_w33c_fnvalue_call_arity(program, &mut errors);
     // 6.1.2.1(60)：构造函数之间的循环调用依赖。
     check_ctor_cycles(program, &index, &mut errors);
+    // b138b：构造函数调用/委派的歧义重载匹配（cjc ambiguous match）。
+    check_ctor_call_ambiguity(program, &mut errors);
     // 6.1.2(1)：本地类实例/类型上访问不存在的成员。
     check_local_class_member_existence(program, &index, &mut errors);
     // w126a：源码级拒收（显式 tuple.N / 泛型形参构造 T()）。
@@ -19574,6 +19576,187 @@ fn check_ctor_cycles(program: &Program, index: &ProgramIndex, errors: &mut Vec<S
     }
 }
 
+/// b138b：构造函数调用/委派的歧义匹配（cjc `ambiguous match for constructor
+/// call 'S'` / `ambiguous match for function call 'this'`，2.1.10 构造函数重载）。
+///
+/// 带默认值的形参会生成多个可调用签名：`init(x: Int64, y!: Int64 = 10)` 同时
+/// 接受 `(x)` 与 `(x, y:)`。若另有 `init(v: Int64)` 并列，则单位置实参的调用
+/// 在两个候选上签名完全相同 → cjc 报歧义拒绝；cjwasm 此前按声明顺序选精确
+/// arity 的自身，使 `init(v) { this(v) }` 展开为自我委托（运行期无限递归）。
+///
+/// 判定口径：有效候选 ≥ 2，且存在两个候选在「前 args.len() 个位置形参」上类型
+/// 逐一相同（多余形参均有默认值 → 生成同签名）。仅同类型前缀才判歧义——不同
+/// 参数类型的重载（`init(Int64)` + `init(String)`）由 cjc 按实参类型解析，合法。
+fn check_ctor_call_ambiguity(program: &Program, errors: &mut Vec<SemanticError>) {
+    fn accepts(init: &InitDef, args: &[Expr], named: &[(String, Expr)]) -> bool {
+        if args.len() > init.params.len() {
+            return false;
+        }
+        if !named
+            .iter()
+            .all(|(n, _)| init.params.iter().any(|p| &p.name == n))
+        {
+            return false;
+        }
+        init.params.iter().skip(args.len()).all(|p| {
+            p.default.is_some() || named.iter().any(|(n, _)| n == &p.name)
+        })
+    }
+    fn sig_collision(cands: &[&InitDef], nargs: usize) -> bool {
+        for i in 0..cands.len() {
+            for j in (i + 1)..cands.len() {
+                let same = (0..nargs).all(|k| {
+                    cands[i].params.get(k).map(|p| &p.ty)
+                        == cands[j].params.get(k).map(|p| &p.ty)
+                });
+                if same {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    fn ambiguous(inits: &[&InitDef], args: &[Expr], named: &[(String, Expr)]) -> bool {
+        // b138b：带命名实参的调用由 cjc 按命名实参的静态类型解析（如
+        // `Test<T,T>(x: Parent())` 在 `init(x!: Parent)` / `init(x!: Child)`
+        // 间按类型选择），本判定不做类型比较——保守跳过，避免误拒正例
+        // （a04_02 类重载矩阵）。
+        if !named.is_empty() {
+            return false;
+        }
+        let cands: Vec<&InitDef> = inits
+            .iter()
+            .copied()
+            .filter(|i| accepts(i, args, named))
+            .collect();
+        cands.len() >= 2 && sig_collision(&cands, args.len())
+    }
+    fn delegation_of(s: &Stmt) -> Option<(bool, Vec<Expr>, Vec<(String, Expr)>)> {
+        let e = match s {
+            Stmt::Expr(e) => e,
+            _ => return None,
+        };
+        match e {
+            Expr::SuperCall { method, args, named_args }
+                if method == "init" || method.is_empty() =>
+            {
+                Some((true, args.clone(), named_args.clone()))
+            }
+            Expr::Invoke { callee, args, named_args } => match callee.as_ref() {
+                Expr::Var(n) if n == "this" || n == "self" => {
+                    Some((false, args.clone(), named_args.clone()))
+                }
+                _ => None,
+            },
+            Expr::Call { name, args, named_args, .. } if name == "this" || name == "self" => {
+                Some((false, args.clone(), named_args.clone()))
+            }
+            _ => None,
+        }
+    }
+    fn class_inits(c: &ClassDef) -> Vec<&InitDef> {
+        if c.inits.is_empty() {
+            c.init.iter().collect()
+        } else {
+            c.inits.iter().collect()
+        }
+    }
+
+    // 1) init 体首句的 this(...)/super(...) 委派。
+    for c in &program.classes {
+        let own = class_inits(c);
+        for init in &c.inits {
+            let Some((is_super, args, named)) = init.body.first().and_then(delegation_of) else {
+                continue;
+            };
+            let target: Vec<&InitDef> = if is_super {
+                match c
+                    .extends
+                    .as_ref()
+                    .and_then(|p| program.classes.iter().find(|x| &x.name == p))
+                {
+                    Some(p) => class_inits(p),
+                    None => continue,
+                }
+            } else {
+                own.clone()
+            };
+            if ambiguous(&target, &args, &named) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "构造函数调用存在歧义（ambiguous match for function call '{}'）：'{}' 的多个 init 均匹配该实参列表（2.1.10）",
+                        if is_super { "super" } else { "this" },
+                        c.name
+                    ),
+                });
+            }
+        }
+    }
+    for st in &program.structs {
+        let inits: Vec<&InitDef> = st.inits.iter().collect();
+        for init in &st.inits {
+            let Some((is_super, args, named)) = init.body.first().and_then(delegation_of) else {
+                continue;
+            };
+            if !is_super && ambiguous(&inits, &args, &named) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "构造函数调用存在歧义（ambiguous match for function call 'this'）：'{}' 的多个 init 均匹配该实参列表（2.1.10.2）",
+                        st.name
+                    ),
+                });
+            }
+        }
+    }
+
+    // 2) 显式构造调用 `S(args)`（parser 对已声明类型产出 ConstructorCall）。
+    let mut by_name: HashMap<&str, Vec<&InitDef>> = HashMap::new();
+    for c in &program.classes {
+        by_name.insert(c.name.as_str(), class_inits(c));
+    }
+    for st in &program.structs {
+        by_name.insert(st.name.as_str(), st.inits.iter().collect());
+    }
+    if by_name.is_empty() {
+        return;
+    }
+    let mut check_stmts = |stmts: &[Stmt], errors: &mut Vec<SemanticError>| {
+        walk_stmts(stmts, &mut |e| {
+            if let Expr::ConstructorCall { name, args, named_args, .. } = e {
+                if let Some(inits) = by_name.get(name.as_str()) {
+                    if ambiguous(inits, args, named_args) {
+                        errors.push(SemanticError {
+                            message: format!(
+                                "构造函数调用存在歧义（ambiguous match for constructor call '{}'）：多个构造函数均匹配该实参列表（2.1.10）",
+                                name
+                            ),
+                        });
+                    }
+                }
+            }
+        });
+    };
+    for f in &program.functions {
+        check_stmts(&f.body, errors);
+    }
+    for c in &program.classes {
+        for init in &c.inits {
+            check_stmts(&init.body, errors);
+        }
+        for m in &c.methods {
+            check_stmts(&m.func.body, errors);
+        }
+    }
+    for st in &program.structs {
+        for init in &st.inits {
+            check_stmts(&init.body, errors);
+        }
+    }
+    for cd in &program.constants {
+        check_stmts(&[Stmt::Expr(cd.init.clone())], errors);
+    }
+}
+
 /// 在类 `cls` 中按实参解析构造函数重载，返回构造函数下标（隐式构造函数返回
 /// `usize::MAX`）。无法唯一确定时返回 `None`（保守不加边）。
 fn resolve_ctor(cls: &ClassDef, args: &[Expr], var_types: &HashMap<String, Type>) -> Option<usize> {
@@ -25632,7 +25815,77 @@ fn check_call_arguments(program: &Program, errors: &mut Vec<SemanticError>) {
         }
     }
 
-    let mut check_stmts = |stmts: &[Stmt], errors: &mut Vec<SemanticError>| {
+    /// w138c：收集模式中引入的绑定名（局部变量/解构/循环变量）。
+    fn collect_pattern_bindings<'a>(p: &'a Pattern, out: &mut HashSet<&'a str>) {
+        match p {
+            Pattern::Binding(n) => {
+                out.insert(n.as_str());
+            }
+            Pattern::Tuple(ps) | Pattern::Or(ps) => {
+                for q in ps {
+                    collect_pattern_bindings(q, out);
+                }
+            }
+            Pattern::Struct { fields, .. } => {
+                for (_, q) in fields {
+                    collect_pattern_bindings(q, out);
+                }
+            }
+            Pattern::Variant { payload: Some(q), .. } => collect_pattern_bindings(q, out),
+            Pattern::TypeTest { binding, .. } => {
+                out.insert(binding.as_str());
+            }
+            _ => {}
+        }
+    }
+
+    /// w138c：本函数体内会遮蔽同名顶层函数的局部绑定（形参、let/var/const、
+    /// 循环变量、局部函数与 λ 形参）。此前未收集，导致
+    /// `func apply<T>(x: T, f: (T) -> T) { f(x) }` 中的 `f(x)` 被误按顶层
+    /// 泛型函数 `f(a!, b!)` 检查 → 误报「位置实参过多」（cjc 接受）。
+    fn collect_shadowed<'a>(stmts: &'a [Stmt], out: &mut HashSet<&'a str>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { pattern, .. } | Stmt::Var { pattern, .. } => {
+                    collect_pattern_bindings(pattern, out);
+                }
+                Stmt::Const { name, .. } => {
+                    out.insert(name.as_str());
+                }
+                Stmt::For { var, body, .. } => {
+                    out.insert(var.as_str());
+                    collect_shadowed(body, out);
+                }
+                Stmt::WhileLet { pattern, body, .. } => {
+                    collect_pattern_bindings(pattern, out);
+                    collect_shadowed(body, out);
+                }
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body } => collect_shadowed(body, out),
+                Stmt::LocalFunc(f) => {
+                    // 局部函数自身不是「变量遮蔽」——其调用由 local_funcs 按
+                    // 局部函数签名单独检查；其形参/体内绑定仍是遮蔽名。
+                    for p in &f.params {
+                        out.insert(p.name.as_str());
+                    }
+                    collect_shadowed(&f.body, out);
+                }
+                Stmt::Expr(Expr::Block(body, _)) => collect_shadowed(body, out),
+                _ => {}
+            }
+        }
+        walk_stmts(stmts, &mut |e| {
+            if let Expr::Lambda { params, .. } = e {
+                for (n, _) in params {
+                    out.insert(n.as_str());
+                }
+            }
+        });
+    }
+
+    let mut check_stmts = |stmts: &[Stmt], params: &[Param], errors: &mut Vec<SemanticError>| {
         // 宏实参由宏自行解释（如 @PowerAssert），其中的调用不做普通语义检查。
         // 先收集宏实参子树内表达式的地址，检查时跳过。
         let mut macro_roots: Vec<&Expr> = Vec::new();
@@ -25673,6 +25926,13 @@ fn check_call_arguments(program: &Program, errors: &mut Vec<SemanticError>) {
         }
         let mut local_funcs: HashMap<&str, Vec<&Function>> = HashMap::new();
         collect_local_funcs(stmts, &mut local_funcs);
+        // w138c：形参与局部绑定会遮蔽同名顶层函数，此时裸名调用不按顶层
+        // 函数签名检查（否则误报位置实参过多）。
+        let mut shadowed: HashSet<&str> = HashSet::new();
+        for p in params {
+            shadowed.insert(p.name.as_str());
+        }
+        collect_shadowed(stmts, &mut shadowed);
         walk_stmts(stmts, &mut |e| {
             if in_macro.contains(&(e as *const Expr as usize)) {
                 return;
@@ -25686,6 +25946,9 @@ fn check_call_arguments(program: &Program, errors: &mut Vec<SemanticError>) {
             else {
                 return;
             };
+            if shadowed.contains(name.as_str()) {
+                return;
+            }
             let f: &Function = if let Some(v) = local_funcs.get(name.as_str()) {
                 if v.len() != 1 {
                     return;
@@ -25746,30 +26009,30 @@ fn check_call_arguments(program: &Program, errors: &mut Vec<SemanticError>) {
     };
 
     for f in &program.functions {
-        check_stmts(&f.body, errors);
+        check_stmts(&f.body, &f.params, errors);
     }
     for cls in &program.classes {
         for m in &cls.methods {
-            check_stmts(&m.func.body, errors);
+            check_stmts(&m.func.body, &m.func.params, errors);
         }
         for init in &cls.inits {
-            check_stmts(&init.body, errors);
+            check_stmts(&init.body, &init.params, errors);
         }
     }
     for s in &program.structs {
         for init in &s.inits {
-            check_stmts(&init.body, errors);
+            check_stmts(&init.body, &init.params, errors);
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
-            check_stmts(&m.body, errors);
+            check_stmts(&m.body, &m.params, errors);
         }
     }
     for iface in &program.interfaces {
         for m in &iface.methods {
             if let Some(b) = &m.default_body {
-                check_stmts(b, errors);
+                check_stmts(b, &m.params, errors);
             }
         }
     }
@@ -46132,6 +46395,28 @@ main() {}"#,
         // 构造调用与同名局部函数遮蔽（非构造调用）。
         assert_valid(
             "class T {\n T() {\n  if (true) {\n   func T(): Int64 { 1 }\n   var v = T()\n  }\n }\n}\nmain() {}",
+        );
+    }
+
+    #[test]
+    fn test_b138b_ctor_ambiguous_match() {
+        // b138b：带默认值形参生成同签名——init(v) 与 init(x, y!: Int64 = 10)
+        // 对 `this(v)` / `S(3)` 都匹配，cjc 报 ambiguous match；此前按精确 arity
+        // 选中自身，展开为自我委托（运行期无限递归）。
+        assert_invalid(
+            "struct S {\n var a: Int64\n init(v: Int64) { this(v) }\n init(x: Int64, y!: Int64 = 10) { a = x + y }\n}\nmain() { let s = S(3)\n println(s.a) }",
+        );
+        // 零实参同样歧义：init() 与 init(x! = 5)。
+        assert_invalid(
+            "struct S {\n var a: Int64\n init() { a = 1 }\n init(x!: Int64 = 5) { a = x }\n}\nmain() { println(S().a) }",
+        );
+        // 不同参数类型的重载由 cjc 按实参类型解析，合法。
+        assert_valid(
+            "struct S {\n var a: Int64\n init(x: Int64) { a = x }\n init(x: String) { a = 0 }\n}\nmain() { let s = S(3)\n println(s.a) }",
+        );
+        // 仅首个位置形参类型不同（默认值在第二形参）也不构成同签名，合法。
+        assert_valid(
+            "struct S {\n var a: Int64\n init(x: Int64) { a = x }\n init(x: String, y!: Int64 = 1) { a = 0 }\n}\nmain() { let s = S(3)\n println(s.a) }",
         );
     }
 

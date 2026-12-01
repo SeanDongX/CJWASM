@@ -2950,6 +2950,17 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 e.push(p.clone());
             }
         }
+        // w138a：父接口泛型实参（`III<T> <: II<T>`），供迭代器元素类型沿接口
+        // 继承链代换解析（supertype_args 只登记类）。
+        let mut pe: Vec<(String, Vec<Type>)> = Vec::new();
+        for (i, p) in it.parents.iter().enumerate() {
+            let args = match it.parent_types.get(i) {
+                Some(crate::ast::Type::Struct(_, a)) => a.clone(),
+                _ => vec![],
+            };
+            pe.push((p.clone(), args));
+        }
+        class_dispatch.iface_parent_args.insert(it.name.clone(), pe);
     }
     // w67a：结构体实现的接口（`struct Wrap<T> <: Container<T>`）。解析器把结构体的
     // `<: I1 & I2` 记入 constraints（param = 结构体名，bounds = 接口名）。结构体实例

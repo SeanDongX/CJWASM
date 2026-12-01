@@ -4,6 +4,55 @@ use super::{is_valid_raw_ident_text, ParseError, ParseErrorAt, Parser};
 use crate::ast::*;
 use crate::lexer::{StringOrInterpolated, Token};
 
+/// b138b：token 是否为字符串/字符类字面量（其内部文本不可能是声明关键字，
+/// 预扫描时应跳过）。
+fn is_literal_token(tok: &Token) -> bool {
+    matches!(
+        tok,
+        Token::ByteLit(_)
+            | Token::CharLit(_)
+            | Token::RuneLit(_)
+            | Token::SingleQuoteStringLit(_)
+            | Token::MultiLineStringLit(_)
+            | Token::RawStringLit(_)
+            | Token::StringLit(_)
+            | Token::BacktickStringLit(_)
+            | Token::HashRawStringLit(_)
+    )
+}
+
+/// b138b：若 `tokens[i]` 是 `quote` 且紧随 `(`，返回与之匹配的 `)` 之后的下标
+/// （即整体跳过 quote 模板区间）；否则返回 `None`。
+///
+/// `quote(...)` 内是宏模板原文 token。`quote(` 紧邻时 pipeline 已在词法前抹除
+/// 内容，但 `quote (`（带空白）等写法会让原文 token 进入解析器；其中出现的
+/// `class/struct/interface/enum` + 标识符不代表本文件声明，预扫描若不跳过会
+/// 误登记类型名。括号未配平时保守跳到末尾。
+fn skip_quote_region(tokens: &[(usize, Token, usize)], i: usize) -> Option<usize> {
+    if !matches!(tokens.get(i).map(|t| &t.1), Some(Token::Quote)) {
+        return None;
+    }
+    if !matches!(tokens.get(i + 1).map(|t| &t.1), Some(Token::LParen)) {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut j = i + 1;
+    while j < tokens.len() {
+        match tokens[j].1 {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 1);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    Some(j)
+}
+
 // ---------------------------------------------------------------------------
 // w63a：unittest 宏（@Test/@TestCase/@TestBuilder/@Configure/@Bench/@Strategy/
 // @BeforeAll 等）的声明级放置/冲突诊断。
@@ -632,25 +681,56 @@ impl Parser {
         // 分类成普通函数调用（字段初始化全部丢失）。这里在解析前先收集全文
         // 类型名，使 `Name(...)` 分类不再依赖声明顺序（cjc 允许前向引用，
         // 如 `main` 之后的 `class point`）。
-        for w in self.tokens.windows(2) {
+        // b138b：`quote(...)` 内是宏模板原文（`quote (` 带空白时 pipeline 的
+        // strip_quote_contents 不会抹除），其中出现的 `class/struct/interface/enum`
+        // 关键字后随标识符不代表本文件声明；预扫描必须整体跳过 quote 区间，
+        // 否则 `quote(class foo {})` 会把同名小写标识符 `foo` 的 `foo(...)` /
+        // `foo{...}` 误分类为构造调用。字符串/字符字面量 token 同样跳过（其内部
+        // 不可能是关键字）。
+        let mut i = 0;
+        while i + 1 < self.tokens.len() {
+            if let Some(next) = skip_quote_region(&self.tokens, i) {
+                i = next;
+                continue;
+            }
+            if is_literal_token(&self.tokens[i].1) {
+                i += 1;
+                continue;
+            }
             if matches!(
-                w[0].1,
+                self.tokens[i].1,
                 Token::Class | Token::Struct | Token::Interface | Token::Enum
             ) {
-                if let Token::Ident(n) = &w[1].1 {
+                if let Token::Ident(n) = &self.tokens[i + 1].1 {
                     self.declared_type_names.insert(n.clone());
                 }
+                i += 2;
+                continue;
             }
+            i += 1;
         }
         // w73b（项 3）：预扫描本文件声明的枚举名（供 `Enum<Args>.variant(...)`
         // 不做静态方法 receiver 折叠——小写变体名会误入静态方法路径）。
+        // b138b：同样跳过 quote 区间与字面量 token（quote 内 `enum foo` 不应登记）。
         self.enum_names.clear();
-        for w in self.tokens.windows(2) {
-            if matches!(w[0].1, Token::Enum) {
-                if let Token::Ident(n) = &w[1].1 {
+        let mut i = 0;
+        while i + 1 < self.tokens.len() {
+            if let Some(next) = skip_quote_region(&self.tokens, i) {
+                i = next;
+                continue;
+            }
+            if is_literal_token(&self.tokens[i].1) {
+                i += 1;
+                continue;
+            }
+            if matches!(self.tokens[i].1, Token::Enum) {
+                if let Token::Ident(n) = &self.tokens[i + 1].1 {
                     self.enum_names.insert(n.clone());
                 }
+                i += 2;
+                continue;
             }
+            i += 1;
         }
         // w109a：预扫描各枚举的变体名集合（供 `Enum<Args>.Variant` 与
         // `Enum<Args>.StaticFunc` 的解析期区分）。变体位于枚举体 `{` 之后、
@@ -661,6 +741,11 @@ impl Parser {
             let n = toks.len();
             let mut i = 0;
             while i < n {
+                // b138b：跳过 quote 模板区间，避免模板内的 `enum` 文本被收集。
+                if let Some(next) = skip_quote_region(toks, i) {
+                    i = next;
+                    continue;
+                }
                 let mut handled = false;
                 if matches!(toks[i].1, Token::Enum) && i + 1 < n {
                     if let Token::Ident(ename) = &toks[i + 1].1 {
@@ -6997,8 +7082,7 @@ mod decl_tests {
     }
 
     #[test]
-    fn test_class_interface_modifier_any_order() {
-        // 修饰符可任意交错：abstract public / open public / sealed interface
+    fn test_class_interface_modifier_any_order() {        // 修饰符可任意交错：abstract public / open public / sealed interface
         ok(r#"
 abstract class A {}
 public abstract class B {}
@@ -7154,6 +7238,43 @@ extend Int64 <: I1 & I2<Int64> {}
 extend Unit <: I1 & I2<Rune> {}
 main() {}
 "#);
+    }
+
+    /// b138b：quote 模板内的 `class/struct/interface/enum` 文本不得进入预扫描的
+    /// 类型名集合。`quote (` 带空白时 pipeline 不抹除内容，原文 token 会进入
+    /// 解析器；若预扫描把 `class foo` 的 foo 登记为类型名，同名的普通函数调用
+    /// `foo(1)` 会被误分类为构造调用。修复后应为 `Expr::Call`。
+    #[test]
+    fn test_b138b_quote_content_not_scanned_as_type_name() {
+        use crate::ast::{Expr, Stmt};
+        let src = "import std.ast.*\nfunc foo(x: Int64): Int64 { x }\nmain() {\n    let t = quote (class foo { })\n    foo(1)\n}\n";
+        let prog = parse_source_ast(src).expect("parse ok");
+        let main = prog.functions.iter().find(|f| f.name == "main").expect("main");
+        let call = main
+            .body
+            .iter()
+            .find_map(|s| match s {
+                Stmt::Expr(Expr::Call { name, .. }) if name == "foo" => Some("call"),
+                Stmt::Expr(Expr::ConstructorCall { name, .. }) if name == "foo" => Some("ctor"),
+                _ => None,
+            })
+            .expect("foo call stmt");
+        assert_eq!(call, "call", "quote 内的 class foo 不应使 foo(1) 被判为构造调用");
+        // 对照：真实的前向小写类型声明仍应分类为构造调用。
+        let src2 = "struct point {\n    let x: Int64\n    let y: Int64\n    init(x!: Int64, y!: Int64) { this.x = x\n this.y = y }\n}\nmain() {\n    let p = point(x: 1, y: 2)\n    println(p.x)\n}\n";
+        let prog2 = parse_source_ast(src2).expect("parse ok");
+        let main2 = prog2.functions.iter().find(|f| f.name == "main").expect("main");
+        let ctor = main2
+            .body
+            .iter()
+            .find_map(|s| match s {
+                Stmt::Let {
+                    value: Expr::ConstructorCall { name, .. }, ..
+                } if name == "point" => Some(true),
+                _ => None,
+            })
+            .unwrap_or(false);
+        assert!(ctor, "真实小写类型名 point(...) 应分类为构造调用");
     }
 
     fn err(src: &str) {

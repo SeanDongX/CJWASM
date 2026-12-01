@@ -269,6 +269,10 @@ pub struct ClassDispatchInfo {
     /// `GenBox$String` → [("Box", [String])]。用于按静态类型实参
     /// （`Box<String>`）过滤虚派发候选，避免不同实例化的实现混入同一 if-链。
     pub supertype_args: HashMap<String, Vec<(String, Vec<crate::ast::Type>)>>,
+    /// w138a：接口名 → 父接口（含泛型实参），如 `III<T> <: II<T>` 的
+    /// `III → [("II", [T])]`。接口继承关系不入 `supertype_args`（那里只有类），
+    /// 迭代器沿接口继承链传播元素类型时需要此表做父实参代换。
+    pub iface_parent_args: HashMap<String, Vec<(String, Vec<crate::ast::Type>)>>,
     /// w75b（项 4）：类/接口名 → 类型参数名（声明顺序）。用于把接收者静态类型的
     /// 类型实参代入方法模板签名（如 `GenBox<T>` 的 T），以便由 λ 体推断方法级
     /// 类型实参（`map<U>` 的 U）。
@@ -5006,6 +5010,8 @@ impl<'a> LoweringContext<'a> {
             Expr::Binary { op: crate::ast::BinOp::Pow, left, right } => {
                 let left_chir = self.lower_expr(left)?;
                 let right_chir = self.lower_expr(right)?;
+                // b138b：左操作数抛出后右侧不再求值，避免二次抛出覆盖原始异常。
+                let right_chir = self.guard_rhs_after_raising_left(&left_chir, right_chir);
 
                 // w65c：`operator func **(other): T` 运算符重载。此分支先于
                 // 内建幂函数处理，否则类/struct 实例的指针会被当作整数底数传入
@@ -5170,6 +5176,8 @@ impl<'a> LoweringContext<'a> {
                     let a = self.lower_expr(left)?;
                     let a = self.insert_cast_if_needed(a, target);
                     let b = self.lower_expr(right)?;
+                    // b138b：左操作数抛出后右侧不再求值（首异常即停）。
+                    let b = self.guard_rhs_after_raising_left(&a, b);
                     let b = self.insert_cast_if_needed(b, target);
                     let a_l = self.alloc_local_typed("__chk_a".into(), target);
                     let b_l = self.alloc_local_typed("__chk_b".into(), target);
@@ -5348,6 +5356,8 @@ impl<'a> LoweringContext<'a> {
                         let a = self.lower_expr(left)?;
                         let a = self.insert_cast_if_needed(a, ValType::I32);
                         let b = self.lower_expr(right)?;
+                        // b138b：左操作数抛出后右侧不再求值（首异常即停）。
+                        let b = self.guard_rhs_after_raising_left(&a, b);
                         let b = self.insert_cast_if_needed(b, ValType::I32);
                         let r_l = self.alloc_local_typed("__nchk_r".into(), ValType::I32);
                         let r_get = || CHIRExpr::new(CHIRExprKind::Local(r_l), crate::ast::Type::Int32, ValType::I32);
@@ -5387,6 +5397,8 @@ impl<'a> LoweringContext<'a> {
                 }
                 let left_chir = self.lower_expr(left)?;
                 let right_chir = self.lower_expr(right)?;
+                // b138b：左操作数可能抛出时右操作数不再求值（cjc 首异常即停）。
+                let right_chir = self.guard_rhs_after_raising_left(&left_chir, right_chir);
 
                 // w124c：Unit 是单值类型（唯一值 `()`），故 `Unit == Unit` 恒真、
                 // `Unit != Unit` 恒假。此前 Unit 变量的读取被降级为「读 + drop」
@@ -6683,13 +6695,10 @@ impl<'a> LoweringContext<'a> {
                 let name: &String = if canon_name.as_str() != name.as_str() { &canon_name } else { name };
                 // w67b（D6）：泛型函数隐式类型实参调用优先解析到匹配的特化函数
                 // （泛型模板名 `name` 存在但为空占位；特化名 `name$T1$T2` 才是实体）。
-                if let Some((gidx, gret_ty, gret_wasm)) =
-                    self.resolve_implicit_generic_call(name, args)
+                if let Some((gkey, gidx, gret_ty, gret_wasm)) =
+                    self.resolve_implicit_generic_call(name, args, named_args)
                 {
-                    let mut call_args = Vec::new();
-                    for a in args.iter() {
-                        call_args.push(self.lower_expr(a)?);
-                    }
+                    let call_args = self.lower_call_args_ordered(&gkey, args, named_args)?;
                     return Ok(CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: gidx, args: call_args },
                         gret_ty, gret_wasm,
@@ -6968,13 +6977,11 @@ impl<'a> LoweringContext<'a> {
                         // `name$T1$T2`，但调用处名仍为 `name`（substitute_expr 对无显式
                         // 类型实参的调用不改名），导致落到此处。按实参类型匹配唯一特化
                         // 函数并调用，避免泛型枚举 match 返回空。
-                        if let Some((func_idx, ret_ty, ret_wasm)) =
-                            self.resolve_implicit_generic_call(name, args)
+                        if let Some((gkey, func_idx, ret_ty, ret_wasm)) =
+                            self.resolve_implicit_generic_call(name, args, named_args)
                         {
-                            let mut call_args = Vec::new();
-                            for a in args.iter() {
-                                call_args.push(self.lower_expr(a)?);
-                            }
+                            let call_args =
+                                self.lower_call_args_ordered(&gkey, args, named_args)?;
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: call_args },
                                 ret_ty, ret_wasm,
@@ -11592,6 +11599,61 @@ impl<'a> LoweringContext<'a> {
             stmts,
             result: Some(Box::new(CHIRExpr::new(CHIRExprKind::Local(res), ret_ty, ret_wasm))),
         })
+    }
+
+    /// b138b：二元表达式左操作数可能抛出时，右操作数的求值须以 `__exc_flag == 0`
+    /// 守卫（cjc 语义：首异常即停，右操作数不再求值）。
+    ///
+    /// 此前二元操作数两侧一律无条件求值：左操作数抛出后，右操作数中的调用仍会
+    /// 执行；被调函数体内的语句已被 `if(!__exc_flag)` 守卫跳过，但其 `throw`
+    /// 表达式与异常对象的分配/构造并不在语句守卫之外完成——构造函数体中的
+    /// 字段写回（如 `Exception.message`）被跳过，随后 `throw` 以这个**未初始化**
+    /// 的异常对象覆盖 `__exc_val`，使 catch 中 `e.message` 为空（探针 b137c_e15：
+    /// `f() - f()` 输出 `M: ` 而非 `M: pay`）。
+    ///
+    /// 右侧本身可能抛出时才需要守卫（纯叶子读不会改异常全局）；守卫把右侧求值
+    /// 包成 `Block[Let tmp=零值, If(__exc_flag==0){ tmp = rhs }, tmp]`，类型/槽宽
+    /// 与右侧一致，不改变后续的重载派发/类型转换路径。
+    fn guard_rhs_after_raising_left(&mut self, left: &CHIRExpr, right: CHIRExpr) -> CHIRExpr {
+        use crate::chir::{CHIRBlock, CHIRLValue, CHIRStmt};
+        if !chir_expr_may_raise(left) || !chir_expr_may_raise(&right) {
+            return right;
+        }
+        let rty = right.ty.clone();
+        let rwt = right.wasm_ty;
+        let tmp = self.alloc_local_typed("__rhs_exc".into(), rwt);
+        let zero = match rwt {
+            ValType::I64 => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int64, ValType::I64),
+            ValType::F32 => CHIRExpr::new(CHIRExprKind::Float32(0.0), crate::ast::Type::Float32, ValType::F32),
+            ValType::F64 => CHIRExpr::new(CHIRExprKind::Float(0.0), crate::ast::Type::Float64, ValType::F64),
+            _ => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
+        };
+        let guard = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(self.exc_flag_clear_cond()),
+                then_block: CHIRBlock {
+                    stmts: vec![CHIRStmt::Assign {
+                        target: CHIRLValue::Local(tmp),
+                        value: right,
+                    }],
+                    result: None,
+                },
+                else_block: None,
+            },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        );
+        CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: tmp, value: zero },
+                    CHIRStmt::Expr(guard),
+                ],
+                result: Some(Box::new(CHIRExpr::new(CHIRExprKind::Local(tmp), rty.clone(), rwt))),
+            }),
+            rty,
+            rwt,
+        )
     }
 
     /// 插入类型转换（如果需要）
@@ -27141,6 +27203,12 @@ impl<'a> LoweringContext<'a> {
         use crate::ast::Type::*;
         match (param, arg) {
             (TypeParam(_), _) => true,
+            // w138c：实参侧未定型的 `TypeParam`（无标注 λ 形参 `{x => ...}` 的
+            // 形参类型）不再一律判不兼容，否则 `apply("ab", {s => s + "!"})`
+            // 无法匹配 `apply$String`（其形参已代入 `(String) -> String`），
+            // 落到泛型模板后 String 载荷按 Int64 处理（输出空串）。候选仍需
+            // 其余实参判别；多候选同时命中时调用方放弃匹配（保守回退）。
+            (_, TypeParam(_)) => true,
             (Struct(a, pa), Struct(b, pb)) => {
                 a == b && pa.len() == pb.len()
                     && pa.iter().zip(pb.iter()).all(|(x, y)| Self::types_compatible(x, y))
@@ -27343,15 +27411,28 @@ impl<'a> LoweringContext<'a> {
         &self,
         name: &str,
         args: &[Expr],
-    ) -> Option<(u32, crate::ast::Type, ValType)> {
+        named_args: &[(String, Expr)],
+    ) -> Option<(String, u32, crate::ast::Type, ValType)> {
         if name.contains('.') {
             return None;
         }
         let prefix = format!("{}$", name);
-        let arg_tys: Vec<crate::ast::Type> = args
-            .iter()
-            .map(|a| self.arg_ast_ty(a))
-            .collect::<Option<Vec<_>>>()?;
+        // w138c：无标注 λ 的形参类型在 parser 中是占位 Int64（`param_annotated`
+        // 为 false），不能作为匹配依据，否则 `apply("ab", {s => s + "!"})` 的
+        // λ 被当成 `(Int64) -> …` 而匹配不到 `apply$String`。此类实参类型未知，
+        // 由其余实参判别候选；lower_call_args_ordered 会按形参类型给 λ 定上下文。
+        let implicit_ty = |a: &Expr| -> Option<crate::ast::Type> {
+            if let Expr::Lambda { param_annotated, .. } = a {
+                if param_annotated.iter().any(|x| !*x) {
+                    return None;
+                }
+            }
+            self.arg_ast_ty(a)
+        };
+        let pos_tys: Vec<Option<crate::ast::Type>> =
+            args.iter().map(implicit_ty).collect();
+        let named_tys: Vec<Option<crate::ast::Type>> =
+            named_args.iter().map(|(_, a)| implicit_ty(a)).collect();
         // 收集特化候选并按 (base, 是否 arity 变体) 稳定排序，保证确定性
         // （func_indices 为 HashMap，迭代顺序受随机哈希种子影响）。
         let mut cand: Vec<(String, bool, u32)> = Vec::new();
@@ -27363,7 +27444,7 @@ impl<'a> LoweringContext<'a> {
             cand.push((base.to_string(), base != key, idx));
         }
         cand.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        let mut found: Option<(u32, crate::ast::Type, ValType)> = None;
+        let mut found: Option<(String, u32, crate::ast::Type, ValType)> = None;
         let mut last_base: Option<String> = None;
         for (base, _is_arity, idx) in cand {
             // 同一特化的 arity 修饰变体（`name$T$2`）与基名（`name$T`）等价，只取一次。
@@ -27371,30 +27452,77 @@ impl<'a> LoweringContext<'a> {
                 continue;
             }
             last_base = Some(base.clone());
+            let n_params = args.len() + named_args.len();
             let sig = self
                 .type_ctx
                 .functions
                 .get(&base)
-                .or_else(|| {
-                    self.type_ctx
-                        .functions
-                        .get(&format!("{}${}", base, args.len()))
-                });
+                .or_else(|| self.type_ctx.functions.get(&format!("{}${}", base, n_params)))
+                .or_else(|| self.type_ctx.functions.get(&format!("{}${}", base, args.len())));
             let Some(sig) = sig else { continue };
-            if sig.params.len() != arg_tys.len() {
+            if sig.params.len() != n_params {
                 continue;
             }
+            // w138c：命名实参按形参名对齐（允许乱序）。此前只看位置实参，
+            // `f(a: "x", b: "y")` 的 args 为空 → 恒不匹配，调用落到泛型模板，
+            // String 返回值按 Int64 打印（128）。形参名取自 func_params。
+            let defs = self
+                .func_params
+                .get(base.as_str())
+                .or_else(|| self.func_params.get(&format!("{}${}", base, n_params)))
+                .or_else(|| self.func_params.get(&format!("{}${}", base, args.len())));
+            let mut assign: Vec<Option<crate::ast::Type>> = vec![None; n_params];
+            let mut ok = true;
+            match defs {
+                Some(defs) if defs.len() == n_params => {
+                    let mut pi = 0usize;
+                    for (i, p) in defs.iter().enumerate() {
+                        if let Some(j) =
+                            named_args.iter().position(|(n, _)| n == &p.name)
+                        {
+                            assign[i] = named_tys[j].clone();
+                        } else if !p.is_named && pi < pos_tys.len() {
+                            assign[i] = pos_tys[pi].clone();
+                            pi += 1;
+                        }
+                        // 其余参数走默认值/零值，类型未知不作限制。
+                    }
+                    if pi != pos_tys.len() {
+                        ok = false;
+                    }
+                }
+                _ => {
+                    if !named_args.is_empty() {
+                        ok = false;
+                    } else {
+                        for (i, t) in pos_tys.iter().enumerate() {
+                            if i < n_params {
+                                assign[i] = t.clone();
+                            }
+                        }
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            // 实参类型未知（如无标注 λ 的形参、无法推断的嵌套表达式）视为
+            // 通配，仅由已知实参判别；多候选同时命中时下方放弃匹配（保守）。
             if !sig
                 .params
                 .iter()
-                .zip(arg_tys.iter())
-                .all(|(p, a)| Self::types_compatible(p, a))
+                .zip(assign.iter())
+                .all(|(p, a)| match a {
+                    Some(t) => Self::types_compatible(p, t),
+                    None => true,
+                })
             {
                 continue;
             }
             let ret = self
                 .func_return_types
                 .get(&base)
+                .or_else(|| self.func_return_types.get(&format!("{}${}", base, n_params)))
                 .cloned()
                 .unwrap_or_else(|| sig.return_ty.clone());
             let ret_wasm = match &ret {
@@ -27405,9 +27533,75 @@ impl<'a> LoweringContext<'a> {
                 // 多个不同特化都匹配：放弃，避免误选错误的特化。
                 return None;
             }
-            found = Some((idx, ret, ret_wasm));
+            found = Some((base, idx, ret, ret_wasm));
         }
         found
+    }
+
+    /// w138c：按形参声明顺序生成特化调用的实参（命名实参乱序对齐、默认值补全）。
+    fn lower_call_args_ordered(
+        &mut self,
+        key: &str,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) -> Result<Vec<CHIRExpr>, String> {
+        let n = args.len() + named_args.len();
+        let defs = self
+            .func_params
+            .get(key)
+            .or_else(|| self.func_params.get(&format!("{}${}", key, n)))
+            .or_else(|| self.func_params.get(&format!("{}${}", key, args.len())));
+        let Some(defs) = defs else {
+            let mut out = Vec::new();
+            for a in args {
+                out.push(self.lower_expr(a)?);
+            }
+            for (_, a) in named_args {
+                out.push(self.lower_expr(a)?);
+            }
+            return Ok(out);
+        };
+        // w138c：期望类型取**特化后**的签名（func_params 可能仍是模板形参，
+        // 含未代入的 TypeParam）。无标注 λ / 嵌套实参依赖它确定 String 等具体
+        // 类型，取模板类型会把 λ 降成 Int64 形参 → call_indirect 类型失配。
+        let sig_params: Vec<crate::ast::Type> = self
+            .type_ctx
+            .functions
+            .get(key)
+            .or_else(|| self.type_ctx.functions.get(&format!("{}${}", key, n)))
+            .or_else(|| self.type_ctx.functions.get(&format!("{}${}", key, args.len())))
+            .map(|s| s.params.clone())
+            .unwrap_or_default();
+        let mut out: Vec<CHIRExpr> = Vec::new();
+        let mut pi = 0usize;
+        for (idx, p) in defs.iter().enumerate() {
+            let pty = sig_params.get(idx).cloned().unwrap_or_else(|| p.ty.clone());
+            let mut ac = if let Some((_, e)) = named_args.iter().find(|(n, _)| n == &p.name) {
+                self.lower_expr_expected(e, Some(&pty))?
+            } else if !p.is_named && pi < args.len() {
+                let ac = self.lower_expr_expected(&args[pi], Some(&pty))?;
+                pi += 1;
+                ac
+            } else if let Some(def_expr) = &p.default {
+                self.lower_default_param_expr(def_expr, defs, &mut out, None)?
+            } else {
+                let wt = pty.to_wasm();
+                let sub_ty = match wt {
+                    ValType::I64 => crate::ast::Type::Int64,
+                    ValType::F32 => crate::ast::Type::Float32,
+                    ValType::F64 => crate::ast::Type::Float64,
+                    _ => crate::ast::Type::Int32,
+                };
+                CHIRExpr::new(CHIRExprKind::Nop, sub_ty, wt)
+            };
+            let target_wasm = match pty {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                ref t => t.to_wasm(),
+            };
+            ac = self.insert_cast_if_needed(ac, target_wasm);
+            out.push(ac);
+        }
+        Ok(out)
     }
 
     /// w85b（D8）：隐式 this 调用「方法级泛型默认方法」的解析。

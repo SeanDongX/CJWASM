@@ -6395,57 +6395,143 @@ fn collect_iterable_elem(
     HashMap<String, Ty>,
     HashMap<String, (Vec<String>, Type)>,
 ) {
-    let mut map: HashMap<String, Ty> = HashMap::new();
-    let mut generic: HashMap<String, (Vec<String>, Type)> = HashMap::new();
-    let mut add = |owner: &str,
-                   sup: &str,
-                   args: &[Type],
-                   tps: &[String],
-                   map: &mut HashMap<String, Ty>,
-                   generic: &mut HashMap<String, (Vec<String>, Type)>| {
-        if sup != "Iterator" && sup != "Iterable" {
-            return;
-        }
-        let Some(arg) = args.first() else { return };
-        // 泛型形参实参（`Iterable<T>`）：登记模板，待 for-in 使用点代入。
-        if type_contains_param(arg, tps) {
-            generic
-                .entry(owner.to_string())
-                .or_insert_with(|| (tps.to_vec(), arg.clone()));
-            return;
-        }
-        let t = ty_of(arg);
-        if !matches!(t, Ty::Unknown) {
-            map.entry(owner.to_string()).or_insert(t);
-        }
+    // w138a：沿**类继承链与接口继承链**传递解析 Iterator/Iterable 元素类型。
+    // 此前只看直接父类型：`class B <: Iterator<Int64>; class C <: B` 的 C 无法
+    // 确定元素类型，for-in 循环变量退化为用户类型（运算误拒）且 lowering 把对象
+    // 当数组迭代（读类型 id 作长度 → 垃圾输出）。此处把继承关系建成带泛型实参的
+    // 有向图，从每个类型出发递归解析：父类型实参按父类型形参代换后继续上溯，
+    // 命中 `Iterator<T>`/`Iterable<T>` 即得元素类型（泛型形参保留为模板）。
+    let mut tps_of: HashMap<String, Vec<String>> = HashMap::new();
+    let mut edges: HashMap<String, Vec<(String, Vec<Type>)>> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut push_node = |name: &str,
+                         tps: &[String],
+                         es: Vec<(String, Vec<Type>)>,
+                         tps_of: &mut HashMap<String, Vec<String>>,
+                         edges: &mut HashMap<String, Vec<(String, Vec<Type>)>>,
+                         order: &mut Vec<String>| {
+        tps_of.insert(name.to_string(), tps.to_vec());
+        edges.insert(name.to_string(), es);
+        order.push(name.to_string());
     };
     for c in &program.classes {
-        for (sup, args) in &c.supertype_args {
-            add(&c.name, sup, args, &c.type_params, &mut map, &mut generic);
-        }
+        push_node(
+            &c.name,
+            &c.type_params,
+            c.supertype_args.clone(),
+            &mut tps_of,
+            &mut edges,
+            &mut order,
+        );
     }
-    for s in &program.structs {
-        for con in &s.constraints {
-            if con.param != s.name {
+    for it in &program.interfaces {
+        let mut es: Vec<(String, Vec<Type>)> = Vec::new();
+        for (i, p) in it.parents.iter().enumerate() {
+            let args = match it.parent_types.get(i) {
+                Some(Type::Struct(_, a)) => a.clone(),
+                _ => vec![],
+            };
+            es.push((p.clone(), args));
+        }
+        push_node(
+            &it.name,
+            &it.type_params,
+            es,
+            &mut tps_of,
+            &mut edges,
+            &mut order,
+        );
+    }
+    for (name, tps, cons) in program
+        .structs
+        .iter()
+        .map(|s| (&s.name, &s.type_params, &s.constraints))
+        .chain(
+            program
+                .enums
+                .iter()
+                .map(|e| (&e.name, &e.type_params, &e.constraints)),
+        )
+    {
+        let mut es: Vec<(String, Vec<Type>)> = Vec::new();
+        for con in cons {
+            if &con.param != name {
                 continue;
             }
             for (i, b) in con.bounds.iter().enumerate() {
                 if let Some(args) = con.bound_args.get(i) {
-                    add(&s.name, b, args, &s.type_params, &mut map, &mut generic);
+                    es.push((b.clone(), args.clone()));
                 }
             }
         }
+        push_node(name, tps, es, &mut tps_of, &mut edges, &mut order);
     }
-    for e in &program.enums {
-        for con in &e.constraints {
-            if con.param != e.name {
-                continue;
-            }
-            for (i, b) in con.bounds.iter().enumerate() {
-                if let Some(args) = con.bound_args.get(i) {
-                    add(&e.name, b, args, &e.type_params, &mut map, &mut generic);
+
+    /// 解析 `name`（含其自身泛型形参）的迭代元素类型模板与是否 Iterable。
+    /// 返回的类型仍以 `name` 的类型形参表达，供调用点按使用处实参代换。
+    fn resolve_node(
+        name: &str,
+        edges: &HashMap<String, Vec<(String, Vec<Type>)>>,
+        tps_of: &HashMap<String, Vec<String>>,
+        stack: &mut Vec<String>,
+    ) -> Option<(Type, bool)> {
+        if name == "Iterator" || name == "Iterable" {
+            return None;
+        }
+        if stack.iter().any(|n| n == name) {
+            return None;
+        }
+        let es = edges.get(name)?;
+        stack.push(name.to_string());
+        let mut iterable_hit: Option<(Type, bool)> = None;
+        let mut result: Option<(Type, bool)> = None;
+        for (sup, args) in es {
+            let found = if sup == "Iterator" || sup == "Iterable" {
+                args.first().cloned().map(|t| (t, sup == "Iterable"))
+            } else {
+                resolve_node(sup, edges, tps_of, stack).and_then(|(elem, is_iter)| {
+                    let ptps = tps_of.get(sup)?;
+                    // 父类型实参数目与形参不符（如未写实参的泛型父接口）时
+                    // 无法代换，保守视为不可解析。
+                    if ptps.len() != args.len() {
+                        return None;
+                    }
+                    let subst: HashMap<String, Type> =
+                        ptps.iter().cloned().zip(args.iter().cloned()).collect();
+                    Some((crate::monomorph::substitute_type(&elem, &subst), is_iter))
+                })
+            };
+            if let Some((elem, is_iter)) = found {
+                if !is_iter {
+                    result = Some((elem, false));
+                    break;
+                }
+                if iterable_hit.is_none() {
+                    iterable_hit = Some((elem, true));
                 }
             }
+        }
+        stack.pop();
+        result.or(iterable_hit)
+    }
+
+    let mut map: HashMap<String, Ty> = HashMap::new();
+    let mut generic: HashMap<String, (Vec<String>, Type)> = HashMap::new();
+    for name in order {
+        let tps = tps_of.get(&name).cloned().unwrap_or_default();
+        let Some((elem, _is_iter)) = resolve_node(&name, &edges, &tps_of, &mut Vec::new())
+        else {
+            continue;
+        };
+        // 泛型形参实参（`Iterable<T>`）或继承链上引入的形参：登记模板，
+        // 待 for-in 使用点按单态实参代入。
+        if type_contains_param(&elem, &tps) {
+            generic.entry(name).or_insert((tps, elem));
+            continue;
+        }
+        let t = ty_of(&elem);
+        if !matches!(t, Ty::Unknown) {
+            map.entry(name).or_insert(t);
         }
     }
     (map, generic)

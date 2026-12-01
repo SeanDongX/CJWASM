@@ -3658,8 +3658,8 @@ impl<'a> LoweringContext<'a> {
     ) -> Option<(crate::ast::Type, bool)> {
         use crate::ast::Type as T;
         // 用户类构造/表达式静态类型直指用户类。
-        if let Some(T::Struct(rn, _)) = self.expr_static_ast_ty(value) {
-            if let Some(r) = self.user_iter_elem_of_class(&rn, &[]) {
+        if let Some(T::Struct(rn, rargs)) = self.expr_static_ast_ty(value) {
+            if let Some(r) = self.user_iter_elem_of_class(&rn, &rargs) {
                 return Some(r);
             }
         }
@@ -3689,72 +3689,107 @@ impl<'a> LoweringContext<'a> {
         None
     }
 
-    /// w137b：泛型迭代器类型名 `n` 的父类型实参按显式单态实参 `args` 代入。
-    /// 非泛型/实参个数不符时原样返回（既有行为不变）。
-    fn subst_iter_elem(
-        &self,
-        n: &str,
-        ty: &crate::ast::Type,
-        args: &[crate::ast::Type],
-    ) -> crate::ast::Type {
-        let Some(tps) = self.class_dispatch.class_type_params.get(n) else {
-            return ty.clone();
-        };
-        if tps.is_empty() || tps.len() != args.len() {
-            return ty.clone();
-        }
-        let subst: std::collections::HashMap<String, crate::ast::Type> =
-            tps.iter().cloned().zip(args.iter().cloned()).collect();
-        crate::monomorph::substitute_type(ty, &subst)
-    }
-
-    /// w136b：判断用户类/接口 `n` 是否实现 `Iterator<T>`/`Iterable<T>`，
-    /// 返回 `(元素类型 T, 是否为 Iterable)`。`Iterable` 情形 for-in 需先调用
-    /// `iterator()`；直接实现 `Iterator` 情形对象自身即迭代器。
+    /// w136b：判断用户类/接口 `n` 是否（直接或沿继承链传递地）实现
+    /// `Iterator<T>`/`Iterable<T>`，返回 `(元素类型 T, 是否为 Iterable)`。
+    /// `Iterable` 情形 for-in 需先调用 `iterator()`；直接实现 `Iterator`
+    /// 情形对象自身即迭代器。
+    ///
+    /// w138a：沿类继承链与接口继承链递归上溯，父类型实参按父类型形参代换
+    /// （`class B<T> <: A<T>; class C <: B<Int64>` → Int64）。此前只看直接
+    /// 父类型实参，非泛型父子链（`class B <: A; A <: Iterator<Int64>`）解析
+    /// 失败，for-in 退化为「把对象当数组」迭代（读首字 type-id 当长度 → 垃圾）。
     fn user_iter_elem_of_class(
         &self,
         n: &str,
         args: &[crate::ast::Type],
     ) -> Option<(crate::ast::Type, bool)> {
-        use crate::ast::Type as T;
         if n == "Iterator" {
             return args.first().cloned().map(|t| (t, false));
         }
         if n == "Iterable" {
             return args.first().cloned().map(|t| (t, true));
         }
-        let supers = self.class_dispatch.supertype_args.get(n)?;
-        for (iface, iargs) in supers {
-            if iface == "Iterator" || self.class_dispatch.is_subtype(iface, "Iterator") {
-                if let Some(t) = iargs.first() {
-                    return Some((self.subst_iter_elem(n, t, args), false));
-                }
+        // 使用点显式实参 → 起点类型形参代换（单态实例名无模板表时退回基模板）。
+        let tps = self
+            .class_dispatch
+            .class_type_params
+            .get(n)
+            .or_else(|| {
+                n.split('$')
+                    .next()
+                    .and_then(|base| self.class_dispatch.class_type_params.get(base))
+            });
+        let subst: std::collections::HashMap<String, crate::ast::Type> = match tps {
+            Some(tps) if !tps.is_empty() && tps.len() == args.len() => {
+                tps.iter().cloned().zip(args.iter().cloned()).collect()
             }
+            _ => std::collections::HashMap::new(),
+        };
+        let mut stack: Vec<String> = Vec::new();
+        self.walk_iter_chain(n, &subst, &mut stack, 0)
+    }
+
+    /// w138a：`user_iter_elem_of_class` 的递归体。沿 `supertype_args` 上溯，
+    /// 每跳按目标类型形参代换实参；命中 `Iterator`/`Iterable` 终止。
+    /// 优先 Iterator（同既有判定顺序），否则取首个 Iterable。
+    fn walk_iter_chain(
+        &self,
+        n: &str,
+        subst: &std::collections::HashMap<String, crate::ast::Type>,
+        stack: &mut Vec<String>,
+        depth: usize,
+    ) -> Option<(crate::ast::Type, bool)> {
+        if depth > 32 || stack.iter().any(|x| x == n) {
+            return None;
         }
-        for (iface, iargs) in supers {
-            if iface == "Iterable" || self.class_dispatch.is_subtype(iface, "Iterable") {
-                if let Some(t) = iargs.first() {
-                    return Some((self.subst_iter_elem(n, t, args), true));
-                }
-            }
+        // 类走 supertype_args，接口走 iface_parent_args（接口继承关系不在前者）。
+        let mut edges: Vec<&(String, Vec<crate::ast::Type>)> = Vec::new();
+        if let Some(v) = self.class_dispatch.supertype_args.get(n) {
+            edges.extend(v.iter());
         }
-        // 泛型单态名（`GI$Int64`）：无实例级 supertype_args 时回退基模板。
-        if let Some(base) = n.split('$').next() {
-            if base != n {
-                if let Some(base_supers) = self.class_dispatch.supertype_args.get(base) {
-                    for (iface, iargs) in base_supers {
-                        if iface == "Iterator" && !iargs.is_empty() {
-                            return Some((iargs[0].clone(), false));
-                        }
-                        if iface == "Iterable" && !iargs.is_empty() {
-                            return Some((iargs[0].clone(), true));
-                        }
+        if let Some(v) = self.class_dispatch.iface_parent_args.get(n) {
+            edges.extend(v.iter());
+        }
+        if edges.is_empty() {
+            return None;
+        }
+        stack.push(n.to_string());
+        let mut iterable_hit: Option<(crate::ast::Type, bool)> = None;
+        let mut result: Option<(crate::ast::Type, bool)> = None;
+        for (sup, sargs) in edges {
+            let sargs: Vec<crate::ast::Type> = sargs
+                .iter()
+                .map(|t| crate::monomorph::substitute_type(t, subst))
+                .collect();
+            let found = if sup == "Iterator" || sup == "Iterable" {
+                sargs.first().cloned().map(|t| (t, sup == "Iterable"))
+            } else {
+                let ptps = self.class_dispatch.class_type_params.get(sup.as_str());
+                let sub2: std::collections::HashMap<String, crate::ast::Type> = match ptps {
+                    Some(tps) if !tps.is_empty() && tps.len() == sargs.len() => {
+                        tps.iter().cloned().zip(sargs.iter().cloned()).collect()
                     }
+                    _ => std::collections::HashMap::new(),
+                };
+                // 无类型形参的父类型：实参应为空（或已是具体类型）。
+                if ptps.map_or(false, |tps| !tps.is_empty() && tps.len() != sargs.len()) {
+                    None
+                } else {
+                    self.walk_iter_chain(sup, &sub2, stack, depth + 1)
                 }
-                let _ = T::Int64;
+            };
+            if let Some((elem, is_iter)) = found {
+                if !is_iter {
+                    result = Some((elem, false));
+                    break;
+                }
+                if iterable_hit.is_none() {
+                    iterable_hit = Some((elem, true));
+                }
             }
         }
-        None
+        stack.pop();
+        result.or(iterable_hit)
     }
 
     /// w136b：for-in 对象若为用户自定义迭代器/可迭代对象，返回
