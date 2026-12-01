@@ -378,7 +378,7 @@ pub(crate) fn resolve_expr_type(
             "Float64" => ValType::F64,
             _ => ValType::I32, // 用户定义的类/结构体
         },
-        Expr::Some(_) | Expr::None => ValType::I32,
+        Expr::Some(_) | Expr::None { .. } => ValType::I32,
         Expr::Ok(_) | Expr::Err(_) => ValType::I32,
         Expr::VariantConst { .. } => ValType::I32,
         // 变量：优先查已解析的 local_types，再查全局变量

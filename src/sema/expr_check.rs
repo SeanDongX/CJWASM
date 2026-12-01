@@ -956,7 +956,7 @@ fn expr_is_option_like(e: &Expr) -> bool {
 fn option_syntactic_ty(e: &Expr, type_names: &HashSet<String>) -> Option<Ty> {
     match e {
         Expr::Some(inner) => Some(Ty::Option(Box::new(infer_default_ty(inner, type_names)))),
-        Expr::None => Some(Ty::Option(Box::new(Ty::Unknown))),
+        Expr::None { .. } => Some(Ty::Option(Box::new(Ty::Unknown))),
         _ => None,
     }
 }
@@ -1380,7 +1380,7 @@ fn definite_operand(e: &Expr) -> bool {
         // w113a（n04/n05）：`Some(1) + 1`（Option 值算术）与 `E.A + E.B`（枚举
         // 变体构造算术）的操作数类型恒可静态确定（Option/Result/枚举，均非数值），
         // 可安全纳入算术/关系运算门槛判定。
-        Expr::Some(_) | Expr::None | Expr::Ok(_) | Expr::Err(_) => true,
+        Expr::Some(_) | Expr::None { .. } | Expr::Ok(_) | Expr::Err(_) => true,
         Expr::VariantConst { .. } => true,
         _ => simple_operand(e),
     }
@@ -4905,7 +4905,7 @@ fn resolve_ann_ty(ty: &Type, type_names: &HashSet<String>) -> Ty {
 fn infer_default_ty(e: &Expr, type_names: &HashSet<String>) -> Ty {
     match e {
         // `None` / `None<T>`：类型为 Option<...>（类型实参在解析期丢失，内层未知）。
-        Expr::None => Ty::Option(Box::new(Ty::Unknown)),
+        Expr::None { .. } => Ty::Option(Box::new(Ty::Unknown)),
         // `None<T>`（构造名 + 类型实参、无调用括号，如 `None<Bool>`）。
         Expr::Call {
             name,
@@ -8608,6 +8608,36 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        // w132c：尾表达式元组返回值的维度/元素类型核对。显式 `return` 已由
+        // check_return 覆盖；cjc 1.0.5 对 `func f(): (Int64, Int64) { (1, 2, 3) }`
+        // 报 mismatched types，此前尾表达式只做字面量类别检查，元组形态漏检。
+        if let Some(rt) = self.ret_ty.clone() {
+            if let Ty::Tuple(ts) = &rt {
+                if let Some(Stmt::Expr(e)) = body.last() {
+                    let tail = match e {
+                        Expr::Tuple(es) => Ty::Tuple(
+                            es.iter().map(|x| self.check_expr_ty_peek(x)).collect(),
+                        ),
+                        other => self.check_expr_ty_peek(other),
+                    };
+                    if let Ty::Tuple(vs) = &tail {
+                        if vs.len() != ts.len() {
+                            self.err(format!(
+                                "返回类型不匹配: 函数声明返回 {}-元组，尾表达式为 {}-元组",
+                                ts.len(),
+                                vs.len()
+                            ));
+                        } else if !compatible(&rt, &tail) {
+                            self.err(format!(
+                                "返回类型不匹配: 函数声明返回 {}，尾表达式为 {}",
+                                rt.name(),
+                                tail.name()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         self.defer_fn_depth -= 1;
         self.scopes.pop();
         self.ret_ty = saved_ret;
@@ -8680,7 +8710,12 @@ impl<'a> Checker<'a> {
                 // `let x: T` 无初始化式时解析器会合成类型默认值，此时属于
                 // “延迟赋值”声明，允许之后的第一次赋值。
                 let deferred = ty.as_ref().map_or(false, |t| is_default_value(t, value));
+                // w132c：元组解构声明核对元素个数与“右值是否为元组”。
+                if !deferred {
+                    self.check_tuple_pattern_init(pattern, &value_ty);
+                }
                 if ann_ty.is_none() && !deferred {
+                    self.check_bare_none_without_context(value);
                     self.check_if_supertype_in_value(value);
                     self.check_match_supertype_in_value(value);
                 }
@@ -8801,7 +8836,12 @@ impl<'a> Checker<'a> {
                 }
                 // `var x: T` 无初始化式时解析器同样合成类型默认值，需跳过可赋值性检查。
                 let deferred = ty.as_ref().map_or(false, |t| is_default_value(t, value));
+                // w132c：元组解构声明核对元素个数与“右值是否为元组”。
+                if !deferred {
+                    self.check_tuple_pattern_init(pattern, &value_ty);
+                }
                 if ann_ty.is_none() && !deferred {
+                    self.check_bare_none_without_context(value);
                     self.check_if_supertype_in_value(value);
                     self.check_match_supertype_in_value(value);
                 }
@@ -9696,7 +9736,7 @@ impl<'a> Checker<'a> {
             | Expr::Bool(_)
             | Expr::Rune(_)
             | Expr::String(_)
-            | Expr::None => true,
+            | Expr::None { .. } => true,
             // 16.2(3)：插值字符串不是常量表达式。
             Expr::Interpolate(_) => false,
             // quote 表达式涉及宏/编译期模板，保守视为非常量。
@@ -9978,12 +10018,71 @@ impl<'a> Checker<'a> {
         } else {
             let mut tmp = HashMap::new();
             // 3.3.1(11)：`let` 解构/枚举模式的绑定变量同样不可变。
-            bind_pattern_unknown_mut(pattern, &mut tmp, mutable);
+            // w132c：元组解构按右值元组元素类型登记绑定（此前一律 Unknown，
+            // 导致 `var (a,b) = (1,2); (a,b) = ("x",2)` 漏检元素类型不符）。
+            // 仅 Binding / 嵌套 Tuple 精确登记，其余子模式维持 Unknown 保守放行。
+            if let Pattern::Tuple(ps) = pattern {
+                if let Ty::Tuple(elems) = &ty {
+                    if elems.len() == ps.len() {
+                        for (p, e) in ps.iter().zip(elems.iter()) {
+                            self.bind_tuple_elem_typed(p, e, &mut tmp, mutable);
+                        }
+                    } else {
+                        bind_pattern_unknown_mut(pattern, &mut tmp, mutable);
+                    }
+                } else {
+                    bind_pattern_unknown_mut(pattern, &mut tmp, mutable);
+                }
+            } else {
+                bind_pattern_unknown_mut(pattern, &mut tmp, mutable);
+            }
             if let Some(scope) = self.scopes.last_mut() {
                 scope.extend(tmp);
             } else {
                 self.globals.extend(tmp);
             }
+        }
+    }
+
+    /// w132c：元组解构元素按静态类型登记（Binding / 嵌套 Tuple 精确，
+    /// 其余子模式保守置 Unknown）。
+    fn bind_tuple_elem_typed(
+        &self,
+        pattern: &Pattern,
+        ty: &Ty,
+        scope: &mut HashMap<String, VarInfo>,
+        mutable: bool,
+    ) {
+        match pattern {
+            Pattern::Binding(name) => {
+                // 字面量元素落地到默认类型（Int64/Float64），与 cjc 的元组解构
+                // 推断一致；否则 IntLit 非 concrete，赋值元素类型核对会被跳过。
+                let elem_ty = default_literal(ty);
+                scope.insert(
+                    name.clone(),
+                    VarInfo {
+                        is_const: false,
+                        ty: elem_ty,
+                        mutable,
+                        const_int: None,
+                        explicit_bool: false,
+                        uninit_let: false,
+                        const_decl: false,
+                    },
+                );
+            }
+            Pattern::Tuple(ps) => {
+                if let Ty::Tuple(elems) = ty {
+                    if elems.len() == ps.len() {
+                        for (p, e) in ps.iter().zip(elems.iter()) {
+                            self.bind_tuple_elem_typed(p, e, scope, mutable);
+                        }
+                        return;
+                    }
+                }
+                bind_pattern_unknown_mut(pattern, scope, mutable);
+            }
+            _ => bind_pattern_unknown_mut(pattern, scope, mutable),
         }
     }
 
@@ -10209,6 +10308,85 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w132c：元组解构声明（`let/var (a, b) = e`）的模式-初始化值一致性。
+    ///
+    /// 解析器把元组解构保留为 `Pattern::Tuple`。此前既不核对元素个数，也不核对
+    /// 右值是否为元组（cjc 1.0.5：`var (a, b) = (1, 2, 3)` 报
+    /// `tuple pattern with correct size expected`；`var (a, b) = 5` 报
+    /// `initializer isn't a tuple to match tuple pattern`）。
+    fn check_tuple_pattern_init(&mut self, pattern: &Pattern, ty: &Ty) {
+        let Pattern::Tuple(ps) = pattern else { return };
+        match ty {
+            // 空元组模式 `let () = ()` 对应 Unit 值。
+            Ty::Unit if ps.is_empty() => {}
+            Ty::Tuple(elems) => {
+                if elems.len() != ps.len() {
+                    self.err(format!(
+                        "元组模式元素个数（{}）与初始化值元组维度（{}）不一致（4.4.1.4(4)）",
+                        ps.len(),
+                        elems.len()
+                    ));
+                } else {
+                    for (p, e) in ps.iter().zip(elems.iter()) {
+                        self.check_tuple_pattern_init(p, e);
+                    }
+                }
+            }
+            // 维度无法静态确定的聚合元组（泛型等）保守放行。
+            Ty::Agg("tuple") => {}
+            t if t.is_definite() => {
+                self.err(
+                    "初始化值不是元组，无法匹配元组模式（4.4.1.4(2)）".to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// w132c：无类型标注初始化式中“裸 None 缺少期望类型”拒收。
+    ///
+    /// cjc 1.0.5 对 `let n = None` / `let t = (None, None)` /
+    /// `let x = if (c) { None } else { Some(1) }` 均报
+    /// `generic type should be used with type argument`（None 的 Option 类型实参
+    /// 无法推断）。仅在初始化式没有声明类型时检查，并沿不提供期望类型的位置
+    /// （元组/数组元素、if 分支、match 分支体、块尾）递归；调用实参等由签名
+    /// 提供期望类型的位置保守放行（见 batch-132 残余）。
+    fn check_bare_none_without_context(&mut self, value: &Expr) {
+        match value {
+            Expr::None { typed } => {
+                if !*typed {
+                    self.err(
+                        "generic type should be used with type argument".to_string(),
+                    );
+                }
+            }
+            Expr::Tuple(es) | Expr::Array(es) => {
+                for e in es {
+                    self.check_bare_none_without_context(e);
+                }
+            }
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_bare_none_without_context(then_branch);
+                if let Some(e) = else_branch {
+                    self.check_bare_none_without_context(e);
+                }
+            }
+            Expr::Match { arms, .. } => {
+                for a in arms {
+                    self.check_bare_none_without_context(&a.body);
+                }
+            }
+            Expr::Block(_, Some(tail)) => {
+                self.check_bare_none_without_context(tail);
+            }
+            _ => {}
+        }
+    }
+
     fn check_assign_target(&mut self, target: &crate::ast::AssignTarget, value_ty: &Ty) {
         use crate::ast::AssignTarget;
         match target {
@@ -10391,6 +10569,22 @@ impl<'a> Checker<'a> {
                     Ty::Tuple(ts) => Some(ts.clone()),
                     _ => None,
                 };
+                // w132c：多元赋值核对元素个数与右值元组性（cjc 1.0.5：
+                // `(a, b) = (1, 2, 3)` 报 mismatched types）。
+                if let Some(ts) = rhs_elems.as_ref() {
+                    if ts.len() != targets.len() {
+                        self.err(format!(
+                            "多元赋值元素个数（{}）与右值元组维度（{}）不一致（4.23(30)）",
+                            targets.len(),
+                            ts.len()
+                        ));
+                    }
+                } else if value_ty.is_definite() && !matches!(value_ty, Ty::Agg("tuple")) {
+                    self.err(format!(
+                        "多元赋值右值须为元组，实际为 {}（4.23(30)）",
+                        value_ty.name()
+                    ));
+                }
                 for (i, t) in targets.iter().enumerate() {
                     let elem_ty = rhs_elems
                         .as_ref()
@@ -16636,7 +16830,7 @@ impl<'a> Checker<'a> {
             }
 
             // `None` / `None<T>`：类型为 Option<...>（内层类型实参在解析期丢失）。
-            Expr::None => Ty::Option(Box::new(Ty::Unknown)),
+            Expr::None { .. } => Ty::Option(Box::new(Ty::Unknown)),
 
             Expr::NullCoalesce { option, default } => {
                 let ot = self.check_expr(option);
@@ -17691,7 +17885,7 @@ impl<'a> Checker<'a> {
         // `generic type should be used with type argument`（实测 `None == o`、
         // `None == None`、`None == 3` 均拒；右操作数位置的 `None` 可由接收者
         // 补全，合法）。`Some(..)` 左操作数可推断，不受影响。
-        if matches!(left, Expr::None) {
+        if matches!(left, Expr::None { .. }) {
             self.err("generic type should be used with type argument".to_string());
             return;
         }
@@ -22220,6 +22414,89 @@ mod tests {
         assert_ok(
             "main() {\n var v1 = (1, 2)\n match (v1) { case (a, b) => true case _ => false }\n return\n}",
         );
+    }
+
+    // ─── w132c：元组解构/赋值类型一致性 + 裸 None 期望类型 ─────────────────
+
+    #[test]
+    fn test_w132c_tuple_pattern_arity_and_non_tuple_init() {
+        // 4.4.1.4(4)：解构声明元素个数须与右值元组维度一致。
+        assert_err(
+            "main() {\n var (a, b) = (1, 2, 3)\n return\n}",
+            "元组模式元素个数",
+        );
+        assert_err(
+            "func pair(): (Int64, Int64) { (7, 8) }\nmain() {\n var (a, b, c) = pair()\n return\n}",
+            "元组模式元素个数",
+        );
+        // 4.4.1.4(2)：右值须为元组。
+        assert_err("main() {\n var (a, b) = 5\n return\n}", "不是元组");
+        // 嵌套元组按内层维度逐级核对。
+        assert_err(
+            "main() {\n var (a, (b, c)) = (1, (2, 3, 4))\n return\n}",
+            "元组模式元素个数",
+        );
+        // 正例：维度一致（含嵌套/通配符）。
+        assert_ok(
+            "main() {\n var (a, b) = (1, 2)\n var ((c, d), e) = ((3, 4), 5)\n let (_, f) = (6, 7)\n return\n}",
+        );
+    }
+
+    #[test]
+    fn test_w132c_tuple_assign_arity_and_elem_type() {
+        // 4.23(30)：多元赋值元素个数须与右值元组维度一致。
+        assert_err(
+            "main() {\n var a = 1\n var b = 2\n (a, b) = (1, 2, 3)\n return\n}",
+            "多元赋值元素个数",
+        );
+        // 元素类型须可赋给左值对应位置。
+        assert_err(
+            "main() {\n var (a, b) = (1, 2)\n (a, b) = (\"x\", 2)\n return\n}",
+            "多元赋值类型不匹配",
+        );
+        // 正例：同型交换与整体赋值。
+        assert_ok(
+            "main() {\n var (a, b) = (1, 2)\n (a, b) = (b, a)\n (a, b) = (3, 4)\n return\n}",
+        );
+    }
+
+    #[test]
+    fn test_w132c_tail_tuple_return_mismatch() {
+        // 尾表达式元组维度/元素类型须与声明返回类型一致。
+        assert_err(
+            "func f(): (Int64, Int64) {\n (1, 2, 3)\n}\nmain() {\n return\n}",
+            "返回类型不匹配",
+        );
+        assert_err(
+            "func f(): (Int64, Int64) {\n (1, \"x\")\n}\nmain() {\n return\n}",
+            "返回类型不匹配",
+        );
+        // 显式 return 由既有 check_return 覆盖。
+        assert_err(
+            "func f(): (Int64, Int64) {\n return (1, 2, 3)\n}\nmain() {\n return\n}",
+            "返回类型不匹配",
+        );
+        assert_ok("func f(): (Int64, Int64) {\n (1, 2)\n}\nmain() {\n return\n}");
+    }
+
+    #[test]
+    fn test_w132c_bare_none_requires_expected_type() {
+        // 无标注初始化式中的裸 None 缺少 Option 类型实参（cjc 1.0.5 同拒）。
+        assert_err(
+            "main() {\n let n = None\n return\n}",
+            "generic type should be used with type argument",
+        );
+        assert_err(
+            "main() {\n let t = (None, None)\n return\n}",
+            "generic type should be used with type argument",
+        );
+        assert_err(
+            "main() {\n let a = [None]\n return\n}",
+            "generic type should be used with type argument",
+        );
+        // 提供期望类型的上下文合法。
+        assert_ok("main() {\n let n: Option<Int64> = None\n return\n}");
+        assert_ok("func f(): Option<Int64> { None }\nmain() {\n return\n}");
     }
 
     #[test]

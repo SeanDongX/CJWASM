@@ -264,8 +264,9 @@ pub enum Expr {
     },
     /// Some(value) 表达式
     Some(Box<Expr>),
-    /// None 表达式
-    None,
+    /// None 表达式；`typed` 表示源码显式给出类型实参（`None<T>`），
+    /// 供 sema 区分裸 `None`（无期望类型时拒收，cjc 1.0.5 同拒）。
+    None { typed: bool },
     /// Ok(value) 表达式
     Ok(Box<Expr>),
     /// Err(value) 表达式

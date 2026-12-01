@@ -342,7 +342,7 @@ pub fn infer_expr(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
         Expr::Ok(inner) => infer_expr(inner, known)
             .map(|t| Type::Result(Box::new(t), Box::new(Type::String))),
         Expr::Err(_) => Some(Type::Result(Box::new(Type::Int64), Box::new(Type::String))),
-        Expr::None => None,
+        Expr::None { .. } => None,
 
         // ── 构造函数 / 结构体 ─────────────────────────────────────────────────
         Expr::StructInit { name, type_args, .. } => {
@@ -2047,7 +2047,7 @@ fn scan_mut_capture_expr(
         Expr::Return(Some(x)) => {
             scan_mut_capture_expr(x, fields, locals, in_lambda, false, errors)
         }
-        Expr::Return(None) | Expr::None => {}
+        Expr::Return(None) | Expr::None { .. } => {}
         Expr::Range {
             start, end, step, ..
         } => {
@@ -2121,7 +2121,7 @@ impl ConstDeclCtx {
             | Expr::Bool(_)
             | Expr::Rune(_)
             | Expr::String(_)
-            | Expr::None => true,
+            | Expr::None { .. } => true,
             Expr::Interpolate(_) => false,
             Expr::Var(name) => {
                 if name == "this" || name == "super" {
@@ -10462,7 +10462,7 @@ impl<'a, 'i> InstantiationScan<'a, 'i> {
             | Expr::Var(_)
             | Expr::GenericFunctionRef { .. }
             | Expr::SuperFieldAccess { .. }
-            | Expr::None
+            | Expr::None { .. }
             | Expr::Return(None)
             | Expr::Break
             | Expr::Continue => {}
@@ -25861,7 +25861,7 @@ fn scan_ct_expr(
         | Expr::String(_)
         | Expr::Var(_)
         | Expr::GenericFunctionRef { .. }
-        | Expr::None
+        | Expr::None { .. }
         | Expr::SuperFieldAccess { .. } => {}
     }
 }
@@ -41047,7 +41047,7 @@ mod tests {
     #[test]
     fn test_infer_expr_none() {
         let known = HashMap::new();
-        assert_eq!(infer_expr(&Expr::None, &known), None);
+        assert_eq!(infer_expr(&Expr::None { typed: false }, &known), None);
     }
 
 
@@ -41326,7 +41326,7 @@ mod tests {
     fn test_infer_expr_null_coalesce() {
         let known = HashMap::new();
         let expr = Expr::NullCoalesce {
-            option: Box::new(Expr::None),
+            option: Box::new(Expr::None { typed: false }),
             default: Box::new(Expr::Integer(0)),
         };
         assert_eq!(infer_expr(&expr, &known), Some(Type::Int64));

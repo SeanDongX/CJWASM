@@ -1067,7 +1067,7 @@ impl TypeInferenceContext {
 
             // Option：Some(v) → Option<Tv>；None 无载荷类型信息（Option<Nothing>）
             Expr::Some(inner) => Ok(Type::Option(Box::new(self.infer_expr(inner)?))),
-            Expr::None => Ok(Type::Option(Box::new(Type::Nothing))),
+            Expr::None { .. } => Ok(Type::Option(Box::new(Type::Nothing))),
 
             // w54b: Ordering 变体（Ordering.LT 等）→ Ordering 类型，使插值/toString
             // 走枚举字符串转换；其余枚举保持旧行为（I32 判别值）。
@@ -1086,7 +1086,7 @@ impl TypeInferenceContext {
             }
 
             // 构造函数调用
-            Expr::ConstructorCall { name, type_args, .. } => {
+            Expr::ConstructorCall { name, args, type_args, .. } => {
                 // w67a：导入别名解析回真实类型名（`AL<Int64>()` → ArrayList）。
                 let name = self.canon_name(name).to_string();
                 match name.as_str() {
@@ -1115,6 +1115,21 @@ impl TypeInferenceContext {
                         Ok(Type::Array(Box::new(elem_ty)))
                     }
                     _ => {
+                        // w132b：parser 把首字母大写的 `Name(args)` 记为 ConstructorCall
+                        // （用于类/结构体构造与枚举变体构造）。但 cjc 允许同名顶层函数
+                        // 使用大写首字母；此时调用目标是该函数，结果类型必须取函数
+                        // 返回类型。此前一律回落 Struct(name)（i32 引用），使返回
+                        // Int64 等标量的 `Foo(x)` 被按 i32 存取 → 生成非法 wasm
+                        //（i32.store 收到 i64）。lowering 的 ConstructorCall 分支已按
+                        // func_indices 命中同名函数直接发 Call，这里与其口径对齐。
+                        let mangled = format!("{}${}", name, args.len());
+                        if let Some(sig) = self
+                            .functions
+                            .get(mangled.as_str())
+                            .or_else(|| self.functions.get(name.as_str()))
+                        {
+                            return Ok(sig.return_ty.clone());
+                        }
                         // w88c（D2）：首字母大写的裸枚举变体构造 `B(5)` 被 parser 记为
                         // ConstructorCall；结果类型应为所属枚举（此前 Struct("B")，
                         // 使 `B(5).label()` 的接收者解析不到枚举方法）。
@@ -3146,6 +3161,39 @@ mod tests {
         ctx.struct_fields.insert("Point".into(), HashMap::new());
         let expr = Expr::Call { name: "Point".into(), args: vec![], type_args: None, named_args: vec![] };
         assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Struct("Point".into(), vec![]));
+    }
+
+    /// w132b：大写首字母的顶层函数 `Foo(x)` 被 parser 记为 ConstructorCall；若
+    /// functions 表命中同名函数，结果类型应为函数返回类型而非 Struct("Foo")。
+    #[test]
+    fn test_infer_constructor_call_uppercase_function() {
+        let mut ctx = TypeInferenceContext::new();
+        ctx.functions.insert(
+            "Foo$1".into(),
+            FunctionSignature {
+                name: "Foo".into(),
+                params: vec![Type::Int64],
+                return_ty: Type::Int64,
+            },
+        );
+        let expr = Expr::ConstructorCall {
+            name: "Foo".into(),
+            type_args: None,
+            args: vec![Expr::Integer(1)],
+            named_args: vec![],
+        };
+        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Int64);
+        // 未登记的函数名仍按构造回退（保持既有行为）。
+        let bar = Expr::ConstructorCall {
+            name: "Bar".into(),
+            type_args: None,
+            args: vec![Expr::Integer(1)],
+            named_args: vec![],
+        };
+        assert_eq!(
+            ctx.infer_expr(&bar).unwrap(),
+            Type::Struct("Bar".into(), vec![])
+        );
     }
 
     // ─── 方法调用推断 ───

@@ -5475,7 +5475,7 @@ fn expr_uses_exception(e: &crate::ast::Expr) -> bool {
         | Expr::PrefixDecr(expr) | Expr::Field { object: expr, .. }
         | Expr::TupleIndex { object: expr, .. } | Expr::OptionalChain { object: expr, .. }
         | Expr::VariantConst { arg: Some(expr), .. } => expr_uses_exception(expr),
-        Expr::VariantConst { arg: None, .. } | Expr::None | Expr::Var(_) => false,
+        Expr::VariantConst { arg: None, .. } | Expr::None { .. } | Expr::Var(_) => false,
         Expr::Binary { left, right, .. } => expr_uses_exception(left) || expr_uses_exception(right),
         Expr::MethodCall { object, args, named_args, .. } => {
             expr_uses_exception(object)

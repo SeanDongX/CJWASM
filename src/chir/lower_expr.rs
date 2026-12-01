@@ -2280,8 +2280,8 @@ impl<'a> LoweringContext<'a> {
     /// w91b(NF1)：if 分支尾表达式是否为 `None` 字面量（含 `{ None }` 块尾）。
     fn branch_tail_is_none(&self, e: &Expr) -> bool {
         match e {
-            Expr::Block(_, Some(res)) => matches!(res.as_ref(), Expr::None),
-            Expr::None => true,
+            Expr::Block(_, Some(res)) => matches!(res.as_ref(), Expr::None { .. }),
+            Expr::None { .. } => true,
             _ => false,
         }
     }
@@ -2366,7 +2366,7 @@ impl<'a> LoweringContext<'a> {
         // w91b(NF1)：`let x: ?(A) -> R = None` —— 期望类型为 Option<函数类型> 时
         // None 采用可空指针表示（0），而非装箱 [tag=0]（其非空指针使 x.isSome()
         // 误判 Some，且 x?() 会把 tag 当表槽调用）。
-        if let (Expr::None, Some(exp)) = (expr, expected) {
+        if let (Expr::None { .. }, Some(exp)) = (expr, expected) {
             // w99a：糖形态 Type::Option(Function) 与显式注解 Struct("Option",[Function])
             // 都按可空闭包指针处理（None = 0）。
             if let Some(fn_ty) = Self::option_function_inner(exp) {
@@ -10015,7 +10015,7 @@ impl<'a> LoweringContext<'a> {
             }
 
             // Option::None → alloc [tag=0]
-            Expr::None => {
+            Expr::None { .. } => {
                 return Ok(self.lower_option_none(crate::ast::Type::Nothing));
             }
 
@@ -23546,10 +23546,22 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
+    /// w132a：`?.size` 白名单的集合类名（cjc 1.0.5 实测均接受）。
+    fn is_optional_size_collection(name: &str) -> bool {
+        matches!(
+            name,
+            "ArrayList" | "ArrayStack" | "LinkedList" | "HashMap" | "HashSet"
+        )
+    }
+
     /// w131a：可选链内建成员字段读 `recv?.size`（recv: Option<String> /
     /// Option<Array<T>>）。装箱 `[tag@0][payload@4]`：Some → 解包 payload 交给既有
     /// Field lowering 计算 `.size/.length` 再包成 `Some(R)`；None → `None`（cjc 实测
     /// None.size → None，不抛异常）。仅接管内建容器成员，其余形态返回 None 回退。
+    ///
+    /// w132a：白名单扩至集合类（ArrayList/ArrayStack/LinkedList/HashMap/HashSet），
+    /// cjc 1.0.5 实测 `Some(c)?.size → Some(n)`、`None?.size → None`（HashMap 同为
+    /// 条目数；`.length`/`.capacity` 等其它成员不接管，`.length` 被 cjc 拒收）。
     fn lower_optional_builtin_field(
         &mut self,
         object: &Expr,
@@ -23560,6 +23572,10 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::String => field == "size",
             // cjc 1.0.5：Array 只有 `.size`（`.length` 被拒收），故此处只接管 size。
             crate::ast::Type::Array(_) => field == "size",
+            // 集合类载荷同为 4 字节对象指针；`.size` 由既有 Field lowering 计算。
+            crate::ast::Type::Struct(name, _) => {
+                field == "size" && Self::is_optional_size_collection(name)
+            }
             _ => false,
         };
         if !supported {
@@ -33843,5 +33859,25 @@ mod tests {
             ValType::I64,
             "Int64 载荷解箱须按 8 字节（I64）读取"
         );
+    }
+
+    #[test]
+    fn test_w132a_optional_size_collection_whitelist() {
+        // w132a：`recv?.size` 白名单集合类（cjc 1.0.5 实测 Some → Some(n)、None → None）。
+        for name in ["ArrayList", "ArrayStack", "LinkedList", "HashMap", "HashSet"] {
+            assert!(
+                LoweringContext::is_optional_size_collection(name),
+                "{} 应在 ?.size 白名单内",
+                name
+            );
+        }
+        // 其余类型不接管（String/Array 走独立分支；TreeMap/TreeSet 等未实测）。
+        for name in ["String", "Array", "TreeMap", "TreeSet", "ArrayDeque", "Foo"] {
+            assert!(
+                !LoweringContext::is_optional_size_collection(name),
+                "{} 不应在 ?.size 白名单内",
+                name
+            );
+        }
     }
 }

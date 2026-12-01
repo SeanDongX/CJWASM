@@ -1997,12 +1997,16 @@ impl Parser {
                 Ok(Expr::Some(Box::new(value)))
             }
             Some(Token::None) => {
-                // 支持 None<T> 泛型语法
+                // 支持 None<T> 泛型语法。w132c：显式类型实参需保留——此前丢弃后
+                // 无法区分 `let n = None`（无期望类型，cjc 拒收）与 `var n = None<C>`
+                // （合法）。在 Expr::None 上记录 typed 标记（不改运行期形态）。
+                let mut typed = false;
                 if self.check(&Token::Lt) {
-                    let _type_args = self.parse_opt_type_args()?;
-                    // None<T> 仍然解析为 Expr::None，类型参数在类型检查时使用
+                    if let Some(tas) = self.parse_opt_type_args()? {
+                        typed = !tas.is_empty();
+                    }
                 }
-                Ok(Expr::None)
+                Ok(Expr::None { typed })
             }
             Some(Token::Ok) => {
                 // w85a(D13)：支持 Ok<T>(value) 显式类型实参（与 Some<T> 一致，

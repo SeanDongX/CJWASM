@@ -557,7 +557,7 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             expr: Box::new(substitute_expr(*expr, subst, rewrites)),
             target_ty: substitute_type(&target_ty, subst),
         },
-        Expr::None => Expr::None,
+        Expr::None { typed } => Expr::None { typed },
         e => e,
     }
 }
