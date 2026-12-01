@@ -2929,6 +2929,28 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             variant_enum.remove(d);
         }
     }
+    // w127c：内建 `Ordering` 枚举（LT/EQ/GT）的变体在表达式中可裸名使用
+    // （cjc 1.0.5 实测 `let x: Ordering = LT`、`o == GT`、`match (o) { case LT => }`
+    // 全部接受；match 模式此前已按内建枚举解析，但表达式位置的裸名曾被判
+    // 未定义标识符/离开作用域）。把无载荷变体登记进上述各表，使 Var 定型、
+    // strict 作用域判定与穷尽性检查与用户枚举变体一致。用户自定义 `Ordering`
+    // 或同名变体时以用户声明优先（仅填空缺）。
+    if !program.enums.iter().any(|e| e.name == "Ordering") {
+        for v in ["LT", "EQ", "GT"] {
+            if enum_variants.insert(v.to_string()) {
+                // 新登记：补齐 arity/反查；与用户变体重名时不覆盖。
+                enum_variant_arity.entry(v.to_string()).or_insert(0);
+                variant_enum.entry(v.to_string()).or_insert_with(|| "Ordering".to_string());
+            }
+        }
+        enum_variant_sets.entry("Ordering".to_string()).or_insert_with(|| {
+            vec![
+                ("LT".to_string(), 0),
+                ("EQ".to_string(), 0),
+                ("GT".to_string(), 0),
+            ]
+        });
+    }
     let mut qualified_methods: HashSet<String> = HashSet::new();
     for f in &program.functions {
         if f.name.contains('.') {
@@ -5439,6 +5461,28 @@ fn ast_head_args(t: &Type) -> Option<(String, Vec<Type>)> {
     }
 }
 
+/// w127b：两个 AST 类型是否等价（结构相等，内建类型名与 `Struct` 拼写归一）。
+/// 用于显式类型实参与容器元素类型的严格比较（不同于 `compatible` 的宽松
+/// 子类型/未知放行语义）。类型形参等无法判定的形态返回 false（由调用点先行
+/// 过滤），不会造成误判。
+fn ast_type_same(a: &Type, b: &Type) -> bool {
+    // 内建/已知叶子类型（`Int64` 与 `Struct("Int64", [])` 等价）。
+    let ta = ty_of(a);
+    let tb = ty_of(b);
+    if ta != Ty::Unknown && tb != Ty::Unknown {
+        return ta == tb;
+    }
+    match (ast_head_args(a), ast_head_args(b)) {
+        (Some((ah, aa)), Some((bh, ba))) => {
+            ah == bh
+                && aa.len() == ba.len()
+                && aa.iter().zip(ba.iter()).all(|(x, y)| ast_type_same(x, y))
+        }
+        (None, None) => a == b,
+        _ => false,
+    }
+}
+
 /// w115a：两个 AST 类型的泛型实参是否满足不变性（cjc：泛型容器类型实参严格
 /// 相等，`ArrayList<B>` 不能赋给 `ArrayList<A>` 即使 `B <: A`）。
 ///
@@ -7338,6 +7382,176 @@ impl<'a> Checker<'a> {
                 arg,
                 &tps,
             );
+        }
+    }
+
+    /// w127b：自由函数显式类型实参下的实参类型核验。当被调自由函数重载唯一
+    /// 可确定（类型形参个数 == 显式类型实参个数、位置形参个数 == 位置实参个数、
+    /// 无命名/变长/lambda）时，把显式类型实参代入形参 AST 类型，再与实参的泛型
+    /// 容器 AST 类型做不变性比较（cjc：`f<Int64>(ArrayList<String>)` 报
+    /// mismatched types）。
+    fn check_free_func_explicit_type_args(
+        &mut self,
+        name: &str,
+        type_args: Option<&[Type]>,
+        args: &[Expr],
+        has_named: bool,
+    ) {
+        let Some(tas) = type_args else { return };
+        if tas.is_empty() || has_named || args.is_empty() || name.contains('.') {
+            return;
+        }
+        if matches!(args.last(), Some(Expr::Lambda { .. })) {
+            return;
+        }
+        if !self.free_func_set_complete(name) {
+            return;
+        }
+        let Some(sigs) = self.free_func_sigs.get(name) else {
+            return;
+        };
+        let cands: Vec<FreeFuncSig> = sigs
+            .iter()
+            .filter(|s| {
+                s.type_params == tas.len()
+                    && !s.variadic
+                    && !s.has_named
+                    && s.positional == args.len()
+            })
+            .cloned()
+            .collect();
+        // 多个候选时按实参类型决议，本检查无法精确枚举，保守跳过。
+        if cands.len() != 1 {
+            return;
+        }
+        let sig = &cands[0];
+        if sig.type_param_names.len() != tas.len() {
+            return;
+        }
+        let subst: HashMap<String, Type> = sig
+            .type_param_names
+            .iter()
+            .cloned()
+            .zip(tas.iter().cloned())
+            .collect();
+        for (p_ty, arg) in sig.positional_ast_types.iter().zip(args.iter()) {
+            let sub = subst_type_params_local(p_ty, &subst);
+            self.check_explicit_type_arg_at(&format!("函数 '{}' 调用", name), &sub, arg);
+        }
+    }
+
+    /// w127b：单个实参在显式类型实参代入后的类型核验（容器元素级）。仅在实参带
+    /// 可确定的泛型容器 AST 类型、且与形参头名一致时做不变性判定；否则保守放行。
+    fn check_explicit_type_arg_at(&mut self, ctx: &str, param: &Type, arg: &Expr) {
+        let Some(arg_ast) = self.generic_ann_from_expr(arg) else {
+            return;
+        };
+        let param = self.resolve_alias_type(param);
+        let arg_ast = self.resolve_alias_type(&arg_ast);
+        let Some((ph, pa)) = ast_head_args(&param) else {
+            return;
+        };
+        if pa.is_empty() || !self.is_generic_container_head(&ph) {
+            return;
+        }
+        let Some((ah, _)) = ast_head_args(&arg_ast) else {
+            return;
+        };
+        if ah != ph {
+            return;
+        }
+        if generic_args_invariant(&param, &arg_ast, &|_| false) == Some(false) {
+            self.err(format!(
+                "{}：实参类型 {} 与形参类型 {} 不匹配（mismatched types，显式类型实参）",
+                ctx,
+                fmt_type_local(&arg_ast),
+                fmt_type_local(&param)
+            ));
+        }
+    }
+
+    /// w127b：内建 `sort` 的显式类型实参核验（无用户声明签名可查）。`sort<T>`
+    /// 的 T 即被排序容器的元素类型（`Array<T>`/`ArrayList<T>` 等）；显式 T 与
+    /// 容器元素类型不一致时拒收（cjc：`sort<Int64>(ArrayList<String>)` 报
+    /// mismatched types: expected 'Array<Int64>', found 'ArrayList<String>'）。
+    fn check_builtin_sort_type_args(
+        &mut self,
+        name: &str,
+        type_args: Option<&[Type]>,
+        args: &[Expr],
+    ) {
+        if name != "sort" {
+            return;
+        }
+        let Some(tas) = type_args else { return };
+        if tas.len() != 1 {
+            return;
+        }
+        let Some(first) = args.first() else { return };
+        let want = &tas[0];
+        // 显式类型实参含类型形参时无法静态判定，保守放行。
+        let has_tp = |t: &Type| {
+            matches!(t, Type::TypeParam(_))
+                || matches!(t, Type::Struct(n, a)
+                    if a.is_empty() && self.active_tp_bounds.contains_key(n))
+        };
+        if has_tp(want) {
+            return;
+        }
+        let want_r = self.resolve_alias_type(want);
+        let want_t = resolve_ann_ty(&want_r, &self.type_names);
+        // 1) 容器 AST 类型（构造调用或已登记的容器标注）：严格结构比较。
+        if let Some(arg_ast) = self.generic_ann_from_expr(first) {
+            let arg_ast = self.resolve_alias_type(&arg_ast);
+            let Some((head, aargs)) = ast_head_args(&arg_ast) else {
+                return;
+            };
+            if !matches!(
+                head.as_str(),
+                "ArrayList" | "Array" | "ArrayStack" | "LinkedList"
+            ) {
+                return;
+            }
+            let Some(elem) = aargs.first() else { return };
+            if has_tp(elem) {
+                return;
+            }
+            let elem_r = self.resolve_alias_type(elem);
+            if !ast_type_same(&elem_r, &want_r) {
+                self.err(format!(
+                    "函数 'sort' 调用：显式类型实参 {} 与容器元素类型 {} 不匹配（mismatched types，cjc 报 expected Array<{}>, found {}<{}>）",
+                    fmt_type_local(&want_r),
+                    fmt_type_local(&elem_r),
+                    fmt_type_local(&want_r),
+                    head,
+                    fmt_type_local(&elem_r)
+                ));
+            }
+            return;
+        }
+        // 2) 变量元素类型表回退（`Array<T>` 标注、数组字面量等未登记为泛型容器
+        // AST 的形态）。仅在元素类型可确定时比较；字面量按数值/浮点适配。
+        if let Expr::Var(n) = first {
+            let Some(elem_t) = self.cur_elem_tys.get(n).cloned() else {
+                return;
+            };
+            if !elem_t.is_definite() || want_t == Ty::Unknown {
+                return;
+            }
+            let same = if matches!(elem_t, Ty::IntLit | Ty::FloatLit)
+                || matches!(want_t, Ty::IntLit | Ty::FloatLit)
+            {
+                want_t.is_numeric() && elem_t.is_numeric()
+            } else {
+                want_t == elem_t
+            };
+            if !same {
+                self.err(format!(
+                    "函数 'sort' 调用：显式类型实参 {} 与容器元素类型 {} 不匹配（mismatched types）",
+                    fmt_type_local(&want_r),
+                    elem_t.name()
+                ));
+            }
         }
     }
 
@@ -10289,6 +10503,47 @@ impl<'a> Checker<'a> {
             crate::ast::Expr::Try(inner) => self.deq_ty(inner),
             crate::ast::Expr::Invoke { callee, .. } => self.deq_ty(callee),
             _ => Ty::Unknown,
+        }
+    }
+
+    /// w127a：是否为「可选链脊」表达式——`OptionalChain` 本身，或以其为接收者的
+    /// 普通 `Field` / `MethodCall`（如 `w?.a.b`、`w?.a.m()` 的外层节点）。
+    fn is_chain_expr(e: &crate::ast::Expr) -> bool {
+        match e {
+            crate::ast::Expr::OptionalChain { .. } => true,
+            crate::ast::Expr::Field { object, .. }
+            | crate::ast::Expr::MethodCall { object, .. } => Self::is_chain_expr(object),
+            _ => false,
+        }
+    }
+
+    /// w127a：可选链脊「当前值」的静态类型（cjc 1.0.5 spine 语义）：
+    /// 每个 `?.` 段解一层 Option，普通 `.` 段在当前值类型上续接，
+    /// 返回值**不含**链尾整体的 Option 包装（由调用方按「有 `?.` 即包一层」处理）。
+    fn chain_cur(&self, e: &crate::ast::Expr) -> Option<Ty> {
+        match e {
+            crate::ast::Expr::OptionalChain { object, field, .. } => {
+                let base = if Self::is_chain_expr(object) {
+                    self.chain_cur(object)?
+                } else {
+                    self.deq_ty(object)
+                };
+                // `?.` 只解一层 Option；class 实例上的方言 `b?.f`（base 非
+                // Option）保持原值类型。
+                let recv = strip_option_ty(base);
+                self.user_field_ty(&recv, field)
+            }
+            crate::ast::Expr::Field { object, field } if Self::is_chain_expr(object) => {
+                let recv = self.chain_cur(object)?;
+                self.user_field_ty(&recv, field)
+            }
+            crate::ast::Expr::MethodCall { object, method, args, .. }
+                if Self::is_chain_expr(object) && args.is_empty() =>
+            {
+                let recv = self.chain_cur(object)?;
+                self.user_method_ty(&recv, method)
+            }
+            _ => None,
         }
     }
 
@@ -14021,6 +14276,17 @@ impl<'a> Checker<'a> {
                 // w115a：泛型容器类型实参不变性（ArrayList<Getter<String>> 不能
                 // 赋给 ArrayList<Getter<Int64>>，cjc 报 mismatched types）。
                 self.check_free_generic_container_args(name, args);
+                // w127b：显式类型实参代入形参后的容器元素类型核验
+                //（`f<Int64>(ArrayList<String>)` 应拒收）。
+                self.check_free_func_explicit_type_args(
+                    name,
+                    type_args.as_deref(),
+                    args,
+                    !named_args.is_empty(),
+                );
+                // w127b：内建 `sort<T>` 的 T 与容器元素类型核验
+                //（`sort<Int64>(ArrayList<String>)` 应拒收）。
+                self.check_builtin_sort_type_args(name, type_args.as_deref(), args);
                 // 2.1.11.2(7)/(8)：枚举构造器使用点消歧（候选表 + 实参元数/类型）。
                 self.check_enum_ctor_disambiguation(
                     name,
@@ -14742,10 +15008,17 @@ impl<'a> Checker<'a> {
                         }
                     }
                     if let Some(fty) = self.user_field_ty(&recv, field) {
-                        return match fty {
-                            Ty::Option(_) => fty,
-                            other => Ty::Option(Box::new(other)),
-                        };
+                        // w127a：spine 语义——本段值类型为 fty（可能本身是 Option），
+                        // 整条链只在末尾包一层 Option（`a.b?.c` → Option<Option<C>>）。
+                        return Ty::Option(Box::new(fty));
+                    }
+                    // w127a：解一层后接收者仍是 Option ⇒ `?.` 只解一层，成员不存在
+                    // （n03：`p?.v`，p: Option<Option<C>>）。
+                    if matches!(recv, Ty::Option(_)) {
+                        self.err(format!(
+                            "枚举 Option 没有实例成员 '{}'（可选链 '?.' 只解一层 Option，4.13.4(9)）",
+                            field
+                        ));
                     }
                 }
                 Ty::Unknown

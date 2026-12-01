@@ -1975,9 +1975,13 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 exp.insert(cd.name.clone());
             }
         }
-        // 类型别名无可见性信息：保守视为导出与在作用域内。
+        // w127b：类型别名的可见性（2.4.1(15)：默认 internal）。`public type` 别名
+        // 跨包导出；默认（internal）别名仅进入本包作用域，不导出。可见性在解析期
+        // 记录于 `attr_meta.public_type_aliases`（AST `type_aliases` 不保留可见性）。
         for (n, _) in &prog.type_aliases {
-            exp.insert(n.clone());
+            if prog.attr_meta.public_type_aliases.contains(n) {
+                exp.insert(n.clone());
+            }
             sc.insert(n.clone());
         }
         for imp in &prog.imports {
@@ -4898,6 +4902,62 @@ mod w86b_visibility_tests {
             e.iter().any(|m| m.contains("B.v4") && m.contains("扩展成员")),
             "子类体内裸名访问跨包非 public 扩展属性应被拒: {:?}",
             e
+        );
+    }
+
+    // ── w127b：类型别名 internal 跨包可见性（2.4.1(15)）──
+
+    #[test]
+    fn w127b_reject_internal_type_alias_cross_package() {
+        // 02_04_01 a15_02：默认（internal）类型别名跨包不可见。
+        let units = vec![
+            unit("aux.cj", "package pkga\ntype AVeryLong = Float16\n"),
+            unit(
+                "main.cj",
+                "package pkgb\nimport pkga.*\nmain(): Unit { let a1: AVeryLong = 1.0 }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("AVeryLong")),
+            "默认 internal 类型别名跨包使用应被拒: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w127b_accept_public_type_alias_cross_package() {
+        let units = vec![
+            unit("aux.cj", "package pkga\npublic type AVeryLong = Float16\n"),
+            unit(
+                "main.cj",
+                "package pkgb\nimport pkga.*\nmain(): Unit { let a1: AVeryLong = 1.0 }\n",
+            ),
+        ];
+        assert!(
+            errs(&units).is_empty(),
+            "public 类型别名跨包使用应被接受"
+        );
+    }
+
+    #[test]
+    fn w127b_accept_internal_type_alias_same_package() {
+        // internal 别名在本包（含同包其它文件）内可见。
+        let units = vec![
+            unit("a.cj", "package pkga\ntype AVeryLong = Float16\n"),
+            unit(
+                "c.cj",
+                "package pkga\nfunc useAlias(): Float16 { let a1: AVeryLong = 1.0\n a1 }\n",
+            ),
+            unit(
+                "main.cj",
+                "package pkgb\nmain(): Unit { println(\"ok\") }\n",
+            ),
+        ];
+        assert!(
+            errs(&units).is_empty(),
+            "internal 类型别名在同包内使用应被接受: {:?}",
+            errs(&units)
         );
     }
 }

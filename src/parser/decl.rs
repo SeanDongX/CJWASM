@@ -1723,6 +1723,11 @@ impl Parser {
                 }
             }
         }
+        // w127b：把本文件 `public type` 别名名持久化到 AST 元数据，供跨包可见性
+        // 判定（internal 默认别名跨包不可见，2.4.1(15)）。
+        for (n, _) in &public_type_aliases {
+            self.attr_meta.public_type_aliases.insert(n.clone());
+        }
         Ok(Program {
             attr_meta: std::mem::take(&mut self.attr_meta),
             package_name,

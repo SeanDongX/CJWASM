@@ -1010,6 +1010,10 @@ pub struct AttrMeta {
     /// w123a：函数名 → 声明级溢出策略（`@OverflowSaturating`/`@OverflowWrapping`）。
     /// 未登记的函数按 `Normal` 处理（不再整文件降级）。
     pub overflow_funcs: std::collections::HashMap<String, OverflowAttr>,
+    /// w127b：本文件以 `public` 声明的类型别名名（2.4.1(15)：别名默认为 internal）。
+    /// `Program::type_aliases` 的 AST 形态不保留可见性，故在此持久化，供跨包
+    /// 可见性判定使用（internal 别名跨包不可见）。
+    pub public_type_aliases: std::collections::HashSet<String>,
 }
 
 impl AttrMeta {
@@ -1020,6 +1024,7 @@ impl AttrMeta {
         self.used_decl_attrs.extend(other.used_decl_attrs);
         self.is_macro_package |= other.is_macro_package;
         self.overflow_funcs.extend(other.overflow_funcs);
+        self.public_type_aliases.extend(other.public_type_aliases);
     }
 }
 

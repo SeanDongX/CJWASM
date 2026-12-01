@@ -827,7 +827,7 @@ impl TypeInferenceContext {
             }
 
             // 方法调用
-            Expr::MethodCall { object, method, args, .. } => {
+            Expr::MethodCall { object, method, args, optional, .. } => {
                 // w73b（项 3）：`Gen<Int64>.of(7)` 这类「泛型类前缀静态方法」的
                 // 返回类型——解析到单态化方法签名（含按实参推断的方法级类型实参
                 // `of$String`），使链式 `.get()` 的 receiver 类型正确。
@@ -897,12 +897,29 @@ impl TypeInferenceContext {
                 // w62c：std.convert 的 `Int64.parse` / `Float64.parse` 静态调用。
                 // 接收者是类型名（被推断为对象引用），需在此特判返回类型，使
                 // `let b = Float64.parse(..)` 的局部类型为 Float64（否则按 Int64 打印）。
+                // w127c：覆盖其余数值类型的 parse / tryParse（Int8..UInt64、
+                // Float16/Float32）；tryParse 返回 `Option<T>`。
                 if let Expr::Var(tn) = object.as_ref() {
-                    if method == "parse" && args.len() == 1 {
-                        match tn.as_str() {
-                            "Int64" => return Ok(Type::Int64),
-                            "Float64" => return Ok(Type::Float64),
-                            _ => {}
+                    if args.len() == 1 && (method == "parse" || method == "tryParse") {
+                        let numeric = match tn.as_str() {
+                            "Int8" => Some(Type::Int8),
+                            "Int16" => Some(Type::Int16),
+                            "Int32" => Some(Type::Int32),
+                            "Int64" => Some(Type::Int64),
+                            "UInt8" => Some(Type::UInt8),
+                            "UInt16" => Some(Type::UInt16),
+                            "UInt32" => Some(Type::UInt32),
+                            "UInt64" => Some(Type::UInt64),
+                            "Float16" => Some(Type::Float16),
+                            "Float32" => Some(Type::Float32),
+                            "Float64" => Some(Type::Float64),
+                            _ => None,
+                        };
+                        if let Some(t) = numeric {
+                            if method == "parse" {
+                                return Ok(t);
+                            }
+                            return Ok(Type::Option(Box::new(t)));
                         }
                     }
                 }
@@ -912,9 +929,30 @@ impl TypeInferenceContext {
                         return Ok(Type::String);
                     }
                 }
+                // w127a：以可选链为接收者的普通方法调用是链续段——在链的当前值
+                // 类型上派发方法，结果仍在末尾包一层 Option（`w?.a.m()` → Option<R>）。
+                if !*optional && Self::is_chain_expr(object) {
+                    let recv = self.chain_cur_ty(object)?;
+                    let ret = self.infer_method_return(&recv, method, args)?;
+                    return Ok(Type::Option(Box::new(ret)));
+                }
                 let obj_ty = self.infer_expr(object)?;
                 self.infer_method_return(&obj_ty, method, args)
             }
+            // w127a：可选链脊（cjc 1.0.5 spine 语义）——每段 `?.` 解一层 Option、
+            // 普通 `.` 段在当前值类型续接，整条链只在末尾包一层 Option。
+            // 此前无本臂，落 `_ => Int32`，使链的第二段起把 Option 箱当类体读。
+            Expr::OptionalChain { object, field, .. } => {
+                let base = if Self::is_chain_expr(object) {
+                    self.chain_cur_ty(object)?
+                } else {
+                    self.infer_expr(object)?
+                };
+                let recv = Self::strip_one_option_ast(base);
+                let fty = self.infer_field_type(&recv, field)?;
+                Ok(Type::Option(Box::new(fty)))
+            }
+
             // 字段访问
             Expr::Field { object, field } => {
                 // w54c: 整数类型静态常量 Int64.Max/Min（cjc 编译期常量）
@@ -932,6 +970,13 @@ impl TypeInferenceContext {
                     {
                         return Ok(Type::Struct(en.clone(), vec![]));
                     }
+                }
+                // w127a：以可选链为接收者的普通字段是链续段——在链的当前值类型
+                // 上取字段，结果仍在末尾包一层 Option。
+                if Self::is_chain_expr(object) {
+                    let recv = self.chain_cur_ty(object)?;
+                    let fty = self.infer_field_type(&recv, field)?;
+                    return Ok(Type::Option(Box::new(fty)));
                 }
                 let obj_ty = self.infer_expr(object)?;
                 self.infer_field_type(&obj_ty, field)
@@ -2208,6 +2253,54 @@ impl TypeInferenceContext {
     }
 
     /// 推断字段类型（查 struct_fields + class_fields，未知保守推断为 I32）
+    /// w127a：是否为「可选链脊」表达式——`OptionalChain` 本身，或以其为接收者的
+    /// 普通 `Field` / `MethodCall`（如 `w?.a.b`、`w?.a.m()` 的外层节点）。
+    fn is_chain_expr(e: &Expr) -> bool {
+        match e {
+            Expr::OptionalChain { .. } => true,
+            Expr::Field { object, .. } | Expr::MethodCall { object, .. } => {
+                Self::is_chain_expr(object)
+            }
+            _ => false,
+        }
+    }
+
+    /// w127a：去掉一层 Option（兼容 `Type::Option` 与显式 `Struct("Option",[T])`）。
+    fn strip_one_option_ast(ty: Type) -> Type {
+        match ty {
+            Type::Option(inner) => *inner,
+            Type::Struct(n, mut a) if n == "Option" && a.len() == 1 => a.remove(0),
+            other => other,
+        }
+    }
+
+    /// w127a：可选链脊「当前值」的静态 AST 类型（每段 `?.` 解一层 Option，普通 `.`
+    /// 段在当前值类型续接；不含链尾整体 Option 包装）。无法解析时报错。
+    fn chain_cur_ty(&self, e: &Expr) -> Result<Type, String> {
+        match e {
+            Expr::OptionalChain { object, field, .. } => {
+                let base = if Self::is_chain_expr(object) {
+                    self.chain_cur_ty(object)?
+                } else {
+                    self.infer_expr(object)?
+                };
+                let recv = Self::strip_one_option_ast(base);
+                self.infer_field_type(&recv, field)
+            }
+            Expr::Field { object, field } if Self::is_chain_expr(object) => {
+                let recv = self.chain_cur_ty(object)?;
+                self.infer_field_type(&recv, field)
+            }
+            Expr::MethodCall { object, method, args, optional: false, .. }
+                if Self::is_chain_expr(object) =>
+            {
+                let recv = self.chain_cur_ty(object)?;
+                self.infer_method_return(&recv, method, args)
+            }
+            _ => Err("not an optional-chain spine".to_string()),
+        }
+    }
+
     pub fn infer_field_type(&self, obj_ty: &Type, field: &str) -> Result<Type, String> {
         // w73b（项 4）：内建伪字段（如 `String.size`）——λ 返回类型推断须得 Int64，
         // 否则合成函数返回 i32，与调用点 `(T)->Int64` 的间接调用签名失配。
@@ -2706,6 +2799,52 @@ mod tests {
         assert_eq!(ctx.infer_expr(&Expr::Integer(42)).unwrap(), Type::Int64);
         assert_eq!(ctx.infer_expr(&Expr::Bool(true)).unwrap(), Type::Bool);
         assert_eq!(ctx.infer_expr(&Expr::String("hello".into())).unwrap(), Type::String);
+    }
+
+    #[test]
+    fn test_w127a_infer_nested_optional_chain_spine() {
+        // w127a：可选链 spine 类型——每个 `?.` 解一层 Option，普通 `.` 段在当前
+        // 值类型上续接，整条链只在末尾包一层 Option。此前 OptionalChain 无推断臂，
+        // 落 `_ => Int32`，使第二段起把 Option 箱当类体读。
+        let mut ctx = TypeInferenceContext::new();
+        ctx.add_local("a".into(), Type::Struct("A".into(), vec![]));
+        let mut fa: std::collections::HashMap<String, Type> = std::collections::HashMap::new();
+        fa.insert("b".into(), Type::Option(Box::new(Type::Struct("B".into(), vec![]))));
+        ctx.class_fields.insert("A".into(), fa);
+        let mut fb: std::collections::HashMap<String, Type> = std::collections::HashMap::new();
+        fb.insert("c".into(), Type::Option(Box::new(Type::Struct("C".into(), vec![]))));
+        ctx.class_fields.insert("B".into(), fb);
+        let mut fc: std::collections::HashMap<String, Type> = std::collections::HashMap::new();
+        fc.insert("v".into(), Type::Int64);
+        ctx.class_fields.insert("C".into(), fc);
+
+        // a.b?.c → Option<Option<C>>
+        let chain_c = Expr::OptionalChain {
+            object: Box::new(Expr::Field {
+                object: Box::new(Expr::Var("a".into())),
+                field: "b".into(),
+            }),
+            field: "c".into(),
+            type_args: None,
+        };
+        assert_eq!(
+            ctx.infer_expr(&chain_c).unwrap(),
+            Type::Option(Box::new(Type::Option(Box::new(Type::Struct(
+                "C".into(),
+                vec![]
+            )))))
+        );
+
+        // a.b?.c?.v → Option<Int64>
+        let chain_v = Expr::OptionalChain {
+            object: Box::new(chain_c),
+            field: "v".into(),
+            type_args: None,
+        };
+        assert_eq!(
+            ctx.infer_expr(&chain_v).unwrap(),
+            Type::Option(Box::new(Type::Int64))
+        );
     }
 
     #[test]

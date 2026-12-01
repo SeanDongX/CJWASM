@@ -2119,6 +2119,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__sat_add_i64_s", "__sat_sub_i64_s", "__sat_mul_i64_s",
         "__sat_add_i32_u", "__sat_sub_i32_u", "__sat_mul_i32_u",
         "__sat_add_i64_u", "__sat_sub_i64_u", "__sat_mul_i64_u",
+        // w127c：toString(radix:) 整数进制文本化（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__i64_to_str_radix", "__u64_to_str_radix",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);

@@ -229,6 +229,9 @@ const RT_SAT_MUL_I32_U: &str = "__sat_mul_i32_u";
 const RT_SAT_ADD_I64_U: &str = "__sat_add_i64_u";
 const RT_SAT_SUB_I64_U: &str = "__sat_sub_i64_u";
 const RT_SAT_MUL_I64_U: &str = "__sat_mul_i64_u";
+/// w127c：std.convert 的 `toString(radix:)` —— 整数按 2..=36 进制文本化。
+const RT_I64_TO_STR_RADIX: &str = "__i64_to_str_radix";
+const RT_U64_TO_STR_RADIX: &str = "__u64_to_str_radix";
 const RT_CHK_ARR_GET_I32: &str = "__arr_get_i32";
 const RT_CHK_ARR_GET_I64: &str = "__arr_get_i64";
 const RT_CHK_ARR_GET_F64: &str = "__arr_get_f64";
@@ -358,6 +361,8 @@ const RT_NAMES: &[&str] = &[
     RT_SAT_ADD_I64_S, RT_SAT_SUB_I64_S, RT_SAT_MUL_I64_S,
     RT_SAT_ADD_I32_U, RT_SAT_SUB_I32_U, RT_SAT_MUL_I32_U,
     RT_SAT_ADD_I64_U, RT_SAT_SUB_I64_U, RT_SAT_MUL_I64_U,
+    // w127c：整数按指定进制文本化（追加于末尾；lower.rs 镜像须同步）
+    RT_I64_TO_STR_RADIX, RT_U64_TO_STR_RADIX,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1293,6 +1298,9 @@ impl CHIRCodeGen {
             (RT_SAT_ADD_I64_U, vec![ValType::I64, ValType::I64]),
             (RT_SAT_SUB_I64_U, vec![ValType::I64, ValType::I64]),
             (RT_SAT_MUL_I64_U, vec![ValType::I64, ValType::I64]),
+            // w127c：toString(radix:) —— (val: i64, radix: i64) → string(i32)
+            (RT_I64_TO_STR_RADIX, vec![ValType::I64, ValType::I64]),
+            (RT_U64_TO_STR_RADIX, vec![ValType::I64, ValType::I64]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -2088,6 +2096,13 @@ impl CHIRCodeGen {
             functions.function(ty_i64i64_i64);
             rt_type_indices.push(ty_i64i64_i64);
         }
+        // w127c: toString(radix:) 进制文本化 (val: i64, radix: i64) → i32（×2）
+        let ty_i64i64_i32 = types.len();
+        types.ty().function(vec![ValType::I64, ValType::I64], vec![ValType::I32]);
+        for _ in 0..2 {
+            functions.function(ty_i64i64_i32);
+            rt_type_indices.push(ty_i64i64_i32);
+        }
         rt_type_indices
     }
 
@@ -2339,6 +2354,9 @@ impl CHIRCodeGen {
         codes.function(&self.build_saturating_op(BinOp::Add, false, ValType::I64));
         codes.function(&self.build_saturating_op(BinOp::Sub, false, ValType::I64));
         codes.function(&self.build_saturating_op(BinOp::Mul, false, ValType::I64));
+        // w127c：toString(radix:) 整数进制文本化（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&self.build_rt_int_to_str_radix(self.func_indices[RT_ALLOC], false));
+        codes.function(&self.build_rt_int_to_str_radix(self.func_indices[RT_ALLOC], true));
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -4493,6 +4511,184 @@ impl CHIRCodeGen {
     /// __u64_to_str(val: u64) -> i32（无符号；w54c：用于 UInt64/UIntNative 打印）
     fn build_rt_u64_to_str(alloc_idx: u32) -> wasm_encoder::Function {
         Self::build_rt_int_to_str(alloc_idx, true)
+    }
+
+    /// w127c：`__i64_to_str_radix(val: i64, radix: i64) -> i32` /
+    /// `__u64_to_str_radix(...)` —— std.convert 的 `toString(radix:)` 语义。
+    /// 支持 2..=36 进制（10 以上用小写字母），radix 越界抛 IllegalArgumentException
+    /// "The radix out of range."（对齐 cjc 1.0.5）。内存 0..24 复用为数字暂存区，
+    /// 结果字符串 [len: i32][bytes...] 由 __alloc 分配。
+    fn build_rt_int_to_str_radix(&self, alloc_idx: u32, unsigned: bool) -> wasm_encoder::Function {
+        use wasm_encoder::{BlockType, Instruction::*};
+        // 0=val(i64) 1=radix(i64)；locals: 2=buf_pos 3=is_neg 4=abs(i64)
+        // 5=digit(i64) 6=len 7=res 8=copy_i 9=ch 10=exc
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, ValType::I64),
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+        ]);
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // radix < 2 || radix > 36 → 抛出（异常路径直接 Return 0）
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Const(2));
+        f.instruction(&I64LtS);
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Const(36));
+        f.instruction(&I64GtS);
+        f.instruction(&I32Or);
+        f.instruction(&If(BlockType::Empty));
+        self.emit_raise_exc_full(
+            &mut f,
+            10,
+            "The radix out of range.",
+            "IllegalArgumentException",
+            Some(ValType::I32),
+            false,
+            0,
+        );
+        f.instruction(&End);
+        // buf_pos = 23（从高地址向左写）
+        f.instruction(&I32Const(23));
+        f.instruction(&LocalSet(2));
+        // 零值特判
+        f.instruction(&LocalGet(0));
+        f.instruction(&I64Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(23));
+        f.instruction(&I32Const(48)); // '0'
+        f.instruction(&I32Store8(mem(0, 0)));
+        f.instruction(&I32Const(22));
+        f.instruction(&LocalSet(2));
+        f.instruction(&Else);
+        {
+            if unsigned {
+                f.instruction(&LocalGet(0));
+                f.instruction(&LocalSet(4));
+            } else {
+                f.instruction(&LocalGet(0));
+                f.instruction(&I64Const(0));
+                f.instruction(&I64LtS);
+                f.instruction(&LocalSet(3));
+                f.instruction(&LocalGet(3));
+                f.instruction(&If(BlockType::Result(ValType::I64)));
+                f.instruction(&I64Const(0));
+                f.instruction(&LocalGet(0));
+                f.instruction(&I64Sub);
+                f.instruction(&Else);
+                f.instruction(&LocalGet(0));
+                f.instruction(&End);
+                f.instruction(&LocalSet(4));
+            }
+            f.instruction(&Block(BlockType::Empty));
+            f.instruction(&Loop(BlockType::Empty));
+            {
+                f.instruction(&LocalGet(4));
+                f.instruction(&I64Eqz);
+                f.instruction(&BrIf(1));
+                // digit = abs % radix；abs /= radix（无符号语义）
+                f.instruction(&LocalGet(4));
+                f.instruction(&LocalGet(1));
+                f.instruction(&I64RemU);
+                f.instruction(&LocalSet(5));
+                f.instruction(&LocalGet(4));
+                f.instruction(&LocalGet(1));
+                f.instruction(&I64DivU);
+                f.instruction(&LocalSet(4));
+                // ch = digit < 10 ? '0'+digit : 'a'+(digit-10)
+                f.instruction(&LocalGet(5));
+                f.instruction(&I64Const(10));
+                f.instruction(&I64LtS);
+                f.instruction(&If(BlockType::Result(ValType::I32)));
+                f.instruction(&LocalGet(5));
+                f.instruction(&I32WrapI64);
+                f.instruction(&I32Const(48));
+                f.instruction(&I32Add);
+                f.instruction(&Else);
+                f.instruction(&LocalGet(5));
+                f.instruction(&I32WrapI64);
+                f.instruction(&I32Const(87)); // 'a' - 10
+                f.instruction(&I32Add);
+                f.instruction(&End);
+                f.instruction(&LocalSet(9));
+                f.instruction(&LocalGet(2));
+                f.instruction(&LocalGet(9));
+                f.instruction(&I32Store8(mem(0, 0)));
+                f.instruction(&LocalGet(2));
+                f.instruction(&I32Const(1));
+                f.instruction(&I32Sub);
+                f.instruction(&LocalSet(2));
+                f.instruction(&Br(0));
+            }
+            f.instruction(&End);
+            f.instruction(&End);
+            if !unsigned {
+                f.instruction(&LocalGet(3));
+                f.instruction(&If(BlockType::Empty));
+                f.instruction(&LocalGet(2));
+                f.instruction(&I32Const(45)); // '-'
+                f.instruction(&I32Store8(mem(0, 0)));
+                f.instruction(&LocalGet(2));
+                f.instruction(&I32Const(1));
+                f.instruction(&I32Sub);
+                f.instruction(&LocalSet(2));
+                f.instruction(&End);
+            }
+        }
+        f.instruction(&End); // 零值 if
+        // len = 23 - buf_pos
+        f.instruction(&I32Const(23));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Sub);
+        f.instruction(&LocalSet(6));
+        // res = __alloc(4 + len)
+        f.instruction(&I32Const(4));
+        f.instruction(&LocalGet(6));
+        f.instruction(&I32Add);
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(7));
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(6));
+        f.instruction(&I32Store(mem(0, 2)));
+        // 逐字节复制
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(8));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        {
+            f.instruction(&LocalGet(8));
+            f.instruction(&LocalGet(6));
+            f.instruction(&I32GeS);
+            f.instruction(&BrIf(1));
+            f.instruction(&LocalGet(7));
+            f.instruction(&I32Const(4));
+            f.instruction(&I32Add);
+            f.instruction(&LocalGet(8));
+            f.instruction(&I32Add);
+            f.instruction(&LocalGet(2));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Add);
+            f.instruction(&LocalGet(8));
+            f.instruction(&I32Add);
+            f.instruction(&I32Load8U(mem(0, 0)));
+            f.instruction(&I32Store8(mem(0, 0)));
+            f.instruction(&LocalGet(8));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Add);
+            f.instruction(&LocalSet(8));
+            f.instruction(&Br(0));
+        }
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(7));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f
     }
 
     /// 十进制整数转字符串。`unsigned=true` 时按无符号位模式解释且不输出符号。

@@ -47,6 +47,10 @@ mod w125b_tests;
 #[cfg(test)]
 mod w126b_tests;
 #[cfg(test)]
+mod w127b_tests;
+#[cfg(test)]
+mod w127c_tests;
+#[cfg(test)]
 mod w123a_tests;
 use std::collections::HashMap;
 
@@ -5792,6 +5796,14 @@ fn collect_global_identifiers(program: &Program) -> HashSet<String> {
     ] {
         g.insert(b.to_string());
     }
+    // w127c：内建 Ordering 的无载荷变体在表达式/模式中可裸名使用（cjc 1.0.5
+    // 实测），属顶层可见标识符，不应被“使用前未声明/已离开作用域”误判。
+    // 用户自定义同名枚举时以其声明为准，不注入。
+    if !program.enums.iter().any(|e| e.name == "Ordering") {
+        for v in ["LT", "EQ", "GT"] {
+            g.insert(v.to_string());
+        }
+    }
     g
 }
 
@@ -6649,6 +6661,41 @@ fn check_class(cls: &ClassDef, index: &ProgramIndex<'_>, errors: &mut Vec<Semant
     // 接口实现完整性
     check_interface_implementation(cls, index, errors);
 
+    // w127b：标准库 Comparable<T> 的实现完整性（缺 compare 应拒收）。
+    {
+        let args_of = |name: &str| -> Vec<Type> {
+            cls.supertype_args
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, a)| a.clone())
+                .unwrap_or_default()
+        };
+        let mut direct: Vec<(String, Vec<Type>)> = Vec::new();
+        if let Some(p) = cls.extends.clone() {
+            direct.push((p.clone(), args_of(&p)));
+        }
+        for i in &cls.implements {
+            direct.push((i.clone(), args_of(i)));
+        }
+        let mut has = cls
+            .methods
+            .iter()
+            .any(|m| qualified_base_name(&m.func.name) == "compare");
+        if !has {
+            if let Some(exts) = index.extends.get(cls.name.as_str()) {
+                has = exts.iter().any(|f| qualified_base_name(&f.name) == "compare");
+            }
+        }
+        if !has {
+            if let Some(ps) = collect_parent_methods(cls, index) {
+                has = ps
+                    .iter()
+                    .any(|p| qualified_base_name(&p.sig.name) == "compare");
+            }
+        }
+        check_comparable_implementation(&cls.name, &direct, has, index, errors);
+    }
+
     // 6.2.4.1(9)：抽象类也不能依赖多个父接口的默认实现（无体声明不算实现）。
     if cls.is_abstract {
         check_abstract_class_default_conflicts(cls, index, errors);
@@ -6805,6 +6852,13 @@ fn member_base_name(name: &str) -> &str {
     name.strip_prefix("__get_")
         .or_else(|| name.strip_prefix("__set_"))
         .unwrap_or(name)
+}
+
+/// w127b：成员函数全名（`Type.method` / `Interface.method`）的末段基名
+/// （再去掉 getter/setter 前缀）。类/扩展/枚举成员名在 AST 中带类型前缀，
+/// 接口方法名可能不带；统一取末段后可比较。
+fn qualified_base_name(name: &str) -> &str {
+    member_base_name(name.rsplit('.').next().unwrap_or(name))
 }
 
 /// 沿字段/可选链回溯到表达式根的变量名或枚举类型名。
@@ -13378,6 +13432,50 @@ fn check_abstract_class_default_conflicts(
     );
 }
 
+/// w127b：标准库接口 `Comparable<T>` 的实现完整性。
+///
+/// cjc 1.0.5 实测：类型声明 `<: Comparable<T>` 而未提供 `compare` 方法时，在
+/// 类型定义处报错（`class 'Foo' missing abstract modifier, otherwise abstract
+/// function or property should be implemented`，note
+/// `unimplemented interface function compare`）。标准库接口不进入
+/// `ProgramIndex.interfaces`，既有 `check_abstract_methods_implemented` 覆盖不到；
+/// 此处仅对 `Comparable` 做最小完备性判定——自身方法 / 扩展方法 / 父类型继承
+/// 方法 / 其它父接口默认实现中任一名为 `compare` 即视为满足，避免误伤。
+fn check_comparable_implementation(
+    owner: &str,
+    direct_supers: &[(String, Vec<Type>)],
+    has_compare: bool,
+    index: &ProgramIndex<'_>,
+    errors: &mut Vec<SemanticError>,
+) {
+    if has_compare {
+        return;
+    }
+    if !direct_supers
+        .iter()
+        .any(|(n, args)| n == "Comparable" && args.len() == 1)
+    {
+        return;
+    }
+    // 其它父接口若为 `compare` 提供默认实现，也可满足 Comparable 的实现要求。
+    let iface_default_compare = direct_supers.iter().any(|(n, _)| {
+        index.interfaces.get(n.as_str()).map_or(false, |i| {
+            i.methods.iter().any(|m| {
+                qualified_base_name(&m.name) == "compare" && m.default_body.is_some()
+            })
+        })
+    });
+    if iface_default_compare {
+        return;
+    }
+    errors.push(SemanticError {
+        message: format!(
+            "类型 '{}' 未正确实现接口方法 'compare'（缺少实现；cjc: unimplemented interface function compare）",
+            owner
+        ),
+    });
+}
+
 /// 非抽象类必须实现其（本地）接口的抽象方法。
 fn check_interface_implementation(
     cls: &ClassDef,
@@ -13578,6 +13676,21 @@ fn check_struct_interfaces<'a>(
     }
     if supers.is_empty() {
         return;
+    }
+    // w127b：Comparable<T> 实现完整性（不受后续 parent 解析失败影响）。
+    {
+        let direct: Vec<(String, Vec<Type>)> =
+            supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
+        let has_compare = program.functions.iter().any(|f| {
+            owner_name(&f.name) == Some(st.name.as_str())
+                && qualified_base_name(&f.name) == "compare"
+        }) || index
+            .extends
+            .get(st.name.as_str())
+            .map_or(false, |exts| {
+                exts.iter().any(|f| qualified_base_name(&f.name) == "compare")
+            });
+        check_comparable_implementation(&st.name, &direct, has_compare, index, errors);
     }
     let Some(parents) = collect_interface_methods_with_args(&supers, &st.type_params, index) else {
         return;
@@ -13784,6 +13897,21 @@ fn check_enum_interfaces<'a>(
     }
     if supers.is_empty() {
         return;
+    }
+    // w127b：Comparable<T> 实现完整性（不受后续 parent 解析失败影响）。
+    {
+        let direct: Vec<(String, Vec<Type>)> =
+            supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
+        let has_compare = program.functions.iter().any(|f| {
+            owner_name(&f.name) == Some(en.name.as_str())
+                && qualified_base_name(&f.name) == "compare"
+        }) || index
+            .extends
+            .get(en.name.as_str())
+            .map_or(false, |exts| {
+                exts.iter().any(|f| qualified_base_name(&f.name) == "compare")
+            });
+        check_comparable_implementation(&en.name, &direct, has_compare, index, errors);
     }
     let Some(parents) = collect_interface_methods_with_args(&supers, &en.type_params, index) else {
         return;
@@ -24038,8 +24166,14 @@ fn check_struct_this_calls(
 }
 
 /// 2.1.10.2(41)：字段初始值中直接构造同类型实例会导致无限递归。
+/// w127c：仅约束**实例**字段。`static let/var` 的初始值在类型静态初始化时
+/// 构造同类型实例是合法的（cjc 1.0.5 实测 `static let origin = Vec2(0, 0)`
+/// 编译运行均通过），不参与实例构造链，故跳过 is_static 字段。
 fn check_struct_field_self_ctor(st: &crate::ast::StructDef, errors: &mut Vec<SemanticError>) {
     for f in &st.fields {
+        if f.is_static {
+            continue;
+        }
         let Some(d) = &f.default else { continue };
         let mut found = false;
         walk_expr(d, &mut |e| {
