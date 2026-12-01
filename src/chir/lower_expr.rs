@@ -24357,6 +24357,7 @@ impl<'a> LoweringContext<'a> {
                             nested.push(crate::chir::NestedTagCheck {
                                 ptr_path: ipath,
                                 discriminant: disc as i32,
+                                deref: ed.has_payload(),
                             });
                             return;
                         }
@@ -24406,10 +24407,11 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Pattern::Variant { enum_name, variant_name, payload } => {
                 // 内层枚举：载荷槽（末端指针 +4）存内层枚举实例指针；
                 // 先按载荷静态类型解析内层枚举，再登记 tag 判别。
-                let (disc, inner_ty) = {
+                let (disc, inner_ty, inner_has_payload) = {
                     let mut disc = 0i32;
                     let mut inner_ty: Option<Type> = None;
                     let mut found: Option<&crate::ast::EnumDef> = None;
+                    let mut has_payload = true;
                     if let Some(t) = payload_ty {
                         if let Some(en) = self.enum_name_of_subject(t) {
                             if let Some(ed) = self.enum_defs.iter()
@@ -24428,20 +24430,23 @@ impl<'a> LoweringContext<'a> {
                         disc = ed.variant_index(variant_name).unwrap_or(0) as i32;
                         inner_ty = ed.variant_payload(variant_name).cloned()
                             .map(|t| self.specialize_payload_type(&t, &ed.name, payload_ty));
+                        // w130c：纯无载荷内层枚举以 tag 内联存储，无需解引用。
+                        has_payload = ed.has_payload();
                     }
                     // 内建 Option<T>：内层载荷以 T 为准（合成定义载荷是 Int64 占位）。
                     if let Some(t) = payload_ty {
                         if let Some(t_inner) = Self::option_payload_type(t) {
                             if variant_name == "Some" {
                                 inner_ty = Some(t_inner);
+                                has_payload = true;
                             }
                         }
                     }
-                    (disc, inner_ty)
+                    (disc, inner_ty, has_payload)
                 };
                 let mut ipath = path.to_vec();
                 ipath.push(4);
-                nested.push(crate::chir::NestedTagCheck { ptr_path: ipath.clone(), discriminant: disc });
+                nested.push(crate::chir::NestedTagCheck { ptr_path: ipath.clone(), discriminant: disc, deref: inner_has_payload });
                 if let Some(inner) = payload {
                     self.collect_payload_binds(inner, inner_ty.as_ref(), &ipath, out, nested);
                 }
@@ -31942,6 +31947,36 @@ mod tests {
             }
             other => panic!("裸变体名应解析为 Variant，实际 {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_w130c_nested_nullary_enum_tag_check_no_deref() {
+        // w130c：内层为纯无载荷枚举时，载荷槽内联 tag，嵌套判别不应再解引用。
+        // 此前一律解引用，使 `match (Option<Color>) { case Some(Red).. case Some(Green).. }`
+        // 中 Green 误命中 Red。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new();
+        let fp = HashMap::new();
+        let so = HashMap::new();
+        let co = HashMap::new();
+        let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        ctx.enum_defs = vec![color_enum()];
+        let mut out = Vec::new();
+        let mut nested = Vec::new();
+        ctx.collect_payload_binds(
+            &crate::ast::Pattern::Binding("Green".to_string()),
+            Some(&Type::Struct("Color".to_string(), vec![])),
+            &[],
+            &mut out,
+            &mut nested,
+        );
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].discriminant, 1);
+        assert!(
+            !nested[0].deref,
+            "nullary 内层枚举应直接比较内联 tag，不解引用"
+        );
     }
 
     #[test]

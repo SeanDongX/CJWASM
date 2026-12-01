@@ -1058,6 +1058,8 @@ impl CHIRCodeGen {
             "Invalid utf8 byte sequence.",
             // w70b（项 4）：String 切片区间越界的动态消息片段（对齐 cjc 1.0.5）。
             "Invalid range start: ", " or end: ",
+            // w130c：String 单字节下标越界动态消息片段（对齐 cjc 1.0.5）。
+            "The length of the string is ",
         ] {
             self.intern_string(m);
         }
@@ -2287,7 +2289,7 @@ impl CHIRCodeGen {
         codes.function(&Self::build_rt_str_count());
         codes.function(&Self::build_rt_str_compare());
         codes.function(&Self::build_rt_str_lines(alloc_idx, substring_idx));
-        codes.function(&Self::build_rt_str_byte_at());
+        codes.function(&self.build_rt_str_byte_at());
         codes.function(&Self::build_rt_rune_to_str(alloc_idx));
         // ── w55c: HashMap<String,_> 内容哈希助手（顺序须与 RT_NAMES 一致）──
         let str_hash_idx = self.func_indices[RT_STR_HASH];
@@ -7283,10 +7285,64 @@ impl CHIRCodeGen {
     // 字符串布局：[len: i32 @0][utf8 bytes @4]；数组布局：[len: i32 @0][elems @4]
 
     /// __str_byte_at(str: i32, idx: i64) -> i32：读取第 idx 个字节（UInt8）。
-    fn build_rt_str_byte_at() -> wasm_encoder::Function {
+    /// w130c：越界（idx<0 或 idx>=len）抛 IndexOutOfBoundsException，消息对齐
+    /// cjc 1.0.5：“The length of the string is <len>, but the index is <idx>.”
+    /// locals: 2=len, 3=exc, 4=msg
+    fn build_rt_str_byte_at(&self) -> wasm_encoder::Function {
         use wasm_encoder::Instruction as I;
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
-        let mut f = wasm_encoder::Function::new(vec![]);
+        let mut f = wasm_encoder::Function::new(vec![(3, ValType::I32)]);
+        // len = str[0]
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Load(mem(0, 2)));
+        f.instruction(&I::LocalSet(2));
+        // idx < 0 || idx >= len → 抛 IndexOutOfBoundsException
+        f.instruction(&I::LocalGet(1));
+        f.instruction(&I::I64Const(0));
+        f.instruction(&I::I64LtS);
+        f.instruction(&I::LocalGet(1));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I64ExtendI32S);
+        f.instruction(&I::I64GeS);
+        f.instruction(&I::I32Or);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        {
+            let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
+            let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
+            let prefix = self
+                .string_addresses
+                .get("The length of the string is ")
+                .copied()
+                .unwrap_or(0) as i32;
+            let mid = self
+                .string_addresses
+                .get(", but the index is ")
+                .copied()
+                .unwrap_or(0) as i32;
+            let dot = self.string_addresses.get(".").copied().unwrap_or(0) as i32;
+            f.instruction(&I::I32Const(prefix));
+            f.instruction(&I::LocalGet(2));
+            f.instruction(&I::I64ExtendI32S);
+            f.instruction(&I::Call(i64s));
+            f.instruction(&I::Call(concat));
+            f.instruction(&I::I32Const(mid));
+            f.instruction(&I::Call(concat));
+            f.instruction(&I::LocalGet(1));
+            f.instruction(&I::Call(i64s));
+            f.instruction(&I::Call(concat));
+            f.instruction(&I::I32Const(dot));
+            f.instruction(&I::Call(concat));
+            f.instruction(&I::LocalSet(4));
+            self.emit_raise_exc_msg_local(
+                &mut f,
+                3,
+                4,
+                "IndexOutOfBoundsException",
+                Some(ValType::I32),
+            );
+        }
+        f.instruction(&I::End);
+        // addr = str + 4 + (idx as i32); load8u
         f.instruction(&I::LocalGet(0));
         f.instruction(&I::I32Const(4));
         f.instruction(&I::I32Add);
@@ -14475,7 +14531,11 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::I32Add);
                 func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
             }
-            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+            // w130c：含载荷枚举沿指针链解引用读对象 tag；纯无载荷枚举的槽值
+            // 即内联 tag，跳过解引用直接比较（此前把 tag 当指针读，误命中）。
+            if c.deref {
+                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+            }
             func.instruction(&Instruction::I32Const(c.discriminant));
             func.instruction(&Instruction::I32Eq);
             func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));

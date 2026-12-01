@@ -1010,6 +1010,160 @@ pub fn check_static_field_init_order_per_file<'a, I: IntoIterator<Item = &'a Pro
     Err(format!("语义错误: {}", msgs.join("; ")))
 }
 
+/// w130b：3.3.2.2(9)/(10) 的**跨文件初始化依赖环**（cjc: file circular dependency）。
+///
+/// cjc 1.0.5 实测（03/03/02/02 a09_07）：`test.cj` 的顶层变量初始化式引用
+/// `aux.cj` 中声明的类型 `C1`（`var g = C1.sVar`），而 `aux.cj` 的 `struct S1`
+/// 静态字段初始化式又引用 `test.cj` 的顶层变量 `g` 时，报
+/// `aux.cj and test.cj might have file circular dependency`。
+///
+/// w117c 的合并后检查只追踪顶层变量之间的**值**依赖；本检查在同一包内把
+/// 初始化式（顶层变量初值 + class/struct 静态字段初值 + class `static init` 块）
+/// 引用的**类型名**与**变量名**一并映射到源文件，构建文件级依赖图并按环报错。
+/// 仅显式多文件编译时调用；不同 package 之间不建边（各包独立初始化序），
+/// 与 cjc 的 file 级判定粒度一致。
+pub fn check_cross_file_initializer_cycles(units: &[(String, Program)]) -> Vec<String> {
+    use crate::sema::{collect_expr_direct_refs, collect_stmt_direct_refs};
+    use std::collections::{HashMap, HashSet};
+
+    if units.len() < 2 {
+        return Vec::new();
+    }
+
+    // 归一化包名：None 与 "default" 都视为默认根包。
+    fn pkg_of(p: &Program) -> Option<&str> {
+        match p.package_name.as_deref() {
+            None | Some("default") => None,
+            Some(x) => Some(x),
+        }
+    }
+
+    // 名字 → 声明所在的文件下标（同名出现在多个文件时视为歧义，跳过）。
+    let mut value_owners: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut type_owners: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, (_, p)) in units.iter().enumerate() {
+        for c in &p.constants {
+            value_owners.entry(c.name.as_str()).or_default().push(i);
+        }
+        for s in &p.structs {
+            type_owners.entry(s.name.as_str()).or_default().push(i);
+        }
+        for e in &p.enums {
+            type_owners.entry(e.name.as_str()).or_default().push(i);
+        }
+        for c in &p.classes {
+            type_owners.entry(c.name.as_str()).or_default().push(i);
+        }
+        for it in &p.interfaces {
+            type_owners.entry(it.name.as_str()).or_default().push(i);
+        }
+        for (n, _) in &p.type_aliases {
+            type_owners.entry(n.as_str()).or_default().push(i);
+        }
+    }
+
+    // 文件级依赖图：i → 其初始化式引用的其它文件集合。
+    let mut edges: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for (i, (_, p)) in units.iter().enumerate() {
+        let mut refs: Vec<String> = Vec::new();
+        for c in &p.constants {
+            collect_expr_direct_refs(&c.init, &mut refs);
+        }
+        for st in &p.structs {
+            for f in st.fields.iter().filter(|f| f.is_static) {
+                if let Some(d) = &f.default {
+                    collect_expr_direct_refs(d, &mut refs);
+                }
+            }
+        }
+        for cl in &p.classes {
+            for f in cl.fields.iter().filter(|f| f.is_static) {
+                if let Some(d) = &f.default {
+                    collect_expr_direct_refs(d, &mut refs);
+                }
+            }
+            if let Some(stmts) = &cl.static_init {
+                for s in stmts {
+                    collect_stmt_direct_refs(s, &mut refs);
+                }
+            }
+        }
+        for r in refs {
+            let owners = match value_owners.get(r.as_str()) {
+                Some(v) if v.len() == 1 => v,
+                _ => match type_owners.get(r.as_str()) {
+                    Some(v) if v.len() == 1 => v,
+                    _ => continue,
+                },
+            };
+            let &j = &owners[0];
+            if j != i && pkg_of(&units[i].1) == pkg_of(&units[j].1) {
+                edges.entry(i).or_default().insert(j);
+            }
+        }
+    }
+
+    // DFS 着色找环（0=白 1=灰 2=黑）。
+    let mut color: HashMap<usize, u8> = HashMap::new();
+    let mut in_cycle: HashSet<usize> = HashSet::new();
+    fn dfs(
+        f: usize,
+        edges: &HashMap<usize, HashSet<usize>>,
+        color: &mut HashMap<usize, u8>,
+        stack: &mut Vec<usize>,
+        in_cycle: &mut HashSet<usize>,
+    ) {
+        color.insert(f, 1);
+        stack.push(f);
+        if let Some(nexts) = edges.get(&f) {
+            let mut list: Vec<usize> = nexts.iter().copied().collect();
+            list.sort_unstable();
+            for g in list {
+                match color.get(&g).copied().unwrap_or(0) {
+                    0 => dfs(g, edges, color, stack, in_cycle),
+                    1 => {
+                        if let Some(pos) = stack.iter().position(|&x| x == g) {
+                            for &n in &stack[pos..] {
+                                in_cycle.insert(n);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        color.insert(f, 2);
+    }
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_unstable();
+    for f in order {
+        if color.get(&f).copied().unwrap_or(0) == 0 {
+            let mut stack = Vec::new();
+            dfs(f, &edges, &mut color, &mut stack, &mut in_cycle);
+        }
+    }
+    if in_cycle.is_empty() {
+        return Vec::new();
+    }
+
+    let mut names: Vec<String> = in_cycle
+        .iter()
+        .map(|&i| {
+            Path::new(&units[i].0)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| units[i].0.clone())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    vec![format!(
+        "跨文件初始化依赖形成循环（3.3.2.2(9)/(10)）：{} 可能存在文件循环依赖（cjc: file circular dependency）",
+        names.join(", ")
+    )]
+}
+
 /// 合并多个 Program AST 为一个
 pub fn merge_programs(programs: Vec<Program>) -> Program {
     let mut merged = Program {
@@ -3885,6 +4039,31 @@ extend<T> Array<T> <: SortByExtension<T> {
         let prog2 = parse_source(source2).unwrap();
         let merged = merge_programs(vec![prog1, prog2]);
         assert_eq!(merged.functions.len(), 2);
+    }
+
+    // w130b：跨文件初始化依赖环（3.3.2.2(9)/(10)）。
+    #[test]
+    fn test_w130b_cross_file_initializer_cycle() {
+        let main_src = "var gInt1: Int32 = C1.sVar\nmain() {}";
+        let aux_cycle = "public class C1 { public static var sVar: Int32 = 0 }\n\
+                         public struct S1 { public static var sVar: Int32 = gInt1 }";
+        let units = vec![
+            ("main.cj".to_string(), parse_source_ast(main_src).expect("parse main")),
+            ("aux.cj".to_string(), parse_source_ast(aux_cycle).expect("parse aux")),
+        ];
+        let errs = check_cross_file_initializer_cycles(&units);
+        assert_eq!(errs.len(), 1, "应检测到跨文件初始化环: {:?}", errs);
+
+        // 单向依赖（aux 静态字段仅字面量）不构成环。
+        let aux_acyclic = "public class C1 { public static var sVar: Int32 = 7 }";
+        let units2 = vec![
+            ("main.cj".to_string(), parse_source_ast(main_src).expect("parse main")),
+            ("aux.cj".to_string(), parse_source_ast(aux_acyclic).expect("parse aux")),
+        ];
+        assert!(
+            check_cross_file_initializer_cycles(&units2).is_empty(),
+            "单向依赖不应报环"
+        );
     }
 
     #[test]

@@ -56,6 +56,8 @@ mod w128c_tests;
 mod w128b_tests;
 #[cfg(test)]
 mod w123a_tests;
+#[cfg(test)]
+mod w130c_tests;
 use std::collections::HashMap;
 
 /// 语义分析上下文：保存预分析推断出的类型信息
@@ -6548,7 +6550,7 @@ fn collect_expr_nested_local_names(expr: &Expr, out: &mut HashSet<String>) {
 }
 
 /// 收集语句直接表达式中的标识符引用（不进入嵌套块 / lambda / match 分支）。
-fn collect_stmt_direct_refs(stmt: &Stmt, out: &mut Vec<String>) {
+pub(crate) fn collect_stmt_direct_refs(stmt: &Stmt, out: &mut Vec<String>) {
     match stmt {
         Stmt::Let { value, .. } | Stmt::Var { value, .. } => collect_expr_direct_refs(value, out),
         Stmt::Const { value, .. } => collect_expr_direct_refs(value, out),
@@ -6572,7 +6574,7 @@ fn collect_stmt_direct_refs(stmt: &Stmt, out: &mut Vec<String>) {
     }
 }
 
-fn collect_expr_direct_refs(expr: &Expr, out: &mut Vec<String>) {
+pub(crate) fn collect_expr_direct_refs(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Var(name) => out.push(name.clone()),
         Expr::Call {

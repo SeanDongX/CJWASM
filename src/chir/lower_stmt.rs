@@ -2356,7 +2356,26 @@ impl<'a> LoweringContext<'a> {
         }
         let (func_idx, key, arity) = match found {
             Some(f) => f,
-            None => return Ok(None),
+            None => {
+                // w130c：接口默认方法/抽象模板方法体内裸写抽象 mut prop——
+                // 静态类链上无 setter 实现（只有实现类有 `Cls.__set_x`），
+                // 改按接收者运行期 type-id 虚派发（与读侧 `__get_x` 一致）。
+                // 例：`interface I { mut prop count: Int64; func bump() {
+                // count = count + 1 } }`。
+                if let Some(this_idx) = this_idx {
+                    if let Some(owner_name) = chain.first().cloned() {
+                        if let Some(stmt) = self.try_lower_virtual_property_set(
+                            &owner_name,
+                            name,
+                            this_idx,
+                            value,
+                        )? {
+                            return Ok(Some(stmt));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
         };
         let (param_tys, param_ast_tys): (Vec<wasm_encoder::ValType>, Vec<crate::ast::Type>) = {
             let keya = format!("{}${}", key, arity);
@@ -2413,6 +2432,74 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Unit,
             wasm_encoder::ValType::I32,
         ))))
+    }
+
+    /// w130c：接口默认方法/抽象模板方法体内裸写抽象 mut prop 的虚派发 setter。
+    /// 静态类型为接口时，声明处只有抽象 prop、无 `__set_x` 实现，setter 分属各
+    /// 实现类；按接收者运行期 type-id 在实现者中派发 `Cls.__set_x$2(this, value)`。
+    fn try_lower_virtual_property_set(
+        &mut self,
+        owner: &str,
+        name: &str,
+        this_idx: u32,
+        value: &crate::ast::Expr,
+    ) -> Result<Option<CHIRStmt>, String> {
+        let setter_field = format!("__set_{}", name);
+        if !self.has_dispatch_candidates(owner, &setter_field, 2) {
+            return Ok(None);
+        }
+        // 候选接收者类：owner 的子类型（接口 → 实现类）。
+        let mut cands: Vec<String> = Vec::new();
+        for c in self.class_dispatch.all_classes.iter() {
+            if self.class_dispatch.generic_templates.contains(c) {
+                continue;
+            }
+            if self.class_dispatch.is_subtype(c, owner) {
+                cands.push(c.clone());
+            }
+        }
+        // 值期望类型：沿候选类找 setter 第二形参，否则退回 RHS 推断。
+        let mut expected_ty: Option<crate::ast::Type> = None;
+        for c in &cands {
+            if let Some(sig) = self
+                .type_ctx
+                .functions
+                .get(&format!("{}.{}$2", c, setter_field))
+            {
+                expected_ty = sig.params.get(1).cloned();
+                break;
+            }
+        }
+        if expected_ty.is_none() {
+            expected_ty = self.type_ctx.infer_expr(value).ok();
+        }
+        let recv = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Local(this_idx),
+            crate::ast::Type::Struct(owner.to_string(), vec![]),
+            wasm_encoder::ValType::I32,
+        );
+        let mut val = match &expected_ty {
+            Some(t) => self.lower_expr_expected(value, Some(t))?,
+            None => self.lower_expr(value)?,
+        };
+        if let Some(t) = &expected_ty {
+            val = self.coerce_value_to_any(val, Some(t));
+            let w = match t {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                t => t.to_wasm(),
+            };
+            val = self.insert_cast_if_needed(val, w);
+        }
+        if let Some(e) = self.build_virtual_dispatch(
+            owner,
+            &setter_field,
+            vec![recv, val],
+            crate::ast::Type::Unit,
+            wasm_encoder::ValType::I32,
+        ) {
+            return Ok(Some(CHIRStmt::Expr(e)));
+        }
+        Ok(None)
     }
 
     /// w88b：`super.field = v` —— 父类 prop setter（非虚）或父类普通字段写入。

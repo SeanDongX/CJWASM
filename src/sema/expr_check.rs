@@ -1904,6 +1904,9 @@ struct FreeFuncSig {
     /// 是否含命名形参（`p.is_named`）。含命名形参时位置计数无法判定整体可接受性，
     /// 显式类型实参计数检查对此类重载保守跳过。
     has_named: bool,
+    /// w130b：显式标注的返回类型（AST 形态）。用于重载函数名作为函数类型实参时
+    /// 的返回协变匹配；未标注（推断/Unit）记 `None`，匹配时保守跳过该重载。
+    ret_ast: Option<Type>,
 }
 
 /// 用户类型类别（用于 prelude 子类型关系与成员访问规则判定）。
@@ -2540,6 +2543,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                 type_params: f.type_params.len(),
                 type_param_names: f.type_params.clone(),
                 has_named,
+                ret_ast: f.return_type.clone(),
             });
     }
     // 唯一非泛型顶层函数的函数类型（用于 2.1.11.2(8) 与枚举构造器同名的函数作值）。
@@ -7256,6 +7260,194 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w130b：10.1.2.1 重载决议——重载函数名作为实参、且形参为显式函数类型时，
+    /// 若**按最具体重载**选定后的形参函数类型能被多个重载满足（形参逆变、返回
+    /// 协变），cjc 报歧义（`ambiguous match for reference 'g'`，03/03/03 a02_02）。
+    ///
+    /// 仅单文件严格作用域（strict_scope，全部重载可见）判定。为不误伤正例：
+    ///   - 其余实参类型必须**确定**（Unknown 直接放弃），且可赋给该形参；
+    ///   - 适用的多个重载若无法确定唯一最具体者（或最具体比较不确定）则放弃；
+    ///   - `f(g, Sub())` 这类由更具体重载消歧的调用不报错（cjc 接受）。
+    fn check_overloaded_fn_arg_ambiguity(&mut self, callee: &str, arg_tys: &[Ty], args: &[Expr]) {
+        if !self.strict_scope {
+            return;
+        }
+        let Some(callee_sigs) = self.free_func_sigs.get(callee).cloned() else {
+            return;
+        };
+        // 与 check_free_func_arity 相同的完整性门槛：被调名只能是本地顶层函数。
+        if self.type_names.contains(callee)
+            || self.enum_names.contains(callee)
+            || self.globals.contains_key(callee)
+            || self.local_func_names.contains(callee)
+            || self.is_known_member_name(callee)
+            || self.has_any_method_named(callee)
+            || is_builtin_free_call_name(callee)
+        {
+            return;
+        }
+        // 任一候选含变长/命名/泛型形参时，可接受性与最具体性无法枚举，整体放弃。
+        if callee_sigs
+            .iter()
+            .any(|s| s.variadic || s.has_named || s.type_params > 0)
+        {
+            return;
+        }
+        for (i, arg) in args.iter().enumerate() {
+            let Expr::Var(g) = arg else {
+                continue;
+            };
+            // 实参必须是未被遮蔽的重载自由函数名（`known_funcs` 含全部顶层函数名，
+            // 不能作为“非函数”依据；变量/局部函数/类型名遮蔽由下列集合排除）。
+            if self.lookup(g).is_some()
+                || self.local_func_names.contains(g)
+                || self.type_names.contains(g)
+                || self.enum_names.contains(g)
+                || self.globals.contains_key(g)
+                || self.enum_ctor_candidates.contains_key(g)
+            {
+                continue;
+            }
+            let Some(gsigs) = self.free_func_sigs.get(g).cloned() else {
+                continue;
+            };
+            if gsigs.len() < 2 {
+                continue;
+            }
+            // 选取“适用且最具体”的 callee 重载：对其余每个位置都要求实参类型确定
+            // 且可赋给形参；随后按逐形参子类型关系筛掉被更具体者支配的候选。
+            let mut applicable: Vec<&FreeFuncSig> = Vec::new();
+            'cand: for s in &callee_sigs {
+                if s.positional != args.len() {
+                    continue;
+                }
+                for (j, at) in arg_tys.iter().enumerate() {
+                    if j == i {
+                        continue;
+                    }
+                    match s.positional_types.get(j) {
+                        Some(pt) if self.definite_ty_assignable(at, pt) => {}
+                        _ => continue 'cand,
+                    }
+                }
+                if !matches!(
+                    s.positional_ast_types.get(i),
+                    Some(Type::Function { .. })
+                ) {
+                    continue;
+                }
+                applicable.push(s);
+            }
+            if applicable.is_empty() {
+                continue;
+            }
+            let mut maximal: Vec<usize> = Vec::new();
+            for (ai, a) in applicable.iter().enumerate() {
+                let dominated = applicable
+                    .iter()
+                    .enumerate()
+                    .any(|(bi, b)| bi != ai && self.sig_more_specific(b, a));
+                if !dominated {
+                    maximal.push(ai);
+                }
+            }
+            if maximal.len() != 1 {
+                continue;
+            }
+            let s = applicable[maximal[0]];
+            let Some(Type::Function { params: rp, ret: rr }) = s.positional_ast_types.get(i)
+            else {
+                continue;
+            };
+            let Some(rr) = rr.as_ref() else {
+                continue;
+            };
+            let mut matched = 0usize;
+            for gs in &gsigs {
+                if gs.variadic || gs.has_named || gs.type_params > 0 {
+                    continue;
+                }
+                if gs.positional_ast_types.len() != rp.len() {
+                    continue;
+                }
+                let Some(gret) = gs.ret_ast.as_ref() else {
+                    continue;
+                };
+                // 形参逆变：要求的形参类型须是重载形参类型的子类型。
+                let params_ok = rp
+                    .iter()
+                    .zip(&gs.positional_ast_types)
+                    .all(|(ap, gp)| self.definite_ast_subtype(ap, gp));
+                if !params_ok {
+                    continue;
+                }
+                // 返回协变：重载返回类型须是要求返回类型的子类型。
+                if !self.definite_ast_subtype(gret, rr) {
+                    continue;
+                }
+                matched += 1;
+            }
+            if matched >= 2 {
+                self.err(format!(
+                    "重载函数 '{}' 作为函数类型实参存在歧义（10.1.2.1 重载决议）",
+                    g
+                ));
+                return;
+            }
+        }
+    }
+
+    /// w130b：`a` 是否严格比 `b` 更具体（逐位置 `a[i] <: b[i]` 且至少一位严格）。
+    /// 任一位置无法确定子类型关系时返回 false（保守）。
+    fn sig_more_specific(&self, a: &FreeFuncSig, b: &FreeFuncSig) -> bool {
+        if a.positional_ast_types.len() != b.positional_ast_types.len() {
+            return false;
+        }
+        let mut strict = false;
+        for (pa, pb) in a.positional_ast_types.iter().zip(&b.positional_ast_types) {
+            if pa == pb {
+                continue;
+            }
+            if !self.definite_ast_subtype(pa, pb) {
+                return false;
+            }
+            strict = true;
+        }
+        strict
+    }
+
+    /// w130b：实参类型确定可赋给形参类型（用于重载适用性筛选）。Unknown 一律
+    /// 视为不确定并返回 false。
+    fn definite_ty_assignable(&self, arg: &Ty, param: &Ty) -> bool {
+        match (arg, param) {
+            (Ty::Unknown, _) | (_, Ty::Unknown) => false,
+            (Ty::User(a), Ty::User(b)) => {
+                subtype_relation(a, b, &self.type_kinds, &self.user_parents) == Some(true)
+            }
+            (Ty::IntLit, p) => p.is_numeric() || p.is_float(),
+            (Ty::FloatLit, p) => p.is_float(),
+            (a, b) => a == b,
+        }
+    }
+
+    /// w130b：确定性的 AST 类型子类型判定（用于重载函数类型匹配）。仅在能够
+    /// 确定时返回 true；所有不确定情形返回 false（保守，避免误报歧义）。
+    fn definite_ast_subtype(&self, sub: &Type, sup: &Type) -> bool {
+        if sub == sup {
+            return true;
+        }
+        match (sub, sup) {
+            // Nothing 是所有类型的子类型。
+            (Type::Nothing, _) => true,
+            // 同实参个数的用户类型（无类型实参）：走继承图判定。
+            (Type::Struct(a, aa), Type::Struct(b, bb)) if aa.is_empty() && bb.is_empty() => {
+                subtype_relation(a, b, &self.type_kinds, &self.user_parents) == Some(true)
+            }
+            // 基础类型不同名（含函数类型嵌套等）一律不确定。
+            _ => false,
+        }
+    }
+
     /// w115a：类型名是否可能作为泛型容器/用户泛型类型的头名。用于限定泛型
     /// 实参不变性判定的适用范围（只比较确有类型实参的容器/用户泛型类型）。
     fn is_generic_container_head(&self, name: &str) -> bool {
@@ -10565,6 +10757,59 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w130a：`t` 是否为 class/interface 等引用类型（排除 struct/enum 值类型）。
+    fn is_class_ref_ty(&self, t: &Ty) -> bool {
+        matches!(
+            t,
+            Ty::User(n) if !self.struct_names.contains(n) && !self.enum_names.contains(n)
+        )
+    }
+
+    /// w130a：无实例字段的确定标量载荷类型（`Option<Int64>?.v` 解出的 recv）。
+    fn is_scalar_payload_ty(t: &Ty) -> bool {
+        matches!(
+            t,
+            Ty::Int8
+                | Ty::Int16
+                | Ty::Int32
+                | Ty::Int64
+                | Ty::IntNative
+                | Ty::UInt8
+                | Ty::UInt16
+                | Ty::UInt32
+                | Ty::UInt64
+                | Ty::UIntNative
+                | Ty::Float16
+                | Ty::Float32
+                | Ty::Float64
+                | Ty::Bool
+                | Ty::Rune
+                | Ty::Unit
+                | Ty::IntLit
+                | Ty::FloatLit
+        )
+    }
+
+    /// w130a：p6 方言单段可选链 `变量?.标量成员`——返回其 base 类型名，供
+    /// 续接检查（`.x` / `.m()` / `[i]`）拒收判断。非该形态返回 None。
+    fn class_dialect_optchain_base(&self, e: &crate::ast::Expr) -> Option<String> {
+        let (object, field) = match e {
+            crate::ast::Expr::OptionalChain { object, field, .. } => (object, field),
+            _ => return None,
+        };
+        if !matches!(object.as_ref(), crate::ast::Expr::Var(_)) {
+            return None;
+        }
+        let base = self.deq_ty(object);
+        if !self.is_class_ref_ty(&base) {
+            return None;
+        }
+        match self.user_field_ty(&base, field) {
+            Some(t) if t.is_definite() && !Self::is_scalar_payload_ty(&t) => None,
+            _ => Some(base.name().to_string()),
+        }
+    }
+
     /// 是否为参与 `if` 分支公共超类型判定的标量类型（数值/Bool/Rune/String/Unit 及字面量）。
     fn is_scalar_branch_ty(t: &Ty) -> bool {
         matches!(
@@ -10954,7 +11199,9 @@ impl<'a> Checker<'a> {
                 .filter(|a| a.guard.is_none())
                 .map(|a| &a.pattern)
                 .collect();
-            if !option_patterns_cover(&unguarded, sel_ty, &self.enum_variants) {
+            if !option_patterns_cover(&unguarded, sel_ty, &self.enum_variants)
+                && !self.option_some_payload_enum_covered(&unguarded, sel_ty)
+            {
                 // 缺失项提示：顶层无 None 臂 → None；否则视为 Some 覆盖不完整。
                 let has_none = unguarded.iter().any(|p| {
                     matches!(
@@ -11073,6 +11320,81 @@ impl<'a> Checker<'a> {
         } else {
             Some((e, missing))
         }
+    }
+
+    /// w130c：`match (o)` 选择子为 `Option<E>`（E 为用户枚举）时，`None` 臂加
+    /// `Some(各变体)` 臂即穷尽——`some` 载荷模式集合完整覆盖 E 的全部变体。
+    /// 旧实现只对 Option 载荷（`Option<Option<T>>`）递归判定，用户枚举载荷的
+    /// `Some(A) | Some(B)` 被误报“缺少 Some”。此处保守判定：仅当载荷静态类型
+    /// 为用户枚举、且全部无守卫 Some 载荷模式的变体引用归属同一枚举并覆盖其
+    /// 全部变体时返回 true；任何不确定（引用为空/跨枚举/变体集合缺失）均 false。
+    fn option_some_payload_enum_covered(&self, pats: &[&Pattern], sel: &Ty) -> bool {
+        let payload_ty = match sel {
+            Ty::Option(u) => u.as_ref(),
+            _ => return false,
+        };
+        let mut none = false;
+        let mut somes: Vec<Option<&Pattern>> = Vec::new();
+        for p in pats {
+            collect_option_parts(p, &mut none, &mut somes);
+        }
+        // 顶层 None 必须由守卫外臂覆盖（调用方已剔除守卫臂）。
+        if !none {
+            return false;
+        }
+        let payloads: Vec<&Pattern> = somes.into_iter().filter_map(|x| x).collect();
+        if payloads.is_empty() {
+            return false;
+        }
+        // Option<Option<T>>：对 Some 载荷（模式集合）递归判定。
+        if matches!(payload_ty, Ty::Option(_)) {
+            if payloads
+                .iter()
+                .any(|p| pattern_is_enum_catch_all(p, &self.enum_variants))
+            {
+                return true;
+            }
+            return self.option_some_payload_enum_covered(&payloads, payload_ty);
+        }
+        // 仅处理明确的用户枚举载荷，且其变体集合已登记。
+        let payload_enum = match payload_ty {
+            Ty::User(n) if self.enum_variant_sets.contains_key(n) => n.clone(),
+            _ => return false,
+        };
+        let mut refs: Vec<String> = Vec::new();
+        let mut covered: HashSet<String> = HashSet::new();
+        for p in &payloads {
+            collect_pattern_variant_refs(p, &self.enum_variants, &mut refs);
+            collect_fully_covered_variants(
+                p,
+                &self.enum_variants,
+                &self.enum_variant_arity,
+                &mut covered,
+            );
+        }
+        if refs.is_empty() {
+            return false;
+        }
+        let mut enum_nm: Option<String> = None;
+        for r in &refs {
+            let Some(e) = self.variant_enum.get(r) else {
+                return false;
+            };
+            match &enum_nm {
+                None => enum_nm = Some(e.clone()),
+                Some(x) if x == e => {}
+                Some(_) => return false,
+            }
+        }
+        let Some(e) = enum_nm else { return false; };
+        // 载荷模式引用的枚举必须与选择子的载荷枚举一致，避免跨枚举误判穷尽。
+        if e != payload_enum {
+            return false;
+        }
+        let Some(vs) = self.enum_variant_sets.get(&e) else {
+            return false;
+        };
+        vs.iter().all(|(n, _)| covered.contains(n))
     }
 
     /// 4.4(14)：带选择子的 `match` 对**整型**选择子必须穷尽。
@@ -14433,6 +14755,10 @@ impl<'a> Checker<'a> {
                 self.check_builtin_conversion(name, args, &arg_tys);
                 // 10.1.2.1：自由函数重载集完整时，位置实参个数/类型无法匹配任一重载则报错。
                 self.check_free_func_arity(name, &arg_tys, args, named_args);
+                // w130b：重载函数名作函数类型实参时的歧义判定（10.1.2.1）。
+                if named_args.is_empty() {
+                    self.check_overloaded_fn_arg_ambiguity(name, &arg_tys, args);
+                }
                 // w115a：泛型容器类型实参不变性（ArrayList<Getter<String>> 不能
                 // 赋给 ArrayList<Getter<Int64>>，cjc 报 mismatched types）。
                 self.check_free_generic_container_args(name, args);
@@ -14537,6 +14863,13 @@ impl<'a> Checker<'a> {
                 self.strict_member_obj_depth += 1;
                 let obj_ty = self.check_expr(object);
                 self.strict_member_obj_depth -= 1;
+                // w130a：p6 方言单段 `b?.f` 之后不得续接方法调用（同 Field 续接）。
+                if let Some(n) = self.class_dialect_optchain_base(object) {
+                    self.err(format!(
+                        "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                        n
+                    ));
+                }
                 // w90b（D3）：可选链方法调用 `obj?.m(args)`（解析器保留 optional
                 // 标志）要求接收者为 Option 类型。对确定非 Option 的接收者（含
                 // class/struct 实例）使用 `?.` 非法（4.13.4(9)）；未知类型保守放行。
@@ -15142,17 +15475,31 @@ impl<'a> Checker<'a> {
                 }
                 // 4.13.4(9)：`a?.b` 要求 a 为某个 Option<T>；对确定非 Option 的
                 // 基础表达式使用 `?.` 非法。
-                // 兼容项目既有方言：引用类型（class/interface）实例上的 `?.`
-                // （如 p6_new_features.cj 的 `b?.value`）按直接访问放行；仅对
-                // 值类型/聚合等确定非 Option 的基础报错（与官方负例 a02_02/a09_02 一致）。
+                // w130a：兼容 p6_new_features.cj 的 class 方言收窄为「局部变量 +
+                // 标量载荷成员 + 单段」这一最小形态（`b?.value`）；其余非 Option
+                // 引用类型 base（成员链结果、引用/未知成员、后续续接）按 cjc 拒收。
                 let base = self.deq_ty(object);
-                let class_base = matches!(&base, Ty::User(n) if !self.struct_names.contains(n));
-                if base.is_definite() && !matches!(base, Ty::Option(_)) && !class_base {
-                    self.err(format!(
-                        "可选链 '?.' 要求基础表达式为 Option 类型，当前为 '{}'（4.13.4(9)）",
-                        base.name()
-                    ));
-                    return Ty::Unknown;
+                if base.is_definite() && !matches!(base, Ty::Option(_)) {
+                    if self.is_class_ref_ty(&base) {
+                        let dialect_ok = matches!(object.as_ref(), Expr::Var(_))
+                            && match self.user_field_ty(&base, field) {
+                                Some(t) if t.is_definite() => Self::is_scalar_payload_ty(&t),
+                                _ => true,
+                            };
+                        if !dialect_ok {
+                            self.err(format!(
+                                "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                                base.name()
+                            ));
+                            return Ty::Unknown;
+                        }
+                    } else {
+                        self.err(format!(
+                            "可选链 '?.' 要求基础表达式为 Option 类型，当前为 '{}'（4.13.4(9)）",
+                            base.name()
+                        ));
+                        return Ty::Unknown;
+                    }
                 }
                 // 结果类型：Option<字段类型>（字段本身已是 Option 时保持 Option）。
                 if let Ty::Option(inner) = &base {
@@ -15179,6 +15526,10 @@ impl<'a> Checker<'a> {
                             "枚举 Option 没有实例成员 '{}'（可选链 '?.' 只解一层 Option，4.13.4(9)）",
                             field
                         ));
+                    } else if !is_universal_method(field) && Self::is_scalar_payload_ty(&recv) {
+                        // w130a：`?.` 解出的载荷是确定标量（数值/Bool/Rune/Unit），其上
+                        // 不存在实例字段（`Option<Int64>?.v`），cjc 报 undeclared identifier。
+                        self.err(format!("undeclared identifier '{}'", field));
                     }
                 }
                 Ty::Unknown
@@ -15188,6 +15539,14 @@ impl<'a> Checker<'a> {
                 self.strict_member_obj_depth += 1;
                 self.check_expr(object);
                 self.strict_member_obj_depth -= 1;
+                // w130a：p6 方言单段 `b?.f` 之后不得续接普通成员——cjc 对非
+                // Option base 的整条读链报 cannot use optional chaining。
+                if let Some(n) = self.class_dialect_optchain_base(object) {
+                    self.err(format!(
+                        "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                        n
+                    ));
+                }
                 // w37a（4.13.1(2)）：数字字面量上的成员访问窄化。
                 self.check_literal_member(object, field);
                 // 2.1.11.2：枚举构造值上访问构造器（`A(0).B`）非法。
@@ -15570,6 +15929,13 @@ impl<'a> Checker<'a> {
                 let base_ty = self.check_expr(array);
                 if is_try_arr {
                     self.try_suffix_depth -= 1;
+                }
+                // w130a：p6 方言单段 `b?.f` 之后不得续接下标（同 Field 续接）。
+                if let Some(n) = self.class_dialect_optchain_base(array) {
+                    self.err(format!(
+                        "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                        n
+                    ));
                 }
                 let idx_ty = {
                     // w27b：索引表达式处于开放范围合法的上下文（2.1.8.1(8)）。
@@ -20892,6 +21258,51 @@ mod tests {
         assert_ok("class B { var v = 1 } main() { let b = B(); let x = b?.v }");
     }
 
+    #[test]
+    fn test_w130a_read_chain_nonopt_base_and_scalar_payload() {
+        // p6 方言最小形态保留：class 局部变量 + 标量载荷成员 + 单段。
+        assert_ok("class B { var value: Int64 = 9 } main() { let b = B(); let v = b?.value }");
+        // base 非 Option 的读链续接（`.c`）：拒收（cjc cannot use optional chaining）。
+        assert_err(
+            "class C { var v = 9 }\n\
+             class B2 { var c = C() }\n\
+             class A { var b2 = B2() }\n\
+             main() { let a = A(); let z = a?.b2.c }",
+            "optional chaining on non-optional",
+        );
+        // 引用类型成员（非标量载荷）单段：拒收。
+        assert_err(
+            "class C { var v = 9 }\n\
+             class B2 { var c = C() }\n\
+             main() { let b = B2(); let z = b?.c }",
+            "optional chaining on non-optional",
+        );
+        // p6 方言单段之后续接方法调用 / 下标：拒收。
+        assert_err(
+            "class B { var value: Int64 = 9 }\n\
+             main() { let b = B(); let z = b?.value.toString() }",
+            "optional chaining on non-optional",
+        );
+        assert_err(
+            "class B { var n: Int64 = 9 }\n\
+             main() { let b = B(); let z = b?.n[0] }",
+            "optional chaining on non-optional",
+        );
+        // `?.` 解出标量载荷后取成员：拒收（cjc undeclared identifier）。
+        assert_err(
+            "class B2 { var c: ?Int64 = None }\n\
+             class A2 { var b2 = B2() }\n\
+             main() { let a = A2(); let z = a.b2.c?.v }",
+            "undeclared identifier",
+        );
+        assert_err(
+            "main() { let c: ?Int64 = Some(1); let z = c?.v }",
+            "undeclared identifier",
+        );
+        // Option<String> 的内建成员（size）不受标量载荷规则误伤。
+        assert_ok("main() { let s: ?String = Some(\"abcd\"); let z = s?.size }");
+    }
+
 
     #[test]
     fn test_w12b_optional_chain_missing_member() {
@@ -22935,6 +23346,33 @@ mod tests {
         assert_ok(
             "@OverflowWrapping\nfunc f(): Int64 { return Int64.Min / -1 }\n\
              main() { println(f()) }",
+        );
+    }
+
+    // w130b：10.1.2.1——重载函数名作函数类型实参，多个重载都能满足时歧义。
+    #[test]
+    fn test_w130b_overload_fn_arg_ambiguous() {
+        assert_err(
+            "open class Base {}\nopen class Sub <: Base {}\n\
+             func f(a: (Base) -> Int64, b: Sub) {}\n\
+             func f(a: (Sub) -> Int64, b: Base) {}\n\
+             func g(a: Base): Int64 { 1 }\n\
+             func g(a: Sub): Int64 { 2 }\n\
+             main() { f(g, Base()) }",
+            "重载函数 'g' 作为函数类型实参存在歧义",
+        );
+    }
+
+    // w130b：更具体重载消歧后（`f(g, Sub())`）合法，不误报歧义。
+    #[test]
+    fn test_w130b_overload_fn_arg_specific_ok() {
+        assert_ok(
+            "open class Base {}\nopen class Sub <: Base {}\n\
+             func f(a: (Base) -> Int64, b: Sub) {}\n\
+             func f(a: (Sub) -> Int64, b: Base) {}\n\
+             func g(a: Base): Int64 { 1 }\n\
+             func g(a: Sub): Int64 { 2 }\n\
+             main() { f(g, Sub()); println(\"ok\") }",
         );
     }
 }

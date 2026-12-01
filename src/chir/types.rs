@@ -293,6 +293,12 @@ pub struct PayloadBind {
 pub struct NestedTagCheck {
     pub ptr_path: Vec<u32>,
     pub discriminant: i32,
+    /// w130c：内层枚举是否为指针表示。含载荷的枚举以堆对象指针承载，tag 在
+    /// 对象 offset 0，需沿 ptr_path 取值后再解引用读取 tag（deref=true）。
+    /// 纯无载荷（nullary）枚举直接以 tag 内联存储，取到槽值即为 tag，不再解引用
+    /// （deref=false）。此前一律解引用，把内联 tag 当指针读，导致
+    /// `match (Option<E>) { case Some(A) ...; case Some(B) ... }` 中 B 误命中 A。
+    pub deref: bool,
 }
 
 /// v65：`case n: T` 类型模式对 Any 盒的判别方式。

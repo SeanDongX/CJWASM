@@ -353,6 +353,17 @@ fn cmd_compile(args: &[String]) {
             eprintln!("错误: {}", e);
             std::process::exit(1);
         }
+        // w130b：3.3.2.2(9)/(10) 跨文件初始化依赖环（cjc: file circular dependency）。
+        // 顶层/静态字段初始化式跨文件互引导致无法确定初始化顺序时拒收。
+        if units.len() > 1 {
+            let cyc_errs = pipeline::check_cross_file_initializer_cycles(&units);
+            if !cyc_errs.is_empty() {
+                for e in &cyc_errs {
+                    eprintln!("语义错误: {}", e);
+                }
+                std::process::exit(1);
+            }
+        }
     }
 
     // w86b：多包可见性校验（显式多文件编译时生效；单包/单文件早退，零影响）。
