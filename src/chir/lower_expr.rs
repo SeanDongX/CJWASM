@@ -1704,7 +1704,53 @@ impl<'a> LoweringContext<'a> {
                 return Ok(r);
             }
         }
+        // w125c：隐式 T → ?T 提升（cjc 语义）。预期类型为 Option<T> 而值表达式本身
+        // 并非 Option 形态（Some/None 等已返回 Option 值）时，按装箱 Some 构造。
+        // 此前把裸值直接存进 Option 局部/字段，令 `?.` / `??` / match 按箱
+        // `[tag@0][payload@4]` 读取而得到垃圾（如 `?S = S()` 后 `m?.x`）。
+        if let Some(inner) = expected.and_then(Self::option_inner_ast_type) {
+            let val = self.lower_expr(expr)?;
+            let already_option = matches!(val.ty, Type::Option(_))
+                || matches!(&val.ty, Type::Struct(n, _) if n == "Option");
+            if !already_option && !matches!(val.ty, Type::Nothing) {
+                return self.lower_option_some(val, inner);
+            }
+            return Ok(val);
+        }
         self.lower_expr(expr)
+    }
+
+    /// w125c：`Option<T>` / `?T` 期望类型 → 载荷类型 `T`。
+    fn option_inner_ast_type(ty: &Type) -> Option<Type> {
+        match ty {
+            Type::Option(i) => Some((**i).clone()),
+            Type::Struct(n, a) if n == "Option" && a.len() == 1 => Some(a[0].clone()),
+            _ => None,
+        }
+    }
+
+    /// w125c：函数体尾表达式（隐式 return）按声明返回类型做隐式 `T → ?T` 提升。
+    /// `lower_stmts_to_block` 的尾表达式路径不带期望类型，故 `func f(): ?S { S() }`
+    /// 此前返回裸指针，调用方 `?.` / `??` / match 按装箱读取而得到垃圾。
+    pub(crate) fn coerce_tail_implicit_option(
+        &mut self,
+        body: &mut crate::chir::CHIRBlock,
+        ret_ty: &Type,
+    ) -> Result<(), String> {
+        let Some(inner) = Self::option_inner_ast_type(ret_ty) else {
+            return Ok(());
+        };
+        if let Some(result) = body.result.take() {
+            let already_option = matches!(result.ty, Type::Option(_))
+                || matches!(&result.ty, Type::Struct(n, _) if n == "Option");
+            let wrapped = if !already_option && !matches!(result.ty, Type::Nothing) {
+                self.lower_option_some(*result, inner)?
+            } else {
+                *result
+            };
+            body.result = Some(Box::new(wrapped));
+        }
+        Ok(())
     }
 
     /// w105d：Float16 期望类型下的字面量/一元负/四则运算 lowering。
@@ -3127,12 +3173,19 @@ impl<'a> LoweringContext<'a> {
                 ValType::I32,
             )
         };
+        // w125c：Option<Class> 装箱 `[tag@0][payload ptr@4]`，判 Some 要读 tag==1，
+        // 载荷指针在 offset 4（None 亦为非空箱，指针判空恒真）。
+        let tag = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(tmp_get()), offset: 0, align: 2 },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
         let cond = CHIRExpr::new(
             CHIRExprKind::Binary {
-                op: BinOp::NotEq,
-                left: Box::new(tmp_get()),
+                op: BinOp::Eq,
+                left: Box::new(tag),
                 right: Box::new(CHIRExpr::new(
-                    CHIRExprKind::Integer(0),
+                    CHIRExprKind::Integer(1),
                     crate::ast::Type::Int32,
                     ValType::I32,
                 )),
@@ -3140,10 +3193,14 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Bool,
             ValType::I32,
         );
-        let recv = CHIRExpr::new(CHIRExprKind::Local(tmp), inner.clone(), ValType::I32);
+        let recv = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(tmp_get()), offset: 4, align: 2 },
+            inner.clone(),
+            ValType::I32,
+        );
         let fval = CHIRExpr::new(
             CHIRExprKind::FieldGet {
-                object: Box::new(recv),
+                object: Box::new(recv.clone()),
                 field_offset: offset,
                 field_ty: fty.clone(),
             },
@@ -3162,7 +3219,7 @@ impl<'a> LoweringContext<'a> {
         );
         let assign = crate::chir::CHIRStmt::Assign {
             target: crate::chir::CHIRLValue::Field {
-                object: Box::new(tmp_get()),
+                object: Box::new(recv),
                 offset,
             },
             value: new_val,
@@ -3567,6 +3624,27 @@ impl<'a> LoweringContext<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// w125a：短路逻辑（&& / ||）右操作数为跳转表达式时的「条件跳转语句」构造。
+    ///
+    /// CHIR 没有 jump 表达式，旧路径把 break/continue/return 当作分支值降低，
+    /// 会落入 `_ => Nop`，跳转被静默丢弃（b124b_n03：`x != 2 || break` 不 break）。
+    /// 返回 Ok(Some(stmt)) 表示右操作数确为 break/continue/return；Ok(None) 表示
+    /// 走原有表达式路径（含 throw——throw 已按表达式降低，语义保持旧路径）。
+    fn lower_jump_operand_stmt(&mut self, expr: &Expr) -> Result<Option<CHIRStmt>, String> {
+        match expr {
+            Expr::Break => Ok(Some(CHIRStmt::Break)),
+            Expr::Continue => Ok(Some(CHIRStmt::Continue)),
+            Expr::Return(value) => {
+                let v = match value {
+                    Some(e) => Some(self.lower_expr(e)?),
+                    None => None,
+                };
+                Ok(Some(CHIRStmt::Return(v)))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -4088,6 +4166,29 @@ impl<'a> LoweringContext<'a> {
             Expr::Binary { op: crate::ast::BinOp::LogicalAnd, left, right } => {
                 let left_chir = self.lower_expr(left)?;
                 let left_chir = self.insert_cast_if_needed(left_chir, ValType::I32);
+                // w125a：右操作数为跳转表达式（break/continue/return）时走条件跳转
+                // 语句路径——左值为真则执行跳转（&& 的 guard 语义）。旧的「分支值」
+                // 路径会把 jump 降低为 Nop，导致跳转被静默丢弃（b124b_n03）。
+                if let Some(jump) = self.lower_jump_operand_stmt(right)? {
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(left_chir),
+                            then_block: CHIRBlock {
+                                stmts: vec![jump],
+                                result: Some(Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Bool(false), Type::Bool, ValType::I32,
+                                ))),
+                            },
+                            else_block: Some(CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Bool(false), Type::Bool, ValType::I32,
+                                ))),
+                            }),
+                        },
+                        Type::Bool, ValType::I32,
+                    ));
+                }
                 let right_chir = self.lower_expr(right)?;
                 let right_chir = self.insert_cast_if_needed(right_chir, ValType::I32);
                 return Ok(CHIRExpr::new(
@@ -4111,6 +4212,29 @@ impl<'a> LoweringContext<'a> {
             Expr::Binary { op: crate::ast::BinOp::LogicalOr, left, right } => {
                 let left_chir = self.lower_expr(left)?;
                 let left_chir = self.insert_cast_if_needed(left_chir, ValType::I32);
+                // w125a：右操作数为跳转表达式（break/continue/return）时走条件跳转
+                // 语句路径——左值为假则执行跳转（|| 的短路语义）。旧的「分支值」
+                // 路径会把 jump 降低为 Nop，导致跳转被静默丢弃（b124b_n03）。
+                if let Some(jump) = self.lower_jump_operand_stmt(right)? {
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(left_chir),
+                            then_block: CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Bool(true), Type::Bool, ValType::I32,
+                                ))),
+                            },
+                            else_block: Some(CHIRBlock {
+                                stmts: vec![jump],
+                                result: Some(Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Bool(false), Type::Bool, ValType::I32,
+                                ))),
+                            }),
+                        },
+                        Type::Bool, ValType::I32,
+                    ));
+                }
                 let right_chir = self.lower_expr(right)?;
                 let right_chir = self.insert_cast_if_needed(right_chir, ValType::I32);
                 return Ok(CHIRExpr::new(
@@ -9603,12 +9727,25 @@ impl<'a> LoweringContext<'a> {
                                     ValType::I32,
                                 )
                             };
+                            // w125c：Option<Class> 是装箱 `[tag@0][payload ptr@4]`，
+                            // None 也是非空指针（tag=0）。必须按 tag==1 判 Some，并从
+                            // offset 4 取载荷指针再读字段。此前以「指针非空」判 Some 且
+                            // 直接从箱体读字段，对 Some/None 都读出垃圾（见 h5 等探针）。
+                            let tag = CHIRExpr::new(
+                                CHIRExprKind::Load {
+                                    ptr: Box::new(tmp_get()),
+                                    offset: 0,
+                                    align: 2,
+                                },
+                                crate::ast::Type::Int32,
+                                ValType::I32,
+                            );
                             let cond = CHIRExpr::new(
                                 CHIRExprKind::Binary {
-                                    op: crate::ast::BinOp::NotEq,
-                                    left: Box::new(tmp_get()),
+                                    op: crate::ast::BinOp::Eq,
+                                    left: Box::new(tag),
                                     right: Box::new(CHIRExpr::new(
-                                        CHIRExprKind::Integer(0),
+                                        CHIRExprKind::Integer(1),
                                         crate::ast::Type::Int32,
                                         ValType::I32,
                                     )),
@@ -9617,7 +9754,11 @@ impl<'a> LoweringContext<'a> {
                                 ValType::I32,
                             );
                             let recv = CHIRExpr::new(
-                                CHIRExprKind::Local(tmp),
+                                CHIRExprKind::Load {
+                                    ptr: Box::new(tmp_get()),
+                                    offset: 4,
+                                    align: 2,
+                                },
                                 inner.clone(),
                                 ValType::I32,
                             );
@@ -27312,6 +27453,78 @@ mod tests {
             ),
             Type::Struct("Box".to_string(), vec![Type::String])
         );
+    }
+
+    /// w125a：短路逻辑右操作数为跳转表达式（break/continue/return）时降低为
+    /// 「左值真值判定 + 分支内跳转语句」，而不是把它当分支值（旧路径落 Nop，
+    /// 跳转被静默丢弃）。throw 保持原表达式路径。
+    #[test]
+    fn test_w125a_logical_jump_rhs_conditional_jump() {
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        // `true || break` → If { then: true, else: [Break] }
+        let or_break = Expr::Binary {
+            op: BinOp::LogicalOr,
+            left: Box::new(Expr::Bool(true)),
+            right: Box::new(Expr::Break),
+        };
+        let chir = ctx.lower_expr(&or_break).unwrap();
+        let CHIRExprKind::If { then_block, else_block: Some(else_block), .. } = &chir.kind else {
+            panic!("`|| break` 应降低为 If，实际 {:?}", chir.kind);
+        };
+        assert!(
+            matches!(else_block.stmts.as_slice(), [CHIRStmt::Break]),
+            "|| 的 else 分支应为 Break 跳转语句"
+        );
+        assert!(
+            matches!(then_block.result.as_deref().map(|e| &e.kind), Some(CHIRExprKind::Bool(true))),
+            "|| 的 then 分支结果应为 true"
+        );
+
+        // `true && return` → If { then: [Return(None)], else: false }
+        let and_return = Expr::Binary {
+            op: BinOp::LogicalAnd,
+            left: Box::new(Expr::Bool(true)),
+            right: Box::new(Expr::Return(None)),
+        };
+        let chir = ctx.lower_expr(&and_return).unwrap();
+        let CHIRExprKind::If { then_block, .. } = &chir.kind else {
+            panic!("`&& return` 应降低为 If，实际 {:?}", chir.kind);
+        };
+        assert!(
+            matches!(then_block.stmts.as_slice(), [CHIRStmt::Return(None)]),
+            "&& 的 then 分支应为 Return 跳转语句"
+        );
+
+        // `false || continue` → If { then: true, else: [Continue] }
+        let or_continue = Expr::Binary {
+            op: BinOp::LogicalOr,
+            left: Box::new(Expr::Bool(false)),
+            right: Box::new(Expr::Continue),
+        };
+        let chir = ctx.lower_expr(&or_continue).unwrap();
+        let CHIRExprKind::If { else_block: Some(else_block), .. } = &chir.kind else {
+            panic!("`|| continue` 应降低为 If，实际 {:?}", chir.kind);
+        };
+        assert!(
+            matches!(else_block.stmts.as_slice(), [CHIRStmt::Continue]),
+            "|| 的 else 分支应为 Continue 跳转语句"
+        );
+
+        // 普通表达式右操作数保持原「分支值」路径（字节不变）。
+        let or_plain = Expr::Binary {
+            op: BinOp::LogicalOr,
+            left: Box::new(Expr::Bool(true)),
+            right: Box::new(Expr::Bool(false)),
+        };
+        let chir = ctx.lower_expr(&or_plain).unwrap();
+        let CHIRExprKind::If { else_block: Some(else_block), .. } = &chir.kind else {
+            panic!("普通 || 应降低为 If");
+        };
+        assert!(else_block.stmts.is_empty(), "普通右操作数不应产生跳转语句");
     }
 
     /// w91a(NF7)：match 臂的同名绑定必须遮蔽而不污染外层局部——臂内绑定写新槽，

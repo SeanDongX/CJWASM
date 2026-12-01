@@ -2169,7 +2169,29 @@ impl Parser {
                 {
                     None
                 } else {
-                    Some(Box::new(self.parse_expr()?))
+                    // w125a：`cond || return` 后换行接赋值语句（`g = g + 10`）——
+                    // 赋值不是表达式，cjc 把 `return` 视为无值返回，赋值作为下一条
+                    // 语句（b125a 实测 nl09：g=12）。此处解析出左值后发现赋值运算符
+                    // 时回退位置、按无值 return 处理（此前把 `g` 当返回值后在 `=` 处
+                    // 报「缺少语句分隔符」）。
+                    let saved_pos = self.pos;
+                    let saved_pushback = self.pushback.clone();
+                    let v = self.parse_expr()?;
+                    if matches!(
+                        self.peek(),
+                        Some(Token::Assign)
+                            | Some(Token::PlusEq)
+                            | Some(Token::MinusEq)
+                            | Some(Token::StarEq)
+                            | Some(Token::SlashEq)
+                            | Some(Token::PercentEq)
+                    ) {
+                        self.pos = saved_pos;
+                        self.pushback = saved_pushback;
+                        None
+                    } else {
+                        Some(Box::new(v))
+                    }
                 };
                 Ok(Expr::Return(value))
             }
@@ -4318,6 +4340,44 @@ mod tests {
                 assert!(matches!(*end, Expr::Field { .. }), "上界应保持 a.size");
             }
             other => panic!("应提升为 Range，实际 {:?}", other),
+        }
+    }
+
+    /// w125a：表达式上下文的 `return` 后跟换行赋值语句时按无值返回处理
+    /// （b125a 实测 cjc nl09：`x != 2 || return` + 换行 `g = g + 10` → g=12）；
+    /// 同一行 `return 5` 仍为带值返回（nl07）。
+    #[test]
+    fn test_w125a_return_expr_then_assignment_line() {
+        let src = "x != 2 || return\ng = 1";
+        let tokens: Result<Vec<_>, _> = Lexer::new(src).collect();
+        let tokens = tokens.expect("lex error");
+        let mut parser = Parser::new(tokens).with_source(src);
+        let e = parser.parse_expr().expect("应解析成功");
+        match e {
+            Expr::Binary { op: BinOp::LogicalOr, right, .. } => {
+                assert!(
+                    matches!(*right, Expr::Return(None)),
+                    "换行赋值前应为无值 return，实际 {:?}",
+                    right
+                );
+            }
+            other => panic!("期望 || 表达式，实际 {:?}", other),
+        }
+
+        let src2 = "x || return 5";
+        let tokens: Result<Vec<_>, _> = Lexer::new(src2).collect();
+        let tokens = tokens.expect("lex error");
+        let mut parser = Parser::new(tokens).with_source(src2);
+        let e = parser.parse_expr().expect("应解析成功");
+        match e {
+            Expr::Binary { op: BinOp::LogicalOr, right, .. } => {
+                assert!(
+                    matches!(*right, Expr::Return(Some(_))),
+                    "同一行 return 5 应为带值返回，实际 {:?}",
+                    right
+                );
+            }
+            other => panic!("期望 || 表达式，实际 {:?}", other),
         }
     }
 

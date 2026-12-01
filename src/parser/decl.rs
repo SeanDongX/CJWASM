@@ -2411,7 +2411,7 @@ impl Parser {
                         || self.check(&Token::Private)
                         || self.check(&Token::Protected)
                         || self.check(&Token::Internal);
-                    let param_vis = if has_vis {
+                    let mut param_vis = if has_vis {
                         let v = match self.peek() {
                             Some(Token::Public) => crate::ast::Visibility::Public,
                             Some(Token::Private) => crate::ast::Visibility::Private,
@@ -2437,6 +2437,11 @@ impl Parser {
                         ));
                     }
                     let is_member = has_var_let;
+                    // w125b（2.1.10.4(4)）：主构造的成员变量参数无访问修饰符时缺省为
+                    // internal（包内可见），而非 public；合成的实例字段承此可见性。
+                    if !has_vis && is_member {
+                        param_vis = crate::ast::Visibility::Internal;
+                    }
                     let param_name = match self.advance_ident() {
                         Some(n) => n,
                         None => {
@@ -3261,6 +3266,12 @@ impl Parser {
                     bound_args: super_bound_args,
                 });
             }
+        }
+        // w125b（2.1.11.1(1)）：`enum E<T> <: I where T <: I { ... }` — genericConstraints
+        // 也可位于父接口列表之后。此前仅解析了 `<:` 之前的 where，此处补上 `<:` 之后的。
+        if !had_where_before_super && self.check(&Token::Where) {
+            let where_after_super = self.parse_where_clause()?;
+            constraints.extend(where_after_super);
         }
         self.expect(Token::LBrace)?;
         let mut variants = Vec::new();

@@ -1843,6 +1843,12 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                     let Some(infos) = iface_info.get(base) else {
                         continue;
                     };
+                    // w125b：当前包也声明了同名接口时，裸名按本包优先解析，不应
+                    // 因其它包存在同名 sealed 接口而误拒（如 a11_02：默认包本地
+                    // `sealed interface I1` 与 aux 包 a 的 `sealed interface I1` 并存）。
+                    if infos.iter().any(|i| i.pkg == pk) {
+                        continue;
+                    }
                     let foreign_sealed = infos.iter().any(|i| i.sealed && i.pkg != pk);
                     if !foreign_sealed {
                         continue;
@@ -4728,6 +4734,50 @@ mod w86b_visibility_tests {
         assert!(
             errs(&units).is_empty(),
             "sealed interface in same package should be accepted"
+        );
+    }
+
+    #[test]
+    fn w125b_accept_same_named_sealed_iface_local_shadow() {
+        // w125b：两包各自声明同名 sealed 接口，裸名按本包优先解析，不应误报
+        // “不能实现其它包 sealed 接口”（06_02_01_02 a11_02）。
+        let units = vec![
+            unit(
+                "a.cj",
+                "package a\nsealed interface I1 {}\nextend Int64 <: I1 {}\n",
+            ),
+            unit(
+                "main.cj",
+                "sealed interface I1 {}\nextend Int64 <: I1 {}\nmain() {}\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            !e.iter().any(|m| m.contains("sealed")),
+            "本地同名接口应遮蔽其它包 sealed 接口，不应误报: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w125b_reject_struct_ctor_member_cross_package() {
+        // w125b：主构造成员变量无访问修饰符时缺省 internal，跨包不可见
+        //（02_01_10_04 a04_02）。
+        let units = vec![
+            unit(
+                "p2.cj",
+                "package p2\npublic struct AuxTestA0402 {\n    public AuxTestA0402(let v: Int64) {}\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "import p2.*\nmain() { AuxTestA0402(1).v }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("AuxTestA0402.v") && m.contains("不可见成员")),
+            "主构造成员变量跨包访问应被拒: {:?}",
+            e
         );
     }
 }

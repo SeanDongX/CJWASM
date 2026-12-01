@@ -726,6 +726,8 @@ pub fn lower_function(
     // 顶层语句前写入运行期 `__exc_line`，供未捕获异常栈打印源码行号。
     ctx.pending_body_lines = crate::chir::srcmap::function_lines(&func.name);
     let mut body = ctx.lower_stmts_to_block(&func.body)?;
+    // w125c：隐式返回（尾表达式）按声明返回类型做 T→?T 提升。
+    ctx.coerce_tail_implicit_option(&mut body, &return_ty)?;
     if !prologue.is_empty() {
         body.stmts.splice(0..0, prologue);
     }

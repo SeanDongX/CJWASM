@@ -231,6 +231,10 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                 }
+                // w125c：`a?.field = v`（a: Option<Class>，装箱 [tag@0][payload@4]）。
+                if let Some(stmt) = self.try_lower_optional_field_assign(target, value)? {
+                    return Ok(stmt);
+                }
                 // w89b：可选调用结果字段赋值 `f?(args).field = v` /
                 // `obj.optFn?().field = v`：callee 为 `Option<函数>`，None 时
                 // cjc 语义为整条赋值不执行（不求值 RHS）。此前 callee 降低为
@@ -538,6 +542,22 @@ impl<'a> LoweringContext<'a> {
                             CHIRStmt::Expr(expr) => {
                                 let expr = replace_continue_in_expr(expr, make_inc);
                                 new_stmts.push(CHIRStmt::Expr(expr));
+                            }
+                            // w125a：Continue 可能位于赋值/声明/返回的**值表达式**内
+                            // （如 `var r = x != 2 || continue` 的短路跳转分支）。
+                            // 此前只递归 Expr 语句，Let 值里的 continue 不会被补步进
+                            // → for-in 死循环。此处对值表达式一并递归。
+                            CHIRStmt::Let { local_idx, value } => {
+                                let value = replace_continue_in_expr(value, make_inc);
+                                new_stmts.push(CHIRStmt::Let { local_idx, value });
+                            }
+                            CHIRStmt::Assign { target, value } => {
+                                let value = replace_continue_in_expr(value, make_inc);
+                                new_stmts.push(CHIRStmt::Assign { target, value });
+                            }
+                            CHIRStmt::Return(Some(expr)) => {
+                                let expr = replace_continue_in_expr(expr, make_inc);
+                                new_stmts.push(CHIRStmt::Return(Some(expr)));
                             }
                             other => new_stmts.push(other),
                         }
@@ -1702,6 +1722,132 @@ impl<'a> LoweringContext<'a> {
             }),
             crate::ast::Type::Unit,
             wasm_encoder::ValType::I32,
+        ))))
+    }
+
+    /// w125c：`a?.field = v`（a: Option<Class>）。
+    ///
+    /// `Option<Class>` 在本实现中为装箱 `[tag@0][payload ptr@4]`，None 亦为非空
+    /// 指针（tag=0）。cjc 语义：a 为 Some 时对载荷类实例的目标字段写入 v；None 时
+    /// 整条赋值不执行（RHS 不求值）。此前 `OptionalField` 落到裸字段写：按箱体偏移
+    /// 写入、且 None 也执行，读回亦错位。返回 None 表示目标非 Option<Class> 字段，
+    /// 交回既有路径。
+    fn try_lower_optional_field_assign(
+        &mut self,
+        target: &AssignTarget,
+        value: &crate::ast::Expr,
+    ) -> Result<Option<CHIRStmt>, String> {
+        let (object, field) = match target {
+            AssignTarget::OptionalField { object, field } => (object.as_ref(), field.as_str()),
+            _ => return Ok(None),
+        };
+        let obj_ty = match object {
+            crate::ast::Expr::Var(n) => self
+                .var_ast_type(n)
+                .or_else(|| self.type_ctx.infer_expr(object).ok()),
+            _ => self.type_ctx.infer_expr(object).ok(),
+        };
+        let inner = match obj_ty {
+            Some(crate::ast::Type::Option(i)) => *i,
+            Some(crate::ast::Type::Struct(n, a)) if n == "Option" && a.len() == 1 => a[0].clone(),
+            _ => return Ok(None),
+        };
+        let (cname, cargs) = match &inner {
+            crate::ast::Type::Struct(n, a) => (n.clone(), a.clone()),
+            _ => return Ok(None),
+        };
+        // 与 lower_expr 的 resolve_type_names 同语义（泛型实例名 + 基名）。
+        let mut names: Vec<String> = Vec::new();
+        if !cargs.is_empty() {
+            names.push(crate::monomorph::mangle_name(&cname, &cargs));
+        }
+        names.push(cname.clone());
+        let found = names.iter().find_map(|n| {
+            self.class_field_info
+                .get(n.as_str())
+                .and_then(|fs| fs.get(field))
+                .cloned()
+        });
+        let (offset, fty) = match found {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let fw = match &fty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let tmp = self.alloc_local_typed("__opt_field_obj".into(), ValType::I32);
+        let tmp_get = || {
+            crate::chir::CHIRExpr::new(
+                crate::chir::CHIRExprKind::Local(tmp),
+                crate::ast::Type::Int32,
+                ValType::I32,
+            )
+        };
+        let tag = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Load {
+                ptr: Box::new(tmp_get()),
+                offset: 0,
+                align: 2,
+            },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
+        let cond = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Eq,
+                left: Box::new(tag),
+                right: Box::new(crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Integer(1),
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                )),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let recv = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Load {
+                ptr: Box::new(tmp_get()),
+                offset: 4,
+                align: 2,
+            },
+            inner.clone(),
+            ValType::I32,
+        );
+        let val = self.lower_expr(value)?;
+        let val = self.insert_cast_if_needed(val, fw);
+        let assign = CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Field {
+                object: Box::new(recv),
+                offset,
+            },
+            value: val,
+        };
+        let if_expr = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![assign],
+                    result: None,
+                },
+                else_block: None,
+            },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        );
+        Ok(Some(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: tmp, value: obj },
+                    CHIRStmt::Expr(if_expr),
+                ],
+                result: None,
+            }),
+            crate::ast::Type::Unit,
+            ValType::I32,
         ))))
     }
 
@@ -3044,6 +3190,20 @@ impl<'a> LoweringContext<'a> {
                         expr, make_inc,
                     )));
                 }
+                // w125a：与 for-range/数组路径同源修复 —— Continue 可能位于
+                // Let/Assign/Return 的值表达式内（短路跳转），须同样补步进。
+                crate::chir::CHIRStmt::Let { local_idx, value } => {
+                    let value = Self::replace_continue_inc_expr(value, make_inc);
+                    new_stmts.push(crate::chir::CHIRStmt::Let { local_idx, value });
+                }
+                crate::chir::CHIRStmt::Assign { target, value } => {
+                    let value = Self::replace_continue_inc_expr(value, make_inc);
+                    new_stmts.push(crate::chir::CHIRStmt::Assign { target, value });
+                }
+                crate::chir::CHIRStmt::Return(Some(expr)) => {
+                    let expr = Self::replace_continue_inc_expr(expr, make_inc);
+                    new_stmts.push(crate::chir::CHIRStmt::Return(Some(expr)));
+                }
                 other => new_stmts.push(other),
             }
         }
@@ -3802,6 +3962,20 @@ fn patch_continue_in_block(block: &mut CHIRBlock, make_inc: &dyn Fn() -> CHIRStm
             CHIRStmt::Expr(expr) => {
                 new_stmts.push(CHIRStmt::Expr(patch_continue_in_expr(expr, make_inc)));
             }
+            // w125a：Continue 可能位于 Let/Assign/Return 的值表达式内（短路跳转
+            // `var r = cond || continue`），须同样补步进，否则 ArrayList for-in 死循环。
+            CHIRStmt::Let { local_idx, value } => {
+                let value = patch_continue_in_expr(value, make_inc);
+                new_stmts.push(CHIRStmt::Let { local_idx, value });
+            }
+            CHIRStmt::Assign { target, value } => {
+                let value = patch_continue_in_expr(value, make_inc);
+                new_stmts.push(CHIRStmt::Assign { target, value });
+            }
+            CHIRStmt::Return(Some(expr)) => {
+                let expr = patch_continue_in_expr(expr, make_inc);
+                new_stmts.push(CHIRStmt::Return(Some(expr)));
+            }
             other => new_stmts.push(other),
         }
     }
@@ -4148,6 +4322,46 @@ mod tests {
         let stmt = Stmt::Continue;
         let chir = ctx.lower_stmt(&stmt).unwrap();
         assert!(matches!(chir, CHIRStmt::Continue));
+    }
+
+    /// w125a：for-in 的 continue 补步进必须递归到 Let/Assign/Return 的值表达式
+    /// （`var r = cond || continue` 的短路跳转分支），否则循环变量不前进→死循环。
+    #[test]
+    fn test_w125a_patch_continue_inside_let_value() {
+        use crate::chir::{CHIRExpr, CHIRExprKind};
+        let if_expr = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Bool(true),
+                    crate::ast::Type::Bool,
+                    ValType::I32,
+                )),
+                then_block: CHIRBlock { stmts: vec![], result: None },
+                else_block: Some(CHIRBlock {
+                    stmts: vec![CHIRStmt::Continue],
+                    result: None,
+                }),
+            },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        );
+        let mut block = CHIRBlock {
+            stmts: vec![CHIRStmt::Let { local_idx: 0, value: if_expr }],
+            result: None,
+        };
+        // 以 Break 作为「增量」标记，便于断言插入位置。
+        patch_continue_in_block(&mut block, &|| CHIRStmt::Break);
+        let CHIRStmt::Let { value, .. } = &block.stmts[0] else {
+            panic!("首语句应为 Let");
+        };
+        let CHIRExprKind::If { else_block: Some(eb), .. } = &value.kind else {
+            panic!("Let 值应为 If");
+        };
+        assert!(
+            matches!(eb.stmts.as_slice(), [CHIRStmt::Break, CHIRStmt::Continue]),
+            "值表达式内的 Continue 应补步进（标记 + Continue），实际 {:?}",
+            eb.stmts
+        );
     }
 
     #[test]

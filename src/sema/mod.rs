@@ -41,6 +41,8 @@ mod w123b_tests;
 #[cfg(test)]
 mod w124c_tests;
 #[cfg(test)]
+mod w125b_tests;
+#[cfg(test)]
 mod w123a_tests;
 use std::collections::HashMap;
 
@@ -2346,6 +2348,15 @@ fn check_const_declarations(program: &Program, errors: &mut Vec<SemanticError>) 
             continue;
         }
         if let Some((ty, _)) = f.name.rsplit_once('.') {
+            // w125b：仅“实例”成员函数（带 this/self 接收者）要求类型定义 const init；
+            // `static const func` 无实例，不受 16.4 该约束（如 16_04_a04_01 的 S.f）。
+            let is_instance = f
+                .params
+                .iter()
+                .any(|p| p.name == "this" || p.name == "self");
+            if !is_instance {
+                continue;
+            }
             if let Some(st) = program.structs.iter().find(|s| s.name == ty) {
                 if !st.inits.iter().any(|i| i.is_const) {
                     errors.push(SemanticError {
@@ -14632,13 +14643,33 @@ pub(crate) fn collect_member_accesses(
         }
     }
 
-    fn ctor_type(e: &Expr) -> Option<String> {
+    fn ctor_type(e: &Expr, known_types: &std::collections::HashSet<String>) -> Option<String> {
+        // `Type.Variant` / `pkg.Type.Variant` 限定名：接收者类型取路径首段
+        //（w125b：`var c = Color.BLUE` 后 `c.getColor()` 的接收者推断）。
+        fn qualified_base(
+            name: &str,
+            known: &std::collections::HashSet<String>,
+        ) -> Option<String> {
+            let first = name.split('.').next()?;
+            if known.contains(first) {
+                Some(first.to_string())
+            } else {
+                None
+            }
+        }
         match e {
             Expr::ConstructorCall { name, .. } | Expr::StructInit { name, .. } => {
                 Some(name.clone())
             }
             // 构造器在本编译器中常被解析为普通 Call。
             Expr::Call { name, .. } => Some(name.clone()),
+            // `Color.BLUE` 等枚举变体常量：接收者/绑定类型即枚举名。
+            Expr::VariantConst { enum_name, .. } => Some(enum_name.clone()),
+            Expr::Var(v) if v.contains('.') => qualified_base(v, known_types),
+            Expr::Field { object, .. } => match object.as_ref() {
+                Expr::Var(v) => qualified_base(v, known_types),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -14658,7 +14689,7 @@ pub(crate) fn collect_member_accesses(
                     None
                 }
             }),
-            other => ctor_type(other),
+            other => ctor_type(other, known_types),
         }
     }
 
@@ -14674,7 +14705,7 @@ pub(crate) fn collect_member_accesses(
                         let t = ty
                             .as_ref()
                             .and_then(type_name_of)
-                            .or_else(|| ctor_type(value))
+                            .or_else(|| ctor_type(value, known_types))
                             .filter(|t| known_types.contains(t));
                         if let Some(t) = t {
                             map.insert(v.clone(), t);
@@ -20746,6 +20777,18 @@ fn check_extension_interface_rules(
                     target_base, iface_base
                 ),
             });
+            continue;
+        }
+        // w125b：合并编译时同名接口可能在多个包各自声明（如 06_02_01_02 a11_02：
+        // 默认包与辅包 a 各有一个 `sealed interface I1`）。不同包的扩展分别实现各自
+        // 包内的接口声明，不构成 8.1.2(9) 的重复实现；仅在接口声明唯一时才判定。
+        if program
+            .interfaces
+            .iter()
+            .filter(|it| it.name == iface_base)
+            .count()
+            > 1
+        {
             continue;
         }
         // 其它扩展已为同一类型实现该接口。
