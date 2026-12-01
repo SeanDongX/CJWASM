@@ -216,6 +216,19 @@ const RT_CHK_ADDU_I64: &str = "__checked_addu_i64";
 const RT_CHK_SUBU_I64: &str = "__checked_subu_i64";
 const RT_CHK_MULU_I64: &str = "__checked_mulu_i64";
 const RT_CHK_STR_EQ: &str = "__checked_str_eq";
+// w124a：@OverflowSaturating 下整数加/减/乘的饱和助手（有符号/无符号 × i32/i64）。
+const RT_SAT_ADD_I32_S: &str = "__sat_add_i32_s";
+const RT_SAT_SUB_I32_S: &str = "__sat_sub_i32_s";
+const RT_SAT_MUL_I32_S: &str = "__sat_mul_i32_s";
+const RT_SAT_ADD_I64_S: &str = "__sat_add_i64_s";
+const RT_SAT_SUB_I64_S: &str = "__sat_sub_i64_s";
+const RT_SAT_MUL_I64_S: &str = "__sat_mul_i64_s";
+const RT_SAT_ADD_I32_U: &str = "__sat_add_i32_u";
+const RT_SAT_SUB_I32_U: &str = "__sat_sub_i32_u";
+const RT_SAT_MUL_I32_U: &str = "__sat_mul_i32_u";
+const RT_SAT_ADD_I64_U: &str = "__sat_add_i64_u";
+const RT_SAT_SUB_I64_U: &str = "__sat_sub_i64_u";
+const RT_SAT_MUL_I64_U: &str = "__sat_mul_i64_u";
 const RT_CHK_ARR_GET_I32: &str = "__arr_get_i32";
 const RT_CHK_ARR_GET_I64: &str = "__arr_get_i64";
 const RT_CHK_ARR_GET_F64: &str = "__arr_get_f64";
@@ -340,6 +353,11 @@ const RT_NAMES: &[&str] = &[
     RT_HASHSET_GROW_STR, RT_HASHSET_ADD_STR, RT_HASHSET_CONTAINS_STR, RT_HASHSET_REMOVE_STR,
     // w104b：Float16 算术结果 half 精度舍回（追加于末尾；lower.rs 镜像须同步）
     RT_F16_ROUND,
+    // w124a：@OverflowSaturating 下 int 加/减/乘饱和助手（追加于末尾；lower.rs 镜像须同步）
+    RT_SAT_ADD_I32_S, RT_SAT_SUB_I32_S, RT_SAT_MUL_I32_S,
+    RT_SAT_ADD_I64_S, RT_SAT_SUB_I64_S, RT_SAT_MUL_I64_S,
+    RT_SAT_ADD_I32_U, RT_SAT_SUB_I32_U, RT_SAT_MUL_I32_U,
+    RT_SAT_ADD_I64_U, RT_SAT_SUB_I64_U, RT_SAT_MUL_I64_U,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -405,6 +423,10 @@ pub struct CHIRCodeGen {
     out_buf_addr: u32,
     /// 当前正在发射的函数是否为 main（决定返回前 flush stdout）。
     current_is_main: std::cell::Cell<bool>,
+    /// w124a：当前发射函数的运行期整数溢出策略（`@OverflowSaturating`/
+    /// `@OverflowWrapping`）。`Checked` 时整数加/减/乘按此选择饱和助手或
+    /// 原生回绕指令，而非抛 OverflowException。
+    current_overflow_mode: std::cell::Cell<crate::chir::lower_expr::OverflowMode>,
 }
 
 /// w99b（NFC4）：HashSet 插入序表删除时的槽键比较方式。
@@ -444,6 +466,9 @@ impl CHIRCodeGen {
             global_init_values: HashMap::new(),
             out_buf_addr: 0,
             current_is_main: std::cell::Cell::new(false),
+            current_overflow_mode: std::cell::Cell::new(
+                crate::chir::lower_expr::OverflowMode::Normal,
+            ),
         }
     }
 
@@ -1255,6 +1280,19 @@ impl CHIRCodeGen {
             (RT_HASHSET_REMOVE_STR, vec![ValType::I32, ValType::I32]),
             // w104b：Float16 算术结果 half 精度舍回（f32 → f32）
             (RT_F16_ROUND, vec![ValType::F32]),
+            // w124a：@OverflowSaturating 饱和助手（有符号 6 项 + 无符号 6 项）
+            (RT_SAT_ADD_I32_S, vec![ValType::I32, ValType::I32]),
+            (RT_SAT_SUB_I32_S, vec![ValType::I32, ValType::I32]),
+            (RT_SAT_MUL_I32_S, vec![ValType::I32, ValType::I32]),
+            (RT_SAT_ADD_I64_S, vec![ValType::I64, ValType::I64]),
+            (RT_SAT_SUB_I64_S, vec![ValType::I64, ValType::I64]),
+            (RT_SAT_MUL_I64_S, vec![ValType::I64, ValType::I64]),
+            (RT_SAT_ADD_I32_U, vec![ValType::I32, ValType::I32]),
+            (RT_SAT_SUB_I32_U, vec![ValType::I32, ValType::I32]),
+            (RT_SAT_MUL_I32_U, vec![ValType::I32, ValType::I32]),
+            (RT_SAT_ADD_I64_U, vec![ValType::I64, ValType::I64]),
+            (RT_SAT_SUB_I64_U, vec![ValType::I64, ValType::I64]),
+            (RT_SAT_MUL_I64_U, vec![ValType::I64, ValType::I64]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -2032,6 +2070,24 @@ impl CHIRCodeGen {
         types.ty().function(vec![ValType::F32], vec![ValType::F32]);
         functions.function(ty_f32_f32);
         rt_type_indices.push(ty_f32_f32);
+        // w124a: 饱和助手：顺序须与 emit_rt_functions 尾部一致
+        //   I32_S ×3 → I64_S ×3 → I32_U ×3 → I64_U ×3
+        for _ in 0..3 {
+            functions.function(ty_i32i32_i32);
+            rt_type_indices.push(ty_i32i32_i32);
+        }
+        for _ in 0..3 {
+            functions.function(ty_i64i64_i64);
+            rt_type_indices.push(ty_i64i64_i64);
+        }
+        for _ in 0..3 {
+            functions.function(ty_i32i32_i32);
+            rt_type_indices.push(ty_i32i32_i32);
+        }
+        for _ in 0..3 {
+            functions.function(ty_i64i64_i64);
+            rt_type_indices.push(ty_i64i64_i64);
+        }
         rt_type_indices
     }
 
@@ -2270,6 +2326,19 @@ impl CHIRCodeGen {
         codes.function(&self.emit_hashset_remove_str());
         // w104b：Float16 算术结果 half 精度舍回（顺序须与 RT_NAMES 一致）
         codes.function(&Self::build_rt_f16_round());
+        // w124a：@OverflowSaturating 饱和助手（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&self.build_saturating_op(BinOp::Add, true, ValType::I32));
+        codes.function(&self.build_saturating_op(BinOp::Sub, true, ValType::I32));
+        codes.function(&self.build_saturating_op(BinOp::Mul, true, ValType::I32));
+        codes.function(&self.build_saturating_op(BinOp::Add, true, ValType::I64));
+        codes.function(&self.build_saturating_op(BinOp::Sub, true, ValType::I64));
+        codes.function(&self.build_saturating_op(BinOp::Mul, true, ValType::I64));
+        codes.function(&self.build_saturating_op(BinOp::Add, false, ValType::I32));
+        codes.function(&self.build_saturating_op(BinOp::Sub, false, ValType::I32));
+        codes.function(&self.build_saturating_op(BinOp::Mul, false, ValType::I32));
+        codes.function(&self.build_saturating_op(BinOp::Add, false, ValType::I64));
+        codes.function(&self.build_saturating_op(BinOp::Sub, false, ValType::I64));
+        codes.function(&self.build_saturating_op(BinOp::Mul, false, ValType::I64));
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -3233,6 +3302,212 @@ impl CHIRCodeGen {
         // silence unused warnings for eq/ge_u (kept for symmetry)
         let _ = (eq, ge_u);
         f.instruction(&LocalGet(2));
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// w124a：`@OverflowSaturating` 下的整数加/减/乘助手。
+    ///
+    /// 语义（cjc 1.0.5 实测）：溢出时钳制到该类型的最小/最大值，不抛异常。
+    /// `signed=true` 为有符号（Int8..Int64 / IntNative）——按符号决定钳向；
+    /// `signed=false` 为无符号（UInt*/Rune）——只会向上溢出（钳到 MAX）或
+    /// 向下溢出（Sub 钳到 0）。`ty` 为操作数/结果的 wasm 槽宽（I32/I64）。
+    ///
+    /// 参数 0、1；局部 2 = 环绕结果，局部 3/4 = 溢出/方向标志（乘法用）。
+    fn build_saturating_op(&self, op: BinOp, signed: bool, ty: ValType) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let is32 = matches!(ty, ValType::I32);
+        let (add, sub, mul, xor, and, lt_s, div_s, div_u, lt_u, ne, gt_s, ge_s, eq) = if is32 {
+            (
+                I32Add, I32Sub, I32Mul, I32Xor, I32And, I32LtS, I32DivS, I32DivU,
+                I32LtU, I32Ne, I32GtS, I32GeS, I32Eq,
+            )
+        } else {
+            (
+                I64Add, I64Sub, I64Mul, I64Xor, I64And, I64LtS, I64DivS, I64DivU,
+                I64LtU, I64Ne, I64GtS, I64GeS, I64Eq,
+            )
+        };
+        let c = |v: i64| if is32 { I32Const(v as i32) } else { I64Const(v) };
+        let maxv: i64 = if signed {
+            if is32 { i32::MAX as i64 } else { i64::MAX }
+        } else {
+            -1 // 无符号最大值（全 1 位模式）
+        };
+        let minv: i64 = if signed {
+            if is32 { i32::MIN as i64 } else { i64::MIN }
+        } else {
+            0
+        };
+        let rt = if is32 {
+            wasm_encoder::BlockType::Result(ValType::I32)
+        } else {
+            wasm_encoder::BlockType::Result(ValType::I64)
+        };
+        let mut f = wasm_encoder::Function::new(vec![(1, ty), (2, ValType::I32)]);
+        // 局部 2 = a OP b（按槽宽环绕）
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(match op { BinOp::Add => &add, BinOp::Sub => &sub, _ => &mul });
+        f.instruction(&LocalSet(2));
+        if signed {
+            match op {
+                BinOp::Add => {
+                    // 溢出 iff ((a^r) & (b^r)) <s 0；方向：b>0 → MAX，否则 MIN
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&xor);
+                    f.instruction(&LocalGet(1));
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&xor);
+                    f.instruction(&and);
+                    f.instruction(&c(0));
+                    f.instruction(&lt_s);
+                    f.instruction(&If(rt));
+                    f.instruction(&LocalGet(1));
+                    f.instruction(&c(0));
+                    f.instruction(&gt_s);
+                    f.instruction(&If(rt));
+                    f.instruction(&c(maxv));
+                    f.instruction(&Else);
+                    f.instruction(&c(minv));
+                    f.instruction(&End);
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&End);
+                }
+                BinOp::Sub => {
+                    // 溢出 iff ((a^b) & (a^r)) <s 0；方向：b<0 → MAX，否则 MIN
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&LocalGet(1));
+                    f.instruction(&xor);
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&xor);
+                    f.instruction(&and);
+                    f.instruction(&c(0));
+                    f.instruction(&lt_s);
+                    f.instruction(&If(rt));
+                    f.instruction(&LocalGet(1));
+                    f.instruction(&c(0));
+                    f.instruction(&lt_s);
+                    f.instruction(&If(rt));
+                    f.instruction(&c(maxv));
+                    f.instruction(&Else);
+                    f.instruction(&c(minv));
+                    f.instruction(&End);
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&End);
+                }
+                _ => {
+                    // 乘法：特例 a==MIN&&b==-1 / a==-1&&b==MIN（div_s 会 trap），
+                    // 其余 a!=0 && r/a != b。方向：a 与 b 同号 → MAX，否则 MIN。
+                    f.instruction(&I32Const(0));
+                    f.instruction(&LocalSet(3));
+                    f.instruction(&I32Const(0));
+                    f.instruction(&LocalSet(4));
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&c(minv));
+                    f.instruction(&eq);
+                    f.instruction(&LocalGet(1));
+                    f.instruction(&c(-1));
+                    f.instruction(&eq);
+                    f.instruction(&I32And);
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&c(-1));
+                    f.instruction(&eq);
+                    f.instruction(&LocalGet(1));
+                    f.instruction(&c(minv));
+                    f.instruction(&eq);
+                    f.instruction(&I32And);
+                    f.instruction(&Instruction::I32Or);
+                    f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+                    f.instruction(&I32Const(1));
+                    f.instruction(&LocalSet(3));
+                    f.instruction(&I32Const(1));
+                    f.instruction(&LocalSet(4));
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&c(0));
+                    f.instruction(&ne);
+                    f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&div_s);
+                    f.instruction(&LocalGet(1));
+                    f.instruction(&ne);
+                    f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+                    f.instruction(&I32Const(1));
+                    f.instruction(&LocalSet(3));
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&LocalGet(1));
+                    f.instruction(&xor);
+                    f.instruction(&c(0));
+                    f.instruction(&ge_s);
+                    f.instruction(&LocalSet(4));
+                    f.instruction(&End);
+                    f.instruction(&End);
+                    f.instruction(&End);
+                    f.instruction(&LocalGet(3));
+                    f.instruction(&If(rt));
+                    f.instruction(&LocalGet(4));
+                    f.instruction(&If(rt));
+                    f.instruction(&c(maxv));
+                    f.instruction(&Else);
+                    f.instruction(&c(minv));
+                    f.instruction(&End);
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&End);
+                }
+            }
+        } else {
+            match op {
+                BinOp::Add => {
+                    // 溢出 iff r <u a
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&lt_u);
+                    f.instruction(&If(rt));
+                    f.instruction(&c(maxv));
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&End);
+                }
+                BinOp::Sub => {
+                    // 下溢 iff a <u b → 0
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&LocalGet(1));
+                    f.instruction(&lt_u);
+                    f.instruction(&If(rt));
+                    f.instruction(&c(0));
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&End);
+                }
+                _ => {
+                    // 溢出 iff a != 0 && r /u a != b → MAX
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&c(0));
+                    f.instruction(&ne);
+                    f.instruction(&If(rt));
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&div_u);
+                    f.instruction(&LocalGet(1));
+                    f.instruction(&ne);
+                    f.instruction(&If(rt));
+                    f.instruction(&c(maxv));
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&End);
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(2));
+                    f.instruction(&End);
+                }
+            }
+        }
         f.instruction(&Instruction::End);
         f
     }
@@ -11080,6 +11355,9 @@ impl CHIRCodeGen {
         // w61a：函数序言压入调用栈帧（[name_ptr][caller_line]），用于未捕获
         // 异常的多帧栈。__exc_line 此刻仍是调用方写入的调用点行号。
         self.current_is_main.set(func.name == "main");
+        // w124a：按函数声明级溢出策略设置当前上下文（Add/Sub/Mul 的 checked
+        // 路径据此选择抛异常 / 饱和 / 回绕）。
+        self.current_overflow_mode.set(func.overflow_mode);
         self.emit_frame_push(func, &mut wasm_func);
 
         // init 函数 prologue：分配对象，设 this local
@@ -11451,6 +11729,25 @@ impl CHIRCodeGen {
         }
     }
 
+    /// w124a：`@OverflowSaturating` 下整数加/减/乘对应的饱和助手名。
+    fn saturating_arith_helper(op: &BinOp, unsigned: bool, ty: ValType) -> &'static str {
+        let i32w = matches!(ty, ValType::I32);
+        match (op, unsigned, i32w) {
+            (BinOp::Add, false, true) => RT_SAT_ADD_I32_S,
+            (BinOp::Sub, false, true) => RT_SAT_SUB_I32_S,
+            (BinOp::Mul, false, true) => RT_SAT_MUL_I32_S,
+            (BinOp::Add, false, false) => RT_SAT_ADD_I64_S,
+            (BinOp::Sub, false, false) => RT_SAT_SUB_I64_S,
+            (BinOp::Mul, false, false) => RT_SAT_MUL_I64_S,
+            (BinOp::Add, true, true) => RT_SAT_ADD_I32_U,
+            (BinOp::Sub, true, true) => RT_SAT_SUB_I32_U,
+            (BinOp::Mul, true, true) => RT_SAT_MUL_I32_U,
+            (BinOp::Add, true, false) => RT_SAT_ADD_I64_U,
+            (BinOp::Sub, true, false) => RT_SAT_SUB_I64_U,
+            _ => RT_SAT_MUL_I64_U,
+        }
+    }
+
     fn emit_expr(&self, expr: &CHIRExpr, func: &mut wasm_encoder::Function) {
         match &expr.kind {
             CHIRExprKind::Integer(n) => {
@@ -11536,11 +11833,30 @@ impl CHIRCodeGen {
                         Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
                             | Type::UIntNative | Type::Rune
                     );
-                    let hname = Self::checked_arith_helper(op, unsigned, operand_ty);
-                    if let Some(&hidx) = self.func_indices.get(hname) {
-                        func.instruction(&Instruction::Call(hidx));
-                    } else {
-                        self.emit_binary_op(op, operand_ty, func);
+                    // w124a：按当前函数的声明级溢出策略选择：
+                    //   Normal     → checked 助手（溢出抛 OverflowException）
+                    //   Wrapping   → 原生 wasm 运算（模 2^n 回绕）
+                    //   Saturating → 饱和助手（钳制到类型 min/max）
+                    match self.current_overflow_mode.get() {
+                        crate::chir::lower_expr::OverflowMode::Wrapping => {
+                            self.emit_binary_op(op, operand_ty, func);
+                        }
+                        crate::chir::lower_expr::OverflowMode::Saturating => {
+                            let hname = Self::saturating_arith_helper(op, unsigned, operand_ty);
+                            if let Some(&hidx) = self.func_indices.get(hname) {
+                                func.instruction(&Instruction::Call(hidx));
+                            } else {
+                                self.emit_binary_op(op, operand_ty, func);
+                            }
+                        }
+                        crate::chir::lower_expr::OverflowMode::Normal => {
+                            let hname = Self::checked_arith_helper(op, unsigned, operand_ty);
+                            if let Some(&hidx) = self.func_indices.get(hname) {
+                                func.instruction(&Instruction::Call(hidx));
+                            } else {
+                                self.emit_binary_op(op, operand_ty, func);
+                            }
+                        }
                     }
                 } else if matches!(op, BinOp::Shr)
                     && Self::is_unsigned_int_ty(&expr.ty)
@@ -16087,6 +16403,7 @@ mod tests {
             locals: vec![],
             body,
             local_wasm_types: HashMap::new(),
+            overflow_mode: Default::default(),
         }
     }
 

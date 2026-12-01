@@ -607,10 +607,23 @@ impl Parser {
         }
         while self.check(&Token::At) {
             self.advance(); // @
-            let attr_name = match self.advance_ident() {
+            let mut attr_name = match self.advance_ident() {
                 Some(n) => n,
                 None => return self.bail_at(ParseError::UnexpectedEof, self.at_prev()),
             };
+            // w124b：注解名允许限定路径（A.2.3.10(1) `@pkg.Mod.Name`，官方正例
+            // `@aux_01.Aux01[...]`）。逐段拼接为点分全名；后续内建名匹配不受影响
+            // （限定名不会等于 `C`/`Annotation` 等）。
+            while self.check(&Token::Dot) {
+                self.advance();
+                match self.advance_ident() {
+                    Some(seg) => {
+                        attr_name.push('.');
+                        attr_name.push_str(&seg);
+                    }
+                    None => return self.bail_at(ParseError::UnexpectedEof, self.at_prev()),
+                }
+            }
             // w63a：登记本声明的宏属性名（含带 `[...]` 参数的宏），供声明分派处
             // 做 unittest 宏的放置/冲突校验。
             self.pending_attr_names.push(attr_name.clone());
@@ -862,6 +875,48 @@ mod tests {
         let items = program.imports[0].items.as_ref().unwrap();
         for want in ["AuxTestA0201", "C1", "f", "f1"] {
             assert!(items.iter().any(|s| s == want), "missing item {}", want);
+        }
+    }
+
+    // w124b：注解名允许限定路径（A.2.3.10(1) `@pkg.Mod.Name`，官方正例
+    // `@aux_01.Aux01[...]`）。
+    #[test]
+    fn test_w124b_qualified_annotation_name() {
+        let source = "package p\n@aux_01.Aux01[\"v\"]\nclass C {}\nmain() { }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        assert!(
+            program
+                .attr_meta
+                .used_decl_attrs
+                .iter()
+                .any(|(n, _)| n == "aux_01.Aux01"),
+            "qualified annotation name not recorded: {:?}",
+            program.attr_meta.used_decl_attrs
+        );
+    }
+
+    // w124b：限定类型名可带类型实参（A.2.4(8) `pkg.Type<T>`，官方正例
+    // `package11.Class2<IntNative>`）。
+    #[test]
+    fn test_w124b_qualified_type_with_type_args() {
+        let source = "package p\nimport package11\nmain() { var v2: package11.Class2<IntNative> }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        let stmt = &program.functions[0].body[0];
+        match stmt {
+            crate::ast::Stmt::Var { ty: Some(ty), .. } => match ty {
+                crate::ast::Type::Qualified(path) => assert_eq!(
+                    path,
+                    &vec!["package11".to_string(), "Class2".to_string()]
+                ),
+                other => panic!("期望限定类型，实际 {:?}", other),
+            },
+            other => panic!("期望 var 声明，实际 {:?}", other),
         }
     }
 

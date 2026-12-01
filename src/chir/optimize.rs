@@ -1495,6 +1495,7 @@ mod w56a_tests {
             locals: vec![],
             body: CHIRBlock { stmts, result: None },
             local_wasm_types: HashMap::new(),
+            overflow_mode: Default::default(),
         }
     }
 

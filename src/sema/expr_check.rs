@@ -13810,7 +13810,13 @@ impl<'a> Checker<'a> {
             }
 
             Expr::Binary { op, left, right } => {
-                if is_ctrl_transfer_expr(left) || is_ctrl_transfer_expr(right) {
+                // w124b：短路逻辑运算符的操作数允许控制转移表达式（cjc 1.0.5 实测：
+                // `x != 2 || break`、`result || return 3` 均编译通过；官方正例
+                // a_cangjie_grammar_summary A.2.5(3) 即 `x != 2 || break`）。
+                // 其余运算符保持既有的「操作数不能是控制转移表达式」判定。
+                if !matches!(op, BinOp::LogicalAnd | BinOp::LogicalOr)
+                    && (is_ctrl_transfer_expr(left) || is_ctrl_transfer_expr(right))
+                {
                     self.err(format!(
                         "运算符 '{}' 的操作数不能是控制转移表达式（return/break/continue）",
                         bin_symbol(op)
@@ -13863,6 +13869,14 @@ impl<'a> Checker<'a> {
                     // 但 `e2` 的结果若可静态确定为非函数标量类型（如
                     // `e2 = f || true` 恒为 Bool），则该管道必然非法。
                     true
+                } else if matches!(op, BinOp::LogicalAnd | BinOp::LogicalOr)
+                    && (is_ctrl_transfer_expr(left) || is_ctrl_transfer_expr(right))
+                {
+                    // w124b：短路逻辑运算允许控制转移表达式作操作数（cjc 1.0.5
+                    // 实测：`x != 2 || break`、`r || return 3` 均接受）。另一侧
+                    // 仍须可静态确定，以继续校验 Bool 约束（官方负例
+                    // `i && return` 中 i 为 Int64 必须拒收）。
+                    definite_operand(left) || definite_operand(right)
                 } else if matches!(
                     op,
                     BinOp::Add
@@ -17402,8 +17416,16 @@ impl<'a> Checker<'a> {
                 // 4.20(2)：逻辑运算符的操作数只能为 Bool。此前用 `is_prim()` 判定，
                 // 对用户类型放行；存在 `&&`/`||` 重载时已在函数开头整体跳过，故此处
                 // 可将确定的用户类型一并判为非法。Option 保守跳过。
-                let bad = (lt.is_definite() && !matches!(lt, Ty::Option(_)) && *lt != Ty::Bool)
-                    || (rt.is_definite() && !matches!(rt, Ty::Option(_)) && *rt != Ty::Bool);
+                // w124b：控制转移表达式（return/break/continue）的类型是 never，
+                // 可与 Bool 并列作短路操作数（cjc 1.0.5 实测），不参与该约束。
+                let bad = (!is_ctrl_transfer_expr(left)
+                    && lt.is_definite()
+                    && !matches!(lt, Ty::Option(_))
+                    && *lt != Ty::Bool)
+                    || (!is_ctrl_transfer_expr(right)
+                        && rt.is_definite()
+                        && !matches!(rt, Ty::Option(_))
+                        && *rt != Ty::Bool);
                 if bad {
                     self.err(format!(
                         "逻辑运算符 '{}' 的操作数只能为 Bool 类型: {} 与 {}",
@@ -19713,6 +19735,25 @@ mod tests {
         );
     }
 
+
+    // ==== w124b: 短路逻辑运算符允许控制转移表达式作操作数 ====
+
+    #[test]
+    fn test_w124b_logical_jump_operands() {
+        // 正例（cjc 1.0.5 实测 + 官方 A.2.5(3)）：`x != 2 || break`。
+        assert_ok("main() { var r = false\n for (x in [1, 2]) { r = x != 2 || break } }");
+        // 正例：`r || return 3`（jump 表达式类型为 never，可与 Bool 并列）。
+        assert_ok(
+            "func f(flag: Bool): Int64 { var r = flag\n r = r || return 3\n return 7 }\nmain() { let y = f(true) }",
+        );
+        // 反例（官方 04_a01_110/112）：另一侧为 Int64 时仍拒收。
+        assert_err("main() { var i = 0\n i && return }", "逻辑运算符");
+        assert_err("main() { var i = 0\n i || return }", "逻辑运算符");
+        // 非逻辑运算符仍保持 w9b 判定。
+        assert_err("main() { var i = 0\n let x = i + return }", "控制转移");
+    }
+
+    // ==== w124b: 闭包捕获的流敏感初始化见 sema/mod.rs tests ====
 
     // ==== w9b: 控制转移表达式不能作为运算符操作数（规范 4(1)）====
 

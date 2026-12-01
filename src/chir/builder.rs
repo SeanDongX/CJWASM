@@ -208,6 +208,7 @@ impl CHIRBuilder {
             locals: Vec::new(),
             body,
             local_wasm_types: std::collections::HashMap::new(),
+            overflow_mode: Default::default(),
         }
     }
 }

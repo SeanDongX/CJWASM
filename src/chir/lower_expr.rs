@@ -4298,7 +4298,13 @@ impl<'a> LoweringContext<'a> {
                     && matches!(*op, crate::ast::BinOp::Add | crate::ast::BinOp::Sub | crate::ast::BinOp::Mul)
                     && matches!(wasm_ty, ValType::I32)
                 {
-                    if let Some((_, min, max)) = Self::narrow_checked_type(&ty) {
+                    if let Some((tname, min, max)) = Self::narrow_checked_type(&ty) {
+                        // w124a：声明级饱和/回绕策略下不抛异常，改为钳制/截断。
+                        if self.overflow_mode != OverflowMode::Normal {
+                            return self.lower_narrow_overflow_mode(
+                                op, &ty, left, right, tname, min, max,
+                            );
+                        }
                         let msg = match op {
                             crate::ast::BinOp::Add => "add",
                             crate::ast::BinOp::Sub => "sub",
@@ -4346,6 +4352,43 @@ impl<'a> LoweringContext<'a> {
                 }
                 let left_chir = self.lower_expr(left)?;
                 let right_chir = self.lower_expr(right)?;
+
+                // w124c：Unit 是单值类型（唯一值 `()`），故 `Unit == Unit` 恒真、
+                // `Unit != Unit` 恒假。此前 Unit 变量的读取被降级为「读 + drop」
+                // （不产生值），通用比较对不产生值的操作数补零，导致
+                // `let b: Unit = (); b == a` / `f() == ()` 等恒为 false（cjc 恒 true）。
+                // 这里在两侧操作数都归一化为 Unit（含空元组 `()`，见 normalize_unit_ty）
+                // 时直接产出常量；两侧求值仍作为语句保留副作用（如 `f() == ()` 需调用 f）。
+                if matches!(op, crate::ast::BinOp::Eq | crate::ast::BinOp::NotEq) {
+                    let l_unit = matches!(
+                        Self::normalize_unit_ty(left_chir.ty.clone()),
+                        crate::ast::Type::Unit
+                    );
+                    let r_unit = matches!(
+                        Self::normalize_unit_ty(right_chir.ty.clone()),
+                        crate::ast::Type::Unit
+                    );
+                    if l_unit && r_unit {
+                        let l_stmt = self.insert_cast_if_needed(left_chir.clone(), ValType::I32);
+                        let r_stmt = self.insert_cast_if_needed(right_chir.clone(), ValType::I32);
+                        let cond = if matches!(op, crate::ast::BinOp::NotEq) { 0i64 } else { 1i64 };
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                stmts: vec![
+                                    crate::chir::CHIRStmt::Expr(l_stmt),
+                                    crate::chir::CHIRStmt::Expr(r_stmt),
+                                ],
+                                result: Some(Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Integer(cond),
+                                    crate::ast::Type::Bool,
+                                    ValType::I32,
+                                ))),
+                            }),
+                            crate::ast::Type::Bool,
+                            ValType::I32,
+                        ));
+                    }
+                }
 
                 // w56b：运算符重载 —— 左操作数为类/结构体实例且定义了对应
                 // operator 方法（op_add/op_eq/op_lt ...）时，降级为该方法的
@@ -4724,13 +4767,30 @@ impl<'a> LoweringContext<'a> {
                                 expr: Box::new(t_get()),
                             },
                             ety.clone(), target);
+                        // w124a：声明级 `@OverflowSaturating`/`@OverflowWrapping` 下
+                        // `-T.Min` 不抛异常——饱和取 T.Max、回绕取 T.Min（cjc 1.0.5 实测）。
+                        let then_block = if self.overflow_mode == OverflowMode::Normal {
+                            crate::chir::CHIRBlock {
+                                stmts: vec![crate::chir::CHIRStmt::Expr(raise)], result: None }
+                        } else {
+                            let ovf_val = if self.overflow_mode == OverflowMode::Wrapping {
+                                min_v
+                            } else {
+                                signed_int_max(&ety).unwrap_or(min_v)
+                            };
+                            crate::chir::CHIRBlock {
+                                stmts: vec![crate::chir::CHIRStmt::Assign {
+                                    target: crate::chir::CHIRLValue::Local(r_l),
+                                    value: CHIRExpr::new(
+                                        CHIRExprKind::Integer(ovf_val), ety.clone(), target) }],
+                                result: None }
+                        };
                         let stmts = vec![
                             crate::chir::CHIRStmt::Let { local_idx: t_l, value: inner_chir.clone() },
                             crate::chir::CHIRStmt::Expr(CHIRExpr::new(
                                 CHIRExprKind::If {
                                     cond: Box::new(cond),
-                                    then_block: crate::chir::CHIRBlock {
-                                        stmts: vec![crate::chir::CHIRStmt::Expr(raise)], result: None },
+                                    then_block,
                                     else_block: Some(crate::chir::CHIRBlock {
                                         stmts: vec![crate::chir::CHIRStmt::Assign {
                                             target: crate::chir::CHIRLValue::Local(r_l), value: neg }],
@@ -25662,6 +25722,109 @@ impl<'a> LoweringContext<'a> {
     /// 当前降低的函数是否为入口 `main`。
     pub(crate) fn is_main_fn(&self) -> bool {
         self.current_func_name.as_deref() == Some("main")
+    }
+
+    /// w124a：窄整数（Int8/Int16/UInt8/UInt16）在 `@OverflowSaturating` /
+    /// `@OverflowWrapping` 下的 + - *。
+    ///
+    /// 先在 i64 中精确计算（窄操作数按已知符号扩展进入 i64，不会丢值），
+    /// 饱和模式把结果钳制到该窄类型 [min,max]；回绕模式按位宽截断
+    /// （有符号做符号扩展、无符号做掩码）。返回 i32 槽值。
+    fn lower_narrow_overflow_mode(
+        &mut self,
+        op: &crate::ast::BinOp,
+        ty: &Type,
+        left: &Expr,
+        right: &Expr,
+        tname: &'static str,
+        min: i64,
+        max: i64,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::BinOp;
+        let a = self.lower_expr(left)?;
+        let a = self.insert_cast_if_needed(a, ValType::I64);
+        let b = self.lower_expr(right)?;
+        let b = self.insert_cast_if_needed(b, ValType::I64);
+        let r_l = self.alloc_local_typed("__novf_r".into(), ValType::I64);
+        let r_get = || CHIRExpr::new(CHIRExprKind::Local(r_l), Type::Int64, ValType::I64);
+        let inner = CHIRExpr::new(
+            CHIRExprKind::Binary { op: op.clone(), left: Box::new(a), right: Box::new(b) },
+            Type::Int64, ValType::I64);
+        let i64c = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int64, ValType::I64);
+        let i32c = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let (stmts, result): (Vec<CHIRStmt>, CHIRExpr) = match self.overflow_mode {
+            OverflowMode::Saturating => {
+                let lt = CHIRExpr::new(
+                    CHIRExprKind::Binary { op: BinOp::Lt,
+                        left: Box::new(r_get()), right: Box::new(i64c(min)) },
+                    Type::Bool, ValType::I32);
+                let gt = CHIRExpr::new(
+                    CHIRExprKind::Binary { op: BinOp::Gt,
+                        left: Box::new(r_get()), right: Box::new(i64c(max)) },
+                    Type::Bool, ValType::I32);
+                let gt_sel = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(gt),
+                        then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(i64c(max))) },
+                        else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(r_get())) }),
+                    }, Type::Int64, ValType::I64);
+                let sat = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(lt),
+                        then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(i64c(min))) },
+                        else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(gt_sel)) }),
+                    }, Type::Int64, ValType::I64);
+                let res = CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(sat), from_ty: ValType::I64, to_ty: ValType::I32 },
+                    ty.clone(), ValType::I32);
+                (vec![CHIRStmt::Let { local_idx: r_l, value: inner }], res)
+            }
+            _ => {
+                // Wrapping：i64 精确结果转 i32 后按位宽截断。
+                let c_l = self.alloc_local_typed("__novf_c".into(), ValType::I32);
+                let c_get = || CHIRExpr::new(CHIRExprKind::Local(c_l), Type::Int32, ValType::I32);
+                let res = match tname {
+                    "Int8" => {
+                        let shl = CHIRExpr::new(
+                            CHIRExprKind::Binary { op: BinOp::Shl,
+                                left: Box::new(c_get()), right: Box::new(i32c(24)) },
+                            Type::Int32, ValType::I32);
+                        CHIRExpr::new(
+                            CHIRExprKind::Binary { op: BinOp::Shr,
+                                left: Box::new(shl), right: Box::new(i32c(24)) },
+                            ty.clone(), ValType::I32)
+                    }
+                    "Int16" => {
+                        let shl = CHIRExpr::new(
+                            CHIRExprKind::Binary { op: BinOp::Shl,
+                                left: Box::new(c_get()), right: Box::new(i32c(16)) },
+                            Type::Int32, ValType::I32);
+                        CHIRExpr::new(
+                            CHIRExprKind::Binary { op: BinOp::Shr,
+                                left: Box::new(shl), right: Box::new(i32c(16)) },
+                            ty.clone(), ValType::I32)
+                    }
+                    "UInt8" => CHIRExpr::new(
+                        CHIRExprKind::Binary { op: BinOp::BitAnd,
+                            left: Box::new(c_get()), right: Box::new(i32c(0xFF)) },
+                        ty.clone(), ValType::I32),
+                    _ => CHIRExpr::new(
+                        CHIRExprKind::Binary { op: BinOp::BitAnd,
+                            left: Box::new(c_get()), right: Box::new(i32c(0xFFFF)) },
+                        ty.clone(), ValType::I32),
+                };
+                let cast = CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(r_get()), from_ty: ValType::I64, to_ty: ValType::I32 },
+                    Type::Int32, ValType::I32);
+                (vec![
+                    CHIRStmt::Let { local_idx: r_l, value: inner },
+                    CHIRStmt::Let { local_idx: c_l, value: cast },
+                ], res)
+            }
+        };
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(result)) }),
+            ty.clone(), ValType::I32))
     }
 
     /// w61a：窄整数类型 →（显示名, 最小值, 最大值）。非窄类型返回 None。

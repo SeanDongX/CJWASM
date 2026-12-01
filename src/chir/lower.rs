@@ -9,22 +9,62 @@ use std::collections::{HashMap, HashSet};
 /// w123a：按函数名解析声明级溢出策略（`@OverflowSaturating`/`@OverflowWrapping`）。
 /// 未登记的函数返回 `Normal`（运行期抛 OverflowException）。单态化修饰名
 /// `name$Type` 回退到基名，使泛型函数实例继承其声明的策略。
-fn function_overflow_mode(
+/// w124a：按声明级属性解析运行期溢出策略（`@OverflowSaturating`/
+/// `@OverflowWrapping`），并处理两类合成函数名：
+///
+/// 1. 单态化修饰名：`Box$Int64.getter` 先按全名查，再按 `$` 前基名与
+///    `Box.getter`（类型段去 `$实参`）回退，使泛型 extend/struct 方法继承
+///    其声明上的策略。
+/// 2. 合成链（λ / 局部函数）：cjc 1.0.5 实测——`@OverflowSaturating` 函数体内
+///    的 λ 与局部函数声明**继承**外层声明的策略（被调用的普通函数不继承）。
+///    `synthetic_owner` 记录合成函数 → 声明点外层函数名，此处沿链上溯。
+fn function_overflow_mode_with_owner(
     meta: &crate::ast::AttrMeta,
     name: &str,
+    synthetic_owner: &HashMap<String, String>,
 ) -> crate::chir::lower_expr::OverflowMode {
     use crate::ast::OverflowAttr;
     use crate::chir::lower_expr::OverflowMode;
-    let attr = meta.overflow_funcs.get(name).copied().or_else(|| {
-        name.split('$')
-            .next()
-            .and_then(|base| meta.overflow_funcs.get(base).copied())
-    });
-    match attr {
+    let lookup = |n: &str| -> Option<OverflowAttr> {
+        if let Some(a) = meta.overflow_funcs.get(n) {
+            return Some(*a);
+        }
+        if let Some(base) = n.split('$').next() {
+            if base != n {
+                if let Some(a) = meta.overflow_funcs.get(base) {
+                    return Some(*a);
+                }
+            }
+        }
+        // `Type$Args.method` → `Type.method`（泛型实例方法声明级回退）。
+        if let Some(dot) = n.find('.') {
+            let (tyname, rest) = n.split_at(dot);
+            if let Some(base) = tyname.split('$').next() {
+                if base != tyname {
+                    if let Some(a) = meta.overflow_funcs.get(&format!("{}{}", base, rest)) {
+                        return Some(*a);
+                    }
+                }
+            }
+        }
+        None
+    };
+    let to_mode = |a: Option<OverflowAttr>| match a {
         Some(OverflowAttr::Saturating) => OverflowMode::Saturating,
         Some(OverflowAttr::Wrapping) => OverflowMode::Wrapping,
         _ => OverflowMode::Normal,
+    };
+    let mut cur = name.to_string();
+    for _ in 0..64 {
+        if let Some(a) = lookup(&cur) {
+            return to_mode(Some(a));
+        }
+        match synthetic_owner.get(&cur) {
+            Some(parent) if *parent != cur => cur = parent.clone(),
+            _ => break,
+        }
     }
+    to_mode(None)
 }
 
 /// w57a：构造函数重载的完整修饰名。仅凭 arity 无法区分同 arity 不同形参类型的
@@ -716,6 +756,7 @@ pub fn lower_function(
         locals: Vec::new(),
         body,
         local_wasm_types: ctx.local_wasm_tys.clone(),
+        overflow_mode,
     })
 }
 
@@ -2071,6 +2112,11 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__hashset_grow_str", "__hashset_add_str", "__hashset_contains_str", "__hashset_remove_str",
         // w104b：Float16 算术结果 half 精度舍回（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__f16_round",
+        // w124a：@OverflowSaturating 下 int 加/减/乘饱和助手（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__sat_add_i32_s", "__sat_sub_i32_s", "__sat_mul_i32_s",
+        "__sat_add_i64_s", "__sat_sub_i64_s", "__sat_mul_i64_s",
+        "__sat_add_i32_u", "__sat_sub_i32_u", "__sat_mul_i32_u",
+        "__sat_add_i64_u", "__sat_sub_i64_u", "__sat_mul_i64_u",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -2967,6 +3013,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         global_lambda_offset += lambda_counts[fi];
         // w91a(g08)：λ / 嵌套局部函数继承外层已声明的局部函数表（内层优先）。
         let func_localfns = visible_local_funcs(&func.name, &localfn_infos, &synthetic_owner);
+        // w124a：逐函数按声明属性选择溢出策略；λ / 局部函数沿合成链继承外层声明。
+        let func_overflow_mode =
+            function_overflow_mode_with_owner(&program.attr_meta, &func.name, &synthetic_owner);
         match lower_function(
             func,
             &type_ctx,
@@ -3005,7 +3054,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             &localfn_by_decl,
             &class_dispatch,
             // w123a：逐函数按声明属性选择溢出策略。
-            function_overflow_mode(&program.attr_meta, &func.name),
+            func_overflow_mode,
         ) {
             Ok(chir_func) => {
                 chir_functions.push(chir_func);
@@ -3039,6 +3088,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                     name: func.name.clone(), params, return_ty, return_wasm_ty,
                     locals: vec![], body: empty_body,
                     local_wasm_types: std::collections::HashMap::new(),
+                    overflow_mode: func_overflow_mode,
                 });
             }
         }
@@ -7105,5 +7155,43 @@ main() {\n let c = Cache<String, Int64>()\n let n = Node<String, Int64>(\"a\", 1
         }];
         let (muts, _decls) = collect_mut_declared_names(&body);
         assert!(muts.contains("off"), "match 臂内 var 应计入可变集合");
+    }
+
+    #[test]
+    fn w124a_function_overflow_mode_propagation() {
+        // w124a：声明级溢出策略进入 CHIRFunction.overflow_mode；extend/struct 成员
+        // 按限定名命中；λ 继承外层声明的策略；未标注函数保持 Normal。
+        use crate::chir::lower_expr::OverflowMode;
+        let src = "@OverflowSaturating\n\
+                   func top(a: Int64): Int64 { a + 1 }\n\
+                   func plain(a: Int64): Int64 { a + 1 }\n\
+                   struct S { func m(a: Int64): Int64 { a + 1 } }\n\
+                   extend Int64 { @OverflowWrapping func w(b: Int64): Int64 { this + b } }\n\
+                   @OverflowWrapping func withLambda(): Int64 { let f = { a: Int64 => a + 1 }; return f(1) }\n\
+                   main() {}\n";
+        let program = crate::pipeline::parse_source_ast(src).expect("parse ok");
+        let chir = lower_program(&program).expect("lower ok");
+        let mode_of = |name: &str| {
+            chir.functions
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.overflow_mode)
+        };
+        assert_eq!(mode_of("top"), Some(OverflowMode::Saturating));
+        assert_eq!(mode_of("plain"), Some(OverflowMode::Normal));
+        assert_eq!(mode_of("S.m"), Some(OverflowMode::Normal));
+        assert_eq!(mode_of("Int64.w"), Some(OverflowMode::Wrapping));
+        assert_eq!(mode_of("withLambda"), Some(OverflowMode::Wrapping));
+        assert_eq!(mode_of("main"), Some(OverflowMode::Normal));
+        let lam = chir
+            .functions
+            .iter()
+            .find(|f| f.name.starts_with("__lambda_"))
+            .expect("应生成 __lambda_N 合成函数");
+        assert_eq!(
+            lam.overflow_mode,
+            OverflowMode::Wrapping,
+            "λ 合成函数应继承外层 @OverflowWrapping"
+        );
     }
 }

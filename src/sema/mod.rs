@@ -39,6 +39,8 @@ mod w122a_tests;
 #[cfg(test)]
 mod w123b_tests;
 #[cfg(test)]
+mod w124c_tests;
+#[cfg(test)]
 mod w123a_tests;
 use std::collections::HashMap;
 
@@ -810,6 +812,8 @@ pub fn validate_program_with_cross_package(
     check_interface_abstract_static_calls(program, &index, &mut errors);
     // 6.2.3.1(6)/6.2.4.1(9)：多父接口同名默认实现冲突须由子类型自行实现。
     check_interface_default_conflicts(program, &index, &mut errors);
+    // 6.2.3(3)：继承的同名同签名函数成员返回类型须相同或互为子类型（w124c）。
+    check_interface_inherited_return_conflicts(program, &mut errors);
     // 6.2.2.2(7)：接口默认实现不能通过 super 访问。
     check_super_interface_default(program, &index, &mut errors);
 
@@ -17765,6 +17769,67 @@ fn check_closure_capture_scope(program: &Program, errors: &mut Vec<SemanticError
             declared.insert(n, initialized);
         }
     }
+    /// w124b：收集嵌套闭包（Lambda / Spawn）体内声明的绑定名。
+    ///
+    /// 嵌套闭包拥有独立作用域，其内部 `let/var/for` 等绑定不应泄漏进外层闭包的
+    /// 自由引用集合；否则与同名外层函数局部变量相遇时会误报 5.6(15)/(16)
+    /// （如 for 循环变量与 spawn 体内同名局部变量）。嵌套闭包自身的引用由
+    /// scan_lambdas_in_expr 分别检查。
+    fn collect_nested_closure_bindings(e: &Expr, out: &mut HashSet<String>) {
+        walk_expr(e, &mut |x| match x {
+            Expr::Lambda { params, body, .. } => {
+                for (n, _) in params {
+                    out.insert(n.clone());
+                }
+                if let Expr::Block(stmts, _) = body.as_ref() {
+                    collect_bindings_stmts(stmts, out);
+                }
+            }
+            Expr::Spawn { body } => collect_bindings_stmts(body, out),
+            _ => {}
+        });
+    }
+    /// w124b：收集 `synchronized` 块体内确定执行的外层变量赋值。
+    ///
+    /// 本方言中 synchronized 为单线程同步桩，块体顺序执行，故块体内对已声明
+    /// 外层变量的赋值在语句结束后即生效。仅进入顺序执行的块/嵌套 synchronized/
+    /// 裸块；条件与循环分支不计入（保守），保证不会放宽负例。
+    fn collect_sync_assigned_vars(stmts: &[Stmt], out: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Assign {
+                    target: AssignTarget::Var(n),
+                    ..
+                } => {
+                    out.insert(n.clone());
+                }
+                Stmt::Assign {
+                    target: AssignTarget::Tuple(items),
+                    ..
+                } => {
+                    for t in items {
+                        if let AssignTarget::Var(n) = t {
+                            out.insert(n.clone());
+                        }
+                    }
+                }
+                Stmt::Expr(Expr::Synchronized { body, .. }) => {
+                    collect_sync_assigned_vars(body, out)
+                }
+                Stmt::Expr(Expr::Block(inner, _)) => collect_sync_assigned_vars(inner, out),
+                Stmt::UnsafeBlock { body } => collect_sync_assigned_vars(body, out),
+                Stmt::Expr(Expr::TryBlock {
+                    body, finally_body, ..
+                }) => {
+                    collect_sync_assigned_vars(body, out);
+                    if let Some(b) = finally_body {
+                        collect_sync_assigned_vars(b, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     /// 闭包体的自由引用与调用名（包含更深层闭包中的引用；闭包自身绑定被排除）。
     fn closure_free_refs(
         params: &[Param],
@@ -17779,6 +17844,7 @@ fn check_closure_capture_scope(program: &Program, errors: &mut Vec<SemanticError
                 }
             }
         });
+        walk_stmts(body, &mut |e| collect_nested_closure_bindings(e, &mut bound));
         let mut refs: HashSet<String> = HashSet::new();
         let mut calls: HashSet<String> = HashSet::new();
         let mut scan_expr = |e: &Expr, refs: &mut HashSet<String>, calls: &mut HashSet<String>| {
@@ -17843,6 +17909,7 @@ fn check_closure_capture_scope(program: &Program, errors: &mut Vec<SemanticError
         if let Expr::Block(stmts, _) = body {
             collect_bindings_stmts(stmts, &mut bound);
         }
+        collect_nested_closure_bindings(body, &mut bound);
         let mut refs: HashSet<String> = HashSet::new();
         let mut calls: HashSet<String> = HashSet::new();
         walk_expr(body, &mut |x| match x {
@@ -18009,15 +18076,28 @@ fn check_closure_capture_scope(program: &Program, errors: &mut Vec<SemanticError
                         }
                     }
                 }
-                Stmt::Expr(e) => scan_lambdas_in_expr(
-                    e,
-                    declared,
-                    all_local_names,
-                    local_func_names,
-                    globals,
-                    errors,
-                    seen,
-                ),
+                Stmt::Expr(e) => {
+                    scan_lambdas_in_expr(
+                        e,
+                        declared,
+                        all_local_names,
+                        local_func_names,
+                        globals,
+                        errors,
+                        seen,
+                    );
+                    // w124b：synchronized 块体同步执行，块体内对外层变量的赋值
+                    // 在语句结束后生效（供后续闭包 5.6(16)「已初始化」判定）。
+                    if let Expr::Synchronized { body, .. } = e {
+                        let mut assigned = HashSet::new();
+                        collect_sync_assigned_vars(body, &mut assigned);
+                        for n in assigned {
+                            if let Some(v) = declared.get_mut(&n) {
+                                *v = true;
+                            }
+                        }
+                    }
+                }
                 Stmt::Return(Some(e)) => scan_lambdas_in_expr(
                     e,
                     declared,
@@ -21849,6 +21929,189 @@ fn conflicting_default_keys_args(
     }
     result.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
     result
+}
+
+/// 6.2.3(3)：接口从其父接口继承（或自身声明覆盖）的同名、同参数、同 staticness
+/// 的函数成员，其返回类型必须相同或互为子类型关系。cjc 1.0.5 对
+/// `interface C <: A & B {}`（A.f():Int64、B.f():Int64）以及子接口自身声明
+/// 不兼容返回类型的覆盖，均以 "return type ... not identical and not in subtype
+/// relation" 拒收；此前 cjwasm 仅校验默认实现冲突、对抽象成员返回类型冲突放行。
+///
+/// 为避免误判，本轮只处理保守子集：接口及其全部祖先均为**非泛型用户接口**
+/// （祖先含预置/泛型/未知接口时整条跳过），且两侧返回类型都能归约为「内建标量名
+/// 或用户类型名」，任一无法归约即跳过。参数/staticness 由 `member_key` 归并，
+/// 参数不同视为重载不冲突。返回类型判定复用名义子类型闭包（含 Object/Nothing）。
+fn check_interface_inherited_return_conflicts(program: &Program, errors: &mut Vec<SemanticError>) {
+    let by_name: HashMap<&str, &crate::ast::InterfaceDef> = program
+        .interfaces
+        .iter()
+        .map(|i| (i.name.as_str(), i))
+        .collect();
+    // 用户类型父关系表（供返回类型的名义子类型判定）。
+    let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+    for c in &program.classes {
+        let mut ps = c.implements.clone();
+        if let Some(e) = &c.extends {
+            ps.push(e.clone());
+        }
+        parents.insert(c.name.clone(), ps);
+    }
+    for i in &program.interfaces {
+        parents.insert(i.name.clone(), i.parents.clone());
+    }
+    for sd in &program.structs {
+        let ps: Vec<String> = sd
+            .constraints
+            .iter()
+            .filter(|c| c.param == sd.name)
+            .flat_map(|c| c.bounds.clone())
+            .collect();
+        if !ps.is_empty() {
+            parents.insert(sd.name.clone(), ps);
+        }
+    }
+    for en in &program.enums {
+        let ps: Vec<String> = en
+            .constraints
+            .iter()
+            .filter(|c| c.param == en.name)
+            .flat_map(|c| c.bounds.clone())
+            .collect();
+        if !ps.is_empty() {
+            parents.insert(en.name.clone(), ps);
+        }
+    }
+    let builtin = |n: &str| -> bool {
+        matches!(
+            n,
+            "Int8" | "Int16" | "Int32" | "Int64" | "IntNative" | "UInt8" | "UInt16"
+                | "UInt32" | "UInt64" | "UIntNative" | "Float16" | "Float32" | "Float64"
+                | "Rune" | "Bool" | "Unit" | "String" | "Nothing"
+        )
+    };
+    let name_of = |t: &Type| -> Option<String> {
+        match t {
+            Type::Int8 => Some("Int8".into()),
+            Type::Int16 => Some("Int16".into()),
+            Type::Int32 => Some("Int32".into()),
+            Type::Int64 => Some("Int64".into()),
+            Type::IntNative => Some("IntNative".into()),
+            Type::UInt8 => Some("UInt8".into()),
+            Type::UInt16 => Some("UInt16".into()),
+            Type::UInt32 => Some("UInt32".into()),
+            Type::UInt64 => Some("UInt64".into()),
+            Type::UIntNative => Some("UIntNative".into()),
+            Type::Float16 => Some("Float16".into()),
+            Type::Float32 => Some("Float32".into()),
+            Type::Float64 => Some("Float64".into()),
+            Type::Rune => Some("Rune".into()),
+            Type::Bool => Some("Bool".into()),
+            Type::Unit => Some("Unit".into()),
+            Type::Nothing => Some("Nothing".into()),
+            Type::String => Some("String".into()),
+            Type::Struct(n, args) if args.is_empty() => Some(n.clone()),
+            Type::Qualified(p) => p.last().cloned(),
+            _ => None,
+        }
+    };
+    let is_known = |n: &str, parents: &HashMap<String, Vec<String>>| builtin(n) || parents.contains_key(n);
+    let subtype_name = |child: &str, parent: &str, parents: &HashMap<String, Vec<String>>| -> bool {
+        if child == parent || parent == "Object" || child == "Nothing" {
+            return true;
+        }
+        let mut stack: Vec<String> = vec![child.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            if n == parent {
+                return true;
+            }
+            if let Some(ps) = parents.get(&n) {
+                for p in ps {
+                    stack.push(p.clone());
+                }
+            }
+        }
+        false
+    };
+    for itf in &program.interfaces {
+        if !itf.type_params.is_empty() {
+            continue;
+        }
+        // 收集自身 + 传递父接口的方法签名（返回类型随同）。
+        let mut sigs: Vec<(MemberKey, Option<Type>)> = Vec::new();
+        for m in &itf.methods {
+            if is_synthetic_member(&m.name) {
+                continue;
+            }
+            sigs.push((member_key(&m.name, m.is_static, &m.params), m.return_type.clone()));
+        }
+        let mut stack: Vec<String> = itf.parents.clone();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut resolvable = true;
+        while let Some(p) = stack.pop() {
+            if !seen.insert(p.clone()) {
+                continue;
+            }
+            match by_name.get(p.as_str()) {
+                Some(def) => {
+                    if !def.type_params.is_empty() {
+                        resolvable = false;
+                        break;
+                    }
+                    for m in &def.methods {
+                        if is_synthetic_member(&m.name) {
+                            continue;
+                        }
+                        sigs.push((member_key(&m.name, m.is_static, &m.params), m.return_type.clone()));
+                    }
+                    for gp in &def.parents {
+                        stack.push(gp.clone());
+                    }
+                }
+                None => {
+                    // 预置/未知祖先：无法判定，整条跳过（保守）。
+                    resolvable = false;
+                    break;
+                }
+            }
+        }
+        if !resolvable {
+            continue;
+        }
+        let mut reported: HashSet<MemberKey> = HashSet::new();
+        for i in 0..sigs.len() {
+            for j in (i + 1)..sigs.len() {
+                if sigs[i].0 != sigs[j].0 {
+                    continue;
+                }
+                let (Some(ra), Some(rb)) = (&sigs[i].1, &sigs[j].1) else {
+                    continue;
+                };
+                let (Some(na), Some(nb)) = (name_of(ra), name_of(rb)) else {
+                    continue;
+                };
+                if !is_known(&na, &parents) || !is_known(&nb, &parents) {
+                    continue;
+                }
+                if subtype_name(&na, &nb, &parents) || subtype_name(&nb, &na, &parents) {
+                    continue;
+                }
+                let key = sigs[i].0.clone();
+                if !reported.insert(key.clone()) {
+                    continue;
+                }
+                errors.push(SemanticError {
+                    message: format!(
+                        "接口 '{}' 继承的函数成员 '{}' 返回类型不一致且不成子类型关系（'{}' vs '{}'，6.2.3(3)）",
+                        itf.name, key.0, na, nb
+                    ),
+                });
+            }
+        }
+    }
 }
 
 /// 6.2.3.1(6)：子接口从多个父接口继承同名同签名的默认实现，但自身未提供
@@ -44925,6 +45188,32 @@ main() {}"#,
         // 5.1.3.2(2)：闭包不能调用其后才声明的局部函数。
         assert_invalid(
             "func f() {\n func g() { h() }\n func h() {}\n g()\n}\nmain() {}",
+        );
+    }
+
+    // w124b：synchronized 块体同步执行，块内初始化无初值 let 后，闭包捕获合法；
+    // 初始化之前捕获仍按 5.6(16) 拒收。
+    #[test]
+    fn test_w124b_closure_capture_after_sync_init() {
+        assert_valid(
+            "class M {}\nmain() {\n let m = M()\n let c: Int64\n synchronized(m) { c = 3 }\n let f = { => println(c) }\n f()\n}",
+        );
+        let errs = assert_invalid(
+            "class M {}\nmain() {\n let m = M()\n let c: Int64\n let f = { => println(c) }\n synchronized(m) { c = 3 }\n f()\n}",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("5.6(16)")),
+            "期望 5.6(16)，实际 {:?}",
+            errs
+        );
+    }
+
+    // w124b：嵌套 spawn 体内局部绑定与外层 for 变量同名时，不应泄漏为外层闭包
+    // 的自由引用（否则误报 5.6(15)）。
+    #[test]
+    fn test_w124b_spawn_local_not_leaked_to_outer_closure() {
+        assert_valid(
+            "main() {\n let f = { =>\n let fut = spawn { var tres = 5\n return tres }\n return fut.get() }\n var sum = 0\n for (tres in [1, 2]) { sum = sum + tres }\n let v = f()\n println(v + sum)\n}",
         );
     }
 

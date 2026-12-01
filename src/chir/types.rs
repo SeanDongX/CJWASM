@@ -393,6 +393,10 @@ pub struct CHIRFunction {
     pub body: CHIRBlock,
     /// lowering 阶段记录的局部变量 WASM 类型（idx → wasm_ty）
     pub local_wasm_types: std::collections::HashMap<u32, ValType>,
+    /// w124a：该函数声明上的运行期整数溢出策略（`@OverflowSaturating` /
+    /// `@OverflowWrapping`）。codegen 据此在 checked 模式下选择饱和助手 /
+    /// 原生回绕指令，而非抛 OverflowException。
+    pub overflow_mode: crate::chir::lower_expr::OverflowMode,
 }
 
 /// CHIR 参数
@@ -573,6 +577,7 @@ mod tests {
             locals: vec![],
             body: CHIRBlock::empty(),
             local_wasm_types: std::collections::HashMap::new(),
+            overflow_mode: Default::default(),
         };
         assert_eq!(func.name, "test");
         assert_eq!(func.params.len(), 1);

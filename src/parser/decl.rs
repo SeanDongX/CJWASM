@@ -40,6 +40,30 @@ impl Parser {
             self.attr_meta.overflow_funcs.insert(name.to_string(), m);
         }
     }
+
+    /// w124a：消费成员位（struct / enum / extend）的 `@OverflowSaturating` /
+    /// `@OverflowWrapping` 属性名。仅消费这两个名字，其它 `@Name` 保持既有路径
+    /// （如 `@Derive*` 由 `parse_member_modifiers` 处理），避免改变无关成员属性
+    /// 的解析行为。
+    fn parse_member_overflow_attrs(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while self.check(&Token::At) {
+            let is_overflow = matches!(
+                self.peek_at(1),
+                Some(Token::Ident(n))
+                    if n == "OverflowSaturating" || n == "OverflowWrapping"
+            );
+            if !is_overflow {
+                break;
+            }
+            self.advance(); // @
+            match self.advance_ident() {
+                Some(n) => out.push(n),
+                None => break,
+            }
+        }
+        out
+    }
 }
 
 /// 返回类型是否为 `Unit`（未书写返回类型视为 `Unit`）。
@@ -2301,6 +2325,8 @@ impl Parser {
                 continue;
             }
             // 成员修饰符可任意顺序组合（public static var / static public var / ...）
+            // w124a：成员位口水位属性（@OverflowSaturating/@OverflowWrapping）。
+            let member_overflow_attrs = self.parse_member_overflow_attrs();
             let mods = self.parse_member_modifiers();
             // w113a：成员位 `@DeriveOrder[...]` 等价于声明位顺序，回填到类型级；
             // cjc：重复应用（声明位 + 成员位，或两个成员位）报
@@ -2694,7 +2720,10 @@ impl Parser {
                 if !func.name.contains('.') {
                     func.name = format!("{}.{}", name, func.name);
                 }
-                // 添加隐式 self 参数（静态成员函数没有接收者）
+                // w124a：struct 成员方法的声明级溢出策略。
+                if !member_overflow_attrs.is_empty() {
+                    self.record_overflow_attr(&func.name, &member_overflow_attrs);
+                }
                 let has_self = func
                     .params
                     .iter()
@@ -3249,6 +3278,8 @@ impl Parser {
                 continue;
             }
             // cjc 兼容: enum 成员修饰符可任意顺序（如 public operator func）
+            // w124a：成员位溢出策略属性。
+            let member_overflow_attrs = self.parse_member_overflow_attrs();
             let mods = self.parse_member_modifiers();
             // cjc 兼容: enum 内部 prop 声明，保留声明并脱糖为 __get_/__set_ 方法，
             // 以便语义检查（接口属性规则 6.2.4.1(6)/(7)）与代码生成。
@@ -3427,6 +3458,10 @@ impl Parser {
                 self.receiver_name = prev_receiver;
                 if !func.name.contains('.') {
                     func.name = format!("{}.{}", name, func.name);
+                }
+                // w124a：enum 成员方法的声明级溢出策略。
+                if !member_overflow_attrs.is_empty() {
+                    self.record_overflow_attr(&func.name, &member_overflow_attrs);
                 }
                 let has_self = func
                     .params
@@ -4161,6 +4196,8 @@ impl Parser {
                 continue;
             }
             // 成员修饰符可任意顺序组合（public static func / static public ...）
+            // w124a：扩展成员位溢出策略属性。
+            let member_overflow_attrs = self.parse_member_overflow_attrs();
             let mods = self.parse_member_modifiers();
             // 8.2：扩展成员不支持 open/override/redef 修饰符（无继承语义）。
             if mods.is_open || mods.is_override {
@@ -4370,6 +4407,10 @@ impl Parser {
             } else {
                 format!("{}.{}", target_type, func.name)
             };
+            // w124a：extend 成员方法的声明级溢出策略（按限定名登记）。
+            if !member_overflow_attrs.is_empty() {
+                self.record_overflow_attr(&method_name, &member_overflow_attrs);
+            }
             // 记录 static 修饰的扩展成员（10.1.1(3)/(6)）。
             if mods.is_static {
                 static_method_indices.push(methods.len());
@@ -7743,5 +7784,46 @@ main() {}
         ok("public type A = Int64\npublic type B = A\nmain() {}");
         // 同为非 public 别名合法。
         ok("type A = Int64\ntype B = A\nmain() {}");
+    }
+
+    #[test]
+    fn test_w124a_member_overflow_attrs_registered() {
+        // w124a：struct / enum / extend 成员方法上的 @OverflowSaturating /
+        // @OverflowWrapping 须按限定名登记到 AttrMeta.overflow_funcs。
+        let prog = parse_source_ast(
+            "struct S {\n\
+             \x20   @OverflowSaturating\n\
+             \x20   func plus(b: Int64): Int64 { b }\n\
+             \x20   func plain(b: Int64): Int64 { b }\n\
+             }\n\
+             enum E {\n\
+             \x20   | A\n\
+             \x20   @OverflowWrapping\n\
+             \x20   func mul(x: Int64): Int64 { x }\n\
+             }\n\
+             extend Int64 {\n\
+             \x20   @OverflowSaturating\n\
+             \x20   func plusSat(b: Int64): Int64 { this + b }\n\
+             }\n\
+             main() {}\n",
+        )
+        .expect("parse ok");
+        let f = &prog.attr_meta.overflow_funcs;
+        assert_eq!(
+            f.get("S.plus"),
+            Some(&crate::ast::OverflowAttr::Saturating),
+            "struct 成员方法应登记饱和策略"
+        );
+        assert_eq!(
+            f.get("E.mul"),
+            Some(&crate::ast::OverflowAttr::Wrapping),
+            "enum 成员方法应登记回绕策略"
+        );
+        assert_eq!(
+            f.get("Int64.plusSat"),
+            Some(&crate::ast::OverflowAttr::Saturating),
+            "extend 成员方法应按限定名登记饱和策略"
+        );
+        assert!(!f.contains_key("S.plain"), "未标注成员方法不应登记");
     }
 }
