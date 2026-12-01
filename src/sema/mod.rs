@@ -1098,10 +1098,21 @@ struct MutFnTables<'a> {
     iface_names: HashSet<&'a str>,
     /// struct 名 → 字段名集合。
     struct_fields: HashMap<&'a str, HashSet<&'a str>>,
+    /// 类型名（struct / class）→ 字段名 → 声明信息（w135b：mut 接收者与非 mut
+    /// 函数嵌套写入的类型/可变性解析）。
+    type_fields: HashMap<&'a str, HashMap<&'a str, FieldInfo<'a>>>,
     /// 类型名（struct / extend 目标）→ mut 成员函数名集合。
     mut_methods: HashMap<String, HashSet<String>>,
     /// 接口名 → mut 成员函数名集合（直接声明）。
     iface_mut_methods: HashMap<String, HashSet<String>>,
+}
+
+/// 字段声明信息（只读借用），用于沿字段链解析静态类型与可变性。
+#[derive(Clone, Copy)]
+struct FieldInfo<'a> {
+    ty: &'a Type,
+    /// `var` 字段为 true（let/const 为 false）。
+    is_mut: bool,
 }
 
 /// 5.8 / 5.8.1 / 5.8.2 / 5.8.3：mut 函数相关的静态检查。
@@ -1122,6 +1133,28 @@ fn check_mut_functions(program: &Program, errors: &mut Vec<SemanticError>) {
             s.name.as_str(),
             s.fields.iter().map(|f| f.name.as_str()).collect(),
         );
+    }
+    // w135b：struct/class 字段声明表（字段名 → 类型/可变性/static）。
+    let mut type_fields: HashMap<&str, HashMap<&str, FieldInfo<'_>>> = HashMap::new();
+    for s in &program.structs {
+        let mut m = HashMap::new();
+        for f in &s.fields {
+            m.insert(
+                f.name.as_str(),
+                FieldInfo { ty: &f.ty, is_mut: f.is_mut },
+            );
+        }
+        type_fields.insert(s.name.as_str(), m);
+    }
+    for c in &program.classes {
+        let mut m = HashMap::new();
+        for f in &c.fields {
+            m.insert(
+                f.name.as_str(),
+                FieldInfo { ty: &f.ty, is_mut: f.is_mut },
+            );
+        }
+        type_fields.insert(c.name.as_str(), m);
     }
     let mut mut_methods: HashMap<String, HashSet<String>> = HashMap::new();
     for f in &program.functions {
@@ -1161,6 +1194,7 @@ fn check_mut_functions(program: &Program, errors: &mut Vec<SemanticError>) {
         class_names,
         iface_names,
         struct_fields,
+        type_fields,
         mut_methods,
         iface_mut_methods,
     };
@@ -1402,7 +1436,7 @@ fn check_mut_function_body(
         && !last_name_segment(fn_name).starts_with("__")
     {
         for s in body {
-            scan_struct_field_assign(s, &field_names, &locals, errors);
+            scan_struct_field_assign(s, &field_names, &locals, tables, owner, errors);
         }
     }
 
@@ -1441,8 +1475,15 @@ fn check_mut_function_body(
                 }
                 return;
             }
-            // 通过变量 / 构造值调用 mut 函数：接收者必须是可变绑定。
-            let Some(recv_ty) = mut_recv_type(object, &var_types, &type_names) else {
+            // 通过变量 / 字段链 / 构造值 / 数组元素调用 mut 函数：接收者必须是
+            // 可变位置（5.8.3(1)）。
+            let Some(recv_ty) = local_expr_type(
+                object,
+                owner,
+                tables,
+                &var_types,
+                &type_names,
+            ) else {
                 return;
             };
             match recv_ty {
@@ -1454,17 +1495,22 @@ fn check_mut_function_body(
                     if !is_mut_method {
                         return;
                     }
-                    // 构造值临时量（`S().f()`）官方未约束，保守放行。
-                    let Expr::Var(recv_var) = &**object else {
-                        return;
-                    };
-                    if var_mut.get(recv_var).copied().unwrap_or(true) {
-                        return;
+                    match recv_place_mutability(
+                        object,
+                        owner,
+                        tables,
+                        &var_types,
+                        &var_mut,
+                        &type_names,
+                    ) {
+                        Some(true) => return,
+                        Some(false) => {}
+                        None => return,
                     }
                     errors.push(SemanticError {
                         message: format!(
-                            "不可变变量 '{}' 不能调用结构体 '{}' 的 mut 函数 '{}'（5.8.3(1)）",
-                            recv_var, ty_name, method
+                            "不可变值不能调用结构体 '{}' 的 mut 函数 '{}'（5.8.3(1)）",
+                            ty_name, method
                         ),
                     });
                 }
@@ -1487,7 +1533,9 @@ fn check_mut_function_body(
             if matches!(&**object, Expr::Var(n) if n == "this" || n == "self") {
                 return;
             }
-            let Some(recv_ty) = mut_recv_type(object, &var_types, &type_names) else {
+            let Some(recv_ty) =
+                local_expr_type(object, owner, tables, &var_types, &type_names)
+            else {
                 return;
             };
             match recv_ty {
@@ -1605,6 +1653,40 @@ fn mut_var_types(
                                 );
                             }
                         }
+                        // w135b：`var a = [S()]` 的数组元素构造类型推断，供
+                        // `a[0].mutMethod()` 的接收者可变性判定使用。
+                        if !map.contains_key(n) {
+                            if let Expr::Array(elems) = value {
+                                let elem_name = |e: &Expr| -> Option<String> {
+                                    if let Some(tn) = expr_ctor_type_name(e) {
+                                        return Some(tn);
+                                    }
+                                    if let Expr::Call { name, .. } = e {
+                                        let b =
+                                            name.split('<').next().unwrap_or(name).trim();
+                                        if type_names.contains(b) {
+                                            return Some(b.to_string());
+                                        }
+                                    }
+                                    None
+                                };
+                                if let Some(first) = elems.first() {
+                                    if let Some(tn) = elem_name(first) {
+                                        let all_same = elems.iter().all(|e| {
+                                            elem_name(e).map_or(false, |t| t == tn)
+                                        });
+                                        if all_same {
+                                            map.insert(
+                                                n.clone(),
+                                                Type::Array(Box::new(Type::Struct(
+                                                    tn, vec![],
+                                                ))),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     walk_expr_blocks(value, map, type_names);
                 }
@@ -1648,20 +1730,158 @@ fn mut_var_types(
     map
 }
 
-/// 方法调用接收者的静态类型（含被解析为普通 `Call` 的用户类型构造）。
-fn mut_recv_type(
+/// w135b：表达式可静态确定的类型（在 `static_expr_type` 基础上补充隐式
+/// this 字段与字段链解析；无法判定时返回 None）。
+fn local_expr_type(
     e: &Expr,
+    owner: &str,
+    tables: &MutFnTables<'_>,
     vars: &HashMap<String, Type>,
     type_names: &HashSet<&str>,
 ) -> Option<Type> {
     if let Some(t) = static_expr_type(e, vars) {
         return Some(t);
     }
-    if let Expr::Call { name, .. } = e {
-        let base = name.split('<').next().unwrap_or(name).trim();
-        if type_names.contains(base) {
-            return Some(Type::Struct(base.to_string(), vec![]));
+    match e {
+        Expr::Var(n) if n == "this" || n == "self" => {
+            if owner.is_empty() {
+                None
+            } else {
+                Some(Type::Struct(owner.to_string(), vec![]))
+            }
         }
+        Expr::Var(n) => tables
+            .type_fields
+            .get(owner)
+            .and_then(|m| m.get(n.as_str()))
+            .map(|fi| fi.ty.clone()),
+        Expr::Field { object, field } => {
+            let obj_ty = local_expr_type(object, owner, tables, vars, type_names)?;
+            let Type::Struct(tn, _) = obj_ty else {
+                return None;
+            };
+            tables
+                .type_fields
+                .get(tn.as_str())
+                .and_then(|m| m.get(field.as_str()))
+                .map(|fi| fi.ty.clone())
+        }
+        Expr::Index { array, .. } => {
+            let arr_ty = local_expr_type(array, owner, tables, vars, type_names)?;
+            match arr_ty {
+                Type::Array(el) | Type::VArray(el, _) => Some(*el),
+                _ => None,
+            }
+        }
+        Expr::Call { name, .. } => {
+            let base = name.split('<').next().unwrap_or(name).trim();
+            if type_names.contains(base) {
+                Some(Type::Struct(base.to_string(), vec![]))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// w135b：方法接收者表达式的「可变位置」判定。
+/// Some(true)=可变；Some(false)=确定不可变；None=无法判定（保守放行）。
+fn recv_place_mutability(
+    e: &Expr,
+    owner: &str,
+    tables: &MutFnTables<'_>,
+    vars: &HashMap<String, Type>,
+    var_mut: &HashMap<String, bool>,
+    type_names: &HashSet<&str>,
+) -> Option<bool> {
+    match e {
+        Expr::Var(n) => {
+            if n == "this" || n == "self" {
+                return Some(var_mut.get(n).copied().unwrap_or(false));
+            }
+            if let Some(m) = var_mut.get(n) {
+                return Some(*m);
+            }
+            // 成员函数内裸字段名即 `this.field`：字段位置可变性 = this 可变 && var 字段。
+            if let Some(fi) = tables
+                .type_fields
+                .get(owner)
+                .and_then(|m| m.get(n.as_str()))
+            {
+                let this_mut = var_mut
+                    .get("this")
+                    .or_else(|| var_mut.get("self"))
+                    .copied()
+                    .unwrap_or(false);
+                return Some(this_mut && fi.is_mut);
+            }
+            None
+        }
+        Expr::Field { object, field } => {
+            let obj_ty = local_expr_type(object, owner, tables, vars, type_names)?;
+            let Type::Struct(tn, _) = obj_ty else {
+                return None;
+            };
+            let fi = *tables.type_fields.get(tn.as_str())?.get(field.as_str())?;
+            if tables.class_names.contains(tn.as_str()) {
+                // class 引用：字段可写性只取决于字段本身（引用对象恒可写）。
+                Some(fi.is_mut)
+            } else if tables.struct_names.contains(tn.as_str()) {
+                let obj_mut =
+                    recv_place_mutability(object, owner, tables, vars, var_mut, type_names)?;
+                Some(obj_mut && fi.is_mut)
+            } else {
+                None
+            }
+        }
+        // struct 数组元素是值拷贝，不是可变位置（cjc：`a[0].inc()` 拒收）。
+        Expr::Index { .. } => Some(false),
+        // 构造值 / 调用结果为临时值。
+        Expr::ConstructorCall { .. } | Expr::StructInit { .. } => Some(false),
+        Expr::Call { name, .. } => {
+            let base = name.split('<').next().unwrap_or(name).trim();
+            if type_names.contains(base) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// w135b：非 mut 函数中从 `this` 起点的字段写入链是否非法。
+///
+/// 起点类型为 `start_ty`（this 的 struct 类型，或隐式字段的类型），`segments`
+/// 为从起点开始的字段序列。语义与 cjc 1.0.5 实测一致：
+/// - 写入落在不可变 struct 值内（未先经过 class 引用）→ 非法；
+/// - 末层字段为 let/const → 非法；
+/// - 路径中经过 class 引用后，后续写入作用于引用对象，基础不可变不再是限制。
+/// 无法判定时返回 None（保守放行）。
+fn struct_write_chain_invalid(
+    start_ty: &Type,
+    segments: &[&str],
+    start_place_mutable: bool,
+    tables: &MutFnTables<'_>,
+) -> Option<bool> {
+    let mut cur_ty = start_ty.clone();
+    let mut place_mutable = start_place_mutable;
+    for (i, seg) in segments.iter().enumerate() {
+        let Type::Struct(tn, _) = cur_ty.clone() else {
+            return None;
+        };
+        if tables.class_names.contains(tn.as_str()) {
+            place_mutable = true;
+        }
+        let fi = *tables.type_fields.get(tn.as_str())?.get(*seg)?;
+        if i + 1 == segments.len() {
+            if !place_mutable {
+                return Some(true);
+            }
+            return Some(!fi.is_mut);
+        }
+        cur_ty = fi.ty.clone();
     }
     None
 }
@@ -1742,34 +1962,99 @@ fn local_var_mutability(
 }
 
 /// 5.8(2)：在非 mut struct 实例成员函数中查找对自身字段的赋值。
+/// w135b：从赋值目标解析「以 this 为起点的字段写入链」。
+/// 返回从 owner 类型出发的字段序列；目标不是本类型字段位置时返回 None。
+/// 裸字段名（隐式 this）与显式 `this.` 前缀等价。
+fn assign_target_field_chain<'t>(
+    target: &'t crate::ast::AssignTarget,
+    fields: &HashSet<&str>,
+    locals: &HashSet<String>,
+) -> Option<Vec<&'t str>> {
+    use crate::ast::AssignTarget;
+    match target {
+        AssignTarget::Var(n) => {
+            if fields.contains(n.as_str()) && !locals.contains(n.as_str()) {
+                Some(vec![n.as_str()])
+            } else {
+                None
+            }
+        }
+        AssignTarget::Field { object, field } => {
+            if object == "this" || object == "self" {
+                Some(vec![field.as_str()])
+            } else if fields.contains(object.as_str()) && !locals.contains(object.as_str()) {
+                Some(vec![object.as_str(), field.as_str()])
+            } else {
+                None
+            }
+        }
+        AssignTarget::FieldPath { base, fields: path } => {
+            let mut segs: Vec<&str> = Vec::new();
+            if !(base == "this" || base == "self") {
+                if !(fields.contains(base.as_str()) && !locals.contains(base.as_str())) {
+                    return None;
+                }
+                segs.push(base.as_str());
+            }
+            segs.extend(path.iter().map(|f| f.as_str()));
+            Some(segs)
+        }
+        _ => None,
+    }
+}
+
+/// 自增减表达式的字段写入链（与赋值目标同口径）。
+fn expr_field_chain<'t>(
+    e: &'t Expr,
+    fields: &HashSet<&str>,
+    locals: &HashSet<String>,
+) -> Option<Vec<&'t str>> {
+    match e {
+        Expr::Var(n) => {
+            if fields.contains(n.as_str()) && !locals.contains(n.as_str()) {
+                Some(vec![n.as_str()])
+            } else {
+                None
+            }
+        }
+        Expr::Field { object, field } => match &**object {
+            Expr::Var(b) if b == "this" || b == "self" => Some(vec![field.as_str()]),
+            Expr::Var(b) if fields.contains(b.as_str()) && !locals.contains(b.as_str()) => {
+                Some(vec![b.as_str(), field.as_str()])
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 5.8(2)：在非 mut struct 实例成员函数中查找对自身字段的写入。
+///
+/// w135b：写入链沿嵌套字段传播（`i.x = 5` ≡ `this.i.x = 5`），并区分
+/// class 引用：路径经过 class 引用后的写入作用于引用对象，合法（cjc 1.0.5 实测）。
 fn scan_struct_field_assign(
     s: &Stmt,
     fields: &HashSet<&str>,
     locals: &HashSet<String>,
+    tables: &MutFnTables<'_>,
+    owner: &str,
     errors: &mut Vec<SemanticError>,
 ) {
-    use crate::ast::AssignTarget;
+    let owner_ty = Type::Struct(owner.to_string(), vec![]);
+    let mut report = |invalid: bool| {
+        if invalid {
+            errors.push(SemanticError {
+                message: "struct 的非 mut 实例成员函数不能修改自身字段（5.8(2)）".to_string(),
+            });
+        }
+    };
     match s {
         Stmt::Assign { target, .. } => {
-            let is_field = match target {
-                AssignTarget::Var(n) => {
-                    fields.contains(n.as_str()) && !locals.contains(n.as_str())
-                }
-                AssignTarget::Field { object, field } => {
-                    (object == "this" || object == "self") && fields.contains(field.as_str())
-                }
-                AssignTarget::FieldPath { base, fields: path } => {
-                    (base == "this" || base == "self")
-                        && path
-                            .first()
-                            .map_or(false, |f| fields.contains(f.as_str()))
-                }
-                _ => false,
-            };
-            if is_field {
-                errors.push(SemanticError {
-                    message: "struct 的非 mut 实例成员函数不能修改自身字段（5.8(2)）".to_string(),
-                });
+            if let Some(segs) = assign_target_field_chain(target, fields, locals) {
+                report(
+                    struct_write_chain_invalid(&owner_ty, &segs, false, tables)
+                        == Some(true),
+                );
             }
         }
         // `field++` / `--field` 等自增减表达式同样修改字段，等价于一次赋值。
@@ -1777,18 +2062,11 @@ fn scan_struct_field_assign(
         | Expr::PostfixDecr(inner)
         | Expr::PrefixIncr(inner)
         | Expr::PrefixDecr(inner)) => {
-            let is_field = match &**inner {
-                Expr::Var(n) => fields.contains(n.as_str()) && !locals.contains(n.as_str()),
-                Expr::Field { object, field } => {
-                    matches!(object.as_ref(), Expr::Var(b) if b == "this" || b == "self")
-                        && fields.contains(field.as_str())
-                }
-                _ => false,
-            };
-            if is_field {
-                errors.push(SemanticError {
-                    message: "struct 的非 mut 实例成员函数不能修改自身字段（5.8(2)）".to_string(),
-                });
+            if let Some(segs) = expr_field_chain(inner, fields, locals) {
+                report(
+                    struct_write_chain_invalid(&owner_ty, &segs, false, tables)
+                        == Some(true),
+                );
             }
         }
         Stmt::While { body, .. }
@@ -1798,7 +2076,7 @@ fn scan_struct_field_assign(
         | Stmt::For { body, .. }
         | Stmt::WhileLet { body, .. } => {
             for sub in body {
-                scan_struct_field_assign(sub, fields, locals, errors);
+                scan_struct_field_assign(sub, fields, locals, tables, owner, errors);
             }
         }
         Stmt::LocalFunc(_) => {
@@ -2199,6 +2477,49 @@ fn check_const_init_parent_requirement(program: &Program, errors: &mut Vec<Seman
     }
 }
 
+/// 16.2(4)：初始化式是否在可静态遍历的子位置出现 Array 字面量。
+///
+/// w135b：与 expr_check 中顶层/局部 const 的判定同口径。类/结构体的
+/// `static const A: Array<Int64> = [1]` 此前只走 `ConstDeclCtx::is_const`，
+/// 而 `Expr::Array` 被当作常量表达式放行（cjc 1.0.5 实测拒收：
+/// 「expressions of type 'Array' are not constant」）。无法遍历的形态保守返回
+/// false。
+fn const_default_has_array_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Array(_) => true,
+        Expr::Inout(inner) | Expr::Unary { expr: inner, .. } => {
+            const_default_has_array_literal(inner)
+        }
+        Expr::Binary { left, right, .. } => {
+            const_default_has_array_literal(left) || const_default_has_array_literal(right)
+        }
+        Expr::Tuple(es) => es.iter().any(const_default_has_array_literal),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            const_default_has_array_literal(cond)
+                || const_default_has_array_literal(then_branch)
+                || else_branch
+                    .as_ref()
+                    .map_or(false, |b| const_default_has_array_literal(b))
+        }
+        Expr::Block(stmts, tail) => {
+            stmts.iter().any(|s| match s {
+                Stmt::Expr(x) => const_default_has_array_literal(x),
+                Stmt::Let { value: x, .. }
+                | Stmt::Var { value: x, .. }
+                | Stmt::Const { value: x, .. } => const_default_has_array_literal(x),
+                _ => false,
+            }) || tail
+                .as_ref()
+                .map_or(false, |t| const_default_has_array_literal(t))
+        }
+        _ => false,
+    }
+}
+
 /// 16.1(2)/16.2：检查 class/struct 的 const 成员变量的初始值是否为常量表达式。
 fn check_const_field_initializers(
     program: &Program,
@@ -2210,6 +2531,16 @@ fn check_const_field_initializers(
             return;
         }
         if let Some(def) = &f.default {
+            // w135b：16.2(4) Array 字面量不是常量表达式；标注为 VArray 时放行
+            //（`static const A: VArray<Int64, $2> = [1,2]` cjc 接受）。
+            if !matches!(f.ty, Type::VArray(..)) && const_default_has_array_literal(def) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "const 成员变量 '{}.{}' 不能用 Array 数组字面量初始化（16.2(4)）",
+                        owner, f.name
+                    ),
+                });
+            }
             if !ctx.is_const(def) {
                 errors.push(SemanticError {
                     message: format!(
@@ -38707,6 +39038,10 @@ enum W28Ty {
     Str,
     Unit,
     Array(Box<W28Ty>),
+    /// w135a：范围值（`a..b` / `let r = 0..3` 的绑定）。用于识别
+    /// `a[r]` 这类 Range 下标切片的结果仍为数组（而非元素），从而放行
+    /// `a[r][0]`（cjc 1.0.5 支持；此前被误判「下标访问的操作数不是数组」）。
+    Range,
     User,
     Unknown,
 }
@@ -38723,6 +39058,9 @@ fn w28_ty_of_type(t: &Type) -> W28Ty {
         Type::Unit => W28Ty::Unit,
         Type::Array(x) => W28Ty::Array(Box::new(w28_ty_of_type(x))),
         Type::VArray(x, _) => W28Ty::Array(Box::new(w28_ty_of_type(x))),
+        // w135a：Range 标注（`let r: Range<Int64> = 0..3`）与 `Range` 结构拼写。
+        Type::Range => W28Ty::Range,
+        Type::Struct(name, _) if name == "Range" => W28Ty::Range,
         Type::Nothing => W28Ty::Unknown,
         _ => W28Ty::User,
     }
@@ -38754,10 +39092,19 @@ fn w28_infer_expr(
                 W28Ty::Array(Box::new(w28_infer_expr(&items[0], env, retmap)))
             }
         }
-        Expr::Index { array, .. } => match w28_infer_expr(array, env, retmap) {
-            W28Ty::Array(t) => *t,
-            _ => W28Ty::Unknown,
-        },
+        // w135a：Range 值（`0..3`）及其绑定。
+        Expr::Range { .. } => W28Ty::Range,
+        // w135a：Range 下标是切片——`a[r]` 的结果仍是数组（`Array<E>`），不是
+        // 元素类型；据此 `a[r][0]` 不应被判为对标量再次下标。
+        Expr::Index { array, index } => {
+            let idx_is_range = matches!(**index, Expr::Range { .. })
+                || matches!(w28_infer_expr(index, env, retmap), W28Ty::Range);
+            match w28_infer_expr(array, env, retmap) {
+                W28Ty::Array(t) if idx_is_range => W28Ty::Array(t),
+                W28Ty::Array(t) => *t,
+                _ => W28Ty::Unknown,
+            }
+        }
         Expr::Var(n) => env
             .get(n)
             .map(|(t, _, _)| t.clone())

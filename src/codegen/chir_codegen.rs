@@ -256,6 +256,9 @@ const RT_PARSE_INT_U8: &str = "__parse_int_u8";
 const RT_PARSE_INT_U16: &str = "__parse_int_u16";
 const RT_PARSE_INT_U32: &str = "__parse_int_u32";
 const RT_PARSE_INT_U64: &str = "__parse_int_u64";
+/// w135b：Range 变量作数组下标切片时的 step 校验（step != 1 抛
+/// IllegalArgumentException）。
+const RT_RANGE_STEP_CHECK: &str = "__range_step_check";
 /// w69d：String.toRuneArray() —— 按 UTF-8 解码为 Array<Rune>（元素 4 字节码点）。
 const RT_STR_TO_RUNE_ARRAY: &str = "__str_to_rune_array";
 /// w69d：String(Array<Rune>) —— 逐 Rune 编码为 UTF-8 字符串。
@@ -376,6 +379,8 @@ const RT_NAMES: &[&str] = &[
     // 末尾；lower.rs 镜像须同步）
     RT_PARSE_INT_I8, RT_PARSE_INT_I16, RT_PARSE_INT_I32, RT_PARSE_INT_I64,
     RT_PARSE_INT_U8, RT_PARSE_INT_U16, RT_PARSE_INT_U32, RT_PARSE_INT_U64,
+    // w135b：Range 变量切片 step 校验（追加于末尾；lower.rs 镜像须同步）
+    RT_RANGE_STEP_CHECK,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1060,6 +1065,9 @@ impl CHIRCodeGen {
             "Invalid range start: ", " or end: ",
             // w130c：String 单字节下标越界动态消息片段（对齐 cjc 1.0.5）。
             "The length of the string is ",
+            // w135b：Range 变量切片 step≠1 的 IllegalArgumentException 动态消息片段
+            //（对齐 cjc 1.0.5："Illegal step N, step should be 1."）。
+            "Illegal step ", ", step should be 1.",
         ] {
             self.intern_string(m);
         }
@@ -1334,6 +1342,8 @@ impl CHIRCodeGen {
             (RT_PARSE_INT_U16, vec![ValType::I32, ValType::I64, ValType::I32]),
             (RT_PARSE_INT_U32, vec![ValType::I32, ValType::I64, ValType::I32]),
             (RT_PARSE_INT_U64, vec![ValType::I32, ValType::I64, ValType::I32]),
+            // w135b：Range 变量切片 step 校验 —— (step: i64) → ()
+            (RT_RANGE_STEP_CHECK, vec![ValType::I64]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -2146,6 +2156,9 @@ impl CHIRCodeGen {
             functions.function(ty_i32i64i32_i64);
             rt_type_indices.push(ty_i32i64i32_i64);
         }
+        // w135b: __range_step_check (step: i64) → ()（顺序须与 RT_NAMES 尾部一致）
+        functions.function(ty_i64_void);
+        rt_type_indices.push(ty_i64_void);
         rt_type_indices
     }
 
@@ -2409,6 +2422,8 @@ impl CHIRCodeGen {
         codes.function(&self.build_rt_parse_int("UInt16", false, 16));
         codes.function(&self.build_rt_parse_int("UInt32", false, 32));
         codes.function(&self.build_rt_parse_int("UInt64", false, 64));
+        // w135b：Range 变量切片 step 校验（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&self.build_rt_range_step_check());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -15294,6 +15309,53 @@ impl CHIRCodeGen {
             Some(_) => { f.instruction(&I32Const(0)); f.instruction(&Return); }
             None => { f.instruction(&Return); }
         }
+    }
+
+    /// w135b：`__range_step_check(step: i64)`。
+    ///
+    /// Range 变量作为数组下标切片时，cjc 1.0.5 要求 step == 1，否则抛
+    /// IllegalArgumentException("Illegal step N, step should be 1.")。
+    /// 动态消息按 cjc 逐字拼接（N 为实际 step）。
+    fn build_rt_range_step_check(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
+        let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
+        let prefix = self
+            .string_addresses
+            .get("Illegal step ")
+            .copied()
+            .unwrap_or(0) as i32;
+        let suffix = self
+            .string_addresses
+            .get(", step should be 1.")
+            .copied()
+            .unwrap_or(0) as i32;
+        // params: 0 = step (i64); locals: 1 = msg (i32), 2 = exc (i32)
+        let mut f = wasm_encoder::Function::new(vec![(2, ValType::I32)]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I64Const(1));
+        f.instruction(&I64Ne);
+        f.instruction(&If(BlockType::Empty));
+        {
+            // msg = "Illegal step " + str(step) + ", step should be 1."
+            f.instruction(&I32Const(prefix));
+            f.instruction(&LocalGet(0));
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            f.instruction(&I32Const(suffix));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(1));
+            self.emit_raise_exc_msg_local(
+                &mut f,
+                2,
+                1,
+                "IllegalArgumentException",
+                None,
+            );
+        }
+        f.instruction(&End);
+        f.instruction(&End);
+        f
     }
 
     /// w67d：`__arr_slice_guard(arr: i32, start: i64, end_or_len: i64, mode: i32)`。

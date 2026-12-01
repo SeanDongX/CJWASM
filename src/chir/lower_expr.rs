@@ -23163,6 +23163,19 @@ impl<'a> LoweringContext<'a> {
             crate::chir::CHIRStmt::Let { local_idx: start_l, value: start_val },
             crate::chir::CHIRStmt::Let { local_idx: end_l, value: end_val },
         ];
+        // w135b：Range 变量的 step 必须为 1，否则运行期抛 IllegalArgumentException
+        //（cjc 1.0.5："Illegal step N, step should be 1."）。Range 布局：
+        // [start@0][end@8][step@16][inclusive@24]。
+        if let Some(&step_idx) = self.func_indices.get("__range_step_check") {
+            stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: step_idx,
+                    args: vec![load_field(16)],
+                },
+                Type::Unit,
+                ValType::I32,
+            )));
+        }
         if let Some(guard_idx) = guard_idx {
             let guard = CHIRExpr::new(
                 CHIRExprKind::Call {

@@ -55,6 +55,16 @@ enum Ty {
     FloatLit,
     /// 用户定义类型（class/struct/interface/enum 名）：与内建具体类型互不可赋值
     User(String),
+    /// w135a：内建 std 泛型容器（`ArrayList<T>`/`HashMap<K,V>`/`HashSet<T>` 等）
+    /// 及其元素（`HashMap` 为值）类型。此前容器载荷一律折叠为 `Unknown`，
+    /// 使 `o?.capacity`/`a.get(0)` 的结果类型不可见，负例 `let y: Int64 = o?.capacity`
+    /// / `let y: Int64 = a.get(0)` 被假接受（cjc 报 mismatched types）。
+    ///
+    /// 保守约定：本变体**不**参与运算符/可赋值性强判定（`is_concrete` 返回 false，
+    /// 故不改写既有的 `Unknown` 放行面）；仅由 `ty_of_ann`/`deq_ty`/
+    /// `rvalue_static_ty` 等载荷类型通道显式消费，成员访问仅识别
+    /// `capacity`/`size` 两个所有 std 容器共有的 Int64 属性，其余成员保守放行。
+    Container(String, Box<Ty>),
     /// 内建聚合类型（tuple/array/range/...）：不同类别之间互不可比较/赋值
     Agg(&'static str),
     /// 元组类型 (T1, T2, ...)：元素类型逐一记录，用于元组赋值/比较规则（2.1.7）。
@@ -95,6 +105,7 @@ impl Ty {
             Ty::IntLit => "整数字面量",
             Ty::FloatLit => "浮点字面量",
             Ty::User(n) => n,
+            Ty::Container(n, _) => n,
             Ty::Agg(a) => a,
             Ty::Tuple(_) => "元组",
             Ty::Array(_) => "数组",
@@ -1081,6 +1092,12 @@ fn compatible(a: &Ty, b: &Ty) -> bool {
         (Ty::FloatLit, other) | (other, Ty::FloatLit) => other.is_float(),
         // 用户类型之间可能存在继承/接口实现关系，不做强弱判定。
         (Ty::User(_), Ty::User(_)) => true,
+        // w135a：内建容器（Ty::Container）与同类别（其它容器/用户类型）保守兼容
+        // （避免误伤「容器赋给其实现的接口」等正例）；与具体基础类型/聚合/数组/
+        // 元组互不兼容，使 `let y: Int64 = a.get(0)` 这类「容器值直接赋给基础类型」
+        // 的边界收紧。Option 与 Container 的组合已由上方 Option 臂递归处理。
+        (Ty::Container(..), Ty::Container(..)) => true,
+        (Ty::Container(..), Ty::User(_)) | (Ty::User(_), Ty::Container(..)) => true,
         // 聚合类型（tuple/array/range）只有同类才可赋值/比较。
         (Ty::Agg(x), Ty::Agg(y)) => x == y,
         // 元组：元素个数一致且逐元素兼容（2.1.7）。
@@ -1380,6 +1397,19 @@ fn atom_operand(e: &Expr) -> bool {
     )
 }
 
+/// w135a：是否为 `o?.capacity` / `o?.size` 形态的可选链表达式。
+///
+/// 这两类容器属性在 cjc 1.0.5 中结果为 `Option<Int64>`（非数值），可安全纳入
+/// 算术运算门槛以拒收 `o?.capacity + 1`。仅限属性名，避免把写链脱糖
+/// `a?.b?.v += 1`（RHS 为 `a?.b?.v + 1`）误判——其左操作数同样是可选链，
+/// 但 cjc 允许写链复合赋值。
+fn is_size_capacity_optchain(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::OptionalChain { field, .. } if field == "capacity" || field == "size"
+    )
+}
+
 /// 操作数是否具有“可静态确定的类型”，用于算术/移位/位/幂/逻辑运算的操作数
 /// 合法性检查。在 `simple_operand` 之外，额外承认两类结果类型恒定的表达式：
 /// 比较/相等（`e1 < e2` 等结果为 Bool）与 `is` 类型测试（结果为 Bool），
@@ -1639,6 +1669,11 @@ struct Checker<'a> {
     /// 父接口类型实参模板)。用于校验 `let g: Getter<Int64> = E<String>.G(...)`：
     /// E<T> <: Getter<T> 时，以 T:=String 代换得 Getter<String> ≠ Getter<Int64>。
     impl_bound_args: HashMap<(String, String), Vec<(Vec<String>, Vec<Type>)>>,
+    /// w135c：用户类型名 → for-in 迭代元素类型。用户类型直接实现
+    /// `Iterator<T>` / `Iterable<T>` 时登记 T（4.5.1(2)/(7)），仅登记实参
+    /// 可静态确定的实现（泛型形参实参跳过）。用于让 `for (x in customIter)`
+    /// 的循环变量获得正确类型（守卫表达式等据此通过类型核验）。
+    iterable_elem: HashMap<String, Ty>,
     /// 可由 `T()` 直接构造的用户类型（class/struct），用于推断构造调用结果类型。
     ctor_types: HashSet<String>,
     /// (接收者类型名, 运算符方法名) → 该运算符声明的返回类型。
@@ -3554,6 +3589,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         named_call_sigs: collect_named_call_sigs(program),
         user_parents,
         impl_bound_args,
+        iterable_elem: collect_iterable_elem(program),
         ctor_types,
         operator_returns,
         operator_params,
@@ -4926,6 +4962,16 @@ fn resolve_ann_ty(ty: &Type, type_names: &HashSet<String>) -> Ty {
         Type::Struct(name, args) if name == "Option" && args.len() == 1 => {
             Ty::Option(Box::new(resolve_ann_ty(&args[0], type_names)))
         }
+        // w135a：std 泛型容器保留值类型载荷（与 `ty_of_known` 同口径）。
+        Type::Struct(name, args) if !args.is_empty() && is_std_container_head(name) => {
+            match std_container_value_arg(name, args) {
+                Some(value_arg) => Ty::Container(
+                    name.clone(),
+                    Box::new(resolve_ann_ty(value_arg, type_names)),
+                ),
+                None => ty_of(ty),
+            }
+        }
         Type::Tuple(ts) if ts.is_empty() => Ty::Unit,
         Type::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| resolve_ann_ty(t, type_names)).collect()),
         Type::Array(inner) => Ty::Array(Box::new(resolve_ann_ty(inner, type_names))),
@@ -5392,9 +5438,64 @@ fn ty_of_known(ty: &Type, type_names: &HashSet<String>) -> Ty {
             if args.is_empty() && type_names.contains(name) {
                 return Ty::User(name.clone());
             }
+            // w135a：std 泛型容器保留值类型载荷（此前整型折叠为 Unknown）。
+            if !args.is_empty() && is_std_container_head(name) {
+                if let Some(value_arg) = std_container_value_arg(name, args) {
+                    return Ty::Container(
+                        name.clone(),
+                        Box::new(ty_of_known(value_arg, type_names)),
+                    );
+                }
+            }
         }
     }
     t
+}
+
+/// w135a：是否为内建 std 泛型容器头名（载荷模型纳入 `Ty::Container` 的范围）。
+///
+/// 覆盖 `is_generic_container_head` 中除用户类型外的全部 std 容器；`Array`
+/// 由 `Type::Array` 单独处理，`Option` 由 `Ty::Option` 单独处理，故不在此列。
+fn is_std_container_head(name: &str) -> bool {
+    matches!(
+        name,
+        "ArrayList"
+            | "ArrayStack"
+            | "LinkedList"
+            | "Deque"
+            | "ArrayDeque"
+            | "PriorityQueue"
+            | "TreeSet"
+            | "LinkedHashSet"
+            | "HashSet"
+            | "HashMap"
+            | "TreeMap"
+            | "LinkedHashMap"
+    )
+}
+
+/// w135a：std 容器头名对应的「值类型」AST 实参。
+/// `HashMap<K, V>`/`TreeMap`/`LinkedHashMap` 的值类型取第二个实参；其余取第一个。
+fn std_container_value_arg<'a>(name: &str, args: &'a [Type]) -> Option<&'a Type> {
+    match name {
+        "HashMap" | "TreeMap" | "LinkedHashMap" => args.get(1),
+        _ => args.first(),
+    }
+}
+
+/// w135a：`Ty::Container` 上 cjc 1.0.5 中全部 std 容器共有的属性静态类型。
+///
+/// 仅识别 `capacity` / `size`（均为 Int64，且在 ArrayList/HashMap/HashSet 等
+/// 容器上普遍存在）。其余成员（`first`/`last`/`slice`/`iterator` 等）返回
+/// `None`，让调用方保守放行（宁可漏拒，不误伤 std 面正例）。
+fn container_member_static_ty(recv: &Ty, member: &str) -> Option<Ty> {
+    if !matches!(recv, Ty::Container(..)) {
+        return None;
+    }
+    match member {
+        "capacity" | "size" => Some(Ty::Int64),
+        _ => None,
+    }
 }
 
 /// w122b：容器 AST 类型的元素（值）类型。
@@ -5406,11 +5507,10 @@ fn container_elem_of_ast_ty(ty: &Type, type_names: &HashSet<String>) -> Option<T
             Some(resolve_ann_ty(inner, type_names))
         }
         Type::Struct(name, args) if !args.is_empty() => {
-            if name == "HashMap" && args.len() == 2 {
-                Some(ty_of_known(&args[1], type_names))
-            } else {
-                Some(ty_of_known(&args[0], type_names))
-            }
+            // w135a：双实参映射容器（HashMap/TreeMap/LinkedHashMap）取值类型实参
+            // （第二实参），其余容器取第一实参。此前仅 HashMap 特判，TreeMap 的
+            // `get` 被错误推断为键类型（String），导致 test_TreeMap 元素赋值误拒。
+            std_container_value_arg(name, args).map(|a| ty_of_known(a, type_names))
         }
         _ => None,
     }
@@ -6148,6 +6248,65 @@ fn collect_enum_variant_payload_tys(
         for v in &e.variants {
             if let Some(p) = &v.payload {
                 map.insert((e.name.clone(), v.name.clone()), ty_of_known(p, type_names));
+            }
+        }
+    }
+    map
+}
+
+/// w135c：收集「用户类型 → for-in 迭代元素类型」。
+///
+/// 用户类型直接实现 `Iterator<T>` / `Iterable<T>` 时（`class C <: Iterator<Int64>`），
+/// `for (x in C())` 的循环变量类型为 T（4.5.1(2)/(7)）。类取 `supertype_args`，
+/// struct/enum 取约束的 `bound_args`；实参含未代入的泛型形参等无法静态确定者跳过。
+fn collect_iterable_elem(program: &Program) -> HashMap<String, Ty> {
+    let mut map: HashMap<String, Ty> = HashMap::new();
+    let mut add = |owner: &str,
+                   sup: &str,
+                   args: &[Type],
+                   tps: &[String],
+                   map: &mut HashMap<String, Ty>| {
+        if sup != "Iterator" && sup != "Iterable" {
+            return;
+        }
+        let Some(arg) = args.first() else { return };
+        // 泛型形参实参（`Iterable<T>`）无法静态确定，跳过。
+        if let Type::Struct(n, _) = arg {
+            if tps.iter().any(|p| p == n) {
+                return;
+            }
+        }
+        let t = ty_of(arg);
+        if !matches!(t, Ty::Unknown) {
+            map.entry(owner.to_string()).or_insert(t);
+        }
+    };
+    for c in &program.classes {
+        for (sup, args) in &c.supertype_args {
+            add(&c.name, sup, args, &c.type_params, &mut map);
+        }
+    }
+    for s in &program.structs {
+        for con in &s.constraints {
+            if con.param != s.name {
+                continue;
+            }
+            for (i, b) in con.bounds.iter().enumerate() {
+                if let Some(args) = con.bound_args.get(i) {
+                    add(&s.name, b, args, &s.type_params, &mut map);
+                }
+            }
+        }
+    }
+    for e in &program.enums {
+        for con in &e.constraints {
+            if con.param != e.name {
+                continue;
+            }
+            for (i, b) in con.bounds.iter().enumerate() {
+                if let Some(args) = con.bound_args.get(i) {
+                    add(&e.name, b, args, &e.type_params, &mut map);
+                }
             }
         }
     }
@@ -8316,6 +8475,16 @@ impl<'a> Checker<'a> {
             Type::Struct(name, args) if !args.is_empty() && self.type_names.contains(name) => {
                 Ty::User(name.clone())
             }
+            // w135a：内建 std 泛型容器标注保留值类型载荷（`Option<ArrayList<Int64>>`
+            // 此前内层折叠为 Unknown，使 `o?.capacity` 的结果类型不可见）。
+            // 用户同名类型已由上一臂优先命中；此处仅处理 std 容器头名。
+            Type::Struct(name, args) if !args.is_empty() && is_std_container_head(name) => {
+                if let Some(value_arg) = std_container_value_arg(name, args) {
+                    Ty::Container(name.clone(), Box::new(self.ty_of_ann(value_arg)))
+                } else {
+                    ty_of(ty)
+                }
+            }
             // 元组/数组内部同样需要识别用户类型名（2.1.7 / 2.2.1）。
             Type::Tuple(ts) if ts.is_empty() => Ty::Unit,
             Type::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.ty_of_ann(t)).collect()),
@@ -8787,7 +8956,12 @@ impl<'a> Checker<'a> {
                     // w122b：字段访问/方法调用结果拷贝出的本地 struct 绑定登记其
                     // 静态类型（let 不可变 → 后续 `f.x = v` 按不可变值拒收）。
                     let t = default_binding_ty(&value_ty);
+                    // w135a：`let s = a.get(0)` 现得到 Option<elem>；若载荷为 struct，
+                    // 仍按 w122b 口径登记该 struct 类型，使后续 `s.x = v` 按不可变值拒收
+                    // （避免 Option 包装导致字段写检查失效）。
                     if t == Ty::Unknown {
+                        self.user_value_binding_ty(value).unwrap_or(t)
+                    } else if self.is_container_option_accessor(value) {
                         self.user_value_binding_ty(value).unwrap_or(t)
                     } else {
                         t
@@ -8915,7 +9089,12 @@ impl<'a> Checker<'a> {
                     // w122b：字段访问/方法调用结果拷贝出的本地 struct 绑定登记其
                     // 静态类型（let 不可变 → 后续 `f.x = v` 按不可变值拒收）。
                     let t = default_binding_ty(&value_ty);
+                    // w135a：`let s = a.get(0)` 现得到 Option<elem>；若载荷为 struct，
+                    // 仍按 w122b 口径登记该 struct 类型，使后续 `s.x = v` 按不可变值拒收
+                    // （避免 Option 包装导致字段写检查失效）。
                     if t == Ty::Unknown {
+                        self.user_value_binding_ty(value).unwrap_or(t)
+                    } else if self.is_container_option_accessor(value) {
                         self.user_value_binding_ty(value).unwrap_or(t)
                     } else {
                         t
@@ -9052,6 +9231,46 @@ impl<'a> Checker<'a> {
                 body,
             } => {
                 let iter_ty = self.check_expr(iterable);
+                // 4.5.1(2)：for-in 的迭代表达式类型必须实现 Iterator/Iterable。
+                // cjc 1.0.5 对数值/布尔/元组/函数/Option/Unit 等内建非可迭代类型
+                // 报 `The type X of expression in for-in expression does not
+                // implement Iterator`；此前 cjwasm 静默接受（对集合布局做无意义迭代）。
+                // 判据以**表达式形态**为主（字面量/元组）而非推断 Ty：顶层全局
+                // 容器（如 std 测试里的 `let M = HashMap<..>(...)`）的推断类型可能
+                // 退化为 Int64，按 Ty 判定会误伤合法 for-in（batch-135 std 回归）。
+                // 注：Rune 是内建可迭代类型（`for (x in 'a')` 迭代出 97），不可拒收；
+                // 用户 class/struct 是否实现 Iterable 由 lowering 面另行判定。
+                let literal_non_iterable = matches!(
+                    iterable,
+                    Expr::Integer(_)
+                        | Expr::IntegerSuffixed(..)
+                        | Expr::IntegerOverflow(..)
+                        | Expr::Float(_)
+                        | Expr::Float32(_)
+                        | Expr::FloatSuffixed(..)
+                        | Expr::Bool(_)
+                        | Expr::Tuple(_)
+                );
+                if literal_non_iterable
+                    || matches!(iter_ty, Ty::Unit | Ty::Func { .. } | Ty::Option(_))
+                {
+                    self.err(format!(
+                        "for-in 迭代表达式的类型 '{}' 未实现 Iterator/Iterable（4.5.1(2)）",
+                        iter_ty.name()
+                    ));
+                }
+                // 函数名作值（`for (x in foo)`）不可迭代；函数值类型未建模为 Ty::Func
+                // 时（check_expr 返回 Unknown）在此补判。局部变量/全局变量优先于函数名。
+                if let (Ty::Unknown, Expr::Var(n)) = (&iter_ty, iterable) {
+                    let shadowed = self.globals.contains_key(n)
+                        || self.scopes.iter().any(|s| s.contains_key(n));
+                    if !shadowed && self.funcs.contains_key(n) {
+                        self.err(format!(
+                            "for-in 迭代表达式 '{}' 是函数值，未实现 Iterator/Iterable（4.5.1(2)）",
+                            n
+                        ));
+                    }
+                }
                 let elem_ty = match iter_ty {
                     // 数组迭代变量类型即元素类型（2.2.1）。
                     Ty::Array(elem) => (*elem).clone(),
@@ -9073,6 +9292,14 @@ impl<'a> Checker<'a> {
                     Ty::IntLit => Ty::Int64,
                     // String 的迭代元素是 Byte（UInt8）
                     Ty::String => Ty::UInt8,
+                    // w135c：用户类型直接实现 Iterator<T>/Iterable<T> 时循环变量为 T
+                    // （4.5.1(2)/(7)）。此前沿用接收者类型，导致守卫/循环体内对循环
+                    // 变量的运算被判成用户类型运算而误拒（a09_02）。
+                    Ty::User(name) => self
+                        .iterable_elem
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or(Ty::User(name)),
                     other => other,
                 };
                 // 3.2.3.2(22)/(23)：for-in 循环变量不能再由循环体内（同层）的
@@ -11010,7 +11237,11 @@ impl<'a> Checker<'a> {
             crate::ast::Expr::OptionalChain { object, field, .. }
             | crate::ast::Expr::Field { object, field } => {
                 let recv = strip_option_ty(self.deq_ty(object));
-                self.user_field_ty(&recv, field).unwrap_or(Ty::Unknown)
+                // w135a：容器属性 `capacity`/`size`（Int64）先于用户字段解析。
+                // 未知成员仍返回 Unknown（保守放行，不误伤 first/slice 等成员）。
+                self.user_field_ty(&recv, field)
+                    .or_else(|| container_member_static_ty(&recv, field))
+                    .unwrap_or(Ty::Unknown)
             }
             crate::ast::Expr::MethodCall {
                 object,
@@ -11019,7 +11250,29 @@ impl<'a> Checker<'a> {
                 ..
             } if args.is_empty() => {
                 let recv = strip_option_ty(self.deq_ty(object));
-                self.user_method_ty(&recv, method).unwrap_or(Ty::Unknown)
+                if let Some(t) = self.user_method_ty(&recv, method) {
+                    return t;
+                }
+                // w135a：容器 `first`/`last` 属性返回 Option<T>（cjc 1.0.5）。
+                if let Ty::Container(_, elem) = &recv {
+                    if matches!(method.as_str(), "first" | "last") {
+                        return Ty::Option(elem.clone());
+                    }
+                }
+                Ty::Unknown
+            }
+            // w135a：容器 `get(i)` 返回 Option<T>（越界 None，cjc 1.0.5）。
+            crate::ast::Expr::MethodCall {
+                object,
+                method,
+                args,
+                ..
+            } if args.len() == 1 && method == "get" => {
+                let recv = strip_option_ty(self.deq_ty(object));
+                match recv {
+                    Ty::Container(_, elem) => Ty::Option(elem),
+                    _ => Ty::Unknown,
+                }
             }
             crate::ast::Expr::Try(inner) => self.deq_ty(inner),
             crate::ast::Expr::Invoke { callee, .. } => self.deq_ty(callee),
@@ -11832,8 +12085,14 @@ impl<'a> Checker<'a> {
             return;
         };
         // 选择子当前静态类型须未知：已知 enum / 内建 / 本地类型由其它规则判定。
-        if !matches!(self.lookup(v).map(|x| x.ty.clone()), Some(Ty::Unknown)) {
-            return;
+        // w135a：std 容器标注现登记为 `Ty::Container(head, _)`（非 Unknown），
+        // 仍须按导入类型穷尽性判定；仅当 Container 头名与导入标注头名一致时放行到本判定。
+        if let Some(t) = self.lookup(v).map(|x| x.ty.clone()) {
+            let unknownish = t == Ty::Unknown
+                || matches!(&t, Ty::Container(h, _) if h == &ann);
+            if !unknownish {
+                return;
+            }
         }
         // 必须全部为无守卫类型测试；出现 `_` / 绑定 / 常量 / 枚举模式即视为
         // 已有兜底或交由其它穷尽性规则判定。
@@ -12407,11 +12666,26 @@ impl<'a> Checker<'a> {
                     return t;
                 }
                 let recv = strip_option_ty(self.rvalue_static_ty(object));
-                self.user_method_ty(&recv, method).unwrap_or(Ty::Unknown)
+                if let Some(t) = self.user_method_ty(&recv, method) {
+                    return t;
+                }
+                // w135a：`Ty::Container` 载荷（来自显式标注）上的 get/first/last。
+                if let Ty::Container(_, elem) = &recv {
+                    match method.as_str() {
+                        "get" if args.len() == 1 => return Ty::Option(elem.clone()),
+                        "first" | "last" if args.is_empty() => {
+                            return Ty::Option(elem.clone())
+                        }
+                        _ => {}
+                    }
+                }
+                Ty::Unknown
             }
             E::Field { object, field } => {
                 let recv = strip_option_ty(self.rvalue_static_ty(object));
-                self.user_field_ty(&recv, field).unwrap_or(Ty::Unknown)
+                self.user_field_ty(&recv, field)
+                    .or_else(|| container_member_static_ty(&recv, field))
+                    .unwrap_or(Ty::Unknown)
             }
             E::Index { array, .. } => {
                 if let E::Var(n) = &**array {
@@ -12422,15 +12696,16 @@ impl<'a> Checker<'a> {
                         if let Ty::Array(el) = &info.ty {
                             return (**el).clone();
                         }
-                        // 泛型容器（ArrayList<T> / HashMap<K, V>）：元素（值）
-                        // 类型取自登记的完整 AST 类型实参。
+                        // 泛型容器（ArrayList<T> / HashMap<K, V> / TreeMap<K, V>）：
+                        // 元素（值）类型取自登记的完整 AST 类型实参。
                         if let Some(crate::ast::Type::Struct(h, args)) =
                             self.cur_generic_ann.get(n)
                         {
-                            if h == "HashMap" && args.len() == 2 {
-                                return ty_of_known(&args[1], &self.type_names);
-                            }
-                            if args.len() == 1 {
+                            if is_std_container_head(h) {
+                                if let Some(a) = std_container_value_arg(h, args) {
+                                    return ty_of_known(a, &self.type_names);
+                                }
+                            } else if args.len() == 1 {
                                 return ty_of_known(&args[0], &self.type_names);
                             }
                         }
@@ -12468,6 +12743,45 @@ impl<'a> Checker<'a> {
             "Array" | "ArrayList" | "LinkedList" | "ArrayStack" | "HashMap" | "TreeMap"
                 | "LinkedHashMap"
         )
+    }
+
+    /// w135a：`expr` 是否为**内建容器**的 Option 返回型访问器调用
+    /// （`get(i)`/`first()`/`last()`）。用于算术运算操作数门槛：其结果恒为
+    /// `Option<T>`（非数值），可安全拒收 `a.get(0) + 1`。仅当接收者经
+    /// `container_receiver_elem_ty` 确认为内建容器时成立，用户自定义 get 不纳入。
+    fn is_container_option_accessor_call(&self, e: &Expr) -> bool {
+        let Expr::MethodCall {
+            object,
+            method,
+            args,
+            ..
+        } = e
+        else {
+            return false;
+        };
+        let accessor = match method.as_str() {
+            "get" => args.len() == 1,
+            "first" | "last" => args.is_empty(),
+            _ => false,
+        };
+        if !accessor {
+            return false;
+        }
+        // 仅变量接收者、且登记的声明类型确为**内建容器**（std 头名 / 原生数组）。
+        // 用户泛型类型（`is_generic_container_head` 同样收录用户类型）不在此列，
+        // 避免误拒用户自定义 `get(): Int64`。
+        let Expr::Var(n) = object.as_ref() else {
+            return false;
+        };
+        if let Some(at) = self.cur_generic_ann.get(n) {
+            match at {
+                crate::ast::Type::Struct(h, _) => is_std_container_head(h),
+                crate::ast::Type::Array(_) | crate::ast::Type::VArray(..) => true,
+                _ => false,
+            }
+        } else {
+            self.cur_elem_tys.contains_key(n)
+        }
     }
 
     /// w123b：容器访问器与 Option 解包方法的静态返回类型（仅服务可写性判定）。
@@ -15063,7 +15377,16 @@ impl<'a> Checker<'a> {
                         | BinOp::LogicalAnd
                         | BinOp::LogicalOr
                 ) {
-                    definite_operand(left) && definite_operand(right)
+                    // w135a：`o?.capacity`/`o?.size` 与内建容器的 `get(i)`/`first()`/
+                    // `last()` 结果恒为 Option<...>（非数值），纳入门槛以拒收
+                    // `o?.capacity + 1`、`a.get(0) + 1`；普通可选链（写链脱糖
+                    // `a?.b?.v += 1` 的 RHS）与用户自定义 get 不纳入，保持放行。
+                    let dop = |e: &Expr| {
+                        definite_operand(e)
+                            || is_size_capacity_optchain(e)
+                            || self.is_container_option_accessor_call(e)
+                    };
+                    dop(left) && dop(right)
                 } else {
                     simple_operand(left) && simple_operand(right)
                 };
@@ -15671,6 +15994,16 @@ impl<'a> Checker<'a> {
                         return ret;
                     }
                 }
+                // w135a：容器访问器 `get(i)`/`first()`/`last()` 返回 `Option<T>`，
+                // Option 解包方法返回载荷 T（复用可写性判定所用的同一口径）。
+                // 使 `let y: Int64 = a.get(0)` 得到 `Option<Int64>` 而被拒收
+                //（cjc 报 mismatched types: expected 'Int64', found
+                // 'Enum-Option<Int64>'）。未知接收者/成员返回 None 保守放行。
+                if let Some(t) = self.container_accessor_static_ty(object, method, args.len()) {
+                    if t != Ty::Unknown {
+                        return t;
+                    }
+                }
                 Ty::Unknown
             }
 
@@ -15914,7 +16247,10 @@ impl<'a> Checker<'a> {
                             ));
                         }
                     }
-                    if let Some(fty) = self.user_field_ty(&recv, field) {
+                    if let Some(fty) = self
+                        .user_field_ty(&recv, field)
+                        .or_else(|| container_member_static_ty(&recv, field))
+                    {
                         // w127a：spine 语义——本段值类型为 fty（可能本身是 Option），
                         // 整条链只在末尾包一层 Option（`a.b?.c` → Option<Option<C>>）。
                         return Ty::Option(Box::new(fty));

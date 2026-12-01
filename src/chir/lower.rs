@@ -2124,6 +2124,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // w128c：修订版整数 parse（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__parse_int_i8", "__parse_int_i16", "__parse_int_i32", "__parse_int_i64",
         "__parse_int_u8", "__parse_int_u16", "__parse_int_u32", "__parse_int_u64",
+        // w135b：Range 变量切片 step 校验（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__range_step_check",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);

@@ -1200,6 +1200,10 @@ impl<'a> LoweringContext<'a> {
             // Const 语句：等价于 Let
             Stmt::Const { name, ty, value } => {
                 let mut value_chir = self.lower_expr_expected(value, ty.as_ref())?;
+                // w135b：登记局部 const 的静态类型。此前 Stmt::Const 只分配局部槽，
+                // 未写 local_ast_types，导致 `const S: String = "ab"; println(S)` 的
+                // 静态类型落为 Unknown→Int64，打印的是字符串指针整数（基线既有缺陷）。
+                let const_ast_ty = ty.clone().unwrap_or_else(|| value_chir.ty.clone());
                 let local_wasm_ty = if let Some(decl_ty) = ty {
                     let decl_wasm = match decl_ty {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
@@ -1210,6 +1214,7 @@ impl<'a> LoweringContext<'a> {
                 } else {
                     value_chir.wasm_ty
                 };
+                self.local_ast_types.insert(name.clone(), const_ast_ty);
                 let local_idx = self.alloc_local_typed(name.clone(), local_wasm_ty);
                 value_chir = self.insert_cast_if_needed(value_chir, local_wasm_ty);
                 Ok(CHIRStmt::Let {

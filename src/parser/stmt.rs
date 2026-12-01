@@ -565,11 +565,15 @@ impl Parser {
                     self.no_trailing_lambda = true;
                 }
                 let iterable = self.parse_for_iterable()?;
-                // cjc: for (x in iter where cond) { ... } — 跳过 where 过滤子句
-                if self.check(&Token::Where) {
+                // cjc 4.5.1(9)：for (x in iter where cond) { ... } —— where 是逐元素
+                // 过滤条件（模式守卫），此前被解析后静默丢弃导致过滤失效。这里保留
+                // 条件，稍后降糖为循环体首部的 `if (!cond) { continue }`。
+                let guard = if self.check(&Token::Where) {
                     self.advance();
-                    self.parse_expr()?; // 解析并丢弃 where 条件
-                }
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
                 self.no_trailing_lambda = saved_no_lambda;
                 if has_paren {
                     self.expect(Token::RParen)?;
@@ -577,6 +581,9 @@ impl Parser {
                 self.expect(Token::LBrace)?;
                 let mut body = self.parse_stmts()?;
                 self.expect(Token::RBrace)?;
+                // 前缀语句（元组元素绑定 / 解构模式绑定）必须在 where 条件求值前执行，
+                // 因为条件可引用这些新绑定的名字。记录前缀长度作为 guard 插入点。
+                let mut prelude_len = 0usize;
                 if !tuple_vars.is_empty() {
                     let mut prefix = Vec::new();
                     for (i, name) in tuple_vars.into_iter().enumerate() {
@@ -592,6 +599,7 @@ impl Parser {
                             });
                         }
                     }
+                    prelude_len = prefix.len();
                     prefix.extend(body);
                     body = prefix;
                 }
@@ -604,6 +612,22 @@ impl Parser {
                             ty: None,
                             value: Expr::Var(var.clone()),
                         },
+                    );
+                    prelude_len += 1;
+                }
+                if let Some(g) = guard {
+                    // 降糖：`for (x in it where g) { body }` →
+                    // `for (x in it) { <prelude>; if (g) { } else { continue }; body }`
+                    // 条件直接用 g（不再包 `g == true`：`==` 不可结合，会与
+                    // `where a == b` 形成链式比较误报）。g 非 Bool 的拒收属
+                    // `if` 条件类型核验的既有缺口，暂按残余申报。
+                    body.insert(
+                        prelude_len,
+                        Stmt::Expr(Expr::If {
+                            cond: Box::new(g),
+                            then_branch: Box::new(Expr::Block(vec![], None)),
+                            else_branch: Some(Box::new(Expr::Block(vec![Stmt::Continue], None))),
+                        }),
                     );
                 }
                 Ok(Stmt::For {
