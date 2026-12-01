@@ -3274,19 +3274,35 @@ impl<'a> LoweringContext<'a> {
                 chosen = Some((mangled.clone(), i));
             }
         }
+        // w121a：泛型接口/实现类前缀的实例名形如 `Owner$Args.method[$MArgs]`
+        //（`I$Int64.id`、`I$Int64.twice$String`、实现类 `C.make`）。带方法级
+        // 类型实参时直接名与 `$arity` 别名都查不到（实例名在 arity 之前），
+        // 用单态签名唯一匹配解析；签名同时提供代入后的形参/返回类型。
+        let mut resolved_sig: Option<crate::chir::type_inference::FunctionSignature> = None;
+        if chosen.is_none() && named_args.is_empty() {
+            if let Some((full, sig)) = self.resolve_specialized_call(&mangled, args) {
+                if let Some(&i) = self.func_indices.get(&full) {
+                    chosen = Some((full, i));
+                    resolved_sig = Some(sig);
+                }
+            }
+        }
         let Some((chosen_name, func_idx)) = chosen else {
             return Ok(None);
         };
         // 静态方法无 this 接收者，形参与实参一一对应。
-        let param_ast_tys: Vec<crate::ast::Type> = self
-            .type_ctx
-            .functions
-            .get(format!("{}${}", chosen_name, arity).as_str())
-            .or_else(|| self.type_ctx.functions.get(chosen_name.as_str()))
-            .or_else(|| self.type_ctx.functions.get(arity_mangled.as_str()))
-            .or_else(|| self.type_ctx.functions.get(mangled.as_str()))
-            .map(|sig| sig.params.clone())
-            .unwrap_or_default();
+        let param_ast_tys: Vec<crate::ast::Type> = if let Some(sig) = &resolved_sig {
+            sig.params.clone()
+        } else {
+            self.type_ctx
+                .functions
+                .get(format!("{}${}", chosen_name, arity).as_str())
+                .or_else(|| self.type_ctx.functions.get(chosen_name.as_str()))
+                .or_else(|| self.type_ctx.functions.get(arity_mangled.as_str()))
+                .or_else(|| self.type_ctx.functions.get(mangled.as_str()))
+                .map(|sig| sig.params.clone())
+                .unwrap_or_default()
+        };
         let mut call_args = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             let mut a = self.lower_expr(arg)?;
@@ -3307,6 +3323,8 @@ impl<'a> LoweringContext<'a> {
             .get(&chosen_name)
             .or_else(|| self.func_return_types.get(&mangled))
             .cloned()
+            // w121a：单态匹配到的实例（`Owner$Args.method$MArgs`）以其签名返回类型为准。
+            .or_else(|| resolved_sig.as_ref().map(|s| s.return_ty.clone()))
             .unwrap_or_else(|| crate::ast::Type::Struct(cls.clone(), tas.clone()));
         let ret_wasm = match &ret_ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,

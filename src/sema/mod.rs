@@ -32,6 +32,8 @@ mod w118b_tests;
 mod w119a_tests;
 #[cfg(test)]
 mod w120a_tests;
+#[cfg(test)]
+mod w121c_tests;
 use std::collections::HashMap;
 
 /// 语义分析上下文：保存预分析推断出的类型信息

@@ -193,6 +193,11 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                     {
                         (name, Option::Some(tas.clone()))
                     }
+                    // w121a：泛型接口前缀（`I<Int64>.id(...)` 的 owner）保留
+                    // 类型实参，交给 CHIR lowering 解析为 `I$Int64.id`。
+                    Option::None if rewrites.iface_prefix_names.contains(&name) => {
+                        (name, Option::Some(tas.clone()))
+                    }
                     // w120b：接口静态泛型方法的裸调用（`twice<T>` 内 `id<T>`）
                     // 改名为 `id$Int64`，供 lowering 在接口静态上下文按前缀解析。
                     Option::None => match rewrites
@@ -817,6 +822,10 @@ struct RewriteMap {
     /// `id<T>(...)` → `id$Int64`）。键为 (方法短名, 方法级类型实参)，值同 `Name$Args`
     /// 短名。仅作用于 `Expr::Call`（无 receiver），避免误改普通方法调用。
     bare_static_renames: HashMap<(String, Vec<Type>), String>,
+    /// w121a：泛型接口名集合。`I<Int64>.id(...)` 的 owner 是 `Call{name:"I",
+    /// type_args:[Int64], args:[]}`；调用点重写不得像普通函数调用那样清空类型
+    /// 实参，否则 lowering 无法把 owner 类型实参与接口名重新组合。
+    iface_prefix_names: HashSet<String>,
 }
 
 /// w76b（D4）：把泛型接口默认方法（形参/返回/体）按实现实参特化。
@@ -836,6 +845,7 @@ pub(crate) fn specialize_interface_method(
         struct_pattern_rewrites: HashMap::new(),
         method_renames: HashMap::new(),
         bare_static_renames: HashMap::new(),
+        iface_prefix_names: HashSet::new(),
     };
     let params: Vec<Param> = params
         .iter()
@@ -2466,6 +2476,318 @@ fn owner_interface_chain(owner: &str, program: &Program) -> Vec<String> {
     out
 }
 
+/// w121a：泛型接口静态方法调用点的 owner 实例（`I<Int64>.id(...)`、子接口
+/// `D<Int64>.id(...)`、实现类/结构体/枚举 `C.make(...)`）。
+///
+/// `owner`/`owner_args` 是调用点写出的前缀（决定实例名 `Owner$Args.method`），
+/// `iface` 是解析到的声明接口，`subst` 把声明处的类型形参（沿 owner 链逐层
+/// 代入）映射到具体类型实参，生成实例时再叠加 `margs`（方法级）。
+#[derive(Clone)]
+struct IfaceStaticOwnerCall {
+    owner: String,
+    owner_args: Vec<Type>,
+    iface: String,
+    method: String,
+    margs: Vec<Type>,
+    subst: HashMap<String, Type>,
+}
+
+/// w121a：owner 实例的去重键（owner 前缀 + 声明接口 + 方法级实参 + 替换表）。
+fn iface_owner_call_key(c: &IfaceStaticOwnerCall) -> String {
+    let mut k = String::new();
+    k.push_str(&c.owner);
+    k.push('|');
+    k.push_str(&mangle_name("", &c.owner_args));
+    k.push('|');
+    k.push_str(&c.iface);
+    k.push('|');
+    k.push_str(&method_mangled_short(&c.method, &c.margs));
+    let mut sub: Vec<String> = c
+        .subst
+        .iter()
+        .map(|(n, t)| format!("{}={}", n, type_mangle_suffix(t)))
+        .collect();
+    sub.sort();
+    k.push('|');
+    k.push_str(&sub.join(","));
+    k
+}
+
+/// w121a：静态调用点 owner（接口/实现类/结构体/枚举 + 显式类型实参）可达的
+/// 接口实例链，返回 (接口名, 该接口声明处的类型形参→具体实参替换表)。
+/// 沿接口 parent_types、类 supertype_args、结构体/枚举 constraints 逐层代入；
+/// 类型实参未具体化（含 TypeParam）或缺省的泛型节点跳过。
+fn iface_inst_chain_with_subst(
+    owner: &str,
+    owner_args: &[Type],
+    program: &Program,
+) -> Vec<(String, HashMap<String, Type>)> {
+    let mut out: Vec<(String, HashMap<String, Type>)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut queue: Vec<(String, Vec<Type>)> = vec![(owner.to_string(), owner_args.to_vec())];
+    while let Some((name, args)) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let (type_params, parents, is_iface): (Vec<String>, Vec<(String, Vec<Type>)>, bool) =
+            if let Some(it) = program.interfaces.iter().find(|i| i.name == name) {
+                let mut ps: Vec<(String, Vec<Type>)> = Vec::new();
+                for pt in &it.parent_types {
+                    if let Type::Struct(pn, pa) = pt {
+                        ps.push((pn.clone(), pa.clone()));
+                    }
+                }
+                // 旧构造路径未填充 parent_types 时按名字补（无实参）兜底。
+                if ps.is_empty() {
+                    for p in &it.parents {
+                        ps.push((p.clone(), Vec::new()));
+                    }
+                }
+                (it.type_params.clone(), ps, true)
+            } else if let Some(c) = program.classes.iter().find(|c| c.name == name) {
+                (c.type_params.clone(), c.supertype_args.clone(), false)
+            } else if let Some(s) = program.structs.iter().find(|s| s.name == name) {
+                let mut ps: Vec<(String, Vec<Type>)> = Vec::new();
+                for cst in &s.constraints {
+                    if cst.param != s.name {
+                        continue;
+                    }
+                    for (bi, b) in cst.bounds.iter().enumerate() {
+                        ps.push((b.clone(), cst.bound_args.get(bi).cloned().unwrap_or_default()));
+                    }
+                }
+                (s.type_params.clone(), ps, false)
+            } else if let Some(en) = program.enums.iter().find(|e| e.name == name) {
+                let mut ps: Vec<(String, Vec<Type>)> = Vec::new();
+                for cst in &en.constraints {
+                    if cst.param != en.name {
+                        continue;
+                    }
+                    for (bi, b) in cst.bounds.iter().enumerate() {
+                        ps.push((b.clone(), cst.bound_args.get(bi).cloned().unwrap_or_default()));
+                    }
+                }
+                (en.type_params.clone(), ps, false)
+            } else {
+                continue;
+            };
+        if args.len() != type_params.len() || args.iter().any(contains_type_param) {
+            continue;
+        }
+        let subst: HashMap<String, Type> =
+            type_params.iter().cloned().zip(args.iter().cloned()).collect();
+        if is_iface {
+            out.push((name.clone(), subst.clone()));
+        }
+        for (pn, pargs) in parents {
+            if pargs.is_empty() {
+                // 无实参父类型：泛型父接口无法确定实例，跳过。
+                if let Some(pi) = program.interfaces.iter().find(|i| i.name == pn) {
+                    if !pi.type_params.is_empty() {
+                        continue;
+                    }
+                }
+                queue.push((pn, Vec::new()));
+            } else {
+                let sub: Vec<Type> =
+                    pargs.iter().map(|t| substitute_type(t, &subst)).collect();
+                queue.push((pn, sub));
+            }
+        }
+    }
+    out
+}
+
+/// w121a：扫描函数体中的接口静态方法调用点，收集 owner 实例。
+///
+/// - 非泛型接口上的方法级泛型方法（`I.id(7)`）仍走 w120b 路径：把
+///   `(method, margs)` 并入 `method_insts`，由既有合成器生成 `I.id$Int64`。
+/// - 泛型接口/实现类/子接口前缀（`I<Int64>.id(...)`、`C.make(...)`）收集为
+///   owner 实例，供 monomorph 生成 `Owner$Args.method[$MArgs]` 实体。
+///
+/// 实参为外层泛型函数的类型参数时此处推断失败（TypeParam 过滤）；对已单态化
+/// 的函数实例体重扫（见 `expand_iface_static_owner_calls_from_func_insts`）
+/// 即可按具体类型收集（w121a 项 3）。
+fn scan_iface_static_owner_calls(
+    body: &[Stmt],
+    params: &[Param],
+    program: &Program,
+    method_insts: &mut HashSet<(String, Vec<Type>)>,
+    owner_calls: &mut Vec<IfaceStaticOwnerCall>,
+) {
+    let mut locals: HashMap<String, Type> = HashMap::new();
+    for p in params {
+        if !matches!(p.ty, Type::TypeParam(_)) && !contains_type_param(&p.ty) {
+            locals.insert(p.name.clone(), p.ty.clone());
+        }
+    }
+    collect_annot_locals(body, &mut locals);
+    let mut visit = |e: &Expr| {
+        let Expr::MethodCall {
+            object,
+            method,
+            args,
+            named_args,
+            type_args,
+            ..
+        } = e
+        else {
+            return;
+        };
+        // owner 前缀：`Name<Args>`（Call 折叠）或裸类型名（实现类侧）。
+        let (owner, owner_args) = match object.as_ref() {
+            Expr::Call {
+                name,
+                type_args: Some(tas),
+                args: cargs,
+                named_args: cn,
+            } if cargs.is_empty() && cn.is_empty() && !tas.is_empty() => {
+                (name.clone(), tas.clone())
+            }
+            Expr::Var(n) => (n.clone(), Vec::new()),
+            _ => return,
+        };
+        if owner_args.iter().any(contains_type_param) {
+            return;
+        }
+        for (iface_name, subst) in iface_inst_chain_with_subst(&owner, &owner_args, program) {
+            let Some(it) = program.interfaces.iter().find(|i| i.name == iface_name) else {
+                continue;
+            };
+            // 方法级类型实参：显式给出则直接采用；否则按实参静态类型推断。
+            let cands: Vec<&crate::ast::InterfaceMethod> = it
+                .methods
+                .iter()
+                .filter(|m| {
+                    m.is_static
+                        && m.name == *method
+                        && m.default_body.is_some()
+                        && match type_args {
+                            Some(tas) => m.type_params.len() == tas.len(),
+                            None => m.params.len() == args.len(),
+                        }
+                })
+                .collect();
+            let Some(m) = cands.first().copied() else {
+                continue;
+            };
+            let margs: Vec<Type> = match type_args {
+                Some(tas) => tas.clone(),
+                None if m.type_params.is_empty() => Vec::new(),
+                None => {
+                    let mut bindings: HashMap<String, Type> = HashMap::new();
+                    for (pty, a) in m.params.iter().zip(args.iter()) {
+                        let pty = substitute_type(&pty.ty, &subst);
+                        if let Some(at) = deep_expr_ast_ty(a, &locals, program)
+                            .or_else(|| infer_static_arg_ast_type(a))
+                        {
+                            unify_static_tp(&pty, &at, &mut bindings);
+                        }
+                    }
+                    let mut tas: Vec<Type> = Vec::new();
+                    let mut ok = true;
+                    for tp in &m.type_params {
+                        match bindings.get(tp) {
+                            Some(t) if !contains_type_param(t) => tas.push(t.clone()),
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    tas
+                }
+            };
+            if margs.iter().any(contains_type_param) {
+                continue;
+            }
+            if it.type_params.is_empty() {
+                // 非泛型接口：沿用 w120b 的 method_insts 合成路径。
+                if !margs.is_empty() {
+                    method_insts.insert((m.name.clone(), margs));
+                }
+            } else {
+                owner_calls.push(IfaceStaticOwnerCall {
+                    owner: owner.clone(),
+                    owner_args: owner_args.clone(),
+                    iface: iface_name.clone(),
+                    method: m.name.clone(),
+                    margs,
+                    subst: subst.clone(),
+                });
+            }
+            return;
+        }
+    };
+    for s in body {
+        s.walk(&mut visit);
+    }
+}
+
+/// w121a（项 3）：外层泛型函数实例体的代入后扫描。`func f<T>(x: T) { I.id(x) }`
+/// 的模板体在首次扫描时实参类型仍是 TypeParam，无法收集实例；此处对每个已
+/// 单态化的函数实例（f$Int64 / f$String）代入后重扫，把 `I.id(7)` /
+/// `I<Int64>.id(7)` 等具体调用补入集合。
+fn expand_iface_static_owner_calls_from_func_insts(
+    program: &Program,
+    func_insts: &HashSet<(String, Vec<Type>)>,
+    method_insts: &mut HashSet<(String, Vec<Type>)>,
+    owner_calls: &mut Vec<IfaceStaticOwnerCall>,
+) {
+    let empty = RewriteMap {
+        func_rewrites: HashMap::new(),
+        struct_rewrites: HashMap::new(),
+        struct_pattern_rewrites: HashMap::new(),
+        method_renames: HashMap::new(),
+        bare_static_renames: HashMap::new(),
+        // 保留泛型接口 owner 的类型实参（`I<T>` 代入 T 后仍为 `I<Int64>`）。
+        iface_prefix_names: program
+            .interfaces
+            .iter()
+            .filter(|i| !i.type_params.is_empty())
+            .map(|i| i.name.clone())
+            .collect(),
+    };
+    let mut insts: Vec<&(String, Vec<Type>)> = func_insts.iter().collect();
+    insts.sort_by_cached_key(|(n, a)| mangle_name(n, a));
+    for (name, args) in insts {
+        let Some(f) = program
+            .functions
+            .iter()
+            .find(|f| &f.name == name && f.type_params.len() == args.len())
+        else {
+            continue;
+        };
+        if f.type_params.is_empty() || args.iter().any(contains_type_param) {
+            continue;
+        }
+        let subst: HashMap<String, Type> =
+            f.type_params.iter().cloned().zip(args.iter().cloned()).collect();
+        let body: Vec<Stmt> = f
+            .body
+            .iter()
+            .cloned()
+            .map(|s| substitute_stmt(s, &subst, &empty))
+            .collect();
+        let sub_params: Vec<Param> = f
+            .params
+            .iter()
+            .map(|p| Param {
+                name: p.name.clone(),
+                ty: substitute_type(&p.ty, &subst),
+                default: None,
+                variadic: p.variadic,
+                is_named: p.is_named,
+                is_inout: p.is_inout,
+            })
+            .collect();
+        scan_iface_static_owner_calls(&body, &sub_params, program, method_insts, owner_calls);
+    }
+}
+
 /// w120b：接口静态泛型方法的隐式调用（`I.id(7)`，无显式 `<T>`）——按实参的
 /// 静态类型推断方法级类型实参，使 monomorph 合成 `I.id$Int64` 供调用点解析。
 /// owner 可为接口本身、子接口、实现类/结构体/枚举（沿接口链上溯查找声明）。
@@ -3526,6 +3848,7 @@ fn expand_insts_from_method_insts(
         struct_pattern_rewrites: HashMap::new(),
         method_renames: HashMap::new(),
         bare_static_renames: HashMap::new(),
+        iface_prefix_names: HashSet::new(),
     };
 
     for _round in 0..32 {
@@ -3947,6 +4270,68 @@ pub fn monomorphize_program(program: &mut Program) {
     // `GenBox<U>` 在 U=String 时引出 `GenBox<String>`），保证特化方法体内构造的
     // 泛型类有对应单态化版本。
     let mut method_insts = collect_method_insts(program);
+    // w121a：泛型接口静态方法/实现类前缀调用的 owner 实例（`I<Int64>.id(7)`、
+    // `D<Int64>.id(7)`、实现类 `C.make(4)`）。先在模板体上扫描，再对已单态化
+    // 的泛型函数实例体代入后重扫（`func f<T>(x: T) { I.id(x) }`，w121a 项 3）。
+    let mut iface_owner_calls: Vec<IfaceStaticOwnerCall> = Vec::new();
+    {
+        let mut inst_set: HashSet<(String, Vec<Type>)> = method_insts.iter().cloned().collect();
+        for f in &program.functions {
+            scan_iface_static_owner_calls(
+                &f.body, &f.params, program, &mut inst_set, &mut iface_owner_calls,
+            );
+        }
+        for c in &program.classes {
+            for m in &c.methods {
+                scan_iface_static_owner_calls(
+                    &m.func.body, &m.func.params, program, &mut inst_set, &mut iface_owner_calls,
+                );
+            }
+            if let Some(i) = &c.init {
+                scan_iface_static_owner_calls(
+                    &i.body, &i.params, program, &mut inst_set, &mut iface_owner_calls,
+                );
+            }
+            for i in &c.inits {
+                scan_iface_static_owner_calls(
+                    &i.body, &i.params, program, &mut inst_set, &mut iface_owner_calls,
+                );
+            }
+            if let Some(d) = &c.deinit {
+                scan_iface_static_owner_calls(d, &[], program, &mut inst_set, &mut iface_owner_calls);
+            }
+            if let Some(s) = &c.static_init {
+                scan_iface_static_owner_calls(s, &[], program, &mut inst_set, &mut iface_owner_calls);
+            }
+        }
+        for it in &program.interfaces {
+            for m in &it.methods {
+                if let Some(b) = &m.default_body {
+                    scan_iface_static_owner_calls(
+                        b, &m.params, program, &mut inst_set, &mut iface_owner_calls,
+                    );
+                }
+            }
+        }
+        for ext in &program.extends {
+            for m in &ext.methods {
+                scan_iface_static_owner_calls(
+                    &m.body, &m.params, program, &mut inst_set, &mut iface_owner_calls,
+                );
+            }
+        }
+        expand_iface_static_owner_calls_from_func_insts(
+            program,
+            &func_insts,
+            &mut inst_set,
+            &mut iface_owner_calls,
+        );
+        method_insts = inst_set.into_iter().collect();
+        method_insts.sort_by_cached_key(|(n, a)| method_mangled_short(n, a));
+    }
+    // owner 实例去重（同一调用点多次出现/多实例代入可产生重复）。
+    iface_owner_calls.sort_by_cached_key(|c| iface_owner_call_key(c));
+    iface_owner_calls.dedup_by(|a, b| iface_owner_call_key(a) == iface_owner_call_key(b));
     // w120b：接口静态泛型方法体内部对其它接口静态泛型方法的调用（类型实参
     // 由外层方法类型参数代入，如 `I.id<T>`）补加入实例集合。
     expand_iface_static_body_insts(program, &mut method_insts);
@@ -4095,13 +4480,105 @@ pub fn monomorphize_program(program: &mut Program) {
         }
     }
 
+    // w121a：泛型接口名集合——`I<Int64>.id(...)` 的调用点重写需保留 owner 的
+    // 类型实参（见 `substitute_expr` 的 Call 分支），否则 lowering 无法解析
+    // 泛型接口静态方法实例。
+    let iface_prefix_names: HashSet<String> = program
+        .interfaces
+        .iter()
+        .filter(|i| !i.type_params.is_empty())
+        .map(|i| i.name.clone())
+        .collect();
+
     let rewrites = RewriteMap {
         func_rewrites,
         struct_rewrites: struct_rewrites.clone(),
         struct_pattern_rewrites,
         method_renames,
         bare_static_renames,
+        iface_prefix_names,
     };
+
+    // w121a：泛型接口静态方法/实现类前缀的实例合成。按调用点 owner 命名
+    // （`I$Int64.id`、`D$Int64.id$String`、实现类 `C.make`），形参/返回/体按
+    // owner 链替换表 + 方法级实参代入。调用点由 CHIR lowering 按
+    // `Owner$Args.method` / 单态实例唯一匹配解析。
+    {
+        let mut owner_funcs: Vec<Function> = Vec::new();
+        for call in &iface_owner_calls {
+            let Some(it) = program.interfaces.iter().find(|i| i.name == call.iface) else {
+                continue;
+            };
+            let Some(m) = it.methods.iter().find(|m| {
+                m.is_static
+                    && m.name == call.method
+                    && m.type_params.len() == call.margs.len()
+                    && m.default_body.is_some()
+            }) else {
+                continue;
+            };
+            let base = if call.owner_args.is_empty() {
+                call.owner.clone()
+            } else {
+                mangle_name(&call.owner, &call.owner_args)
+            };
+            let suffix = if m.type_params.is_empty() {
+                m.name.clone()
+            } else {
+                method_mangled_short(&m.name, &call.margs)
+            };
+            let fname = format!("{}.{}", base, suffix);
+            if program.functions.iter().any(|f| f.name == fname)
+                || owner_funcs.iter().any(|f| f.name == fname)
+            {
+                continue;
+            }
+            let mut subst = call.subst.clone();
+            for (tp, ta) in m.type_params.iter().zip(call.margs.iter()) {
+                subst.insert(tp.clone(), ta.clone());
+            }
+            let params: Vec<Param> = m
+                .params
+                .iter()
+                .map(|p| Param {
+                    name: p.name.clone(),
+                    ty: substitute_type(&p.ty, &subst),
+                    default: p
+                        .default
+                        .as_ref()
+                        .map(|d| substitute_expr(d.clone(), &subst, &rewrites)),
+                    variadic: p.variadic,
+                    is_named: p.is_named,
+                    is_inout: p.is_inout,
+                })
+                .collect();
+            let return_type = m.return_type.as_ref().map(|t| substitute_type(t, &subst));
+            let body: Vec<Stmt> = m
+                .default_body
+                .as_ref()
+                .unwrap()
+                .iter()
+                .cloned()
+                .map(|s| substitute_stmt(s, &subst, &rewrites))
+                .collect();
+            owner_funcs.push(Function {
+                is_unsafe: false,
+                is_mut: false,
+                is_c_func: false,
+                is_const: m.is_const,
+                visibility: crate::ast::Visibility::Public,
+                name: fname,
+                type_params: vec![],
+                constraints: vec![],
+                params,
+                return_type,
+                throws: None,
+                body,
+                extern_import: None,
+            });
+        }
+        program.functions.extend(owner_funcs);
+    }
 
     let mut new_structs = Vec::new();
     for (name, type_args) in &struct_insts_sorted {
@@ -5470,6 +5947,7 @@ pub fn monomorphize_program(program: &mut Program) {
             struct_pattern_rewrites: HashMap::new(),
             method_renames: rewrites.method_renames.clone(),
             bare_static_renames: rewrites.bare_static_renames.clone(),
+            iface_prefix_names: rewrites.iface_prefix_names.clone(),
         };
         let empty = HashMap::new();
         let sub_body = |body: &mut Vec<Stmt>| {
@@ -5660,6 +6138,7 @@ mod tests {
             struct_pattern_rewrites: HashMap::new(),
             method_renames: HashMap::new(),
         bare_static_renames: HashMap::new(),
+        iface_prefix_names: HashSet::new(),
         };
         let mut subst = HashMap::new();
         subst.insert("T".to_string(), Type::String);
@@ -5696,6 +6175,7 @@ mod tests {
             struct_pattern_rewrites: HashMap::new(),
             method_renames: HashMap::new(),
         bare_static_renames: HashMap::new(),
+        iface_prefix_names: HashSet::new(),
         };
         let subst = HashMap::new();
         let stmt = Stmt::Assign {
@@ -7576,6 +8056,69 @@ main() {
             has_inner.get(),
             "twice$Int64 体内的 I.id<T> 应改名为 id$Int64（类型实参由外层代入）"
         );
+    }
+
+    /// w121a：泛型接口静态方法的 owner 实例合成（`I<Int64>.id`、
+    /// `I<Int64>.twice$String`、继承链 `D<Int64>.id`、实现类 `C.id`）以及
+    /// 外层泛型函数代入后的隐式裸调用实例（`func f<T> { I.id(x) }`）。
+    #[test]
+    fn test_w121a_giface_static_owner_instances() {
+        let src = "\
+interface I<T> {
+    static func id(x: T): T { return x }
+    static func twice<U>(x: U): U { return x }
+}
+interface Base<T> {
+    static func make(x: T): T { return x }
+}
+interface Derived<T> <: Base<T> {}
+interface J {
+    static func wrap<T>(x: T): T { return x }
+}
+class C <: I<Int64> {
+    public init() {}
+}
+func f<T>(x: T): T { return I<T>.id(x) }
+func g<T>(x: T): T { return J.wrap(x) }
+main() {
+    println(I<Int64>.id(7))
+    println(I<Int64>.twice<String>(\"ab\"))
+    println(Derived<Int64>.make(9))
+    println(C.id(4))
+    println(f(11))
+    println(g(12))
+}
+";
+        let mut program = crate::pipeline::parse_source_ast(src).expect("语法解析应成功");
+        monomorphize_program(&mut program);
+        for want in [
+            "I$Int64.id",
+            "I$Int64.twice$String",
+            "Derived$Int64.make",
+            "C.id",
+            "J.wrap$Int64",
+        ] {
+            assert!(
+                program.functions.iter().any(|f| f.name == want),
+                "w121a 应合成实例 {}，得到: {:?}",
+                want,
+                program
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .filter(|n| n.contains('.') || n.contains('$'))
+                    .collect::<Vec<_>>()
+            );
+        }
+        // 实例形参/返回已按 owner 类型实参代入（`I$Int64.id(x: Int64): Int64`）。
+        let id = program
+            .functions
+            .iter()
+            .find(|f| f.name == "I$Int64.id")
+            .expect("I$Int64.id 应存在");
+        assert_eq!(id.params.len(), 1);
+        assert_eq!(id.params[0].ty, Type::Int64);
+        assert_eq!(id.return_type, Some(Type::Int64));
     }
 }
 
