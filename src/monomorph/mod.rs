@@ -2289,10 +2289,21 @@ fn check_constraints(
             };
 
             for bound in &constraint.bounds {
-                let satisfied = builtin_impls.contains(bound.as_str())
+                // w128b：上界可能带泛型实参（`Comparable<T>`），比较时取基名；
+                // 否则已满足的内建约束会被误判为违例而刷出额外警告。
+                let bound_base = bound.split('<').next().unwrap_or(bound.as_str()).trim();
+                // w128b：`CType` 是 C 互操作标记接口，cjwasm 未建模其实现集合；
+                // cjc 1.0.5 对 Unit/Bool/整数/浮点/CPointer/CString/CFunc 等全部
+                // 视为满足（实测无警告），此处一律放行，避免虚假约束警告。
+                let satisfied = bound_base == "CType"
+                    || builtin_impls.contains(bound_base)
                     || type_impls
                         .get(type_name)
-                        .map(|s| s.contains(bound))
+                        .map(|s| {
+                            s.iter().any(|b| {
+                                b.split('<').next().unwrap_or(b.as_str()).trim() == bound_base
+                            })
+                        })
                         .unwrap_or(false);
                 if !satisfied {
                     violations.push(format!(
@@ -8349,6 +8360,42 @@ main() {
             "{} 体内应构造 {}，实际体: {:?}",
             mk.name, holder_str, mk.body
         );
+    }
+
+    /// w128b：约束检查的上界比较取基名（`Comparable<T>` → `Comparable`），
+    /// 且 `CType` 标记接口对所有 C 互操作类型视为满足——cjc 1.0.5 对
+    /// `class CTypeChecker<T> where T <: CType` 的 Unit/Bool/整数/CPointer 等
+    /// 实例化均为合法且无警告，cjwasm 不应产生虚假约束警告。
+    #[test]
+    fn test_w128b_constraint_bound_base_and_ctype() {
+        use crate::ast::TypeConstraint;
+        let tc = |param: &str, bounds: &[&str]| TypeConstraint {
+            param: param.to_string(),
+            bounds: bounds.iter().map(|s| s.to_string()).collect(),
+            bound_args: vec![Vec::new(); bounds.len()],
+        };
+        let empty: HashMap<String, HashSet<String>> = HashMap::new();
+        // Comparable<T> 对 Int64 满足。
+        let v = check_constraints(&[tc("T", &["Comparable<T>"])], &["T".into()], &[Type::Int64], &empty);
+        assert!(v.is_empty(), "Int64 应满足 Comparable<T>: {:?}", v);
+        // CType 对 CPointer / Bool 满足。
+        let v = check_constraints(
+            &[tc("T", &["CType"])],
+            &["T".into()],
+            &[Type::Struct("CPointer".into(), vec![Type::Int64])],
+            &empty,
+        );
+        assert!(v.is_empty(), "CPointer 应满足 CType: {:?}", v);
+        let v = check_constraints(&[tc("T", &["CType"])], &["T".into()], &[Type::Bool], &empty);
+        assert!(v.is_empty(), "Bool 应满足 CType: {:?}", v);
+        // 真实违例仍应报告（未实现的自定义接口）。
+        let v = check_constraints(
+            &[tc("T", &["MyIface"])],
+            &["T".into()],
+            &[Type::Struct("Foo".into(), vec![])],
+            &empty,
+        );
+        assert_eq!(v.len(), 1, "未实现 MyIface 应被报告: {:?}", v);
     }
 }
 

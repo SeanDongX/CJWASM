@@ -231,6 +231,11 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                 }
+                // w128a（S3）：写链 `a.b?.c?.v = v`（脊展平，逐段 tag 守卫、
+                // None 短路不执行且 RHS 不求值）。段数 <2 时返回 None 交回。
+                if let Some(stmt) = self.try_lower_optional_chain_assign(target, value)? {
+                    return Ok(stmt);
+                }
                 // w125c：`a?.field = v`（a: Option<Class>，装箱 [tag@0][payload@4]）。
                 if let Some(stmt) = self.try_lower_optional_field_assign(target, value)? {
                     return Ok(stmt);

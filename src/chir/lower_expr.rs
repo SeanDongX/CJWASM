@@ -1833,6 +1833,346 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    // ==== w128a（S3）：写链 lowering（读链 spine 同构）====
+
+    /// w128a：写目标 → 脊根表达式（`a?.b = v` / `a?.b.c = v` 两种目标形态）。
+    fn assign_target_chain_root(target: &crate::ast::AssignTarget) -> Option<Expr> {
+        match target {
+            crate::ast::AssignTarget::OptionalField { object, field } => {
+                Some(Expr::OptionalChain {
+                    object: object.clone(),
+                    field: field.clone(),
+                    type_args: None,
+                })
+            }
+            crate::ast::AssignTarget::ExprField { object, field } => Some(Expr::Field {
+                object: object.clone(),
+                field: field.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// w128a（S3）：写链 `a.b?.c?.v = rhs` lowering。与读链 spine 同构：base 只
+    /// 求值一次；每个 `?.` 段按箱 `tag@0 == 1` 守卫、None 短路为整条不执行；
+    /// 末段字段在全部守卫内写入，故 None 短路时 RHS 不求值（cjc 实测：副作用
+    /// 计数不增）。仅接手展平段数 ≥2 的链；单段 `a?.f` 仍由
+    /// `try_lower_optional_field_assign` 处理。任一段无法解析则返回 None 回退。
+    pub(crate) fn try_lower_optional_chain_assign(
+        &mut self,
+        target: &crate::ast::AssignTarget,
+        value: &Expr,
+    ) -> Result<Option<CHIRStmt>, String> {
+        let Some(root) = Self::assign_target_chain_root(target) else {
+            return Ok(None);
+        };
+        if !Self::is_chain_expr(&root) {
+            return Ok(None);
+        }
+        let mut segs: Vec<SpineSeg> = Vec::new();
+        let base = Self::flatten_chain(&root, &mut segs);
+        if segs.len() < 2
+            || !segs
+                .iter()
+                .any(|s| matches!(s, SpineSeg::Field { optional: true, .. }))
+        {
+            return Ok(None);
+        }
+        let mut cur_ty = match self
+            .expr_static_ast_ty(base)
+            .or_else(|| self.type_ctx.infer_expr(base).ok())
+        {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        let mut plans: Vec<SpinePlan> = Vec::with_capacity(segs.len());
+        // 与 plans 同索引的字段名（仅 Field 段有值；复合赋值改写需要）。
+        let mut field_names: Vec<String> = Vec::with_capacity(segs.len());
+        for seg in &segs {
+            match seg {
+                SpineSeg::Field { field, optional } => {
+                    let recv_ty = if *optional {
+                        match Self::spine_strip_option(cur_ty.clone()) {
+                            Some(t) => t,
+                            None => return Ok(None),
+                        }
+                    } else {
+                        cur_ty.clone()
+                    };
+                    let (offset, fty) = match self.spine_field_info(&recv_ty, field) {
+                        Some(x) => x,
+                        None => return Ok(None),
+                    };
+                    plans.push(SpinePlan::Field {
+                        offset,
+                        fty: fty.clone(),
+                        optional: *optional,
+                        recv_ty,
+                    });
+                    field_names.push(field.to_string());
+                    cur_ty = fty;
+                }
+                SpineSeg::Method {
+                    method,
+                    args,
+                    named,
+                    type_args,
+                } => {
+                    let ret = match self.type_ctx.infer_method_return(&cur_ty, method, args) {
+                        Ok(t) => t,
+                        Err(_) => return Ok(None),
+                    };
+                    plans.push(SpinePlan::Method {
+                        method: method.to_string(),
+                        args: args.to_vec(),
+                        named: named.to_vec(),
+                        type_args: type_args.as_deref().map(|v| v.to_vec()),
+                        recv_ty: cur_ty.clone(),
+                    });
+                    field_names.push(String::new());
+                    cur_ty = ret;
+                }
+            }
+        }
+        // `a.b?.c?.v += 1`：复合赋值由 parser 展开为 `target = <target 读链> op rhs`，
+        // 此处识别 RHS 左操作数即本目标链，改在末段用「字段值 op rhs」写入
+        //（cjc 实测：Some 时 v=8；读链本身是 Option 盒，直接参与算术会写成指针）。
+        let compound = Self::chain_compound_rhs(value, &root);
+        // base 只求值一次（None 短路时 base 仍求值，仅不写、不求值 RHS）。
+        let base_chir = self.lower_expr(base)?;
+        let body = self.build_spine_write(&plans, &field_names, 0, base_chir, value, compound.as_ref())?;
+        Ok(Some(CHIRStmt::Expr(body)))
+    }
+
+    /// w128a：识别复合赋值展开形态——RHS 为 `Binary { left, op, right }` 且 `left`
+    /// 与目标链同构（parser 用 `assign_target_to_expr` 原样重建左操作数）。
+    fn chain_compound_rhs(value: &Expr, root: &Expr) -> Option<(crate::ast::BinOp, Expr)> {
+        if let Expr::Binary { op, left, right } = value {
+            // AST 未派生 PartialEq；同一 parser 构造的同构节点 Debug 表示一致。
+            if format!("{:?}", left) == format!("{:?}", root) {
+                return Some((op.clone(), (**right).clone()));
+            }
+        }
+        None
+    }
+
+    /// w128a：写链脊内以「语句」形态出现的 Unit 块表达式。
+    fn spine_write_unit_block(stmts: Vec<CHIRStmt>) -> CHIRExpr {
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: None }),
+            crate::ast::Type::Unit,
+            ValType::I32,
+        )
+    }
+
+    /// w128a：递归构造写链 lowering。`cur` 为段 i 的接收者值；`?.` 段按箱守卫
+    /// （None 时整段不执行），普通段/方法段续接后递归到 i+1。
+    fn build_spine_write(
+        &mut self,
+        plans: &[SpinePlan],
+        field_names: &[String],
+        i: usize,
+        cur: CHIRExpr,
+        value: &Expr,
+        compound: Option<&(crate::ast::BinOp, Expr)>,
+    ) -> Result<CHIRExpr, String> {
+        match &plans[i] {
+            SpinePlan::Field {
+                optional, recv_ty, ..
+            } => {
+                if *optional {
+                    let tmp = self.alloc_local_typed("__spine_wbox".into(), ValType::I32);
+                    let tmp_get = || {
+                        CHIRExpr::new(
+                            CHIRExprKind::Local(tmp),
+                            crate::ast::Type::Int32,
+                            ValType::I32,
+                        )
+                    };
+                    let let_stmt = CHIRStmt::Let { local_idx: tmp, value: cur };
+                    let tag = CHIRExpr::new(
+                        CHIRExprKind::Load {
+                            ptr: Box::new(tmp_get()),
+                            offset: 0,
+                            align: 2,
+                        },
+                        crate::ast::Type::Int32,
+                        ValType::I32,
+                    );
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Eq,
+                            left: Box::new(tag),
+                            right: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(1),
+                                crate::ast::Type::Int32,
+                                ValType::I32,
+                            )),
+                        },
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    );
+                    let payload = CHIRExpr::new(
+                        CHIRExprKind::Load {
+                            ptr: Box::new(tmp_get()),
+                            offset: 4,
+                            align: 2,
+                        },
+                        recv_ty.clone(),
+                        ValType::I32,
+                    );
+                    let then_expr = self.build_spine_write_tail(
+                        plans, field_names, i, payload, value, compound,
+                    )?;
+                    let if_expr = CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(cond),
+                            then_block: crate::chir::CHIRBlock {
+                                stmts: vec![CHIRStmt::Expr(then_expr)],
+                                result: None,
+                            },
+                            else_block: Some(crate::chir::CHIRBlock {
+                                stmts: vec![],
+                                result: None,
+                            }),
+                        },
+                        crate::ast::Type::Unit,
+                        ValType::I32,
+                    );
+                    Ok(Self::spine_write_unit_block(vec![
+                        let_stmt,
+                        CHIRStmt::Expr(if_expr),
+                    ]))
+                } else {
+                    self.build_spine_write_tail(plans, field_names, i, cur, value, compound)
+                }
+            }
+            SpinePlan::Method {
+                method,
+                args,
+                named,
+                type_args,
+                recv_ty,
+            } => {
+                // 与读链一致：把接收者绑定到合成局部后复用既有方法调用 lowering。
+                let name = format!("__spine_recv_{}", self.next_local);
+                let idx = self.alloc_local_typed(name.clone(), ValType::I32);
+                self.local_ast_types.insert(name.clone(), recv_ty.clone());
+                let let_stmt = CHIRStmt::Let { local_idx: idx, value: cur };
+                let call_ast = Expr::MethodCall {
+                    object: Box::new(Expr::Var(name)),
+                    method: method.clone(),
+                    args: args.clone(),
+                    named_args: named.clone(),
+                    type_args: type_args.as_deref().map(|v| v.to_vec()),
+                    optional: false,
+                };
+                let call = self.lower_expr(&call_ast)?;
+                if i + 1 >= plans.len() {
+                    // 写目标必为字段（parser 保证），方法段不可能居末；保守回退。
+                    return Ok(Self::spine_write_unit_block(vec![
+                        let_stmt,
+                        CHIRStmt::Expr(call),
+                    ]));
+                }
+                let rest = self.build_spine_write(
+                    plans, field_names, i + 1, call, value, compound,
+                )?;
+                Ok(Self::spine_write_unit_block(vec![
+                    let_stmt,
+                    CHIRStmt::Expr(rest),
+                ]))
+            }
+        }
+    }
+
+    /// w128a：写链段 i 的处理——末段写入 RHS；否则取字段值续接下一段。
+    /// 复合赋值（`compound` 非空）在末段以「字段当前值 op rhs」计算写入值。
+    fn build_spine_write_tail(
+        &mut self,
+        plans: &[SpinePlan],
+        field_names: &[String],
+        i: usize,
+        recv: CHIRExpr,
+        value: &Expr,
+        compound: Option<&(crate::ast::BinOp, Expr)>,
+    ) -> Result<CHIRExpr, String> {
+        let (offset, fty, recv_ty) = match &plans[i] {
+            SpinePlan::Field {
+                offset,
+                fty,
+                recv_ty,
+                ..
+            } => (*offset, fty.clone(), recv_ty.clone()),
+            _ => return Err("写链末段不是字段".to_string()),
+        };
+        if i + 1 == plans.len() {
+            let fw = match &fty {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                t => t.to_wasm(),
+            };
+            // 复合赋值：把接收者绑定为合成局部，按 AST `recv.field op rhs` 降低，
+            // 复用既有 BinOp 语义（饱和/除零/短路等），再把结果写回同一字段。
+            if let Some((op, right)) = compound {
+                let rname = format!("__spine_wrecv_{}", self.next_local);
+                let ridx = self.alloc_local_typed(rname.clone(), ValType::I32);
+                self.local_ast_types.insert(rname.clone(), recv_ty.clone());
+                let field_ast = Expr::Field {
+                    object: Box::new(Expr::Var(rname)),
+                    field: field_names[i].clone(),
+                };
+                let bin = Expr::Binary {
+                    op: op.clone(),
+                    left: Box::new(field_ast),
+                    right: Box::new(right.clone()),
+                };
+                let mut v = self.lower_expr_expected(&bin, Some(&fty))?;
+                if let crate::ast::Type::Struct(sname, _) = &fty {
+                    if self.is_value_struct(sname) {
+                        v = self.copy_struct_value_typed(v, &fty)?;
+                    }
+                }
+                v = self.coerce_value_to_any(v, Some(&fty));
+                let v = self.insert_cast_if_needed(v, fw);
+                let obj = CHIRExpr::new(
+                    CHIRExprKind::Local(ridx),
+                    recv_ty.clone(),
+                    ValType::I32,
+                );
+                let assign = CHIRStmt::Assign {
+                    target: CHIRLValue::Field {
+                        object: Box::new(obj),
+                        offset,
+                    },
+                    value: v,
+                };
+                return Ok(Self::spine_write_unit_block(vec![
+                    CHIRStmt::Let { local_idx: ridx, value: recv },
+                    assign,
+                ]));
+            }
+            let mut v = self.lower_expr_expected(value, Some(&fty))?;
+            if let crate::ast::Type::Struct(sname, _) = &fty {
+                if self.is_value_struct(sname) {
+                    v = self.copy_struct_value_typed(v, &fty)?;
+                }
+            }
+            v = self.coerce_value_to_any(v, Some(&fty));
+            let v = self.insert_cast_if_needed(v, fw);
+            let assign = CHIRStmt::Assign {
+                target: CHIRLValue::Field {
+                    object: Box::new(recv),
+                    offset,
+                },
+                value: v,
+            };
+            Ok(Self::spine_write_unit_block(vec![assign]))
+        } else {
+            let next = Self::spine_field_get(recv, offset, &fty);
+            self.build_spine_write(plans, field_names, i + 1, next, value, compound)
+        }
+    }
+
     /// w65c：`Option<T>.member` 静态访问的 object 形态 → 载荷类型 T。
     /// parser 把 `Option<T>.None` 折叠成 `Field{object: Var("Option")}`（T 丢失）
     /// 或 `Field{object: Call{name:"Option", type_args:[T], args:[]}}`（T 保留）；
@@ -2057,16 +2397,55 @@ impl<'a> LoweringContext<'a> {
         // 并非 Option 形态（Some/None 等已返回 Option 值）时，按装箱 Some 构造。
         // 此前把裸值直接存进 Option 局部/字段，令 `?.` / `??` / match 按箱
         // `[tag@0][payload@4]` 读取而得到垃圾（如 `?S = S()` 后 `m?.x`）。
-        if let Some(inner) = expected.and_then(Self::option_inner_ast_type) {
+        if let Some(_inner) = expected.and_then(Self::option_inner_ast_type) {
             let val = self.lower_expr(expr)?;
-            let already_option = matches!(val.ty, Type::Option(_))
-                || matches!(&val.ty, Type::Struct(n, _) if n == "Option");
-            if !already_option && !matches!(val.ty, Type::Nothing) {
-                return self.lower_option_some(val, inner);
-            }
-            return Ok(val);
+            // w128a（S3）：隐式 `T → ?T` 按目标深度递归包装（此前只包一层）。
+            return self.lift_value_to_option_depth(val, expected.unwrap());
         }
         self.lower_expr(expr)
+    }
+
+    /// w128a（S3）：隐式 `T → ?T` 提升按目标深度递归包装——cjc 语义可穿层：
+    /// `let p: Option<Option<Int64>> = 3` / `= Some(3)` 均得 `Some(Some(3))`
+    /// （逐支实测）。值与目标同层（或更深，超出部分由 sema 把关）时原样返回，
+    /// 与既有「已 Option 即返回」行为一致；裸 `None` 字面量盒（载荷 `Nothing`）
+    /// 视为任意深度的 None，不额外包裹（`let p: ?(?Int64) = None` → None）。
+    fn lift_value_to_option_depth(
+        &mut self,
+        value: CHIRExpr,
+        expected: &Type,
+    ) -> Result<CHIRExpr, String> {
+        let expected_depth = Self::option_type_depth(expected);
+        let value_depth = Self::option_type_depth(&value.ty);
+        if value_depth >= expected_depth {
+            return Ok(value);
+        }
+        // `None` 字面量（单层盒、载荷 Nothing）按任意层 None 处理。
+        if matches!(
+            Self::option_inner_ast_type(&value.ty),
+            Some(crate::ast::Type::Nothing)
+        ) {
+            return Ok(value);
+        }
+        let Some(inner) = Self::option_inner_ast_type(expected) else {
+            return Ok(value);
+        };
+        let lifted = self.lift_value_to_option_depth(value, &inner)?;
+        // 用 lower_option_some 而非 wrap_value_in_option：`Option<函数类型>` 的
+        // Some 表示是可空闭包指针（不装箱），否则 `f?()` 会把盒指针当表槽调用
+        //（w89b 约定）。
+        self.lower_option_some(lifted, inner)
+    }
+
+    /// w128a：AST 类型的 Option 嵌套层数（`Option`/`?T` 两种拼写同义）。
+    fn option_type_depth(ty: &Type) -> usize {
+        let mut depth = 0usize;
+        let mut cur = ty.clone();
+        while let Some(inner) = Self::option_inner_ast_type(&cur) {
+            depth += 1;
+            cur = inner;
+        }
+        depth
     }
 
     /// w125c：`Option<T>` / `?T` 期望类型 → 载荷类型 `T`。
@@ -2086,17 +2465,16 @@ impl<'a> LoweringContext<'a> {
         body: &mut crate::chir::CHIRBlock,
         ret_ty: &Type,
     ) -> Result<(), String> {
-        let Some(inner) = Self::option_inner_ast_type(ret_ty) else {
+        if Self::option_inner_ast_type(ret_ty).is_none() {
             return Ok(());
-        };
+        }
         if let Some(result) = body.result.take() {
-            let already_option = matches!(result.ty, Type::Option(_))
-                || matches!(&result.ty, Type::Struct(n, _) if n == "Option");
-            let wrapped = if !already_option && !matches!(result.ty, Type::Nothing) {
-                self.lower_option_some(*result, inner)?
-            } else {
-                *result
-            };
+            if matches!(result.ty, Type::Nothing) {
+                body.result = Some(result);
+                return Ok(());
+            }
+            // w128a（S3）：返回尾表达式同样按目标深度递归提升（此前只包一层）。
+            let wrapped = self.lift_value_to_option_depth(*result, ret_ty)?;
             body.result = Some(Box::new(wrapped));
         }
         Ok(())
@@ -6651,7 +7029,7 @@ impl<'a> LoweringContext<'a> {
                 // ── 静态方法调用：ClassName.method(args) ──
                 if let Expr::Var(cls_name) = object.as_ref() {
                     // w62c：std.convert 的 `Int64.parse(s)` / `Float64.parse(s)`。
-                    if let Some(e) = self.try_lower_parse_static(cls_name, method, args)? {
+                    if let Some(e) = self.try_lower_parse_static(cls_name, method, args, &named_args)? {
                         return Ok(e);
                     }
                     let is_class = self.class_field_info.contains_key(cls_name.as_str())
@@ -11678,6 +12056,7 @@ impl<'a> LoweringContext<'a> {
         cls: &str,
         method: &str,
         args: &[Expr],
+        named_args: &[(String, Expr)],
     ) -> Result<Option<CHIRExpr>, String> {
         // w69d：`String.fromUtf8(Array<UInt8>)` —— 字节数组直接复制为新字符串。
         if cls == "String" && method == "fromUtf8" && args.len() == 1 {
@@ -11720,6 +12099,19 @@ impl<'a> LoweringContext<'a> {
         let Some(&func_idx) = self.func_indices.get(rt) else {
             return Ok(None);
         };
+        // w128c：cjc 1.0.5 的 parse/tryParse 仅接受命名实参 `radix`；浮点类型不接受。
+        // 未知/重复命名实参在 cjc 侧均为编译错误（此前被静默忽略，属过接受）。
+        if let Some((n, _)) = named_args.iter().find(|(n, _)| n != "radix") {
+            return Err(format!("{} 的 {} 不存在命名实参 '{}'", cls, method, n));
+        }
+        if named_args.len() > 1 {
+            return Err(format!("{} 的 {} 命名实参 'radix' 重复", cls, method));
+        }
+        let is_float = matches!(cls, "Float16" | "Float32" | "Float64");
+        let radix_named = named_args.first();
+        if is_float && radix_named.is_some() {
+            return Err(format!("{} 的 {} 不接受 radix 实参", cls, method));
+        }
         // w127c：原始运行时返回宽度：窄整型先取 i64，Float16/32 先取 f64。
         let (raw_ty, raw_wasm) = match conv {
             1 => (crate::ast::Type::Int64, ValType::I64),
@@ -11728,11 +12120,41 @@ impl<'a> LoweringContext<'a> {
         };
         let arg = self.lower_expr(&args[0])?;
         let arg = self.insert_cast_if_needed(arg, ValType::I32);
-        let raw_call = CHIRExpr::new(
-            CHIRExprKind::Call { func_idx, args: vec![arg] },
-            raw_ty,
-            raw_wasm,
-        );
+        // w128c：整数 parse 运行时改用 (str, radix, flags) 三实参版本：
+        // 显式 radix → flags=1（允许 '+'、不识别 0x/0o/0b 前缀）；
+        // 缺省 → radix=10、flags=2（拒绝 '+'、识别前缀）。浮点保持单实参。
+        let raw_call = if is_float {
+            CHIRExpr::new(
+                CHIRExprKind::Call { func_idx, args: vec![arg] },
+                raw_ty,
+                raw_wasm,
+            )
+        } else {
+            let (radix_expr, flags) = match radix_named {
+                Some((_, re)) => {
+                    let r = self.lower_expr(re)?;
+                    (self.insert_cast_if_needed(r, ValType::I64), 1i64)
+                }
+                None => (
+                    CHIRExpr::new(
+                        CHIRExprKind::Integer(10),
+                        crate::ast::Type::Int64,
+                        ValType::I64,
+                    ),
+                    2i64,
+                ),
+            };
+            let flags_expr = CHIRExpr::new(
+                CHIRExprKind::Integer(flags),
+                crate::ast::Type::Int32,
+                ValType::I32,
+            );
+            CHIRExpr::new(
+                CHIRExprKind::Call { func_idx, args: vec![arg, radix_expr, flags_expr] },
+                raw_ty,
+                raw_wasm,
+            )
+        };
         let (from_ty, to_ty) = match conv {
             1 => (ValType::I64, ValType::I32),
             2 => (ValType::F64, ValType::F32),
@@ -11859,14 +12281,15 @@ impl<'a> LoweringContext<'a> {
     fn numeric_parse_desc(cls: &str) -> Option<(&'static str, crate::ast::Type, ValType, u8)> {
         use crate::ast::Type;
         Some(match cls {
-            "Int8" => ("__parse_i64", Type::Int8, ValType::I32, 1),
-            "Int16" => ("__parse_i64", Type::Int16, ValType::I32, 1),
-            "Int32" => ("__parse_i64", Type::Int32, ValType::I32, 1),
-            "Int64" => ("__parse_i64", Type::Int64, ValType::I64, 0),
-            "UInt8" => ("__parse_i64", Type::UInt8, ValType::I32, 1),
-            "UInt16" => ("__parse_i64", Type::UInt16, ValType::I32, 1),
-            "UInt32" => ("__parse_i64", Type::UInt32, ValType::I32, 1),
-            "UInt64" => ("__parse_i64", Type::UInt64, ValType::I64, 0),
+            // w128c：整数改用修订版助手（支持 radix/范围校验/UInt64 全范围）。
+            "Int8" => ("__parse_int_i8", Type::Int8, ValType::I32, 1),
+            "Int16" => ("__parse_int_i16", Type::Int16, ValType::I32, 1),
+            "Int32" => ("__parse_int_i32", Type::Int32, ValType::I32, 1),
+            "Int64" => ("__parse_int_i64", Type::Int64, ValType::I64, 0),
+            "UInt8" => ("__parse_int_u8", Type::UInt8, ValType::I32, 1),
+            "UInt16" => ("__parse_int_u16", Type::UInt16, ValType::I32, 1),
+            "UInt32" => ("__parse_int_u32", Type::UInt32, ValType::I32, 1),
+            "UInt64" => ("__parse_int_u64", Type::UInt64, ValType::I64, 0),
             "Float16" => ("__parse_f64", Type::Float16, ValType::F32, 2),
             "Float32" => ("__parse_f64", Type::Float32, ValType::F32, 2),
             "Float64" => ("__parse_f64", Type::Float64, ValType::F64, 0),
@@ -31934,6 +32357,93 @@ mod tests {
         );
     }
 
+    // w128c：递归收集 CHIR 中的整数 parse 调用实参（flags 常量）。
+    fn collect_parse_call_flags(e: &crate::chir::CHIRExpr, out: &mut Vec<(i64, i64)>) {
+        use crate::chir::CHIRExprKind as K;
+        match &e.kind {
+            K::Call { args, .. } => {
+                if args.len() == 3 {
+                    if let (K::Integer(r), K::Integer(f)) = (&args[1].kind, &args[2].kind) {
+                        out.push((*r, *f));
+                    }
+                }
+                for a in args {
+                    collect_parse_call_flags(a, out);
+                }
+            }
+            K::Cast { expr, .. } | K::Unary { expr, .. } | K::Load { ptr: expr, .. } => {
+                collect_parse_call_flags(expr, out)
+            }
+            K::Binary { left, right, .. } => {
+                collect_parse_call_flags(left, out);
+                collect_parse_call_flags(right, out);
+            }
+            K::If { cond, then_block, else_block } => {
+                collect_parse_call_flags(cond, out);
+                for s in &then_block.stmts {
+                    collect_parse_call_flags_stmt(s, out);
+                }
+                if let Some(eb) = else_block {
+                    for s in &eb.stmts {
+                        collect_parse_call_flags_stmt(s, out);
+                    }
+                }
+            }
+            K::Block(b) => {
+                for s in &b.stmts {
+                    collect_parse_call_flags_stmt(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_parse_call_flags_stmt(s: &crate::chir::CHIRStmt, out: &mut Vec<(i64, i64)>) {
+        use crate::chir::CHIRStmt as S;
+        match s {
+            S::Let { value, .. } => collect_parse_call_flags(value, out),
+            S::Assign { value, .. } => collect_parse_call_flags(value, out),
+            S::Expr(e) => collect_parse_call_flags(e, out),
+            S::Return(Some(e)) => collect_parse_call_flags(e, out),
+            S::While { cond, body } => {
+                collect_parse_call_flags(cond, out);
+                for s in &body.stmts {
+                    collect_parse_call_flags_stmt(s, out);
+                }
+            }
+            S::Loop { body } => {
+                for s in &body.stmts {
+                    collect_parse_call_flags_stmt(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn test_w128c_parse_radix_passes_three_args() {
+        // w128c：显式 radix 的 parse 应降级为 (str, radix, flags) 三实参调用，
+        // flags=1（允许 '+'、不识别前缀）；缺省 radix 为 (str, 10, 2)。
+        let p = parse_and_lower(
+            "main() {\n  let a = Int64.parse(\"10\", radix: 2)\n  let b = Int64.parse(\"12\")\n}\n",
+        );
+        let f = p.functions.iter().find(|f| f.name == "main").unwrap();
+        let mut calls = Vec::new();
+        for s in &f.body.stmts {
+            collect_parse_call_flags_stmt(s, &mut calls);
+        }
+        assert!(
+            calls.iter().any(|(r, fl)| *r == 2 && *fl == 1),
+            "显式 radix 应为 (radix=2, flags=1)，实得 {:?}",
+            calls
+        );
+        assert!(
+            calls.iter().any(|(r, fl)| *r == 10 && *fl == 2),
+            "缺省 radix 应为 (radix=10, flags=2)，实得 {:?}",
+            calls
+        );
+    }
+
     // ─── w65a: 模式匹配细则 ───
 
     fn option_enum_def() -> crate::ast::EnumDef {
@@ -32767,5 +33277,40 @@ mod tests {
         let f = p.functions.iter().find(|f| f.name == "main").unwrap();
         let dbg = format!("{:?}", f.body);
         assert_eq!(dbg.matches("While").count(), 1, "HashMap<Int64,Int64>[k]=v 不应生成复制循环");
+    }
+
+    /// w128a（S3）：嵌套 Option 深度与复合写链识别（纯辅助函数）。
+    #[test]
+    fn test_w128a_option_depth_and_compound_chain() {
+        let i64t = Type::Int64;
+        let opt1 = Type::Option(Box::new(i64t.clone()));
+        let opt2 = Type::Option(Box::new(opt1.clone()));
+        let opt3 = Type::Option(Box::new(opt2.clone()));
+        assert_eq!(LoweringContext::option_type_depth(&i64t), 0);
+        assert_eq!(LoweringContext::option_type_depth(&opt1), 1);
+        assert_eq!(LoweringContext::option_type_depth(&opt2), 2);
+        assert_eq!(LoweringContext::option_type_depth(&opt3), 3);
+        // `?T` 的 Struct("Option",[T]) 拼写同义。
+        let s2 = Type::Struct("Option".to_string(), vec![opt1.clone()]);
+        assert_eq!(LoweringContext::option_type_depth(&s2), 2);
+
+        // 复合赋值 RHS 识别：left 与目标链同构 → Some；不同 → None。
+        let root = Expr::OptionalChain {
+            object: Box::new(Expr::Var("a".to_string())),
+            field: "v".to_string(),
+            type_args: None,
+        };
+        let same = Expr::Binary {
+            op: BinOp::Add,
+            left: Box::new(root.clone()),
+            right: Box::new(Expr::Integer(1)),
+        };
+        assert!(LoweringContext::chain_compound_rhs(&same, &root).is_some());
+        let diff = Expr::Binary {
+            op: BinOp::Add,
+            left: Box::new(Expr::Var("x".to_string())),
+            right: Box::new(Expr::Integer(1)),
+        };
+        assert!(LoweringContext::chain_compound_rhs(&diff, &root).is_none());
     }
 }

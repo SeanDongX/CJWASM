@@ -51,6 +51,10 @@ mod w127b_tests;
 #[cfg(test)]
 mod w127c_tests;
 #[cfg(test)]
+mod w128c_tests;
+#[cfg(test)]
+mod w128b_tests;
+#[cfg(test)]
 mod w123a_tests;
 use std::collections::HashMap;
 
@@ -568,6 +572,8 @@ pub fn validate_program_with_cross_package(
     check_top_level_const_ordering(program, &mut errors);
     // w117c：3.3.2.2(9)/(10)：跨文件顶层变量初始化不得形成文件级循环依赖。
     check_top_level_cross_file_init_cycles(program, &mut errors);
+    // w128b：class/interface 继承链不得成环（cjc: inheritance cycle detected）。
+    check_inheritance_cycles(program, &mut errors);
     // 3.2.3.2(3)/(6)：局部变量 / 局部函数先使用后声明。
     check_use_before_declaration(program, &mut errors);
     // 3.2.3.3(1)：类型的成员名仅在类型内部可见；顶层自由函数不能无资格引用
@@ -651,6 +657,9 @@ pub fn validate_program_with_cross_package(
         // w93b(NS1)：显式 super(...) 的实参个数不得超过父类构造函数的形参个数
         // （无显式父类时父类为 Object，init 无参 → super(x) 非法）。
         check_super_call_arity(cls, &index, &mut errors);
+        // w128c：显式 super(...) 的字面量实参类别须与父类构造函数形参相容
+        // （cjc 1.0.5：`class D <: B<Int64> { init() { super("x") } }` 拒收）。
+        check_super_call_arg_categories(cls, &index, &mut errors);
         check_ctor_param_order(cls, &mut errors);
         // 6.1.2.1(55)：构造函数返回前须初始化全部实例成员变量。
         check_ctor_definite_assignment(cls, &mut errors);
@@ -3570,6 +3579,113 @@ fn check_top_level_cross_file_init_cycles(program: &Program, errors: &mut Vec<Se
             ),
         });
     }
+}
+
+/// w128b：class/interface 继承链不得成环。
+///
+/// cjc 1.0.5 实测：`interface A <: B { }` 与 `interface B <: A { }`（同文件或
+/// 跨文件）报 `inheritance cycle detected: 'A->B->A'`。此处只取“继承”边——
+/// 接口的 `parents` 与类的 `extends`（`implements` 是实现而非继承，不参与；
+/// 接口只能继承接口已由 6.2.3(1) 单独判定，故 class→interface 链不会回到
+/// class）。同名声明出现多份（多文件多包合并）时该名视为歧义节点，跳过，避免
+/// 把不同包中的同名类型误连。DFS 着色找环，按字典序最小旋转规范化后去重。
+fn check_inheritance_cycles(program: &Program, errors: &mut Vec<SemanticError>) {
+    let mut graph: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ambiguous: HashSet<String> = HashSet::new();
+    let mut add = |name: &str, parents: Vec<String>| {
+        if graph.contains_key(name) {
+            ambiguous.insert(name.to_string());
+        } else {
+            graph.insert(name.to_string(), parents);
+        }
+    };
+    for i in &program.interfaces {
+        add(&i.name, i.parents.clone());
+    }
+    for c in &program.classes {
+        if let Some(p) = &c.extends {
+            add(&c.name, vec![p.clone()]);
+        }
+    }
+    let mut nodes: Vec<String> = graph.keys().cloned().collect();
+    nodes.sort();
+    let mut color: HashMap<String, u8> = HashMap::new(); // 0/缺省=白 1=灰 2=黑
+    let mut stack: Vec<String> = Vec::new();
+    let mut reported: HashSet<String> = HashSet::new();
+    for n in nodes {
+        if color.get(&n).copied().unwrap_or(0) == 0 {
+            inheritance_cycle_dfs(
+                &n,
+                &graph,
+                &ambiguous,
+                &mut color,
+                &mut stack,
+                &mut reported,
+                errors,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inheritance_cycle_dfs(
+    node: &str,
+    graph: &HashMap<String, Vec<String>>,
+    ambiguous: &HashSet<String>,
+    color: &mut HashMap<String, u8>,
+    stack: &mut Vec<String>,
+    reported: &mut HashSet<String>,
+    errors: &mut Vec<SemanticError>,
+) {
+    color.insert(node.to_string(), 1);
+    stack.push(node.to_string());
+    if let Some(parents) = graph.get(node) {
+        let mut ps: Vec<&String> = parents.iter().collect();
+        ps.sort();
+        ps.dedup();
+        for p in ps {
+            if ambiguous.contains(p.as_str()) || !graph.contains_key(p.as_str()) {
+                continue;
+            }
+            match color.get(p.as_str()).copied().unwrap_or(0) {
+                0 => inheritance_cycle_dfs(
+                    p, graph, ambiguous, color, stack, reported, errors,
+                ),
+                1 => {
+                    if let Some(pos) = stack.iter().position(|x| x == p) {
+                        let chain: Vec<String> = stack[pos..].to_vec();
+                        let key = canonical_inheritance_cycle(&chain);
+                        if reported.insert(key.clone()) {
+                            errors.push(SemanticError {
+                                message: format!(
+                                    "检测到继承循环（inheritance cycle detected）：'{}'（3.2.3.1(2)）",
+                                    key
+                                ),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    stack.pop();
+    color.insert(node.to_string(), 2);
+}
+
+/// 把环路径（栈上自环起点到当前结点）规范化为 `A->B->...->A`，并旋转到
+/// 字典序最小结点开头，保证同一环不同起点只报告一次。
+fn canonical_inheritance_cycle(cycle: &[String]) -> String {
+    let mut nodes: Vec<&str> = cycle.iter().map(|s| s.as_str()).collect();
+    if let Some(min_pos) = (0..nodes.len()).min_by_key(|&i| nodes[i]) {
+        nodes.rotate_left(min_pos);
+    }
+    let mut key = nodes.join("->");
+    if let Some(first) = nodes.first() {
+        key.push_str("->");
+        key.push_str(first);
+    }
+    key
 }
 
 /// 3.1(3)：变量、函数、类型别名与类型声明在顶层共享同一命名空间，跨类别同名即冲突。
@@ -6677,23 +6793,36 @@ fn check_class(cls: &ClassDef, index: &ProgramIndex<'_>, errors: &mut Vec<Semant
         for i in &cls.implements {
             direct.push((i.clone(), args_of(i)));
         }
-        let mut has = cls
+        // w128b：`compare` 的存在性 + 声明返回类型（缺省 None 视为未标注）。
+        let mut compare_ret: Option<Option<Type>> = None;
+        if let Some(m) = cls
             .methods
             .iter()
-            .any(|m| qualified_base_name(&m.func.name) == "compare");
-        if !has {
+            .find(|m| qualified_base_name(&m.func.name) == "compare")
+        {
+            compare_ret = Some(m.func.return_type.clone());
+        }
+        if compare_ret.is_none() {
             if let Some(exts) = index.extends.get(cls.name.as_str()) {
-                has = exts.iter().any(|f| qualified_base_name(&f.name) == "compare");
-            }
-        }
-        if !has {
-            if let Some(ps) = collect_parent_methods(cls, index) {
-                has = ps
+                if let Some(f) = exts
                     .iter()
-                    .any(|p| qualified_base_name(&p.sig.name) == "compare");
+                    .find(|f| qualified_base_name(&f.name) == "compare")
+                {
+                    compare_ret = Some(f.return_type.clone());
+                }
             }
         }
-        check_comparable_implementation(&cls.name, &direct, has, index, errors);
+        if compare_ret.is_none() {
+            if let Some(ps) = collect_parent_methods(cls, index) {
+                if let Some(p) = ps
+                    .iter()
+                    .find(|p| qualified_base_name(&p.sig.name) == "compare")
+                {
+                    compare_ret = Some(p.sig.ret.clone());
+                }
+            }
+        }
+        check_comparable_implementation(&cls.name, &direct, compare_ret, index, errors);
     }
 
     // 6.2.4.1(9)：抽象类也不能依赖多个父接口的默认实现（无体声明不算实现）。
@@ -9674,6 +9803,87 @@ fn check_super_call_arity(
             }
         });
     }
+}
+
+/// w128c：显式 `super(...)` 的位置实参类别须与父类构造函数形参相容。
+///
+/// cjc 1.0.5 实测：`class D <: B<Int64> { init() { super("x") } }` 编译拒收
+/// （此前 cjwasm 过接受）。本检查只对字面量实参与可直接分类的形参类型做保守
+/// 比较：泛型形参经子类 `supertype_args` 替换后参与比较；无法分类的表达式或
+/// 类型一律跳过（不引入误报）。同名多构造函数时任一候选相容即通过。
+fn check_super_call_arg_categories(
+    cls: &ClassDef,
+    index: &ProgramIndex<'_>,
+    errors: &mut Vec<SemanticError>,
+) {
+    let Some(parent_name) = cls.extends.as_deref() else {
+        return;
+    };
+    let Some(parent) = index.classes.get(parent_name).copied() else {
+        return;
+    };
+    // 子类 `<: 父类<...>>` 的类型实参替换表：父类类型形参 → 实参。
+    let mut subst: HashMap<String, Type> = HashMap::new();
+    if let Some((_, sargs)) = cls.supertype_args.iter().find(|(n, _)| n == parent_name) {
+        for (p, a) in parent.type_params.iter().zip(sargs.iter()) {
+            subst.insert(p.clone(), a.clone());
+        }
+    }
+    let candidates: Vec<Vec<Param>> = if parent.inits.is_empty() {
+        vec![parent.primary_ctor_params.clone()]
+    } else {
+        parent.inits.iter().map(|i| i.params.clone()).collect()
+    };
+    for init in &cls.inits {
+        walk_stmts(&init.body, &mut |e| {
+            let Expr::SuperCall { method, args, named_args } = e else {
+                return;
+            };
+            if method != "init" || !named_args.is_empty() || args.is_empty() {
+                return;
+            }
+            let compatible = candidates.iter().any(|params| {
+                let positional: Vec<&Param> = params.iter().filter(|p| !p.is_named).collect();
+                if positional.len() < args.len() {
+                    return false;
+                }
+                args.iter().enumerate().all(|(i, a)| {
+                    let expected = subst_type(&positional[i].ty, &subst);
+                    super_arg_category_compatible(a, &expected)
+                })
+            });
+            if !compatible {
+                errors.push(SemanticError {
+                    message: format!(
+                        "super(...) 的实参类型与父类 '{}' 构造函数形参不兼容（6.1.2.1）",
+                        parent_name
+                    ),
+                });
+            }
+        });
+    }
+}
+
+/// w128c：字面量实参类别与期望类型类别是否相容（无法分类时保守视为相容）。
+fn super_arg_category_compatible(arg: &Expr, expected: &Type) -> bool {
+    let arg_cat = match arg {
+        Expr::Integer(_) | Expr::IntegerSuffixed(_, _) | Expr::IntegerOverflow(_, _) => 0u8,
+        Expr::Float(_) | Expr::Float32(_) | Expr::FloatSuffixed(_, _) => 1,
+        Expr::String(_) => 2,
+        Expr::Bool(_) => 3,
+        Expr::Rune(_) => 4,
+        _ => return true,
+    };
+    let ty_cat = match expected {
+        Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntNative
+        | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::UIntNative => 0,
+        Type::Float16 | Type::Float32 | Type::Float64 => 1,
+        Type::String => 2,
+        Type::Bool => 3,
+        Type::Rune => 4,
+        _ => return true,
+    };
+    arg_cat == ty_cat
 }
 
 /// 6.1.2.1(48)：没有显式构造函数的非抽象类，若存在没有初始值的实例成员变量，
@@ -13441,20 +13651,37 @@ fn check_abstract_class_default_conflicts(
 /// `ProgramIndex.interfaces`，既有 `check_abstract_methods_implemented` 覆盖不到；
 /// 此处仅对 `Comparable` 做最小完备性判定——自身方法 / 扩展方法 / 父类型继承
 /// 方法 / 其它父接口默认实现中任一名为 `compare` 即视为满足，避免误伤。
+///
+/// w128b：在此基础上核验 `compare` 的**声明返回类型**。cjc 1.0.5 实测
+/// `public func compare(o: Foo): Int64` 报 `return type of 'compare' is not
+/// identical or not a subtype of the overridden/redefined/implement function`；
+/// 标准库 `Comparable<T>.compare` 返回 `Ordering`，故声明返回类型须为
+/// `Ordering`（接受类型别名指向 Ordering）。未标注返回类型（None）、泛型参数
+/// （TypeParam/This）等无法静态判定的形态保守放行。
 fn check_comparable_implementation(
     owner: &str,
     direct_supers: &[(String, Vec<Type>)],
-    has_compare: bool,
+    compare: Option<Option<Type>>,
     index: &ProgramIndex<'_>,
     errors: &mut Vec<SemanticError>,
 ) {
-    if has_compare {
+    let is_comparable = direct_supers
+        .iter()
+        .any(|(n, args)| n == "Comparable" && args.len() == 1);
+    if !is_comparable {
         return;
     }
-    if !direct_supers
-        .iter()
-        .any(|(n, args)| n == "Comparable" && args.len() == 1)
-    {
+    if let Some(ret) = compare {
+        if let Some(ty) = ret {
+            if !resolves_to_ordering(&ty, index) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "类型 '{}' 的 'compare' 返回类型必须是 Ordering（cjc: return type of 'compare' is not identical or not a subtype of the overridden/redefined/implement function）",
+                        owner
+                    ),
+                });
+            }
+        }
         return;
     }
     // 其它父接口若为 `compare` 提供默认实现，也可满足 Comparable 的实现要求。
@@ -13474,6 +13701,48 @@ fn check_comparable_implementation(
             owner
         ),
     });
+}
+
+/// w128b：声明返回类型是否为（可解析到）内建 `Ordering`。
+///
+/// - `Ordering` 直接匹配；`Type::Qualified` 取末段；
+/// - 类型别名（`type MyOrd = Ordering`）按 `ProgramIndex.aliases` 解析一层；
+/// - 无法静态判定的形态（类型参数 / This / 函数 / 元组等）保守返回 true，
+///   只对**确定为非 Ordering** 的具名/内建类型返回 false。
+fn resolves_to_ordering(ty: &Type, index: &ProgramIndex<'_>) -> bool {
+    match ty {
+        Type::Struct(name, _) => {
+            if name == "Ordering" {
+                return true;
+            }
+            match index.aliases.get(name.as_str()) {
+                Some(target) => resolves_to_ordering(target, index),
+                None => false,
+            }
+        }
+        Type::Qualified(segs) => segs.last().map_or(true, |s| s == "Ordering"),
+        Type::TypeParam(_) | Type::This => true,
+        // 内建值类型 / 容器 / 函数 / 元组等：确定不是 Ordering。
+        Type::Int8
+        | Type::Int16
+        | Type::Int32
+        | Type::Int64
+        | Type::IntNative
+        | Type::UInt8
+        | Type::UInt16
+        | Type::UInt32
+        | Type::UInt64
+        | Type::UIntNative
+        | Type::Float16
+        | Type::Float32
+        | Type::Float64
+        | Type::Rune
+        | Type::Bool
+        | Type::Nothing
+        | Type::Unit
+        | Type::String => false,
+        _ => true,
+    }
 }
 
 /// 非抽象类必须实现其（本地）接口的抽象方法。
@@ -13681,16 +13950,25 @@ fn check_struct_interfaces<'a>(
     {
         let direct: Vec<(String, Vec<Type>)> =
             supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
-        let has_compare = program.functions.iter().any(|f| {
-            owner_name(&f.name) == Some(st.name.as_str())
-                && qualified_base_name(&f.name) == "compare"
-        }) || index
-            .extends
-            .get(st.name.as_str())
-            .map_or(false, |exts| {
-                exts.iter().any(|f| qualified_base_name(&f.name) == "compare")
-            });
-        check_comparable_implementation(&st.name, &direct, has_compare, index, errors);
+        let mut compare_ret: Option<Option<Type>> = program
+            .functions
+            .iter()
+            .find(|f| {
+                owner_name(&f.name) == Some(st.name.as_str())
+                    && qualified_base_name(&f.name) == "compare"
+            })
+            .map(|f| f.return_type.clone());
+        if compare_ret.is_none() {
+            if let Some(exts) = index.extends.get(st.name.as_str()) {
+                if let Some(f) = exts
+                    .iter()
+                    .find(|f| qualified_base_name(&f.name) == "compare")
+                {
+                    compare_ret = Some(f.return_type.clone());
+                }
+            }
+        }
+        check_comparable_implementation(&st.name, &direct, compare_ret, index, errors);
     }
     let Some(parents) = collect_interface_methods_with_args(&supers, &st.type_params, index) else {
         return;
@@ -13902,16 +14180,25 @@ fn check_enum_interfaces<'a>(
     {
         let direct: Vec<(String, Vec<Type>)> =
             supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
-        let has_compare = program.functions.iter().any(|f| {
-            owner_name(&f.name) == Some(en.name.as_str())
-                && qualified_base_name(&f.name) == "compare"
-        }) || index
-            .extends
-            .get(en.name.as_str())
-            .map_or(false, |exts| {
-                exts.iter().any(|f| qualified_base_name(&f.name) == "compare")
-            });
-        check_comparable_implementation(&en.name, &direct, has_compare, index, errors);
+        let mut compare_ret: Option<Option<Type>> = program
+            .functions
+            .iter()
+            .find(|f| {
+                owner_name(&f.name) == Some(en.name.as_str())
+                    && qualified_base_name(&f.name) == "compare"
+            })
+            .map(|f| f.return_type.clone());
+        if compare_ret.is_none() {
+            if let Some(exts) = index.extends.get(en.name.as_str()) {
+                if let Some(f) = exts
+                    .iter()
+                    .find(|f| qualified_base_name(&f.name) == "compare")
+                {
+                    compare_ret = Some(f.return_type.clone());
+                }
+            }
+        }
+        check_comparable_implementation(&en.name, &direct, compare_ret, index, errors);
     }
     let Some(parents) = collect_interface_methods_with_args(&supers, &en.type_params, index) else {
         return;
