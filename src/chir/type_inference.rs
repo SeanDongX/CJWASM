@@ -650,12 +650,18 @@ impl TypeInferenceContext {
         match expr {
             // 字面量
             Expr::Integer(_) => Ok(Type::Int64),
+            // w126b：无符号 64 位后缀按 UInt64 定型（词法对 `18446744073709551615u64`
+            // 保留 i64 回绕位模式，此前一律推断 Int64 使插值/toString 打成负数）。
+            // 其余后缀保持 Int64（值域内符号性不影响 wasm 表示，历史口径不变）。
+            Expr::IntegerSuffixed(_, crate::ast::IntSuffix::U64) => Ok(Type::UInt64),
             Expr::IntegerSuffixed(_, _) => Ok(Type::Int64),
             // w81a(D9)：超 i64 范围、以回绕位模式存放的十进制字面量
             //（如 `9223372036854775808` / `-9223372036854775808` 的量值）。
             // 此前未处理落到 `_` 兜底推断为 Int32，导致 lowering 时按 i32 常量
             // 截断（i64::MIN as i32 == 0），使 `-9223372036854775808` 得 0。
-            Expr::IntegerOverflow(_, _) => Ok(Type::Int64),
+            // w126b：带显式后缀时按后缀定型（`9223372036854775808u64` 是 UInt64，
+            // 插值/toString 应走无符号十进制；此前恒按 Int64 打成负数）。
+            Expr::IntegerOverflow(_, s) => Ok(s.map(|s| s.ty()).unwrap_or(Type::Int64)),
             Expr::Float(_) => Ok(Type::Float64),
             Expr::Float32(_) => Ok(Type::Float32),
             // w65c：带 `f32`/`f64`/`f16` 后缀的浮点字面量此前未处理，落到
@@ -998,7 +1004,7 @@ impl TypeInferenceContext {
             }
 
             // 元组索引 pair[0]
-            Expr::TupleIndex { object, index } => {
+            Expr::TupleIndex { object, index, .. } => {
                 let obj_ty = self.infer_expr(object)?;
                 match obj_ty {
                     Type::Tuple(types) => {
@@ -1626,8 +1632,17 @@ impl TypeInferenceContext {
             }
         }
         // w54b: Rune.toString() → String（按字符）
-        if matches!(obj_ty, Type::Rune) && method == "toString" {
-            return Ok(Type::String);
+        // w126a：std.unicode 的 Rune 扩展方法静态返回类型（ASCII 子集内建，
+        // 与 lower_expr 的 try_lower_rune_unicode_method 对应）。
+        if matches!(obj_ty, Type::Rune) {
+            match method {
+                "toString" => return Ok(Type::String),
+                "isAscii" | "isAsciiLetter" | "isAsciiLowerCase" | "isAsciiUpperCase"
+                | "isAsciiNumber" | "isAsciiWhiteSpace" | "isLetter" | "isLowerCase"
+                | "isUpperCase" | "isNumber" | "isWhiteSpace" => return Ok(Type::Bool),
+                "toUpperCase" | "toLowerCase" => return Ok(Type::Rune),
+                _ => {}
+            }
         }
 
         // w54b: Ordering 枚举的 toString → "Ordering.LT"/"Ordering.EQ"/"Ordering.GT"

@@ -2028,6 +2028,7 @@ impl Parser {
                     init: Expr::TupleIndex {
                         object: Box::new(init.clone()),
                         index: i as u32,
+                        from_source: false,
                     },
                     visibility: visibility.clone(),
                     is_mut,

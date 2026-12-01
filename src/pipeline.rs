@@ -2787,33 +2787,37 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
         if out_of_scope(path) || vendor(&pk) {
             continue;
         }
-        let mut unit_supers: HashSet<String> = HashSet::new();
-        for c in &prog.classes {
-            if let Some(e) = &c.extends {
-                unit_supers.insert(e.clone());
-            }
-            unit_supers.extend(c.implements.iter().cloned());
-        }
-        for it in &prog.interfaces {
-            unit_supers.extend(it.parents.iter().cloned());
-        }
         let (imported, wild) = import_sets(prog, &known_pkgs);
-        for (ty, mem) in crate::sema::collect_member_accesses(prog, &known_type_names) {
+        for (ty, mem, ctx) in crate::sema::collect_member_accesses(prog, &known_type_names) {
             if is_builtin(&ty) {
                 continue;
             }
-            let has_subtype = unit_supers.contains(&ty);
-            let normal_ok = member_map
-                .get(&(ty.clone(), mem.clone()))
-                .map(|es| {
-                    es.iter()
-                        .any(|(p, v)| accessible_member(v, &pk, p, has_subtype))
-                })
-                .unwrap_or(false);
-            if normal_ok {
-                continue;
-            }
-            // 扩展可附着在接收者类型的父类型上（子类接收者访问父类型扩展成员）。
+            // w126b：protected 成员跨包仅在声明类型的子类体内可见（cjc 1.0.5 实测：
+            // 另一包子类方法体内 `this.x` / 子类对象 / 父类形参访问均合法，而
+            // `main` 中通过子类对象访问被拒）。ctx 为访问点所在类名（顶层函数/
+            // 扩展体为 None），沿 class_super 判定访问点是否为 target 的子类体。
+            let ctx_subclass_of = |target: &str| -> bool {
+                let Some(c) = ctx.as_deref() else {
+                    return false;
+                };
+                if c == target {
+                    return true;
+                }
+                let mut cur = class_super.get(c).cloned().flatten();
+                let mut guard = 0;
+                while let Some(s) = cur {
+                    if guard >= 8 {
+                        break;
+                    }
+                    if s == target {
+                        return true;
+                    }
+                    cur = class_super.get(&s).cloned().flatten();
+                    guard += 1;
+                }
+                false
+            };
+            // 接收者类型及继承链（ty 在前，父类依次在后）。
             let mut chain: Vec<String> = vec![ty.clone()];
             let mut cur = class_super.get(&ty).cloned().flatten();
             let mut guard = 0;
@@ -2824,6 +2828,20 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 chain.push(s.clone());
                 cur = class_super.get(&s).cloned().flatten();
                 guard += 1;
+            }
+            // w126b：普通成员沿继承链查找（子类接收者访问父类成员）。
+            let normal_ok = chain.iter().any(|t| {
+                member_map
+                    .get(&(t.clone(), mem.clone()))
+                    .map(|es| {
+                        es.iter().any(|(p, v)| {
+                            accessible_member(v, &pk, p, ctx_subclass_of(t))
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+            if normal_ok {
+                continue;
             }
             let ext_ok = chain.iter().any(|t| {
                 ext_members
@@ -2847,20 +2865,23 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
             if ext_ok {
                 continue;
             }
-            let normal_entries = member_map.get(&(ty.clone(), mem.clone()));
+            let mut normal_entries: Vec<&(Option<String>, Visibility)> = Vec::new();
+            for t in &chain {
+                if let Some(es) = member_map.get(&(t.clone(), mem.clone())) {
+                    normal_entries.extend(es.iter());
+                }
+            }
             let mut ext_entries: Vec<&ExtMember> = Vec::new();
             for t in &chain {
                 if let Some(es) = ext_members.get(&(t.clone(), mem.clone())) {
                     ext_entries.extend(es.iter());
                 }
             }
-            if normal_entries.is_none() && ext_entries.is_empty() {
+            if normal_entries.is_empty() && ext_entries.is_empty() {
                 continue;
             }
             let mut cand: Vec<String> = Vec::new();
-            if let Some(es) = normal_entries {
-                cand.extend(es.iter().map(|(p, _)| pkg_disp(p)));
-            }
+            cand.extend(normal_entries.iter().map(|(p, _)| pkg_disp(p)));
             cand.extend(ext_entries.iter().map(|e| pkg_disp(&e.ext_pkg)));
             cand.sort();
             cand.dedup();
@@ -2903,6 +2924,18 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
             for m in &c.methods {
                 for n in crate::sema::order_call_names_in_body(&m.func.body) {
                     if !n.contains('.') {
+                        names.push(n);
+                    }
+                }
+            }
+            // w126b：裸名访问父类型扩展属性（`v1` / `v4`）没有调用形态，需收集
+            // `Expr::Var` 引用；排除方法体内同名的局部绑定，避免把局部变量误判
+            // 为父类型扩展属性（08_extension a05_04/a05_05 负例）。
+            for m in &c.methods {
+                let (refs, locals) =
+                    crate::sema::bare_refs_and_locals_in_body(&m.func.body, &m.func.params);
+                for n in refs {
+                    if !locals.contains(&n) {
                         names.push(n);
                     }
                 }
@@ -4171,11 +4204,12 @@ extend<T> Array<T> <: SortByExtension<T> {
 
     #[test]
     fn test_compile_tuple_and_array() {
+        // w126a：元组下标语法对齐 cjc（`t[0]`；`t.0` 被解析器/sema 拒收）。
         let source = r#"
             func main(): Int64 {
                 let t = (1, 2)
                 let arr = [10, 20, 30]
-                return t.0 + arr[0]
+                return t[0] + arr[0]
             }
         "#;
         let result = compile_source_to_wasm(source);
@@ -4777,6 +4811,92 @@ mod w86b_visibility_tests {
         assert!(
             e.iter().any(|m| m.contains("AuxTestA0402.v") && m.contains("不可见成员")),
             "主构造成员变量跨包访问应被拒: {:?}",
+            e
+        );
+    }
+
+    // ── w126b：跨包漏检链（继承 protected / 运算符重载 / 扩展属性裸名）──
+
+    #[test]
+    fn w126b_reject_protected_field_via_subclass_object_outside_body() {
+        // 03_04_02 a02_10：另一包子类对象在 main 中访问父类 protected 字段。
+        let units = vec![
+            unit(
+                "aux.cj",
+                "package aux\npublic open class B {\n    protected var currentYear = 2023\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "package test10\nimport aux.*\nclass C2 <: B {}\nmain() { var obj = C2(); print(obj.currentYear) }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("C2.currentYear") && m.contains("不可见成员")),
+            "main 中经子类对象访问父类 protected 字段应被拒: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w126b_accept_protected_field_in_subclass_body() {
+        // cjc 1.0.5 实测：子类方法体内 `this.x` 访问父类 protected 合法。
+        let units = vec![
+            unit(
+                "aux.cj",
+                "package aux\npublic open class B {\n    protected var currentYear = 2023\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "package test10\nimport aux.*\nclass C2 <: B {\n    func g() { print(this.currentYear) }\n}\nmain() { C2().g() }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            !e.iter().any(|m| m.contains("currentYear")),
+            "子类方法体内访问 protected 字段不应报错: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w126b_reject_nonpublic_operator_cross_package() {
+        // 02_01_10_04 a08_07：跨包使用无修饰符（internal）的结构体运算符。
+        let units = vec![
+            unit(
+                "p7.cj",
+                "package p7\npublic struct S {\n    operator func +(_: S) {}\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "import p7.*\nmain() { S() + S() }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("S.op_add") && m.contains("不可见成员")),
+            "跨包非 public 运算符应被拒: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w126b_reject_ext_prop_bare_name_in_subclass_body() {
+        // 08_02_02_01 a05_05：子类方法体内裸名访问父类型 internal 扩展属性。
+        let units = vec![
+            unit(
+                "p1.cj",
+                "package p1\npublic open class B {}\nextend B {\n    prop v4: Int64 {\n        get() { 0 }\n    }\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "package p2\nimport p1.*\nclass D <: B {\n    func g() { v4 }\n}\nmain() { D().g() }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("B.v4") && m.contains("扩展成员")),
+            "子类体内裸名访问跨包非 public 扩展属性应被拒: {:?}",
             e
         );
     }

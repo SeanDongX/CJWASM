@@ -1051,9 +1051,12 @@ impl Parser {
                     if let Some(Token::Integer(n)) = self.peek() {
                         let idx = *n as u32;
                         self.advance();
+                        // w126a：源码写法 `tuple.N` 由 sema 拒收（cjc 解析期报错）；
+                        // from_source 仅标记显式写法，解构展开的下标为 false。
                         expr = Expr::TupleIndex {
                             object: Box::new(expr),
                             index: idx,
+                            from_source: true,
                         };
                         continue;
                     }

@@ -39,9 +39,13 @@ mod w122a_tests;
 #[cfg(test)]
 mod w123b_tests;
 #[cfg(test)]
+mod w126a_tests;
+#[cfg(test)]
 mod w124c_tests;
 #[cfg(test)]
 mod w125b_tests;
+#[cfg(test)]
+mod w126b_tests;
 #[cfg(test)]
 mod w123a_tests;
 use std::collections::HashMap;
@@ -309,8 +313,9 @@ pub fn infer_expr(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
         Expr::Integer(_) => Some(Type::Int64),
         // 带后缀整数字面量的类型由后缀决定（如 `1u8` → UInt8）。
         Expr::IntegerSuffixed(_, s) => Some(s.ty()),
-        // 超 i64::MAX 的十进制字面量默认按 Int64 处理（上下文由声明/实参推断）。
-        Expr::IntegerOverflow(_, _) => Some(Type::Int64),
+        // 超 i64::MAX 的十进制字面量默认按 Int64 处理（上下文由声明/实参推断）；
+        // w126b：带显式后缀时按后缀定型（`9223372036854775808u64` → UInt64）。
+        Expr::IntegerOverflow(_, s) => Some(s.map(|s| s.ty()).unwrap_or(Type::Int64)),
         Expr::Float(_) => Some(Type::Float64),
         Expr::Float32(_) => Some(Type::Float32),
         Expr::FloatSuffixed(_, s) => Some(s.ty()),
@@ -844,6 +849,8 @@ pub fn validate_program_with_cross_package(
     check_ctor_cycles(program, &index, &mut errors);
     // 6.1.2(1)：本地类实例/类型上访问不存在的成员。
     check_local_class_member_existence(program, &index, &mut errors);
+    // w126a：源码级拒收（显式 tuple.N / 泛型形参构造 T()）。
+    check_source_syntax_rejections(program, &mut errors);
     // 2.1.10.4/6.1.2(1)：封闭程序内结构体实例访问不存在的成员。
     check_struct_member_existence(program, &index, &mut errors);
     // 2.1.10.4/6.1.2(1)：以值类型字段名做函数调用。
@@ -14619,16 +14626,23 @@ pub(crate) fn collect_visibility_refs(program: &Program) -> (HashSet<String>, Ha
     (used, bound)
 }
 
-/// w86b：收集“可推断接收者类型”的成员访问 `(类型名, 成员名)`。
+/// w86b：收集“可推断接收者类型”的成员访问 `(类型名, 成员名, 访问点所在类)`。
 ///
 /// 仅处理能由局部构造推断出接收者类型的形态，避免误报：
 ///   - `let v = Type(...)` / `var v = Type(...)` / `v = Type{...}` 绑定后 `v.member`；
 ///   - `Type(...).member` / `Type{...}.member` 直接链式访问。
 /// 供 pipeline 跨包成员可见性校验使用（成员默认 internal，跨包不可见）。
+///
+/// w126b：第三项为访问点所在的类名（类方法/构造器体内为 `Some(类名)`，顶层函数、
+/// 扩展体为 `None`）。protected 成员跨包仅在**子类体内**可见（cjc 1.0.5 实测：
+/// 另一包子类方法体内 `this.x` / 子类对象 `x` / 父类形参 `x` 均合法，而 `main`
+/// 中通过子类对象访问被拒），故需把上下文类传出去由 pipeline 沿 `class_super`
+/// 判“访问点是否位于声明类型的子类体”。另收集运算符重载调用（`a + b` →
+/// `(T, op_add)`），修复 `02_types a08_07` 类跨包非 public 运算符漏检。
 pub(crate) fn collect_member_accesses(
     program: &Program,
     known_types: &std::collections::HashSet<String>,
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, Option<String>)> {
     use crate::ast::{AssignTarget, Expr, Pattern, Stmt, Type};
     use std::collections::HashMap;
 
@@ -14722,28 +14736,85 @@ pub(crate) fn collect_member_accesses(
             }
         }
     }
+    // w126b：二元/一元运算符 → 成员名（与 parser parse_operator_name 的映射一致）。
+    fn binop_member_name(op: &crate::ast::BinOp) -> Option<&'static str> {
+        use crate::ast::BinOp;
+        Some(match op {
+            BinOp::Add => "op_add",
+            BinOp::Sub => "op_sub",
+            BinOp::Mul => "op_mul",
+            BinOp::Pow => "op_pow",
+            BinOp::Div => "op_div",
+            BinOp::Mod => "op_mod",
+            BinOp::Eq => "op_eq",
+            BinOp::NotEq => "op_ne",
+            BinOp::Lt => "op_lt",
+            BinOp::Gt => "op_gt",
+            BinOp::LtEq => "op_le",
+            BinOp::GtEq => "op_ge",
+            BinOp::Shl => "op_shl",
+            BinOp::Shr => "op_shr",
+            BinOp::BitAnd => "op_bitand",
+            BinOp::BitOr => "op_bitor",
+            BinOp::BitXor => "op_bitxor",
+            BinOp::LogicalAnd => "op_and",
+            BinOp::LogicalOr => "op_or",
+            _ => return None,
+        })
+    }
+    fn unop_member_name(op: &crate::ast::UnaryOp) -> Option<&'static str> {
+        use crate::ast::UnaryOp;
+        Some(match op {
+            UnaryOp::Not => "op_not",
+            UnaryOp::Neg => "op_sub",
+            UnaryOp::BitNot => "op_bitnot",
+        })
+    }
     fn push_access(
         e: &Expr,
         map: &HashMap<String, String>,
         known_types: &std::collections::HashSet<String>,
-        out: &mut Vec<(String, String)>,
+        ctx: Option<&str>,
+        out: &mut Vec<(String, String, Option<String>)>,
     ) {
+        let ctx = ctx.map(|c| c.to_string());
         match e {
             Expr::MethodCall { object, method, .. } => {
                 if let Some(t) = receiver_type(object, map, known_types) {
-                    out.push((t, method.clone()));
+                    out.push((t, method.clone(), ctx));
                 }
             }
             Expr::Field { object, field } => {
                 if let Some(t) = receiver_type(object, map, known_types) {
-                    out.push((t, field.clone()));
+                    out.push((t, field.clone(), ctx));
                 }
             }
             // w98b：`Type.member(...)` 在本编译器中常脱糖为带点全名的普通 Call。
             Expr::Call { name, .. } => {
                 if let Some((t, m)) = name.split_once('.') {
                     if known_types.contains(t) {
-                        out.push((t.to_string(), m.to_string()));
+                        out.push((t.to_string(), m.to_string(), ctx));
+                    }
+                }
+            }
+            // w126b：运算符重载。接收者取左操作数（一元取唯一操作数）。
+            Expr::Binary { op, left, .. } => {
+                if let (Some(name), Some(t)) = (
+                    binop_member_name(op),
+                    receiver_type(left, map, known_types),
+                ) {
+                    if known_types.contains(&t) {
+                        out.push((t, name.to_string(), ctx));
+                    }
+                }
+            }
+            Expr::Unary { op, expr } => {
+                if let (Some(name), Some(t)) = (
+                    unop_member_name(op),
+                    receiver_type(expr, map, known_types),
+                ) {
+                    if known_types.contains(&t) {
+                        out.push((t, name.to_string(), ctx));
                     }
                 }
             }
@@ -14755,8 +14826,10 @@ pub(crate) fn collect_member_accesses(
         target: &AssignTarget,
         map: &HashMap<String, String>,
         known_types: &std::collections::HashSet<String>,
-        out: &mut Vec<(String, String)>,
+        ctx: Option<&str>,
+        out: &mut Vec<(String, String, Option<String>)>,
     ) {
+        let ctx = ctx.map(|c| c.to_string());
         match target {
             AssignTarget::Field { object, field } => {
                 if let Some(t) = map
@@ -14764,18 +14837,18 @@ pub(crate) fn collect_member_accesses(
                     .cloned()
                     .filter(|t| known_types.contains(t))
                 {
-                    out.push((t, field.clone()));
+                    out.push((t, field.clone(), ctx));
                 }
             }
             AssignTarget::ExprField { object, field }
             | AssignTarget::OptionalField { object, field } => {
                 if let Some(t) = receiver_type(object, map, known_types) {
-                    out.push((t, field.clone()));
+                    out.push((t, field.clone(), ctx));
                 }
             }
             AssignTarget::Tuple(items) => {
                 for t in items {
-                    push_assign_target(t, map, known_types, out);
+                    push_assign_target(t, map, known_types, ctx.as_deref(), out);
                 }
             }
             _ => {}
@@ -14785,7 +14858,8 @@ pub(crate) fn collect_member_accesses(
         body: &[Stmt],
         params: &[crate::ast::Param],
         known_types: &std::collections::HashSet<String>,
-        out: &mut Vec<(String, String)>,
+        ctx: Option<&str>,
+        out: &mut Vec<(String, String, Option<String>)>,
     ) {
         let mut map: HashMap<String, String> = HashMap::new();
         for p in params {
@@ -14796,55 +14870,76 @@ pub(crate) fn collect_member_accesses(
             }
         }
         collect_bindings(body, &mut map, known_types);
-        walk_stmts(body, &mut |e| push_access(e, &map, known_types, out));
+        walk_stmts(body, &mut |e| push_access(e, &map, known_types, ctx, out));
         // 赋值语句的字段目标（walk_stmts 只走 target 中的表达式部分）。
         fn walk_assigns(
             stmts: &[Stmt],
             map: &HashMap<String, String>,
             known_types: &std::collections::HashSet<String>,
-            out: &mut Vec<(String, String)>,
+            ctx: Option<&str>,
+            out: &mut Vec<(String, String, Option<String>)>,
         ) {
             for s in stmts {
                 match s {
                     Stmt::Assign { target, .. } => {
-                        push_assign_target(target, map, known_types, out)
+                        push_assign_target(target, map, known_types, ctx, out)
                     }
                     Stmt::While { body, .. }
                     | Stmt::WhileLet { body, .. }
                     | Stmt::DoWhile { body, .. }
                     | Stmt::For { body, .. }
                     | Stmt::Loop { body }
-                    | Stmt::UnsafeBlock { body } => walk_assigns(body, map, known_types, out),
+                    | Stmt::UnsafeBlock { body } => {
+                        walk_assigns(body, map, known_types, ctx, out)
+                    }
                     _ => {}
                 }
             }
         }
-        walk_assigns(body, &map, known_types, out);
+        walk_assigns(body, &map, known_types, ctx, out);
     }
 
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<(String, String, Option<String>)> = Vec::new();
     for f in &program.functions {
-        scan_body(&f.body, &f.params, known_types, &mut out);
+        scan_body(&f.body, &f.params, known_types, None, &mut out);
     }
     for c in &program.classes {
         for m in &c.methods {
-            scan_body(&m.func.body, &m.func.params, known_types, &mut out);
+            scan_body(
+                &m.func.body,
+                &m.func.params,
+                known_types,
+                Some(c.name.as_str()),
+                &mut out,
+            );
         }
         if let Some(init) = &c.init {
-            scan_body(&init.body, &init.params, known_types, &mut out);
+            scan_body(
+                &init.body,
+                &init.params,
+                known_types,
+                Some(c.name.as_str()),
+                &mut out,
+            );
         }
         for init in &c.inits {
-            scan_body(&init.body, &init.params, known_types, &mut out);
+            scan_body(
+                &init.body,
+                &init.params,
+                known_types,
+                Some(c.name.as_str()),
+                &mut out,
+            );
         }
     }
     for s in &program.structs {
         for init in &s.inits {
-            scan_body(&init.body, &init.params, known_types, &mut out);
+            scan_body(&init.body, &init.params, known_types, None, &mut out);
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
-            scan_body(&m.body, &m.params, known_types, &mut out);
+            scan_body(&m.body, &m.params, known_types, None, &mut out);
         }
     }
     out
@@ -18959,6 +19054,147 @@ fn check_local_class_member_existence(
     for_each_fn_body(program, &mut |params, body, _| scan_body(params, body));
 }
 
+/// w126a：两条源码级拒收（cjc 1.0.5 实测，sema 阶段实现）：
+///
+/// 1. 显式元组点号下标 `tuple.N` —— cjc 在解析期报
+///    `expected ';' or '<NL>', found literal '.N'`（cjc 的元组下标语法为 `t[0]`）。
+///    解析器为元组解构（`let (a, b) = ..` / for 元组变量）生成的下标
+///    `from_source=false`，属合法展开，不在此拒收。
+/// 2. 泛型形参构造调用 `T()` / `T(..)` —— cjc 报
+///    `'()' is not a static member of exposed generic parameter 'T'`。
+///    同名值形参 / 局部绑定 / 局部函数遮蔽时按值名优先，跳过判定。
+fn check_source_syntax_rejections(program: &Program, errors: &mut Vec<SemanticError>) {
+    fn reject_tuple_expr(e: &Expr, errors: &mut Vec<SemanticError>) {
+        if let Expr::TupleIndex { from_source: true, index, .. } = e {
+            errors.push(SemanticError {
+                message: format!("expected ';' or '<NL>', found literal '.{}'", index),
+            });
+        }
+    }
+    fn scan_tuple(stmts: &[Stmt], errors: &mut Vec<SemanticError>) {
+        walk_stmts(stmts, &mut |e| reject_tuple_expr(e, errors));
+    }
+    fn scan_tuple_expr(e: &Expr, errors: &mut Vec<SemanticError>) {
+        walk_expr(e, &mut |x| reject_tuple_expr(x, errors));
+    }
+    fn reject_generic_expr(
+        e: &Expr,
+        active: &HashSet<&str>,
+        errors: &mut Vec<SemanticError>,
+    ) {
+        let name = match e {
+            Expr::ConstructorCall { name, .. } | Expr::Call { name, .. } => name.as_str(),
+            _ => return,
+        };
+        if active.contains(name) {
+            errors.push(SemanticError {
+                message: format!(
+                    "'()' is not a static member of exposed generic parameter '{}'",
+                    name
+                ),
+            });
+        }
+    }
+    fn active_type_params<'a>(
+        stmts: &[Stmt],
+        params: &[Param],
+        type_params: &'a [String],
+    ) -> HashSet<&'a str> {
+        let mut shadowed: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+        collect_bindings_stmts(stmts, &mut shadowed);
+        collect_local_func_names(stmts, &mut shadowed);
+        type_params
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|n| !shadowed.contains(*n))
+            .collect()
+    }
+    fn scan_generic(
+        stmts: &[Stmt],
+        params: &[Param],
+        type_params: &[String],
+        errors: &mut Vec<SemanticError>,
+    ) {
+        if type_params.is_empty() {
+            return;
+        }
+        let active = active_type_params(stmts, params, type_params);
+        if active.is_empty() {
+            return;
+        }
+        walk_stmts(stmts, &mut |e| reject_generic_expr(e, &active, errors));
+    }
+    fn scan_generic_expr(
+        e: &Expr,
+        type_params: &[String],
+        errors: &mut Vec<SemanticError>,
+    ) {
+        if type_params.is_empty() {
+            return;
+        }
+        let active: HashSet<&str> = type_params.iter().map(|s| s.as_str()).collect();
+        walk_expr(e, &mut |x| reject_generic_expr(x, &active, errors));
+    }
+
+    // 顶层函数 / struct 成员函数 / extend 成员函数均落在 program.functions。
+    for f in &program.functions {
+        scan_tuple(&f.body, errors);
+        scan_generic(&f.body, &f.params, &f.type_params, errors);
+    }
+    for c in &program.classes {
+        for m in &c.methods {
+            let mut tps = c.type_params.clone();
+            tps.extend(m.func.type_params.iter().cloned());
+            scan_tuple(&m.func.body, errors);
+            scan_generic(&m.func.body, &m.func.params, &tps, errors);
+        }
+        for init in &c.inits {
+            scan_tuple(&init.body, errors);
+            scan_generic(&init.body, &init.params, &c.type_params, errors);
+        }
+        for fld in &c.fields {
+            if let Some(d) = &fld.default {
+                scan_tuple_expr(d, errors);
+                scan_generic_expr(d, &c.type_params, errors);
+            }
+        }
+    }
+    for s in &program.structs {
+        for init in &s.inits {
+            scan_tuple(&init.body, errors);
+            scan_generic(&init.body, &init.params, &s.type_params, errors);
+        }
+        for fld in &s.fields {
+            if let Some(d) = &fld.default {
+                scan_tuple_expr(d, errors);
+                scan_generic_expr(d, &s.type_params, errors);
+            }
+        }
+    }
+    for ext in &program.extends {
+        for m in &ext.methods {
+            let mut tps = ext.type_params.clone();
+            tps.extend(m.type_params.iter().cloned());
+            scan_tuple(&m.body, errors);
+            scan_generic(&m.body, &m.params, &tps, errors);
+        }
+    }
+    for i in &program.interfaces {
+        for m in &i.methods {
+            if let Some(body) = &m.default_body {
+                let mut tps = i.type_params.clone();
+                tps.extend(m.type_params.iter().cloned());
+                scan_tuple(body, errors);
+                scan_generic(body, &m.params, &tps, errors);
+            }
+        }
+    }
+    for cd in &program.constants {
+        scan_tuple_expr(&cd.init, errors);
+        scan_generic_expr(&cd.init, &[], errors);
+    }
+}
+
 /// 2.1.10.4 / 6.1.2(1)：在**封闭**程序（无 import、无 extend）中，顶层结构体实例
 /// 访问不存在的成员（字段/方法/属性）非法。
 ///
@@ -19543,6 +19779,90 @@ pub(crate) fn order_call_names_in_expr(e: &Expr) -> Vec<String> {
         }
     });
     out
+}
+
+/// w126b：收集方法体中的裸名变量引用（`Expr::Var`，不含 `Type.member` 限定名）
+/// 与该方法体内绑定的局部名（形参、let/var/const、for/while-let 模式、局部函数）。
+/// 用于跨包子类方法体内裸名访问父类型扩展属性（如 `v1`）的可见性判定：只有既非
+/// 局部绑定、又命中父类型扩展成员表的裸名才视为扩展成员访问（避免误伤同名局部）。
+/// lambda 形参暂未纳入局部绑定集合（保守：与扩展属性同名时可能漏判）。
+pub(crate) fn bare_refs_and_locals_in_body(
+    body: &[Stmt],
+    params: &[crate::ast::Param],
+) -> (Vec<String>, std::collections::HashSet<String>) {
+    use crate::ast::Pattern;
+    use std::collections::HashSet;
+    let mut refs: Vec<String> = Vec::new();
+    walk_stmts(body, &mut |e| {
+        if let Expr::Var(v) = e {
+            if !v.contains('.') {
+                refs.push(v.clone());
+            }
+        }
+    });
+    let mut locals: HashSet<String> = HashSet::new();
+    for p in params {
+        locals.insert(p.name.clone());
+    }
+    fn bind_pattern(p: &Pattern, locals: &mut HashSet<String>) {
+        match p {
+            Pattern::Binding(n) => {
+                locals.insert(n.clone());
+            }
+            Pattern::Tuple(items) | Pattern::Or(items) => {
+                for it in items {
+                    bind_pattern(it, locals);
+                }
+            }
+            Pattern::Struct { fields, .. } => {
+                for (_, sub) in fields {
+                    bind_pattern(sub, locals);
+                }
+            }
+            Pattern::Variant { payload, .. } => {
+                if let Some(sub) = payload {
+                    bind_pattern(sub, locals);
+                }
+            }
+            Pattern::TypeTest { binding, .. } => {
+                locals.insert(binding.clone());
+            }
+            _ => {}
+        }
+    }
+    fn walk(stmts: &[Stmt], locals: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { pattern, .. } | Stmt::Var { pattern, .. } => {
+                    bind_pattern(pattern, locals)
+                }
+                Stmt::Const { name, .. } => {
+                    locals.insert(name.clone());
+                }
+                Stmt::LocalFunc(f) => {
+                    locals.insert(
+                        f.name.rsplit('.').next().unwrap_or(&f.name).to_string(),
+                    );
+                    for p in &f.params {
+                        locals.insert(p.name.clone());
+                    }
+                    walk(&f.body, locals);
+                }
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body } => walk(body, locals),
+                Stmt::WhileLet { pattern, body, .. } => {
+                    bind_pattern(pattern, locals);
+                    walk(body, locals);
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(body, &mut locals);
+    (refs, locals)
 }
 
 /// 递归收集语句中赋值目标的变量名。

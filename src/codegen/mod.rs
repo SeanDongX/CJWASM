@@ -8219,6 +8219,7 @@ is_c: false,
                     Stmt::Return(Some(Expr::TupleIndex {
                         object: Box::new(Expr::Var("t".to_string())),
                         index: 0,
+                        from_source: false,
                     })),
                 ],
                 extern_import: None,

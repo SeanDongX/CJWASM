@@ -499,9 +499,10 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                 .map(|e| substitute_expr(e, subst, rewrites))
                 .collect(),
         ),
-        TupleIndex { object, index } => TupleIndex {
+        TupleIndex { object, index, from_source } => TupleIndex {
             object: Box::new(substitute_expr(*object, subst, rewrites)),
             index,
+            from_source,
         },
         NullCoalesce { option, default } => NullCoalesce {
             option: Box::new(substitute_expr(*option, subst, rewrites)),

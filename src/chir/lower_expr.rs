@@ -5232,20 +5232,34 @@ impl<'a> LoweringContext<'a> {
                             ValType::I32,
                         ));
                     }
-                    "min" | "max" if args.len() == 2 => {
-                        let a = self.lower_expr(&args[0])?;
-                        let b = self.lower_expr(&args[1])?;
-                        let cmp_op = if name == "min" { crate::ast::BinOp::Lt } else { crate::ast::BinOp::Gt };
-                        let cond = CHIRExpr::new(
-                            CHIRExprKind::Binary { op: cmp_op, left: Box::new(a.clone()), right: Box::new(b.clone()) },
-                            crate::ast::Type::Bool, ValType::I32,
-                        );
-                        let then_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(a.clone())) };
-                        let else_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(b.clone())) };
-                        return Ok(CHIRExpr::new(
-                            CHIRExprKind::If { cond: Box::new(cond), then_block, else_block: Some(else_block) },
-                            a.ty.clone(), a.wasm_ty,
-                        ));
+                    // w126b：min/max 多值行为——cjc 1.0.5 支持 2 个及以上实参
+                    //（`max(a, b, c)` → 7；`max(5, 5, 2)` → 5）。按从左到右对
+                    // 每对相邻值做条件选择折叠（`min` 取 `<`、`max` 取 `>`）。
+                    "min" | "max" if args.len() >= 2 => {
+                        let cmp_op = if name == "min" {
+                            crate::ast::BinOp::Lt
+                        } else {
+                            crate::ast::BinOp::Gt
+                        };
+                        let mut acc = self.lower_expr(&args[0])?;
+                        for arg in &args[1..] {
+                            let b = self.lower_expr(arg)?;
+                            let cond = CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: cmp_op.clone(),
+                                    left: Box::new(acc.clone()),
+                                    right: Box::new(b.clone()),
+                                },
+                                crate::ast::Type::Bool, ValType::I32,
+                            );
+                            let then_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(acc.clone())) };
+                            let else_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(b.clone())) };
+                            acc = CHIRExpr::new(
+                                CHIRExprKind::If { cond: Box::new(cond), then_block, else_block: Some(else_block) },
+                                acc.ty.clone(), acc.wasm_ty,
+                            );
+                        }
+                        return Ok(acc);
                     }
                     // w69c：abs 对整数实参走整数重载（cjc：abs(-5): Int64 → 5）。
                     // 此前与 sqrt 等一起统一按 f64 返回，导致打印 "5.000000"。
@@ -7612,7 +7626,7 @@ impl<'a> LoweringContext<'a> {
             }
 
             // 元组索引
-            Expr::TupleIndex { object, index } => {
+            Expr::TupleIndex { object, index, .. } => {
                 let tuple_chir = self.lower_expr(object)?;
 
                 // Determine element type from the tuple's AST type
@@ -9913,6 +9927,9 @@ impl<'a> LoweringContext<'a> {
                                 inner.ty,
                                 crate::ast::Type::Rune | crate::ast::Type::Array(_)
                             ) || matches!(&inner.ty, crate::ast::Type::Struct(n, _) if n == "Ordering")
+                                // w126b：ArrayList<T>/HashSet<T> 需按集合布局遍历文本化
+                                //（否则落入 wasm_ty 分派把 i32 集合指针当字符串）。
+                                || matches!(&inner.ty, crate::ast::Type::Struct(n, _) if n == "ArrayList" || n == "HashSet")
                                 // w81a(D7)：无符号整型插值按零扩展/无符号十进制
                                 //（此前落入 wasm_ty 分派按有符号扩展，UInt32 打成 -1）。
                                 || matches!(
@@ -10082,6 +10099,153 @@ impl<'a> LoweringContext<'a> {
         let a = self.insert_cast_if_needed(a, ValType::I64);
         let b = self.lower_expr(arg)?;
         let b = self.insert_cast_if_needed(b, ValType::I64);
+        let ag = || CHIRExpr::new(CHIRExprKind::Local(la), Type::Int64, ValType::I64);
+        let bg = || CHIRExpr::new(CHIRExprKind::Local(lb), Type::Int64, ValType::I64);
+        let cmp = |op: crate::ast::BinOp| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary { op, left: Box::new(ag()), right: Box::new(bg()) },
+                Type::Bool,
+                ValType::I32,
+            )
+        };
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let ordering = Type::Struct("Ordering".to_string(), vec![]);
+        let inner_if = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cmp(crate::ast::BinOp::Eq)),
+                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(int(1))) },
+                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(int(2))) }),
+            },
+            ordering.clone(),
+            ValType::I32,
+        );
+        let outer_if = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cmp(crate::ast::BinOp::Lt)),
+                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(int(0))) },
+                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(inner_if)) }),
+            },
+            ordering.clone(),
+            ValType::I32,
+        );
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: la, value: a },
+                    CHIRStmt::Let { local_idx: lb, value: b },
+                ],
+                result: Some(Box::new(outer_if)),
+            }),
+            ordering,
+            ValType::I32,
+        ))
+    }
+
+    /// w126b：浮点（Float64/Float32/Float16）`Comparable<T>.compare` → Ordering
+    /// （0=LT / 1=EQ / 2=GT，与 lower_numeric_compare 的编码一致）。此前浮点
+    /// 接收者落到通用方法查找得 0/空值，使 `2.5.compare(1.5)` 判成 LT。
+    /// 比较前统一提升到 F64（Float16 已是半精度舍入值，F32 提升无损失）。
+    fn lower_float_compare(&mut self, object: &Expr, arg: &Expr) -> Result<CHIRExpr, String> {
+        use crate::chir::{CHIRBlock, CHIRStmt};
+        let la = self.alloc_local_typed("__fcmp_a".into(), ValType::F64);
+        let lb = self.alloc_local_typed("__fcmp_b".into(), ValType::F64);
+        let a = self.lower_expr(object)?;
+        let a = self.insert_cast_if_needed(a, ValType::F64);
+        let b = self.lower_expr(arg)?;
+        let b = self.insert_cast_if_needed(b, ValType::F64);
+        let ag = || CHIRExpr::new(CHIRExprKind::Local(la), Type::Float64, ValType::F64);
+        let bg = || CHIRExpr::new(CHIRExprKind::Local(lb), Type::Float64, ValType::F64);
+        let cmp = |op: crate::ast::BinOp| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary { op, left: Box::new(ag()), right: Box::new(bg()) },
+                Type::Bool,
+                ValType::I32,
+            )
+        };
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let ordering = Type::Struct("Ordering".to_string(), vec![]);
+        let inner_if = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cmp(crate::ast::BinOp::Eq)),
+                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(int(1))) },
+                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(int(2))) }),
+            },
+            ordering.clone(),
+            ValType::I32,
+        );
+        let outer_if = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cmp(crate::ast::BinOp::Lt)),
+                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(int(0))) },
+                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(inner_if)) }),
+            },
+            ordering.clone(),
+            ValType::I32,
+        );
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: la, value: a },
+                    CHIRStmt::Let { local_idx: lb, value: b },
+                ],
+                result: Some(Box::new(outer_if)),
+            }),
+            ordering,
+            ValType::I32,
+        ))
+    }
+
+    /// w126b：无符号整型 `Comparable<T>.compare` → Ordering。有符号比较会
+    /// 把 UInt32 的 4294967295 读成 -1、UInt64 高位值读成负数（cjc 1.0.5
+    /// 按无符号序：`4294967295u32.compare(1u32)` → GT）。
+    /// 32 位及以下先掩码零扩展到 i64；64 位通过与 i64::MIN 异或把无符号序
+    /// 映射为有符号序后比较。
+    fn lower_int_compare_unsigned(
+        &mut self,
+        object: &Expr,
+        arg: &Expr,
+        wide64: bool,
+    ) -> Result<CHIRExpr, String> {
+        use crate::chir::{CHIRBlock, CHIRStmt};
+        let la = self.alloc_local_typed("__ucmp_a".into(), ValType::I64);
+        let lb = self.alloc_local_typed("__ucmp_b".into(), ValType::I64);
+        let norm = |c: &mut Self, e: &Expr| -> Result<CHIRExpr, String> {
+            let v = c.lower_expr(e)?;
+            let v = c.insert_cast_if_needed(v, ValType::I64);
+            if wide64 {
+                // a ^ i64::MIN：无符号序 ↔ 有符号序
+                Ok(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::BitXor,
+                        left: Box::new(v),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(i64::MIN),
+                            Type::Int64,
+                            ValType::I64,
+                        )),
+                    },
+                    Type::Int64,
+                    ValType::I64,
+                ))
+            } else {
+                // 32 位及以下：有符号扩展后清高 32 位（零扩展）。
+                Ok(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::BitAnd,
+                        left: Box::new(v),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(0xFFFF_FFFFi64),
+                            Type::Int64,
+                            ValType::I64,
+                        )),
+                    },
+                    Type::Int64,
+                    ValType::I64,
+                ))
+            }
+        };
+        let a = norm(self, object)?;
+        let b = norm(self, arg)?;
         let ag = || CHIRExpr::new(CHIRExprKind::Local(la), Type::Int64, ValType::I64);
         let bg = || CHIRExpr::new(CHIRExprKind::Local(lb), Type::Int64, ValType::I64);
         let cmp = |op: crate::ast::BinOp| {
@@ -11280,6 +11444,139 @@ impl<'a> LoweringContext<'a> {
         )))
     }
 
+    /// w126a：std.unicode 的 Rune 扩展方法 ASCII 子集（vendor 子模块未检出，
+    /// `import std.unicode.*` 解析到 0 个 .cj，Rune 扩展函数从未登记，MethodCall
+    /// 落到未知方法占位返回默认值）。按 cjc 1.0.5 实测固化：
+    /// - `isAscii` 系列六法在 ASCII 范围精确；
+    /// - `isLetter/isLowerCase/isUpperCase/isNumber/isWhiteSpace` 取 ASCII 近似
+    ///   （非 ASCII 差异由探针 b126a_n* 申报）；
+    /// - `toUpperCase/toLowerCase` 只做 A-Z/a-z 映射（非 ASCII 不映射，申报偏差）。
+    /// Rune 以 UInt32 码点（i32）表示；谓词返回 Bool（i32），大小写转换返回 Rune。
+    fn try_lower_rune_unicode_method(
+        &mut self,
+        object: &Expr,
+        method: &str,
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::BinOp;
+        let is_predicate = matches!(
+            method,
+            "isAscii"
+                | "isAsciiLetter"
+                | "isAsciiLowerCase"
+                | "isAsciiUpperCase"
+                | "isAsciiNumber"
+                | "isAsciiWhiteSpace"
+                | "isLetter"
+                | "isLowerCase"
+                | "isUpperCase"
+                | "isNumber"
+                | "isWhiteSpace"
+        );
+        let is_case = matches!(method, "toUpperCase" | "toLowerCase");
+        if !is_predicate && !is_case {
+            return Ok(None);
+        }
+        let cp_expr = self.lower_expr(object)?;
+        let cp_expr = self.insert_cast_if_needed(cp_expr, ValType::I32);
+        let cp_l = self.alloc_local_typed("__rune_cp".into(), ValType::I32);
+        let cp = || CHIRExpr::new(CHIRExprKind::Local(cp_l), Type::Rune, ValType::I32);
+        let ic = |n: i64| CHIRExpr::new(CHIRExprKind::Integer(n), Type::Int32, ValType::I32);
+        let cmp = |op: BinOp, a: CHIRExpr, b: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary { op, left: Box::new(a), right: Box::new(b) },
+                Type::Bool,
+                ValType::I32,
+            )
+        };
+        let logic = |op: BinOp, a: CHIRExpr, b: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary { op, left: Box::new(a), right: Box::new(b) },
+                Type::Bool,
+                ValType::I32,
+            )
+        };
+        let in_range = |lo: i64, hi: i64| {
+            logic(
+                BinOp::LogicalAnd,
+                cmp(BinOp::GtEq, cp(), ic(lo)),
+                cmp(BinOp::LtEq, cp(), ic(hi)),
+            )
+        };
+        let is_upper = || in_range(0x41, 0x5A);
+        let is_lower = || in_range(0x61, 0x7A);
+        let is_ascii_ws = || {
+            logic(
+                BinOp::LogicalOr,
+                cmp(BinOp::Eq, cp(), ic(0x20)),
+                in_range(0x09, 0x0D),
+            )
+        };
+        let result = match method {
+            "isAscii" => cmp(BinOp::LtEq, cp(), ic(0x7F)),
+            "isAsciiLetter" | "isLetter" => logic(BinOp::LogicalOr, is_upper(), is_lower()),
+            "isAsciiLowerCase" | "isLowerCase" => is_lower(),
+            "isAsciiUpperCase" | "isUpperCase" => is_upper(),
+            "isAsciiNumber" | "isNumber" => in_range(0x30, 0x39),
+            "isAsciiWhiteSpace" | "isWhiteSpace" => is_ascii_ws(),
+            "toUpperCase" => CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(is_lower()),
+                    then_block: crate::chir::CHIRBlock {
+                        stmts: Vec::new(),
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: BinOp::Sub,
+                                left: Box::new(cp()),
+                                right: Box::new(ic(32)),
+                            },
+                            Type::Rune,
+                            ValType::I32,
+                        ))),
+                    },
+                    else_block: Some(crate::chir::CHIRBlock {
+                        stmts: Vec::new(),
+                        result: Some(Box::new(cp())),
+                    }),
+                },
+                Type::Rune,
+                ValType::I32,
+            ),
+            "toLowerCase" => CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(is_upper()),
+                    then_block: crate::chir::CHIRBlock {
+                        stmts: Vec::new(),
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: BinOp::Add,
+                                left: Box::new(cp()),
+                                right: Box::new(ic(32)),
+                            },
+                            Type::Rune,
+                            ValType::I32,
+                        ))),
+                    },
+                    else_block: Some(crate::chir::CHIRBlock {
+                        stmts: Vec::new(),
+                        result: Some(Box::new(cp())),
+                    }),
+                },
+                Type::Rune,
+                ValType::I32,
+            ),
+            _ => unreachable!(),
+        };
+        let ty = if is_case { Type::Rune } else { Type::Bool };
+        Ok(Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: cp_l, value: cp_expr }],
+                result: Some(Box::new(result)),
+            }),
+            ty,
+            ValType::I32,
+        )))
+    }
+
     /// w95a（NF20）：元素类型是否为 String（含类型注解解析出的
     /// `Struct("String", [])` 形态）。String 型 HashSet/ArrayList 元素按**内容**
     /// 判等（cjc 语义），运行时槽位存字符串指针。
@@ -12353,8 +12650,18 @@ impl<'a> LoweringContext<'a> {
                     // w81c(R7)：整数 Comparable<T>.compare 返回 Ordering（0=LT/1=EQ/2=GT）。
                     // 此前缺此分支，`a.compare(b)` 落到零值占位恒返回 0（LT），使泛型
                     // 约束 T <: Comparable<T> 下的 Int64 比较全部判 LT（BST 退化左链）。
+                    // w126b：无符号整型按无符号序比较（此前按有符号扩展，UInt32
+                    // 4294967295 被读成 -1、UInt64 高位值读成负数）。
                     "compare" if args.len() == 1 => {
-                        let e = self.lower_numeric_compare(object, &args[0])?;
+                        let e = match obj_ty {
+                            Type::UInt64 | Type::UIntNative => {
+                                self.lower_int_compare_unsigned(object, &args[0], true)?
+                            }
+                            Type::UInt8 | Type::UInt16 | Type::UInt32 => {
+                                self.lower_int_compare_unsigned(object, &args[0], false)?
+                            }
+                            _ => self.lower_numeric_compare(object, &args[0])?,
+                        };
                         return Ok(Some(e));
                     }
                     "toString" => {
@@ -12372,6 +12679,11 @@ impl<'a> LoweringContext<'a> {
             }
             // w54b: Rune.toString() → 按字符输出（cjc：r'x'.toString() → "x"）
             Type::Rune => {
+                // w126b：Rune 的 Comparable<Rune>.compare → Ordering（按码点序）。
+                if method == "compare" && args.len() == 1 {
+                    let e = self.lower_numeric_compare(object, &args[0])?;
+                    return Ok(Some(e));
+                }
                 if method == "toString" {
                     let inner = self.lower_expr(object)?;
                     let inner = self.insert_cast_if_needed(inner, ValType::I32);
@@ -12382,6 +12694,10 @@ impl<'a> LoweringContext<'a> {
                         )));
                     }
                 }
+                // w126a：std.unicode 的 Rune 扩展方法（ASCII 子集内建）。
+                if let Some(e) = self.try_lower_rune_unicode_method(object, method)? {
+                    return Ok(Some(e));
+                }
             }
             // w104b：Float16 与 Float32 共用同一套方法实现（wasm 层同为 f32；
             // toString/format 先提升到 f64 再走 __f64_to_str，与 cjc 输出口径一致）。
@@ -12389,6 +12705,11 @@ impl<'a> LoweringContext<'a> {
             // Nop，得到空串。
             Type::Float64 | Type::Float32 | Type::Float16 => {
                 match method {
+                    // w126b：浮点 Comparable<T>.compare → Ordering。
+                    "compare" if args.len() == 1 => {
+                        let e = self.lower_float_compare(object, &args[0])?;
+                        return Ok(Some(e));
+                    }
                     "format" if args.len() == 1 => {
                         if let Some(&func_idx) = self.func_indices.get("__f64_to_str") {
                             let inner = self.lower_expr(object)?;
@@ -12989,6 +13310,21 @@ impl<'a> LoweringContext<'a> {
             // ArrayList methods (type Array for ArrayList): append, get, set, remove, size
             // Array/Struct methods: isEmpty, clone, slice
             Type::Array(_) | Type::Struct(_, _) => {
+                // w126b：ArrayList<T>/HashSet<T> 的显式 `.toString()`——按集合布局
+                // 遍历文本化（与 println 同一助手），此前落到通用方法查找得空串。
+                if method == "toString" && args.is_empty() {
+                    if let Type::Struct(n, a) = &obj_ty {
+                        if (n == "ArrayList" || n == "HashSet") && a.len() == 1 {
+                            let kind = n.clone();
+                            let elem = a[0].clone();
+                            let obj = self.lower_expr(object)?;
+                            let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                            return Ok(Some(
+                                self.lower_collection_to_string(obj, &kind, &elem),
+                            ));
+                        }
+                    }
+                }
                 match method {
                     // w69d: `Array<T>.map(λ)` → 同长结果数组（逐元素闭包调用）。
                     "map" if args.len() == 1 && matches!(obj_ty, Type::Array(_)) => {
@@ -20374,6 +20710,20 @@ impl<'a> LoweringContext<'a> {
             Type::Array(elem) => {
                 let inner = self.insert_cast_if_needed(val, ValType::I32);
                 self.lower_array_to_string(inner, elem)
+            }
+            // w126b：ArrayList<T>/HashSet<T> 字符串化——与 println 路径共用
+            // lower_collection_to_string（此前 `.toString()` 落到通用 fallback 得空串、
+            // 插值按 i32 当字符串指针读到垃圾）。cjc 1.0.5：`"${ArrayList<Int64>([4,5])}"`
+            // → "[4, 5]"。顺序遍历按 ArrayList 的 len@0/data 布局。
+            Type::Struct(n, a) if n == "ArrayList" && a.len() == 1 => {
+                let inner = self.insert_cast_if_needed(val, ValType::I32);
+                let elem = a[0].clone();
+                self.lower_collection_to_string(inner, "ArrayList", &elem)
+            }
+            Type::Struct(n, a) if n == "HashSet" && a.len() == 1 => {
+                let inner = self.insert_cast_if_needed(val, ValType::I32);
+                let elem = a[0].clone();
+                self.lower_collection_to_string(inner, "HashSet", &elem)
             }
             // w65d: Option 元素文本化（Array<Option<T>> 打印 Some(x)/None）。
             Type::Option(inner) => self.lower_option_to_string(val, (**inner).clone()),
@@ -28048,6 +28398,57 @@ mod tests {
     }
 
     #[test]
+    fn test_lower_rune_unicode_ext_methods() {
+        // w126a：Rune 的 std.unicode 扩展方法（ASCII 子集内建）——谓词返回
+        // Bool（i32），大小写转换返回 Rune；此前未知方法落到 Nop 返回空值。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+
+        let call = |m: &str| Expr::MethodCall {
+            object: Box::new(Expr::Rune('a')),
+            method: m.to_string(),
+            args: vec![],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        for m in [
+            "isAscii", "isAsciiLetter", "isLetter", "isLowerCase", "isUpperCase",
+            "isNumber", "isWhiteSpace", "isAsciiWhiteSpace",
+        ] {
+            let chir = ctx.lower_expr(&call(m)).unwrap();
+            assert_eq!(chir.ty, Type::Bool, "{} 应降低为 Bool", m);
+            assert!(matches!(chir.kind, CHIRExprKind::Block(_)), "{} 应为 Block", m);
+        }
+        for m in ["toUpperCase", "toLowerCase"] {
+            let chir = ctx.lower_expr(&call(m)).unwrap();
+            assert_eq!(chir.ty, Type::Rune, "{} 应降低为 Rune", m);
+            match chir.kind {
+                CHIRExprKind::Block(b) => {
+                    assert!(matches!(
+                        b.result.as_deref().map(|e| &e.kind),
+                        Some(CHIRExprKind::If { .. })
+                    ));
+                }
+                other => panic!("{} 应为 Block(If)，实际 {:?}", m, other),
+            }
+        }
+        // 未登记的方法名保持原兜底（None），不误吞其它方法。
+        let unknown = Expr::MethodCall {
+            object: Box::new(Expr::Rune('a')),
+            method: "notAUnicodeMethod".to_string(),
+            args: vec![],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let chir = ctx.lower_expr(&unknown).unwrap();
+        assert!(matches!(chir.kind, CHIRExprKind::Nop));
+    }
+
+    #[test]
     fn test_lower_var_local() {
         let mut type_ctx = TypeInferenceContext::new();
         type_ctx.add_local("x".into(), Type::Float64);
@@ -29114,6 +29515,7 @@ mod tests {
         let expr = Expr::TupleIndex {
             object: Box::new(Expr::Var("t".into())),
             index: 1,
+            from_source: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         assert!(matches!(chir.kind, CHIRExprKind::TupleGet { index: 1, .. }));
@@ -29301,6 +29703,7 @@ mod tests {
         let expr = Expr::TupleIndex {
             object: Box::new(Expr::Var("t".into())),
             index: 0,
+            from_source: false,
         };
         let chir = ctx.lower_expr(&expr).unwrap();
         assert!(matches!(chir.kind, CHIRExprKind::TupleGet { index: 0, .. }));

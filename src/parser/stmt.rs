@@ -587,6 +587,7 @@ impl Parser {
                                 value: Expr::TupleIndex {
                                     object: Box::new(Expr::Var(var.clone())),
                                     index: i as u32,
+                                    from_source: false,
                                 },
                             });
                         }

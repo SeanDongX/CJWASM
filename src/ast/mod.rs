@@ -188,6 +188,11 @@ pub enum Expr {
     TupleIndex {
         object: Box<Expr>,
         index: u32,
+        /// w126a：是否来自源码显式 `tuple.N` 写法。cjc 1.0.5 把 `.0` 视作字面量
+        /// 并在解析期拒收（"expected ';' or '<NL>', found literal '.0'"）；
+        /// 本字段仅用于 sema 拒收源码写法，解析器内部为元组解构生成的下标
+        /// 置 false（这些是合法展开，不能误拒）。cjc 的元组下标语法为 `t[0]`。
+        from_source: bool,
     },
     /// 数组字面量 [1, 2, 3]
     Array(Vec<Expr>),

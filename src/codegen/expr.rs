@@ -792,7 +792,7 @@ impl CodeGen {
                     None
                 }
             }
-            Expr::TupleIndex { object, index } => self.infer_ast_type(object).and_then(|ty| {
+            Expr::TupleIndex { object, index, .. } => self.infer_ast_type(object).and_then(|ty| {
                 if let Type::Tuple(types) = ty {
                     types.get(*index as usize).cloned()
                 } else {
@@ -1465,7 +1465,7 @@ impl CodeGen {
                     None
                 }
             }
-            Expr::TupleIndex { object, index } => self
+            Expr::TupleIndex { object, index, .. } => self
                 .infer_ast_type_with_locals(object, locals)
                 .and_then(|ty| {
                     if let Type::Tuple(types) = ty {
@@ -6477,7 +6477,7 @@ impl CodeGen {
                 // 返回元组地址
                 func.instruction(&Instruction::LocalGet(tmp_local));
             }
-            Expr::TupleIndex { object, index } => {
+            Expr::TupleIndex { object, index, .. } => {
                 // tuple.N -> load from (tuple_ptr + N * 8)
                 self.compile_expr(object, locals, func, loop_ctx);
                 func.instruction(&Instruction::I32Const(*index as i32 * 8));

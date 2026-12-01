@@ -13319,10 +13319,18 @@ impl<'a> Checker<'a> {
 
     /// 1.3.6(4)：字符串插值 `${e}` 要求 e 的静态类型实现 `ToString` 接口。
     ///
-    /// 保守约束：仅对程序内**自定义 class/struct** 判定；内建类型、枚举、
-    /// Option/容器/函数类型及未知类型一律放行，避免误伤 std 与方言正例。
+    /// 保守约束：仅对程序内**自定义 class/struct/enum** 与元组/函数值判定；
+    /// 内建类型、Option/容器/未知类型一律放行，避免误伤 std 与方言正例。
+    /// w126b：cjc 1.0.5 实测 `"${(1, "a")}"` / `"${g}"`（g 为函数）均报
+    /// “should implement interface 'ToString'”，此前二者被放行（过接受）。
     fn check_interp_to_string(&mut self, t: &Ty) {
         let Ty::User(name) = t else {
+            if matches!(t, Ty::Tuple(_) | Ty::Func { .. }) {
+                self.err(format!(
+                    "字符串插值要求类型 '{}' 实现 ToString 接口（1.3.6(4)）",
+                    t.name()
+                ));
+            }
             return;
         };
         if !self.type_names.contains(name) {
@@ -13667,6 +13675,19 @@ impl<'a> Checker<'a> {
                         let t = self.check_expr(e);
                         // 1.3.6(4)：插值项的静态类型须实现 ToString 接口。
                         self.check_interp_to_string(&t);
+                        // w126b：函数名作值插值（`"${f}"`）——cjc 1.0.5 报
+                        // “should implement interface 'ToString'”，此前放行。
+                        if let Expr::Var(n) = &**e {
+                            if self.lookup(n).is_none()
+                                && self.known_funcs.contains(n)
+                                && !self.type_names.contains(n)
+                            {
+                                self.err(
+                                    "字符串插值要求类型 '函数类型' 实现 ToString 接口（1.3.6(4)）"
+                                        .to_string(),
+                                );
+                            }
+                        }
                     }
                 }
                 self.interp_depth -= 1;
@@ -13768,6 +13789,18 @@ impl<'a> Checker<'a> {
                 // 这类返回类型不匹配可被判定）。
                 if let Some(ft) = self.ctor_named_func_value_ty(name) {
                     return ft;
+                }
+                // w126b：无参枚举变体名作值（`RED`）→ 该枚举类型。此前返回
+                // Unknown，使插值/打印的 ToString 检查漏判（cjc 1.0.5 实测
+                // `"${RED}"` 报“should implement interface 'ToString'”）。
+                if self.lookup(name).is_none()
+                    && !self.known_funcs.contains(name)
+                    && !self.local_func_names.contains(name)
+                    && !self.type_names.contains(name)
+                {
+                    if let Some(e) = self.variant_enum.get(name) {
+                        return Ty::User(e.clone());
+                    }
                 }
                 Ty::Unknown
             }
@@ -14645,7 +14678,7 @@ impl<'a> Checker<'a> {
                 Ty::Unknown
             }
 
-            Expr::TupleIndex { object, index } => {
+            Expr::TupleIndex { object, index, .. } => {
                 // 数字字面量（含一元负号）后接 `.数字` 只能是“用点分隔元素”的
                 // 误写（如数组字面量 `[1 . 2]`），数字并非元组，索引非法。
                 if is_numeric_literal_operand(object) {
