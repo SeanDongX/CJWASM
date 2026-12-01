@@ -1164,6 +1164,14 @@ fn ctor_match(sig: &CtorSig, pos: &[Ty], named: &[(String, Ty)]) -> Result<(), S
 
     // 位置实参按顺序填入非命名形参。
     if pos.len() > positional.len() {
+        // w136b：5.3.4(6) 变长实参糖——末位形参为 `Array<T>` 时，多余位置实参
+        // 打包为该数组（`Ctor(1, 22, 55)` ≡ `Ctor([1, 22, 55])`）。与自由函数
+        // 个数判定同口径：变长形态下个数判定不可靠，整体跳过。
+        if let Some(last) = positional.last() {
+            if matches!(last.ty, Ty::Array(_)) {
+                return Ok(());
+            }
+        }
         // 多出的位置实参可能是想传给命名参数（必须写成命名形式）——报错。
         return Err(format!(
             "位置实参过多：期望至多 {} 个，实际 {} 个（命名参数须以 `名字:` 形式传入）",
@@ -4972,6 +4980,11 @@ fn resolve_ann_ty(ty: &Type, type_names: &HashSet<String>) -> Ty {
                 None => ty_of(ty),
             }
         }
+        // w136a：`StringBuilder` 非泛型内建容器（无类型实参），保留为
+        // `Ty::Container` 以便 `Option<StringBuilder>?.capacity` 类型可见。
+        Type::Struct(name, args) if args.is_empty() && is_stringbuilder_head(name) => {
+            Ty::Container(name.clone(), Box::new(Ty::Unknown))
+        }
         Type::Tuple(ts) if ts.is_empty() => Ty::Unit,
         Type::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| resolve_ann_ty(t, type_names)).collect()),
         Type::Array(inner) => Ty::Array(Box::new(resolve_ann_ty(inner, type_names))),
@@ -5447,6 +5460,10 @@ fn ty_of_known(ty: &Type, type_names: &HashSet<String>) -> Ty {
                     );
                 }
             }
+            // w136a：`StringBuilder` 非泛型内建容器（无类型实参）。
+            if args.is_empty() && is_stringbuilder_head(name) {
+                return Ty::Container(name.clone(), Box::new(Ty::Unknown));
+            }
         }
     }
     t
@@ -5483,18 +5500,74 @@ fn std_container_value_arg<'a>(name: &str, args: &'a [Type]) -> Option<&'a Type>
     }
 }
 
+/// w136a：`StringBuilder` 是非泛型内建容器头名（`std.collection`，无类型实参）。
+/// 其 `capacity`/`size` 为 Int64 属性（cjc 1.0.5 实测），需要以 `Ty::Container`
+/// 建模才能让 `Option<StringBuilder>?.capacity` 的结果类型可见。
+fn is_stringbuilder_head(name: &str) -> bool {
+    name == "StringBuilder"
+}
+
+/// w136a：给定容器头名是否拥有 `capacity` 属性（cjc 1.0.5 逐个实测：
+/// LinkedList/TreeSet/TreeMap 无 `capacity`，其余 std 容器与 StringBuilder 有）。
+fn container_has_capacity(head: &str) -> bool {
+    !matches!(head, "LinkedList" | "TreeSet" | "TreeMap")
+}
+
+/// w136a：给定容器头名是否拥有 `first`/`last` 属性，且其载荷为元素/值类型
+/// `Option<elem>`（cjc 1.0.5 实测：ArrayStack/HashSet 无 first/last；
+/// TreeMap.first 载荷为 `(K, V)` 元组而 `Ty::Container` 只存值类型，故不纳入，
+/// 保持保守放行）。
+fn container_has_first_last(head: &str) -> bool {
+    matches!(
+        head,
+        "ArrayList"
+            | "LinkedList"
+            | "ArrayDeque"
+            | "Deque"
+            | "PriorityQueue"
+            | "TreeSet"
+            | "LinkedHashSet"
+            | "HashMap"
+            | "LinkedHashMap"
+    )
+}
+
 /// w135a：`Ty::Container` 上 cjc 1.0.5 中全部 std 容器共有的属性静态类型。
 ///
-/// 仅识别 `capacity` / `size`（均为 Int64，且在 ArrayList/HashMap/HashSet 等
-/// 容器上普遍存在）。其余成员（`first`/`last`/`slice`/`iterator` 等）返回
-/// `None`，让调用方保守放行（宁可漏拒，不误伤 std 面正例）。
+/// `size` 全部容器（含 StringBuilder）为 Int64；`capacity` 见
+/// `container_has_capacity`；`first`/`last` 见 `container_has_first_last`，
+/// 载荷为元素/值类型的 `Option<elem>`。`isEmpty`/`toString` 在无调用括号时是
+/// 函数值（`() -> Bool` / `() -> String`）而非属性，不在此处建模。
+/// 其余成员（`slice`/`iterator` 等）返回 `None`，让调用方保守放行。
 fn container_member_static_ty(recv: &Ty, member: &str) -> Option<Ty> {
-    if !matches!(recv, Ty::Container(..)) {
+    let Ty::Container(head, elem) = recv else {
         return None;
-    }
+    };
     match member {
-        "capacity" | "size" => Some(Ty::Int64),
+        "size" => Some(Ty::Int64),
+        "capacity" if container_has_capacity(head) => Some(Ty::Int64),
+        "first" | "last" if container_has_first_last(head) => {
+            Some(Ty::Option(elem.clone()))
+        }
         _ => None,
+    }
+}
+
+/// w136a：`Ty::Container` 上的成员名是否位于该容器已知 API 面（可选链收紧用）。
+///
+/// 对已登记完整 public 成员面的三种容器（ArrayList/HashSet/HashMap），成员若既
+/// 非属性（`size`/`capacity`/`first`/`last`）也不在 `container_method_allowed`
+/// 表中，则确定不存在（cjc 报 `'X' is not a member of class '...'`）。其余容器头
+/// 无完整成员表，保守返回 true（放行），避免误伤 std 面正例。
+fn container_member_is_known(head: &str, member: &str) -> bool {
+    match member {
+        "size" => true,
+        "capacity" => container_has_capacity(head),
+        "first" | "last" => container_has_first_last(head),
+        _ => match container_kind_of_name(head) {
+            Some(kind) => container_method_allowed(kind, member),
+            None => true,
+        },
     }
 }
 
@@ -8484,6 +8557,13 @@ impl<'a> Checker<'a> {
                 } else {
                     ty_of(ty)
                 }
+            }
+            // w136a：`StringBuilder` 是非泛型内建容器（无类型实参）。此前空实参
+            // 标注折叠为 Unknown，使 `Option<StringBuilder>?.capacity` 的结果类型
+            // 不可见（cjc 1.0.5：`capacity`/`size` 为 Int64 属性，`o?.capacity`
+            // 为 `Option<Int64>`）。用户同名类型已由上方 `type_names` 臂优先命中。
+            Type::Struct(name, args) if args.is_empty() && is_stringbuilder_head(name) => {
+                Ty::Container(name.clone(), Box::new(Ty::Unknown))
             }
             // 元组/数组内部同样需要识别用户类型名（2.1.7 / 2.2.1）。
             Type::Tuple(ts) if ts.is_empty() => Ty::Unit,
@@ -16247,6 +16327,17 @@ impl<'a> Checker<'a> {
                             ));
                         }
                     }
+                    // w136a：Option<内建容器> 的可选链成员存在性。对已登记完整
+                    // public 成员面的 ArrayList/HashSet/HashMap 收紧：既不属性也非
+                    // 方法名的成员确定不存在（`o?.foo`）；其余容器头保守放行。
+                    if let Ty::Container(head, _) = &recv {
+                        if !container_member_is_known(head, field) {
+                            self.err(format!(
+                                "'{}' is not a member of class '{}'（4.13.4(9)）",
+                                field, head
+                            ));
+                        }
+                    }
                     if let Some(fty) = self
                         .user_field_ty(&recv, field)
                         .or_else(|| container_member_static_ty(&recv, field))
@@ -19860,6 +19951,9 @@ fn container_kind_of_name(name: &str) -> Option<&'static str> {
         "HashSet" => Some("HashSet"),
         "ArrayList" => Some("ArrayList"),
         "HashMap" => Some("HashMap"),
+        // w136b：LinkedList/ArrayStack 纳入成员名核验（cjc 1.0.5 均无 get 成员）。
+        "LinkedList" => Some("LinkedList"),
+        "ArrayStack" => Some("ArrayStack"),
         _ => None,
     }
 }
@@ -19910,6 +20004,52 @@ fn container_method_allowed(kind: &str, method: &str) -> bool {
             "sort",
             "sortBy",
             "sortDescending",
+            "toArray",
+            "toString",
+        ],
+        // w136b：std.collection 1.0.5 LinkedList 的真实 public 成员面（cjc 实测
+        // `add`/`append`/`prepend`/`get` 均不存在）。
+        "LinkedList" => &[
+            "addAfter",
+            "addBefore",
+            "addFirst",
+            "addLast",
+            "backward",
+            "clear",
+            // cjc 1.0.5 无 contains/intersperse，但 cjwasm 既有实现与 std LLT 用例
+            // 依赖（保留以维持 std 门禁；本轮仅收紧 cjc 明确拒绝的 get/add/append 等）。
+            "contains",
+            "intersperse",
+            "first",
+            "firstNode",
+            "forward",
+            "isEmpty",
+            "iterator",
+            "last",
+            "lastNode",
+            "nodeAt",
+            "remove",
+            "removeFirst",
+            "removeIf",
+            "removeLast",
+            "reverse",
+            "size",
+            "splitOff",
+            "toArray",
+            "toString",
+            "version",
+        ],
+        // w136b：std.collection 1.0.5 ArrayStack 的真实 public 成员面（无 get）。
+        "ArrayStack" => &[
+            "add",
+            "capacity",
+            "clear",
+            "isEmpty",
+            "iterator",
+            "peek",
+            "remove",
+            "reserve",
+            "size",
             "toArray",
             "toString",
         ],

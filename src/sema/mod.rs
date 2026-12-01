@@ -26903,6 +26903,14 @@ fn check_index_operator_arity(
             if same_form.iter().any(|s| s.index_types.len() == count) {
                 continue;
             }
+            // w136b：5.3.4(6) 变长实参糖——末位下标形参为 `Array<T>` 时，多余下标
+            // 实参打包为该数组（`o[r, 1, 2, 3]`）。此形态下个数判定不可靠，跳过。
+            if same_form
+                .iter()
+                .any(|s| matches!(s.index_types.last(), Some(Type::Array(_))))
+            {
+                continue;
+            }
             // w119a：按下标运算符集合逐形态决议——有 getter 才允许读、有 setter 才
             // 允许写。类型本身或其继承链无法静态判定时保守跳过。
             if !index_op_resolution_known(&tbase, program, index) {

@@ -725,6 +725,11 @@ pub fn lower_function(
     // w60a：注入顶层语句行旁路表（parser 记录），lower_stmts_to_block 会在每条
     // 顶层语句前写入运行期 `__exc_line`，供未捕获异常栈打印源码行号。
     ctx.pending_body_lines = crate::chir::srcmap::function_lines(&func.name);
+    // w136b：返回类型为 Option<T> 时，顶层尾表达式按 Option 期望降低，使尾 if
+    // 的各分支分别做 T→?T 提升（None 分支保持 None），避免整体再包一层。
+    if LoweringContext::is_option_ast_type(&return_ty) {
+        ctx.pending_tail_ret_expect = Some(return_ty.clone());
+    }
     let mut body = ctx.lower_stmts_to_block(&func.body)?;
     // w125c：隐式返回（尾表达式）按声明返回类型做 T→?T 提升。
     ctx.coerce_tail_implicit_option(&mut body, &return_ty)?;

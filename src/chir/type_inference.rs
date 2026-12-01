@@ -1612,6 +1612,8 @@ impl TypeInferenceContext {
                 // 与 cjc 对齐，不再用 i64 -1 哨兵。
                 // w52b: lastIndexOf 同返回 Option<Int64>（UInt8/String 重载均如此）。
                 "indexOf" | "lastIndexOf" => return Ok(Type::Option(Box::new(Type::Int64))),
+                // b136c：String.get(i) 返回 Option<UInt8>（越界/负下标 → None）。
+                "get" => return Ok(Type::Option(Box::new(Type::UInt8))),
                 "isEmpty" | "isBlank" | "contains" | "startsWith" | "endsWith" => {
                     return Ok(Type::Bool)
                 }

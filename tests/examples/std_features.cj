@@ -157,11 +157,11 @@ main() {
     list[1] = 99
     @Assert(list.get(1).getOrThrow(), 99)
 
-    // #70: ArrayStack<T> — push/peek (基于 ArrayList)
+    // #70: ArrayStack<T> — add/peek (基于 ArrayList；cjc 无 push/top)
     let stack = ArrayStack()
-    stack.push(1)
-    stack.push(2)
-    stack.push(3)
+    stack.add(1)
+    stack.add(2)
+    stack.add(3)
     // w84b: cjc 的 ArrayStack.peek 返回 Option<T>（此前误当裸值）。
     @Assert(stack.peek().getOrThrow(), 3)
 
@@ -175,12 +175,14 @@ main() {
     set.add(10)
     set.add(20)
 
-    // #71: LinkedList<T> — append/prepend/get
+    // #71: LinkedList<T> — addLast/addFirst/first/last（cjc 1.0.5 无 append/prepend/get）
     let linked = LinkedList()
-    linked.append(100)
-    linked.append(200)
-    linked.prepend(50)
-    println(linked.get(0))
+    linked.addLast(100)
+    linked.addLast(200)
+    linked.addFirst(50)
+    @Assert(linked.first ?? -1, 50)
+    @Assert(linked.last ?? -1, 200)
+    @Assert(linked.size, 3)
 
     // =============================================================
     // Phase 7.6: WASI 系统调用扩展 (#77-#81)

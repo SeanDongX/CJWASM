@@ -385,6 +385,18 @@ pub struct LoweringContext<'a> {
     /// 修正调用的静态返回类型。
     pub zip_partial_locals: std::collections::HashSet<u32>,
 
+    /// w136b：用户自定义迭代器/可迭代对象的局部绑定名 → (元素类型, 是否 Iterable)。
+    /// 由 `let/var x = UserCtor()` / `let it: Iterator<T> = UserCtor()` 登记。
+    /// for-in 降低据此区分「用户类对象（对象指针，走 iterator()/next() 协议）」
+    /// 与内建数组迭代器值（游标/长度/数据三元组布局）。
+    pub user_iter_locals: HashMap<String, (Type, bool)>,
+
+    /// w136b：函数体顶层块的尾表达式期望类型（仅当声明返回类型为 Option<T> 时
+    /// 设置，由 `lower_stmts_to_block` 一次性消费）。使尾 if 表达式的分支按
+    /// Option 期望分别提升（裸 T → Some(T)，None 保持 None），避免在 if 整体
+    /// 结果上再包一层 Some 形成双重 Option。
+    pub pending_tail_ret_expect: Option<Type>,
+
     /// w31a：运行时检查模式（`--checked`）。开启后对整数算术、数组下标、
     /// Assert 断言插入 trap 检查；默认关闭，生产路径不变。
     pub checked: bool,
@@ -537,6 +549,7 @@ pub(crate) struct BlockScopeSnapshot {
     local_funcs: HashMap<String, LocalFuncInfo>,
     local_funcs_by_decl: HashMap<usize, LocalFuncInfo>,
     zip_partial_locals: std::collections::HashSet<u32>,
+    user_iter_locals: HashMap<String, (crate::ast::Type, bool)>,
 }
 
 /// w90b（x05）：把类型中的扩展接口/类类型形参占位（`Struct("T", [])` 或
@@ -645,6 +658,8 @@ impl<'a> LoweringContext<'a> {
             lambda_counter: 0,
             closure_captures: HashMap::new(),
             zip_partial_locals: std::collections::HashSet::new(),
+            user_iter_locals: HashMap::new(),
+            pending_tail_ret_expect: None,
             checked: crate::checked_mode(),
             optcall_raw_depth: 0,
             class_dispatch: ClassDispatchInfo::default(),
@@ -836,6 +851,7 @@ impl<'a> LoweringContext<'a> {
             local_funcs: self.local_funcs.clone(),
             local_funcs_by_decl: self.local_funcs_by_decl.clone(),
             zip_partial_locals: self.zip_partial_locals.clone(),
+            user_iter_locals: self.user_iter_locals.clone(),
         }
     }
 
@@ -848,6 +864,7 @@ impl<'a> LoweringContext<'a> {
         self.local_funcs = snap.local_funcs;
         self.local_funcs_by_decl = snap.local_funcs_by_decl;
         self.zip_partial_locals = snap.zip_partial_locals;
+        self.user_iter_locals = snap.user_iter_locals;
     }
 
     /// w56a：当前静态上下文所属类名（静态方法/初始化块取 current_static_class，
@@ -2379,8 +2396,12 @@ impl<'a> LoweringContext<'a> {
         }
         // w91b(NF1)：`None`/`Some(f)` 的分支需继承 `Option<函数类型>` 期望，才能
         // 采用可空指针表示。把期望类型下放到 if/else 各分支再降级。
+        // w136b：同样适用于任意 `Option<T>` 期望——if 分支形态可混合（一侧裸 T、
+        // 一侧 None/Option<T>，如自定义 Iterator 的 `next()`）。若在 if 整体结果上
+        // 做一次隐式 T→?T 包装，会把 None 分支再包成 Some(None盒指针)，循环永不
+        // 终止。按分支下放期望可让裸 T 分支正确提升为 Some(T)、None 分支保持 None。
         if let (Expr::If { cond, then_branch, else_branch }, Some(exp)) = (expr, expected) {
-            if Self::option_function_inner(exp).is_some() {
+            if Self::option_inner_ast_type(exp).is_some() {
                 return self.lower_if_expected(cond, then_branch, else_branch, exp);
             }
         }
@@ -2527,6 +2548,11 @@ impl<'a> LoweringContext<'a> {
             cur = inner;
         }
         depth
+    }
+
+    /// w136b：AST 类型是否为 Option<T>（含糖形态与 `Struct("Option",[T])`）。
+    pub(crate) fn is_option_ast_type(ty: &Type) -> bool {
+        Self::option_inner_ast_type(ty).is_some()
     }
 
     /// w125c：`Option<T>` / `?T` 期望类型 → 载荷类型 `T`。
@@ -14150,6 +14176,113 @@ impl<'a> LoweringContext<'a> {
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![inner] },
                                 Type::Int64, ValType::I64,
+                            )));
+                        }
+                    }
+                    // b136c：String.get(i) → Option<UInt8>（cjc 1.0.5 实测：
+                    // 0 <= i < size 时 Some(第 i 个 UTF-8 字节)；负下标或越界
+                    // 下标返回 None，不抛异常）。此前该成员未在 String 内建面
+                    // 建模，落入通用 fallback，`s.get(i)` 得到空值/0（match 恒
+                    // 取 Some(0)，println 打印空串）。复用 __str_byte_at 读取
+                    // 字节（条件已保证下标合法，不会触发其越界异常路径）。
+                    "get" if args.len() == 1 => {
+                        if let Some(&byte_at_idx) = self.func_indices.get("__str_byte_at") {
+                            let obj = self.lower_expr(object)?;
+                            let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                            let idx = self.lower_expr(&args[0])?;
+                            let idx = self.insert_cast_if_needed(idx, ValType::I64);
+                            let obj_l =
+                                self.alloc_local_typed("__str_get_obj".into(), ValType::I32);
+                            let idx_l =
+                                self.alloc_local_typed("__str_get_idx".into(), ValType::I64);
+                            let obj_get = || {
+                                CHIRExpr::new(
+                                    CHIRExprKind::Local(obj_l),
+                                    Type::Int32, ValType::I32,
+                                )
+                            };
+                            let idx_get = || {
+                                CHIRExpr::new(
+                                    CHIRExprKind::Local(idx_l),
+                                    Type::Int64, ValType::I64,
+                                )
+                            };
+                            let len_i32 = CHIRExpr::new(
+                                CHIRExprKind::Load {
+                                    ptr: Box::new(obj_get()),
+                                    offset: 0,
+                                    align: 2,
+                                },
+                                Type::Int32, ValType::I32,
+                            );
+                            let len = CHIRExpr::new(
+                                CHIRExprKind::Cast {
+                                    expr: Box::new(len_i32),
+                                    from_ty: ValType::I32,
+                                    to_ty: ValType::I64,
+                                },
+                                Type::Int64, ValType::I64,
+                            );
+                            let nonneg = CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::GtEq,
+                                    left: Box::new(idx_get()),
+                                    right: Box::new(CHIRExpr::new(
+                                        CHIRExprKind::Integer(0),
+                                        Type::Int64, ValType::I64,
+                                    )),
+                                },
+                                Type::Bool, ValType::I32,
+                            );
+                            let in_range = CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::Lt,
+                                    left: Box::new(idx_get()),
+                                    right: Box::new(len),
+                                },
+                                Type::Bool, ValType::I32,
+                            );
+                            let cond = CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::LogicalAnd,
+                                    left: Box::new(nonneg),
+                                    right: Box::new(in_range),
+                                },
+                                Type::Bool, ValType::I32,
+                            );
+                            let byte = CHIRExpr::new(
+                                CHIRExprKind::Call {
+                                    func_idx: byte_at_idx,
+                                    args: vec![obj_get(), idx_get()],
+                                },
+                                Type::UInt8, ValType::I32,
+                            );
+                            let some = self.wrap_value_in_option(byte, Type::UInt8);
+                            let none = self.lower_option_none(Type::UInt8);
+                            let opt_ty = Type::Option(Box::new(Type::UInt8));
+                            let ife = CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(cond),
+                                    then_block: crate::chir::CHIRBlock {
+                                        stmts: vec![],
+                                        result: Some(Box::new(some)),
+                                    },
+                                    else_block: Some(crate::chir::CHIRBlock {
+                                        stmts: vec![],
+                                        result: Some(Box::new(none)),
+                                    }),
+                                },
+                                opt_ty.clone(), ValType::I32,
+                            );
+                            return Ok(Some(CHIRExpr::new(
+                                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                    stmts: vec![
+                                        crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                                        crate::chir::CHIRStmt::Let { local_idx: idx_l, value: idx },
+                                    ],
+                                    result: Some(Box::new(ife)),
+                                }),
+                                opt_ty, ValType::I32,
                             )));
                         }
                     }
@@ -26606,7 +26739,7 @@ impl<'a> LoweringContext<'a> {
     /// 泛型实参，如 `Box<String>` 的 [String]。候选类须实现与该实参一致的父类型
     /// （`GenBox$String <: Box<String>`），避免 `Box<Int64>` 与 `Box<String>` 的
     /// 不同实现混入同一 if-链（返回类型不一致 → 非法 wasm，D1）。
-    fn build_virtual_dispatch_args(
+    pub(crate) fn build_virtual_dispatch_args(
         &mut self,
         static_cls: &str,
         static_args: &[crate::ast::Type],

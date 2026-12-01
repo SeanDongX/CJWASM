@@ -85,6 +85,11 @@ pub struct Parser {
     /// 变体名，如 `Type<Bool,Bool>.idPackage`）不能被折叠为静态方法 receiver，
     /// 否则枚举变体构造落入静态方法解析（sema 报“构造函数不能作为成员调用”）。
     enum_names: std::collections::HashSet<String>,
+    /// w136b：本文件已解析声明过的类型名（class/struct/interface/enum）。
+    /// `Name(...)` 是否为构造调用不再只凭首字母大写判断——cjc 1.0.5 允许小写
+    /// 类型名（如 conformance a07 的 `myIterator`），需按已声明类型识别。
+    /// 注：解析为单遍，前向引用的类型（声明在使用之后）仍落普通 Call 路径。
+    declared_type_names: std::collections::HashSet<String>,
     /// w109a：本文件声明的枚举 → 变体名集合。用于区分泛型枚举的
     /// `Enum<Args>.Variant`（变体构造）与 `Enum<Args>.StaticFunc`（静态方法引用）：
     /// 仅当成员名确为该枚举的变体时才构造 `VariantConst`（保留类型实参以驱动
@@ -134,6 +139,7 @@ impl Parser {
             pattern_int_suffixes: Vec::new(),
             suppress_shift_as: false,
             enum_names: std::collections::HashSet::new(),
+            declared_type_names: std::collections::HashSet::new(),
             enum_variants: std::collections::HashMap::new(),
             attr_meta: AttrMeta::default(),
             local_derive_types: std::collections::HashSet::new(),

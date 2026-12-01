@@ -2288,6 +2288,8 @@ impl Parser {
             }
             None => return self.bail(ParseError::UnexpectedEof),
         };
+        // w136b：登记类型名，供后续 `Name(...)` 构造调用分类（支持小写类型名）。
+        self.declared_type_names.insert(name.clone());
 
         let (type_params, mut constraints) = self.parse_type_params_with_constraints()?;
         let where_constraints = self.parse_where_clause()?;
@@ -3197,6 +3199,8 @@ impl Parser {
             Some(tok) => return self.bail(ParseError::UnexpectedToken(tok, "枚举名".to_string())),
             None => return self.bail(ParseError::UnexpectedEof),
         };
+        // w136b：登记类型名，供后续 `Name(...)` 构造调用分类（支持小写类型名）。
+        self.declared_type_names.insert(name.clone());
         // 解析可选的泛型类型参数 <T, E: Bound, ...>
         let (type_params, mut constraints) = self.parse_type_params_with_constraints()?;
         let where_constraints = self.parse_where_clause()?;
@@ -3705,6 +3709,8 @@ impl Parser {
             Some(tok) => return self.bail(ParseError::UnexpectedToken(tok, "接口名".to_string())),
             None => return self.bail(ParseError::UnexpectedEof),
         };
+        // w136b：登记类型名，供后续 `Name(...)` 构造调用分类（支持小写类型名）。
+        self.declared_type_names.insert(name.clone());
         // 解析泛型类型参数 <T, U: Bound, ...>
         let (iface_own_type_params, mut iface_own_constraints) =
             self.parse_type_params_with_constraints()?;
@@ -4597,6 +4603,8 @@ impl Parser {
                 return self.bail(ParseError::UnexpectedToken(tok, "类名".to_string()));
             }
         };
+        // w136b：登记类型名，供后续 `Name(...)` 构造调用分类（支持小写类型名）。
+        self.declared_type_names.insert(name.clone());
         // 解析可选的泛型类型参数 <T, U: Bound, ...>
         let (type_params, mut constraints) = self.parse_type_params_with_constraints()?;
         let prev_params = std::mem::replace(&mut self.current_type_params, type_params.clone());

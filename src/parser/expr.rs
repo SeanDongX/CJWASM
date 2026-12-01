@@ -2480,6 +2480,11 @@ impl Parser {
                     .next()
                     .map(|c| c.is_uppercase())
                     .unwrap_or(false);
+                // w136b：已声明的类型名同样视为构造调用（cjc 允许小写类型名，
+                // 如 conformance a07 的 `myIterator`）。仅影响 `Name(...)` /
+                // `Name { ... }` 的分类，不改变 `.` 枚举变体启发式。
+                let looks_like_ctor_type = looks_like_type
+                    || self.declared_type_names.contains(&name);
                 if looks_like_type && self.check(&Token::Dot) {
                     // 变体名可为标识符或枚举关键字（None/Some/Ok/Err），后者是
                     // 关键字 token（如 `Msg.None`），此前只接受 Ident，使关键字变体
@@ -2554,8 +2559,8 @@ impl Parser {
                         self.advance();
                         let (args, named_args) = self.parse_args()?;
                         self.expect(Token::RParen)?;
-                        // 首字母大写视为构造函数调用，否则为普通函数调用
-                        if looks_like_type {
+                        // 首字母大写（或已声明类型名）视为构造函数调用，否则为普通函数调用
+                        if looks_like_ctor_type {
                             Ok(Expr::ConstructorCall {
                                 name,
                                 type_args,
@@ -2571,7 +2576,7 @@ impl Parser {
                             })
                         }
                     }
-                    Some(Token::LBrace) if looks_like_type => {
+                    Some(Token::LBrace) if looks_like_ctor_type => {
                         // `TypeName<T...> { params => body }` 形式（如 VArray<Int64,$5>{i=>i}）
                         // 是带尾随闭包的构造调用，不是结构体字面量。
                         let is_lambda = matches!(self.peek_next(), Some(Token::FatArrow))
