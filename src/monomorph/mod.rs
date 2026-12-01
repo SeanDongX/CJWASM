@@ -1072,6 +1072,76 @@ fn collect_instantiations(
         }
     }
 
+    /// w139a：扫描一段语句（泛型类方法体/构造体/字段默认值），把其中携带
+    /// **显式类型实参**的调用/构造点代入当前实例的替换表后交给 `visit_expr` 收集。
+    ///
+    /// 此前只有泛型**函数**体做这类扫描：泛型类方法体内的
+    /// `return ArrIter<T>(data)`（T 已由 `class Base<T>` 的单态实例绑定为 Int64）
+    /// 不会驱动 `ArrIter$Int64` 实例化，运行期只有泛型模板布局，且虚派发候选
+    /// 跳过模板 → for-in 的 `next()` 回退到内建数组迭代器三元组布局（越界读）。
+    fn scan_body_insts(
+        body: &[Stmt],
+        subst: &HashMap<String, Type>,
+        gf: &std::collections::HashMap<String, usize>,
+        gs: &std::collections::HashMap<String, usize>,
+        ge: &std::collections::HashMap<String, usize>,
+        gc: &std::collections::HashMap<String, usize>,
+        fi: &mut HashSet<(String, Vec<Type>)>,
+        si: &mut HashSet<(String, Vec<Type>)>,
+        ei: &mut HashSet<(String, Vec<Type>)>,
+        ci: &mut HashSet<(String, Vec<Type>)>,
+    ) {
+        let mut visit = |e: &Expr| {
+            let promoted: Option<Expr> = match e {
+                Expr::Call { name, type_args: Option::Some(tas), .. } => {
+                    Option::Some(Expr::Call {
+                        name: name.clone(),
+                        type_args: Option::Some(
+                            tas.iter().map(|t| substitute_type(t, subst)).collect(),
+                        ),
+                        args: Vec::new(),
+                        named_args: Vec::new(),
+                    })
+                }
+                Expr::StructInit { name, type_args: Option::Some(tas), .. } => {
+                    Option::Some(Expr::StructInit {
+                        name: name.clone(),
+                        type_args: Option::Some(
+                            tas.iter().map(|t| substitute_type(t, subst)).collect(),
+                        ),
+                        fields: Vec::new(),
+                    })
+                }
+                Expr::ConstructorCall { name, type_args: Option::Some(tas), .. } => {
+                    Option::Some(Expr::ConstructorCall {
+                        name: name.clone(),
+                        type_args: Option::Some(
+                            tas.iter().map(|t| substitute_type(t, subst)).collect(),
+                        ),
+                        args: Vec::new(),
+                        named_args: Vec::new(),
+                    })
+                }
+                Expr::VariantConst { enum_name, type_args: Option::Some(tas), .. } => {
+                    Option::Some(Expr::VariantConst {
+                        enum_name: enum_name.clone(),
+                        variant_name: String::new(),
+                        arg: Option::None,
+                        type_args: Option::Some(
+                            tas.iter().map(|t| substitute_type(t, subst)).collect(),
+                        ),
+                    })
+                }
+                _ => Option::None,
+            };
+            let target: &Expr = promoted.as_ref().unwrap_or(e);
+            visit_expr(target, gf, gs, ge, gc, fi, si, ei, ci)
+        };
+        for stmt in body {
+            stmt.walk(&mut visit);
+        }
+    }
+
     // P2: 从类型注解中收集泛型实例化
     fn collect_from_type(
         ty: &Type,
@@ -1875,6 +1945,70 @@ fn collect_instantiations(
                             &mut enum_insts,
                             &mut class_insts,
                         );
+                    }
+                }
+                // w139a：扫描泛型类各方法体/构造体/字段默认值中出现的泛型实例化
+                // （显式类型实参代入本实例后收集）。此前只收集签名，`iterator()`
+                // 体内构造的 `ArrIter<T>(data)` 永不生成 `ArrIter$Int64`。
+                for m in &def.methods {
+                    scan_body_insts(
+                        &m.func.body,
+                        &subst,
+                        &generic_functions,
+                        &generic_structs,
+                        &generic_enums,
+                        &generic_classes,
+                        &mut func_insts,
+                        &mut struct_insts,
+                        &mut enum_insts,
+                        &mut class_insts,
+                    );
+                }
+                if let Some(init) = &def.init {
+                    scan_body_insts(
+                        &init.body,
+                        &subst,
+                        &generic_functions,
+                        &generic_structs,
+                        &generic_enums,
+                        &generic_classes,
+                        &mut func_insts,
+                        &mut struct_insts,
+                        &mut enum_insts,
+                        &mut class_insts,
+                    );
+                }
+                for init in &def.inits {
+                    scan_body_insts(
+                        &init.body,
+                        &subst,
+                        &generic_functions,
+                        &generic_structs,
+                        &generic_enums,
+                        &generic_classes,
+                        &mut func_insts,
+                        &mut struct_insts,
+                        &mut enum_insts,
+                        &mut class_insts,
+                    );
+                }
+                for f in &def.fields {
+                    if let Some(d) = &f.default {
+                        let mut body: Vec<Stmt> =
+                            vec![Stmt::Expr(d.clone())];
+                        scan_body_insts(
+                            &body,
+                            &subst,
+                            &generic_functions,
+                            &generic_structs,
+                            &generic_enums,
+                            &generic_classes,
+                            &mut func_insts,
+                            &mut struct_insts,
+                            &mut enum_insts,
+                            &mut class_insts,
+                        );
+                        body.clear();
                     }
                 }
             }

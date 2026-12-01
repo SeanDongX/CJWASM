@@ -35,6 +35,18 @@ pub fn class_type_id(index: usize) -> u32 {
     (index as u32) + CLASS_TYPE_ID_BASE
 }
 
+/// w139c：无后缀浮点字面量（`1.5`，含前置负号 `-1.5`）。其浮点类型由上下文
+/// 决定：与 Float32/Float16 操作数做四则运算/比较时按该类型计算（cjc 1.0.5
+/// 实测 `let m: Float32 = …; m * 1.5` 以 f32 计算；`m == 3.4028235e38` 按 f32
+/// 比较为 true）。带显式后缀的字面量（`1.5f64` 等）不在此列。
+fn is_ctx_float_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Float(_) => true,
+        Expr::Unary { op: crate::ast::UnaryOp::Neg, expr } => matches!(**expr, Expr::Float(_)),
+        _ => false,
+    }
+}
+
 /// w102b：f32 → IEEE 754 binary16（half）位型（就近舍入 ties-to-even，含
 /// 次正规 / 上溢为 inf / NaN）。Float16 在 WASM 层以 f32 表示，但字面量值须先
 /// 归约到 half 可表示精度，才能与 cjc 的 `0.1f16 → 0.099976` 口径一致。
@@ -277,6 +289,13 @@ pub struct ClassDispatchInfo {
     /// 类型实参代入方法模板签名（如 `GenBox<T>` 的 T），以便由 λ 体推断方法级
     /// 类型实参（`map<U>` 的 U）。
     pub class_type_params: HashMap<String, Vec<String>>,
+    /// w139a：用户 `Iterable` 实现类名 → `iterator()` 产出物形态。
+    /// `true` = 内建数组迭代器三元组（`[游标@0][长度@4][数据@8]`）；
+    /// `false` = 用户迭代器对象（对象首字 type-id，`next()` 走虚派发）。
+    /// for-in 降低据此选择 next 协议：混合程序中「iterator() 返回内建迭代器」
+    /// 的实现者与用户 `Iterator` 类共存时，仅凭「存在用户候选」就生成虚派发
+    /// 会在内建三元组上读错布局（游标被当 type-id、迭代为空）。
+    pub iter_producer_builtin: HashMap<String, bool>,
 }
 
 impl ClassDispatchInfo {
@@ -393,7 +412,7 @@ pub struct LoweringContext<'a> {
     /// 由 `let/var x = UserCtor()` / `let it: Iterator<T> = UserCtor()` 登记。
     /// for-in 降低据此区分「用户类对象（对象指针，走 iterator()/next() 协议）」
     /// 与内建数组迭代器值（游标/长度/数据三元组布局）。
-    pub user_iter_locals: HashMap<String, (Type, bool)>,
+    pub user_iter_locals: HashMap<String, (Type, bool, Option<String>)>,
 
     /// w136b：函数体顶层块的尾表达式期望类型（仅当声明返回类型为 Option<T> 时
     /// 设置，由 `lower_stmts_to_block` 一次性消费）。使尾 if 表达式的分支按
@@ -553,7 +572,7 @@ pub(crate) struct BlockScopeSnapshot {
     local_funcs: HashMap<String, LocalFuncInfo>,
     local_funcs_by_decl: HashMap<usize, LocalFuncInfo>,
     zip_partial_locals: std::collections::HashSet<u32>,
-    user_iter_locals: HashMap<String, (crate::ast::Type, bool)>,
+    user_iter_locals: HashMap<String, (crate::ast::Type, bool, Option<String>)>,
 }
 
 /// w90b（x05）：把类型中的扩展接口/类类型形参占位（`Struct("T", [])` 或
@@ -5399,6 +5418,21 @@ impl<'a> LoweringContext<'a> {
                 let right_chir = self.lower_expr(right)?;
                 // b138b：左操作数可能抛出时右操作数不再求值（cjc 首异常即停）。
                 let right_chir = self.guard_rhs_after_raising_left(&left_chir, right_chir);
+                // w139c：Float16 操作数旁的无后缀浮点字面量按 half 精度定型后再参与
+                // 运算/比较（cjc 实测 `let h: Float16 = 0.1; h == 0.1` 为 true；
+                // 不加归约时字面量按 f32 精度参与比较得 false）。
+                let mut left_chir = left_chir;
+                let mut right_chir = right_chir;
+                if is_ctx_float_literal(left)
+                    && matches!(right_chir.ty, crate::ast::Type::Float16)
+                {
+                    left_chir = self.round_ctx_literal_to_f16(left_chir);
+                }
+                if is_ctx_float_literal(right)
+                    && matches!(left_chir.ty, crate::ast::Type::Float16)
+                {
+                    right_chir = self.round_ctx_literal_to_f16(right_chir);
+                }
 
                 // w124c：Unit 是单值类型（唯一值 `()`），故 `Unit == Unit` 恒真、
                 // `Unit != Unit` 恒假。此前 Unit 变量的读取被降级为「读 + drop」
@@ -5638,8 +5672,18 @@ impl<'a> LoweringContext<'a> {
 
                 // For arithmetic ops, if actual operand types are wider than
                 // what type inference says, promote the result to match
+                // w139c：无后缀浮点字面量与 Float32/Float16 操作数混用时，字面量按
+                // 对侧类型定型，不把整个运算提升到 f64（`other.wasm_ty == F32` 即
+                // 对侧为 Float32/Float16——Float16 在 WASM 层以 f32 表示）。
+                let ctx_lit_with_f32 = |lit: &Expr, other: &CHIRExpr| -> bool {
+                    is_ctx_float_literal(lit) && other.wasm_ty == ValType::F32
+                };
                 let effective_wasm_ty = if !is_comparison {
-                    if left_chir.wasm_ty == ValType::F64 || right_chir.wasm_ty == ValType::F64 {
+                    let left_promote = left_chir.wasm_ty == ValType::F64
+                        && !ctx_lit_with_f32(left, &right_chir);
+                    let right_promote = right_chir.wasm_ty == ValType::F64
+                        && !ctx_lit_with_f32(right, &left_chir);
+                    if left_promote || right_promote {
                         ValType::F64
                     } else if left_chir.wasm_ty == ValType::I64 || right_chir.wasm_ty == ValType::I64 {
                         ValType::I64
@@ -5711,10 +5755,24 @@ impl<'a> LoweringContext<'a> {
                 let (left_chir, right_chir) = if is_comparison {
                     let operand_ty = if left_chir.wasm_ty == ValType::I64 || right_chir.wasm_ty == ValType::I64 {
                         ValType::I64
-                    } else if left_chir.wasm_ty == ValType::F64 || right_chir.wasm_ty == ValType::F64 {
-                        ValType::F64
                     } else {
-                        left_chir.wasm_ty
+                        // w139c：无后缀浮点字面量（f64 槽）与 Float32/Float16 操作数
+                        // 比较时按 f32 比较。此前一律提升 f64，使 `m == 3.4028235e38`
+                        // （m 为 Float32.Max）与 `m + 0.2 == 0.3`（m/n 为 Float32）
+                        // 的结果与 cjc 不符。
+                        let left_f64 = left_chir.wasm_ty == ValType::F64
+                            && !(is_ctx_float_literal(left) && right_chir.wasm_ty == ValType::F32);
+                        let right_f64 = right_chir.wasm_ty == ValType::F64
+                            && !(is_ctx_float_literal(right) && left_chir.wasm_ty == ValType::F32);
+                        if left_f64 || right_f64 {
+                            ValType::F64
+                        } else if left_chir.wasm_ty == ValType::F32
+                            || right_chir.wasm_ty == ValType::F32
+                        {
+                            ValType::F32
+                        } else {
+                            left_chir.wasm_ty
+                        }
                     };
                     (self.insert_cast_if_needed(left_chir, operand_ty),
                      self.insert_cast_if_needed(right_chir, operand_ty))
@@ -7377,6 +7435,16 @@ impl<'a> LoweringContext<'a> {
                     // w62c：std.convert 的 `Int64.parse(s)` / `Float64.parse(s)`。
                     if let Some(e) = self.try_lower_parse_static(cls_name, method, args, &named_args)? {
                         return Ok(e);
+                    }
+                    // w139c：core 浮点类型的静态 `Float64.max/min(a, b, ...)`（首参 +
+                    // 变长尾参，≥2 个实参）。cjc 1.0.5：NaN 参与时结果为 NaN；否则
+                    // 逐对「比较成立取前者，否则取后者」折叠（相等/±0 并列取后者）。
+                    if matches!(cls_name.as_str(), "Float16" | "Float32" | "Float64")
+                        && matches!(method.as_str(), "max" | "min")
+                        && args.len() >= 2
+                        && named_args.is_empty()
+                    {
+                        return self.lower_float_static_minmax(cls_name, method, args);
                     }
                     let is_class = self.class_field_info.contains_key(cls_name.as_str())
                         || self.struct_field_offsets.contains_key(cls_name.as_str())
@@ -11656,6 +11724,103 @@ impl<'a> LoweringContext<'a> {
         )
     }
 
+    /// w139c：core 浮点静态 `Float64.max/min(a, b, ...)`（Float16/Float32 同理）。
+    /// cjc 1.0.5 语义（实测）：任一实参为 NaN 时结果为 NaN；否则按从左到右逐对
+    /// 折叠——比较（max 用 `>`、min 用 `<`）成立取前值，否则取后值；相等与
+    /// ±0 并列时取后值（`Float64.max(0.0, -0.0)` → -0.0）。
+    /// 每个实参先存入局部，避免带副作用表达式被重复求值。
+    fn lower_float_static_minmax(
+        &mut self,
+        cls: &str,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<CHIRExpr, String> {
+        let (ast_ty, vt) = match cls {
+            "Float16" => (crate::ast::Type::Float16, ValType::F32),
+            "Float32" => (crate::ast::Type::Float32, ValType::F32),
+            _ => (crate::ast::Type::Float64, ValType::F64),
+        };
+        let is_max = method == "max";
+        // w139c：Float16 版本的无后缀字面量实参须先按 half 舍入（cjc：
+        // `Float16.max(0.1, 0.2)` → 0.199951，而非 f32 的 0.200000）。
+        let is_f16 = cls == "Float16";
+        let coerce_arg = |ctx: &mut Self, e: &Expr| -> Result<CHIRExpr, String> {
+            let v = ctx.lower_expr(e)?;
+            Ok(if is_f16 && is_ctx_float_literal(e) {
+                ctx.round_ctx_literal_to_f16(v)
+            } else {
+                ctx.insert_cast_if_needed(v, vt)
+            })
+        };
+        let mut stmts: Vec<crate::chir::CHIRStmt> = Vec::new();
+        let first = coerce_arg(self, &args[0])?;
+        let mut acc = self.alloc_local_typed(format!("__f{}_acc", method), vt);
+        stmts.push(crate::chir::CHIRStmt::Let { local_idx: acc, value: first });
+        for arg in &args[1..] {
+            let b = coerce_arg(self, arg)?;
+            let b_l = self.alloc_local_typed(format!("__f{}_b", method), vt);
+            stmts.push(crate::chir::CHIRStmt::Let { local_idx: b_l, value: b });
+            let acc_get = || CHIRExpr::new(CHIRExprKind::Local(acc), ast_ty.clone(), vt);
+            let b_get = || CHIRExpr::new(CHIRExprKind::Local(b_l), ast_ty.clone(), vt);
+            let bin = |op: crate::ast::BinOp, l: CHIRExpr, r: CHIRExpr| {
+                CHIRExpr::new(
+                    CHIRExprKind::Binary { op, left: Box::new(l), right: Box::new(r) },
+                    crate::ast::Type::Bool,
+                    ValType::I32,
+                )
+            };
+            let cmp = bin(
+                if is_max { crate::ast::BinOp::Gt } else { crate::ast::BinOp::Lt },
+                acc_get(),
+                b_get(),
+            );
+            let nan_a = bin(crate::ast::BinOp::NotEq, acc_get(), acc_get());
+            let nan_b = bin(crate::ast::BinOp::NotEq, b_get(), b_get());
+            let block = |v: CHIRExpr| crate::chir::CHIRBlock {
+                stmts: vec![],
+                result: Some(Box::new(v)),
+            };
+            let pick = CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(cmp),
+                    then_block: block(acc_get()),
+                    else_block: Some(block(b_get())),
+                },
+                ast_ty.clone(),
+                vt,
+            );
+            let inner = CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(nan_b),
+                    then_block: block(b_get()),
+                    else_block: Some(block(pick)),
+                },
+                ast_ty.clone(),
+                vt,
+            );
+            let res = CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(nan_a),
+                    then_block: block(acc_get()),
+                    else_block: Some(block(inner)),
+                },
+                ast_ty.clone(),
+                vt,
+            );
+            let next = self.alloc_local_typed(format!("__f{}_acc", method), vt);
+            stmts.push(crate::chir::CHIRStmt::Let { local_idx: next, value: res });
+            acc = next;
+        }
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts,
+                result: Some(Box::new(CHIRExpr::new(CHIRExprKind::Local(acc), ast_ty.clone(), vt))),
+            }),
+            ast_ty,
+            vt,
+        ))
+    }
+
     /// 插入类型转换（如果需要）
     pub fn insert_cast_if_needed(&self, expr: CHIRExpr, target_ty: ValType) -> CHIRExpr {
         // Unit/Nothing 表达式不产生值。此前直接替换为 Nop 会丢弃其副作用
@@ -11714,6 +11879,21 @@ impl<'a> LoweringContext<'a> {
             wasm_ty: target_ty,
             span: None,
         }
+    }
+
+    /// w139c：Float16 操作数旁的无后缀浮点字面量先归约到 half 精度（以 f32 表达），
+    /// 与 cjc 的 f16 字面量定型一致（`let h: Float16 = 0.1; h == 0.1` 为 true）。
+    /// 运行时助手缺失时退化为普通 f32 转换（不中断编译，仅精度口径退化）。
+    fn round_ctx_literal_to_f16(&self, expr: CHIRExpr) -> CHIRExpr {
+        let expr = self.insert_cast_if_needed(expr, ValType::F32);
+        if let Some(&idx) = self.func_indices.get("__f16_round") {
+            return CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: idx, args: vec![expr] },
+                crate::ast::Type::Float16,
+                ValType::F32,
+            );
+        }
+        expr
     }
 
     /// w55c: 将 f64 值按位重解释为 i64（用于 ArrayList<Float> 的 8 字节槽存取，

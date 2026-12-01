@@ -3893,6 +3893,14 @@ impl Parser {
             }
             self.pattern_int_suffixes.clear();
             let pattern = self.parse_pattern()?;
+            // b139b：cjc 1.0.5 无范围模式语法（`case 1..3` 报
+            // `expected '=>' in case, found '..'`）。
+            if Self::pattern_contains_range(&pattern) {
+                return self.bail_at(
+                    ParseError::Message("expected '=>' in case, found '..'".to_string()),
+                    self.at_prev(),
+                );
+            }
             self.check_tuple_pattern_literal_types(selector, &pattern)?;
 
             // 可选的守卫条件 (cjc 用 where / == expr，cjwasm 兼容 if)

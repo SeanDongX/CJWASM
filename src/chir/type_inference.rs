@@ -720,6 +720,23 @@ impl TypeInferenceContext {
             Expr::Binary { op, left, right } => {
                 let left_ty = self.infer_expr(left)?;
                 let right_ty = self.infer_expr(right)?;
+                // w139c：无后缀浮点字面量按对侧 Float32/Float16 上下文定型。
+                // cjc 1.0.5 实测 `let m: Float32 = …; m * 1.5` 以 f32 计算、结果
+                // 为 f32（字面量在任意一侧，`1.5 * m` 亦然）；此前字面量默认
+                // Float64，使整个表达式按 f64 计算（大数不溢出为 inf、精度口径
+                // 与 cjc 不同）。
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+                    if Self::is_ctx_float_literal(left)
+                        && matches!(right_ty, Type::Float32 | Type::Float16)
+                    {
+                        return Ok(right_ty);
+                    }
+                    if Self::is_ctx_float_literal(right)
+                        && matches!(left_ty, Type::Float32 | Type::Float16)
+                    {
+                        return Ok(left_ty);
+                    }
+                }
                 self.infer_binary_result(op, &left_ty, &right_ty)
             }
 
@@ -927,6 +944,18 @@ impl TypeInferenceContext {
                 if let Expr::Var(n) = object.as_ref() {
                     if n == "String" && method == "join" && args.len() == 1 {
                         return Ok(Type::String);
+                    }
+                }
+                // w139c：core 浮点类型的静态 `Float64.max/min(a, b, ...)` → 同类型。
+                // cjc 1.0.5 实测：首参 + 变长尾参（≥2 个实参），NaN 参与时结果为 NaN。
+                if let Expr::Var(n) = object.as_ref() {
+                    if args.len() >= 2 && (method == "max" || method == "min") {
+                        match n.as_str() {
+                            "Float16" => return Ok(Type::Float16),
+                            "Float32" => return Ok(Type::Float32),
+                            "Float64" => return Ok(Type::Float64),
+                            _ => {}
+                        }
                     }
                 }
                 // w127a：以可选链为接收者的普通方法调用是链续段——在链的当前值
@@ -1349,6 +1378,17 @@ impl TypeInferenceContext {
                 }
             }
             _ => self.infer_expr(expr),
+        }
+    }
+
+    /// w139c：无后缀浮点字面量（`1.5`，含前置负号 `-1.5`）。其具体浮点类型由
+    /// 上下文决定——cjc 1.0.5 允许被对侧 Float32/Float16 操作数定型为对应类型
+    /// （显式后缀 `1.5f64` 不在此列，与 Float32 混用会被两者共同拒收）。
+    fn is_ctx_float_literal(e: &Expr) -> bool {
+        match e {
+            Expr::Float(_) => true,
+            Expr::Unary { op: UnaryOp::Neg, expr } => matches!(**expr, Expr::Float(_)),
+            _ => false,
         }
     }
 

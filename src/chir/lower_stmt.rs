@@ -55,10 +55,10 @@ impl<'a> LoweringContext<'a> {
                         self.local_ast_types.insert(name.clone(), ast_ty);
                         // w136b：登记用户自定义迭代器/可迭代对象的局部绑定，
                         // 供后续 for-in 选择 iterator()/next() 协议降低。
-                        if let Some((elem, is_iter)) =
+                        if let Some((elem, is_iter, cls)) =
                             self.user_iter_rhs_info(value, ty.as_ref())
                         {
-                            self.user_iter_locals.insert(name.clone(), (elem, is_iter));
+                            self.user_iter_locals.insert(name.clone(), (elem, is_iter, cls));
                         }
                         let local_idx = self.alloc_local_typed(name.clone(), local_wasm_ty);
                         value_chir = self.insert_cast_if_needed(value_chir, local_wasm_ty);
@@ -144,10 +144,10 @@ impl<'a> LoweringContext<'a> {
                         self.local_ast_types.insert(name.clone(), ast_ty);
                         // w136b：登记用户自定义迭代器/可迭代对象的局部绑定，
                         // 供后续 for-in 选择 iterator()/next() 协议降低。
-                        if let Some((elem, is_iter)) =
+                        if let Some((elem, is_iter, cls)) =
                             self.user_iter_rhs_info(value, ty.as_ref())
                         {
-                            self.user_iter_locals.insert(name.clone(), (elem, is_iter));
+                            self.user_iter_locals.insert(name.clone(), (elem, is_iter, cls));
                         }
                         let local_idx = self.alloc_local_typed(name.clone(), local_wasm_ty);
                         value_chir = self.insert_cast_if_needed(value_chir, local_wasm_ty);
@@ -813,11 +813,18 @@ impl<'a> LoweringContext<'a> {
                     // w136b：用户自定义 `Iterator<T>`/`Iterable<T>` 的 for-in —— 按
                     // `iterator()`/`next()` 协议降低（经接口 type-id 虚派发），而非
                     // 内建数组迭代器的「游标/长度/数据」三元组布局。
-                    if let Some((elem, is_iterable, dispatch_cls, sargs)) =
+                    if let Some((elem, is_iterable, dispatch_cls, sargs, recv_cls)) =
                         self.user_iter_forin_target(iterable, &iter_ty)
                     {
                         return self.lower_for_user_iterator(
-                            var, iterable, elem, is_iterable, &dispatch_cls, &sargs, body,
+                            var,
+                            iterable,
+                            elem,
+                            is_iterable,
+                            &dispatch_cls,
+                            &sargs,
+                            recv_cls.as_deref(),
+                            body,
                         );
                     }
                     // w94a：HashSet<用户 Hashable> 的 for-in 改为插入序（对齐 cjc）：
@@ -3650,17 +3657,21 @@ impl<'a> LoweringContext<'a> {
 
     /// w136b：`let/var x = <rhs>` 的右值若为用户迭代器/可迭代对象（构造调用、
     /// 接口类型注解下的用户构造、或用户类的 `iterator()` 调用），返回
-    /// `(元素类型, 是否为 Iterable)` 以便登记到 `user_iter_locals`。
+    /// `(元素类型, 是否为 Iterable, 具体类名)` 以便登记到 `user_iter_locals`。
+    /// w139a：第三项具体类名供 for-in 判定 `iterator()` 产出物形态
+    /// （内建数组迭代器三元组 vs 用户迭代器对象）。
     fn user_iter_rhs_info(
         &self,
         value: &crate::ast::Expr,
         ty: Option<&crate::ast::Type>,
-    ) -> Option<(crate::ast::Type, bool)> {
+    ) -> Option<(crate::ast::Type, bool, Option<String>)> {
         use crate::ast::Type as T;
         // 用户类构造/表达式静态类型直指用户类。
         if let Some(T::Struct(rn, rargs)) = self.expr_static_ast_ty(value) {
-            if let Some(r) = self.user_iter_elem_of_class(&rn, &rargs) {
-                return Some(r);
+            if rn != "Iterator" && rn != "Iterable" {
+                if let Some((elem, is_iter)) = self.user_iter_elem_of_class(&rn, &rargs) {
+                    return Some((elem, is_iter, Some(rn)));
+                }
             }
         }
         // 接口类型注解 + 用户类构造：元素类型取注解实参。
@@ -3671,7 +3682,7 @@ impl<'a> LoweringContext<'a> {
                 {
                     if let Some((_, is_iter)) = self.user_iter_elem_of_class(name, &[]) {
                         let elem = dargs.first().cloned().unwrap_or(crate::ast::Type::Int64);
-                        return Some((elem, is_iter));
+                        return Some((elem, is_iter, Some(name.clone())));
                     }
                 }
             }
@@ -3680,13 +3691,79 @@ impl<'a> LoweringContext<'a> {
         if let crate::ast::Expr::MethodCall { object, method, args, .. } = value {
             if method == "iterator" && args.is_empty() {
                 if let Some(T::Struct(rn, _)) = self.expr_static_ast_ty(object) {
-                    if let Some((elem, _)) = self.user_iter_elem_of_class(&rn, &[]) {
-                        return Some((elem, false));
+                    if rn != "Iterator" && rn != "Iterable" {
+                        if let Some((elem, _)) = self.user_iter_elem_of_class(&rn, &[]) {
+                            return Some((elem, false, Some(rn)));
+                        }
                     }
                 }
             }
         }
         None
+    }
+
+    /// w139a：静态类型为接口（`Iterable<T>`）时，按所有「实参匹配的实现者」的
+    /// `iterator()` 产出物形态统一判定：全部内建→Some(true)，全部用户→Some(false)，
+    /// 混合或未知→None（保守沿用既有「有候选即虚派发」行为）。
+    fn iter_producer_kind_static(
+        &self,
+        dispatch_cls: &str,
+        static_args: &[crate::ast::Type],
+    ) -> Option<bool> {
+        let mut kind: Option<bool> = None;
+        for c in &self.class_dispatch.all_classes {
+            if self.class_dispatch.generic_templates.contains(c) {
+                continue;
+            }
+            if !self.class_dispatch.is_subtype(c, dispatch_cls) {
+                continue;
+            }
+            if !static_args.is_empty() && c != dispatch_cls {
+                if let Some(supers) = self.class_dispatch.supertype_args.get(c) {
+                    if let Some((_, cand_args)) =
+                        supers.iter().find(|(n, _)| n.as_str() == dispatch_cls)
+                    {
+                        if cand_args.as_slice() != static_args {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if let Some(&b) = self.class_dispatch.iter_producer_builtin.get(c) {
+                match kind {
+                    Some(prev) if prev != b => return None,
+                    _ => kind = Some(b),
+                }
+            }
+        }
+        kind
+    }
+
+    /// w139a：接口类型接收者是否存在可解析的 `iterator()` 实现（含类实例的
+    /// 虚派发候选）。用于避免把「接口形参实际接收内建数组」误送进用户协议。
+    fn iterable_impl_exists(
+        &self,
+        dispatch_cls: &str,
+        static_args: &[crate::ast::Type],
+    ) -> bool {
+        if self.resolve_class_method(dispatch_cls, "iterator", 1).is_some() {
+            return true;
+        }
+        self.class_dispatch.all_classes.iter().any(|c| {
+            if self.class_dispatch.generic_templates.contains(c)
+                || !self.class_dispatch.is_subtype(c, dispatch_cls)
+            {
+                return false;
+            }
+            if static_args.is_empty() || c == dispatch_cls {
+                return true;
+            }
+            self.class_dispatch
+                .supertype_args
+                .get(c)
+                .and_then(|v| v.iter().find(|(n, _)| n.as_str() == dispatch_cls))
+                .map_or(true, |(_, a)| a.as_slice() == static_args)
+        })
     }
 
     /// w136b：判断用户类/接口 `n` 是否（直接或沿继承链传递地）实现
@@ -3793,13 +3870,15 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// w136b：for-in 对象若为用户自定义迭代器/可迭代对象，返回
-    /// `(元素类型, 是否 Iterable, iterator() 派发静态类名, 派发静态实参)`。
+    /// `(元素类型, 是否 Iterable, iterator() 派发静态类名, 派发静态实参, 接收者具体类名)`。
+    /// w139a：末项为接收者（Iterable 实现）的具体类名，供 next() 选择
+    /// 「内建数组迭代器布局」还是「用户迭代器虚派发」；接口静态类型/未知时 None。
     /// 内建数组迭代器值（`.iterator()` 产出、局部游标对象）返回 None，保持原路径。
     fn user_iter_forin_target(
         &self,
         iterable: &crate::ast::Expr,
         iter_ty: &Option<crate::ast::Type>,
-    ) -> Option<(crate::ast::Type, bool, String, Vec<crate::ast::Type>)> {
+    ) -> Option<(crate::ast::Type, bool, String, Vec<crate::ast::Type>, Option<String>)> {
         use crate::ast::Type as T;
         // 1) `for (x in c.iterator())`：接收者为用户可迭代类，结果已是迭代器。
         if let crate::ast::Expr::MethodCall { object, method, args, .. } = iterable {
@@ -3809,16 +3888,31 @@ impl<'a> LoweringContext<'a> {
                     .or_else(|| self.type_ctx.infer_expr(object).ok());
                 if let Some(T::Struct(rn, sargs)) = recv_ty {
                     if let Some((elem, _)) = self.user_iter_elem_of_class(&rn, &sargs) {
-                        return Some((elem, false, "Iterator".to_string(), vec![]));
+                        return Some((elem, false, "Iterator".to_string(), vec![], Some(rn)));
                     }
                 }
             }
         }
         // 2) 已登记的局部绑定（`let it = UserCtor()` / `let it: Iterator<T> = …`）。
         if let crate::ast::Expr::Var(name) = iterable {
-            if let Some((elem, is_iter)) = self.user_iter_locals.get(name) {
-                let cls = if *is_iter { "Iterable" } else { "Iterator" };
-                return Some((elem.clone(), *is_iter, cls.to_string(), vec![elem.clone()]));
+            if let Some((elem, is_iter, cls)) = self.user_iter_locals.get(name) {
+                // w139a：接口类型的形参（`it: Iterable<T>`）可能实际接收内建数组
+                // （cjc 允许 Array 作 Iterable）。程序内没有任何可解析的 iterator()
+                // 实现时不做用户协议降低，落回既有数组迭代路径，避免硬报错。
+                if *is_iter
+                    && cls.is_none()
+                    && !self.iterable_impl_exists("Iterable", &[elem.clone()])
+                {
+                    return None;
+                }
+                let cls_dispatch = if *is_iter { "Iterable" } else { "Iterator" };
+                return Some((
+                    elem.clone(),
+                    *is_iter,
+                    cls_dispatch.to_string(),
+                    vec![elem.clone()],
+                    cls.clone(),
+                ));
             }
         }
         // 3) 直接构造/表达式静态类型即用户类。
@@ -3835,7 +3929,7 @@ impl<'a> LoweringContext<'a> {
                     } else {
                         n.clone()
                     };
-                    return Some((elem, is_iter, dispatch, args.clone()));
+                    return Some((elem, is_iter, dispatch.clone(), args.clone(), Some(dispatch)));
                 }
             }
             // 4) 接口静态类型 + 用户类构造实参。
@@ -3847,7 +3941,13 @@ impl<'a> LoweringContext<'a> {
                         type_args.as_deref().unwrap_or(&[]);
                     if let Some((elem, is_iter)) = self.user_iter_elem_of_class(name, tas) {
                         let cls = if is_iter { "Iterable" } else { "Iterator" };
-                        return Some((elem.clone(), is_iter, cls.to_string(), vec![elem]));
+                        return Some((
+                            elem.clone(),
+                            is_iter,
+                            cls.to_string(),
+                            vec![elem],
+                            Some(name.clone()),
+                        ));
                     }
                 }
             }
@@ -3867,6 +3967,7 @@ impl<'a> LoweringContext<'a> {
         is_iterable: bool,
         dispatch_cls: &str,
         static_args: &[crate::ast::Type],
+        recv_cls: Option<&str>,
         body: &[Stmt],
     ) -> Result<CHIRStmt, String> {
         use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRStmt};
@@ -3909,8 +4010,35 @@ impl<'a> LoweringContext<'a> {
         };
         // next()：以接口 `Iterator<T>` 为静态类型虚派发（多实现者按 type-id 分流）。
         let opt_ty = crate::ast::Type::Option(Box::new(elem_ty.clone()));
-        let next_expr = self
-            .build_virtual_dispatch_args(
+        // w139a：接收者（Iterable 实现）的 iterator() 若静态已知产出**内建数组
+        // 迭代器**三元组，直接走内建 next 布局。混合程序中「iterator() 返回内建
+        // 迭代器」的实现者与用户 Iterator 类共存时，仅凭「存在用户候选」生成
+        // 虚派发会在三元组上把游标当 type-id 读 → 迭代为空。
+        let builtin_producer = if is_iterable {
+            match recv_cls {
+                Some(c) => self
+                    .class_dispatch
+                    .iter_producer_builtin
+                    .get(c)
+                    .copied()
+                    .or_else(|| {
+                        c.split('$').next().and_then(|b| {
+                            self.class_dispatch.iter_producer_builtin.get(b).copied()
+                        })
+                    }),
+                // 接口静态类型接收者（如 `it: Iterable<T>` 形参）：按所有实参匹配的
+                // 实现者的产出物形态统一判定；混合/未知时保守返回 None。
+                None => self.iter_producer_kind_static(dispatch_cls, static_args),
+            }
+        } else {
+            None
+        };
+        let next_expr = if builtin_producer == Some(true) {
+            let builtin_ty =
+                crate::ast::Type::Struct("Iterator".to_string(), vec![elem_ty.clone()]);
+            Some(self.lower_iterator_next(it_get(), &builtin_ty)?)
+        } else {
+            self.build_virtual_dispatch_args(
                 "Iterator",
                 &[elem_ty.clone()],
                 "next",
@@ -3926,7 +4054,8 @@ impl<'a> LoweringContext<'a> {
                         ValType::I32,
                     )
                 })
-            });
+            })
+        };
         let next_expr = match next_expr {
             Some(e) => e,
             // w136b：Iterable 的 iterator() 可能返回**内建数组迭代器**对象

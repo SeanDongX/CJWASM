@@ -617,6 +617,17 @@ pub fn lower_function(
         // 使 Stmt::Assign 对参数赋值时能正确插入类型强制转换（如 TCO 生成的 param = tmp）
         let local_idx = ctx.alloc_local_typed(param.name.clone(), wasm_ty);
         ctx.local_ast_types.insert(param.name.clone(), param.ty.clone());
+        // w139a：接口类型的可迭代形参（`it: Iterable<T>` / `it: Iterator<T>`）
+        // 登记到 user_iter_locals，供 for-in 走 iterator()/next() 协议（此前形参
+        // 未登记 → for-in 退化为把对象当数组迭代，读 type-id 作长度）。
+        if let Type::Struct(n, args) = &param.ty {
+            if (n == "Iterator" || n == "Iterable") && !args.is_empty() {
+                ctx.user_iter_locals.insert(
+                    param.name.clone(),
+                    (args[0].clone(), n == "Iterable", None),
+                );
+            }
+        }
         params.push(CHIRParam {
             name: param.name.clone(),
             ty: param.ty.clone(),
@@ -933,6 +944,206 @@ fn build_static_fields_init_func(name: &str, fields: &[crate::ast::FieldDef]) ->
 }
 
 /// 降低程序
+/// w139a：用户 `iterator()` 产出物形态。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IterProducerKind {
+    /// 内建数组迭代器三元组 `[游标@0][长度@4][数据@8]`。
+    Builtin,
+    /// 用户迭代器对象（对象首字 type-id，`next()` 按接口虚派发）。
+    User,
+}
+
+/// w139a：沿类继承链（extends）查找带函数体的方法定义。接口默认方法不参与
+/// `iterator()` 产出物分类（接口静态类型下实现者未知，保守返回 None）。
+fn find_class_method<'a>(
+    program: &'a Program,
+    class_name: &str,
+    method: &str,
+    depth: usize,
+) -> Option<&'a crate::ast::Function> {
+    if depth > 16 {
+        return None;
+    }
+    let c = program
+        .classes
+        .iter()
+        .find(|c| c.name == class_name)
+        .or_else(|| {
+            let base = class_name.split('$').next().unwrap_or(class_name);
+            program.classes.iter().find(|c| c.name == base)
+        })?;
+    if let Some(m) = c.methods.iter().find(|m| {
+        m.has_body
+            && (m.func.name == method
+                || m.func.name.rsplit('.').next().map_or(false, |s| s == method))
+    }) {
+        return Some(&m.func);
+    }
+    if let Some(p) = &c.extends {
+        return find_class_method(program, p, method, depth + 1);
+    }
+    None
+}
+
+/// w139a：判定某类型作为 `iterator()` 接收者时，产出的迭代器对象形态。
+fn classify_iter_receiver_ty(
+    cd: &ClassDispatchInfo,
+    program: &Program,
+    ty: &Type,
+    depth: usize,
+) -> Option<IterProducerKind> {
+    match ty {
+        Type::Array(_) | Type::VArray(_, _) => Some(IterProducerKind::Builtin),
+        Type::Struct(n, _) if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList" => {
+            Some(IterProducerKind::Builtin)
+        }
+        Type::Struct(n, _) => classify_iter_producer(cd, program, n, depth + 1),
+        _ => None,
+    }
+}
+
+/// w139a：分类用户类 `iterator()` 方法体的返回形态（Builtin / User）。
+/// 所有返回路径一致才给出结论；任一返回路径无法静态判定（或相互矛盾）返回 None。
+/// 典型：
+/// - `return data.iterator()`（data: Array/VArray/ArrayList）→ Builtin；
+/// - `return ArrIter<T>(data)`（ArrIter 实现 Iterator）→ User；
+/// - `return inner.iterator()`（inner: Iterable 接口）→ Unknown（None）。
+fn classify_iter_producer(
+    cd: &ClassDispatchInfo,
+    program: &Program,
+    class_name: &str,
+    depth: usize,
+) -> Option<IterProducerKind> {
+    if depth > 8 {
+        return None;
+    }
+    let def = program
+        .classes
+        .iter()
+        .find(|c| c.name == class_name)
+        .or_else(|| {
+            let base = class_name.split('$').next().unwrap_or(class_name);
+            program.classes.iter().find(|c| c.name == base)
+        })?;
+    let m = find_class_method(program, class_name, "iterator", 0)?;
+    let mut rets: Vec<&crate::ast::Expr> = Vec::new();
+    let n = m.body.len();
+    for (i, s) in m.body.iter().enumerate() {
+        match s {
+            crate::ast::Stmt::Return(Some(e)) => rets.push(e),
+            crate::ast::Stmt::Expr(e) if i + 1 == n => rets.push(e),
+            _ => {}
+        }
+    }
+    if rets.is_empty() {
+        return None;
+    }
+    let mut kind: Option<IterProducerKind> = None;
+    for e in rets {
+        let k = classify_iter_ret_expr(cd, program, def, e, depth)?;
+        match kind {
+            Some(prev) if prev != k => return None,
+            _ => kind = Some(k),
+        }
+    }
+    kind
+}
+
+/// w139a：分类单条 `iterator()` 返回表达式的产出形态。
+fn classify_iter_ret_expr(
+    cd: &ClassDispatchInfo,
+    program: &Program,
+    def: &crate::ast::ClassDef,
+    e: &crate::ast::Expr,
+    depth: usize,
+) -> Option<IterProducerKind> {
+    use crate::ast::Expr as E;
+    match e {
+        E::MethodCall {
+            object,
+            method,
+            args,
+            ..
+        } if method == "iterator" && args.is_empty() => {
+            let oty = match object.as_ref() {
+                E::Var(n) if n == "this" || n == "self" => {
+                    Some(Type::Struct(def.name.clone(), vec![]))
+                }
+                E::Var(n) => def
+                    .fields
+                    .iter()
+                    .find(|f| &f.name == n)
+                    .map(|f| f.ty.clone()),
+                _ => None,
+            }?;
+            classify_iter_receiver_ty(cd, program, &oty, depth)
+        }
+        E::ConstructorCall { name, .. } | E::Call { name, .. } => {
+            if cd.is_subtype(name, "Iterator") {
+                Some(IterProducerKind::User)
+            } else {
+                None
+            }
+        }
+        E::Var(n) => {
+            if n == "this" || n == "self" {
+                return if cd.is_subtype(&def.name, "Iterator") {
+                    Some(IterProducerKind::User)
+                } else {
+                    None
+                };
+            }
+            let ty = def.fields.iter().find(|f| &f.name == n)?.ty.clone();
+            match &ty {
+                Type::Struct(n2, _) if cd.is_subtype(n2, "Iterator") => {
+                    Some(IterProducerKind::User)
+                }
+                _ => None,
+            }
+        }
+        E::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let a = classify_iter_ret_expr(cd, program, def, then_branch, depth)?;
+            let eb = else_branch.as_ref()?;
+            let b = classify_iter_ret_expr(cd, program, def, eb, depth)?;
+            if a == b {
+                Some(a)
+            } else {
+                None
+            }
+        }
+        E::Block(stmts, tail) => {
+            let mut kind: Option<IterProducerKind> = None;
+            let bn = stmts.len();
+            let mut push = |x: &crate::ast::Expr| -> Option<()> {
+                let k = classify_iter_ret_expr(cd, program, def, x, depth)?;
+                match kind {
+                    Some(prev) if prev != k => None,
+                    _ => {
+                        kind = Some(k);
+                        Some(())
+                    }
+                }
+            };
+            for (i, s) in stmts.iter().enumerate() {
+                match s {
+                    crate::ast::Stmt::Return(Some(x)) => push(x)?,
+                    crate::ast::Stmt::Expr(x) if i + 1 == bn => push(x)?,
+                    _ => {}
+                }
+            }
+            if let Some(t) = tail {
+                push(t)?;
+            }
+            kind
+        }
+        _ => None,
+    }
+}
+
 pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // w58a：若程序未自定义 `Exception` 类，注入合成基类
     //（字段 `message: String` + `init(message)`）。使 `Exception.message`、
@@ -2961,6 +3172,17 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             pe.push((p.clone(), args));
         }
         class_dispatch.iface_parent_args.insert(it.name.clone(), pe);
+    }
+    // w139a：登记用户 Iterable 实现的 `iterator()` 产出物形态（见
+    // `iter_producer_builtin`）。在类/接口层次图（supers/supertype_args）建好后进行。
+    {
+        let mut kinds: HashMap<String, bool> = HashMap::new();
+        for c in &program.classes {
+            if let Some(k) = classify_iter_producer(&class_dispatch, program, &c.name, 0) {
+                kinds.insert(c.name.clone(), k == IterProducerKind::Builtin);
+            }
+        }
+        class_dispatch.iter_producer_builtin = kinds;
     }
     // w67a：结构体实现的接口（`struct Wrap<T> <: Container<T>`）。解析器把结构体的
     // `<: I1 & I2` 记入 constraints（param = 结构体名，bounds = 接口名）。结构体实例

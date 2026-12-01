@@ -19602,13 +19602,31 @@ fn check_ctor_call_ambiguity(program: &Program, errors: &mut Vec<SemanticError>)
             p.default.is_some() || named.iter().any(|(n, _)| n == &p.name)
         })
     }
-    fn sig_collision(cands: &[&InitDef], nargs: usize) -> bool {
+    /// b139b：按「已给实参（位置 + 命名）在每个候选上的对应形参类型」比较两个
+    /// 候选签名是否相同。位置实参取 `params[k]`，命名实参按形参名匹配（cjc 命名
+    /// 实参可与声明顺序不同，如 `init(b: String, a: Int64)` 的 `S(a: 1, b: "s")`）。
+    fn sig_collision(cands: &[&InitDef], args: &[Expr], named: &[(String, Expr)]) -> bool {
         for i in 0..cands.len() {
             for j in (i + 1)..cands.len() {
-                let same = (0..nargs).all(|k| {
-                    cands[i].params.get(k).map(|p| &p.ty)
-                        == cands[j].params.get(k).map(|p| &p.ty)
-                });
+                let mut same = true;
+                for k in 0..args.len() {
+                    if cands[i].params.get(k).map(|p| &p.ty)
+                        != cands[j].params.get(k).map(|p| &p.ty)
+                    {
+                        same = false;
+                        break;
+                    }
+                }
+                if same {
+                    for (n, _) in named {
+                        let ti = cands[i].params.iter().find(|p| &p.name == n).map(|p| &p.ty);
+                        let tj = cands[j].params.iter().find(|p| &p.name == n).map(|p| &p.ty);
+                        if ti != tj {
+                            same = false;
+                            break;
+                        }
+                    }
+                }
                 if same {
                     return true;
                 }
@@ -19617,19 +19635,18 @@ fn check_ctor_call_ambiguity(program: &Program, errors: &mut Vec<SemanticError>)
         false
     }
     fn ambiguous(inits: &[&InitDef], args: &[Expr], named: &[(String, Expr)]) -> bool {
-        // b138b：带命名实参的调用由 cjc 按命名实参的静态类型解析（如
-        // `Test<T,T>(x: Parent())` 在 `init(x!: Parent)` / `init(x!: Child)`
-        // 间按类型选择），本判定不做类型比较——保守跳过，避免误拒正例
-        // （a04_02 类重载矩阵）。
-        if !named.is_empty() {
-            return false;
-        }
+        // b139b：命名实参调用纳入同一判定通道。cjc 1.0.5 实测：
+        // - `init(x!: Int64)` + `init(x!: Int64, y!: Int64 = 5)`，`Box(x: 1)` → ambiguous；
+        // - 重排形参（`init(a!: Int64, b!: String)` + `init(b!: String, a!: Int64)`）
+        //   的 `S(a: 1, b: "s")` → ambiguous（按名映射后类型逐一相同）；
+        // - 不同类型（`init(x!: Parent)` / `init(x!: Child)`）→ 按命名实参静态类型
+        //   解析，接受。故仅当已给实参在各候选上的对应形参类型逐一相同才判歧义。
         let cands: Vec<&InitDef> = inits
             .iter()
             .copied()
             .filter(|i| accepts(i, args, named))
             .collect();
-        cands.len() >= 2 && sig_collision(&cands, args.len())
+        cands.len() >= 2 && sig_collision(&cands, args, named)
     }
     fn delegation_of(s: &Stmt) -> Option<(bool, Vec<Expr>, Vec<(String, Expr)>)> {
         let e = match s {
@@ -42258,6 +42275,24 @@ mod tests {
             Ok(()) => panic!("非法程序未被拒绝: {}", source),
             Err(errs) => errs,
         }
+    }
+
+    // b139b：命名实参构造重载歧义（check_ctor_call_ambiguity 命名实参通道）。
+    #[test]
+    fn test_b139b_named_ctor_ambiguity() {
+        // 首形参类型相同 + 多余形参有默认值 → 歧义。
+        let errs = assert_invalid(
+            "class Box {\n init(x!: Int64) { }\n init(x!: Int64, y!: Int64 = 5) { }\n}\nmain() { Box(x: 1) }",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("歧义")),
+            "期望歧义错误，实际: {:?}",
+            errs
+        );
+        // 命名实参静态类型可区分（Parent / Child）→ 接受。
+        assert_valid(
+            "open class P {}\nclass C <: P {}\nclass Box {\n init(x!: P) { }\n init(x!: C) { }\n}\nmain() { let p: P = P()\n Box(x: p) }",
+        );
     }
 
     // w104d：@Derive[Hashable, Equatable] 合成的 hashCode/op_eq 使派生 struct 可作

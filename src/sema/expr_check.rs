@@ -1659,6 +1659,17 @@ struct Checker<'a> {
     /// `Box<Int64>` 等）的变量名 → 其 AST 类型（保留完整类型实参）。用于
     /// 泛型容器实参不变性判定。每个函数开始时清空。
     cur_generic_ann: HashMap<String, Type>,
+    /// w139a：局部绑定名 → 用户泛型类型的显式类型实参（`let d = D<Int64>(…)` /
+    /// `let d: D<Int64> = …`）。for-in 元素类型由使用点实参代入（此前无使用点
+    /// 实参时保守 Unknown，循环体类型核验过宽）。
+    cur_user_ty_args: HashMap<String, Vec<Type>>,
+    /// b139b：当前正在检查的类的字段名 → 声明类型参数名（`var v: T`）。
+    /// 方法/构造器体内字段读取（不带 `this.`）同样按类型参数 T 参与
+    /// 无上界泛型运算符核验。进入类检查时设置，退出恢复。
+    cur_class_field_tps: HashMap<String, String>,
+    /// b139b：当前函数形参名 → `Array<T>` 元素类型参数名（`arr: Array<T>`）。
+    /// 供 for-in 循环变量继承元素类型参数 T，参与无上界泛型运算符核验。
+    cur_array_elem_tps: HashMap<String, String>,
     /// w118a（followup 3）：当前是否在 `println`/`print`/`eprintln`/`eprint` 的
     /// 实参位置求值。cjc 1.0.5 在泛型实参上下文允许 `??` 右操作数与 Option 载荷
     /// 类型不一致（如 `println(o ?? 0 == 3)`：按运行期分支打印载荷或右值本身），
@@ -3599,6 +3610,9 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         cur_elem_tys: HashMap::new(),
         cur_cont_tys: HashMap::new(),
         cur_generic_ann: HashMap::new(),
+        cur_user_ty_args: HashMap::new(),
+        cur_class_field_tps: HashMap::new(),
+        cur_array_elem_tps: HashMap::new(),
         coalesce_print_ctx: 0,
         named_call_sigs: collect_named_call_sigs(program),
         user_parents,
@@ -3775,6 +3789,22 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
     checker.cur_owner = None;
     for cls in &program.classes {
         let prev_class = checker.cur_class.replace(cls.name.clone());
+        // b139b：登记声明类型为类类型参数（`var v: T`）的字段，供方法体内
+        // 字段读取参与无上界泛型运算符核验。
+        let saved_field_tps = std::mem::take(&mut checker.cur_class_field_tps);
+        checker.cur_class_field_tps = cls
+            .fields
+            .iter()
+            .filter_map(|f| match &f.ty {
+                Type::TypeParam(tp) => Some((f.name.clone(), tp.clone())),
+                Type::Struct(tp, a)
+                    if a.is_empty() && cls.type_params.contains(tp) =>
+                {
+                    Some((f.name.clone(), tp.clone()))
+                }
+                _ => None,
+            })
+            .collect();
         // 类字段先入作用域，避免方法体内同名字段被解析成同名全局变量。
         // 字段可变性来自声明（`var` 可写，`let`/`const` 不可写）。
         let mut fields: HashMap<String, VarInfo> = cls
@@ -3962,6 +3992,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             checker.scopes.pop();
         }
         checker.cur_class = prev_class;
+        checker.cur_class_field_tps = saved_field_tps;
     }
         for iface in &program.interfaces {
         let prev_iface = checker.cur_interface.replace(iface.name.clone());
@@ -8935,13 +8966,37 @@ impl<'a> Checker<'a> {
         self.cur_cont_tys.clear();
         // w115a：泛型容器标注表按函数作用域重置。
         self.cur_generic_ann.clear();
+        // w139a：用户泛型类型显式实参表同样按函数作用域重置。
+        self.cur_user_ty_args.clear();
         // w98c(NS12 推广)：类型参数变量表按函数作用域重置，避免前一方法的
         // 同名形参（`x: T`）在另一方法体的同名无类型变量上误触发。
         self.tp_vars.clear();
+        // b139b：`Array<T>` 形参的元素类型参数表按函数作用域重置。
+        self.cur_array_elem_tps.clear();
+        // b139b：类字段声明类型为类型参数时（`var v: T`），方法/构造器体内的
+        // 字段读取参与无上界泛型运算符核验；形参登记在后，同名时形参优先。
+        for (n, tp) in self.cur_class_field_tps.clone() {
+            self.tp_vars.insert(n, tp);
+        }
         for p in params {
             // w89a(n06)：登记「变量名 → 声明类型参数名」，供无上界泛型比较判定。
             if let Type::TypeParam(tp) = &p.ty {
                 self.tp_vars.insert(p.name.clone(), tp.clone());
+            }
+            // b139b：记录 `Array<T>` 形参的元素类型参数，供 for-in 循环变量继承。
+            if let Type::Array(inner) = &p.ty {
+                let elem_tp = match &**inner {
+                    Type::TypeParam(t) => Some(t.clone()),
+                    Type::Struct(t, a)
+                        if a.is_empty() && self.active_tp_bounds.contains_key(t) =>
+                    {
+                        Some(t.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(t) = elem_tp {
+                    self.cur_array_elem_tps.insert(p.name.clone(), t);
+                }
             }
             // w97c(NS12)：解析器可能把裸类型形参记为 `Struct("T", [])`；当 T
             // 是当前函数/接口的已知类型参数时同样登记，供类型参数运算判定。
@@ -9079,15 +9134,61 @@ impl<'a> Checker<'a> {
 
     // ─── 语句 ────────────────────────────────────────────────────────────
 
+    /// w139a：局部绑定的用户泛型类型显式实参。注释类型（`let d: D<Int64>`）优先；
+    /// 否则取构造调用 `D<Int64>(…)` 的类型实参。仅当名字是本地用户类型
+    /// （class/struct/enum/interface）且实参全为具体类型时登记；含类型形参的
+    /// 实参不登记（保持保守 Unknown）。
+    fn user_ty_args_from(&self, ann: Option<&Type>, value: &Expr) -> Option<Vec<Type>> {
+        let ok = |name: &str, tas: &[Type]| -> Option<Vec<Type>> {
+            if tas.is_empty() {
+                return None;
+            }
+            if !(self.type_kinds.contains_key(name)
+                || name == "Iterator"
+                || name == "Iterable")
+            {
+                return None;
+            }
+            if tas.iter().any(|t| matches!(t, Type::TypeParam(_))) {
+                return None;
+            }
+            Some(tas.to_vec())
+        };
+        if let Some(Type::Struct(n, args)) = ann {
+            if let Some(v) = ok(n, args) {
+                return Some(v);
+            }
+        }
+        match value {
+            Expr::ConstructorCall { name, type_args: Some(tas), .. }
+            | Expr::Call { name, type_args: Some(tas), .. } => ok(name, tas),
+            _ => None,
+        }
+    }
+
     /// w137b：泛型用户迭代器的 for-in 元素类型 —— 按使用点的单态实参代入。
     ///
     /// `class GI<T> <: Iterator<T>` 的声明处元素类型是 `T`；只有 `for (x in
     /// GI<Int64>(…))` 才能确定 x 为 Int64。支持直接构造/调用（`GI<Int64>(…)`）
     /// 与其 `.iterator()`（Iterable 形态）。实参个数不符或类型实参缺失（如泛型
     /// 函数内的 `GI<T>(…)`）时返回 `Unknown` 保守放行，不误报为用户类型运算。
+    ///
+    /// w139a：使用点为本地变量（`let d = GI<Int64>(…); for (x in d)`）时，
+    /// 从 `cur_user_ty_args` 取绑定的显式实参代入（此前无使用点实参 → Unknown，
+    /// 循环体类型核验过宽）。
     fn resolve_generic_iterable_elem(&self, name: &str, iterable: &Expr) -> Option<Ty> {
         let (tps, tmpl) = self.iterable_elem_generic.get(name)?.clone();
-        let tas = forin_type_args_from_expr(iterable);
+        let tas = forin_type_args_from_expr(iterable).or_else(|| {
+            let v = match iterable {
+                Expr::Var(v) => Some(v),
+                Expr::MethodCall { object, .. } => match object.as_ref() {
+                    Expr::Var(v) => Some(v),
+                    _ => None,
+                },
+                _ => None,
+            }?;
+            self.cur_user_ty_args.get(v).cloned()
+        });
         if let Some(tas) = tas {
             if tas.len() == tps.len() {
                 let subst: HashMap<String, Type> =
@@ -9151,6 +9252,11 @@ impl<'a> Checker<'a> {
                     // 供后续调用实参的泛型实参不变性判定。
                     if let Some(gt) = self.generic_ann_from(ty.as_ref(), value) {
                         self.cur_generic_ann.insert(bn.clone(), gt);
+                    }
+                    // w139a：登记用户泛型类型的显式类型实参（`let d = D<Int64>(…)`
+                    // / `let d: D<Int64> = …`），供后续 `for (x in d)` 代入元素类型。
+                    if let Some(tas) = self.user_ty_args_from(ty.as_ref(), value) {
+                        self.cur_user_ty_args.insert(bn.clone(), tas);
                     }
                 }
                 if ann_ty.is_none() {
@@ -9293,6 +9399,11 @@ impl<'a> Checker<'a> {
                     // 供后续调用实参的泛型实参不变性判定。
                     if let Some(gt) = self.generic_ann_from(ty.as_ref(), value) {
                         self.cur_generic_ann.insert(bn.clone(), gt);
+                    }
+                    // w139a：登记用户泛型类型的显式类型实参（`let d = D<Int64>(…)`
+                    // / `let d: D<Int64> = …`），供后续 `for (x in d)` 代入元素类型。
+                    if let Some(tas) = self.user_ty_args_from(ty.as_ref(), value) {
+                        self.cur_user_ty_args.insert(bn.clone(), tas);
                     }
                 }
                 if ann_ty.is_none() {
@@ -9568,8 +9679,7 @@ impl<'a> Checker<'a> {
                         ));
                     }
                 }
-                let elem_ty = match iter_ty {
-                    // 数组迭代变量类型即元素类型（2.2.1）。
+                let elem_ty = match iter_ty {                    // 数组迭代变量类型即元素类型（2.2.1）。
                     Ty::Array(elem) => (*elem).clone(),
                     Ty::Unknown | Ty::Agg("range") | Ty::Agg("array") => match iterable {
                         // Range 迭代变量类型无法可靠确定（字面量后缀在词法中已剥离），
@@ -9600,6 +9710,34 @@ impl<'a> Checker<'a> {
                         .unwrap_or(Ty::User(name)),
                     other => other,
                 };
+                // b139b：`for (x in arr)` 且 arr 的静态 AST 类型为泛型容器
+                // （如 `Array<T>` / `ArrayList<T>`）时，循环变量继承元素类型参数 T，
+                // 供循环体内无上界类型参数的 ==/!= 核验（b138c g15 残余）。
+                // 仅当元素类型无法静态确定时启用，避免覆盖已知具体类型。
+                let mut loop_tp_backup: Option<(String, Option<String>)> = None;
+                if elem_ty == Ty::Unknown {
+                    if let Expr::Var(n) = iterable {
+                        let tp = self.cur_array_elem_tps.get(n).cloned().or_else(|| {
+                            self.cur_generic_ann.get(n).and_then(|t| match t {
+                                Type::Struct(_, targs) => match targs.first() {
+                                    Some(Type::TypeParam(t)) => Some(t.clone()),
+                                    Some(Type::Struct(t, a))
+                                        if a.is_empty()
+                                            && self.active_tp_bounds.contains_key(t) =>
+                                    {
+                                        Some(t.clone())
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            })
+                        });
+                        if let Some(tp) = tp {
+                            let prev = self.tp_vars.insert(var.clone(), tp);
+                            loop_tp_backup = Some((var.clone(), prev));
+                        }
+                    }
+                }
                 // 3.2.3.2(22)/(23)：for-in 循环变量不能再由循环体内（同层）的
                 // let/var/const 声明遮蔽（嵌套 for-in 复用同一变量名是合法的）。
                 if body_binding_declares_name(body, var.as_str()) {
@@ -9630,6 +9768,17 @@ impl<'a> Checker<'a> {
                 self.loop_depth -= 1;
                 self.cond_depth -= 1;
                 self.scopes.pop();
+                // b139b：恢复循环变量可能覆盖的 tp_vars 条目。
+                if let Some((name, prev)) = loop_tp_backup {
+                    match prev {
+                        Some(p) => {
+                            self.tp_vars.insert(name, p);
+                        }
+                        None => {
+                            self.tp_vars.remove(&name);
+                        }
+                    }
+                }
             }
             Stmt::WhileLet {
                 pattern,
@@ -14750,8 +14899,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// 12.2(1)：`throw e` 中 e 的类型必须是 `Exception` 或 `Error`（含其子类）。
-    /// 仅在类型可静态确定为“非异常”时报错；未知类型（内建/泛型/调用结果）保守跳过。
+    /// 12.2(1)：`throw e` 中 e 的类型必须是 `Exception` 或 `Error`（含其子类）。    /// 仅在类型可静态确定为“非异常”时报错；未知类型（内建/泛型/调用结果）保守跳过。
     fn check_throw_operand(&mut self, t: &Ty) {
         let bad = match t {
             Ty::Unknown | Ty::Option(_) => false,
@@ -14802,6 +14950,57 @@ impl<'a> Checker<'a> {
                 .get(b)
                 .map_or(false, |s| s.contains(op_name))
         }) {
+            return;
+        }
+        self.err(format!(
+            "invalid binary operator '{}' on type 'Generics-{}' and 'Generics-{}'（14.1.2(4)）",
+            bin_symbol(op),
+            tl,
+            tr
+        ));
+    }
+
+    /// b139b：无上界泛型类型参数上的 `==` / `!=` 非法。cjc 1.0.5 实测：
+    /// `func f<T>(a: T, b: T): Bool { a == b }` → `invalid binary operator '=='
+    /// on type 'Generics-T' and 'Generics-T'`；`where T <: Equatable<T>` 接受；
+    /// `where T <: Comparable<T>` 亦接受（Comparable 继承 Equatable）。
+    /// 仅当两侧均为形如 `a: T` 的类型参数变量时判定；上界须提供 `op_eq`
+    /// （标准库 Equatable/Comparable 未在本地程序解析，按接口名兜底）。
+    fn check_generic_tp_eq(&mut self, op: &BinOp, left: &Expr, right: &Expr, lt: &Ty, rt: &Ty) {
+        if *lt != Ty::Unknown || *rt != Ty::Unknown {
+            return;
+        }
+        let (Expr::Var(l), Expr::Var(r)) = (left, right) else {
+            return;
+        };
+        let (Some(tl), Some(tr)) = (self.tp_vars.get(l).cloned(), self.tp_vars.get(r).cloned())
+        else {
+            return;
+        };
+        if tl != tr {
+            return;
+        }
+        let Some(bounds) = self.active_tp_bounds.get(&tl).cloned() else {
+            return;
+        };
+        // b139b：上界若是本地程序未解析的接口（std 导入接口，如
+        // `ArbitraryRange<T>`），无法判定其是否继承 Equatable —— 保守放行，
+        // 避免误伤 std 正例（arbitrary_range_*）。
+        let known = |b: &String| {
+            self.owner_members.contains_key(b) || b == "Equatable" || b == "Comparable"
+        };
+        if bounds.iter().any(|b| !known(b)) {
+            return;
+        }
+        let provided = bounds.iter().any(|b| {
+            b == "Equatable"
+                || b == "Comparable"
+                || self
+                    .owner_members
+                    .get(b)
+                    .map_or(false, |s| s.contains(overload_name(op)))
+        });
+        if provided {
             return;
         }
         self.err(format!(
@@ -17466,6 +17665,15 @@ impl<'a> Checker<'a> {
                                 .to_string(),
                         );
                     }
+                    // b139b：`|` 连接的子模式须同类（cjc 1.0.5 实测口径）。
+                    match or_pattern_kind_mismatch(&arm.pattern, &self.enum_variants) {
+                        Some(1) => self.err(
+                            "patterns connected by '|' should be of the same kind（4.4.1.3）"
+                                .to_string(),
+                        ),
+                        Some(2) => self.err("mismatched types".to_string()),
+                        _ => {}
+                    }
                     self.scopes.push(scope);
                     if let Some(g) = &arm.guard {
                         // 4.4.3(3)：模式守卫必须是 Bool 表达式。仅在静态类型
@@ -19232,6 +19440,11 @@ impl<'a> Checker<'a> {
                         rt.name()
                     ));
                 }
+                // b139b：无上界泛型类型参数上的 ==/!= 非法（cjc：
+                // `invalid binary operator '==' on type 'Generics-T'`）。
+                if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                    self.check_generic_tp_eq(op, left, right, lt, rt);
+                }
                 // w89a（n06）：无上界泛型类型参数上的关系运算非法（cjc：
                 // `invalid binary operator '<' on type 'Generics-T'`）。仅当两侧
                 // 操作数均为形如 `a: T` 的类型参数变量、且 T 无任何上界时判定；
@@ -20058,6 +20271,50 @@ fn or_pattern_has_binding(pattern: &Pattern, variants: &HashSet<String>) -> bool
         }
         _ => false,
     }
+}
+
+/// b139b：`|` 连接的子模式须同类（cjc 1.0.5：`patterns connected by '|'
+/// should be of the same kind`）。实测口径：
+/// - 字面量并列须同一字面量类型（`1 | 2` 合法；`1 | 2.0`/`1 | "s"` 报
+///   `mismatched types`）；
+/// - 通配符只能与通配符并列（`_ | _` 合法；`_ | 1`、`_ | Red` 非法）；
+/// - 枚举常量并列、变体模式并列（`A(1) | B(2)`、`Some(_) | None`）合法；
+/// - 类型测试并列（`_: Int64 | _: Float64`）合法，不能与字面量混用。
+/// 返回 1 = same-kind 错误，2 = 字面量类型不一致（mismatched types）。
+fn or_pattern_kind_mismatch(p: &Pattern, variants: &HashSet<String>) -> Option<u8> {
+    fn kind(p: &Pattern, variants: &HashSet<String>) -> Option<u8> {
+        match p {
+            Pattern::Wildcard => Some(0),
+            Pattern::Literal(Literal::Integer(_)) => Some(1),
+            Pattern::Literal(Literal::Float(_)) => Some(2),
+            Pattern::Literal(Literal::Bool(_)) => Some(3),
+            Pattern::Literal(Literal::String(_)) => Some(4),
+            Pattern::Literal(Literal::Rune(_)) => Some(5),
+            Pattern::TypeTest { .. } => Some(6),
+            // 枚举模式（无载荷常量标识符与带载荷变体模式）同属一类：
+            // `case A | B(1)`、`A(1) | B(2)` 均为 cjc 1.0.5 接受的常量并列。
+            Pattern::Variant { .. } => Some(7),
+            Pattern::Binding(n) if variants.contains(n) => Some(7),
+            _ => None,
+        }
+    }
+    let Pattern::Or(ps) = p else {
+        return None;
+    };
+    let Some(first) = ps.first().and_then(|q| kind(q, variants)) else {
+        return None;
+    };
+    for q in ps.iter().skip(1) {
+        // 无法分类的子模式保守跳过（不判冲突）。
+        let Some(k) = kind(q, variants) else {
+            return None;
+        };
+        if k != first {
+            let lit = |x: u8| (1..=5).contains(&x);
+            return Some(if lit(first) && lit(k) { 2 } else { 1 });
+        }
+    }
+    None
 }
 
 /// 模式（含嵌套）是否绑定了指定名字（用于循环变量遮蔽判定）。
@@ -24643,4 +24900,58 @@ mod tests {
             "不一致",
         );
     }
+
+    #[test]
+    fn test_b139b_generic_tp_eq_requires_bound() {
+        // cjc 1.0.5：无上界 T 的 ==/!= 拒收。
+        assert_err(
+            "func f<T>(a: T, b: T): Bool { return a == b }\nmain() { }",
+            "invalid binary operator '=='",
+        );
+        assert_err(
+            "func f<T>(a: T, b: T): Bool { return a != b }\nmain() { }",
+            "invalid binary operator '!='",
+        );
+        // 有 Equatable / Comparable 上界放行。
+        assert_ok(
+            "func f<T>(a: T, b: T): Bool where T <: Equatable<T> { return a == b }\nmain() { }",
+        );
+        assert_ok(
+            "func f<T>(a: T, b: T): Bool where T <: Comparable<T> { return a == b }\nmain() { }",
+        );
+        // 泛型类字段读取同样参与判定。
+        assert_err(
+            "class Box<T> {\n var v: T\n init(x: T) { v = x }\n func same(o: T): Bool { return v == o }\n}\nmain() { }",
+            "invalid binary operator '=='",
+        );
+        // for-in 循环变量继承 Array<T> 元素类型参数。
+        assert_err(
+            "func c<T>(a: Array<T>, v: T): Bool {\n for (x in a) { if (x == v) { return true } }\n return false }\nmain() { }",
+            "invalid binary operator '=='",
+        );
+        assert_ok(
+            "func c<T>(a: Array<T>, v: T): Bool where T <: Equatable<T> {\n for (x in a) { if (x == v) { return true } }\n return false }\nmain() { }",
+        );
+    }
+
+    #[test]
+    fn test_b139b_or_pattern_same_kind() {        // 通配符不能与常量并列。
+        assert_err(
+            "main() { let v = 1; match (v) { case _ | 1 => 0 case _ => 1 } }",
+            "same kind",
+        );
+        assert_err(
+            "enum Color { Red | Green }\nmain() { let c = Color.Red; match (c) { case _ | Red => 0 case _ => 1 } }",
+            "same kind",
+        );
+        // 同字面量类型并列合法；通配符与通配符并列合法。
+        assert_ok("main() { let v = 1; match (v) { case 1 | 2 => 0 case _ => 1 } }");
+        assert_ok("main() { let v = 1; match (v) { case _ | _ => 0 } }");
+        // 不同字面量类型并列报 mismatched types。
+        assert_err(
+            "main() { let v: Any = 1; match (v) { case 1 | 2.0 => 0 case _ => 1 } }",
+            "mismatched types",
+        );
+    }
+
 }
