@@ -4638,6 +4638,34 @@ main() {
         assert_eq!(items, &vec!["macros.*".to_string(), "assert.Assert".to_string()]);
     }
 
+    // w129b：完全分组写法 `import {a.b.*, c.d.E, p.F as G}` 须完整保留各项
+    // （此前只保留首项路径，跨包可见性校验因此误报“未导入”）。
+    #[test]
+    fn test_w129b_leading_brace_group_import_items() {
+        let program = parse_ok("package p\nimport {a.b.*, c.d.E, p2.F as G}\nmain() { }");
+        assert_eq!(program.imports.len(), 1);
+        let imp = &program.imports[0];
+        assert!(imp.module_path.is_empty(), "完全分组写法的 module_path 应为空");
+        let items = imp.items.as_ref().expect("分组导入项");
+        for want in ["a.b.*", "c.d.E", "p2.F", "G"] {
+            assert!(items.iter().any(|s| s == want), "missing item {}", want);
+        }
+    }
+
+    // w129b：`import {}` 空分组非法（cjc 实测 "expected a name after this, found '}'"）。
+    #[test]
+    fn test_w129b_empty_group_import_rejected() {
+        assert!(parse_err("package p\nimport {}\nmain() { }"));
+    }
+
+    // w129b：完全分组写法中后续项导入本包声明 → 自导入非法（11.1.3(15)）。
+    #[test]
+    fn test_w129b_leading_brace_group_self_import_rejected() {
+        assert!(parse_err("package p\nimport {a.b.X, p.Y}\nmain() { }"));
+        // 仅导入其它包时不应误报。
+        assert!(!parse_err("package p\nimport {a.b.X, c.d.Y}\nmain() { }"));
+    }
+
     #[test]
     fn test_w5c_var_constructor_pattern() {
         // 单构造器枚举允许不可反驳的构造器模式绑定

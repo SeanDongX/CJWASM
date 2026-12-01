@@ -4373,102 +4373,267 @@ impl CHIRCodeGen {
         f
     }
 
-    /// exp(x) via Taylor series (20 iterations)
+    /// exp(x)：先做区间缩减 k = round(x/ln2)、r = x - k·ln2（|r| ≤ ln2/2），
+    /// Taylor 展开 exp(r)（24 项）后乘 2^k（按 2^(k-1)×2 组装，k=1024 也可表示）。
+    ///
+    /// w129c：旧版直接对 x 展开 20 项 Taylor，`exp(10)`/`exp(100)`/`exp(-10)` 与
+    /// cjc（libm）偏离；`exp(1000)` 甚至给出有限值。域外按 cjc 返回 inf/0。
     fn build_rt_math_exp() -> wasm_encoder::Function {
+        use wasm_encoder::{BlockType, Instruction::*};
         let mut f = wasm_encoder::Function::new(vec![
-            (1, ValType::F64), // 1: term
-            (1, ValType::F64), // 2: sum
-            (1, ValType::F64), // 3: i
+            (1, ValType::F64), // 1: k
+            (1, ValType::F64), // 2: r
+            (1, ValType::I64), // 3: kk = k-1
+            (1, ValType::F64), // 4: term
+            (1, ValType::F64), // 5: sum
+            (1, ValType::F64), // 6: i
+            (1, ValType::F64), // 7: scale
         ]);
-        // sum = 1, term = 1, i = 1
-        f.instruction(&Instruction::F64Const(1.0));
-        f.instruction(&Instruction::LocalSet(2));
-        f.instruction(&Instruction::F64Const(1.0));
-        f.instruction(&Instruction::LocalSet(1));
-        f.instruction(&Instruction::F64Const(1.0));
-        f.instruction(&Instruction::LocalSet(3));
-        for _ in 0..20 {
-            // term = term * x / i
-            f.instruction(&Instruction::LocalGet(1));
-            f.instruction(&Instruction::LocalGet(0));
-            f.instruction(&Instruction::F64Mul);
-            f.instruction(&Instruction::LocalGet(3));
-            f.instruction(&Instruction::F64Div);
-            f.instruction(&Instruction::LocalSet(1));
-            // sum += term
-            f.instruction(&Instruction::LocalGet(2));
-            f.instruction(&Instruction::LocalGet(1));
-            f.instruction(&Instruction::F64Add);
-            f.instruction(&Instruction::LocalSet(2));
-            // i += 1
-            f.instruction(&Instruction::LocalGet(3));
-            f.instruction(&Instruction::F64Const(1.0));
-            f.instruction(&Instruction::F64Add);
-            f.instruction(&Instruction::LocalSet(3));
+        // NaN → NaN
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&F64Ne);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // x > 709.782712893384 → +inf（cjc exp 溢出为 inf）
+        f.instruction(&LocalGet(0));
+        f.instruction(&F64Const(709.782_712_893_384));
+        f.instruction(&F64Gt);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&F64Const(f64::INFINITY));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // x < -745.1332191019411 → 0.0（cjc exp 下溢为 0）
+        f.instruction(&LocalGet(0));
+        f.instruction(&F64Const(-745.133_219_101_941_1));
+        f.instruction(&F64Lt);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&F64Const(0.0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // k = nearest(x / ln2)
+        f.instruction(&LocalGet(0));
+        f.instruction(&F64Const(std::f64::consts::LOG2_E));
+        f.instruction(&F64Mul);
+        f.instruction(&F64Nearest);
+        f.instruction(&LocalSet(1));
+        // r = (x - k·ln2_hi) - k·ln2_lo（Cody-Waite 拆分，避免 k·ln2 的舍入在
+        // 大 k 时放大成 exp 结果的 ulp 级偏差）
+        const LN2_HI: f64 = 0.693_147_180_369_123_8;
+        const LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(&F64Const(LN2_HI));
+        f.instruction(&F64Mul);
+        f.instruction(&F64Sub);
+        f.instruction(&LocalGet(1));
+        f.instruction(&F64Const(LN2_LO));
+        f.instruction(&F64Mul);
+        f.instruction(&F64Sub);
+        f.instruction(&LocalSet(2));
+        // Horner 求 exp(r) = 1 + r/1·(1 + r/2·(… (1 + r/24)))
+        f.instruction(&F64Const(1.0));
+        f.instruction(&LocalSet(5));
+        for i in (1..=24).rev() {
+            f.instruction(&F64Const(1.0));
+            f.instruction(&LocalGet(2));
+            f.instruction(&F64Const(i as f64));
+            f.instruction(&F64Div);
+            f.instruction(&LocalGet(5));
+            f.instruction(&F64Mul);
+            f.instruction(&F64Add);
+            f.instruction(&LocalSet(5));
         }
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::End);
+        // kk = k - 1（整数）
+        f.instruction(&LocalGet(1));
+        f.instruction(&F64Const(1.0));
+        f.instruction(&F64Sub);
+        f.instruction(&I64TruncF64S);
+        f.instruction(&LocalSet(3));
+        // scale = 2^kk：
+        //   kk >= -1022：reinterpret((kk+1023)<<52)
+        //   kk <  -1022：reinterpret((kk+2045)<<52) * 2^-1022
+        f.instruction(&LocalGet(3));
+        f.instruction(&I64Const(-1022));
+        f.instruction(&I64GeS);
+        f.instruction(&If(BlockType::Result(ValType::F64)));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I64Const(1023));
+        f.instruction(&I64Add);
+        f.instruction(&I64Const(52));
+        f.instruction(&I64Shl);
+        f.instruction(&F64ReinterpretI64);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I64Const(2045));
+        f.instruction(&I64Add);
+        f.instruction(&I64Const(52));
+        f.instruction(&I64Shl);
+        f.instruction(&F64ReinterpretI64);
+        f.instruction(&F64Const(f64::from_bits(0x0010_0000_0000_0000))); // 2^-1022
+        f.instruction(&F64Mul);
+        f.instruction(&End);
+        f.instruction(&LocalSet(7));
+        // result = sum * scale * 2
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(7));
+        f.instruction(&F64Mul);
+        f.instruction(&F64Const(2.0));
+        f.instruction(&F64Mul);
+        f.instruction(&End);
         f
     }
 
     /// ln(x) via atanh series: 2 * atanh((x-1)/(x+1)), 40 iterations
+    /// ln(x)：先做指数抽取（x = m·2^k，m ∈ [1,2)；次正规额外乘 2^52 并修正 k），
+    /// 再用 atanh 级数 2·atanh((m-1)/(m+1))（40 项）求 ln(m)，最后加 k·ln2。
+    ///
+    /// w129c：旧版无区间缩减，`log(1000)`/`log(1e10)`/`log(1e-5)` 偏差显著，
+    /// `log(0)` 给出垃圾值。cjc 语义：log(0) = -inf、log(负数) = nan、
+    /// log(inf) = inf、NaN 透传。
     fn build_rt_math_log() -> wasm_encoder::Function {
+        use wasm_encoder::{BlockType, Instruction::*};
         let mut f = wasm_encoder::Function::new(vec![
-            (1, ValType::F64), // 1: y = (x-1)/(x+1)
-            (1, ValType::F64), // 2: y_sq
-            (1, ValType::F64), // 3: term
-            (1, ValType::F64), // 4: sum
-            (1, ValType::F64), // 5: i
+            (1, ValType::I64), // 1: bits
+            (1, ValType::F64), // 2: k
+            (1, ValType::F64), // 3: m
+            (1, ValType::F64), // 4: y = (m-1)/(m+1)
+            (1, ValType::F64), // 5: y_sq
+            (1, ValType::F64), // 6: term
+            (1, ValType::F64), // 7: sum
+            (1, ValType::F64), // 8: i
+            (1, ValType::F64), // 9: adjust (0 或 52)
         ]);
-        // y = (x - 1) / (x + 1)
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::F64Const(1.0));
-        f.instruction(&Instruction::F64Sub);
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::F64Const(1.0));
-        f.instruction(&Instruction::F64Add);
-        f.instruction(&Instruction::F64Div);
-        f.instruction(&Instruction::LocalSet(1));
-        // y_sq = y * y
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::F64Mul);
-        f.instruction(&Instruction::LocalSet(2));
-        // term = y, sum = y, i = 1
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::LocalSet(3));
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::LocalSet(4));
-        f.instruction(&Instruction::F64Const(1.0));
-        f.instruction(&Instruction::LocalSet(5));
+        // x == 0 → -inf
+        f.instruction(&LocalGet(0));
+        f.instruction(&F64Const(0.0));
+        f.instruction(&F64Eq);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&F64Const(f64::NEG_INFINITY));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // NaN 透传
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&F64Ne);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // x < 0 → nan
+        f.instruction(&LocalGet(0));
+        f.instruction(&F64Const(0.0));
+        f.instruction(&F64Lt);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&F64Const(f64::NAN));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // x == +inf → +inf
+        f.instruction(&LocalGet(0));
+        f.instruction(&F64Const(f64::INFINITY));
+        f.instruction(&F64Eq);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&F64Const(f64::INFINITY));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // adjust = 0；bits = reinterpret(x)
+        f.instruction(&F64Const(0.0));
+        f.instruction(&LocalSet(9));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I64ReinterpretF64);
+        f.instruction(&LocalSet(1));
+        // 次正规（指数域 0）：x *= 2^52，adjust = 52，重取 bits
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Const(52));
+        f.instruction(&I64ShrU);
+        f.instruction(&I64Const(2047));
+        f.instruction(&I64And);
+        f.instruction(&I64Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&F64Const(f64::from_bits(0x4330_0000_0000_0000))); // 2^52
+        f.instruction(&F64Mul);
+        f.instruction(&LocalSet(0));
+        f.instruction(&F64Const(52.0));
+        f.instruction(&LocalSet(9));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I64ReinterpretF64);
+        f.instruction(&LocalSet(1));
+        f.instruction(&End);
+        // k = ((bits >> 52) & 2047) - 1023
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Const(52));
+        f.instruction(&I64ShrU);
+        f.instruction(&I64Const(2047));
+        f.instruction(&I64And);
+        f.instruction(&I64Const(1023));
+        f.instruction(&I64Sub);
+        f.instruction(&F64ConvertI64S);
+        f.instruction(&LocalSet(2));
+        // m = reinterpret((bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000)
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Const(0x000F_FFFF_FFFF_FFFF));
+        f.instruction(&I64And);
+        f.instruction(&I64Const(0x3FF0_0000_0000_0000));
+        f.instruction(&I64Or);
+        f.instruction(&F64ReinterpretI64);
+        f.instruction(&LocalSet(3));
+        // y = (m - 1) / (m + 1)
+        f.instruction(&LocalGet(3));
+        f.instruction(&F64Const(1.0));
+        f.instruction(&F64Sub);
+        f.instruction(&LocalGet(3));
+        f.instruction(&F64Const(1.0));
+        f.instruction(&F64Add);
+        f.instruction(&F64Div);
+        f.instruction(&LocalSet(4));
+        // y_sq = y * y；term = y, sum = y, i = 1
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(4));
+        f.instruction(&F64Mul);
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalSet(6));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalSet(7));
+        f.instruction(&F64Const(1.0));
+        f.instruction(&LocalSet(8));
         for _ in 0..40 {
             // term *= y_sq
-            f.instruction(&Instruction::LocalGet(3));
-            f.instruction(&Instruction::LocalGet(2));
-            f.instruction(&Instruction::F64Mul);
-            f.instruction(&Instruction::LocalSet(3));
+            f.instruction(&LocalGet(6));
+            f.instruction(&LocalGet(5));
+            f.instruction(&F64Mul);
+            f.instruction(&LocalSet(6));
             // sum += term / (2*i + 1)
-            f.instruction(&Instruction::LocalGet(4));
-            f.instruction(&Instruction::LocalGet(3));
-            f.instruction(&Instruction::LocalGet(5));
-            f.instruction(&Instruction::F64Const(2.0));
-            f.instruction(&Instruction::F64Mul);
-            f.instruction(&Instruction::F64Const(1.0));
-            f.instruction(&Instruction::F64Add);
-            f.instruction(&Instruction::F64Div);
-            f.instruction(&Instruction::F64Add);
-            f.instruction(&Instruction::LocalSet(4));
+            f.instruction(&LocalGet(7));
+            f.instruction(&LocalGet(6));
+            f.instruction(&LocalGet(8));
+            f.instruction(&F64Const(2.0));
+            f.instruction(&F64Mul);
+            f.instruction(&F64Const(1.0));
+            f.instruction(&F64Add);
+            f.instruction(&F64Div);
+            f.instruction(&F64Add);
+            f.instruction(&LocalSet(7));
             // i += 1
-            f.instruction(&Instruction::LocalGet(5));
-            f.instruction(&Instruction::F64Const(1.0));
-            f.instruction(&Instruction::F64Add);
-            f.instruction(&Instruction::LocalSet(5));
+            f.instruction(&LocalGet(8));
+            f.instruction(&F64Const(1.0));
+            f.instruction(&F64Add);
+            f.instruction(&LocalSet(8));
         }
-        // result = 2 * sum
-        f.instruction(&Instruction::F64Const(2.0));
-        f.instruction(&Instruction::LocalGet(4));
-        f.instruction(&Instruction::F64Mul);
-        f.instruction(&Instruction::End);
+        // result = 2*sum + (k - adjust) * ln2
+        f.instruction(&F64Const(2.0));
+        f.instruction(&LocalGet(7));
+        f.instruction(&F64Mul);
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(9));
+        f.instruction(&F64Sub);
+        f.instruction(&F64Const(std::f64::consts::LN_2));
+        f.instruction(&F64Mul);
+        f.instruction(&F64Add);
+        f.instruction(&End);
         f
     }
 

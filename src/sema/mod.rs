@@ -5900,6 +5900,13 @@ fn collect_global_identifiers(program: &Program) -> HashSet<String> {
         }
         if let Some(items) = &imp.items {
             for it in items {
+                // w129b：完全分组写法保留点分项（`p.AuxTestA0201`），末段才是
+                // 裸名绑定；同时保留完整串以免影响现有按全串比对的使用点。
+                if let Some(seg) = it.rsplit('.').next() {
+                    if !seg.is_empty() && seg != "*" {
+                        g.insert(seg.to_string());
+                    }
+                }
                 g.insert(it.clone());
             }
         } else if let Some(last) = imp.module_path.last() {

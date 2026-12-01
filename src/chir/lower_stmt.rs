@@ -1822,20 +1822,57 @@ impl<'a> LoweringContext<'a> {
             inner.clone(),
             ValType::I32,
         );
-        let val = self.lower_expr(value)?;
+        // w129c：RHS 按字段声明类型降低——`a.b?.c = C()`（c: ?C）须隐式提升为
+        // Some(C())；此前裸 lower_expr 直接写入对象指针，读链按箱 tag 读取判为 None。
+        // 复合赋值 `o?.v += rhs` 被 parser 展开为 `o?.v = o?.v + rhs`，此处识别
+        // RHS 左操作数即本目标的可选链读形态，改为「载荷字段 op rhs」写入，避免
+        // 把 Option 盒指针参与算术（此前 `o?.v += 2` 得指针+2）。
+        let compound = Self::optional_field_compound_rhs(value, object, field);
+        let mut head_stmts: Vec<CHIRStmt> = Vec::new();
+        let (recv_obj, mut val): (crate::chir::CHIRExpr, crate::chir::CHIRExpr) =
+            if let Some((op, right)) = compound {
+                let rname = "__opt_cmpd_recv".to_string();
+                let ridx = self.alloc_local_typed(rname.clone(), ValType::I32);
+                self.local_ast_types.insert(rname.clone(), inner.clone());
+                head_stmts.push(CHIRStmt::Let { local_idx: ridx, value: recv.clone() });
+                let field_ast = crate::ast::Expr::Field {
+                    object: Box::new(crate::ast::Expr::Var(rname)),
+                    field: field.to_string(),
+                };
+                let bin = crate::ast::Expr::Binary {
+                    op: op.clone(),
+                    left: Box::new(field_ast),
+                    right: Box::new(right),
+                };
+                let v = self.lower_expr_expected(&bin, Some(&fty))?;
+                (
+                    crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Local(ridx),
+                        inner.clone(),
+                        ValType::I32,
+                    ),
+                    v,
+                )
+            } else {
+                (recv.clone(), self.lower_expr_expected(value, Some(&fty))?)
+            };
+        if let crate::ast::Type::Struct(sname, _) = &fty {
+            if self.is_value_struct(sname) {
+                val = self.copy_struct_value_typed(val, &fty)?;
+            }
+        }
+        val = self.coerce_value_to_any(val, Some(&fty));
         let val = self.insert_cast_if_needed(val, fw);
-        let assign = CHIRStmt::Assign {
-            target: crate::chir::CHIRLValue::Field {
-                object: Box::new(recv),
-                offset,
-            },
-            value: val,
-        };
+        // w129a：RHS 抛异常时不写回（仅 Some 分支内求值 RHS，保持 None 不求值）。
+        let mut then_stmts = self.guarded_field_write_stmts(recv_obj, offset, val);
+        for s in head_stmts.into_iter().rev() {
+            then_stmts.insert(0, s);
+        }
         let if_expr = crate::chir::CHIRExpr::new(
             crate::chir::CHIRExprKind::If {
                 cond: Box::new(cond),
                 then_block: crate::chir::CHIRBlock {
-                    stmts: vec![assign],
+                    stmts: then_stmts,
                     result: None,
                 },
                 else_block: None,

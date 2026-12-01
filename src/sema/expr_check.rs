@@ -10156,11 +10156,29 @@ impl<'a> Checker<'a> {
             }
             // `a?.b = v`：可选链字段赋值，仅在引用类型且字段可变时合法。
             AssignTarget::OptionalField { object, field } => {
+                // w129a：写目标侧的可选链脊类型核验（w127a S1 读链规则延伸）。
+                let root = crate::ast::Expr::OptionalChain {
+                    object: object.clone(),
+                    field: field.clone(),
+                    type_args: None,
+                };
+                if self.check_write_chain_spine(&root) {
+                    return;
+                }
                 self.check_optional_field_target(object, field);
             }
             // `obj.f().x` / 复杂基础对象的字段目标：解析基础对象的静态类型后，
             // 检查目标字段可变性 / 是否为方法（4.23(15)）。
             AssignTarget::ExprField { object, field } => {
+                // w129a：`a?.b2.c = v` 这类目标的链脊核验（base 非 Option、标量
+                // 载荷取成员等）；已报错则跳过后续目标检查。
+                let root = crate::ast::Expr::Field {
+                    object: object.clone(),
+                    field: field.clone(),
+                };
+                if self.check_write_chain_spine(&root) {
+                    return;
+                }
                 if let crate::ast::Expr::Var(name) = &**object {
                     self.check_field_target(name, field);
                 } else {
@@ -11507,6 +11525,148 @@ impl<'a> Checker<'a> {
                 ));
             }
         }
+    }
+
+    /// w129a：写目标「可选链脊」类型核验（w127a S1 读链规则在写目标侧的同构延伸）。
+    ///
+    /// `root` 为赋值目标的整条表达式链（`a?.b2.c` / `a.b?.c?.v` 形态）。当链中
+    /// 至少含一个 `?.` 段时逐段核验：
+    /// - 每个 `?.` 段的基础值必须为 Option（写目标侧不放行 class 方言：cjc 对
+    ///   `a?.b2.c = 9`（a: class）报 cannot use optional chaining）；
+    /// - `?.` 只解一层 Option：解出后仍是 Option 报错；
+    /// - 解出的载荷为确定内建类型（如 `Option<Int64>?.v`）且无该成员时报错。
+    ///
+    /// 返回 true 表示已报告错误，调用方应跳过后续目标检查；无 `?.` 段或类型
+    /// 无法静态确定时返回 false（保守放行，保持既有路径）。
+    fn check_write_chain_spine(&mut self, root: &crate::ast::Expr) -> bool {
+        // 快速判定：链中不含 `?.` 段则与本检查无关。
+        let mut probe = root;
+        let mut has_optional = false;
+        loop {
+            match probe {
+                crate::ast::Expr::OptionalChain { .. } => {
+                    has_optional = true;
+                    break;
+                }
+                crate::ast::Expr::Field { object, .. } => probe = object,
+                crate::ast::Expr::MethodCall {
+                    object, optional, ..
+                } => {
+                    if *optional {
+                        has_optional = true;
+                        break;
+                    }
+                    probe = object;
+                }
+                _ => break,
+            }
+        }
+        if !has_optional {
+            return false;
+        }
+        // 由外向内收集脊段，再反转为 base→链尾顺序。
+        let mut segs: Vec<&crate::ast::Expr> = Vec::new();
+        let mut cur = root;
+        loop {
+            match cur {
+                crate::ast::Expr::OptionalChain { object, .. }
+                | crate::ast::Expr::Field { object, .. } => {
+                    segs.push(cur);
+                    cur = object;
+                }
+                crate::ast::Expr::MethodCall { object, .. } => {
+                    segs.push(cur);
+                    cur = object;
+                }
+                _ => break,
+            }
+        }
+        segs.reverse();
+        let mut cur_ty = self.deq_ty(cur);
+        for seg in segs {
+            match seg {
+                crate::ast::Expr::OptionalChain { field, .. } => {
+                    let recv = match &cur_ty {
+                        Ty::Option(inner) => (**inner).clone(),
+                        other if other.is_definite() => {
+                            self.err(format!(
+                                "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                                other.name()
+                            ));
+                            return true;
+                        }
+                        _ => return false,
+                    };
+                    // `?.` 只解一层 Option：解出后仍是 Option 则无此成员。
+                    if matches!(recv, Ty::Option(_)) {
+                        self.err(format!(
+                            "枚举 Option 没有实例成员 '{}'（可选链 '?.' 只解一层 Option，4.13.4(9)）",
+                            field
+                        ));
+                        return true;
+                    }
+                    // Option<struct> 的成员存在性（struct 无继承，成员表完整）。
+                    if let Ty::User(name) = &recv {
+                        if self.struct_names.contains(name)
+                            && !self.struct_has_member(name, field)
+                        {
+                            self.err(format!(
+                                "结构体 '{}' 没有实例成员 '{}'（4.13.4(9)）",
+                                name, field
+                            ));
+                            return true;
+                        }
+                    }
+                    match self.user_field_ty(&recv, field) {
+                        Some(t) => cur_ty = t,
+                        None => {
+                            // 载荷为确定内建类型（标量/聚合/元组/数组等）时无字段。
+                            if recv.is_definite() && !matches!(recv, Ty::User(_)) {
+                                self.err(format!(
+                                    "类型 '{}' 没有可写成员 '{}'（可选链 '?.' 解包后取成员，4.13.4(9)）",
+                                    recv.name(),
+                                    field
+                                ));
+                                return true;
+                            }
+                            // class/接口成员表不完整或类型未知：保守放行。
+                            return false;
+                        }
+                    }
+                }
+                crate::ast::Expr::Field { field, .. } => {
+                    match self.user_field_ty(&cur_ty, field) {
+                        Some(t) => cur_ty = t,
+                        None => return false,
+                    }
+                }
+                crate::ast::Expr::MethodCall {
+                    method, optional, ..
+                } => {
+                    let recv = if *optional {
+                        match &cur_ty {
+                            Ty::Option(inner) => (**inner).clone(),
+                            other if other.is_definite() => {
+                                self.err(format!(
+                                    "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                                    other.name()
+                                ));
+                                return true;
+                            }
+                            _ => return false,
+                        }
+                    } else {
+                        cur_ty.clone()
+                    };
+                    match self.user_method_ty(&recv, method) {
+                        Some(t) => cur_ty = t,
+                        None => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// 赋值目标接收者是否为“可写位置”。
@@ -20806,6 +20966,54 @@ mod tests {
              class B { var c: ?C = C() }\n\
              class A { var b = B() }\n\
              main() { var a = Option<A>.Some(A()); a?.b.c?.d = 1 }",
+        );
+    }
+
+    #[test]
+    fn test_w129a_write_chain_base_and_payload_rules() {
+        // w129a：写目标侧可选链脊核验（w127a S1 读链规则延伸）。
+        // base 非 Option（class）的多段写链：拒收（cjc: cannot use optional chaining）。
+        assert_err(
+            "class B2 { var c: ?Int64 = None }\n\
+             class A2 { var b2 = B2() }\n\
+             main() { let a = A2(); a?.b2.c = 9 }",
+            "optional chaining on non-optional",
+        );
+        // 单段可选字段写：同样拒收。
+        assert_err(
+            "class A3 { var v = 0 }\nmain() { let a = A3(); a?.v = 9 }",
+            "optional chaining on non-optional",
+        );
+        // base 为 struct 值类型：拒收。
+        assert_err(
+            "struct S3 { var x = 0 }\nmain() { var s = S3(); s?.x = 1 }",
+            "optional chaining on non-optional",
+        );
+        // `?.` 解出标量载荷后取成员：拒收（cjc: undeclared identifier）。
+        assert_err(
+            "class B4 { var c: ?Int64 = None }\n\
+             class A4 { var b2 = B4() }\n\
+             main() { let a = A4(); a.b2.c?.v = 9 }",
+            "没有可写成员",
+        );
+        // 复合赋值同规则。
+        assert_err(
+            "class B5 { var c: ?Int64 = None }\n\
+             class A5 { var b2 = B5() }\n\
+             main() { let a = A5(); a.b2.c?.v += 1 }",
+            "没有可写成员",
+        );
+        // Option base 的合法多段/单段写链：放行。
+        assert_ok(
+            "class C { var d = 1 }\n\
+             class B { var c: ?C = None }\n\
+             class A { var b: ?B = None }\n\
+             main() { let a = A(); a.b?.c?.d = 1 }",
+        );
+        assert_ok(
+            "class B6 { var v = 0 }\n\
+             class A6 { var b: ?B6 = None }\n\
+             main() { let a = A6(); a.b?.v = 1 }",
         );
     }
 

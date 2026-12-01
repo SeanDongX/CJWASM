@@ -1956,6 +1956,29 @@ impl<'a> LoweringContext<'a> {
         None
     }
 
+    /// w129c：单段可选字段写的复合赋值展开识别——`o?.f op= rhs` 被 parser 展开为
+    /// `o?.f = o?.f op rhs`；若 RHS 左操作数正是同目标的 `OptionalChain{object,field}`
+    /// 读形态，返回 (op, rhs)，由调用方改写为「载荷字段 op rhs」。
+    pub(crate) fn optional_field_compound_rhs(
+        value: &Expr,
+        object: &Expr,
+        field: &str,
+    ) -> Option<(crate::ast::BinOp, Expr)> {
+        if let Expr::Binary { op, left, right } = value {
+            if let Expr::OptionalChain {
+                object: lobj,
+                field: lfield,
+                ..
+            } = left.as_ref()
+            {
+                if lfield == field && format!("{:?}", lobj) == format!("{:?}", object) {
+                    return Some((op.clone(), (**right).clone()));
+                }
+            }
+        }
+        None
+    }
+
     /// w128a：写链脊内以「语句」形态出现的 Unit 块表达式。
     fn spine_write_unit_block(stmts: Vec<CHIRStmt>) -> CHIRExpr {
         CHIRExpr::new(
@@ -1963,6 +1986,59 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Unit,
             ValType::I32,
         )
+    }
+
+    /// w129a：写链/可选链字段写入的「RHS 异常」延迟提交守卫（w79a 同口径）。
+    ///
+    /// `value` 为 RHS 的已求值 CHIR（可能已置位 `__exc_flag`）。cjc 实测：RHS
+    /// 抛异常时目标字段不被写入（`a.b?.x = boom()` 后读回原值）。故 RHS 可能
+    /// 抛出时先落到临时局部，仅在没有挂起异常（`__exc_flag == 0`）时提交写回；
+    /// 不抛时直写，保持原有生成（零额外开销）。
+    pub(crate) fn guarded_field_write_stmts(
+        &mut self,
+        recv: CHIRExpr,
+        offset: u32,
+        value: CHIRExpr,
+    ) -> Vec<CHIRStmt> {
+        if !crate::chir::lower_expr::chir_expr_may_raise(&value) {
+            return vec![CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Field {
+                    object: Box::new(recv),
+                    offset,
+                },
+                value,
+            }];
+        }
+        let fw = value.wasm_ty;
+        let vty = value.ty.clone();
+        let vw = value.wasm_ty;
+        let tmp = self.alloc_local_typed("__wr_val".into(), fw);
+        let assign = CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Field {
+                object: Box::new(recv),
+                offset,
+            },
+            value: CHIRExpr::new(CHIRExprKind::Local(tmp), vty, vw),
+        };
+        let commit = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(self.exc_flag_clear_cond()),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![assign],
+                    result: None,
+                },
+                else_block: None,
+            },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        );
+        vec![
+            CHIRStmt::Let {
+                local_idx: tmp,
+                value,
+            },
+            CHIRStmt::Expr(commit),
+        ]
     }
 
     /// w128a：递归构造写链 lowering。`cur` 为段 i 的接收者值；`?.` 段按箱守卫
@@ -2139,17 +2215,11 @@ impl<'a> LoweringContext<'a> {
                     recv_ty.clone(),
                     ValType::I32,
                 );
-                let assign = CHIRStmt::Assign {
-                    target: CHIRLValue::Field {
-                        object: Box::new(obj),
-                        offset,
-                    },
-                    value: v,
-                };
-                return Ok(Self::spine_write_unit_block(vec![
-                    CHIRStmt::Let { local_idx: ridx, value: recv },
-                    assign,
-                ]));
+                // w129a：复合赋值的 RHS（`field op rhs`）抛异常时不写回。
+                let mut stmts =
+                    vec![CHIRStmt::Let { local_idx: ridx, value: recv }];
+                stmts.extend(self.guarded_field_write_stmts(obj, offset, v));
+                return Ok(Self::spine_write_unit_block(stmts));
             }
             let mut v = self.lower_expr_expected(value, Some(&fty))?;
             if let crate::ast::Type::Struct(sname, _) = &fty {
@@ -2159,14 +2229,10 @@ impl<'a> LoweringContext<'a> {
             }
             v = self.coerce_value_to_any(v, Some(&fty));
             let v = self.insert_cast_if_needed(v, fw);
-            let assign = CHIRStmt::Assign {
-                target: CHIRLValue::Field {
-                    object: Box::new(recv),
-                    offset,
-                },
-                value: v,
-            };
-            Ok(Self::spine_write_unit_block(vec![assign]))
+            // w129a：RHS 抛异常时不写回（RHS 先求值，无挂起异常才提交）。
+            Ok(Self::spine_write_unit_block(
+                self.guarded_field_write_stmts(recv, offset, v),
+            ))
         } else {
             let next = Self::spine_field_get(recv, offset, &fty);
             self.build_spine_write(plans, field_names, i + 1, next, value, compound)
@@ -6014,10 +6080,63 @@ impl<'a> LoweringContext<'a> {
                         if is_int {
                             let inner = self.lower_expr(&args[0])?;
                             let inner = self.insert_cast_if_needed(inner, ValType::I64);
+                            // w129c：cjc 对 Int64.Min 的 abs 抛 OverflowException
+                            //（"The absolute value of the minimum Int64 value is out of
+                            // range."）；此前直接取负回绕为 Min。
+                            let x_l = self.alloc_local_typed("__abs_x".into(), ValType::I64);
+                            let r_l = self.alloc_local_typed("__abs_r".into(), ValType::I64);
                             let local = self.alloc_local_typed("__abs_tmp".into(), ValType::I64);
-                            return Ok(CHIRExpr::new(
-                                CHIRExprKind::BuiltinAbs { val: Box::new(inner), tmp_local: local },
+                            let x_get = || CHIRExpr::new(CHIRExprKind::Local(x_l), crate::ast::Type::Int64, ValType::I64);
+                            let r_get = || CHIRExpr::new(CHIRExprKind::Local(r_l), crate::ast::Type::Int64, ValType::I64);
+                            let cond = CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::Eq,
+                                    left: Box::new(x_get()),
+                                    right: Box::new(CHIRExpr::new(
+                                        CHIRExprKind::Integer(i64::MIN),
+                                        crate::ast::Type::Int64,
+                                        ValType::I64,
+                                    )),
+                                },
+                                crate::ast::Type::Bool,
+                                ValType::I32,
+                            );
+                            let raise = self.build_raise_exc_block(
+                                "The absolute value of the minimum Int64 value is out of range.",
+                                "OverflowException",
+                            );
+                            let abs_expr = CHIRExpr::new(
+                                CHIRExprKind::BuiltinAbs { val: Box::new(x_get()), tmp_local: local },
                                 crate::ast::Type::Int64, ValType::I64,
+                            );
+                            let if_expr = CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(cond),
+                                    then_block: crate::chir::CHIRBlock {
+                                        stmts: vec![CHIRStmt::Expr(raise)],
+                                        result: None,
+                                    },
+                                    else_block: Some(crate::chir::CHIRBlock {
+                                        stmts: vec![CHIRStmt::Assign {
+                                            target: CHIRLValue::Local(r_l),
+                                            value: abs_expr,
+                                        }],
+                                        result: None,
+                                    }),
+                                },
+                                crate::ast::Type::Unit,
+                                ValType::I32,
+                            );
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                    stmts: vec![
+                                        CHIRStmt::Let { local_idx: x_l, value: inner },
+                                        CHIRStmt::Expr(if_expr),
+                                    ],
+                                    result: Some(Box::new(r_get())),
+                                }),
+                                crate::ast::Type::Int64,
+                                ValType::I64,
                             ));
                         }
                         let a = self.lower_expr(&args[0])?;
@@ -6027,10 +6146,75 @@ impl<'a> LoweringContext<'a> {
                             crate::ast::Type::Float64, ValType::F64,
                         ));
                     }
+                    // w129c：cjc 的 std.math.sqrt 对负数实参抛 IllegalArgumentException
+                    //（"The input parameter must be greater than or equal to 0.0. Please
+                    // enter a correct parameter."）；wasm f64.sqrt 会静默返回 NaN。
+                    "sqrt" if args.len() == 1
+                        && !self.func_indices.contains_key(name.as_str())
+                        && !self.func_indices.contains_key(&format!("{}$1", name)) => {
+                        let a = self.lower_expr(&args[0])?;
+                        let a = self.insert_cast_if_needed(a, ValType::F64);
+                        let x_l = self.alloc_local_typed("__sqrt_x".into(), ValType::F64);
+                        let r_l = self.alloc_local_typed("__sqrt_r".into(), ValType::F64);
+                        let x_get = || CHIRExpr::new(CHIRExprKind::Local(x_l), crate::ast::Type::Float64, ValType::F64);
+                        let r_get = || CHIRExpr::new(CHIRExprKind::Local(r_l), crate::ast::Type::Float64, ValType::F64);
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Lt,
+                                left: Box::new(x_get()),
+                                right: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Float(0.0),
+                                    crate::ast::Type::Float64,
+                                    ValType::F64,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
+                            ValType::I32,
+                        );
+                        let raise = self.build_raise_exc_block(
+                            "The input parameter must be greater than or equal to 0.0. Please enter a correct parameter.",
+                            "IllegalArgumentException",
+                        );
+                        let sqrt_expr = CHIRExpr::new(
+                            CHIRExprKind::MathUnary { op: "sqrt".into(), arg: Box::new(x_get()) },
+                            crate::ast::Type::Float64, ValType::F64,
+                        );
+                        let if_expr = CHIRExpr::new(
+                            CHIRExprKind::If {
+                                cond: Box::new(cond),
+                                then_block: crate::chir::CHIRBlock {
+                                    stmts: vec![CHIRStmt::Expr(raise)],
+                                    result: None,
+                                },
+                                else_block: Some(crate::chir::CHIRBlock {
+                                    stmts: vec![CHIRStmt::Assign {
+                                        target: CHIRLValue::Local(r_l),
+                                        value: sqrt_expr,
+                                    }],
+                                    result: None,
+                                }),
+                            },
+                            crate::ast::Type::Unit,
+                            ValType::I32,
+                        );
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                stmts: vec![
+                                    CHIRStmt::Let { local_idx: x_l, value: a },
+                                    CHIRStmt::Expr(if_expr),
+                                ],
+                                result: Some(Box::new(r_get())),
+                            }),
+                            crate::ast::Type::Float64,
+                            ValType::F64,
+                        ));
+                    }
                     // WASM 原生数学内置函数（f64 → f64），仅当无用户自定义函数时
                     // w54c: cjc 的 round 为银行家舍入（half-to-even），与 f64.nearest 一致。
-                    "sqrt" | "floor" | "ceil" | "trunc" | "nearest" | "round"
-                    | "sin" | "cos" | "exp" | "log" if args.len() == 1
+                    // w129c: 补 tan（RT 助手早已发射，但此前未进入内置列表，落到未知
+                    // 函数桩产生非法 wasm）。
+                    "floor" | "ceil" | "trunc" | "nearest" | "round"
+                    | "sin" | "cos" | "tan" | "exp" | "log" if args.len() == 1
                         && !self.func_indices.contains_key(name.as_str())
                         && !self.func_indices.contains_key(&format!("{}$1", name)) => {
                         let a = self.lower_expr(&args[0])?;
@@ -33312,5 +33496,28 @@ mod tests {
             right: Box::new(Expr::Integer(1)),
         };
         assert!(LoweringContext::chain_compound_rhs(&diff, &root).is_none());
+    }
+
+    /// w129c：单段可选字段写的复合赋值识别（`o?.v += 2` 展开形态）。
+    #[test]
+    fn test_w129c_optional_field_compound_rhs() {
+        let object = Expr::Var("o".to_string());
+        let obj2 = Expr::Var("p".to_string());
+        let target_read = Expr::OptionalChain {
+            object: Box::new(object.clone()),
+            field: "v".to_string(),
+            type_args: None,
+        };
+        let same = Expr::Binary {
+            op: BinOp::Add,
+            left: Box::new(target_read.clone()),
+            right: Box::new(Expr::Integer(2)),
+        };
+        assert!(LoweringContext::optional_field_compound_rhs(&same, &object, "v").is_some());
+        // 字段不同 / 接收者不同 / 非 Binary → 不识别。
+        assert!(LoweringContext::optional_field_compound_rhs(&same, &object, "w").is_none());
+        assert!(LoweringContext::optional_field_compound_rhs(&same, &obj2, "v").is_none());
+        assert!(LoweringContext::optional_field_compound_rhs(
+            &Expr::Integer(3), &object, "v").is_none());
     }
 }

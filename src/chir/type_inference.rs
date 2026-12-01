@@ -773,7 +773,7 @@ impl TypeInferenceContext {
                         self.infer_expr(&args[0])
                     }
                     "sqrt" | "floor" | "ceil" | "trunc" | "nearest" | "round"
-                    | "sin" | "cos" | "exp" | "log" | "pow" => Ok(Type::Float64),
+                    | "sin" | "cos" | "tan" | "exp" | "log" | "pow" => Ok(Type::Float64),
                     // 整数类型转换构造函数 → 对应整数类型
                     "Int8" | "Int16" | "Int32" | "UInt8" | "UInt16" | "UInt32" => Ok(Type::Int32),
                     "Int64" | "IntNative" => Ok(Type::Int64),
@@ -2799,6 +2799,20 @@ mod tests {
         assert_eq!(ctx.infer_expr(&Expr::Integer(42)).unwrap(), Type::Int64);
         assert_eq!(ctx.infer_expr(&Expr::Bool(true)).unwrap(), Type::Bool);
         assert_eq!(ctx.infer_expr(&Expr::String("hello".into())).unwrap(), Type::String);
+    }
+
+    /// w129c：std.math 返回类型表补齐 tan——此前 tan 落入未知返回类型，CHIR 以
+    /// i32 发射而 RT tan 返回 f64，wasmtime 校验报 type mismatch。
+    #[test]
+    fn test_w129c_infer_tan_returns_float64() {
+        let ctx = TypeInferenceContext::new();
+        let call = Expr::Call {
+            name: "tan".into(),
+            type_args: None,
+            args: vec![Expr::Float(1.0)],
+            named_args: vec![],
+        };
+        assert_eq!(ctx.infer_expr(&call).unwrap(), Type::Float64);
     }
 
     #[test]

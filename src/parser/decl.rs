@@ -1540,6 +1540,28 @@ impl Parser {
                             pkg
                         )));
                     }
+                    // w129b：完全分组写法（`import {a.b.X, c.*}`，module_path 为空）
+                    // 按各项路径判定：项路径去掉末段（声明名 / 通配符）即导入包路径。
+                    if imp.module_path.is_empty() {
+                        if let Some(items) = &imp.items {
+                            for it in items {
+                                let segs: Vec<&str> = it.split('.').collect();
+                                let pkg_part: Vec<&str> = match segs.last() {
+                                    Some(&"*") => segs[..segs.len() - 1].to_vec(),
+                                    Some(_) if segs.len() >= 2 => {
+                                        segs[..segs.len() - 1].to_vec()
+                                    }
+                                    _ => segs.clone(),
+                                };
+                                if pkg_part == pkg_segs {
+                                    return self.bail(ParseError::Message(format!(
+                                        "包 '{}' 不能导入自身（11.1.3(15)）",
+                                        pkg
+                                    )));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1812,47 +1834,74 @@ impl Parser {
         self.expect(Token::Import)?;
 
         // cjc 也允许完全分组写法：import {a.b.*, c.d.E}
-        // （本编译器不做真实导入解析，保留第一条路径即可保证语法通过）
+        // w129b：此前只保留首项路径、丢弃其余项，导致跨包可见性校验把合法
+        // 分组导入误判为“未导入”（03 scopes a02/a04、10_overloading a12）。
+        // 现按点分项完整登记到 items（module_path 置空，消费方按
+        // `module_path + item` 逐项解析）；项别名（`X as Y`）照旧追加为裸项。
         if self.check(&Token::LBrace) {
             self.advance();
-            let mut first_path: Vec<String> = Vec::new();
+            let mut items: Vec<String> = Vec::new();
             loop {
                 if self.check(&Token::RBrace) {
                     break;
                 }
-                let part = match self.advance() {
-                    Some(Token::Ident(n)) => n,
-                    Some(Token::Star) => "*".to_string(),
-                    Some(tok) => {
-                        return self
-                            .bail(ParseError::UnexpectedToken(tok, "导入项名称".to_string()))
+                let mut segs: Vec<String> = Vec::new();
+                loop {
+                    match self.advance() {
+                        Some(Token::Ident(n)) => segs.push(n),
+                        Some(Token::Internal) => segs.push("internal".to_string()),
+                        Some(Token::Star) => segs.push("*".to_string()),
+                        Some(tok) => {
+                            return self.bail(ParseError::UnexpectedToken(
+                                tok,
+                                "导入项名称".to_string(),
+                            ))
+                        }
+                        None => return self.bail(ParseError::UnexpectedEof),
                     }
-                    None => return self.bail(ParseError::UnexpectedEof),
-                };
-                if first_path.is_empty() {
-                    first_path.push(part);
+                    if self.check(&Token::Dot) {
+                        self.advance();
+                        continue;
+                    }
+                    break;
                 }
-                if self.check(&Token::Dot) {
+                items.push(segs.join("."));
+                if self.check(&Token::As) {
                     self.advance();
-                    continue;
-                }
-                // 该项结束，跳过后续项
-                while !self.check(&Token::Comma) && !self.check(&Token::RBrace) {
-                    if self.advance().is_none() {
-                        break;
+                    match self.advance() {
+                        Some(Token::Ident(alias)) => items.push(alias),
+                        Some(tok) => {
+                            return self.bail(ParseError::UnexpectedToken(
+                                tok,
+                                "导入别名".to_string(),
+                            ))
+                        }
+                        None => return self.bail(ParseError::UnexpectedEof),
                     }
                 }
                 if self.check(&Token::Comma) {
                     self.advance();
+                    // 允许尾随逗号
+                    if self.check(&Token::RBrace) {
+                        break;
+                    }
+                } else {
+                    break;
                 }
             }
             self.expect(Token::RBrace)?;
+            // w129b：`import {}` 空分组非法（cjc: "expected a name after this, found '}'"）。
+            if items.is_empty() {
+                return self.bail(ParseError::Message(
+                    "分组导入项不能为空（11.1.3.4）".to_string(),
+                ));
+            }
             if self.check(&Token::Semicolon) {
                 self.advance();
             }
             return Ok(Import {
-                module_path: first_path,
-                items: None,
+                module_path: Vec::new(),
+                items: Some(items),
                 wildcard: false,
                 alias: None,
                 visibility,

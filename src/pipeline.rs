@@ -2318,6 +2318,11 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 }
             }
         }
+        // w129b：wild_qs 可能因同一包被 `import pkg` 与 `import pkg.*` 重复登记，
+        // 去重后再用于歧义判定，避免把“同一通配包”误算成两个来源
+        //（10_overloading a12：`import pcheck` + `import pcheck.*` 误报 f16 歧义）。
+        wild_qs.sort();
+        wild_qs.dedup();
         let ambiguous: HashSet<String> = amb_keys
             .into_iter()
             .filter(|(_, s)| s.len() > 1)
@@ -2648,6 +2653,25 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
         let mut imported: HashSet<String> = HashSet::new();
         let mut wild: HashSet<String> = HashSet::new();
         for imp in &prog.imports {
+            // w129b：完全分组写法（module_path 为空）逐项按 `item` 自身路径解析。
+            if imp.module_path.is_empty() {
+                if let Some(items) = &imp.items {
+                    for it in items {
+                        let segs: Vec<String> =
+                            it.split('.').map(|s| s.to_string()).collect();
+                        let Some((pkg, rest)) = resolve_import(&segs, known) else {
+                            continue;
+                        };
+                        let last = it.rsplit('.').next().unwrap_or(it.as_str());
+                        if last == "*" || rest.is_empty() {
+                            wild.insert(pkg);
+                        } else {
+                            imported.insert(last.to_string());
+                        }
+                    }
+                }
+                continue;
+            }
             let Some((pkg, rest)) = resolve_import(&imp.module_path, known) else {
                 continue;
             };
@@ -4378,6 +4402,51 @@ mod w86b_visibility_tests {
             ),
         ];
         assert!(errs(&units).is_empty(), "single import should be accepted");
+    }
+
+    // w129b：完全分组写法 `import {p1.E, p2.A}` 的后续项此前被 parser 丢弃，
+    // 导致这里误报“未导入的跨包名字”。修复后分组内各项都应可达。
+    #[test]
+    fn w129b_accept_leading_brace_group_import_items() {
+        let units = vec![
+            unit("p1.cj", "package p1\npublic enum E { D }\n"),
+            unit("p2.cj", "package p2\npublic struct A { }\n"),
+            unit(
+                "main.cj",
+                "package m\nimport {p1.E, p2.A}\nfunc main() { let e: E = E.D }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            !e.iter().any(|m| m.contains("未导入")),
+            "grouped import items should be reachable: {:?}",
+            e
+        );
+        assert!(
+            !e.iter().any(|m| m.contains("ambiguous use of 'E'")),
+            "single declaring package should not be ambiguous: {:?}",
+            e
+        );
+    }
+
+    // w129b：同一通配包被 `import p` 与 `import p.*` 重复登记时，不应把
+    // “同一来源”误算成两个通配来源而报裸名歧义（10_overloading a12 误报 f16）。
+    #[test]
+    fn w129b_duplicate_wildcard_import_not_ambiguous() {
+        let units = vec![
+            unit("p1.cj", "package p1\npublic var f16 = 1\n"),
+            unit("p2.cj", "package p2\npublic var f16 = 2\n"),
+            unit(
+                "main.cj",
+                "package m\nimport p1\nimport p1.*\nfunc main() { println(f16) }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            !e.iter().any(|m| m.contains("ambiguous use of 'f16'")),
+            "duplicate import of the same package must not be ambiguous: {:?}",
+            e
+        );
     }
 
     #[test]
