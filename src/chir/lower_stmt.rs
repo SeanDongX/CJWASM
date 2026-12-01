@@ -3689,6 +3689,25 @@ impl<'a> LoweringContext<'a> {
         None
     }
 
+    /// w137b：泛型迭代器类型名 `n` 的父类型实参按显式单态实参 `args` 代入。
+    /// 非泛型/实参个数不符时原样返回（既有行为不变）。
+    fn subst_iter_elem(
+        &self,
+        n: &str,
+        ty: &crate::ast::Type,
+        args: &[crate::ast::Type],
+    ) -> crate::ast::Type {
+        let Some(tps) = self.class_dispatch.class_type_params.get(n) else {
+            return ty.clone();
+        };
+        if tps.is_empty() || tps.len() != args.len() {
+            return ty.clone();
+        }
+        let subst: std::collections::HashMap<String, crate::ast::Type> =
+            tps.iter().cloned().zip(args.iter().cloned()).collect();
+        crate::monomorph::substitute_type(ty, &subst)
+    }
+
     /// w136b：判断用户类/接口 `n` 是否实现 `Iterator<T>`/`Iterable<T>`，
     /// 返回 `(元素类型 T, 是否为 Iterable)`。`Iterable` 情形 for-in 需先调用
     /// `iterator()`；直接实现 `Iterator` 情形对象自身即迭代器。
@@ -3708,14 +3727,14 @@ impl<'a> LoweringContext<'a> {
         for (iface, iargs) in supers {
             if iface == "Iterator" || self.class_dispatch.is_subtype(iface, "Iterator") {
                 if let Some(t) = iargs.first() {
-                    return Some((t.clone(), false));
+                    return Some((self.subst_iter_elem(n, t, args), false));
                 }
             }
         }
         for (iface, iargs) in supers {
             if iface == "Iterable" || self.class_dispatch.is_subtype(iface, "Iterable") {
                 if let Some(t) = iargs.first() {
-                    return Some((t.clone(), true));
+                    return Some((self.subst_iter_elem(n, t, args), true));
                 }
             }
         }
@@ -3750,8 +3769,11 @@ impl<'a> LoweringContext<'a> {
         // 1) `for (x in c.iterator())`：接收者为用户可迭代类，结果已是迭代器。
         if let crate::ast::Expr::MethodCall { object, method, args, .. } = iterable {
             if method == "iterator" && args.is_empty() {
-                if let Some(T::Struct(rn, _)) = self.expr_static_ast_ty(object) {
-                    if let Some((elem, _)) = self.user_iter_elem_of_class(&rn, &[]) {
+                let recv_ty = self
+                    .expr_static_ast_ty(object)
+                    .or_else(|| self.type_ctx.infer_expr(object).ok());
+                if let Some(T::Struct(rn, sargs)) = recv_ty {
+                    if let Some((elem, _)) = self.user_iter_elem_of_class(&rn, &sargs) {
                         return Some((elem, false, "Iterator".to_string(), vec![]));
                     }
                 }
@@ -3769,15 +3791,26 @@ impl<'a> LoweringContext<'a> {
         if let T::Struct(n, args) = t {
             if self.class_dispatch.type_ids.contains_key(n) {
                 if let Some((elem, is_iter)) = self.user_iter_elem_of_class(n, args) {
-                    return Some((elem, is_iter, n.clone(), args.clone()));
+                    // w137b：泛型模板（`GI<T>`）本身无运行期 type-id；迭代器派发
+                    // 用其单态实例名（`GI$Int64`），否则模板候选会被跳过。
+                    let dispatch = if !args.is_empty()
+                        && self.class_dispatch.generic_templates.contains(n)
+                    {
+                        crate::monomorph::mangle_name(n, args)
+                    } else {
+                        n.clone()
+                    };
+                    return Some((elem, is_iter, dispatch, args.clone()));
                 }
             }
             // 4) 接口静态类型 + 用户类构造实参。
             if n == "Iterator" || n == "Iterable" {
-                if let crate::ast::Expr::Call { name, .. }
-                | crate::ast::Expr::ConstructorCall { name, .. } = iterable
+                if let crate::ast::Expr::Call { name, type_args, .. }
+                | crate::ast::Expr::ConstructorCall { name, type_args, .. } = iterable
                 {
-                    if let Some((elem, is_iter)) = self.user_iter_elem_of_class(name, &[]) {
+                    let tas: &[crate::ast::Type] =
+                        type_args.as_deref().unwrap_or(&[]);
+                    if let Some((elem, is_iter)) = self.user_iter_elem_of_class(name, tas) {
                         let cls = if is_iter { "Iterable" } else { "Iterator" };
                         return Some((elem.clone(), is_iter, cls.to_string(), vec![elem]));
                     }

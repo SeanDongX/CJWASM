@@ -425,6 +425,56 @@ fn ctor_expand_body(
     Some(out)
 }
 
+/// b137a：struct 的 `this(...)` 构造委派展开。
+///
+/// 结构体（值类型）没有虚派发表，`this(args)` 在 init 体内若原样保留，会按
+/// 「函数值调用」降低为 `call_indirect`（把对象指针当函数表下标），运行期
+/// `indirect call type mismatch`。构造器集合在合成期静态可知，故与 class 三态
+/// 模型同口径展开：入口 `__S_init` 保留字段默认值 + 展开后的 init 体（字段只
+/// 初始化一次）；`this(args)` 改写为对目标重载 tail 合成函数的**直接调用**
+///（参数首项为 this，不再重复字段初始化）。
+///
+/// 返回 `(是否含委派, 展开后的 init 体)`。目标无法静态确定时保持原体（不破坏
+/// 既有降级路径），由调用方照常合成。
+fn struct_ctor_expand_body(
+    struct_name: &str,
+    init_index: usize,
+    body: &[crate::ast::Stmt],
+    inits: &[crate::ast::InitDef],
+) -> (bool, Vec<crate::ast::Stmt>) {
+    let deleg_idx = body.iter().position(|s| ctor_delegation_of(s).is_some());
+    let Some(idx) = deleg_idx else {
+        return (false, body.to_vec());
+    };
+    let Some((is_super, args, named)) = ctor_delegation_of(&body[idx]) else {
+        return (false, body.to_vec());
+    };
+    // struct 无父类，`super(...)` 不是合法委派；保守保持原样。
+    if is_super {
+        return (false, body.to_vec());
+    }
+    let refs: Vec<&crate::ast::InitDef> = inits.iter().collect();
+    let src_params = inits
+        .get(init_index)
+        .map(|i| i.params.clone())
+        .unwrap_or_default();
+    let Some(target) = select_ctor_init(&refs, &args, &named, &src_params) else {
+        return (false, body.to_vec());
+    };
+    let target_idx = refs
+        .iter()
+        .position(|i| std::ptr::eq(*i, target))
+        .unwrap_or(0);
+    let mut params_with_this = vec![ctor_this_param(struct_name)];
+    params_with_this.extend(target.params.iter().cloned());
+    let key = ctor_variant_key(struct_name, "tail", target_idx, &params_with_this);
+    let mut out: Vec<crate::ast::Stmt> = Vec::new();
+    out.extend(body[..idx].iter().cloned());
+    out.push(ctor_call_stmt_named(key, args, named));
+    out.extend(body[idx + 1..].iter().cloned());
+    (true, out)
+}
+
 /// 降低函数
 pub fn lower_function(
     func: &Function,
@@ -1545,9 +1595,21 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 continue;
             }
             struct_init_ctor_names.push(format!("__{}_init", s.name));
-            for init_def in inits {
+            // b137a：struct 次构造器 `this(...)` 委派。与 class 三态模型同口径：
+            // 入口 `__S_init` 执行字段默认值 + 展开后的 init 体；每个重载额外合成
+            // `S.__ctor_tail$idx`（首参 this、仅 init 体），供委派点直接调用。
+            // 仅当存在委派语句时合成 tail，其余 struct 的构造路径不变。
+            let has_deleg = inits
+                .iter()
+                .any(|i| i.body.iter().any(|st| ctor_delegation_of(st).is_some()));
+            for (init_index, init_def) in inits.iter().enumerate() {
+                let expanded_body = if has_deleg {
+                    struct_ctor_expand_body(&s.name, init_index, &init_def.body, &inits).1
+                } else {
+                    init_def.body.clone()
+                };
                 let mut body = field_inits.clone();
-                body.extend(init_def.body.iter().cloned());
+                body.extend(expanded_body.iter().cloned());
                 out.push(Function {
                     is_unsafe: false,
                     is_mut: false,
@@ -1557,12 +1619,33 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                     name: format!("__{}_init", s.name),
                     type_params: vec![],
                     constraints: vec![],
-                    params: init_def.params,
+                    params: init_def.params.clone(),
                     return_type: Some(Type::Struct(s.name.clone(), vec![])),
                     throws: None,
                     body,
                     extern_import: None,
                 });
+                if has_deleg {
+                    // tail：无字段默认值（由入口构造完成），仅展开后的 init 体；
+                    // 首参 this 使 lower_function 按结构体实例上下文解析裸字段/方法。
+                    let mut params_with_this = vec![ctor_this_param(&s.name)];
+                    params_with_this.extend(init_def.params.iter().cloned());
+                    out.push(Function {
+                        is_unsafe: false,
+                        is_mut: false,
+                        is_c_func: false,
+                        is_const: false,
+                        visibility: crate::ast::Visibility::Public,
+                        name: ctor_variant_name(&s.name, "tail", init_index),
+                        type_params: vec![],
+                        constraints: vec![],
+                        params: params_with_this,
+                        return_type: Some(Type::Unit),
+                        throws: None,
+                        body: expanded_body,
+                        extern_import: None,
+                    });
+                }
             }
         }
         out
@@ -7100,8 +7183,88 @@ main() {\n let c = Cache<String, Int64>()\n let n = Node<String, Int64>(\"a\", 1
         assert_eq!(named[0].0, "b");
     }
 
-    // w117b：局部函数可声明在 if/match/try/普通块等表达式内嵌块中，收集遍历
-    // 必须下降进这些块（此前仅循环体被下降，块内 func 从未提升）。
+    /// b137a：struct 的 `this(...)` 委派展开为对目标重载 tail 的直接调用
+    /// （此前保留为 `this` 的 Invoke → call_indirect，运行期 trap）。
+    #[test]
+    fn test_b137a_struct_ctor_expand_direct_tail_call() {
+        let target = w93a_init(
+            vec![w93a_param("x", Type::Int64, None)],
+            vec![Stmt::Assign {
+                target: crate::ast::AssignTarget::Field {
+                    object: "this".to_string(),
+                    field: "a".to_string(),
+                },
+                value: Expr::Var("x".to_string()),
+            }],
+        );
+        let delegating = w93a_init(
+            vec![],
+            vec![Stmt::Expr(Expr::Call {
+                name: "this".to_string(),
+                type_args: None,
+                args: vec![Expr::Integer(42)],
+                named_args: vec![],
+            })],
+        );
+        let inits = vec![target.clone(), delegating.clone()];
+        let (has_deleg, out) = struct_ctor_expand_body("S", 1, &inits[1].body, &inits);
+        assert!(has_deleg, "应识别出 this() 委派");
+        let expected_key = ctor_variant_key(
+            "S",
+            "tail",
+            0,
+            &[ctor_this_param("S"), w93a_param("x", Type::Int64, None)],
+        );
+        let call = out.iter().find_map(|s| match s {
+            Stmt::Expr(Expr::Call { name, args, named_args, .. }) => {
+                Some((name.clone(), args.clone(), named_args.clone()))
+            }
+            _ => None,
+        });
+        let (name, args, named) = call.expect("委派应改写为直接调用");
+        assert_eq!(name, expected_key, "应直接调用目标重载的 __ctor_tail");
+        assert_eq!(args.len(), 2, "首参 this + 位置实参");
+        assert!(
+            matches!(&args[0], Expr::Var(n) if n == "this"),
+            "首参应为 this"
+        );
+        assert!(named.is_empty());
+    }
+
+    /// b137a：真实 lowering 中，含委派的 struct 必须合成 `S.__ctor_tail$*`，
+    /// 且委派入口体不再出现 `this(...)` 的 Invoke 形态（间接调用），只剩对
+    /// tail 的直接 Call。
+    #[test]
+    fn test_b137a_struct_ctor_delegation_synthesizes_tail() {
+        let p = parse_and_lower(
+            "struct S {\n let a: Int64\n init(x: Int64) { this.a = x }\n init() { this(42) }\n}\n\
+             main() { println(S().a) }",
+        );
+        assert!(
+            p.functions.iter().any(|f| f.name.starts_with("S.__ctor_tail")),
+            "应合成 struct 构造 tail 函数"
+        );
+        let entry = p
+            .functions
+            .iter()
+            .find(|f| f.name == "__S_init" && f.params.is_empty())
+            .expect("应存在无参入口 __S_init");
+        // 入口体应包含对 tail 的直接 Call（func_idx 非间接调用形态）。
+        fn block_has_direct_call(b: &crate::chir::CHIRBlock) -> bool {
+            b.stmts.iter().any(|s| match s {
+                crate::chir::CHIRStmt::Expr(e) => {
+                    matches!(e.kind, crate::chir::CHIRExprKind::Call { .. })
+                }
+                _ => false,
+            })
+        }
+        assert!(
+            block_has_direct_call(&entry.body),
+            "入口体应含直接 Call（tail 委派），而非 call_indirect"
+        );
+    }
+
+    // w117b：局部函数可声明在 if/match/try/普通块等表达式内嵌块中，收集遍历    // 必须下降进这些块（此前仅循环体被下降，块内 func 从未提升）。
     #[test]
     fn test_w117b_nested_block_walk_finds_localfunc() {
         let lf = make_func(

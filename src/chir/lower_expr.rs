@@ -7615,9 +7615,40 @@ impl<'a> LoweringContext<'a> {
                         loop {
                             let mangled_method = format!("{}.{}", search_cls, method);
                             let mangled_with_arity = format!("{}${}", mangled_method, arity);
-                            func_idx = self.func_indices.get(&mangled_with_arity)
-                                .or_else(|| self.func_indices.get(&mangled_method))
-                                .copied();
+                            // w137c：无 arity 修饰的裸名回退须核验形参数与调用相容。
+                            // 扩展方法以 `Type.method` 裸名登记（parser 已插入 this 首参），
+                            // 若同名不同签名的扩展重载存在（`extend A { func greet(x: Int64) }`
+                            // 与接口默认 `greet()`），零参调用按裸名会错误绑定到扩展重载，
+                            // 以错误实参数调用（cjc：应解析到接口默认实现）。
+                            // 相容 = 形参数 == 调用 arity，或多出的尾形参全部带默认值
+                            //（位置省略默认实参，如 `f(a, b!: Int64 = 3)` 的 `f(1)`）。
+                            let mut found = self.func_indices.get(&mangled_with_arity).copied();
+                            if found.is_none() {
+                                if let Some(&i) = self.func_indices.get(&mangled_method) {
+                                    let compatible = match self.func_params.get(&mangled_method) {
+                                        Some(ps) => {
+                                            // 显式 `self: T` 接收者形参的旧式成员方法
+                                            // （如 examples 的 `func area(self: Point)`）：
+                                            // parser 把它作为接收者而非普通形参处理，
+                                            // 形参表与调用实参数不一致，保持既有解析。
+                                            let explicit_self = ps
+                                                .first()
+                                                .map_or(false, |p| p.name == "self");
+                                            explicit_self
+                                                || ps.len() == arity
+                                                || (ps.len() > arity
+                                                    && ps[arity..]
+                                                        .iter()
+                                                        .all(|p| p.default.is_some()))
+                                        }
+                                        None => true,
+                                    };
+                                    if compatible {
+                                        found = Some(i);
+                                    }
+                                }
+                            }
+                            func_idx = found;
                             if func_idx.is_some() {
                                 resolved_method = mangled_method;
                                 break 'search;
@@ -26302,8 +26333,30 @@ impl<'a> LoweringContext<'a> {
             }
             let key = format!("{}.{}", cur, method);
             let keya = format!("{}${}", key, arity);
-            if let Some(&fi) = self.func_indices.get(&keya).or_else(|| self.func_indices.get(&key)) {
+            if let Some(&fi) = self.func_indices.get(&keya) {
                 return Some((fi, key));
+            }
+            // w137c：裸名回退须核验形参数与派发 arity 相容——扩展方法以
+            // `Type.method` 裸名登记，若同名不同签名的扩展重载存在（如接口默认
+            // `greet()` 之外的 `extend A { func greet(x: Int64) }`），按裸名会把
+            // 零参派发错误绑定到扩展重载。相容 = 形参数 == arity，或多出的尾形参
+            // 全部带默认值（位置省略默认实参）。
+            if let Some(&fi) = self.func_indices.get(&key) {
+                let compatible = match self.func_params.get(&key) {
+                    Some(ps) => {
+                        // 同上：显式 `self: T` 接收者形参的旧式方法不参与 arity 核验。
+                        let explicit_self =
+                            ps.first().map_or(false, |p| p.name == "self");
+                        explicit_self
+                            || ps.len() == arity
+                            || (ps.len() > arity
+                                && ps[arity..].iter().all(|p| p.default.is_some()))
+                    }
+                    None => true,
+                };
+                if compatible {
+                    return Some((fi, key));
+                }
             }
             if let Some(ss) = self.class_dispatch.supers.get(&cur) {
                 for s in ss {

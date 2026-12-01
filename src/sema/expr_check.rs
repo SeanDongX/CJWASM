@@ -1682,6 +1682,10 @@ struct Checker<'a> {
     /// 可静态确定的实现（泛型形参实参跳过）。用于让 `for (x in customIter)`
     /// 的循环变量获得正确类型（守卫表达式等据此通过类型核验）。
     iterable_elem: HashMap<String, Ty>,
+    /// w137b：泛型用户迭代器（`class GI<T> <: Iterator<T>`）的元素类型模板。
+    /// 类型名 → (类型形参名, 元素类型模板)。提交给 for-in 使用点按显式类型实参
+    /// （`GI<Int64>(…)`）代入后得到具体元素类型。
+    iterable_elem_generic: HashMap<String, (Vec<String>, Type)>,
     /// 可由 `T()` 直接构造的用户类型（class/struct），用于推断构造调用结果类型。
     ctor_types: HashSet<String>,
     /// (接收者类型名, 运算符方法名) → 该运算符声明的返回类型。
@@ -3553,6 +3557,8 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
     let enum_variant_payload_tys = collect_enum_variant_payload_tys(program, &type_names);
     // w111a（n02）：泛型父接口实参的声明模板表。
     let impl_bound_args = collect_impl_bound_args(program);
+    // w135c/w137b：用户迭代器元素类型（非泛型直接可用 / 泛型待使用点代入）。
+    let (iterable_elem, iterable_elem_generic) = collect_iterable_elem(program);
     let mut checker = Checker {
         globals,
         funcs,
@@ -3597,7 +3603,8 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         named_call_sigs: collect_named_call_sigs(program),
         user_parents,
         impl_bound_args,
-        iterable_elem: collect_iterable_elem(program),
+        iterable_elem,
+        iterable_elem_generic,
         ctor_types,
         operator_returns,
         operator_params,
@@ -6327,27 +6334,85 @@ fn collect_enum_variant_payload_tys(
     map
 }
 
+/// 类型表达式中是否含给定泛型形参之一（递归穿透容器/元组/函数等）。
+///
+/// w137b：`class GI<T> <: Iterator<T>` 的父接口实参 `T`、或 `Iterator<Array<T>>`
+/// 等嵌套形态都视为「与泛型形参相关」，需在使用点按单态实参代入。
+fn type_contains_param(ty: &Type, tps: &[String]) -> bool {
+    if tps.is_empty() {
+        return false;
+    }
+    match ty {
+        Type::TypeParam(n) => tps.iter().any(|p| p == n),
+        Type::Struct(n, args) => {
+            (args.is_empty() && tps.iter().any(|p| p == n))
+                || args.iter().any(|a| type_contains_param(a, tps))
+        }
+        Type::Array(inner)
+        | Type::VArray(inner, _)
+        | Type::Option(inner)
+        | Type::Slice(inner) => type_contains_param(inner, tps),
+        Type::Result(a, b) | Type::Map(a, b) => {
+            type_contains_param(a, tps) || type_contains_param(b, tps)
+        }
+        Type::Tuple(ts) => ts.iter().any(|t| type_contains_param(t, tps)),
+        Type::Function { params, ret } => {
+            params.iter().any(|t| type_contains_param(t, tps))
+                || ret.as_ref().as_ref().map(|t| type_contains_param(t, tps)).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// w137b：从 for-in 迭代表达式提取显式类型实参（`GI<Int64>(…)` / `GI<Int64>`），
+/// 供泛型用户迭代器的元素类型代入。`x.iterator()` 形态递归看接收者。
+fn forin_type_args_from_expr(e: &Expr) -> Option<Vec<Type>> {
+    match e {
+        Expr::ConstructorCall { type_args: Some(tas), .. } if !tas.is_empty() => Some(tas.clone()),
+        Expr::Call { type_args: Some(tas), args, named_args, .. }
+            if !tas.is_empty() && args.is_empty() && named_args.is_empty() =>
+        {
+            Some(tas.clone())
+        }
+        Expr::MethodCall { object, .. } => forin_type_args_from_expr(object),
+        _ => None,
+    }
+}
+
 /// w135c：收集「用户类型 → for-in 迭代元素类型」。
 ///
 /// 用户类型直接实现 `Iterator<T>` / `Iterable<T>` 时（`class C <: Iterator<Int64>`），
 /// `for (x in C())` 的循环变量类型为 T（4.5.1(2)/(7)）。类取 `supertype_args`，
-/// struct/enum 取约束的 `bound_args`；实参含未代入的泛型形参等无法静态确定者跳过。
-fn collect_iterable_elem(program: &Program) -> HashMap<String, Ty> {
+/// struct/enum 取约束的 `bound_args`。
+///
+/// w137b：泛型实现（`class GI<T> <: Iterator<T>`）的元素类型依赖使用点的单态实参，
+/// 声明处无法确定。此处返回第二个映射：类型名 → (类型形参名, 元素类型模板)，
+/// 由 for-in 使用点按 `GI<Int64>(…)` 的显式类型实参代入（见
+/// `Checker::resolve_generic_iterable_elem`）。
+fn collect_iterable_elem(
+    program: &Program,
+) -> (
+    HashMap<String, Ty>,
+    HashMap<String, (Vec<String>, Type)>,
+) {
     let mut map: HashMap<String, Ty> = HashMap::new();
+    let mut generic: HashMap<String, (Vec<String>, Type)> = HashMap::new();
     let mut add = |owner: &str,
                    sup: &str,
                    args: &[Type],
                    tps: &[String],
-                   map: &mut HashMap<String, Ty>| {
+                   map: &mut HashMap<String, Ty>,
+                   generic: &mut HashMap<String, (Vec<String>, Type)>| {
         if sup != "Iterator" && sup != "Iterable" {
             return;
         }
         let Some(arg) = args.first() else { return };
-        // 泛型形参实参（`Iterable<T>`）无法静态确定，跳过。
-        if let Type::Struct(n, _) = arg {
-            if tps.iter().any(|p| p == n) {
-                return;
-            }
+        // 泛型形参实参（`Iterable<T>`）：登记模板，待 for-in 使用点代入。
+        if type_contains_param(arg, tps) {
+            generic
+                .entry(owner.to_string())
+                .or_insert_with(|| (tps.to_vec(), arg.clone()));
+            return;
         }
         let t = ty_of(arg);
         if !matches!(t, Ty::Unknown) {
@@ -6356,7 +6421,7 @@ fn collect_iterable_elem(program: &Program) -> HashMap<String, Ty> {
     };
     for c in &program.classes {
         for (sup, args) in &c.supertype_args {
-            add(&c.name, sup, args, &c.type_params, &mut map);
+            add(&c.name, sup, args, &c.type_params, &mut map, &mut generic);
         }
     }
     for s in &program.structs {
@@ -6366,7 +6431,7 @@ fn collect_iterable_elem(program: &Program) -> HashMap<String, Ty> {
             }
             for (i, b) in con.bounds.iter().enumerate() {
                 if let Some(args) = con.bound_args.get(i) {
-                    add(&s.name, b, args, &s.type_params, &mut map);
+                    add(&s.name, b, args, &s.type_params, &mut map, &mut generic);
                 }
             }
         }
@@ -6378,12 +6443,12 @@ fn collect_iterable_elem(program: &Program) -> HashMap<String, Ty> {
             }
             for (i, b) in con.bounds.iter().enumerate() {
                 if let Some(args) = con.bound_args.get(i) {
-                    add(&e.name, b, args, &e.type_params, &mut map);
+                    add(&e.name, b, args, &e.type_params, &mut map, &mut generic);
                 }
             }
         }
     }
-    map
+    (map, generic)
 }
 
 /// w111a（n02）：收集「实现类型 → 父接口」的泛型实参声明模板。
@@ -8928,6 +8993,60 @@ impl<'a> Checker<'a> {
 
     // ─── 语句 ────────────────────────────────────────────────────────────
 
+    /// w137b：泛型用户迭代器的 for-in 元素类型 —— 按使用点的单态实参代入。
+    ///
+    /// `class GI<T> <: Iterator<T>` 的声明处元素类型是 `T`；只有 `for (x in
+    /// GI<Int64>(…))` 才能确定 x 为 Int64。支持直接构造/调用（`GI<Int64>(…)`）
+    /// 与其 `.iterator()`（Iterable 形态）。实参个数不符或类型实参缺失（如泛型
+    /// 函数内的 `GI<T>(…)`）时返回 `Unknown` 保守放行，不误报为用户类型运算。
+    fn resolve_generic_iterable_elem(&self, name: &str, iterable: &Expr) -> Option<Ty> {
+        let (tps, tmpl) = self.iterable_elem_generic.get(name)?.clone();
+        let tas = forin_type_args_from_expr(iterable);
+        if let Some(tas) = tas {
+            if tas.len() == tps.len() {
+                let subst: HashMap<String, Type> =
+                    tps.into_iter().zip(tas.into_iter()).collect();
+                let elem = crate::monomorph::substitute_type(&tmpl, &subst);
+                return Some(ty_of(&elem));
+            }
+        }
+        // 泛型实现但使用点无可代入实参：保守放行循环变量的类型核验。
+        Some(Ty::Unknown)
+    }
+
+    /// w137b：用户类型 `name` 是否可**确定**未实现 Iterator/Iterable。
+    ///
+    /// 仅当祖先闭包完全由本地已声明类型构成（`closure_is_local`）时才能下否定
+    /// 结论；闭包中出现自身或任一祖先名为 Iterator/Iterable、或已登记元素类型
+    /// （直接实现，含泛型模板）即可迭代。其余情况保守视为可迭代（返回 false），
+    /// 由 lowering 面处理或不处理，避免误拒。
+    fn user_type_is_known_non_iterable(&self, name: &str) -> bool {
+        if name == "Iterator" || name == "Iterable" {
+            return false;
+        }
+        if !closure_is_local(name, &self.type_kinds, &self.user_parents) {
+            return false;
+        }
+        let mut stack: Vec<String> = vec![name.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            if n == "Iterator"
+                || n == "Iterable"
+                || self.iterable_elem.contains_key(&n)
+                || self.iterable_elem_generic.contains_key(&n)
+            {
+                return false;
+            }
+            if let Some(ps) = self.user_parents.get(&n) {
+                stack.extend(ps.iter().cloned());
+            }
+        }
+        true
+    }
+
     fn check_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::Let { pattern, ty, value } => {
@@ -9339,6 +9458,18 @@ impl<'a> Checker<'a> {
                         iter_ty.name()
                     ));
                 }
+                // w137b：本地可判定的用户类型（class/struct/enum/interface）若其祖先
+                // 闭包完全可见且不含 Iterator/Iterable，则必然未实现，拒收。
+                // cjc 1.0.5：`the type Class-Plain of expression in for-in expression
+                // does not implement Iterator`。闭包含 prelude/导入祖先时保守放行。
+                if let Ty::User(n) = &iter_ty {
+                    if self.user_type_is_known_non_iterable(n) {
+                        self.err(format!(
+                            "for-in 迭代表达式的类型 '{}' 未实现 Iterator/Iterable（4.5.1(2)）",
+                            n
+                        ));
+                    }
+                }
                 // 函数名作值（`for (x in foo)`）不可迭代；函数值类型未建模为 Ty::Func
                 // 时（check_expr 返回 Unknown）在此补判。局部变量/全局变量优先于函数名。
                 if let (Ty::Unknown, Expr::Var(n)) = (&iter_ty, iterable) {
@@ -9379,6 +9510,7 @@ impl<'a> Checker<'a> {
                         .iterable_elem
                         .get(&name)
                         .cloned()
+                        .or_else(|| self.resolve_generic_iterable_elem(&name, iterable))
                         .unwrap_or(Ty::User(name)),
                     other => other,
                 };

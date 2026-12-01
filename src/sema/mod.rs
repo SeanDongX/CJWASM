@@ -21692,14 +21692,54 @@ fn check_extension_member_shadowing_type_members(
         let target = ext.target_type.trim();
         let base = target.split('<').next().unwrap_or(target).trim();
         let mut members: Vec<(String, Vec<Type>)> = Vec::new();
+        // w137c：cjc 实测（b18/b19/b20/b21）——扩展成员与被扩展类「自身成员、
+        // 祖先类成员、所实现接口的默认实现成员」同名同签名，均在声明处报
+        // `extend member 'x' is not allowed to shadow members of 'Class-A'`。
+        // 此前仅收集类自身成员，继承来的成员与接口默认方法遗漏，导致
+        // `class A <: Greeter` + `extend A { func greet() }` 被误接受。
         if let Some(cls) = index.classes.get(base) {
-            for m in &cls.methods {
-                let seg = last_name_segment(&m.func.name);
-                if seg.starts_with("__") {
-                    continue;
+            let mut visited_ifaces: HashSet<String> = HashSet::new();
+            // 自身 + 祖先类的成员，以及每一层所实现接口的默认实现成员。
+            let mut cur: Option<String> = Some(base.to_string());
+            let mut visited_cls: HashSet<String> = HashSet::new();
+            while let Some(cname) = cur {
+                if !visited_cls.insert(cname.clone()) {
+                    break;
                 }
-                let (ps, _, _) = split_receiver(&m.func.params);
-                members.push((seg, ps));
+                let Some(c) = index.classes.get(cname.as_str()) else {
+                    break;
+                };
+                for m in &c.methods {
+                    let seg = last_name_segment(&m.func.name);
+                    if seg.starts_with("__") {
+                        continue;
+                    }
+                    let (ps, _, _) = split_receiver(&m.func.params);
+                    members.push((seg, ps));
+                }
+                for iface in &c.implements {
+                    let ib = iface.split('<').next().unwrap_or(iface).trim();
+                    collect_iface_default_members(
+                        index,
+                        ib,
+                        &mut visited_ifaces,
+                        &mut members,
+                    );
+                }
+                // parser 把 `<:` 的首个父类型一律记为 extends（类或接口皆然），
+                // 因此接口也可能出现在 extends 位（`class A <: Greeter`）。
+                if let Some(sup) = &c.extends {
+                    let sb = sup.split('<').next().unwrap_or(sup).trim();
+                    if index.interfaces.contains_key(sb) {
+                        collect_iface_default_members(
+                            index,
+                            sb,
+                            &mut visited_ifaces,
+                            &mut members,
+                        );
+                    }
+                }
+                cur = c.extends.clone();
             }
         }
         for f in &program.functions {
@@ -21767,6 +21807,37 @@ fn check_extension_member_shadowing_type_members(
                 });
             }
         }
+    }
+}
+
+/// w137c：收集接口（含其父接口链）中带默认实现体的实例方法签名。
+/// 用于扩展成员遮蔽检查——cjc 实测扩展同签名成员遮蔽接口默认实现属非法。
+/// 抽象方法不计入：其实现由类自身成员提供（已单独收集）。
+fn collect_iface_default_members(
+    index: &ProgramIndex<'_>,
+    iface_name: &str,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<(String, Vec<Type>)>,
+) {
+    if !visited.insert(iface_name.to_string()) {
+        return;
+    }
+    let Some(iface) = index.interfaces.get(iface_name) else {
+        return;
+    };
+    for m in &iface.methods {
+        if m.is_static || m.default_body.is_none() {
+            continue;
+        }
+        let seg = last_name_segment(&m.name);
+        if seg.starts_with("__") {
+            continue;
+        }
+        out.push((seg, m.params.iter().map(|p| p.ty.clone()).collect()));
+    }
+    for parent in &iface.parents {
+        let pb = parent.split('<').next().unwrap_or(parent).trim();
+        collect_iface_default_members(index, pb, visited, out);
     }
 }
 
@@ -47909,6 +47980,58 @@ main() {}"#,
         assert_invalid("class C1<T> {}\npublic var v = C1<Int64>()\nmain() {}\n");
         // 合法：internal 变量引用 internal 类型。
         assert_valid("class C1<T> {}\nvar v = C1<Int64>()\nmain() {}\n");
+    }
+
+    #[test]
+    fn test_w137c_ext_shadows_iface_default_rejected() {
+        // w137c：cjc 1.0.5 实测——扩展成员与类所实现接口的默认实现同名同签名，
+        // 声明处即非法（extend member 'greet' is not allowed to shadow members）。
+        let errs = assert_invalid(
+            "interface Greeter {\n\
+             \x20   func greet(): String { return \"default\" }\n\
+             }\n\
+             class A <: Greeter {}\n\
+             extend A {\n\
+             \x20   public func greet(): String { return \"ext\" }\n\
+             }\n\
+             main() {}\n",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("遮蔽")),
+            "{:?}",
+            errs
+        );
+        // 合法：扩展提供不同签名的重载。
+        assert_valid(
+            "interface Greeter {\n\
+             \x20   func greet(): String { return \"default\" }\n\
+             }\n\
+             class A <: Greeter {}\n\
+             extend A {\n\
+             \x20   public func greet(x: Int64): String { return \"ext\" }\n\
+             }\n\
+             main() {}\n",
+        );
+    }
+
+    #[test]
+    fn test_w137c_ext_shadows_inherited_member_rejected() {
+        // w137c：扩展成员与祖先类成员同名同签名同样非法（cjc 声明处拒收）。
+        let errs = assert_invalid(
+            "open class Base {\n\
+             \x20   public func greet(): String { return \"base\" }\n\
+             }\n\
+             class A <: Base {}\n\
+             extend A {\n\
+             \x20   public func greet(): String { return \"ext\" }\n\
+             }\n\
+             main() {}\n",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("遮蔽")),
+            "{:?}",
+            errs
+        );
     }
 
     #[test]

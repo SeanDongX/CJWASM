@@ -627,6 +627,21 @@ impl Parser {
     }
 
     pub fn parse_program(&mut self) -> Result<Program, ParseErrorAt> {
+        // w137b：预扫描本文件声明的类型名（class/struct/interface/enum）。
+        // 单遍解析下，声明位于使用之后的小写类型名构造 `point(1, 2)` 会被
+        // 分类成普通函数调用（字段初始化全部丢失）。这里在解析前先收集全文
+        // 类型名，使 `Name(...)` 分类不再依赖声明顺序（cjc 允许前向引用，
+        // 如 `main` 之后的 `class point`）。
+        for w in self.tokens.windows(2) {
+            if matches!(
+                w[0].1,
+                Token::Class | Token::Struct | Token::Interface | Token::Enum
+            ) {
+                if let Token::Ident(n) = &w[1].1 {
+                    self.declared_type_names.insert(n.clone());
+                }
+            }
+        }
         // w73b（项 3）：预扫描本文件声明的枚举名（供 `Enum<Args>.variant(...)`
         // 不做静态方法 receiver 折叠——小写变体名会误入静态方法路径）。
         self.enum_names.clear();
