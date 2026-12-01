@@ -7307,8 +7307,8 @@ impl CHIRCodeGen {
     fn build_rt_str_pad(alloc_idx: u32, is_start: bool) -> wasm_encoder::Function {
         use wasm_encoder::Instruction as I;
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
-        // locals: 3=len,4=plen,5=target,6=needed,7=i,8=res
-        let mut f = wasm_encoder::Function::new(vec![(6, ValType::I32)]);
+        // locals: 3=len,4=plen,5=target,6=needed,7=i,8=res,9=pad
+        let mut f = wasm_encoder::Function::new(vec![(7, ValType::I32)]);
         // len = str[0]; plen = pad[0]
         f.instruction(&I::LocalGet(0));
         f.instruction(&I::I32Load(mem(0, 2)));
@@ -7336,22 +7336,38 @@ impl CHIRCodeGen {
         f.instruction(&I::LocalGet(3));
         f.instruction(&I::I32Sub);
         f.instruction(&I::LocalSet(6));
-        // res = alloc(4 + target)
+        // pad = ceil(needed/plen)*plen —— cjc 按 padding 的整份重复补齐，
+        // 结果长度可超过 target（如 "h".padStart(4, padding: "ab") → "ababh"）。
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Sub);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32DivU);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Mul);
+        f.instruction(&I::LocalSet(9));
+        // res = alloc(4 + len + pad)
         f.instruction(&I::I32Const(4));
-        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(9));
         f.instruction(&I::I32Add);
         f.instruction(&I::Call(alloc_idx));
         f.instruction(&I::LocalSet(8));
-        // res[0] = target
+        // res[0] = len + pad
         f.instruction(&I::LocalGet(8));
-        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::LocalGet(9));
+        f.instruction(&I::I32Add);
         f.instruction(&I::I32Store(mem(0, 2)));
         if is_start {
-            // 先拷原串到 res+4+needed
+            // 先拷原串到 res+4+pad
             f.instruction(&I::LocalGet(8));
             f.instruction(&I::I32Const(4));
             f.instruction(&I::I32Add);
-            f.instruction(&I::LocalGet(6));
+            f.instruction(&I::LocalGet(9));
             f.instruction(&I::I32Add);
             f.instruction(&I::LocalGet(0));
             f.instruction(&I::I32Const(4));
@@ -7369,13 +7385,13 @@ impl CHIRCodeGen {
             f.instruction(&I::LocalGet(3));
             f.instruction(&I::MemoryCopy { src_mem: 0, dst_mem: 0 });
         }
-        // 循环 i in 0..needed
+        // 循环 i in 0..pad
         f.instruction(&I::I32Const(0));
         f.instruction(&I::LocalSet(7));
         f.instruction(&I::Block(wasm_encoder::BlockType::Empty));
         f.instruction(&I::Loop(wasm_encoder::BlockType::Empty));
         f.instruction(&I::LocalGet(7));
-        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::LocalGet(9));
         f.instruction(&I::I32GeU);
         f.instruction(&I::BrIf(1));
         // 目标偏移 = is_start ? 4+i : 4+len+i

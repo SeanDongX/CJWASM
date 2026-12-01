@@ -973,6 +973,20 @@ pub struct Import {
     pub visibility: Visibility,
 }
 
+/// w123a：函数声明上的 `@OverflowSaturating` / `@OverflowWrapping` 属性
+/// （声明级溢出策略粒度）。cjc 1.0.5 实测：同文件仅被标注的函数采用饱和/环绕，
+/// 未标注函数保持默认（运行期抛 OverflowException）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverflowAttr {
+    /// 未标注：溢出抛 OverflowException（既有行为）。
+    #[default]
+    Normal,
+    /// `@OverflowSaturating`：溢出饱和到类型边界。
+    Saturating,
+    /// `@OverflowWrapping`：溢出按回绕求值。
+    Wrapping,
+}
+
 /// 声明位置注解/宏的收集元数据（供语义校验阶段的名字解析使用）。
 ///
 /// 解析阶段只登记、不报错；是否/如何报错由语义校验在（无 import、无 package
@@ -988,6 +1002,9 @@ pub struct AttrMeta {
     /// 本文件是否以 `macro package` 形式声明包（宏包）。14.2.1(1)：宏声明
     /// 只能位于宏包中；非宏包（含无 package）内的宏声明为非法。
     pub is_macro_package: bool,
+    /// w123a：函数名 → 声明级溢出策略（`@OverflowSaturating`/`@OverflowWrapping`）。
+    /// 未登记的函数按 `Normal` 处理（不再整文件降级）。
+    pub overflow_funcs: std::collections::HashMap<String, OverflowAttr>,
 }
 
 impl AttrMeta {
@@ -997,6 +1014,7 @@ impl AttrMeta {
         self.macro_decls.extend(other.macro_decls);
         self.used_decl_attrs.extend(other.used_decl_attrs);
         self.is_macro_package |= other.is_macro_package;
+        self.overflow_funcs.extend(other.overflow_funcs);
     }
 }
 

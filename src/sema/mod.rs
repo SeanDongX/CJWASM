@@ -36,6 +36,10 @@ mod w120a_tests;
 mod w121c_tests;
 #[cfg(test)]
 mod w122a_tests;
+#[cfg(test)]
+mod w123b_tests;
+#[cfg(test)]
+mod w123a_tests;
 use std::collections::HashMap;
 
 /// 语义分析上下文：保存预分析推断出的类型信息
@@ -36651,6 +36655,9 @@ fn w94b_container_key_bad(ty: &Type, index: &ProgramIndex<'_>, depth: usize) -> 
     }
     match ty {
         Type::Array(_) | Type::VArray(_, _) => Some("Array".to_string()),
+        // w123a：元组未实现 Hashable（cjc 1.0.5：`'Tuple<Int64, Int64>' is not a
+        // subtype of 'Interface-Hashable'`），不能作 HashMap 键 / HashSet 元素。
+        Type::Tuple(_) => Some("Tuple".to_string()),
         Type::Option(inner) | Type::Slice(inner) => {
             w94b_container_key_bad(inner, index, depth + 1)
         }

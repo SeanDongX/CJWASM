@@ -913,10 +913,15 @@ impl Parser {
                         } = first
                         {
                             self.expect(Token::RBracket)?;
-                            if crate::checked_mode() && step.is_some() {
-                                // w31a：带步长的 Range 用作切片下标在官方语义中
-                                // 是运行期异常（2.1.8.2(1)）。检查模式下保留
-                                // Range 形态为索引表达式，由 CHIR 降低发射 trap。
+                            // w123c：切片步长必须为 1（cjc `Illegal step N, step
+                            // should be 1.`，2.1.8.2(1)）。常量步长 1 合法，按普通
+                            // 切片处理（此前一律落入 Index(Range) 发射 trap，使
+                            // `a[1..3:1]` 误 trap）；其余步长在检查模式下保留
+                            // Range 形态，由 CHIR 降低发射 trap（对齐运行期异常）。
+                            let step_needs_runtime_check = step.as_deref().is_some_and(|s| {
+                                !matches!(s, Expr::Integer(1) | Expr::IntegerSuffixed(1, _))
+                            });
+                            if crate::checked_mode() && step_needs_runtime_check {
                                 expr = Expr::Index {
                                     array: Box::new(expr),
                                     index: Box::new(Expr::Range {

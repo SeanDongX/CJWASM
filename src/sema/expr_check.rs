@@ -1741,7 +1741,12 @@ struct Checker<'a> {
     iface_index_set: HashSet<String>,
     /// w120a：文件声明了 `@OverflowWrapping` / `@OverflowSaturating` 上下文宏。
     /// 此时 cjc 允许越界常量转换按宏策略处理（不报编译期溢出），跳过转换溢出检查。
+    /// w123a：改为**逐函数**判定——仅当前被检查函数在 `overflow_attr_funcs` 中时
+    /// 才为 true（未标注函数不再因同文件其它函数的标注而被放宽）。
     overflow_attr_ctx: bool,
+    /// w123a：声明了 `@OverflowSaturating` / `@OverflowWrapping` 的函数名集合
+    /// （用于 check_function / 类方法体检查时逐函数设置 `overflow_attr_ctx`）。
+    overflow_attr_funcs: HashSet<String>,
     /// const 函数全名集合（顶层裸名 / `Type.method` 限定名），16.2(6)。
     const_funcs: HashSet<String>,
     /// 类型名 → 该类型的 const 成员函数名集合（用于 `obj.constMethod()` 判定）。
@@ -3248,9 +3253,11 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
     let mut iface_index_get: HashSet<String> = HashSet::new();
     let mut iface_index_set: HashSet<String> = HashSet::new();
     // w120a：`@OverflowWrapping`/`@OverflowSaturating` 声明属性改变转换溢出策略。
-    let overflow_attr_ctx = program.attr_meta.used_decl_attrs.iter().any(|(n, _)| {
-        matches!(n.as_str(), "OverflowWrapping" | "OverflowSaturating")
-    });
+    // w123a：按声明粒度判定——收集被标注的函数名，检查每个函数体时单独启用
+    //（见 check_function / 类方法体），未标注函数保持默认（编译期溢出照常拒收）。
+    let overflow_attr_funcs: HashSet<String> =
+        program.attr_meta.overflow_funcs.keys().cloned().collect();
+    let overflow_attr_ctx = false;
     for i in &program.interfaces {
         for m in &i.methods {
             if m.default_body.is_none() || member_name(&m.name) != "op_index" {
@@ -3545,6 +3552,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         iface_index_get,
         iface_index_set,
         overflow_attr_ctx,
+        overflow_attr_funcs,
         const_funcs,
         const_type_methods,
         type_methods,
@@ -3812,12 +3820,19 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                 } else {
                     m.func.return_type.as_ref().map(|t| checker.ty_of_ann(t))
                 };
+                // w123a：逐方法设置溢出策略上下文（未标注方法不受同文件标注影响）。
+                let prev_ovf = checker.overflow_attr_ctx;
+                checker.overflow_attr_ctx = checker.overflow_attr_funcs.contains(&m.func.name)
+                    || checker.overflow_attr_funcs.contains(
+                        m.func.name.rsplit('.').next().unwrap_or(m.func.name.as_str()),
+                    );
                 checker.check_params_body_extra(
                     &m.func.params,
                     &m.func.body,
                     Some(field_scope),
                     ret,
                 );
+                checker.overflow_attr_ctx = prev_ovf;
                 checker.check_property_accessor_tail(&m.func);
                 checker.active_tp_bounds = saved_method_bounds;
                 checker.active_tp_bounds = saved_class_bounds;
@@ -7988,7 +8003,15 @@ impl<'a> Checker<'a> {
                 .extend(c.bounds.iter().cloned());
         }
         let ret = func.return_type.as_ref().map(|t| self.ty_of_ann(t));
+        // w123a：逐函数设置溢出策略上下文（仅被 `@OverflowSaturating`/
+        // `@OverflowWrapping` 标注的函数放宽编译期常量溢出拒收）。
+        let saved_ovf = self.overflow_attr_ctx;
+        self.overflow_attr_ctx = self.overflow_attr_funcs.contains(&func.name)
+            || self
+                .overflow_attr_funcs
+                .contains(func.name.rsplit('.').next().unwrap_or(func.name.as_str()));
         self.check_params_body_extra(&func.params, &func.body, None, ret);
+        self.overflow_attr_ctx = saved_ovf;
         self.active_tp_bounds = saved_tp_bounds;
     }
 
@@ -11324,8 +11347,17 @@ impl<'a> Checker<'a> {
                 }
             }
             E::MethodCall {
-                object, method, ..
+                object,
+                method,
+                args,
+                ..
             } => {
+                // w123b：容器访问器（Array/ArrayList/HashMap 的 `get`、ArrayList 的
+                // `first`/`last`）返回 Option<T>（cjc 1.0.5：越界/缺失为 None）；
+                // Option 解包方法（`getOrThrow`/`unwrap`/`getOrDefault`）返回载荷 T。
+                if let Some(t) = self.container_accessor_static_ty(object, method, args.len()) {
+                    return t;
+                }
                 let recv = strip_option_ty(self.rvalue_static_ty(object));
                 self.user_method_ty(&recv, method).unwrap_or(Ty::Unknown)
             }
@@ -11380,6 +11412,120 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w123b：cjc 内建容器中拥有 `get` 家族（返回 Option<T>）的类型头。
+    /// 用户泛型类型（如自定义 `Box<T>.get(): T`）不在其列，避免误判。
+    fn is_get_family_container_head(name: &str) -> bool {
+        matches!(
+            name,
+            "Array" | "ArrayList" | "LinkedList" | "ArrayStack" | "HashMap" | "TreeMap"
+                | "LinkedHashMap"
+        )
+    }
+
+    /// w123b：容器访问器与 Option 解包方法的静态返回类型（仅服务可写性判定）。
+    ///
+    /// cjc 1.0.5 实测：`Array.get` / `ArrayList.get` / `HashMap.get`（以及
+    /// `ArrayList.first`/`last`）返回 `Option<T>`，越界/缺失为 `None`；
+    /// `getOrThrow`/`unwrap`/`getOrDefault` 返回载荷 `T`。此前方法调用分支只查
+    /// 用户类型方法表，容器 `get` 落为 `Unknown`，使 `a.get(0).x = v`（struct
+    /// 元素）被误放行。
+    ///
+    /// 仅当接收者静态已知为内建容器（变量经 `cur_generic_ann`/`cur_elem_tys`，
+    /// 字段经声明 AST 类型）时判定。
+    fn container_accessor_static_ty(
+        &self,
+        object: &crate::ast::Expr,
+        method: &str,
+        argc: usize,
+    ) -> Option<Ty> {
+        // Option 解包：接收者静态类型已是 Option<T>（可来自容器 get，也可能来自
+        // 显式 Option 类型变量/字段）。
+        if matches!(method, "getOrThrow" | "unwrap" | "getOrDefault") {
+            return match self.rvalue_static_ty(object) {
+                Ty::Option(inner) => Some(*inner),
+                _ => None,
+            };
+        }
+        // 容器访问器：`get(x)` 单参、`first()`/`last()` 零参。
+        match method {
+            "get" if argc == 1 => {}
+            "first" | "last" if argc == 0 => {}
+            _ => return None,
+        }
+        self.container_receiver_elem_ty(object)
+            .map(|elem| Ty::Option(Box::new(elem)))
+    }
+
+    /// w123b：表达式是否为内建容器的 Option 返回型访问器调用（`get` 家族）。
+    /// 仅此类表达式的接收者才是"Option 值"，用于字段写入拒收；`?()` 可选调用
+    /// （Invoke/Try）等形态经 `deq_ty` 可能同样呈现 Option，但 `?` 已解包，
+    /// 不能据此拒收。
+    fn is_container_option_accessor(&self, e: &crate::ast::Expr) -> bool {
+        use crate::ast::Expr as E;
+        let E::MethodCall {
+            object,
+            method,
+            args,
+            ..
+        } = e
+        else {
+            return false;
+        };
+        let is_accessor = match method.as_str() {
+            "get" => args.len() == 1,
+            "first" | "last" => args.is_empty(),
+            _ => false,
+        };
+        is_accessor && self.container_receiver_elem_ty(object).is_some()
+    }
+
+    /// w123b：内建容器接收者（变量/字段）的元素（值）类型；非已知容器返回 None。
+    fn container_receiver_elem_ty(&self, object: &crate::ast::Expr) -> Option<Ty> {
+        use crate::ast::Expr as E;
+        match object {
+            E::Var(n) => {
+                // 优先用完整泛型实参（HashMap<K, V> 取 V）；否则用登记的元素类型。
+                if let Some(at) = self.cur_generic_ann.get(n) {
+                    let is_container = match at {
+                        Type::Struct(head, _) => Self::is_get_family_container_head(head),
+                        Type::Array(_) | Type::VArray(..) => true,
+                        _ => false,
+                    };
+                    if !is_container {
+                        return None;
+                    }
+                    container_elem_of_ast_ty(at, &self.type_names)
+                } else {
+                    self.cur_elem_tys.get(n).cloned()
+                }
+            }
+            E::Field {
+                object: base,
+                field,
+            }
+            | E::OptionalChain {
+                object: base,
+                field,
+                ..
+            } => {
+                let recv = strip_option_ty(self.rvalue_static_ty(base));
+                self.user_field_ast_ty(&recv, field).and_then(|at| {
+                    let is_container = match at {
+                        Type::Struct(head, _) => Self::is_get_family_container_head(head),
+                        Type::Array(_) | Type::VArray(..) => true,
+                        _ => false,
+                    };
+                    if is_container {
+                        container_elem_of_ast_ty(at, &self.type_names)
+                    } else {
+                        None
+                    }
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// 复杂基础对象的字段赋值目标（`obj.method().x = v`）：解析基础类型后检查
     /// 末端成员是否为可写字段（4.23(15)）。
     fn check_complex_field_target(&mut self, object: &crate::ast::Expr, field: &str) {
@@ -11407,6 +11553,19 @@ impl<'a> Checker<'a> {
                     return;
                 }
             }
+        }
+        // w123b：容器 get 家族返回 Option<T>（cjc 1.0.5 实测 Array/ArrayList/
+        // HashMap.get 越界/缺失均为 None）；Option 值上访问字段非法（cjc：
+        // 'x' is not a member of enum 'Option<...>'），故字段写入的目标基础为
+        // 容器 Option 访问器结果时一律拒收（含 class 元素：Option<C> 也不是 C）。
+        // 仅认 get 家族形态，避免把 `?()`（Invoke/Try 经 deq_ty 呈现 Option）
+        // 等已由 `?` 解包的合法写法误拒。
+        if self.is_container_option_accessor(object) {
+            self.err(format!(
+                "Option 值上没有可写字段 '{}'：接收者为容器 get 家族返回的 Option<T>（4.23(15)）",
+                field
+            ));
+            return;
         }
         // 6.1.2(4)/6.1.2.4(14)/6.1.2.4(28)：复杂基础对象（如 `A().privateVar = 0`）
         // 的成员赋值同样要校验静态/实例方向与私有可见性（读取路径已检查，赋值
@@ -16843,6 +17002,26 @@ impl<'a> Checker<'a> {
 
     /// 2.1.7(5)：元组支持 == / != 的条件是每个元素类型都支持。
     fn check_tuple_comparison(&mut self, op: &BinOp, lt: &Ty, rt: &Ty) {
+        // w123a：元组只具备内建 == / !=（按元素值比较），未实现 Comparable，
+        // 关系运算（< <= > >=）非法（cjc 1.0.5：
+        // `invalid binary operator '<' on type 'Tuple<Int64, Int64>' and ...`）。
+        // 此处位于“简单操作数”门槛之前，元组字面量操作数同样会被拒收。
+        if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq) {
+            // 程序定义了该运算符重载（如 `extend Float64 { operator func >(x: Tuple) }`）
+            // 时以重载为准，不适用元组内建运算限制。
+            if self.overloaded_ops.contains(overload_name(op)) {
+                return;
+            }
+            if matches!(lt, Ty::Tuple(_)) || matches!(rt, Ty::Tuple(_)) {
+                self.err(format!(
+                    "invalid binary operator '{}' on type '{}' and '{}'（元组未实现 Comparable，不支持关系运算）",
+                    bin_symbol(op),
+                    lt.name(),
+                    rt.name()
+                ));
+            }
+            return;
+        }
         if !matches!(op, BinOp::Eq | BinOp::NotEq) {
             return;
         }
@@ -17133,6 +17312,9 @@ impl<'a> Checker<'a> {
                     ));
                     return Ty::Bool;
                 }
+                // w123a：元组只具备内建 == / !=（按元素值比较），未实现 Comparable，
+                // 关系运算（< <= > >=）非法。由 `check_tuple_comparison`（位于操作数
+                // 门槛之前）负责，故此处不再重复判定。
                 if lt.is_definite() && rt.is_definite() && !compatible(lt, rt) {
                     self.err(format!(
                         "运算符 '{}' 要求两侧操作数类型相同: {} 与 {}",

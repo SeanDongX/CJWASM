@@ -6,6 +6,27 @@ use crate::chir::type_inference::{ty_has_type_param, TypeInferenceContext};
 use crate::chir::lower_expr::{ClassDispatchInfo, LocalFuncInfo, LoweringContext};
 use std::collections::{HashMap, HashSet};
 
+/// w123a：按函数名解析声明级溢出策略（`@OverflowSaturating`/`@OverflowWrapping`）。
+/// 未登记的函数返回 `Normal`（运行期抛 OverflowException）。单态化修饰名
+/// `name$Type` 回退到基名，使泛型函数实例继承其声明的策略。
+fn function_overflow_mode(
+    meta: &crate::ast::AttrMeta,
+    name: &str,
+) -> crate::chir::lower_expr::OverflowMode {
+    use crate::ast::OverflowAttr;
+    use crate::chir::lower_expr::OverflowMode;
+    let attr = meta.overflow_funcs.get(name).copied().or_else(|| {
+        name.split('$')
+            .next()
+            .and_then(|base| meta.overflow_funcs.get(base).copied())
+    });
+    match attr {
+        Some(OverflowAttr::Saturating) => OverflowMode::Saturating,
+        Some(OverflowAttr::Wrapping) => OverflowMode::Wrapping,
+        _ => OverflowMode::Normal,
+    }
+}
+
 /// w57a：构造函数重载的完整修饰名。仅凭 arity 无法区分同 arity 不同形参类型的
 /// 重载（如 `init(a: Int64, b: String)` 与 `init(x: String, y: Int64)` 都是 2 参），
 /// 故在修饰名中编码每个形参的名字与类型。生成端（函数索引/参数表）与调用端
@@ -842,19 +863,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // 构建类型推断上下文
     let mut type_ctx = TypeInferenceContext::from_program(program);
 
-    // w122b：`@OverflowSaturating`/`@OverflowWrapping` 文件级溢出策略
-    //（与语义阶段 `overflow_attr_ctx` 的判定范围一致）。
-    let overflow_mode = {
-        use crate::chir::lower_expr::OverflowMode;
-        let attrs = &program.attr_meta.used_decl_attrs;
-        if attrs.iter().any(|(n, _)| n == "OverflowSaturating") {
-            OverflowMode::Saturating
-        } else if attrs.iter().any(|(n, _)| n == "OverflowWrapping") {
-            OverflowMode::Wrapping
-        } else {
-            OverflowMode::Normal
-        }
-    };
+    // w123a：`@OverflowSaturating`/`@OverflowWrapping` 按**声明粒度**生效——
+    // 每个函数按其自身属性选择策略（未标注函数保持 Normal 抛异常），
+    // 不再“任一标注即整文件降级”。属性表由 parser 记录在 `attr_meta`。
 
     // 构建函数索引表（偏移 4 跳过 WASI 导入：fd_write=0, proc_exit=1, clock_time_get=2, random_get=3）
     // 同名不同参数的函数（重载）使用 "name$arity" 修饰名，优先精确匹配
@@ -2993,7 +3004,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             &func_localfns,
             &localfn_by_decl,
             &class_dispatch,
-            overflow_mode,
+            // w123a：逐函数按声明属性选择溢出策略。
+            function_overflow_mode(&program.attr_meta, &func.name),
         ) {
             Ok(chir_func) => {
                 chir_functions.push(chir_func);

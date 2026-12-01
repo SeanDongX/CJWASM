@@ -19,6 +19,29 @@ fn ut_has(attrs: &[String], name: &str) -> bool {
     attrs.iter().any(|a| a == name)
 }
 
+/// w123a：从声明属性名提取 `@OverflowSaturating` / `@OverflowWrapping`
+/// （声明级溢出策略粒度；未标注返回 None）。
+fn overflow_attr_of(attrs: &[String]) -> Option<crate::ast::OverflowAttr> {
+    let mut found = None;
+    for a in attrs {
+        match a.as_str() {
+            "OverflowSaturating" => found = Some(crate::ast::OverflowAttr::Saturating),
+            "OverflowWrapping" => found = Some(crate::ast::OverflowAttr::Wrapping),
+            _ => {}
+        }
+    }
+    found
+}
+
+impl Parser {
+    /// w123a：登记函数声明上的溢出策略属性（按函数名，供 lowering 逐函数选择）。
+    fn record_overflow_attr(&mut self, name: &str, attrs: &[String]) {
+        if let Some(m) = overflow_attr_of(attrs) {
+            self.attr_meta.overflow_funcs.insert(name.to_string(), m);
+        }
+    }
+}
+
 /// 返回类型是否为 `Unit`（未书写返回类型视为 `Unit`）。
 fn ut_ret_is_unit(ret: &Option<Type>) -> bool {
     match ret {
@@ -1253,6 +1276,8 @@ impl Parser {
                         ) {
                             return self.bail(ParseError::Message(msg));
                         }
+                        // w123a：登记声明级溢出策略（逐函数生效）。
+                        self.record_overflow_attr(&f.name, &decl_attrs);
                         functions.push(f)
                     }
                     // cjc: unsafe func — 忽略 unsafe 修饰符，当普通函数处理
@@ -1284,6 +1309,8 @@ impl Parser {
                             ) {
                                 return self.bail(ParseError::Message(msg));
                             }
+                            // w123a：声明级溢出策略（unsafe func 同样适用）。
+                            self.record_overflow_attr(&f.name, &decl_attrs);
                             functions.push(f)
                         } else {
                             let tok = self.advance().unwrap_or(Token::Semicolon);
@@ -1358,13 +1385,17 @@ impl Parser {
                                 "main 函数不能带有可见性修饰符（A.2.3.12）".to_string(),
                             ));
                         }
-                        functions.push(self.parse_main_function(visibility)?);
+                        // w123a：`@OverflowSaturating main()` 等声明级溢出策略。
+                        let mf = self.parse_main_function(visibility)?;
+                        self.record_overflow_attr(&mf.name, &decl_attrs);
+                        functions.push(mf);
                     }
                     // cjc: const func — const 作为函数前缀（常量求值语义）
                     Some(Token::Const) if matches!(self.peek_next(), Some(Token::Func)) => {
                         self.advance(); // consume const
                         let mut f = self.parse_function_with_visibility(visibility)?;
                         f.is_const = true;
+                        self.record_overflow_attr(&f.name, &decl_attrs);
                         functions.push(f)
                     }
                     // cjc: 顶层常量 let/var/const name: Type = expr
@@ -5531,6 +5562,8 @@ impl Parser {
                 ) {
                     return self.bail(ParseError::Message(msg));
                 }
+                // w123a：类成员函数级溢出策略。
+                self.record_overflow_attr(&m_name, &member_attrs);
                 methods.push(crate::ast::ClassMethod {
                     override_,
                     has_override_kw: mods.has_override_kw,

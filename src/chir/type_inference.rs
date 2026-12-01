@@ -900,6 +900,12 @@ impl TypeInferenceContext {
                         }
                     }
                 }
+                // w123c：`String.join(arr[, delimiter: sep])` → String
+                if let Expr::Var(n) = object.as_ref() {
+                    if n == "String" && method == "join" && args.len() == 1 {
+                        return Ok(Type::String);
+                    }
+                }
                 let obj_ty = self.infer_expr(object)?;
                 self.infer_method_return(&obj_ty, method, args)
             }
