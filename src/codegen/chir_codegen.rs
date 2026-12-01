@@ -4287,25 +4287,110 @@ impl CHIRCodeGen {
 
     // ─── 数学运行时函数 ─────────────────────────────────────────────────────
 
-    /// sin(x) via Taylor series (12 iterations), with range reduction to [-π, π]
-    fn build_rt_math_sin() -> wasm_encoder::Function {
-        let mut f = wasm_encoder::Function::new(vec![
-            (1, ValType::F64), // 1: term
-            (1, ValType::F64), // 2: sum
-            (1, ValType::F64), // 3: x_sq
-            (1, ValType::F64), // 4: i (counter)
-        ]);
-        let two_pi = std::f64::consts::TAU;
-        // x = x - nearest(x / 2π) * 2π
+    /// w131a：sin/cos 共用的 13 个 F64 局部量（索引 1..13）。1..4 为 sin 的
+    /// Taylor 临时量；5..13 为二重化区间缩减的临时量（见 `emit_math_reduce_2pi`）。
+    fn math_reduce_scratch_locals() -> Vec<(u32, ValType)> {
+        vec![(13, ValType::F64)]
+    }
+
+    /// w131a：向 f 发射「local0 = reduce_2π(local0)」指令。2π 二重化为 HI+LO
+    /// （LO = 真实 2π − HI）；(ph,pl)=two_prod(n,HI) 精确表示 n·HI，缩减余量
+    /// r=(x−ph)−pl−n·LO。守卫 |x| < 2^52·2π；守卫外保持旧单 f64 缩减（避免超大
+    /// 角度下 n 溢出）。使用局部量 5..13（由 `math_reduce_scratch_locals` 声明）。
+    fn emit_math_reduce_2pi(f: &mut wasm_encoder::Function) {
+        let hi = std::f64::consts::TAU; // 6.283185307179586 (nearest f64 to 2π)
+        let lo = 2.4492935982947064e-16f64; // 真实 2π − HI
+        let split_c = 134217729.0f64; // 2^27 + 1（Dekker split 常数）
+        let bh = 6.283185362815857f64; // Dekker split of HI: high
+        let bl = -5.563627070159782e-08f64; // Dekker split of HI: low
+        let limit = (2f64.powi(52)) * hi;
+        // if |x| < 2^52·2π { 二重化缩减 } else { 旧缩减 }
         f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::F64Abs);
+        f.instruction(&Instruction::F64Const(limit));
+        f.instruction(&Instruction::F64Lt);
+        f.instruction(&Instruction::If(BlockType::Result(ValType::F64)));
+        // n = nearest(x / HI)
         f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::F64Const(two_pi));
+        f.instruction(&Instruction::F64Const(hi));
         f.instruction(&Instruction::F64Div);
         f.instruction(&Instruction::F64Nearest);
-        f.instruction(&Instruction::F64Const(two_pi));
+        f.instruction(&Instruction::LocalSet(5));
+        // ph = n * HI
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::F64Const(hi));
+        f.instruction(&Instruction::F64Mul);
+        f.instruction(&Instruction::LocalSet(6));
+        // t = n * C ; ah = t - (t - n) ; al = n - ah
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::F64Const(split_c));
+        f.instruction(&Instruction::F64Mul);
+        f.instruction(&Instruction::LocalSet(8));
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::LocalGet(8));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::F64Sub);
+        f.instruction(&Instruction::F64Sub);
+        f.instruction(&Instruction::LocalSet(9));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(9));
+        f.instruction(&Instruction::F64Sub);
+        f.instruction(&Instruction::LocalSet(10));
+        // pl = ((ah*BH − ph) + ah*BL + al*BH) + al*BL
+        f.instruction(&Instruction::LocalGet(9)); // s1 = ah*BH − ph
+        f.instruction(&Instruction::F64Const(bh));
+        f.instruction(&Instruction::F64Mul);
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::F64Sub);
+        f.instruction(&Instruction::LocalSet(12));
+        f.instruction(&Instruction::LocalGet(9)); // s2 = ah*BL + al*BH
+        f.instruction(&Instruction::F64Const(bl));
+        f.instruction(&Instruction::F64Mul);
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::F64Const(bh));
+        f.instruction(&Instruction::F64Mul);
+        f.instruction(&Instruction::F64Add);
+        f.instruction(&Instruction::LocalSet(13));
+        f.instruction(&Instruction::LocalGet(12)); // pl = (s1 + s2) + al*BL
+        f.instruction(&Instruction::LocalGet(13));
+        f.instruction(&Instruction::F64Add);
+        f.instruction(&Instruction::LocalGet(10));
+        f.instruction(&Instruction::F64Const(bl));
+        f.instruction(&Instruction::F64Mul);
+        f.instruction(&Instruction::F64Add);
+        f.instruction(&Instruction::LocalSet(7));
+        // lo_term = n * LO
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::F64Const(lo));
+        f.instruction(&Instruction::F64Mul);
+        f.instruction(&Instruction::LocalSet(11));
+        // r = (x − ph) − pl − lo_term
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::F64Sub);
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::F64Sub);
+        f.instruction(&Instruction::LocalGet(11));
+        f.instruction(&Instruction::F64Sub);
+        f.instruction(&Instruction::Else);
+        // 旧行为：x = x − nearest(x / 2π) · 2π
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::F64Const(hi));
+        f.instruction(&Instruction::F64Div);
+        f.instruction(&Instruction::F64Nearest);
+        f.instruction(&Instruction::F64Const(hi));
         f.instruction(&Instruction::F64Mul);
         f.instruction(&Instruction::F64Sub);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalSet(0));
+    }
+
+    /// sin(x) via Taylor series (12 iterations), with double-double range reduction
+    /// to [-π, π] (w131a).
+    fn build_rt_math_sin() -> wasm_encoder::Function {
+        let mut f = wasm_encoder::Function::new(Self::math_reduce_scratch_locals());
+        Self::emit_math_reduce_2pi(&mut f);
         // sum = x, term = x
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::LocalSet(2));
@@ -4353,8 +4438,13 @@ impl CHIRCodeGen {
     }
 
     /// cos(x) = sin(x + π/2)
+    ///
+    /// w131a：先对 x 做二重化 2π 缩减到 [-π,π] 再加 π/2——对超大角度 x，直接
+    /// `x + π/2` 会被 ulp 吞掉（如 x~1e16 时 ulp≈4），导致 cos 错误；先缩减后
+    /// r∈[-π,π]，r+π/2∈[-π/2,3π/2]，sin 再缩减精确。
     fn build_rt_math_cos(sin_idx: u32) -> wasm_encoder::Function {
-        let mut f = wasm_encoder::Function::new(vec![]);
+        let mut f = wasm_encoder::Function::new(Self::math_reduce_scratch_locals());
+        Self::emit_math_reduce_2pi(&mut f);
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::F64Const(std::f64::consts::FRAC_PI_2));
         f.instruction(&Instruction::F64Add);
@@ -17927,5 +18017,21 @@ mod tests {
             "backshift body should be non-trivial, got {} bytes",
             bytes.len()
         );
+    }
+
+    #[test]
+    fn test_w131a_rt_math_sin_cos_double_double_reduction() {
+        // w131a：sin 的区间缩减升级为二重化 2π（HI+LO + two_prod）+ |x|<2^52·2π
+        // 守卫；cos 先缩减到 [-π,π] 再加 π/2 调 sin（避免大角度 x+π/2 被 ulp 吞掉）。
+        // 此处校验两条运行时函数都能编码为包含二重化缩减的非平凡函数体。
+        let sin = CHIRCodeGen::build_rt_math_sin();
+        let mut sin_bytes = Vec::new();
+        <wasm_encoder::Function as wasm_encoder::Encode>::encode(&sin, &mut sin_bytes);
+        assert!(sin_bytes.len() > 64, "sin body too small: {} bytes", sin_bytes.len());
+
+        let cos = CHIRCodeGen::build_rt_math_cos(0);
+        let mut cos_bytes = Vec::new();
+        <wasm_encoder::Function as wasm_encoder::Encode>::encode(&cos, &mut cos_bytes);
+        assert!(cos_bytes.len() > 64, "cos body too small: {} bytes", cos_bytes.len());
     }
 }

@@ -1393,6 +1393,14 @@ fn collect_instantiations(
                 })
             }
             Expr::Cast { target_ty, .. } => Some(target_ty.clone()),
+            // w131c：元组字面量作为泛型调用实参时推断 `(T1, T2, ...)`，
+            // 使 `idt((1, "one"))` 能生成 `idt$Tuple_Int64_String` 实例；
+            // 此前该形态无实例，调用点落到错误模板（q[0] 越界异常）。
+            Expr::Tuple(elems) => elems
+                .iter()
+                .map(|e| infer_expr_type(e, locals))
+                .collect::<Option<Vec<Type>>>()
+                .map(Type::Tuple),
             _ => None,
         }
     }
@@ -1406,6 +1414,16 @@ fn collect_instantiations(
                     if !matches!(ty, Type::TypeParam(_)) {
                         if let Pattern::Binding(name) = pattern {
                             locals.insert(name.clone(), ty.clone());
+                        }
+                    }
+                }
+                // w131c：无类型标注的 `let p = (1, "one")` 也登记可推断的初值类型，
+                // 使随后 `f(p)` 的泛型类型实参推断可用（此前 locals 缺 p）。
+                Stmt::Let { pattern: Pattern::Binding(name), ty: None, value }
+                | Stmt::Var { pattern: Pattern::Binding(name), ty: None, value } => {
+                    if let Some(ty) = infer_expr_type(value, locals) {
+                        if !contains_type_param(&ty) {
+                            locals.insert(name.clone(), ty);
                         }
                     }
                 }

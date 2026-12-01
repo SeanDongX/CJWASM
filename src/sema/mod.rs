@@ -401,7 +401,20 @@ pub fn infer_expr(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
         Expr::Unary { op, expr } => {
             use crate::ast::UnaryOp;
             match op {
-                UnaryOp::Not => Some(Type::Bool),
+                // w131c：整数上的 `!` 为按位取反，结果类型同操作数。
+                UnaryOp::Not => match infer_expr(expr, known) {
+                    Some(t @ (Type::Int8
+                        | Type::Int16
+                        | Type::Int32
+                        | Type::Int64
+                        | Type::IntNative
+                        | Type::UInt8
+                        | Type::UInt16
+                        | Type::UInt32
+                        | Type::UInt64
+                        | Type::UIntNative)) => Some(t),
+                    _ => Some(Type::Bool),
+                },
                 _ => infer_expr(expr, known),
             }
         }
@@ -6888,11 +6901,14 @@ fn check_member_modifiers(cls: &ClassDef, errors: &mut Vec<SemanticError>) {
         // 6.1.2.4(12)：抽象实例成员函数默认具有 open 语义，无体成员函数（抽象类中）
         // 同样须显式 public/protected。
         // 属性访问器（__get_/__set_）不适用本规则：open 属性由属性声明自身约束。
-        // 对 `abstract open class` 的无体成员保守放行（项目方言示例依赖隐式 public，
-        // 正测试红线优先）；只对非 open 的抽象类强制该可见性约束。
-        let open_semantics = m.is_open
-            || m.is_abstract
-            || (cls.is_abstract && !cls.is_open && !m.has_body);
+        // w131b：cjc 1.0.5 实测——显式 open 的具体成员仅当所在类为 open/abstract
+        // 时才要求 public/protected（终态类中的 open 无意义但被容忍）；抽象成员（含
+        // 抽象类中无体的隐式 open 成员）仍一律要求。`abstract open class` 中无体且无
+        // open 关键字的成员沿用既有放行路径（项目方言示例依赖隐式 public）。
+        let implicit_abstract_open =
+            m.is_abstract || (cls.is_abstract && !cls.is_open && !m.has_body);
+        let explicit_open_in_open_class = m.is_open && (cls.is_open || cls.is_abstract);
+        let open_semantics = implicit_abstract_open || explicit_open_in_open_class;
         if open_semantics
             && !is_static
             && !is_property_method_name(&sig.name)
@@ -44797,6 +44813,21 @@ main() {}"#,
         assert_invalid("abstract class A {\n open func f() {}\n}\nmain() {}");
         assert_valid("open class A {\n public open func f() {}\n}\nmain() {}");
         assert_valid("open class A {\n protected open func f() {}\n}\nmain() {}");
+    }
+
+    #[test]
+    fn test_w131b_open_member_final_class() {
+        // w131b：cjc 1.0.5 实测——6.1.2.4(36) 的可见性约束只适用于 open/abstract
+        // 类中的 open 具体成员；终态类（既非 open 也非 abstract）中 open 无解义，
+        // internal 可见性被容忍。
+        assert_valid("class A {\n open func f() {}\n}\nmain() {}");
+        assert_valid("public class A {\n open func f() {}\n}\nmain() {}");
+        assert_invalid("open class A {\n open func f() {}\n}\nmain() {}");
+        assert_invalid("abstract class A {\n open func f() {}\n}\nmain() {}");
+        // 抽象类中无体的隐式 open 成员仍要求 public/protected。
+        assert_invalid("abstract class A {\n open func f(): Unit\n}\nmain() {}");
+        // 抽象类中的具体非 open 成员（internal）合法。
+        assert_valid("abstract class A {\n func f(): Unit {}\n}\nmain() {}");
     }
 
 

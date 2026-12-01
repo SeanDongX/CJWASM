@@ -1382,7 +1382,22 @@ impl TypeInferenceContext {
             }
         }
         match op {
-            UnaryOp::Not => Ok(Type::Bool),
+            // w131c：整数上的 `!` 是按位取反（4.18(2)），结果类型为操作数类型；
+            // 仅 Bool（及无法确定类型）按逻辑非返回 Bool。此前一律 Bool，导致
+            // 整数按位取反被当逻辑非处理（打印 false/true）。
+            UnaryOp::Not => Ok(match expr_ty {
+                Type::Int8
+                | Type::Int16
+                | Type::Int32
+                | Type::Int64
+                | Type::IntNative
+                | Type::UInt8
+                | Type::UInt16
+                | Type::UInt32
+                | Type::UInt64
+                | Type::UIntNative => expr_ty.clone(),
+                _ => Type::Bool,
+            }),
             UnaryOp::Neg | UnaryOp::BitNot => Ok(expr_ty.clone()),
         }
     }
@@ -1626,6 +1641,10 @@ impl TypeInferenceContext {
                     "remove" => return Ok(Type::Option(Box::new(a[1].clone()))),
                     // w109c：addIfAbsent → Option<V>（cjc 1.0.5）。
                     "addIfAbsent" => return Ok(Type::Option(Box::new(a[1].clone()))),
+                    // w131c：contains/containsKey/isEmpty 返回 Bool；此前落到
+                    // 通用 fallback 的 Int64，使 `!m.contains(k)` 的整数化推断
+                    // 与 `!` 的按位语义串扰（生成类型不符的 wasm）。
+                    "contains" | "containsKey" | "isEmpty" => return Ok(Type::Bool),
                     "clone" => return Ok(obj_ty.clone()),
                     _ => {}
                 }
@@ -1645,6 +1664,8 @@ impl TypeInferenceContext {
                     "subsetOf" | "isEmpty" => return Ok(Type::Bool),
                     // w109c：cjc 的 HashSet.remove 返回 Bool（是否移除成功）。
                     "remove" => return Ok(Type::Bool),
+                    // w131c：HashSet.contains 返回 Bool（此前 fallback Int64）。
+                    "contains" => return Ok(Type::Bool),
                     "removeIf" | "retain" => return Ok(Type::Unit),
                     _ => {}
                 },
@@ -1819,11 +1840,11 @@ impl TypeInferenceContext {
             // HashMap
             ("HashMap", "put" | "clear") => return Ok(Type::Unit),
             ("HashMap", "get" | "remove" | "size") => return Ok(Type::Int64),
-            ("HashMap", "containsKey") => return Ok(Type::Int64),
+            ("HashMap", "contains" | "containsKey" | "isEmpty") => return Ok(Type::Bool),
             // HashSet
             ("HashSet", "add" | "clear") => return Ok(Type::Unit),
             ("HashSet", "size") => return Ok(Type::Int64),
-            ("HashSet", "contains") => return Ok(Type::Int64),
+            ("HashSet", "contains" | "isEmpty") => return Ok(Type::Bool),
             // Array
             ("Array", "toString") => return Ok(Type::String),
             ("Array", "push" | "append" | "set" | "clear") => return Ok(Type::Unit),
@@ -4188,6 +4209,35 @@ is_c: false,
         assert_eq!(
             ctx.infer_expr(&invoke).unwrap(),
             Type::Array(Box::new(Type::Tuple(vec![Type::Int64, Type::String])))
+        );
+    }
+
+    #[test]
+    fn test_w131c_infer_unary_not_integer_type() {
+        // w131c：整数上的 `!` 是按位取反，结果类型同操作数；Bool 仍为逻辑非。
+        let ctx = TypeInferenceContext::new();
+        for ty in [
+            Type::Int8,
+            Type::Int16,
+            Type::Int32,
+            Type::Int64,
+            Type::IntNative,
+            Type::UInt8,
+            Type::UInt16,
+            Type::UInt32,
+            Type::UInt64,
+            Type::UIntNative,
+        ] {
+            assert_eq!(
+                ctx.infer_unary_result(&UnaryOp::Not, &ty).unwrap(),
+                ty,
+                "not({:?})",
+                ty
+            );
+        }
+        assert_eq!(
+            ctx.infer_unary_result(&UnaryOp::Not, &Type::Bool).unwrap(),
+            Type::Bool
         );
     }
 

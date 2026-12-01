@@ -228,3 +228,31 @@ fn w114a_core_type_arg_box_accepted() {
         ),
     }
 }
+
+#[test]
+fn w131c_generic_call_tuple_literal_infers_instance() {
+    // w131c：元组字面量/无标注元组变量作泛型实参时，P3.1 推断须生成
+    // `rev$Tuple_...` 单态实例（此前无实例，调用点读越界报 IndexOutOfBounds）。
+    let src = "\
+func rev<A, B>(p: (A, B)): (B, A) { (p[1], p[0]) }
+main() {
+    let r = rev((1, \"one\"))
+    println(r[0])
+    let t = (7, 8)
+    let s = rev(t)
+    println(s[0])
+}
+";
+    let program = mono(src);
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    assert!(
+        names.contains(&"rev$Int64$String"),
+        "缺少元组字面量实例，实际函数: {:?}",
+        names
+    );
+    assert!(
+        names.contains(&"rev$Int64$Int64"),
+        "缺少无标注元组变量实例，实际函数: {:?}",
+        names
+    );
+}
