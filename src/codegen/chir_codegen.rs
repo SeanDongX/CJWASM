@@ -2934,14 +2934,18 @@ impl CHIRCodeGen {
             rt_type_indices.push(ty_i64i64_i64);
         }
         // w127c: toString(radix:) 进制文本化 (val: i64, radix: i64) → i32（×2）
-        let ty_i64i64_i32 = types.len();
+        // sync #37a fixup：--gc 下类型段前置 gc_type_extra 个 GC 类型，必须用
+        // self.type_index（= types.len()+gc_type_extra）；compat 合并时沿用的裸
+        // types.len() 会让 radix/parse 签名索引低 gc_type_extra 位（func[161]
+        // 即 __i64_to_str_radix 拿到错误的 (i32,...) 签名 → wasm 验证失败）。
+        let ty_i64i64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I64, ValType::I64], vec![ValType::I32]);
         for _ in 0..2 {
             functions.function(ty_i64i64_i32);
             rt_type_indices.push(ty_i64i64_i32);
         }
         // w128c: 修订版整数 parse (str: i32, radix: i64, flags: i32) → i64（×8）
-        let ty_i32i64i32_i64 = types.len();
+        let ty_i32i64i32_i64 = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I32],
             vec![ValType::I64],
@@ -2950,6 +2954,17 @@ impl CHIRCodeGen {
             functions.function(ty_i32i64i32_i64);
             rt_type_indices.push(ty_i32i64i32_i64);
         }
+        // sync #37a fixup：不变量 B —— RT 注册区必须逐位覆盖 RT_NAMES（GC 仅在
+        // 其之后追加助手，不位移 RT 条目）。若将来在 RT_NAMES 尾部新增助手却漏
+        // 在此登记类型，函数签名将整体错位（GC 模式 module 验证失败）。此处
+        // 在 release/debug 均生效，可在编译期立即暴露该漂移。
+        assert_eq!(
+            rt_type_indices.len(),
+            RT_NAMES.len(),
+            "RT 类型登记条目数须等于 RT_NAMES（RT_NAMES={}, registered={}）",
+            RT_NAMES.len(),
+            rt_type_indices.len()
+        );
         // ── G8: --gc String → wasm array i8 运行时助手（追加在 RT_NAMES 之后、
         // 即 w72a/w74b/w75b/w78b 之后；顺序须与 lowering 镜像一致）。仅启用 GC 时
         // 注册；默认路径完全不引入。──
