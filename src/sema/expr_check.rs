@@ -2420,7 +2420,11 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         let Some(rt) = &f.return_type else {
             continue;
         };
-        let t = ty_of_known(rt, &type_names);
+        // w145a：改用 `resolve_ann_ty` 以保留嵌套的用户类型载荷
+        // （`func mk(): Array<S>` → `Array(User(S))`；`ty_of_known` 会把
+        // 数组内层用户类型折叠为 Unknown，使 `arr[0].x` 的绑定类型不可知，
+        // struct 元素写检查漏检，探针 b145a_s12/s13）。
+        let t = resolve_ann_ty(rt, &type_names);
         if t == Ty::Unknown {
             continue;
         }
@@ -4168,6 +4172,9 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
     }
     // w70b（项 5）：Array<T>.indexOf/contains 的 Equatable 约束（AST 级补充）。
     check_array_equatable_members(program, errors);
+    // w145b：ArrayList<T>/HashMap<K,V>/HashSet<T> 的 ==/!= 要求元素/键/值
+    // 满足 Equatable（cjc 1.0.5 类型检查期拒收，AST 级补充同口径）。
+    check_collection_equatable_binary(program, errors);
     // w91c(NF6)：泛型 extension（`extend<T> Array<T> where T <: I`）的约束不满足时，
     // 该扩展成员不参与重载决议（cjc 报 `'m' is not a member of struct 'Array<NoI>'`）。
     check_generic_extend_constraint_members(program, errors);
@@ -5388,6 +5395,19 @@ fn resolve_ann_ty(ty: &Type, type_names: &HashSet<String>) -> Ty {
     }
 }
 
+/// w145a：类型中是否含未知载荷（Unknown 本身或数组/Option/元组/容器的内层
+/// Unknown）。自由函数返回登记表 `funcs` 经 `ty_of` 折叠用户类型，会得到
+/// `Array(Unknown)` 这类「外壳已知、内层未知」结果；调用点据此回退到
+/// `user_call_ret` 的更精确登记。
+fn ty_has_unknown(t: &Ty) -> bool {
+    match t {
+        Ty::Unknown => true,
+        Ty::Array(inner) | Ty::Option(inner) | Ty::Container(_, inner) => ty_has_unknown(inner),
+        Ty::Tuple(ts) => ts.iter().any(ty_has_unknown),
+        _ => false,
+    }
+}
+
 /// 从字段默认值保守推断字段静态类型（无显式标注时使用）。
 /// 只识别确定形态：字面量、构造调用、`Option<T>.Some/None`、数组字面量；
 /// 其余返回 `Unknown`。
@@ -5548,21 +5568,38 @@ fn collect_field_ast_types(
     out
 }
 
-/// 收集零参成员方法的返回类型（显式标注优先，否则从方法体尾表达式保守推断）。
-/// 供 `obj.method().field` 这类复杂左值目标的成员可变性检查使用。
+/// 收集成员方法 / 接口方法的返回类型（显式标注优先，否则从方法体尾表达式
+/// 保守推断）。供 `obj.method().field` 这类复杂左值目标的成员可变性检查使用。
+///
+/// w145a：不再要求零额外形参——带参方法（`d.get(idx).x op= v`）提升为临时
+/// 绑定后同样需要返回类型，否则绑定类型 Unknown、字段不可变检查漏检。
+/// 登记的类型与形参无关：显式标注直接用声明类型；无标注时只认「尾表达式为
+/// 字段 / 构造调用 / 字面量」这类与实参无关的形态；形参本身或其它表达式
+/// 推断为 Unknown 时跳过（保守）。同名重载返回类型不一致时移除登记。
 fn collect_method_returns(
     program: &Program,
     type_names: &HashSet<String>,
     field_types: &HashMap<String, HashMap<String, Ty>>,
 ) -> HashMap<(String, String), Ty> {
     let mut out: HashMap<(String, String), Ty> = HashMap::new();
+    fn record(out: &mut HashMap<(String, String), Ty>, owner: &str, bare: &str, ty: Ty) {
+        if ty == Ty::Unknown {
+            return;
+        }
+        let key = (owner.to_string(), bare.to_string());
+        match out.get(&key) {
+            Some(prev) if *prev != ty => {
+                // 重载返回类型不一致：无法确定，移除以免误判。
+                out.remove(&key);
+            }
+            None => {
+                out.insert(key, ty);
+            }
+            _ => {}
+        }
+    }
     let mut add = |owner: &str, f: &Function| {
-        let other_params = f
-            .params
-            .iter()
-            .filter(|p| p.name != "this" && p.name != "self")
-            .count();
-        if other_params != 0 || f.body.is_empty() {
+        if f.body.is_empty() {
             return;
         }
         let bare = member_name(&f.name).to_string();
@@ -5586,20 +5623,7 @@ fn collect_method_returns(
                 }
             }
         };
-        if ty == Ty::Unknown {
-            return;
-        }
-        let key = (owner.to_string(), bare);
-        match out.get(&key) {
-            Some(prev) if *prev != ty => {
-                // 重载返回类型不一致：无法确定，移除以免误判。
-                out.remove(&key);
-            }
-            None => {
-                out.insert(key, ty);
-            }
-            _ => {}
-        }
+        record(&mut out, owner, &bare, ty);
     };
     for c in &program.classes {
         for m in &c.methods {
@@ -5612,6 +5636,22 @@ fn collect_method_returns(
             if field_types.contains_key(owner) {
                 add(owner, f);
             }
+        }
+    }
+    // w145a：接口声明的方法（含带参）返回类型。接口类型变量的方法调用
+    // （`let g: Getter = D(); g.get(1).x op= v`）需要经实现链解析到该登记，
+    // 否则提升绑定类型 Unknown、不可变字段检查漏检（探针 b145a_q03）。
+    for iface in &program.interfaces {
+        for m in &iface.methods {
+            if m.is_static {
+                continue;
+            }
+            let Some(rt) = &m.return_type else {
+                continue;
+            };
+            let ty = resolve_ann_ty(rt, type_names);
+            let bare = member_name(&m.name).to_string();
+            record(&mut out, &iface.name, &bare, ty);
         }
     }
     out
@@ -7143,6 +7183,344 @@ fn check_array_equatable_members(program: &Program, errors: &mut Vec<SemanticErr
                 }
             }
         });
+    }
+}
+
+/// w145b：`ArrayList<T>` / `HashMap<K,V>` 的 `==` / `!=` 要求元素/键/值满足
+/// `T <: Equatable<T>`（cjc 1.0.5 实测：`ArrayList<自定义类> ==`、
+/// `ArrayList<Tuple<...>> ==`、`HashMap<自定义类,Int64> ==`、
+/// `HashMap<String,自定义类> ==` 均在类型检查期报
+/// `invalid binary operator '==' on type 'Class-ArrayList<...>' and ...`）。
+/// 此前 CJWasm 语义层接受、运行期按内容或引用比较。AST 级轻量传播（与 w70b
+/// `Array.indexOf/contains` 的 Equatable 检查同口径）：记录「变量 → 容器头 +
+/// 类型实参」，在二元 `==`/`!=` 处按元素/键/值类型判定；未知/泛型/内建类型
+/// 保守放行（不误拒）。prelude 类型经 `extend` 满足 Equatable 的情况由
+/// `collect_user_graph` 的扩展边（含 batch-144 的多接口修复）覆盖。
+fn check_collection_equatable_binary(program: &Program, errors: &mut Vec<SemanticError>) {
+    let (parents, _ctor_types) = collect_user_graph(program);
+    let mut type_names: HashSet<String> = HashSet::new();
+    let mut kinds: HashMap<String, &'static str> = HashMap::new();
+    for s in &program.structs {
+        type_names.insert(s.name.clone());
+        kinds.insert(s.name.clone(), "Struct");
+    }
+    for c in &program.classes {
+        type_names.insert(c.name.clone());
+        kinds.insert(c.name.clone(), "Class");
+    }
+    for e in &program.enums {
+        type_names.insert(e.name.clone());
+        kinds.insert(e.name.clone(), "Enum");
+    }
+    for i in &program.interfaces {
+        type_names.insert(i.name.clone());
+        kinds.insert(i.name.clone(), "Interface");
+    }
+    for f in &program.functions {
+        let mut env: HashMap<String, (String, Vec<Type>)> = HashMap::new();
+        for p in &f.params {
+            if let Some(v) = container_ann_ty(&p.ty, &type_names) {
+                env.insert(p.name.clone(), v);
+            }
+        }
+        collect_container_bindings(&f.body, &mut env, &type_names);
+        super::walk_stmts(&f.body, &mut |e| {
+            let Expr::Binary { op, left, right } = e else {
+                return;
+            };
+            if !matches!(op, BinOp::Eq | BinOp::NotEq) {
+                return;
+            }
+            let l = container_operand_ty(left, &env);
+            let r = container_operand_ty(right, &env);
+            let Some((head, args)) = l.clone().or(r.clone()) else {
+                return;
+            };
+            // 只在两侧容器头一致时按本规则判定（头不同由类型匹配规则负责）。
+            if let (Some((lh, _)), Some((rh, _))) = (&l, &r) {
+                if lh != rh {
+                    return;
+                }
+            }
+            let mut bad_slot: Option<&str> = None;
+            match head.as_str() {
+                "ArrayList" | "HashSet" => {
+                    if let Some(elem) = args.first() {
+                        if !coll_ann_is_equatable(elem, &type_names, &parents) {
+                            bad_slot = Some("元素类型");
+                        }
+                    }
+                }
+                "HashMap" => {
+                    if let Some(k) = args.first() {
+                        if !coll_ann_is_equatable(k, &type_names, &parents) {
+                            bad_slot = Some("键类型");
+                        }
+                    }
+                    if bad_slot.is_none() {
+                        if let Some(v) = args.get(1) {
+                            if !coll_ann_is_equatable(v, &type_names, &parents) {
+                                bad_slot = Some("值类型");
+                            }
+                        }
+                    }
+                }
+                _ => return,
+            }
+            let Some(slot) = bad_slot else {
+                return;
+            };
+            let disp_l = cjc_container_display(&head, &args, &kinds);
+            let disp_r = match &r {
+                Some((rh, ra)) => cjc_container_display(rh, ra, &kinds),
+                None => disp_l.clone(),
+            };
+            errors.push(SemanticError {
+                message: format!(
+                    "invalid binary operator '{}' on type '{}' and '{}'（14.1.2(4)：{}未实现 Equatable）",
+                    bin_symbol(op),
+                    disp_l,
+                    disp_r,
+                    slot
+                ),
+            });
+        });
+    }
+}
+
+/// w145b：绑定/形参标注是否为本规则关注的 std 容器（`ArrayList`/`HashMap`/
+/// `HashSet`，且非同名用户类型），返回 (头名, 类型实参)。
+fn container_ann_ty(ty: &Type, type_names: &HashSet<String>) -> Option<(String, Vec<Type>)> {
+    let Type::Struct(name, args) = ty else {
+        return None;
+    };
+    if matches!(name.as_str(), "ArrayList" | "HashMap" | "HashSet")
+        && !args.is_empty()
+        && !type_names.contains(name.as_str())
+    {
+        Some((name.clone(), args.clone()))
+    } else {
+        None
+    }
+}
+
+/// w145b：二元比较操作数是否为可确定头/实参的容器表达式（变量、显式类型实参
+/// 的构造调用、`.clone()` 结果；递归穿透别名变量）。
+fn container_operand_ty(
+    e: &Expr,
+    env: &HashMap<String, (String, Vec<Type>)>,
+) -> Option<(String, Vec<Type>)> {
+    match e {
+        Expr::Var(n) => env.get(n).cloned(),
+        Expr::Call { name, type_args: Some(tas), .. }
+        | Expr::ConstructorCall { name, type_args: Some(tas), .. }
+            if matches!(name.as_str(), "ArrayList" | "HashMap" | "HashSet") && !tas.is_empty() =>
+        {
+            Some((name.clone(), tas.clone()))
+        }
+        Expr::MethodCall { object, method, args, .. } if method == "clone" && args.is_empty() => {
+            container_operand_ty(object, env)
+        }
+        _ => None,
+    }
+}
+
+/// w145b：收集 `let/var/const x = ArrayList<T>(..)` / `let x: ArrayList<T>` 等
+/// 容器绑定（与 `collect_array_bindings` 同口径；循环/块体递归，作用域按同名
+/// 覆盖近似处理）。
+fn collect_container_bindings(
+    stmts: &[Stmt],
+    env: &mut HashMap<String, (String, Vec<Type>)>,
+    type_names: &HashSet<String>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Let { pattern, ty, value } | Stmt::Var { pattern, ty, value } => {
+                if let Pattern::Binding(n) = pattern {
+                    if let Some(v) = container_binding_ty(ty.as_ref(), value, env, type_names) {
+                        env.insert(n.clone(), v);
+                    }
+                }
+                if let Expr::Block(bs, _) = value {
+                    collect_container_bindings(bs, env, type_names);
+                }
+            }
+            Stmt::Const { name, ty, value } => {
+                if let Some(v) = container_binding_ty(ty.as_ref(), value, env, type_names) {
+                    env.insert(name.clone(), v);
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::UnsafeBlock { body } => collect_container_bindings(body, env, type_names),
+            Stmt::WhileLet { body, .. } => collect_container_bindings(body, env, type_names),
+            Stmt::For { body, .. } => collect_container_bindings(body, env, type_names),
+            _ => {}
+        }
+    }
+}
+
+/// w145b：绑定声明给出的容器类型（注解优先，其次显式类型实参的构造调用/别名）。
+fn container_binding_ty(
+    ty: Option<&Type>,
+    value: &Expr,
+    env: &HashMap<String, (String, Vec<Type>)>,
+    type_names: &HashSet<String>,
+) -> Option<(String, Vec<Type>)> {
+    if let Some(t) = ty {
+        if let Some(v) = container_ann_ty(t, type_names) {
+            return Some(v);
+        }
+    }
+    match value {
+        Expr::Call { name, type_args: Some(tas), .. }
+        | Expr::ConstructorCall { name, type_args: Some(tas), .. }
+            if matches!(name.as_str(), "ArrayList" | "HashMap" | "HashSet") && !tas.is_empty() =>
+        {
+            Some((name.clone(), tas.clone()))
+        }
+        Expr::Var(n) => env.get(n).cloned(),
+        Expr::MethodCall { object, method, args, .. } if method == "clone" && args.is_empty() => {
+            container_operand_ty(object, env)
+        }
+        _ => None,
+    }
+}
+
+/// w145b：AST 类型是否满足 `Equatable`（cjc 1.0.5 内建：标量/String、
+/// Option/Array/元组逐元素递归、std 容器按元素递归；用户类型沿继承图命中
+/// Equatable；未知/prelude 类型保守放行）。
+fn coll_ann_is_equatable(
+    ty: &Type,
+    type_names: &HashSet<String>,
+    parents: &HashMap<String, Vec<String>>,
+) -> bool {
+    match ty {
+        Type::Int8
+        | Type::Int16
+        | Type::Int32
+        | Type::Int64
+        | Type::IntNative
+        | Type::UInt8
+        | Type::UInt16
+        | Type::UInt32
+        | Type::UInt64
+        | Type::UIntNative
+        | Type::Float16
+        | Type::Float32
+        | Type::Float64
+        | Type::Bool
+        | Type::Rune
+        | Type::String => true,
+        Type::Struct(name, args) if args.is_empty() => {
+            if name == "String" {
+                true
+            } else if type_names.contains(name.as_str()) {
+                is_same_or_subtype_name(name, "Equatable", parents)
+            } else {
+                true // prelude/未知类型：保守放行
+            }
+        }
+        Type::Struct(name, args) => match name.as_str() {
+            "Option" | "ArrayList" | "HashSet" => args
+                .first()
+                .map(|t| coll_ann_is_equatable(t, type_names, parents))
+                .unwrap_or(true),
+            "HashMap" => {
+                args.first()
+                    .map(|t| coll_ann_is_equatable(t, type_names, parents))
+                    .unwrap_or(true)
+                    && args
+                        .get(1)
+                        .map(|t| coll_ann_is_equatable(t, type_names, parents))
+                        .unwrap_or(true)
+            }
+            _ => true, // 用户泛型实参/未知 std 泛型：保守放行
+        },
+        // cjc 1.0.5：元组不实现 Equatable（`ArrayList<(Int64,String)> ==`、
+        // `Option<(Int64,Int64)>` 元素均被拒收），故不递归其元素。
+        Type::Tuple(_) => false,
+        Type::Array(t) | Type::VArray(t, _) | Type::Slice(t) | Type::Option(t) => {
+            coll_ann_is_equatable(t, type_names, parents)
+        }
+        Type::Result(a, b) => {
+            coll_ann_is_equatable(a, type_names, parents)
+                && coll_ann_is_equatable(b, type_names, parents)
+        }
+        Type::Map(k, v) => {
+            coll_ann_is_equatable(k, type_names, parents)
+                && coll_ann_is_equatable(v, type_names, parents)
+        }
+        // 类型参数/This/函数/限定名等保守放行。
+        _ => true,
+    }
+}
+
+/// w145b：容器类型在 cjc 诊断文本中的展示形态（`Class-ArrayList<Class-C>`、
+/// `Class-HashMap<Struct-String, Class-C>`）。
+fn cjc_container_display(
+    head: &str,
+    args: &[Type],
+    kinds: &HashMap<String, &'static str>,
+) -> String {
+    let inner: Vec<String> = args.iter().map(|a| cjc_type_display(a, kinds)).collect();
+    format!("Class-{}<{}>", head, inner.join(", "))
+}
+
+/// w145b：单个 AST 类型在 cjc 诊断文本中的展示形态。
+fn cjc_type_display(t: &Type, kinds: &HashMap<String, &'static str>) -> String {
+    match t {
+        Type::Int8 => "Int8".into(),
+        Type::Int16 => "Int16".into(),
+        Type::Int32 => "Int32".into(),
+        Type::Int64 => "Int64".into(),
+        Type::IntNative => "IntNative".into(),
+        Type::UInt8 => "UInt8".into(),
+        Type::UInt16 => "UInt16".into(),
+        Type::UInt32 => "UInt32".into(),
+        Type::UInt64 => "UInt64".into(),
+        Type::UIntNative => "UIntNative".into(),
+        Type::Float16 => "Float16".into(),
+        Type::Float32 => "Float32".into(),
+        Type::Float64 => "Float64".into(),
+        Type::Bool => "Bool".into(),
+        Type::Rune => "Rune".into(),
+        Type::String => "Struct-String".into(),
+        Type::Unit => "Unit".into(),
+        Type::Struct(name, args) if args.is_empty() => match kinds.get(name.as_str()) {
+            Some(k) => format!("{}-{}", k, name),
+            None if name == "String" => "Struct-String".into(),
+            None => name.clone(),
+        },
+        Type::Struct(name, args) => {
+            let inner: Vec<String> = args.iter().map(|a| cjc_type_display(a, kinds)).collect();
+            let prefix = if kinds.contains_key(name.as_str()) {
+                kinds.get(name.as_str()).copied().unwrap_or("Class")
+            } else if is_std_container_head(name) {
+                "Class"
+            } else {
+                "Struct"
+            };
+            format!("{}-{}<{}>", prefix, name, inner.join(", "))
+        }
+        Type::Tuple(ts) => format!(
+            "Tuple<{}>",
+            ts.iter()
+                .map(|t| cjc_type_display(t, kinds))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Type::Array(t) => format!("Struct-Array<{}>", cjc_type_display(t, kinds)),
+        Type::VArray(t, _) => format!("Struct-VArray<{}>", cjc_type_display(t, kinds)),
+        Type::Option(t) => format!("Enum-Option<{}>", cjc_type_display(t, kinds)),
+        Type::Map(k, v) => format!(
+            "Class-HashMap<{}, {}>",
+            cjc_type_display(k, kinds),
+            cjc_type_display(v, kinds)
+        ),
+        Type::TypeParam(p) => format!("Generics-{}", p),
+        other => format!("{:?}", other),
     }
 }
 
@@ -10352,6 +10730,42 @@ impl<'a> Checker<'a> {
             Stmt::LocalFunc(f) => {
                 self.check_local_func_param_order(f);
                 self.check_function(f);
+                // w145c：局部函数声明后，其名字在**当前块作用域**内作为函数值
+                // 进入绑定表，遮蔽同名顶层函数（cjc：局部作用域优先——
+                // `func f(x):Int64` 全局 + 局部 `func f(x):String` 时，
+                // `let s: String = f(1)` 合法）。仅对显式标注返回类型的局部
+                // 函数登记：未标注者返回值推断不在本检查器内，保持原路径
+                // （避免把 Unit 当作返回值误伤正例）。
+                if let Some(rt) = f.return_type.as_ref() {
+                    let name = crate::sema::last_name_segment(&f.name);
+                    // 仅在局部函数确实遮蔽同名顶层函数时登记（这是本轮要修复的
+                    // 语义面）；无同名顶层函数时保持既有解析路径，避免把局部函数
+                    // 提前暴露为作用域变量而干扰 std 中「局部函数作谓词实参」等
+                    // 既有重载匹配（实测 std core/String 3 例回归）。
+                    let shadows_global =
+                        self.funcs.contains_key(name.as_str())
+                            || self.known_funcs.contains(name.as_str());
+                    if shadows_global {
+                        let bind_ty = Ty::Func {
+                            params: f.params.iter().map(|p| self.ty_of_ann(&p.ty)).collect(),
+                            ret: Box::new(self.ty_of_ann(rt)),
+                        };
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.insert(
+                                name,
+                                VarInfo {
+                                    ty: bind_ty,
+                                    mutable: false,
+                                    is_const: false,
+                                    const_int: None,
+                                    explicit_bool: false,
+                                    uninit_let: false,
+                                    const_decl: false,
+                                },
+                            );
+                        }
+                    }
+                }
             }
             Stmt::Break | Stmt::Continue => {}
             // 4.7.3(9)：return 无返回值要求所在函数返回类型为 Unit。
@@ -12130,7 +12544,9 @@ impl<'a> Checker<'a> {
         None
     }
 
-    /// 在用户类型（含父类型/接口实现链）中查找零参成员方法的返回类型。
+    /// 在用户类型（含父类型/接口实现链）中查找成员方法的返回类型。
+    /// w145a：`collect_method_returns` 现同时登记带额外形参的方法与接口声明
+    /// 方法，故带参调用（`d.get(idx)`）也能得到确定返回类型。
     fn user_method_ty(&self, recv: &Ty, method: &str) -> Option<Ty> {
         let Ty::User(name) = recv else {
             return None;
@@ -13652,11 +14068,16 @@ impl<'a> Checker<'a> {
                 name, type_args, ..
             } => {
                 let t = self.call_return_ty(name, type_args.as_deref());
-                if t != Ty::Unknown {
+                if !ty_has_unknown(&t) {
                     t
                 } else {
-                    // `funcs` 把用户类型折叠为 Unknown，回退到专用登记表。
-                    self.user_call_ret.get(name).cloned().unwrap_or(Ty::Unknown)
+                    // `funcs` 把用户类型折叠为 Unknown（含 `Array<S>` 的内层），
+                    // 回退到专用登记表（w145a：内层 Unknown 也回退）。
+                    self.user_call_ret
+                        .get(name)
+                        .filter(|u| !ty_has_unknown(u))
+                        .cloned()
+                        .unwrap_or(t)
                 }
             }
             E::MethodCall {
@@ -13945,7 +14366,18 @@ impl<'a> Checker<'a> {
             // `C().field = v`：构造调用/结构体字面量的静态类型即其类型名。
             crate::ast::Expr::ConstructorCall { name, .. }
             | crate::ast::Expr::StructInit { name, .. } => Ty::User(name.clone()),
-            other => strip_option_ty(self.deq_ty(other)),
+            other => {
+                let t = strip_option_ty(self.deq_ty(other));
+                if t == Ty::Unknown {
+                    // w145a：`deq_ty` 对下标/带参调用等形态保守返回 Unknown；
+                    // 回退到 `rvalue_static_ty`（同数组元素/方法返回推断口径），
+                    // 使 `d.getArr()[0].x = v` 的不可变字段检查生效
+                    // （探针 b145a_p03）。
+                    strip_option_ty(self.rvalue_static_ty(other))
+                } else {
+                    t
+                }
+            }
         };
         let Ty::User(name) = recv else {
             return;
@@ -14057,6 +14489,16 @@ impl<'a> Checker<'a> {
                     "不可变结构体值 '{}' 的成员不能被赋值（4.23(15)）",
                     base
                 ));
+                return;
+            }
+            // w145a：末层成员实为方法时不可赋值（与 ExprField 目标的
+            // `check_complex_field_target` 同口径；提升后的 `t.inner.f = v`
+            // 会重建为 FieldPath，不能因复用写路径而漏掉该方法检查）。
+            if last
+                && self.user_field_ty(&cur_ty, field).is_none()
+                && self.has_method_member(&tn, field)
+            {
+                self.err(format!("方法 '{}.{}' 不能被赋值（4.23(15)）", tn, field));
                 return;
             }
             // 末层：字段必须可写；中间字段仅当写会落进该字段（struct 值或
@@ -16059,7 +16501,15 @@ impl<'a> Checker<'a> {
             {
                 Some(ty_of_known(&tas[0], &self.type_names))
             }
-            Expr::Array(es) if !es.is_empty() => Some(static_expr_ty(&es[0])),
+            // w145a：数组字面量元素类型改用 `array_elem_expr_ty`（识别本地
+            // 构造名 `S(1)` / `S()`，含解析为 Call 的形态），使
+            // `var arr = [S(1)]; arr[idx()].x op= v` 的提升绑定得到 struct 类型。
+            Expr::Array(es) if !es.is_empty() => {
+                let env: HashMap<String, Ty> = HashMap::new();
+                es.iter()
+                    .map(|x| array_elem_expr_ty(x, &env, &self.ctor_types))
+                    .find(|t| *t != Ty::Unknown)
+            }
             // w122b：`let/var a = obj.field` 且字段为容器类型时，按字段的完整
             // AST 声明类型登记元素类型（`var al = getC().al; al[0].x = v` 拒收）。
             Expr::Field { object, field }
@@ -17149,10 +17599,14 @@ impl<'a> Checker<'a> {
                 // 与 rvalue_static_ty 的 Call 分支同口径，使
                 // `let t = getC(); t.x = v` 的字段可变性检查可用。
                 let t = self.call_return_ty(name, type_args.as_deref());
-                if t != Ty::Unknown {
+                if !ty_has_unknown(&t) {
                     return t;
                 }
-                self.user_call_ret.get(name).cloned().unwrap_or(Ty::Unknown)
+                self.user_call_ret
+                    .get(name)
+                    .filter(|u| !ty_has_unknown(u))
+                    .cloned()
+                    .unwrap_or(t)
             }
 
             Expr::MethodCall {
@@ -18333,6 +18787,17 @@ impl<'a> Checker<'a> {
                         // 2.2.1.4(1)：Range<Int64> 下标表示切片，结果仍为数组类型。
                         if matches!(idx_ty, Ty::Agg("range")) {
                             Ty::Array(elem.clone())
+                        } else if **elem == Ty::Unknown {
+                            // w145a：数组字面量构造的数组（`var arr = [S(1)]`）在
+                            // check_expr 中元素类型可能为空（构造调用分支折叠为
+                            // Unknown）；用绑定登记的元素类型回退（与
+                            // rvalue_static_ty 的 Index 分支同口径），使
+                            // `arr[0].x op= v` 的提升绑定得到 struct 类型并拒收。
+                            if let Expr::Var(n) = &**array {
+                                self.cur_elem_tys.get(n).cloned().unwrap_or(Ty::Unknown)
+                            } else {
+                                Ty::Unknown
+                            }
                         } else {
                             (**elem).clone()
                         }

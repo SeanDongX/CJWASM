@@ -937,31 +937,77 @@ impl Parser {
                 let index = self.hoist_compound_subexpr(index, "__eq_idx", prelude);
                 AssignTarget::ExprIndex { expr: Box::new(expr), index: Box::new(index) }
             }
-            // w144b：`getC().x op= v` / `d.getC().x op= v` 的接收者是调用表达式，
-            // cjc 1.0.5 实测只求值一次（探针 b144b_s01，日志 `GR` 而非 `GRG`）。
-            // 旧实现直接展开会把接收者求值两次。提升为临时 `let` 后，sema 侧
-            // 对调用表达式做返回类型推断（expr_check MethodCall 返回类型），
-            // 使 `let __eq_recv = getC(); __eq_recv.x = …` 仍按 C 的字段可变性
-            // 判定（conformance a15_035..047 负例保持拒收）。
-            // 仅对已确知静态类型的调用形态提升：构造函数/普通调用/成员方法。
-            // 其余对象（变量、字段链、下标、可选链）已由各自目标形态处理或
-            // 不具备「重复求值」语义。
-            AssignTarget::ExprField { object, field }
-                if matches!(
-                    &*object,
-                    Expr::Call { .. } | Expr::MethodCall { .. } | Expr::ConstructorCall { .. }
-                ) =>
-            {
-                let object = self.hoist_compound_subexpr(object, "__eq_recv", prelude);
-                // 提升成功时接收者已是临时变量；生成 Field 目标（而非 ExprField），
-                // 让 sema 复用「实例成员赋值」通道：struct 值绑定的不可变性
-                // （`d.getS().x op= v` 应拒收）与 class 字段可变性都能正确判定。
-                match object {
-                    Expr::Var(name) => AssignTarget::Field { object: name, field },
-                    other => AssignTarget::ExprField { object: Box::new(other), field },
+            // w144b/w145a：`getC().x op= v` / `d.getC().inner.x op= v` /
+            // `d.get(idx).x op= v` / `arr[idx()].x op= v` 的接收者链，cjc 1.0.5
+            // 实测只求值一次（探针 b144b_s01、b145a_s02/s10/q01/q10/q12，日志
+            // `G` 而非 `GG`）。旧实现直接展开会把接收者求值两次（单层仅对调用
+            // 形态提升，链式/下标形态未覆盖）。
+            //
+            // 提升策略：沿 Field 链向下找到**最深**的带副作用节点（调用 /
+            // 构造 / 下标），只把它提升为临时 `let`，链上的纯字段访问保留。
+            // 不能把整条链提升为临时值：中间 struct 字段（`C.inner: S2`）被
+            // 拷贝后，`t.x = …` 会写到副本而非原对象（b145a_s03/q05 语义）。
+            // 提升后若对象是「Var 根 + 纯字段链」，重建为 FieldPath 复用写路径
+            // 可变性核验（中间 struct 字段不可变时能正确拒收，q05）；否则保持
+            // ExprField（下标/可选链形态）。
+            AssignTarget::ExprField { object, field } => {
+                let object = self.hoist_compound_chain(object, "__eq_recv", prelude);
+                if let Some((base, mut path)) = Self::as_field_chain(&object) {
+                    path.push(field);
+                    if path.len() == 1 {
+                        AssignTarget::Field {
+                            object: base,
+                            field: path.into_iter().next().unwrap(),
+                        }
+                    } else {
+                        AssignTarget::FieldPath { base, fields: path }
+                    }
+                } else {
+                    AssignTarget::ExprField { object, field }
                 }
             }
             other => other,
+        }
+    }
+
+    /// w145a：沿 Field 链找到最深的带副作用节点（调用/构造/结构体字面量/
+    /// 下标/函数值调用）并提升为临时 `let`，链上纯字段访问保持原位。
+    /// 可选链（`?`）子树保持原样（`hoist_compound_subexpr` 内已有守卫），
+    /// 以免改变 `?` 的词法上下文。
+    fn hoist_compound_chain(
+        &mut self,
+        expr: Box<Expr>,
+        prefix: &str,
+        prelude: &mut Vec<Stmt>,
+    ) -> Box<Expr> {
+        match *expr {
+            Expr::Field { object, field } => {
+                let object = self.hoist_compound_chain(object, prefix, prelude);
+                Box::new(Expr::Field { object, field })
+            }
+            e @ (Expr::Call { .. }
+            | Expr::MethodCall { .. }
+            | Expr::ConstructorCall { .. }
+            | Expr::StructInit { .. }
+            | Expr::Index { .. }
+            | Expr::Invoke { .. }) => {
+                Box::new(self.hoist_compound_subexpr(Box::new(e), prefix, prelude))
+            }
+            e => Box::new(e),
+        }
+    }
+
+    /// 若 `expr` 是「变量 + 纯字段链」，返回 (根基变量名, 字段序列)。
+    /// 供提升后的赋值目标重建为 `Field` / `FieldPath`。
+    fn as_field_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
+        match expr {
+            Expr::Var(name) => Some((name.clone(), Vec::new())),
+            Expr::Field { object, field } => {
+                let (base, mut path) = Self::as_field_chain(object)?;
+                path.push(field.clone());
+                Some((base, path))
+            }
+            _ => None,
         }
     }
 

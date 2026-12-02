@@ -36267,13 +36267,21 @@ fn check_call_return_context(
     }
 
     // 解析表达式（Call/MethodCall）的返回类型；无法保守判定时返回 None。
-    let call_return = |e: &Expr, vars: &HashMap<String, Type>| -> Option<Type> {
+    let call_return = |e: &Expr,
+                       vars: &HashMap<String, Type>,
+                       shadow: &HashSet<String>|
+     -> Option<Type> {
         match e {
             Expr::Call { name, args, named_args, .. } => {
                 if !named_args.is_empty() {
                     return None;
                 }
                 let base = name.split('<').next().unwrap_or(name).trim();
+                // w145c：同名局部声明（局部函数 / λ 变量 / let）遮蔽顶层函数，
+                // 不得按顶层签名判定返回值（cjc：局部作用域优先）。
+                if shadow.contains(base) {
+                    return None;
+                }
                 // 类型名作为构造调用（小写类名 `var x = cls()`）不在此处理。
                 if type_names.contains(base) {
                     return None;
@@ -36313,7 +36321,7 @@ fn check_call_return_context(
         // 判定一次绑定/赋值：期望类型 exp 与调用返回类型是否兼容。
         let mut check_bind = |expected: &Type, value: &Expr, errors: &mut Vec<SemanticError>| {
             let exp = w23_resolve_alias_ty(index, expected);
-            let Some(r) = call_return(value, &vars) else {
+            let Some(r) = call_return(value, &vars, &local_defs) else {
                 return;
             };
             let r = w23_resolve_alias_ty(index, &r);
