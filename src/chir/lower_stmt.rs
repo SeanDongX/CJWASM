@@ -870,7 +870,14 @@ impl<'a> LoweringContext<'a> {
                             // Iterator<(T,R)> 但实际返回 Array<(T,R)>）时走默认数组迭代，
                             // 不能按迭代器对象协议解引用。
                             if !matches!(it.ty, crate::ast::Type::Array(_)) {
-                                let stmt = self.lower_for_iterator(var, it, iter_ty, body)?;
+                                // w150b：静态类型为接口 `Iterator<T>` 的值（方法返回
+                                // 迭代器、未登记局部等）——运行期按标签判别内建/用户。
+                                let runtime = matches!(
+                                    &iter_ty,
+                                    crate::ast::Type::Struct(n, _) if n == "Iterator"
+                                ) && self.has_user_next_impl();
+                                let stmt =
+                                    self.lower_for_iterator(var, it, iter_ty, body, runtime)?;
                                 return Ok(stmt);
                             }
                         }
@@ -4057,41 +4064,59 @@ impl<'a> LoweringContext<'a> {
         } else {
             None
         };
+        let builtin_ty =
+            crate::ast::Type::Struct("Iterator".to_string(), vec![elem_ty.clone()]);
         let next_expr = if builtin_producer == Some(true) {
-            let builtin_ty =
-                crate::ast::Type::Struct("Iterator".to_string(), vec![elem_ty.clone()]);
-            Some(self.lower_iterator_next(it_get(), &builtin_ty)?)
+            self.lower_iterator_next(it_get(), &builtin_ty)?
         } else {
-            self.build_virtual_dispatch_args(
-                "Iterator",
-                &[elem_ty.clone()],
-                "next",
-                vec![it_get()],
-                opt_ty.clone(),
-                ValType::I32,
-            )
-            .or_else(|| {
-                self.resolve_class_method("Iterator", "next", 1).map(|(fi, _)| {
+            let user = self
+                .build_virtual_dispatch_args(
+                    "Iterator",
+                    &[elem_ty.clone()],
+                    "next",
+                    vec![it_get()],
+                    opt_ty.clone(),
+                    ValType::I32,
+                )
+                .or_else(|| {
+                    self.resolve_class_method("Iterator", "next", 1).map(|(fi, _)| {
+                        CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: fi, args: vec![it_get()] },
+                            opt_ty.clone(),
+                            ValType::I32,
+                        )
+                    })
+                });
+            match user {
+                // w150b：静态类型为接口 `Iterator<T>` 的形参（recv_cls=None，非
+                // Iterable 值）——运行期按内建标签判别内建三元组/用户对象，双通道
+                // next()。此前恒按用户虚派发，向形参传入内建迭代器（如
+                // `[1,2,3].iterator()`）会把游标当 type-id 读而迭代为空。
+                Some(user) if recv_cls.is_none() && !is_iterable => {
+                    let cond = self.iter_tag_is_builtin(it_get());
+                    let builtin = self.lower_iterator_next(it_get(), &builtin_ty)?;
                     CHIRExpr::new(
-                        CHIRExprKind::Call { func_idx: fi, args: vec![it_get()] },
+                        CHIRExprKind::If {
+                            cond: Box::new(cond),
+                            then_block: CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(builtin)),
+                            },
+                            else_block: Some(CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(user)),
+                            }),
+                        },
                         opt_ty.clone(),
                         ValType::I32,
                     )
-                })
-            })
-        };
-        let next_expr = match next_expr {
-            Some(e) => e,
-            // w136b：Iterable 的 iterator() 可能返回**内建数组迭代器**对象
-            // （如 `class S <: Iterable<String> { func iterator() { arr.iterator() } }`）。
-            // 此时无用户 `next()` 实现，回退到内建迭代器三元组布局
-            // [cursor@0][len@4][data@8] 的 next() 下降。
-            None => {
-                let builtin_ty = crate::ast::Type::Struct(
-                    "Iterator".to_string(),
-                    vec![elem_ty.clone()],
-                );
-                self.lower_iterator_next(it_get(), &builtin_ty)?
+                }
+                Some(user) => user,
+                // w136b：Iterable 的 iterator() 可能返回**内建数组迭代器**对象
+                // （如 `class S <: Iterable<String> { func iterator() { arr.iterator() } }`）。
+                // 此时无用户 `next()` 实现，回退到内建迭代器三元组布局
+                // [cursor@0][len@4][data@8] 的 next() 下降。
+                None => self.lower_iterator_next(it_get(), &builtin_ty)?,
             }
         };
         let o_local = self.alloc_local_typed(format!("__for_uito_{}", var), ValType::I32);
@@ -4157,6 +4182,7 @@ impl<'a> LoweringContext<'a> {
         it: crate::chir::CHIRExpr,
         iter_ty: crate::ast::Type,
         body: &[Stmt],
+        runtime_protocol: bool,
     ) -> Result<CHIRStmt, String> {
         use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRStmt};
         use wasm_encoder::ValType;
@@ -4174,7 +4200,41 @@ impl<'a> LoweringContext<'a> {
         let o_local = self.alloc_local_typed(format!("__for_ito_{}", var), ValType::I32);
         let o_get = || CHIRExpr::new(CHIRExprKind::Local(o_local), crate::ast::Type::Int32, ValType::I32);
         let it_get = || CHIRExpr::new(CHIRExprKind::Local(it_local), crate::ast::Type::Int32, ValType::I32);
-        let next_expr = self.lower_iterator_next(it_get(), &iter_ty)?;
+        let builtin_next = self.lower_iterator_next(it_get(), &iter_ty)?;
+        let next_expr = if runtime_protocol {
+            let opt_ty = crate::ast::Type::Option(Box::new(elem_ty.clone()));
+            let user = self.build_virtual_dispatch_args(
+                "Iterator",
+                &[elem_ty.clone()],
+                "next",
+                vec![it_get()],
+                opt_ty.clone(),
+                ValType::I32,
+            );
+            match user {
+                Some(user) => {
+                    let cond = self.iter_tag_is_builtin(it_get());
+                    CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(cond),
+                            then_block: CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(builtin_next)),
+                            },
+                            else_block: Some(CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(user)),
+                            }),
+                        },
+                        opt_ty,
+                        ValType::I32,
+                    )
+                }
+                None => builtin_next,
+            }
+        } else {
+            builtin_next
+        };
         let tag = CHIRExpr::new(
             CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 0, align: 2 },
             crate::ast::Type::Int32, ValType::I32,

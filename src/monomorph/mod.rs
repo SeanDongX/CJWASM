@@ -231,6 +231,28 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                     .collect(),
             }
         }
+        // w150a：泛型函数名作一等值（`let f = id<Int64>`）。把带显式类型实参
+        // 的值引用改写为对单态化实例的裸函数名引用 `Var("id$Int64")`，之后与
+        // 既有的「顶层函数名作值」路径（CHIR `__funcval_<name>` thunk + 闭包
+        // 装箱）完全同构。未命中实例表（如类型实参仍是未绑定 TypeParam）时
+        // 原样保留，交由下游按原行为（占位/诊断）处理。
+        GenericFunctionRef { name, type_args } => {
+            let concrete: Vec<Type> = type_args
+                .iter()
+                .map(|t| substitute_type(t, subst))
+                .collect();
+            match rewrites
+                .func_rewrites
+                .get(&(name.clone(), concrete.clone()))
+                .cloned()
+            {
+                Option::Some(rw) => Var(rw),
+                Option::None => GenericFunctionRef {
+                    name,
+                    type_args: concrete,
+                },
+            }
+        }
         StructInit {
             name,
             type_args: ta_opt,
@@ -1004,6 +1026,21 @@ fn collect_instantiations(
                     }
                 }
             }
+            // w150a：泛型函数名带显式类型实参但不调用时作为一等值
+            //（`let f = id<Int64>`，AST 为 `GenericFunctionRef`）。此前只收集
+            // `Call`/`StructInit`/`ConstructorCall`/`VariantConst`，值位置的
+            // 泛型实例不被收集 → 不生成 `id$Int64`，CHIR 侧无 thunk 可绑定，
+            // 运行期无输出。补收该形态以驱动函数单态化。
+            GenericFunctionRef { name, type_args } => {
+                if type_args.iter().any(contains_type_param) {
+                    return;
+                }
+                if let Option::Some(n) = gf.get(name.as_str()) {
+                    if *n == type_args.len() {
+                        fi.insert((name.clone(), type_args.clone()));
+                    }
+                }
+            }
             StructInit {
                 name, type_args, ..
             } => {
@@ -1130,6 +1167,18 @@ fn collect_instantiations(
                         type_args: Option::Some(
                             tas.iter().map(|t| substitute_type(t, subst)).collect(),
                         ),
+                    })
+                }
+                // w150a：泛型函数值引用 `let f = id<T>`（GenericFunctionRef）也要
+                // 代入外层实例的类型实参后重收集，否则泛型函数体内取泛型函数值
+                // 不会驱动 `id$Int64` 单态化（chir 无 thunk 可绑定 → 值恒 0）。
+                Expr::GenericFunctionRef { name, type_args } => {
+                    Option::Some(Expr::GenericFunctionRef {
+                        name: name.clone(),
+                        type_args: type_args
+                            .iter()
+                            .map(|t| substitute_type(t, subst))
+                            .collect(),
                     })
                 }
                 _ => Option::None,
@@ -1863,6 +1912,19 @@ fn collect_instantiations(
                                 tas.iter().map(|t| substitute_type(t, &subst)).collect(),
                             ),
                         }),
+                        // w150a：泛型函数值引用（`let f = id<T>`）在种子实例体
+                        // 内也要代入具体类型实参后重收集。否则 `useId<T>` 体内
+                        // `id<T>` 作为值引用无法驱动 `id$Int64` 单态化，thunk 缺失
+                        // → 间接调用恒返回 0。
+                        Expr::GenericFunctionRef { name, type_args } => {
+                            Option::Some(Expr::GenericFunctionRef {
+                                name: name.clone(),
+                                type_args: type_args
+                                    .iter()
+                                    .map(|t| substitute_type(t, &subst))
+                                    .collect(),
+                            })
+                        }
                         _ => Option::None,
                     };
                     let target: &Expr = promoted.as_ref().unwrap_or(e);

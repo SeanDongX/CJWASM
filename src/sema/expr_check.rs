@@ -8618,6 +8618,171 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w150c：函数实参上下文的数组字面量元素类型核验。
+    ///
+    /// cjc 1.0.5 实测（batch-150 探针）：
+    /// - `f([1, 2i32])` / `f([1i32, 2i32])`（`f(a: Array<Int64>)`）报
+    ///   `cannot convert 1i32 literal to type 'Int64'`；
+    /// - `f([1.0])`（`Array<Int64>`）报 cannot convert a floating-point literal；
+    /// - `f([1])`（`Array<Float64>`）报 cannot convert an integer literal；
+    /// - `f([1, 2])`（`Array<Int32>`/`Array<UInt8>`）、`f([1.0])`（`Array<Float64>`）、
+    ///   `f([C2()])`（`Array<C1>`，`C2 <: C1`）、嵌套 `f([[1],[2]])`
+    ///   （`Array<Array<Int32>>`）均接受。
+    ///
+    /// 即：无后缀字面量只在**同类**内适配（整数字面量→整型、浮点字面量→浮点型），
+    /// 其余确定类型要求可赋值（用户类型按本地继承图判定子类型，标量按同型）。
+    /// 与无标注数组字面量一致性检查（`check_inferred_array_literal`）不同，此处是
+    /// **形参期望类型**驱动的检查。仅对「唯一、非泛型、无命名/变长形参」的自由函数
+    /// 生效；类型不确定（Unknown）或形参不是数组时保守放行。
+    fn check_free_func_array_literal_args(&mut self, name: &str, args: &[Expr]) {
+        if name.contains('.') || args.is_empty() {
+            return;
+        }
+        // 与 check_free_func_arity 相同的完整性门槛：被调名只能是本地顶层函数。
+        if self.type_names.contains(name)
+            || self.enum_names.contains(name)
+            || self.globals.contains_key(name)
+            || self.local_func_names.contains(name)
+            || self.is_known_member_name(name)
+            || self.has_any_method_named(name)
+            || is_builtin_free_call_name(name)
+        {
+            return;
+        }
+        let Some(sigs) = self.free_func_sigs.get(name).cloned() else {
+            return;
+        };
+        // 重载/泛型/命名/变长形参下，期望元素类型无法唯一确定，整体放行。
+        if sigs.len() != 1 {
+            return;
+        }
+        let sig = &sigs[0];
+        if sig.variadic
+            || sig.has_named
+            || sig.type_params > 0
+            || sig.positional != args.len()
+        {
+            return;
+        }
+        for (i, arg) in args.iter().enumerate() {
+            // 用原 AST 形参类型解析期望元素类型：`positional_types` 经 `ty_of`
+            // 会把 `Array<C1>` 内层用户类型折叠为 `Unknown`（`Ty::Array(Unknown)`），
+            // 无法判定 `C2` 与 `C1` 的继承关系。
+            let expected = sig
+                .positional_ast_types
+                .get(i)
+                .map(|t| resolve_ann_ty(t, &self.type_names))
+                .unwrap_or(Ty::Unknown);
+            if let Ty::Array(_) = expected {
+                if self.check_array_literal_against(arg, &expected) {
+                    // 每个调用只报首个元素错误，避免连锁噪声。
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 将数组/元组字面量按期望类型逐元素核验。返回 `true` 表示已报告错误。
+    fn check_array_literal_against(&mut self, value: &Expr, expected: &Ty) -> bool {
+        match (expected, value) {
+            (Ty::Array(inner), Expr::Array(es)) => {
+                for e in es {
+                    if self.check_array_literal_against(e, inner) {
+                        return true;
+                    }
+                }
+                false
+            }
+            (Ty::Tuple(tys), Expr::Tuple(es)) if tys.len() == es.len() => {
+                for (e, t) in es.iter().zip(tys.iter()) {
+                    if self.check_array_literal_against(e, t) {
+                        return true;
+                    }
+                }
+                false
+            }
+            (Ty::Array(inner), _) => {
+                // 元素本身是数组值（非字面量）：按元素类型逐层比较。
+                let t = self.check_expr_ty_peek(value);
+                if let Ty::Array(t_inner) = &t {
+                    if !self.array_elem_value_assignable(inner, t_inner) {
+                        self.err(format!(
+                            "mismatched types: expected 'Struct-Array<{}>', found '{}'",
+                            arr_ty_display(inner),
+                            t.name()
+                        ));
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => {
+                let mut t = self.check_expr_ty_peek(value);
+                // 本地构造调用（`S(...)` 或解析为 Call 的形态）静态类型即该用户类型：
+                // check_expr_ty_peek 对无类型实参的 Call 形态返回 Unknown，这里补足，
+                // 以便 `f([C2()])`（形参 Array<C1>，C2 与 C1 无关）能按继承图拒收。
+                if t == Ty::Unknown {
+                    if let Expr::ConstructorCall { name, .. } | Expr::Call { name, .. } = value {
+                        if self.ctor_types.contains(name) {
+                            t = Ty::User(name.clone());
+                        }
+                    }
+                }
+                if !t.is_definite() || !expected.is_definite() {
+                    return false;
+                }
+                if self.array_elem_value_assignable(expected, &t) {
+                    return false;
+                }
+                let msg = match t {
+                    Ty::IntLit => format!(
+                        "cannot convert an integer literal to type '{}'",
+                        arr_ty_display(expected)
+                    ),
+                    Ty::FloatLit => format!(
+                        "cannot convert a floating-point literal to type '{}'",
+                        arr_ty_display(expected)
+                    ),
+                    Ty::Rune => format!(
+                        "cannot convert a character literal to type '{}'",
+                        arr_ty_display(expected)
+                    ),
+                    Ty::Bool => format!(
+                        "cannot convert a boolean literal to type '{}'",
+                        arr_ty_display(expected)
+                    ),
+                    _ => format!(
+                        "mismatched types: expected '{}', found '{}'",
+                        expected.name(),
+                        t.name()
+                    ),
+                };
+                self.err(msg);
+                true
+            }
+        }
+    }
+
+    /// 期望元素类型 `expected` 是否接受实际元素类型 `actual`：无后缀字面量只在
+    /// 同类内适配（整→整、浮→浮），用户类型按本地继承图判定子类型，其余按
+    /// [`compatible`]（数组内元素协变，cjc 实测 `Array<C1>` 接受 `C2` 元素）。
+    fn array_elem_value_assignable(&self, expected: &Ty, actual: &Ty) -> bool {
+        match (expected, actual) {
+            (_, Ty::IntLit) => expected.is_int(),
+            (_, Ty::FloatLit) => expected.is_float(),
+            (Ty::User(p), Ty::User(a)) => self.user_subtype_local(a, p) != Some(false),
+            (Ty::Array(p), Ty::Array(a)) => self.array_elem_value_assignable(p, a),
+            (Ty::Tuple(ps), Ty::Tuple(as_)) => {
+                ps.len() == as_.len()
+                    && ps
+                        .iter()
+                        .zip(as_.iter())
+                        .all(|(p, a)| self.array_elem_value_assignable(p, a))
+            }
+            _ => compatible(expected, actual),
+        }
+    }
+
     /// w130b：10.1.2.1 重载决议——重载函数名作为实参、且形参为显式函数类型时，
     /// 若**按最具体重载**选定后的形参函数类型能被多个重载满足（形参逆变、返回
     /// 协变），cjc 报歧义（`ambiguous match for reference 'g'`，03/03/03 a02_02）。
@@ -9441,11 +9606,7 @@ impl<'a> Checker<'a> {
                 sig.params
                     .iter()
                     .zip(arg_tys)
-                    .find(|(p, a)| {
-                        p.is_definite()
-                            && a.is_definite()
-                            && ((matches!(a, Ty::IntLit) && p.is_float()) || !compatible(p, a))
-                    })
+                    .find(|(p, a)| self.enum_payload_mismatch(p, a))
                     .map(|(p, a)| (p.name().to_string(), a.name().to_string()))
             } else if arg_tys.len() == 1 {
                 match &arg_tys[0] {
@@ -9453,12 +9614,7 @@ impl<'a> Checker<'a> {
                         .params
                         .iter()
                         .zip(tys.iter())
-                        .find(|(p, a)| {
-                            p.is_definite()
-                                && a.is_definite()
-                                && ((matches!(a, Ty::IntLit) && p.is_float())
-                                    || !compatible(p, a))
-                        })
+                        .find(|(p, a)| self.enum_payload_mismatch(p, a))
                         .map(|(p, a)| (p.name().to_string(), a.name().to_string())),
                     _ => None,
                 }
@@ -15967,6 +16123,27 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w150c：枚举构造器载荷类型不匹配判定。
+    ///
+    /// 在既有 `compatible`（用户类型之间一律放行）基础上，对**本地用户类型**
+    /// 追加名义子类型判定：载荷 `C1`、实参 `C2` 且继承图确定 `C2` 不是 `C1`
+    /// 的子类型时报 mismatched types（cjc 1.0.5 实测：无关类 `F(C1)` 传 `C2()`
+    /// 拒收；子类 `C2 <: C1`、接口实现 `C2 <: I` 均接受）。任意一侧非本地类型
+    /// （继承图不可判定）仍保守放行。
+    fn enum_payload_mismatch(&self, p: &Ty, a: &Ty) -> bool {
+        if !(p.is_definite() && a.is_definite()) {
+            return false;
+        }
+        // 整数字面量不能适配浮点载荷（w149c 既有规则）。
+        if matches!(a, Ty::IntLit) && p.is_float() {
+            return true;
+        }
+        if let (Ty::User(pn), Ty::User(an)) = (p, a) {
+            return self.user_subtype_local(an, pn) == Some(false);
+        }
+        !compatible(p, a)
+    }
+
     /// 2.5.3(1)：本地用户类型之间的名义子类型。仅当 child 的父类型闭包全部为
     /// 本地类型（`user_parents` 的键）时可判定；否则返回 None（保守放行）。
     fn user_subtype_local(&self, child: &str, parent: &str) -> Option<bool> {
@@ -17828,6 +18005,9 @@ impl<'a> Checker<'a> {
                 self.check_builtin_conversion(name, args, &arg_tys);
                 // 10.1.2.1：自由函数重载集完整时，位置实参个数/类型无法匹配任一重载则报错。
                 self.check_free_func_arity(name, &arg_tys, args, named_args);
+                // w150c：函数实参上下文的数组字面量元素类型核验（cjc 1.0.5：
+                // `f([1, 2i32])`（f: Array<Int64>）报 cannot convert；此前放行）。
+                self.check_free_func_array_literal_args(name, args);
                 // w130b：重载函数名作函数类型实参时的歧义判定（10.1.2.1）。
                 if named_args.is_empty() {
                     self.check_overloaded_fn_arg_ambiguity(name, &arg_tys, args);

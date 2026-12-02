@@ -35,6 +35,19 @@ pub fn class_type_id(index: usize) -> u32 {
     (index as u32) + CLASS_TYPE_ID_BASE
 }
 
+/// w150b：内建迭代器对象 `kind@12` 槽的标签字（原 kind 槽复用为判别标签）。
+///
+/// 内建数组迭代器布局 `[cursor@0][len@4][data@8][tag@12]`。w150b 将 `@12`
+/// 写入常量标签，使静态类型为接口 `Iterator<T>` 的接收者（函数形参等）可在
+/// 运行期判别运行期对象是「内建三元组」还是「用户 Iterator 类对象」：读 `@12`，
+/// 等于本标签即内建，否则按用户对象走接口 type-id 虚派发。
+///
+/// 选取带高位标志的负数常量，避免与用户迭代器对象 `@12`（字段/分配块残留，
+/// 通常为小正整数或 0）碰撞。`kind` 原值（0/1）已无任何读取方，仅作文档语义。
+/// 已知残余：极端情况下若空闲链表将被回收的内建迭代器块复用于用户对象，`@12`
+/// 残留的旧标签可能造成误判（概率极低，见 w150b 报告）。
+pub const ITER_KIND_TAG: i64 = 0xF150_0B3D;
+
 /// w139c：无后缀浮点字面量（`1.5`，含前置负号 `-1.5`）。其浮点类型由上下文
 /// 决定：与 Float32/Float16 操作数做四则运算/比较时按该类型计算（cjc 1.0.5
 /// 实测 `let m: Float32 = …; m * 1.5` 以 f32 计算；`m == 3.4028235e38` 按 f32
@@ -14550,18 +14563,22 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
-    /// w73b（项 2）：分配迭代器对象并把 cursor/len/data/kind 写入固定偏移。
+    /// w73b（项 2）：分配迭代器对象并把 cursor/len/data/标签写入固定偏移。
+    /// w150b：`@12` 不再存原始 kind，而存常量判别标签 `ITER_KIND_TAG`
+    /// （`kind` 参数保留以维持调用签名；原值 0/1 无读取方）。
     fn make_iterator_obj(
         &mut self,
         cursor: CHIRExpr,
         len: CHIRExpr,
         data: CHIRExpr,
-        kind: i64,
+        _kind: i64,
         ty: Type,
     ) -> CHIRExpr {
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let p = self.alloc_local_typed("__iter_p".into(), ValType::I32);
+        let len_l = self.alloc_local_typed("__iter_len".into(), ValType::I32);
         let p_get = || CHIRExpr::new(CHIRExprKind::Local(p), Type::Int32, ValType::I32);
+        let len_get = || CHIRExpr::new(CHIRExprKind::Local(len_l), Type::Int32, ValType::I32);
         let store = |off: u32, val: CHIRExpr| {
             CHIRExpr::new(
                 CHIRExprKind::Store { ptr: Box::new(p_get()), value: Box::new(val), offset: off, align: 2 },
@@ -14574,17 +14591,16 @@ impl<'a> LoweringContext<'a> {
             ] },
             Type::Int32, ValType::I32,
         );
+        let tag = CHIRExpr::new(CHIRExprKind::Integer(ITER_KIND_TAG), Type::Int32, ValType::I32);
         CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock {
                 stmts: vec![
                     crate::chir::CHIRStmt::Let { local_idx: p, value: alloc },
+                    crate::chir::CHIRStmt::Let { local_idx: len_l, value: len },
                     crate::chir::CHIRStmt::Expr(store(0, cursor)),
-                    crate::chir::CHIRStmt::Expr(store(4, len)),
+                    crate::chir::CHIRStmt::Expr(store(4, len_get())),
                     crate::chir::CHIRStmt::Expr(store(8, data)),
-                    crate::chir::CHIRStmt::Expr(store(
-                        12,
-                        CHIRExpr::new(CHIRExprKind::Integer(kind), Type::Int32, ValType::I32),
-                    )),
+                    crate::chir::CHIRStmt::Expr(store(12, tag)),
                 ],
                 result: Some(Box::new(p_get())),
             }),
@@ -14742,22 +14758,47 @@ impl<'a> LoweringContext<'a> {
                 }
             }
             Expr::Var(name) => {
-                let (elem, is_iter, cls) = self.user_iter_locals.get(name)?;
-                if *is_iter {
-                    // 登记的是 Iterable 值本身（不是迭代器），`.next()` 非合法调用面。
-                    return None;
+                if let Some((_elem, is_iter, cls)) = self.user_iter_locals.get(name) {
+                    if *is_iter {
+                        // 登记的是 Iterable 值本身（不是迭代器），`.next()` 非合法调用面。
+                        return None;
+                    }
+                    if let Some(cls) = cls.as_deref() {
+                        if let Some(k) = self.iter_producer_builtin_of(cls, &[]) {
+                            return Some(k);
+                        }
+                        // 未登记 iterator() 产出物形态：若类是用户 Iterator 实现者 → 用户对象；
+                        // 否则按静态元素类型判断是否存在用户 next 实现。
+                        if self.user_iter_elem_of_class(cls, &[]).map_or(false, |(_, it)| !it) {
+                            return Some(false);
+                        }
+                        if self.has_user_next_impl() { return Some(false); } else { return None; }
+                    }
+                    // w150b：接口类型的 `Iterator<T>` 形参（w139a 登记，cls=None）——
+                    // 运行期对象可能是内建三元组或用户对象，交回上层按标签运行期判别。
+                    // 落到下方静态回退；静态类型仍是 `Iterator` 时返回 None。
                 }
-                let cls = cls.as_deref()?;
-                if let Some(k) = self.iter_producer_builtin_of(cls, &[]) {
-                    return Some(k);
+                // w150b：未登记时按静态局部/形参类型分类（具体用户 Iterator 类形参、
+                // 数组/ArrayList 形参等）。接口 `Iterator<T>` 仍返回 None（静/动未知）。
+                if let Some(t) = self.local_ast_types.get(name).cloned() {
+                    match &t {
+                        T::Struct(n, a) if n != "Iterator" && n != "Iterable" => {
+                            if let Some((_elem, is_iter)) = self.user_iter_elem_of_class(n, a) {
+                                if !is_iter {
+                                    return Some(false);
+                                }
+                            }
+                        }
+                        T::Array(_) => return Some(true),
+                        T::Struct(n, _)
+                            if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList" =>
+                        {
+                            return Some(true);
+                        }
+                        _ => {}
+                    }
                 }
-                // 未登记 iterator() 产出物形态：若类是用户 Iterator 实现者 → 用户对象；
-                // 否则按静态元素类型判断是否存在用户 next 实现。
-                if self.user_iter_elem_of_class(cls, &[]).map_or(false, |(_, it)| !it) {
-                    return Some(false);
-                }
-                let _ = elem;
-                if self.has_user_next_impl() { Some(false) } else { None }
+                None
             }
             _ => None,
         }
@@ -14885,6 +14926,148 @@ impl<'a> LoweringContext<'a> {
                 result: Some(Box::new(ife)),
             }),
             Type::Option(Box::new(iter_elem_ty.clone())), ValType::I32,
+        ))
+    }
+
+    /// w150b：运行期判别接收者是内建迭代器三元组（true）还是用户对象（false）。
+    /// 读 `@12`，等于 `ITER_KIND_TAG` 即内建标签；否则按用户对象虚派发。
+    pub(crate) fn iter_tag_is_builtin(&mut self, ptr: CHIRExpr) -> CHIRExpr {
+        let ptr = self.insert_cast_if_needed(ptr, ValType::I32);
+        let p = self.alloc_local_typed("__iter_tagp".into(), ValType::I32);
+        let p_get = || CHIRExpr::new(CHIRExprKind::Local(p), Type::Int32, ValType::I32);
+        let load = |off: u32| {
+            CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(p_get()), offset: off, align: 2 },
+                Type::Int32, ValType::I32,
+            )
+        };
+        let expect = CHIRExpr::new(
+            CHIRExprKind::Integer(ITER_KIND_TAG),
+            Type::Int32, ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Eq,
+                left: Box::new(load(12)),
+                right: Box::new(expect),
+            },
+            Type::Bool, ValType::I32,
+        );
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: p, value: ptr }],
+                result: Some(Box::new(cond)),
+            }),
+            Type::Bool, ValType::I32,
+        )
+    }
+
+    /// w150b：`next()`/`count()` 的接收者是否需要**运行期协议判别**。
+    /// 条件：静态类型恰为接口 `Iterator<T>`（其余分支已静态定论）、接收者是变量
+    /// （形参/局部，值只读且可安全二次 lowering）、且程序存在用户 `next` 实现
+    /// （否则虚派发无候选，直接按内建处理）。
+    pub(crate) fn iter_needs_runtime_protocol(&self, object: &Expr) -> bool {
+        if !matches!(object, Expr::Var(_)) {
+            return false;
+        }
+        let is_iface = matches!(
+            self.expr_static_ast_ty(object),
+            Some(crate::ast::Type::Struct(n, _)) if n == "Iterator"
+        );
+        is_iface && self.has_user_next_impl()
+    }
+
+    /// w150b：接口 `Iterator<T>` 接收者的 `next()` 运行期双通道降低——
+    /// `if (内建标签匹配) 内建三元组 next() else 用户对象虚派发 next()`。
+    fn lower_iter_next_auto(
+        &mut self,
+        it: CHIRExpr,
+        iter_ty: &Type,
+    ) -> Result<CHIRExpr, String> {
+        let elem_ty = match iter_ty {
+            Type::Struct(_, a) if a.len() == 1 => a[0].clone(),
+            _ => Type::Int64,
+        };
+        let it = self.insert_cast_if_needed(it, ValType::I32);
+        let it_l = self.alloc_local_typed("__iter_auto".into(), ValType::I32);
+        let it_get = || CHIRExpr::new(CHIRExprKind::Local(it_l), Type::Int32, ValType::I32);
+        let opt_ty = Type::Option(Box::new(elem_ty.clone()));
+        let builtin = self.lower_iterator_next(it_get(), iter_ty)?;
+        let user = self.build_virtual_dispatch_args(
+            "Iterator",
+            &[elem_ty.clone()],
+            "next",
+            vec![it_get()],
+            opt_ty.clone(),
+            ValType::I32,
+        );
+        let body = match user {
+            Some(user) => {
+                let cond = self.iter_tag_is_builtin(it_get());
+                CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(builtin)),
+                        },
+                        else_block: Some(crate::chir::CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(user)),
+                        }),
+                    },
+                    opt_ty.clone(), ValType::I32,
+                )
+            }
+            None => builtin,
+        };
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: it_l, value: it }],
+                result: Some(Box::new(body)),
+            }),
+            opt_ty, ValType::I32,
+        ))
+    }
+
+    /// w150b：接口 `Iterator<T>` 接收者的 `count()` 运行期双通道降低。
+    fn lower_iter_count_auto(
+        &mut self,
+        object: &Expr,
+        it: CHIRExpr,
+        elem_ty: &Type,
+    ) -> Result<CHIRExpr, String> {
+        let it = self.insert_cast_if_needed(it, ValType::I32);
+        let it_l = self.alloc_local_typed("__iter_cauto".into(), ValType::I32);
+        let it_get = || CHIRExpr::new(CHIRExprKind::Local(it_l), Type::Int32, ValType::I32);
+        let builtin = self.lower_iterator_count(it_get())?;
+        let user = self.lower_user_iter_count(object, elem_ty).ok();
+        let body = match user {
+            Some(user) => {
+                let cond = self.iter_tag_is_builtin(it_get());
+                CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(builtin)),
+                        },
+                        else_block: Some(crate::chir::CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(user)),
+                        }),
+                    },
+                    Type::Int64, ValType::I64,
+                )
+            }
+            None => builtin,
+        };
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: it_l, value: it }],
+                result: Some(Box::new(body)),
+            }),
+            Type::Int64, ValType::I64,
         ))
     }
 
@@ -16282,6 +16465,15 @@ impl<'a> LoweringContext<'a> {
                             }
                         }
                         let iter_ty: Type = (*obj_ty).clone();
+                        // w150b：静态类型为接口 `Iterator<T>` 且协议未知的变量接收者
+                        // （如 `func f(it: Iterator<T>)` 的形参）——运行期按标签判别
+                        // 内建三元组 / 用户对象，双通道 next()。
+                        if is_iface_iter
+                            && protocol.is_none()
+                            && self.iter_needs_runtime_protocol(object)
+                        {
+                            return Ok(Some(self.lower_iter_next_auto(it, &iter_ty)?));
+                        }
                         return Ok(Some(self.lower_iterator_next(it, &iter_ty)?));
                     }
                     // w65d/w73b：Array.count() → size；Iterator.count() → 剩余元素数。
@@ -16326,6 +16518,16 @@ impl<'a> LoweringContext<'a> {
                                     }
                                 }
                                 let it = self.lower_expr(object)?;
+                                // w150b：接口 `Iterator<T>` 变量接收者协议未知时，运行期
+                                // 按标签判别内建/用户，双通道 count()。
+                                if n.as_str() == "Iterator"
+                                    && protocol.is_none()
+                                    && self.iter_needs_runtime_protocol(object)
+                                {
+                                    return Ok(Some(self.lower_iter_count_auto(
+                                        object, it, &elem_ty,
+                                    )?));
+                                }
                                 return Ok(Some(self.lower_iterator_count(it)?));
                             }
                             // 静态类型直接是用户 Iterator 类（`let it = MyIter()`）。
