@@ -13881,6 +13881,115 @@ impl<'a> LoweringContext<'a> {
     /// `Enumerator<T>` 则为 Option<(Int64,T)>）。读到游标位置元素、随后游标自增。
     /// 以迭代器静态类型名区分普通/枚举（避免把 `Array<(Int64,Int64)>` 的普通
     /// 迭代器误当枚举）。
+    /// w140a：按类名查询 `iter_producer_builtin`（`iterator()` 产出物形态）。
+    /// 依次尝试：精确类名（含单态实例名）→ 泛型模板按实参单态化名 → `$` 前缀
+    /// 基模板名。供 for-in 与直接 `.next()` 调用共用，避免两套判定漂移。
+    pub(crate) fn iter_producer_builtin_of(
+        &self,
+        cls: &str,
+        args: &[crate::ast::Type],
+    ) -> Option<bool> {
+        if let Some(&b) = self.class_dispatch.iter_producer_builtin.get(cls) {
+            return Some(b);
+        }
+        if !args.is_empty() && self.class_dispatch.generic_templates.contains(cls) {
+            let m = crate::monomorph::mangle_name(cls, args);
+            if let Some(&b) = self.class_dispatch.iter_producer_builtin.get(&m) {
+                return Some(b);
+            }
+        }
+        cls.split('$')
+            .next()
+            .and_then(|b| self.class_dispatch.iter_producer_builtin.get(b).copied())
+    }
+
+    /// w140a：程序内是否存在可解析的用户 `Iterator<T>.next()` 实现（类候选或
+    /// 结构体适配）。用于「产出物形态未知」时与 for-in 路径保持一致：有用户
+    /// 候选即走虚派发，否则回退内建三元组布局。
+    pub(crate) fn has_user_next_impl(&self) -> bool {
+        self.class_dispatch.all_classes.iter().any(|c| {
+            !self.class_dispatch.generic_templates.contains(c)
+                && self.class_dispatch.is_subtype(c, "Iterator")
+                && self.resolve_class_method(c, "next", 1).is_some()
+        }) || self
+            .class_dispatch
+            .struct_impls
+            .iter()
+            .any(|(s, i)| {
+                (i.as_str() == "Iterator" || self.class_dispatch.is_subtype(i.as_str(), "Iterator"))
+                    && self.resolve_class_method(s, "next", 1).is_some()
+            })
+    }
+
+    /// w140a：判定「静态类型为 `Iterator<T>` 的接收者调用 `next()`」在运行期
+    /// 采用哪种布局。`Some(true)` = 内建数组迭代器三元组 `[游标@0][长度@4]
+    /// [数据@8]`；`Some(false)` = 用户迭代器对象（对象首字 type-id，按接口
+    /// itable 虚派发）；`None` = 无法静态判定（保持既有内建布局）。
+    ///
+    /// 判定源与 for-in 的 next 协议选择共用 w139a 的 `iter_producer_builtin`
+    /// （按 Iterable 实现者 `iterator()` 方法体返回形态分类）：
+    /// - 链式 `X.iterator().next()`：按 X 的产出物形态；
+    /// - 局部 `let it = X.iterator()` / `let it: Iterator<T> = UserIter(…)`：
+    ///   由 `user_iter_locals` 登记的生产者/迭代器类名判定。
+    pub(crate) fn iter_next_protocol(&self, recv: &Expr) -> Option<bool> {
+        use crate::ast::Type as T;
+        match recv {
+            Expr::MethodCall { object, method, args, .. }
+                if method == "iterator" && args.is_empty() && self.type_ctx.infer_expr(recv)
+                    .map_or(true, |t| matches!(t, T::Struct(n, _) if n == "Iterator")) =>
+            {
+                let ty = self
+                    .expr_static_ast_ty(object)
+                    .or_else(|| self.type_ctx.infer_expr(object).ok())?;
+                match &ty {
+                    T::Array(_) | T::VArray(_, _) => Some(true),
+                    T::Struct(n, _)
+                        if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList" =>
+                    {
+                        Some(true)
+                    }
+                    T::Struct(n, a) if n == "Iterable" => {
+                        self.iter_producer_kind_static("Iterable", a)
+                    }
+                    T::Struct(n, a) => {
+                        let (elem, is_iter) = self.user_iter_elem_of_class(n, a)?;
+                        if !is_iter {
+                            // X 自身即 Iterator 类（`X.iterator()` 返回自身）。
+                            return Some(false);
+                        }
+                        match self.iter_producer_builtin_of(n, a) {
+                            Some(b) => Some(b),
+                            // 产出物形态未知（复杂 iterator() 体/接口字段中转）：
+                            // 与 for-in 一致，有用户 next 实现即虚派发。
+                            None if self.has_user_next_impl() => Some(false),
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Var(name) => {
+                let (elem, is_iter, cls) = self.user_iter_locals.get(name)?;
+                if *is_iter {
+                    // 登记的是 Iterable 值本身（不是迭代器），`.next()` 非合法调用面。
+                    return None;
+                }
+                let cls = cls.as_deref()?;
+                if let Some(k) = self.iter_producer_builtin_of(cls, &[]) {
+                    return Some(k);
+                }
+                // 未登记 iterator() 产出物形态：若类是用户 Iterator 实现者 → 用户对象；
+                // 否则按静态元素类型判断是否存在用户 next 实现。
+                if self.user_iter_elem_of_class(cls, &[]).map_or(false, |(_, it)| !it) {
+                    return Some(false);
+                }
+                let _ = elem;
+                if self.has_user_next_impl() { Some(false) } else { None }
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn lower_iterator_next(&mut self, it: CHIRExpr, iter_ty: &Type) -> Result<CHIRExpr, String> {
         let (is_enum, iter_elem_ty) = match iter_ty {
             Type::Struct(n, a) if n == "Enumerator" && a.len() == 1 => (true, a[0].clone()),
@@ -14603,15 +14712,47 @@ impl<'a> LoweringContext<'a> {
                             )));
                         }
                     }
-                    "trim" => {
-                        if let Some(&func_idx) = self.func_indices.get("__str_trim") {
-                            let obj = self.lower_expr(object)?;
-                            let obj = self.insert_cast_if_needed(obj, ValType::I32);
-                            return Ok(Some(CHIRExpr::new(
-                                CHIRExprKind::Call { func_idx, args: vec![obj] },
-                                Type::String, ValType::I32,
-                            )));
+                    // w140c：String trim 家族（cjc 1.0.5 实测）：
+                    // - `trimAscii` / `trimAsciiStart` / `trimAsciiEnd`：ASCII 空白
+                    //   {0x20,0x09,0x0A,0x0B,0x0C,0x0D}（__str_trim mode 0/1/2）。
+                    // - `trimStart(chars: Array<Rune>)` / `trimEnd(chars)`：按 Rune 集合
+                    //   裁剪前导/尾随（mode 3/4）；**无参**调用为恒等（默认空集合）。
+                    // 注：cjc 1.0.5 的 String 并**没有** `trim()`（只有 trimAscii），
+                    // 这里保留 `trim` 作为既有扩展别名以免破坏历史示例。
+                    "trim" | "trimAscii" if args.is_empty() => {
+                        return Ok(Some(self.lower_str_trim_call(object, 0, None)?));
+                    }
+                    "trimAsciiStart" if args.is_empty() => {
+                        return Ok(Some(self.lower_str_trim_call(object, 1, None)?));
+                    }
+                    "trimAsciiEnd" if args.is_empty() => {
+                        return Ok(Some(self.lower_str_trim_call(object, 2, None)?));
+                    }
+                    "trimStart" if args.is_empty() => {
+                        // cjc 1.0.5：无参 trimStart() 为恒等（默认空 Rune 集）
+                        let obj = self.lower_expr(object)?;
+                        return Ok(Some(obj));
+                    }
+                    "trimEnd" if args.is_empty() => {
+                        let obj = self.lower_expr(object)?;
+                        return Ok(Some(obj));
+                    }
+                    "trimStart" if args.len() == 1 => {
+                        if let Some(chars) = self.lower_trim_chars_arg(&args[0])? {
+                            return Ok(Some(self.lower_str_trim_call(object, 3, Some(chars))?));
                         }
+                    }
+                    "trimEnd" if args.len() == 1 => {
+                        if let Some(chars) = self.lower_trim_chars_arg(&args[0])? {
+                            return Ok(Some(self.lower_str_trim_call(object, 4, Some(chars))?));
+                        }
+                    }
+                    // w140c：removePrefix / removeSuffix（cjc：未匹配或空前缀返回原串）
+                    "removePrefix" if args.len() == 1 => {
+                        return Ok(Some(self.lower_str_remove_affix(object, &args[0], false)?));
+                    }
+                    "removeSuffix" if args.len() == 1 => {
+                        return Ok(Some(self.lower_str_remove_affix(object, &args[0], true)?));
                     }
                     "toArray" if args.is_empty() => {
                         if let Some(&func_idx) = self.func_indices.get("__str_to_array") {
@@ -14720,15 +14861,23 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                     "isBlank" => {
-                        // isBlank = trim().size == 0
-                        if let (Some(&trim_idx), Some(&_)) = (
-                            self.func_indices.get("__str_trim"),
-                            self.func_indices.get("__str_trim"),
-                        ) {
+                        // isBlank = trim().size == 0（w140c：trim 为 (str, mode, chars)）
+                        if let Some(&trim_idx) = self.func_indices.get("__str_trim") {
                             let obj = self.lower_expr(object)?;
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                            let mode = CHIRExpr::new(
+                                CHIRExprKind::Integer(0),
+                                Type::Int32, ValType::I32,
+                            );
+                            let no_chars = CHIRExpr::new(
+                                CHIRExprKind::Integer(0),
+                                Type::Int32, ValType::I32,
+                            );
                             let trimmed = CHIRExpr::new(
-                                CHIRExprKind::Call { func_idx: trim_idx, args: vec![obj] },
+                                CHIRExprKind::Call {
+                                    func_idx: trim_idx,
+                                    args: vec![obj, mode, no_chars],
+                                },
                                 Type::String, ValType::I32,
                             );
                             return Ok(Some(CHIRExpr::new(
@@ -14754,16 +14903,6 @@ impl<'a> LoweringContext<'a> {
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj, sep] },
                                 Type::Array(Box::new(Type::String)), ValType::I32,
-                            )));
-                        }
-                    }
-                    "trimAscii" => {
-                        if let Some(&func_idx) = self.func_indices.get("__str_trim") {
-                            let obj = self.lower_expr(object)?;
-                            let obj = self.insert_cast_if_needed(obj, ValType::I32);
-                            return Ok(Some(CHIRExpr::new(
-                                CHIRExprKind::Call { func_idx, args: vec![obj] },
-                                Type::String, ValType::I32,
                             )));
                         }
                     }
@@ -15183,10 +15322,38 @@ impl<'a> LoweringContext<'a> {
                         return Ok(Some(self.lower_iter_enumerate(object, obj_ty)?));
                     }
                     // w73b（项 2）：Iterator/Enumerator.next() → Option<元素>。
+                    // w140a：静态类型为 `Iterator<T>`（接口）时，运行期对象可能是
+                    // （a）内建数组迭代器三元组，或（b）用户 Iterator 类对象。
+                    // 通过 `iter_next_protocol` 与 for-in 共用判定：已知用户对象走
+                    // itable 虚派发，否则保持内建三元组布局。
                     "next" if args.is_empty()
                         && matches!(obj_ty, Type::Struct(n, _) if n == "Iterator" || n == "Enumerator") =>
                     {
+                        let is_iface_iter =
+                            matches!(obj_ty, Type::Struct(n, _) if n == "Iterator");
+                        let elem_ty = match obj_ty {
+                            Type::Struct(_, a) if a.len() == 1 => a[0].clone(),
+                            _ => Type::Int64,
+                        };
+                        let protocol = if is_iface_iter {
+                            self.iter_next_protocol(object)
+                        } else {
+                            Some(true)
+                        };
                         let it = self.lower_expr(object)?;
+                        if protocol == Some(false) {
+                            let opt_ty = Type::Option(Box::new(elem_ty.clone()));
+                            if let Some(e) = self.build_virtual_dispatch_args(
+                                "Iterator",
+                                &[elem_ty.clone()],
+                                "next",
+                                vec![it.clone()],
+                                opt_ty,
+                                ValType::I32,
+                            ) {
+                                return Ok(Some(e));
+                            }
+                        }
                         let iter_ty: Type = (*obj_ty).clone();
                         return Ok(Some(self.lower_iterator_next(it, &iter_ty)?));
                     }
@@ -18965,6 +19132,228 @@ impl<'a> LoweringContext<'a> {
     /// 先调用 `__str_split` 得到全部片段，再按 cjc 语义截断：结果元素数为
     /// `min(n, maxSplits)`（maxSplits<0 不限制，==0 为空数组），最后一元素为
     /// 其余片段以 sep 连接。合并用 `__str_concat` 逐段拼接。
+    /// w140c：String trim 家族统一降低入口。
+    ///
+    /// `__str_trim(str, mode, chars)`：mode 0/1/2 = ASCII 空白两端/前导/尾随，
+    /// 3/4 = Rune 集合前导/尾随（`chars` 为 `Array<Rune>` 指针，缺省传 0）。
+    fn lower_str_trim_call(
+        &mut self,
+        object: &Expr,
+        mode: i64,
+        chars: Option<CHIRExpr>,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let func_idx = *self
+            .func_indices
+            .get("__str_trim")
+            .ok_or_else(|| "trim: runtime helper missing".to_string())?;
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let chars_arg = match chars {
+            Some(c) => self.insert_cast_if_needed(c, ValType::I32),
+            None => CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+        };
+        let mode_e = CHIRExpr::new(CHIRExprKind::Integer(mode), Type::Int32, ValType::I32);
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx,
+                args: vec![obj, mode_e, chars_arg],
+            },
+            Type::String,
+            ValType::I32,
+        ))
+    }
+
+    /// w140c：`trimStart/trimEnd` 的字符集实参降低为 `Array<Rune>` 指针。
+    ///
+    /// cjc 1.0.5 接受两种形态：`String`（其 Rune 构成集合）与 `Array<Rune>`；
+    /// 空数组字面量 `[]` 亦合法（空集合）。类型不符时返回 `None`，交由通用
+    /// 调用路径处理（cjc 对其它实参形态编译拒收）。
+    fn lower_trim_chars_arg(&mut self, arg: &Expr) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::Type;
+        let arg_ty = self.type_ctx.infer_expr(arg).ok();
+        let empty_array_lit = matches!(arg, Expr::Array(elems) if elems.is_empty());
+        let allowed = empty_array_lit
+            || match &arg_ty {
+                Some(Type::Array(elem)) => matches!(**elem, Type::Rune),
+                Some(Type::String) => true,
+                _ => matches!(
+                    arg,
+                    Expr::Array(elems)
+                        if elems.iter().all(|e| matches!(e, Expr::Rune(_)))
+                ),
+            };
+        if !allowed {
+            return Ok(None);
+        }
+        // 空数组字面量：以 0 表示空 Rune 集合（运行时对 chars==0 特判），
+        // 避免未知元素类型的空字面量降低产出非数组值。
+        if matches!(arg, Expr::Array(elems) if elems.is_empty()) {
+            return Ok(Some(CHIRExpr::new(
+                CHIRExprKind::Integer(0),
+                Type::Int32,
+                ValType::I32,
+            )));
+        }
+        let raw = self.lower_expr(arg)?;
+        let raw = self.insert_cast_if_needed(raw, ValType::I32);
+        if matches!(arg_ty, Some(Type::String)) {
+            let func_idx = *self
+                .func_indices
+                .get("__str_to_rune_array")
+                .ok_or_else(|| "trimStart: __str_to_rune_array missing".to_string())?;
+            return Ok(Some(CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx,
+                    args: vec![raw],
+                },
+                Type::Array(Box::new(Type::Rune)),
+                ValType::I32,
+            )));
+        }
+        Ok(Some(raw))
+    }
+
+    /// w140c：`String.removePrefix(p)` / `removeSuffix(p)` 降低。
+    ///
+    /// cjc 1.0.5 实测语义：p 为空或未匹配时返回原串；匹配时按 **字节** 偏移截取
+    /// 剩余部分（多字节前缀如 "é" 整段去除），与 `__str_substring` 的字节偏移
+    /// 口径一致。实现为既有 `__str_starts_with` / `__str_ends_with` +
+    /// `__str_substring` 的组合，不新增运行时助手；接收者与实参各求值一次。
+    fn lower_str_remove_affix(
+        &mut self,
+        object: &Expr,
+        arg: &Expr,
+        suffix: bool,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let (starts_idx, ends_idx, sub_idx) = match (
+            self.func_indices.get("__str_starts_with").copied(),
+            self.func_indices.get("__str_ends_with").copied(),
+            self.func_indices.get("__str_substring").copied(),
+        ) {
+            (Some(s), Some(e), Some(sub)) => (s, e, sub),
+            _ => return Err("removePrefix/removeSuffix: runtime helper missing".to_string()),
+        };
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let affix = self.lower_expr(arg)?;
+        let affix = self.insert_cast_if_needed(affix, ValType::I32);
+        let obj_l = self.alloc_local_typed(
+            format!("__rm_affix_obj_{}", self.next_local),
+            ValType::I32,
+        );
+        let aff_l = self.alloc_local_typed(
+            format!("__rm_affix_arg_{}", self.next_local),
+            ValType::I32,
+        );
+        let obj_ref = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::String, ValType::I32);
+        let aff_ref = || CHIRExpr::new(CHIRExprKind::Local(aff_l), Type::String, ValType::I32);
+        let i64_of = |e: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(e),
+                    from_ty: ValType::I32,
+                    to_ty: ValType::I64,
+                },
+                Type::Int64,
+                ValType::I64,
+            )
+        };
+        let obj_len = || {
+            CHIRExpr::new(
+                CHIRExprKind::Load {
+                    ptr: Box::new(obj_ref()),
+                    offset: 0,
+                    align: 2,
+                },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let aff_len = || {
+            CHIRExpr::new(
+                CHIRExprKind::Load {
+                    ptr: Box::new(aff_ref()),
+                    offset: 0,
+                    align: 2,
+                },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: if suffix { ends_idx } else { starts_idx },
+                args: vec![obj_ref(), aff_ref()],
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let zero_i64 = || CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64);
+        let if_i64 = |cond: CHIRExpr, then_e: CHIRExpr, else_e: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(cond),
+                    then_block: crate::chir::CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(then_e)),
+                    },
+                    else_block: Some(crate::chir::CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(else_e)),
+                    }),
+                },
+                Type::Int64,
+                ValType::I64,
+            )
+        };
+        let start_i64 = if suffix {
+            zero_i64()
+        } else {
+            if_i64(cond.clone(), i64_of(aff_len()), zero_i64())
+        };
+        let end_i64 = if suffix {
+            let rem = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Sub,
+                    left: Box::new(i64_of(obj_len())),
+                    right: Box::new(i64_of(aff_len())),
+                },
+                Type::Int64,
+                ValType::I64,
+            );
+            if_i64(cond, rem, i64_of(obj_len()))
+        } else {
+            i64_of(obj_len())
+        };
+        let sliced = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: sub_idx,
+                args: vec![obj_ref(), start_i64, end_i64],
+            },
+            Type::String,
+            ValType::I32,
+        );
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    crate::chir::CHIRStmt::Let {
+                        local_idx: obj_l,
+                        value: obj,
+                    },
+                    crate::chir::CHIRStmt::Let {
+                        local_idx: aff_l,
+                        value: affix,
+                    },
+                ],
+                result: Some(Box::new(sliced)),
+            }),
+            Type::String,
+            ValType::I32,
+        ))
+    }
+
     fn lower_str_split_max(
         &mut self,
         object: &Expr,

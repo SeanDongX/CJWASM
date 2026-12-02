@@ -3705,7 +3705,7 @@ impl<'a> LoweringContext<'a> {
     /// w139a：静态类型为接口（`Iterable<T>`）时，按所有「实参匹配的实现者」的
     /// `iterator()` 产出物形态统一判定：全部内建→Some(true)，全部用户→Some(false)，
     /// 混合或未知→None（保守沿用既有「有候选即虚派发」行为）。
-    fn iter_producer_kind_static(
+    pub(crate) fn iter_producer_kind_static(
         &self,
         dispatch_cls: &str,
         static_args: &[crate::ast::Type],
@@ -3775,7 +3775,7 @@ impl<'a> LoweringContext<'a> {
     /// （`class B<T> <: A<T>; class C <: B<Int64>` → Int64）。此前只看直接
     /// 父类型实参，非泛型父子链（`class B <: A; A <: Iterator<Int64>`）解析
     /// 失败，for-in 退化为「把对象当数组」迭代（读首字 type-id 当长度 → 垃圾）。
-    fn user_iter_elem_of_class(
+    pub(crate) fn user_iter_elem_of_class(
         &self,
         n: &str,
         args: &[crate::ast::Type],
@@ -4016,16 +4016,8 @@ impl<'a> LoweringContext<'a> {
         // 虚派发会在三元组上把游标当 type-id 读 → 迭代为空。
         let builtin_producer = if is_iterable {
             match recv_cls {
-                Some(c) => self
-                    .class_dispatch
-                    .iter_producer_builtin
-                    .get(c)
-                    .copied()
-                    .or_else(|| {
-                        c.split('$').next().and_then(|b| {
-                            self.class_dispatch.iter_producer_builtin.get(b).copied()
-                        })
-                    }),
+                // w140a：与直接 `.next()` 调用共用 `iter_producer_builtin_of`。
+                Some(c) => self.iter_producer_builtin_of(c, &[]),
                 // 接口静态类型接收者（如 `it: Iterable<T>` 形参）：按所有实参匹配的
                 // 实现者的产出物形态统一判定；混合/未知时保守返回 None。
                 None => self.iter_producer_kind_static(dispatch_cls, static_args),

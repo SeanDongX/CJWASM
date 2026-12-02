@@ -1641,6 +1641,9 @@ impl TypeInferenceContext {
                 // w54b: String API 余项
                 "trimAscii" | "toAsciiLower" | "toAsciiUpper"
                 | "padStart" | "padEnd" => return Ok(Type::String),
+                // w140c: trim 家族的方向变体与 removePrefix/removeSuffix 均返回 String
+                "trimStart" | "trimEnd" | "trimAsciiStart" | "trimAsciiEnd"
+                | "removePrefix" | "removeSuffix" => return Ok(Type::String),
                 "split" | "lines" => return Ok(Type::Array(Box::new(Type::String))),
                 // w75b（项 4）：String.size() 返回 Int64（此前缺项落 Int32 兜底，
                 // 使 `s => s.size` 的 λ 返回类型被误判，方法级类型实参推断失败）。

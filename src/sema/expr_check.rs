@@ -9346,7 +9346,14 @@ impl<'a> Checker<'a> {
                 let bind_ty = ann_ty.unwrap_or_else(|| {
                     // w122b：字段访问/方法调用结果拷贝出的本地 struct 绑定登记其
                     // 静态类型（let 不可变 → 后续 `f.x = v` 按不可变值拒收）。
-                    let t = default_binding_ty(&value_ty);
+                    // w140b：`??` 链的静态类型回传以字面量标记表示 Option 载荷
+                    // （见 `Expr::NullCoalesce`），此形态保留原类型，避免把
+                    // `let x = nopt ?? (o ?? -9.0)` 误落地为 Float64 后
+                    // `x ?? 0.0` 被误拒。
+                    let t = match value {
+                        Expr::NullCoalesce { .. } => value_ty.clone(),
+                        _ => default_binding_ty(&value_ty),
+                    };
                     // w135a：`let s = a.get(0)` 现得到 Option<elem>；若载荷为 struct，
                     // 仍按 w122b 口径登记该 struct 类型，使后续 `s.x = v` 按不可变值拒收
                     // （避免 Option 包装导致字段写检查失效）。
@@ -9484,7 +9491,14 @@ impl<'a> Checker<'a> {
                 let bind_ty = ann_ty.unwrap_or_else(|| {
                     // w122b：字段访问/方法调用结果拷贝出的本地 struct 绑定登记其
                     // 静态类型（let 不可变 → 后续 `f.x = v` 按不可变值拒收）。
-                    let t = default_binding_ty(&value_ty);
+                    // w140b：`??` 链的静态类型回传以字面量标记表示 Option 载荷
+                    // （见 `Expr::NullCoalesce`），此形态保留原类型，避免把
+                    // `let x = nopt ?? (o ?? -9.0)` 误落地为 Float64 后
+                    // `x ?? 0.0` 被误拒。
+                    let t = match value {
+                        Expr::NullCoalesce { .. } => value_ty.clone(),
+                        _ => default_binding_ty(&value_ty),
+                    };
                     // w135a：`let s = a.get(0)` 现得到 Option<elem>；若载荷为 struct，
                     // 仍按 w122b 口径登记该 struct 类型，使后续 `s.x = v` 按不可变值拒收
                     // （避免 Option 包装导致字段写检查失效）。
@@ -19429,6 +19443,24 @@ impl<'a> Checker<'a> {
                     ));
                     return Ty::Bool;
                 }
+                // w140b：整数字面量不能适配浮点参与比较（cjc 1.0.5 实测：
+                // `let m: Float32 = 2.0; m > 1` → `invalid binary operator '>'
+                // on type 'Float32' and 'Int64'`；Float16/Float64、反向写法、`==`
+                // 同样拒收）。`compatible` 允许 IntLit 适配任意数值类型（赋值/实参
+                // 等上下文合法），但比较上下文要求两侧同类别；浮点字面量仍可被
+                // Float16/Float32/Float64 定型（`m > 1.5` 合法）。
+                if lt.is_prim()
+                    && rt.is_prim()
+                    && compatible(lt, rt)
+                    && ((lt.is_int() && rt.is_float()) || (lt.is_float() && rt.is_int()))
+                {
+                    self.err(format!(
+                        "invalid binary operator '{}' on type '{}' and '{}'",
+                        bin_symbol(op),
+                        literal_operand_display(lt),
+                        literal_operand_display(rt)
+                    ));
+                }
                 // w123a：元组只具备内建 == / !=（按元素值比较），未实现 Comparable，
                 // 关系运算（< <= > >=）非法。由 `check_tuple_comparison`（位于操作数
                 // 门槛之前）负责，故此处不再重复判定。
@@ -20121,13 +20153,22 @@ fn primitive_ctor_ty(name: &str) -> Option<Ty> {
     })
 }
 
-/// 无标注绑定的类型：保留字面量标记。
+/// 无标注绑定的类型：浮点字面量落地 `Float64`，其余保留原类型。
 ///
-/// 词法层会剥离整数字面量的类型后缀（如 `0u64` → 整数），因此对无标注
-/// 绑定保留“字面量”标记，使其继续可适配任意对应类别类型，避免把
-/// `var y = 0u64` 误判为 Int64。需要落地默认类型的场景由 `default_literal` 处理。
+/// 词法层会剥离整数字面量的类型后缀（如 `0u64` → 整数），带后缀字面量经
+/// `check_expr` 已得到具体类型（UInt64），原样保留。无后缀浮点字面量按 cjc
+/// 规则落地为 `Float64`（无标注 `let x = 1.5` 的类型是 Float64）；整数字面量
+/// 仍保留 `IntLit` 适配标记——`??` 链的静态类型回传以字面量标记表示 Option
+/// 载荷（见 `Expr::NullCoalesce` 的 ot 判定），此处不宜改为 Int64。
 fn default_binding_ty(value: &Ty) -> Ty {
-    value.clone()
+    // w140b：无标注局部绑定的浮点字面量按 cjc 规则落地 Float64，而非保留
+    // 可适配标记。此前 `let x = 1.5` 登记为 FloatLit，使后续 `m: Float32;
+    // m * x` / `m > x` 被当作字面量上下文错误放行（cjc：
+    // `invalid binary operator '*' on type 'Float32' and 'Float64'`）。
+    match value {
+        Ty::FloatLit => Ty::Float64,
+        other => other.clone(),
+    }
 }
 
 /// 字面量落地的默认类型（Int64 / Float64）。
@@ -20914,6 +20955,52 @@ mod tests {
     fn test_comparison_literal_adapts() {
         assert_ok("main() { var a: Int8 = 1; let c = a == 1 }");
         assert_ok("main() { var a: Float32 = 1.0; let c = a < 2.0 }");
+    }
+
+    #[test]
+    fn test_w140b_float_int_literal_comparison_rejected() {
+        // cjc 1.0.5：整数字面量不能适配浮点参与比较（Float32/Float16/Float64、
+        // 反向写法与 == 均拒收）。
+        assert_err(
+            "main() { let m: Float32 = 2.0; let c = m > 1 }",
+            "invalid binary operator '>' on type 'Float32' and 'Int64'",
+        );
+        assert_err(
+            "main() { let h: Float16 = 2.0; let c = h > 1 }",
+            "invalid binary operator '>' on type 'Float16' and 'Int64'",
+        );
+        assert_err(
+            "main() { let d: Float64 = 2.0; let c = d == 1 }",
+            "invalid binary operator '==' on type 'Float64' and 'Int64'",
+        );
+        assert_err(
+            "main() { let m: Float32 = 2.0; let c = 1 < m }",
+            "invalid binary operator '<' on type 'Int64' and 'Float32'",
+        );
+        assert_err(
+            "main() { let c = 2.5 > 1 }",
+            "invalid binary operator '>' on type 'Float64' and 'Int64'",
+        );
+    }
+
+    #[test]
+    fn test_w140b_float_literal_comparison_ok() {
+        // 浮点字面量可被任一侧浮点操作数定型，比较合法。
+        assert_ok("main() { let m: Float32 = 2.0; let c = m > 1.5 }");
+        assert_ok("main() { let h: Float16 = 2.0; let c = h < 1.5 }");
+        assert_ok("main() { let d: Float64 = 2.0; let c = d == 1.5 }");
+    }
+
+    #[test]
+    fn test_w140b_unannotated_let_defaults() {
+        // 无标注局部绑定的浮点字面量按 cjc 规则落地 Float64，不再保留字面量
+        // 适配标记；整数字面量保留原有适配标记（`??` 链类型回传依赖它）。
+        assert_err(
+            "main() { let x = 1.5; let m: Float32 = 1.0; let c = m * x }",
+            "操作数类型不匹配",
+        );
+        assert_ok("main() { let x = 1.5; let d: Float64 = 1.0; let c = d * x }");
+        assert_ok("main() { let x = 1; let y: Int64 = 2; let c = x + y }");
     }
 
 
