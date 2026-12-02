@@ -2176,6 +2176,14 @@ impl Parser {
                     || self.check(&Token::Semicolon)
                     || self.check(&Token::Comma)
                     || self.check(&Token::RParen)
+                    // w153a：`return` 后换行紧跟另一条 `return`（cjc 报 "possibly
+                    // confusing line terminator between 'return' and 'return'"）时，
+                    // 外层按**裸 return** 处理，而非把下一行 `return …` 当作返回值
+                    // （此前误解析为 `return return …`，sema 按 Int64 函数放行，
+                    // 与 cjc 拒收相左——b152c_n01）。仅对下一行为 `return` 的歧义
+                    // 形态生效，避免影响真正跨行的返回值表达式。
+                    || (self.newline_before_current()
+                        && matches!(self.peek(), Some(Token::Return)))
                 {
                     None
                 } else {

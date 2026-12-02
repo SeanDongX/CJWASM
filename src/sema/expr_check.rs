@@ -1293,6 +1293,18 @@ fn is_ctrl_transfer_expr(e: &Expr) -> bool {
     matches!(e, Expr::Return(_) | Expr::Break | Expr::Continue)
 }
 
+/// w153a：模式是否含字面量/范围模式（用于判断 match 主体为 Nothing 时的非法字面量匹配）。
+fn pattern_has_literal(p: &Pattern) -> bool {
+    match p {
+        Pattern::Literal(_) | Pattern::Range { .. } => true,
+        Pattern::Or(ps) => ps.iter().any(pattern_has_literal),
+        Pattern::Tuple(ps) => ps.iter().any(pattern_has_literal),
+        Pattern::Struct { fields, .. } => fields.iter().any(|(_, q)| pattern_has_literal(q)),
+        Pattern::Variant { payload: Some(q), .. } => pattern_has_literal(q),
+        _ => false,
+    }
+}
+
 /// 操作数是否“可静态确定”：变量、字面量、基础类型转换，以及由它们
 /// 直接构成的算术/位运算表达式。方法调用、lambda、`is`、字段访问等
 /// 形态返回 false，交由后续阶段处理。
@@ -12093,6 +12105,14 @@ impl<'a> Checker<'a> {
                 }
                 match stmts.last() {
                     Some(Stmt::Expr(t)) => self.branch_peek_ty(t),
+                    // w153a：块尾为控制转移语句（`{ return e }` / `{ break }` /
+                    // `{ continue }`）时该分支类型为 never（Nothing），与任一兄弟
+                    // 分支均有公共超类型。cjc 1.0.5 实测 `if (c) { return 11 } else { 0 }`
+                    // 合法；此前此处回退 `Ty::Unit`，与 Int64 分支被判「无公共超类型」
+                    // 而误拒（b152c_s08）。以 Unknown（非标量）表示“不参与超类型判定”。
+                    Some(Stmt::Return(_)) | Some(Stmt::Break) | Some(Stmt::Continue) => {
+                        Ty::Unknown
+                    }
                     _ => Ty::Unit,
                 }
             }
@@ -18454,7 +18474,9 @@ impl<'a> Checker<'a> {
             }
 
             Expr::Unary { op, expr } => {
-                if is_ctrl_transfer_expr(expr) {
+                // w153a：带值 `return e` 作一元操作数 cjc 1.0.5 实测接受
+                // （`-(return 5)`，b153a 预测矩阵）；裸 return/break/continue 仍拒收。
+                if is_ctrl_transfer_expr(expr) && !matches!(**expr, Expr::Return(Some(_))) {
                     self.err(
                         "一元运算符的操作数不能是控制转移表达式（return/break/continue）"
                             .to_string(),
@@ -18488,8 +18510,14 @@ impl<'a> Checker<'a> {
                 // `x != 2 || break`、`result || return 3` 均编译通过；官方正例
                 // a_cangjie_grammar_summary A.2.5(3) 即 `x != 2 || break`）。
                 // 其余运算符保持既有的「操作数不能是控制转移表达式」判定。
+                // w153a：带值 `return e` 作为非逻辑运算符操作数时 cjc 1.0.5 实测接受
+                // （`let y = 1 + (return 5)`，return 类型为 Nothing 可作任意类型操作数；
+                // b152c_s13）。仅放行 `return e`（有值），裸 return / break / continue
+                // 仍按原判定拒收（官方 4(1) 与既有 w9b 用例）。
+                let ctrl_forbidden =
+                    |e: &Expr| is_ctrl_transfer_expr(e) && !matches!(e, Expr::Return(Some(_)));
                 if !matches!(op, BinOp::LogicalAnd | BinOp::LogicalOr)
-                    && (is_ctrl_transfer_expr(left) || is_ctrl_transfer_expr(right))
+                    && (ctrl_forbidden(left) || ctrl_forbidden(right))
                 {
                     self.err(format!(
                         "运算符 '{}' 的操作数不能是控制转移表达式（return/break/continue）",
@@ -20361,6 +20389,18 @@ impl<'a> Checker<'a> {
                 // 下检查各分支是否可赋给期望类型（与 if 分支同规则）。
                 let expected_ctx = self.expected_ty.take();
                 let sel_ty = self.check_expr(expr);
+                // w153a：match 主体为控制转移表达式（return/break/continue，类型为
+                // Nothing）时，字面量/范围模式无法转换为 Nothing（cjc 1.0.5 实测
+                // `match (return 30) { case 30 => … }` 报 "cannot convert an integer
+                // literal to type 'Nothing'"；绑定模式 `case x` 合法——b152c_n07）。
+                if is_ctrl_transfer_expr(expr) {
+                    if arms.iter().any(|ar| pattern_has_literal(&ar.pattern)) {
+                        self.err(
+                            "match 主体为控制转移表达式（类型 Nothing），字面量模式无法匹配（4.4.1.1）"
+                                .to_string(),
+                        );
+                    }
+                }
                 // 4.4(6)：match 至少需要一个 case 分支。
                 if arms.is_empty() {
                     self.err(
@@ -20791,7 +20831,14 @@ impl<'a> Checker<'a> {
             }
 
             Expr::Return(Some(e)) => {
-                self.check_expr(e);
+                // w153a：值位置的 `return e`（`let y = return e` / 二元/一元操作数 /
+                // 数组元素 / match 主体等）此前只递归检查 e 而**不核验 e 是否与函数
+                // 返回类型相容**，导致 `let y = return "str"`（Int64 函数）、
+                // `let y = return 5`（Unit 函数）被误放行。cjc 1.0.5 实测均拒收
+                // （mismatched types / cannot convert to Unit）。这里与语句位置
+                // `Stmt::Return(Some)` 同一口径调用 check_return 核验。
+                let t = self.check_expr(e);
+                self.check_return(&t);
                 Ty::Unknown
             }
             // 4.7.3(9)：表达式上下文中的裸 return 同样要求返回类型为 Unit。

@@ -1473,6 +1473,14 @@ fn collect_instantiations(
             }
             (Type::Array(p), Type::Array(c)) => unify_type(p, c, bindings),
             (Type::Option(p), Type::Option(c)) => unify_type(p, c, bindings),
+            // w153c：与 unify_static_tp 同——`Option<T>` 糖形态与
+            // `Struct("Option", [T])` 注解形态互认同义，用于实例收集期。
+            (Type::Struct(pn, pa), Type::Option(c)) if pn == "Option" && pa.len() == 1 => {
+                unify_type(&pa[0], c, bindings)
+            }
+            (Type::Option(p), Type::Struct(cn, ca)) if cn == "Option" && ca.len() == 1 => {
+                unify_type(p, &ca[0], bindings)
+            }
             (Type::Slice(p), Type::Slice(c)) => unify_type(p, c, bindings),
             (Type::Struct(pn, pa), Type::Struct(cn, ca)) if pn == cn => {
                 for (p, c) in pa.iter().zip(ca.iter()) {
@@ -1773,18 +1781,44 @@ fn collect_instantiations(
                     } => (name, args, named_args),
                     _ => return,
                 };
-                let Some(c) = program
+                // w153c：泛型结构体的隐式构造同样需要收集单态化实例，
+                // 否则 `Box("s")` 不生成 `Box$String`，改写期查不到实参映射。
+                if let Some(c) = program
                     .classes
                     .iter()
                     .find(|c| &c.name == name && !c.type_params.is_empty())
+                {
+                    let mut cands: Vec<&Vec<Param>> = Vec::new();
+                    if let Some(i) = &c.init {
+                        cands.push(&i.params);
+                    }
+                    for i in &c.inits {
+                        cands.push(&i.params);
+                    }
+                    if let Some(params) = cands
+                        .iter()
+                        .find(|p| p.len() == args.len() + named_args.len())
+                    {
+                        if let Some(tas) = infer_tas_for_params(
+                            &c.type_params, params, args, named_args)
+                        {
+                            class_insts.insert((name.clone(), tas));
+                        }
+                    }
+                    return;
+                }
+                let Some(sd) = program
+                    .structs
+                    .iter()
+                    .find(|s| &s.name == name && !s.type_params.is_empty())
                 else {
                     return;
                 };
                 let mut cands: Vec<&Vec<Param>> = Vec::new();
-                if let Some(i) = &c.init {
-                    cands.push(&i.params);
+                if sd.has_primary_ctor && !sd.primary_ctor_params.is_empty() {
+                    cands.push(&sd.primary_ctor_params);
                 }
-                for i in &c.inits {
+                for i in &sd.inits {
                     cands.push(&i.params);
                 }
                 let Some(params) = cands
@@ -1794,9 +1828,9 @@ fn collect_instantiations(
                     return;
                 };
                 if let Some(tas) =
-                    infer_tas_for_params(&c.type_params, params, args, named_args)
+                    infer_tas_for_params(&sd.type_params, params, args, named_args)
                 {
-                    class_insts.insert((name.clone(), tas));
+                    struct_insts.insert((name.clone(), tas));
                 }
             });
         }
@@ -2878,6 +2912,16 @@ fn unify_static_tp(param: &Type, actual: &Type, bindings: &mut HashMap<String, T
         }
         (Type::Array(p), Type::Array(c)) => unify_static_tp(p, c, bindings),
         (Type::Option(p), Type::Option(c)) => unify_static_tp(p, c, bindings),
+        // w153c：`Option<T>` 形参在泛型定义中可能被解析为类型糖 `Type::Option`，
+        // 而实参静态类型（`Some(9)`）同样是 `Type::Option`；但类型注解解析出的
+        // 显式形态是 `Struct("Option", [T])`。两种表示须互认同义，否则 `first(Some(9))`
+        // 无法绑定 T，隐式实例化改名失败，调用落到已被移除的泛型模板（空输出）。
+        (Type::Struct(pn, pa), Type::Option(c)) if pn == "Option" && pa.len() == 1 => {
+            unify_static_tp(&pa[0], c, bindings)
+        }
+        (Type::Option(p), Type::Struct(cn, ca)) if cn == "Option" && ca.len() == 1 => {
+            unify_static_tp(p, &ca[0], bindings)
+        }
         (Type::Slice(p), Type::Slice(c)) => unify_static_tp(p, c, bindings),
         (Type::Struct(pn, pa), Type::Struct(cn, ca)) if pn == cn => {
             for (p, c) in pa.iter().zip(ca.iter()) {
@@ -5717,6 +5761,38 @@ pub fn monomorphize_program(program: &mut Program) {
         }
         if !defs.is_empty() {
             generic_fn_defs.insert(format!("@ctor:{}", c.name), defs);
+        }
+    }
+    // w153c：泛型**结构体**构造函数定义同样登记 `@ctor:Name`。此前只遍历
+    // `program.classes`，泛型结构体（`struct Box<T> { Box(let v: T) {} }`）的
+    // 隐式构造 `Box("s")` 无法推断类型实参：调用落到泛型模板，绑定变量静态类型
+    // 退化为 `Struct("Box", [])`，`b.get()` 的 T 无法代入 → String/Float 载荷
+    // 按 Int64 打印（128/截断浮点）。结构体主构造函数在 `inits` 首项已展开，
+    // 简单构造函数也可能单独列在 `primary_ctor_params`，两者都登记（同 arity
+    // 去重由 `find(|d| d.params.len() == args.len())` 天然处理）。
+    for sd in &program.structs {
+        if sd.type_params.is_empty() {
+            continue;
+        }
+        let mut defs: Vec<GenericFnDef> = Vec::new();
+        if sd.has_primary_ctor && !sd.primary_ctor_params.is_empty() {
+            defs.push(GenericFnDef {
+                name: sd.name.clone(),
+                type_params: sd.type_params.clone(),
+                params: sd.primary_ctor_params.clone(),
+                ret: None,
+            });
+        }
+        for i in &sd.inits {
+            defs.push(GenericFnDef {
+                name: sd.name.clone(),
+                type_params: sd.type_params.clone(),
+                params: i.params.clone(),
+                ret: None,
+            });
+        }
+        if !defs.is_empty() {
+            generic_fn_defs.insert(format!("@ctor:{}", sd.name), defs);
         }
     }
 
