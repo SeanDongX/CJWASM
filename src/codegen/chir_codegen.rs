@@ -15998,6 +15998,14 @@ impl CHIRCodeGen {
         // 阶段 5a-1：GC HashMap/HashSet 容器 struct（非类布局，字段表由
         // hashmap_fields 统一给出）。此前仅解析类名，容器 ref 的 FieldGet
         // （如迭代期 modCount@12 读取）会回落线性 ptr+offset → ref+i32 非法。
+        // fix#4：`$GArrayList$T` 容器 struct（len/cap/data/modCount 字段表）。
+        // `.capacity`/`len` 等字段读此前回落线性 ptr+offset（ref→i32 非法）。
+        if let Some(ti) = self.gc_types.gc_arraylist_type_index(&object.ty) {
+            let l = self.gc_types.gc_arraylist_layout(&object.ty)?;
+            let fields = self.gc_types.arraylist_fields(l);
+            let idx = fields.iter().position(|f| f.offset == offset)? as u32;
+            return Some((ti, idx));
+        }
         if let Some(ti) = self.gc_types.gc_hashmap_type_index(&object.ty)
             .or_else(|| self.gc_types.gc_hashset_type_index(&object.ty))
         {
@@ -17864,9 +17872,19 @@ impl CHIRCodeGen {
 
             CHIRExprKind::FieldSet { object, field_offset, value } => {
                 if let Some((type_idx, field_idx)) = self.gc_field_ops(object, *field_offset) {
-                    let name = crate::chir::GcTypeMap::struct_name_of(&object.ty).unwrap();
-                    // 阶段 11a：gc_field_ops 对 class 布局返回 position+1（itable 槽前移）。
-                    let field_ty = self.gc_types.layout(name).unwrap().fields[(field_idx - 1) as usize].ty.clone();
+                    // fix#4：容器 struct（ArrayList/HashMap/HashSet）字段表按容器布局
+                    // 取类型；class 布局的 field_idx 已前移 1（itable 槽），须回退。
+                    let field_ty = if let Some(l) = self.gc_types.gc_arraylist_layout(&object.ty) {
+                        self.gc_types.arraylist_fields(l)[field_idx as usize].ty.clone()
+                    } else if self.gc_types.gc_hashmap_type_index(&object.ty).is_some()
+                        || self.gc_types.gc_hashset_type_index(&object.ty).is_some()
+                    {
+                        self.gc_types.hashmap_fields()[field_idx as usize].ty.clone()
+                    } else {
+                        let name = crate::chir::GcTypeMap::struct_name_of(&object.ty).unwrap();
+                        // 阶段 11a：gc_field_ops 对 class 布局返回 position+1（itable 槽前移）。
+                        self.gc_types.layout(name).unwrap().fields[(field_idx - 1) as usize].ty.clone()
+                    };
                     self.emit_expr(object, func);
                     self.emit_expr(value, func);
                     let target = self.gc_types.gc_field_ty(&field_ty);
@@ -22791,6 +22809,17 @@ fn emit_zero_gc(
                 if is_array {
                     func.instruction(&Instruction::I32Const(0));
                     func.instruction(&Instruction::ArrayNewDefault(idx));
+                    return;
+                }
+                // fix#4：非空 GC struct（类对象 / $GArrayList$T 等容器）的零值。
+                // 异常中止路径需要向调用方返回占位值；异常值 ref.null 不满足非空
+                // 返回类型（`expected (ref $T), found (ref null $T)`）。
+                // 所有 GC struct 字段均可默认化（引用字段存 nullable ref），
+                // `struct.new_default` 给出合法占位对象。
+                let is_struct = gc.structs.values().any(|l| l.type_index == idx)
+                    || gc.arraylists.values().any(|l| l.type_index == idx);
+                if is_struct {
+                    func.instruction(&Instruction::StructNewDefault(idx));
                     return;
                 }
             }

@@ -4846,6 +4846,10 @@ impl<'a> LoweringContext<'a> {
         let next_expr = if builtin_producer == Some(true) {
             self.lower_iterator_next(it_get(), &builtin_ty)?
         } else {
+            let opt_wasm_u = match self.gc_wasm_ty(&opt_ty) {
+                v @ ValType::Ref(_) => v,
+                _ => ValType::I32,
+            };
             let user = self
                 .build_virtual_dispatch_args(
                     "Iterator",
@@ -4853,14 +4857,14 @@ impl<'a> LoweringContext<'a> {
                     "next",
                     vec![it_get()],
                     opt_ty.clone(),
-                    ValType::I32,
+                    opt_wasm_u.clone(),
                 )
                 .or_else(|| {
                     self.resolve_class_method("Iterator", "next", 1).map(|(fi, _)| {
                         CHIRExpr::new(
                             CHIRExprKind::Call { func_idx: fi, args: vec![it_get()] },
                             opt_ty.clone(),
-                            ValType::I32,
+                            opt_wasm_u.clone(),
                         )
                     })
                 });
@@ -4885,7 +4889,7 @@ impl<'a> LoweringContext<'a> {
                             }),
                         },
                         opt_ty.clone(),
-                        ValType::I32,
+                        opt_wasm_u.clone(),
                     )
                 }
                 Some(user) => user,
@@ -4896,43 +4900,65 @@ impl<'a> LoweringContext<'a> {
                 None => self.lower_iterator_next(it_get(), &builtin_ty)?,
             }
         };
-        let o_local = self.alloc_local_typed(format!("__for_uito_{}", var), ValType::I32);
-        let o_get = || CHIRExpr::new(CHIRExprKind::Local(o_local), crate::ast::Type::Int32, ValType::I32);
-        let tag = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 0, align: 2 },
-            crate::ast::Type::Int32,
-            ValType::I32,
-        );
+        // fix#4：`Option<T_ref>` 迭代结果 = 可空 typed ref（见 lower_for_iterator）。
+        let opt_wasm = match self.gc_wasm_ty(&opt_ty) {
+            v @ ValType::Ref(_) => v,
+            _ => ValType::I32,
+        };
+        let gc_opt = matches!(opt_wasm, ValType::Ref(_));
+        let o_local = self.alloc_local_typed(format!("__for_uito_{}", var), opt_wasm.clone());
+        let o_get = || CHIRExpr::new(CHIRExprKind::Local(o_local), opt_ty.clone(), opt_wasm.clone());
+        let elem_wasm = match &elem_ty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
+        let (cond_inner, payload) = if gc_opt {
+            let cond_inner = CHIRExpr::new(
+                CHIRExprKind::Unary {
+                    op: crate::ast::UnaryOp::Not,
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(o_get())),
+                        crate::ast::Type::Bool, ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool, ValType::I32,
+            );
+            (cond_inner, CHIRExpr::new(o_get().kind, elem_ty.clone(), elem_wasm.clone()))
+        } else {
+            let tag = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 0, align: 2 },
+                crate::ast::Type::Int32,
+                ValType::I32,
+            );
+            let cond_inner = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(tag),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(1),
+                        crate::ast::Type::Int32,
+                        ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool,
+                ValType::I32,
+            );
+            let payload_align: u32 =
+                if elem_wasm == ValType::I64 || elem_wasm == ValType::F64 { 3 } else { 2 };
+            let payload = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 4, align: payload_align },
+                elem_ty.clone(),
+                elem_wasm.clone(),
+            );
+            (cond_inner, payload)
+        };
         let cond = CHIRExpr::new(
             CHIRExprKind::Block(CHIRBlock {
                 stmts: vec![CHIRStmt::Let { local_idx: o_local, value: next_expr }],
-                result: Some(Box::new(CHIRExpr::new(
-                    CHIRExprKind::Binary {
-                        op: crate::ast::BinOp::Eq,
-                        left: Box::new(tag),
-                        right: Box::new(CHIRExpr::new(
-                            CHIRExprKind::Integer(1),
-                            crate::ast::Type::Int32,
-                            ValType::I32,
-                        )),
-                    },
-                    crate::ast::Type::Bool,
-                    ValType::I32,
-                ))),
+                result: Some(Box::new(cond_inner)),
             }),
             crate::ast::Type::Bool,
             ValType::I32,
-        );
-        let elem_wasm = match &elem_ty {
-            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-            t => t.to_wasm(),
-        };
-        let payload_align: u32 =
-            if elem_wasm == ValType::I64 || elem_wasm == ValType::F64 { 3 } else { 2 };
-        let payload = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 4, align: payload_align },
-            elem_ty.clone(),
-            elem_wasm,
         );
         self.local_ast_types.insert(var.to_string(), elem_ty.clone());
         let elem_local = self.alloc_local_typed(var.to_string(), elem_wasm);
@@ -4949,6 +4975,68 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Unit,
             ValType::I32,
         )))
+    }
+
+    /// fix#4：内建迭代器 `next()` 的线性 Option 盒 → GC 可空 ref（String 元素经
+    /// `__gc_linear_to_str`；其余元素退化为 ref.null，仅用于双通道的类型对齐）。
+    fn gc_option_lin_to_ref(
+        &mut self,
+        lin: crate::chir::CHIRExpr,
+        elem_ty: &crate::ast::Type,
+        opt_wasm: &ValType,
+    ) -> crate::chir::CHIRExpr {
+        use crate::chir::{CHIRExpr, CHIRExprKind, CHIRBlock};
+        let heap_idx = match opt_wasm {
+            ValType::Ref(rt) => match rt.heap_type {
+                wasm_encoder::HeapType::Concrete(i) => i,
+                _ => return lin,
+            },
+            _ => return lin,
+        };
+        let l = self.alloc_local_typed("__for_linopt".into(), ValType::I32);
+        let get = || CHIRExpr::new(CHIRExprKind::Local(l), crate::ast::Type::Int32, ValType::I32);
+        let tag = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(get()), offset: 0, align: 2 },
+            crate::ast::Type::Int32, ValType::I32,
+        );
+        let is_some = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Eq,
+                left: Box::new(tag),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32)),
+            },
+            crate::ast::Type::Bool, ValType::I32,
+        );
+        let payload = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(get()), offset: 4, align: 2 },
+            crate::ast::Type::Int32, ValType::I32,
+        );
+        let some_val = if matches!(elem_ty, crate::ast::Type::String) {
+            match self.func_indices.get("__gc_linear_to_str").copied() {
+                Some(fi) => CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![payload] },
+                    crate::ast::Type::String, opt_wasm.clone(),
+                ),
+                None => return lin,
+            }
+        } else {
+            return lin;
+        };
+        let none_val = CHIRExpr::new(CHIRExprKind::RefNull(heap_idx), elem_ty.clone(), opt_wasm.clone());
+        CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: l, value: lin }],
+                result: Some(Box::new(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(is_some),
+                        then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(some_val)) },
+                        else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(none_val)) }),
+                    },
+                    elem_ty.clone(), opt_wasm.clone(),
+                ))),
+            }),
+            elem_ty.clone(), opt_wasm.clone(),
+        )
     }
 
     /// w73b（项 2）：迭代器值 for-in —— `while (o = it.next()).isSome() { let x = o载荷; body }`。
@@ -4969,42 +5057,57 @@ impl<'a> LoweringContext<'a> {
         };
         let elem_wasm = match &elem_ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-            t => t.to_wasm(),
+            t => self.gc_wasm_ty(t),
         };
+        // fix#4：`Option<T_ref>` 的迭代结果（如 `Iterator<String>.next()`）是
+        // 可空 typed ref（Some=载荷 ref，None=ref.null），不能按线性 [tag][payload]
+        // 盒读（会把串长度/字节当 tag/payload 打印成数字）。
+        let opt_ty = crate::ast::Type::Option(Box::new(elem_ty.clone()));
+        let opt_wasm = match self.gc_wasm_ty(&opt_ty) {
+            ValType::Ref(rt) => ValType::Ref(rt),
+            _ => ValType::I32,
+        };
+        let gc_opt = matches!(opt_wasm, ValType::Ref(_));
         self.local_ast_types.insert(var.to_string(), elem_ty.clone());
-        let elem_local = self.alloc_local_typed(var.to_string(), elem_wasm);
+        let elem_local = self.alloc_local_typed(var.to_string(), elem_wasm.clone());
         let it_local = self.alloc_local_typed(format!("__for_it_{}", var), ValType::I32);
-        let o_local = self.alloc_local_typed(format!("__for_ito_{}", var), ValType::I32);
-        let o_get = || CHIRExpr::new(CHIRExprKind::Local(o_local), crate::ast::Type::Int32, ValType::I32);
+        let o_local = self.alloc_local_typed(format!("__for_ito_{}", var), opt_wasm.clone());
+        let o_get = || CHIRExpr::new(CHIRExprKind::Local(o_local), opt_ty.clone(), opt_wasm.clone());
         let it_get = || CHIRExpr::new(CHIRExprKind::Local(it_local), crate::ast::Type::Int32, ValType::I32);
         let builtin_next = self.lower_iterator_next(it_get(), &iter_ty)?;
         let next_expr = if runtime_protocol {
-            let opt_ty = crate::ast::Type::Option(Box::new(elem_ty.clone()));
             let user = self.build_virtual_dispatch_args(
                 "Iterator",
                 &[elem_ty.clone()],
                 "next",
                 vec![it_get()],
                 opt_ty.clone(),
-                ValType::I32,
+                opt_wasm.clone(),
             );
             match user {
                 Some(user) => {
                     let cond = self.iter_tag_is_builtin(it_get());
+                    // 内建迭代器 next 仍返回线性 Option 盒；GC Option 目标下
+                    // 按 tag 解箱并桥接为为空 ref（String 元素经 linear_to_str）。
+                    let builtin_val = if gc_opt {
+                        self.gc_option_lin_to_ref(builtin_next, &elem_ty, &opt_wasm)
+                    } else {
+                        builtin_next
+                    };
                     CHIRExpr::new(
                         CHIRExprKind::If {
                             cond: Box::new(cond),
                             then_block: CHIRBlock {
                                 stmts: vec![],
-                                result: Some(Box::new(builtin_next)),
+                                result: Some(Box::new(builtin_val)),
                             },
                             else_block: Some(CHIRBlock {
                                 stmts: vec![],
                                 result: Some(Box::new(user)),
                             }),
                         },
-                        opt_ty,
-                        ValType::I32,
+                        opt_ty.clone(),
+                        opt_wasm.clone(),
                     )
                 }
                 None => builtin_next,
@@ -5012,31 +5115,57 @@ impl<'a> LoweringContext<'a> {
         } else {
             builtin_next
         };
-        let tag = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 0, align: 2 },
-            crate::ast::Type::Int32, ValType::I32,
-        );
+        let (cond, payload) = if gc_opt {
+            let isnull = || CHIRExpr::new(
+                CHIRExprKind::RefIsNull(Box::new(o_get())),
+                crate::ast::Type::Bool, ValType::I32,
+            );
+            let is_some = CHIRExpr::new(
+                CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(isnull()) },
+                crate::ast::Type::Bool, ValType::I32,
+            );
+            let payload = {
+                let p = o_get();
+                // 元素为非空 ref（类）时补充 non-null 收紧。
+                if matches!(elem_wasm, ValType::Ref(ref rt) if !rt.nullable) {
+                    CHIRExpr::new(
+                        CHIRExprKind::RefAsNonNull(Box::new(p)),
+                        elem_ty.clone(), elem_wasm.clone(),
+                    )
+                } else {
+                    CHIRExpr::new(p.kind, elem_ty.clone(), elem_wasm.clone())
+                }
+            };
+            (is_some, payload)
+        } else {
+            let tag = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 0, align: 2 },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(tag),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool, ValType::I32,
+            );
+            let payload_align: u32 =
+                if elem_wasm == ValType::I64 || elem_wasm == ValType::F64 { 3 } else { 2 };
+            let payload = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 4, align: payload_align },
+                elem_ty.clone(), elem_wasm.clone(),
+            );
+            (cond, payload)
+        };
         let cond = CHIRExpr::new(
             CHIRExprKind::Block(CHIRBlock {
                 stmts: vec![CHIRStmt::Let { local_idx: o_local, value: next_expr }],
-                result: Some(Box::new(CHIRExpr::new(
-                    CHIRExprKind::Binary {
-                        op: crate::ast::BinOp::Eq,
-                        left: Box::new(tag),
-                        right: Box::new(CHIRExpr::new(
-                            CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32,
-                        )),
-                    },
-                    crate::ast::Type::Bool, ValType::I32,
-                ))),
+                result: Some(Box::new(cond)),
             }),
             crate::ast::Type::Bool, ValType::I32,
-        );
-        let payload_align: u32 =
-            if elem_wasm == ValType::I64 || elem_wasm == ValType::F64 { 3 } else { 2 };
-        let payload = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 4, align: payload_align },
-            elem_ty.clone(), elem_wasm,
         );
         let mut body_block = self.lower_loop_body_ctx(body)?;
         body_block.stmts.insert(

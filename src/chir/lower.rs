@@ -4083,9 +4083,11 @@ fn lower_program_with(
         .map(|cd| {
             // 类型以 type_ctx 为准（无注解时已按初始化表达式推断）。
             let gty = type_ctx.globals.get(&cd.name).cloned().unwrap_or_else(|| cd.ty.clone());
+            // fix#4：全局槽的 wasm 类型随 GC 映射（String 等托管类型为 ref；
+            // 此前 to_wasm 把 GC String 全局声明为 i32，读写与 ref 助手失配）。
             let wt = match &gty {
                 Type::Unit | Type::Nothing => wasm_encoder::ValType::I32,
-                t => t.to_wasm(),
+                t => gc_types.gc_wasm_ty(t),
             };
             crate::chir::CHIRGlobal {
                 name: cd.name.clone(),
