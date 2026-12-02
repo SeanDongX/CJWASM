@@ -19319,9 +19319,10 @@ fn local_var_types_full(params: &[Param], body: &[Stmt]) -> HashMap<String, Type
 /// `local_var_types_full` 只登记显式标注与构造调用；无标注的 `let x = 1.5`
 /// 因此对实参判定不可见（`func take(h: Float32)` + `take(x)` 漏拒）。cjc 规则：
 /// 无标注绑定的浮点字面量落地 Float64、整数字面量落地 Int64，带后缀字面量取
-/// 后缀类型；变量作初始化式时传递其已确定类型（`let y = x`）。仅推断原始标量，
-/// 其余形态（算术/调用结果等）保持不登记，避免误伤上下文定型（cjc 对
-/// `let x = a + 1.5` 的结果类型依赖 a 的类型，本处无精确建模）。
+/// 后缀类型；变量作初始化式时传递其已确定类型（`let y = x`）；w142b 起同型
+/// 算术/位运算二元式（`let x = 1.5 + 0.0` → Float64）亦登记结果类型。其余形态
+/// （调用结果、`??`、比较等）保持不登记，避免误伤上下文定型（cjc 对
+/// `let x = a + 1.5` 的结果类型依赖 a 的类型，本处仅在两侧类型相同时精确建模）。
 fn augment_literal_binding_vars(stmts: &[Stmt], vars: &mut HashMap<String, Type>) {
     fn inferred(e: &Expr, vars: &HashMap<String, Type>) -> Option<Type> {
         match e {
@@ -19337,6 +19338,28 @@ fn augment_literal_binding_vars(stmts: &[Stmt], vars: &mut HashMap<String, Type>
                 op: crate::ast::UnaryOp::Neg,
                 expr,
             } => inferred(expr, vars),
+            // w142b：算术/位运算二元的无标注绑定推断。两操作数类型均可确定且
+            // 相同（如 `1.5 + 0.0` → Float64、`1u8 + 2u8` → UInt8），结果类型即
+            // 该类型（cjc 1.0.5：`let x = 1.5 + 0.0; take(x)` 传 Float32 拒收）。
+            // 两侧不同或不可判定时保持不登记（含 `??`/比较/逻辑等，避免 w140b
+            // 曾出现的 `??` 连锁误伤）。
+            Expr::Binary { op, left, right } => {
+                use crate::ast::BinOp::*;
+                if matches!(
+                    op,
+                    Add | Sub | Mul | Div | Mod | BitAnd | BitOr | BitXor | Shl | Shr
+                ) {
+                    let l = inferred(left, vars)?;
+                    let r = inferred(right, vars)?;
+                    if l == r && is_scalar_scalar_ty(&l) {
+                        Some(l)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
             Expr::Call { name, .. } => primitive_ty_by_name(name),
             Expr::Var(n) => vars.get(n).cloned(),
             _ => None,
@@ -27570,7 +27593,9 @@ fn check_operator_function_signatures(program: &Program, errors: &mut Vec<Semant
             "op_and" => ("&&", &[]),
             "op_or" => ("||", &[]),
             "op_not" => ("!", &[0]),
-            "op_bitnot" => ("~", &[0]),
+            // w142a：cjc 1.0.5 实测 `~` 运算符本身不可重载
+            //（`cannot overload operator '~'`），接口/类/结构体声明均拒收。
+            "op_bitnot" => ("~", &[]),
             // `-` 既可一元（0 参）也可二元（1 参）。
             "op_sub" => ("-", &[0, 1]),
             "op_add" => ("+", &[1]),
@@ -32138,6 +32163,89 @@ fn verify_call_arg_types(
     }
 }
 
+/// w142b：命名实参的类型核验。`check_overload_candidate_types` 在命名实参存在时
+/// 跳过位置实参通道，此前命名参数的值也完全不做类型检查（`func take(h!: Float32)`
+/// + `take(h: x)`，x 推断 Float64 仍被接受；cjc 报 mismatched types）。
+///
+/// 仅对“候选签名中存在同名命名形参”的实参核验；全部候选的同名形参类型均须为
+/// 可判定原始标量，实参类型不可判定时放行。位置实参通道仍保持原有跳过行为。
+fn verify_named_call_arg_types(
+    display: &str,
+    named_args: &[(String, Expr)],
+    sigs: &[CallArgSig],
+    vars: &HashMap<String, Type>,
+    errors: &mut Vec<SemanticError>,
+) {
+    for (n, e) in named_args {
+        // 收集各候选签名中名为 n 的命名形参类型。泛型候选同样纳入：其类型
+        // 形参（如 `func f<A>(a: A, b!: A)`）非原始标量，下方的 all-scalar
+        // 门槛会整体放弃本次核验（调用点可能显式选择泛型重载，不能据非泛型
+        // 候选误报，如 a03_01 的 `myFunc0<Rune>(r'f', b: r'Q')`）。
+        let mut cand_tys: Vec<Type> = Vec::new();
+        for s in sigs {
+            for p in s.params {
+                if p.is_named && &p.name == n && !p.variadic {
+                    cand_tys.push(p.ty.clone());
+                }
+            }
+        }
+        if cand_tys.is_empty() {
+            // 非命名形参：由 check_call_arguments 的 5.3.1(3) 检查负责。
+            continue;
+        }
+        // 任一候选形参类型非原始标量（泛型/用户类型/聚合/函数）：无法安全判定，放行。
+        if !cand_tys.iter().all(is_scalar_scalar_ty) {
+            continue;
+        }
+        let k = classify_arg(e, vars);
+        if matches!(k, ArgClass::Unknown) {
+            continue;
+        }
+        if cand_tys.iter().any(|t| arg_param_ok(&k, t)) {
+            continue;
+        }
+        let found = match &k {
+            ArgClass::IntLit => "Int64",
+            ArgClass::FloatLit => "Float64",
+            ArgClass::Scalar(t) | ArgClass::Nominal(t) => {
+                scalar_type_name(t).unwrap_or("<type>")
+            }
+            ArgClass::FuncVal => "<function>",
+            ArgClass::Unknown => continue,
+        };
+        let expected = scalar_type_name(&cand_tys[0]).unwrap_or("<type>");
+        errors.push(SemanticError {
+            message: format!(
+                "调用 '{}' 的命名实参 '{}' 类型不匹配（mismatched types: expected '{}', found '{}'）",
+                display, n, expected, found
+            ),
+        });
+    }
+}
+
+/// w142b：原始标量类型的 cjc 显示名（命名实参类型错误信息用）。
+fn scalar_type_name(t: &Type) -> Option<&'static str> {
+    Some(match t {
+        Type::Int8 => "Int8",
+        Type::Int16 => "Int16",
+        Type::Int32 => "Int32",
+        Type::Int64 => "Int64",
+        Type::IntNative => "IntNative",
+        Type::UInt8 => "UInt8",
+        Type::UInt16 => "UInt16",
+        Type::UInt32 => "UInt32",
+        Type::UInt64 => "UInt64",
+        Type::UIntNative => "UIntNative",
+        Type::Float16 => "Float16",
+        Type::Float32 => "Float32",
+        Type::Float64 => "Float64",
+        Type::Bool => "Bool",
+        Type::Rune => "Rune",
+        Type::String => "Struct-String",
+        _ => return None,
+    })
+}
+
 /// 接收者表达式的本地类型名（仅当可确定且为本地类型时返回）。
 fn receiver_type_name(
     object: &Expr,
@@ -32467,6 +32575,19 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                     ..
                 } => {
                     if !named_args.is_empty() {
+                        // w142b：命名实参仍需核验类型（位置通道因命名混排保守跳过）。
+                        if !name.contains('.')
+                            && !type_names.contains(name.as_str())
+                            && !global_names.contains(name.as_str())
+                            && !alias_names.contains(name.as_str())
+                            && !local_names.contains(name.as_str())
+                        {
+                            if let Some(sigs) = free_sigs.get(name.as_str()) {
+                                verify_named_call_arg_types(
+                                    name, named_args, sigs, &vars, errors,
+                                );
+                            }
+                        }
                         return;
                     }
                     // 局部变量持有用户类型值时的 `v(args)`：解析为 Call，实为 `op_call` 运算符调用。
@@ -32511,6 +32632,19 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                     ..
                 } => {
                     if !named_args.is_empty() {
+                        // w142b：命名实参类型核验（同 Expr::Call 通道）。
+                        if !name.contains('.')
+                            && !type_names.contains(name.as_str())
+                            && !global_names.contains(name.as_str())
+                            && !alias_names.contains(name.as_str())
+                            && !local_names.contains(name.as_str())
+                        {
+                            if let Some(sigs) = free_sigs.get(name.as_str()) {
+                                verify_named_call_arg_types(
+                                    name, named_args, sigs, &vars, errors,
+                                );
+                            }
+                        }
                         return;
                     }
                     if name.contains('.') {
@@ -32535,9 +32669,6 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                     named_args,
                     ..
                 } => {
-                    if !named_args.is_empty() {
-                        return;
-                    }
                     let Some(rt) = receiver_type_name(object, &vars, &type_names) else {
                         return;
                     };
@@ -32553,6 +32684,11 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                         method,
                         &mut cands,
                     ) {
+                        return;
+                    }
+                    // w142b：命名实参只核验命名形参类型（位置通道保守跳过）。
+                    if !named_args.is_empty() {
+                        verify_named_call_arg_types(method, named_args, &cands, &vars, errors);
                         return;
                     }
                     verify_call_arg_types(method, args, &cands, &vars, errors);
@@ -32606,9 +32742,6 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                     args,
                     named_args,
                 } => {
-                    if !named_args.is_empty() {
-                        return;
-                    }
                     let Expr::Var(v) = callee.as_ref() else {
                         return;
                     };
@@ -32630,6 +32763,11 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                         "op_call",
                         &mut cands,
                     ) {
+                        return;
+                    }
+                    // w142b：命名实参只核验命名形参类型（位置通道保守跳过）。
+                    if !named_args.is_empty() {
+                        verify_named_call_arg_types("()", named_args, &cands, &vars, errors);
                         return;
                     }
                     verify_call_arg_types("()", args, &cands, &vars, errors);
@@ -42379,6 +42517,38 @@ mod tests {
         assert_invalid(
             "func take(h: Float32) { }\nmain() { let x = 1.5; let y = x; take(y) }",
         );
+    }
+
+    /// w142b：同型算术/位运算二元式的无标注绑定登记结果类型。
+    #[test]
+    fn test_w142b_arithmetic_binding_arg_channel() {
+        assert_invalid("func take(h: Float32) { }\nmain() { let x = 1.5 + 0.0; take(x) }");
+        assert_invalid("func take(n: UInt8) { }\nmain() { let x = 1 + 2; take(x) }");
+        assert_invalid("func take(h: Float32) { }\nmain() { let x = 2.5 * 2.0; take(x) }");
+        assert_valid(
+            "func take(h: Float32) { }\nmain() { let x = 1.5f32 + 0.0f32; take(x) }",
+        );
+        assert_valid("func take(n: UInt8) { }\nmain() { let x = 1u8 + 2u8; take(x) }");
+        // 混合类型/`??` 等非算术二元保持不登记（保守放行，避免 w140b 连锁误伤）。
+        assert_valid("func take(h: Float64) { }\nmain() { let x = 1.5 + 0.0; take(x) }");
+    }
+
+    /// w142b：命名实参的值须与同名命名形参类型匹配（字面量仍可适配）。
+    #[test]
+    fn test_w142b_named_arg_type_channel() {
+        let errs = assert_invalid(
+            "func take(h!: Float32) { }\nmain() { let x = 1.5; take(h: x) }",
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("命名实参 'h' 类型不匹配")),
+            "期望命名实参类型错误，实际: {:?}",
+            errs
+        );
+        assert_valid(
+            "func take(h!: Float32) { }\nmain() { let x: Float32 = 1.5; take(h: x) }",
+        );
+        assert_valid("func take(h!: Float32) { }\nmain() { take(h: 1.5) }");
     }
 
     // b139b：命名实参构造重载歧义（check_ctor_call_ambiguity 命名实参通道）。

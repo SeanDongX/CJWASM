@@ -3310,6 +3310,36 @@ impl CHIRCodeGen {
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let msg_bad = "The string does not comply with the floating point number syntax.";
         let msg_empty = "The string is empty.";
+        // w142c：字节读取/字母比较助手。字符串数据从 ptr+4 开始；ld8(off) 读取
+        // str[i+off] 的无符号字节。llet 做大小写不敏感字母比较（ASCII |0x20）。
+        let ld8 = |f: &mut wasm_encoder::Function, off: i32| {
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Const(4));
+            f.instruction(&I32Add);
+            f.instruction(&LocalGet(2));
+            f.instruction(&I32Add);
+            if off != 0 { f.instruction(&I32Const(off)); f.instruction(&I32Add); }
+            f.instruction(&I32Load8U(MemArg { offset: 0, align: 0, memory_index: 0 }));
+        };
+        let eqc = |f: &mut wasm_encoder::Function, ch: u8| {
+            f.instruction(&I32Const(ch as i32));
+            f.instruction(&I32Eq);
+        };
+        let llet = |f: &mut wasm_encoder::Function, off: i32, ch: u8| {
+            ld8(f, off);
+            f.instruction(&I32Const(32)); f.instruction(&I32Or);
+            f.instruction(&I32Const(ch as i32)); f.instruction(&I32Eq);
+        };
+        // 按符号位返回 ±Inf（negative 标志在 local4）。
+        let ret_pm_inf = |f: &mut wasm_encoder::Function| {
+            f.instruction(&F64Const(f64::INFINITY)); f.instruction(&LocalSet(5));
+            f.instruction(&LocalGet(4));
+            f.instruction(&If(BlockType::Empty));
+            f.instruction(&LocalGet(5)); f.instruction(&F64Neg); f.instruction(&LocalSet(5));
+            f.instruction(&End);
+            f.instruction(&LocalGet(5));
+            f.instruction(&Return);
+        };
         // len
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(0, 2)));
@@ -3349,9 +3379,8 @@ impl CHIRCodeGen {
         f.instruction(&If(BlockType::Empty));
         f.instruction(&F64Const(0.0)); f.instruction(&Return);
         f.instruction(&End);
-        // 符号：读 byte@i；'-' → negative=1,i++；'+' → 抛
-        f.instruction(&LocalGet(0)); f.instruction(&I32Const(4)); f.instruction(&I32Add);
-        f.instruction(&LocalGet(2)); f.instruction(&I32Add); f.instruction(&I32Load8U(mem(0, 0)));
+        // w142c：符号：'-' → negative=1；'+' → 合法（cjc Float64.parse 接受前导 '+'）。
+        ld8(&mut f, 0);
         f.instruction(&LocalSet(3));
         f.instruction(&LocalGet(3));
         f.instruction(&I32Const(45));
@@ -3364,9 +3393,237 @@ impl CHIRCodeGen {
         f.instruction(&I32Const(43));
         f.instruction(&I32Eq);
         f.instruction(&If(BlockType::Empty));
-        self.emit_raise_exc_full(&mut f, 11, msg_bad, "IllegalArgumentException", Some(ValType::F64), false, 3);
+        f.instruction(&LocalGet(2)); f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&LocalSet(2));
         f.instruction(&End);
         f.instruction(&End);
+        // w142c：符号后即串尾（"+" / "-"）→ ±0.0（cjc 实测）。
+        f.instruction(&LocalGet(2)); f.instruction(&LocalGet(1)); f.instruction(&I32GeS);
+        f.instruction(&If(BlockType::Empty));
+        {
+            f.instruction(&F64Const(0.0)); f.instruction(&LocalSet(5));
+            f.instruction(&LocalGet(4));
+            f.instruction(&If(BlockType::Empty));
+            f.instruction(&LocalGet(5)); f.instruction(&F64Neg); f.instruction(&LocalSet(5));
+            f.instruction(&End);
+            f.instruction(&LocalGet(5));
+            f.instruction(&Return);
+        }
+        f.instruction(&End);
+        // w142c：特殊浮点串 inf / infinity / nan（大小写不敏感）。cjc 实测：前导空白
+        // 允许，但特殊串后必须精确到串尾（"inf " 非法）。
+        {
+            // inf：i+3<=len 且 [i..i+3] ≈ "inf"
+            f.instruction(&LocalGet(2)); f.instruction(&I32Const(3)); f.instruction(&I32Add);
+            f.instruction(&LocalGet(1)); f.instruction(&I32LeS);
+            llet(&mut f, 0, b'i'); f.instruction(&I32And);
+            llet(&mut f, 1, b'n'); f.instruction(&I32And);
+            llet(&mut f, 2, b'f'); f.instruction(&I32And);
+            f.instruction(&If(BlockType::Empty));
+            {
+                f.instruction(&LocalGet(2)); f.instruction(&I32Const(3)); f.instruction(&I32Add);
+                f.instruction(&LocalGet(1)); f.instruction(&I32Eq);
+                f.instruction(&If(BlockType::Empty));
+                ret_pm_inf(&mut f);
+                f.instruction(&End);
+                // infinity：i+8==len 且 [i+3..i+8] ≈ "inity"
+                f.instruction(&LocalGet(2)); f.instruction(&I32Const(8)); f.instruction(&I32Add);
+                f.instruction(&LocalGet(1)); f.instruction(&I32Eq);
+                llet(&mut f, 3, b'i'); f.instruction(&I32And);
+                llet(&mut f, 4, b'n'); f.instruction(&I32And);
+                llet(&mut f, 5, b'i'); f.instruction(&I32And);
+                llet(&mut f, 6, b't'); f.instruction(&I32And);
+                llet(&mut f, 7, b'y'); f.instruction(&I32And);
+                f.instruction(&If(BlockType::Empty));
+                ret_pm_inf(&mut f);
+                f.instruction(&End);
+            }
+            f.instruction(&End);
+            // nan：i+3<=len 且 [i..i+3] ≈ "nan" 且恰为串尾（符号忽略，cjc "-nan" → nan）
+            f.instruction(&LocalGet(2)); f.instruction(&I32Const(3)); f.instruction(&I32Add);
+            f.instruction(&LocalGet(1)); f.instruction(&I32LeS);
+            llet(&mut f, 0, b'n'); f.instruction(&I32And);
+            llet(&mut f, 1, b'a'); f.instruction(&I32And);
+            llet(&mut f, 2, b'n'); f.instruction(&I32And);
+            f.instruction(&LocalGet(2)); f.instruction(&I32Const(3)); f.instruction(&I32Add);
+            f.instruction(&LocalGet(1)); f.instruction(&I32Eq); f.instruction(&I32And);
+            f.instruction(&If(BlockType::Empty));
+            {
+                f.instruction(&F64Const(f64::NAN));
+                f.instruction(&Return);
+            }
+            f.instruction(&End);
+        }
+        // w142c：十六进制浮点 0x…（可选小数、可选 p/P 十进制指数），至少一位十六进制
+        // 数字；必须精确到串尾（"0x1p3 " 非法）。cjc 实测：0x1p3=8，0x1.8p1=3，
+        // 0x.8=0.5，0x1.8=1.5。
+        {
+            f.instruction(&LocalGet(2)); f.instruction(&I32Const(2)); f.instruction(&I32Add);
+            f.instruction(&LocalGet(1)); f.instruction(&I32LeS);
+            ld8(&mut f, 0); eqc(&mut f, b'0'); f.instruction(&I32And);
+            ld8(&mut f, 1); eqc(&mut f, b'x');
+            ld8(&mut f, 1); eqc(&mut f, b'X');
+            f.instruction(&I32Or); f.instruction(&I32And);
+            f.instruction(&If(BlockType::Empty));
+            {
+                f.instruction(&LocalGet(2)); f.instruction(&I32Const(2)); f.instruction(&I32Add); f.instruction(&LocalSet(2));
+                f.instruction(&F64Const(0.0)); f.instruction(&LocalSet(5));
+                f.instruction(&F64Const(1.0)); f.instruction(&LocalSet(6));
+                f.instruction(&I32Const(0)); f.instruction(&LocalSet(9));  // 0=int 1=frac
+                f.instruction(&I32Const(0)); f.instruction(&LocalSet(10));
+                f.instruction(&I32Const(0)); f.instruction(&LocalSet(7));
+                f.instruction(&I32Const(0)); f.instruction(&LocalSet(8));
+                f.instruction(&Block(BlockType::Empty));
+                f.instruction(&Loop(BlockType::Empty));
+                {
+                    f.instruction(&LocalGet(2)); f.instruction(&LocalGet(1)); f.instruction(&I32GeS); f.instruction(&BrIf(1));
+                    ld8(&mut f, 0);
+                    f.instruction(&LocalSet(3));
+                    // '.' 且尚未进入小数部分 → mode=1, i++, continue
+                    f.instruction(&LocalGet(3)); f.instruction(&I32Const(46)); f.instruction(&I32Eq);
+                    f.instruction(&LocalGet(9)); f.instruction(&I32Eqz);
+                    f.instruction(&I32And);
+                    f.instruction(&If(BlockType::Empty));
+                    f.instruction(&I32Const(1)); f.instruction(&LocalSet(9));
+                    f.instruction(&LocalGet(2)); f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&LocalSet(2));
+                    f.instruction(&Br(1));
+                    f.instruction(&End);
+                    // digit = -1；lower = b | 0x20
+                    f.instruction(&I32Const(-1)); f.instruction(&LocalSet(8));
+                    f.instruction(&LocalGet(3)); f.instruction(&I32Const(32)); f.instruction(&I32Or); f.instruction(&LocalSet(7));
+                    f.instruction(&LocalGet(3)); f.instruction(&I32Const(48)); f.instruction(&I32GeU);
+                    f.instruction(&LocalGet(3)); f.instruction(&I32Const(57)); f.instruction(&I32LeU);
+                    f.instruction(&I32And);
+                    f.instruction(&If(BlockType::Empty));
+                    f.instruction(&LocalGet(3)); f.instruction(&I32Const(48)); f.instruction(&I32Sub); f.instruction(&LocalSet(8));
+                    f.instruction(&End);
+                    f.instruction(&LocalGet(7)); f.instruction(&I32Const(97)); f.instruction(&I32GeU);
+                    f.instruction(&LocalGet(7)); f.instruction(&I32Const(102)); f.instruction(&I32LeU);
+                    f.instruction(&I32And);
+                    f.instruction(&If(BlockType::Empty));
+                    f.instruction(&LocalGet(7)); f.instruction(&I32Const(87)); f.instruction(&I32Sub); f.instruction(&LocalSet(8));
+                    f.instruction(&End);
+                    // digit<0 → break
+                    f.instruction(&LocalGet(8)); f.instruction(&I32Const(0)); f.instruction(&I32LtS); f.instruction(&BrIf(1));
+                    // mode==0: mantissa = mantissa*16 + digit
+                    // mode==1: scale /= 16; mantissa += digit*scale
+                    f.instruction(&LocalGet(9)); f.instruction(&I32Eqz);
+                    f.instruction(&If(BlockType::Empty));
+                    f.instruction(&LocalGet(5)); f.instruction(&F64Const(16.0)); f.instruction(&F64Mul);
+                    f.instruction(&LocalGet(8)); f.instruction(&F64ConvertI32U); f.instruction(&F64Add);
+                    f.instruction(&LocalSet(5));
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(6)); f.instruction(&F64Const(0.0625)); f.instruction(&F64Mul); f.instruction(&LocalSet(6));
+                    f.instruction(&LocalGet(8)); f.instruction(&F64ConvertI32U);
+                    f.instruction(&LocalGet(6)); f.instruction(&F64Mul);
+                    f.instruction(&LocalGet(5)); f.instruction(&F64Add); f.instruction(&LocalSet(5));
+                    f.instruction(&End);
+                    f.instruction(&I32Const(1)); f.instruction(&LocalSet(10));
+                    f.instruction(&LocalGet(2)); f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&LocalSet(2));
+                    f.instruction(&Br(0));
+                }
+                f.instruction(&End);
+                f.instruction(&End);
+                // 无十六进制数字 → 非法
+                f.instruction(&LocalGet(10)); f.instruction(&I32Eqz);
+                f.instruction(&If(BlockType::Empty));
+                self.emit_raise_exc_full(&mut f, 11, msg_bad, "IllegalArgumentException", Some(ValType::F64), false, 3);
+                f.instruction(&End);
+                // 可选 p/P 指数
+                f.instruction(&LocalGet(2)); f.instruction(&LocalGet(1)); f.instruction(&I32LtS);
+                f.instruction(&If(BlockType::Empty));
+                {
+                    ld8(&mut f, 0); f.instruction(&LocalSet(3));
+                    f.instruction(&LocalGet(3)); eqc(&mut f, b'p');
+                    f.instruction(&LocalGet(3)); eqc(&mut f, b'P');
+                    f.instruction(&I32Or);
+                    f.instruction(&If(BlockType::Empty));
+                    {
+                        f.instruction(&LocalGet(2)); f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&LocalSet(2));
+                        f.instruction(&I32Const(0)); f.instruction(&LocalSet(7)); // exp
+                        f.instruction(&I32Const(0)); f.instruction(&LocalSet(8)); // exp_neg
+                        f.instruction(&I32Const(0)); f.instruction(&LocalSet(9)); // exp_seen
+                        // 指数符号
+                        f.instruction(&LocalGet(2)); f.instruction(&LocalGet(1)); f.instruction(&I32LtS);
+                        f.instruction(&If(BlockType::Empty));
+                        {
+                            ld8(&mut f, 0); f.instruction(&LocalSet(3));
+                            f.instruction(&LocalGet(3)); eqc(&mut f, b'-');
+                            f.instruction(&If(BlockType::Empty));
+                            f.instruction(&I32Const(1)); f.instruction(&LocalSet(8));
+                            f.instruction(&LocalGet(2)); f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&LocalSet(2));
+                            f.instruction(&End);
+                            f.instruction(&LocalGet(3)); eqc(&mut f, b'+');
+                            f.instruction(&If(BlockType::Empty));
+                            f.instruction(&LocalGet(2)); f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&LocalSet(2));
+                            f.instruction(&End);
+                        }
+                        f.instruction(&End);
+                        // 指数数字
+                        f.instruction(&Block(BlockType::Empty));
+                        f.instruction(&Loop(BlockType::Empty));
+                        {
+                            f.instruction(&LocalGet(2)); f.instruction(&LocalGet(1)); f.instruction(&I32GeS); f.instruction(&BrIf(1));
+                            ld8(&mut f, 0); f.instruction(&LocalSet(3));
+                            f.instruction(&LocalGet(3)); f.instruction(&I32Const(48)); f.instruction(&I32GeU);
+                            f.instruction(&LocalGet(3)); f.instruction(&I32Const(57)); f.instruction(&I32LeU);
+                            f.instruction(&I32And); f.instruction(&I32Eqz); f.instruction(&BrIf(1));
+                            f.instruction(&LocalGet(7)); f.instruction(&I32Const(10)); f.instruction(&I32Mul);
+                            f.instruction(&LocalGet(3)); f.instruction(&I32Const(48)); f.instruction(&I32Sub);
+                            f.instruction(&I32Add); f.instruction(&LocalSet(7));
+                            f.instruction(&LocalGet(7)); f.instruction(&I32Const(100000)); f.instruction(&I32GtS);
+                            f.instruction(&If(BlockType::Empty));
+                            f.instruction(&I32Const(100000)); f.instruction(&LocalSet(7));
+                            f.instruction(&End);
+                            f.instruction(&I32Const(1)); f.instruction(&LocalSet(9));
+                            f.instruction(&LocalGet(2)); f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&LocalSet(2));
+                            f.instruction(&Br(0));
+                        }
+                        f.instruction(&End);
+                        f.instruction(&End);
+                        // 无指数数字 → 非法
+                        f.instruction(&LocalGet(9)); f.instruction(&I32Eqz);
+                        f.instruction(&If(BlockType::Empty));
+                        self.emit_raise_exc_full(&mut f, 11, msg_bad, "IllegalArgumentException", Some(ValType::F64), false, 3);
+                        f.instruction(&End);
+                        // 饱和到 2^±1100（再大必溢出到 inf/0）
+                        f.instruction(&LocalGet(7)); f.instruction(&I32Const(1100)); f.instruction(&I32GtS);
+                        f.instruction(&If(BlockType::Empty));
+                        f.instruction(&I32Const(1100)); f.instruction(&LocalSet(7));
+                        f.instruction(&End);
+                        f.instruction(&Block(BlockType::Empty));
+                        f.instruction(&Loop(BlockType::Empty));
+                        {
+                            f.instruction(&LocalGet(7)); f.instruction(&I32Const(0)); f.instruction(&I32LeS); f.instruction(&BrIf(1));
+                            f.instruction(&LocalGet(8));
+                            f.instruction(&If(BlockType::Empty));
+                            f.instruction(&LocalGet(5)); f.instruction(&F64Const(2.0)); f.instruction(&F64Div); f.instruction(&LocalSet(5));
+                            f.instruction(&Else);
+                            f.instruction(&LocalGet(5)); f.instruction(&F64Const(2.0)); f.instruction(&F64Mul); f.instruction(&LocalSet(5));
+                            f.instruction(&End);
+                            f.instruction(&LocalGet(7)); f.instruction(&I32Const(1)); f.instruction(&I32Sub); f.instruction(&LocalSet(7));
+                            f.instruction(&Br(0));
+                        }
+                        f.instruction(&End);
+                        f.instruction(&End);
+                    }
+                    f.instruction(&End);
+                }
+                f.instruction(&End);
+                // 必须精确到串尾
+                f.instruction(&LocalGet(2)); f.instruction(&LocalGet(1)); f.instruction(&I32Ne);
+                f.instruction(&If(BlockType::Empty));
+                self.emit_raise_exc_full(&mut f, 11, msg_bad, "IllegalArgumentException", Some(ValType::F64), false, 3);
+                f.instruction(&End);
+                // 符号应用：F64Neg 保留 -0.0 的符号位
+                f.instruction(&LocalGet(4));
+                f.instruction(&If(BlockType::Empty));
+                f.instruction(&LocalGet(5)); f.instruction(&F64Neg); f.instruction(&LocalSet(5));
+                f.instruction(&End);
+                f.instruction(&LocalGet(5));
+                f.instruction(&Return);
+            }
+            f.instruction(&End);
+        }
         // ── 整数部分 ──
         f.instruction(&Block(BlockType::Empty));
         f.instruction(&Loop(BlockType::Empty));
@@ -3504,10 +3761,18 @@ impl CHIRCodeGen {
             f.instruction(&End);
         }
         f.instruction(&End);
-        // 未见到任何数字 → 非法
+        // 未见到任何数字：仅当无指数且已到串尾时合法（"+" / "-" / "." → ±0.0）；
+        // 其余（"abc"、"e3"、"..5"）非法（cjc 实测）。
         f.instruction(&LocalGet(10)); f.instruction(&I32Eqz);
         f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(9));
+        f.instruction(&If(BlockType::Empty));
         self.emit_raise_exc_full(&mut f, 11, msg_bad, "IllegalArgumentException", Some(ValType::F64), false, 3);
+        f.instruction(&End);
+        f.instruction(&LocalGet(2)); f.instruction(&LocalGet(1)); f.instruction(&I32Ne);
+        f.instruction(&If(BlockType::Empty));
+        self.emit_raise_exc_full(&mut f, 11, msg_bad, "IllegalArgumentException", Some(ValType::F64), false, 3);
+        f.instruction(&End);
         f.instruction(&End);
         // 跳过尾随空白（cjc 容忍 "2.5 " / "\n2.5\n"）
         f.instruction(&Block(BlockType::Empty));
@@ -3533,10 +3798,10 @@ impl CHIRCodeGen {
         f.instruction(&If(BlockType::Empty));
         self.emit_raise_exc_full(&mut f, 11, msg_bad, "IllegalArgumentException", Some(ValType::F64), false, 3);
         f.instruction(&End);
-        // 符号应用：negative → mantissa = 0 - mantissa
+        // 符号应用：negative → F64Neg（保留 -0.0 符号位；旧实现 0.0-mantissa 丢失符号）
         f.instruction(&LocalGet(4));
         f.instruction(&If(BlockType::Empty));
-        f.instruction(&F64Const(0.0)); f.instruction(&LocalGet(5)); f.instruction(&F64Sub); f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5)); f.instruction(&F64Neg); f.instruction(&LocalSet(5));
         f.instruction(&Else);
         f.instruction(&End);
         f.instruction(&LocalGet(5));

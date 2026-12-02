@@ -446,6 +446,12 @@ pub struct LoweringContext<'a> {
     /// 返回默认值向调用方传播（跨函数），以及在顶层未匹配时 trap。
     pub try_body_depth: usize,
 
+    /// w142c：当前位于多少个 try **体** 内（catch/finally 体严格不计入）。用于
+    /// 有符号除法 INT_MIN/-1 的 cjc 1.0.5 语义：try 体内取饱和 INT_MAX，try 外
+    /// 抛 OverflowException("div")。与 try_body_depth 分开是因为后者在「catch 体
+    /// 受 finally 保护」时也会临时 +1，而 cjc 实测 catch/finally 体内的除法仍抛错。
+    pub div_lex_try_depth: usize,
+
     /// w58a：当前降低的函数名（判定 `main`，用于未捕获异常的 trap 语义）。
     pub current_func_name: Option<String>,
 
@@ -693,6 +699,7 @@ impl<'a> LoweringContext<'a> {
             class_dispatch: ClassDispatchInfo::default(),
             match_payload_hint: None,
             try_body_depth: 0,
+            div_lex_try_depth: 0,
             current_func_name: None,
             overflow_mode: OverflowMode::Normal,
             nan_key_site: 0,
@@ -5213,7 +5220,8 @@ impl<'a> LoweringContext<'a> {
                     //   移位 count<0            → ArithmeticException("Overshift: Negative shift count!")
                     //   移位 count>=位宽        → ArithmeticException("Overshift: Value of right operand is greater than or equal to the width of left operand!")
                     //   除/模 除数==0           → ArithmeticException("Divided by zero!")
-                    //   有符号除法 INT_MIN/-1   → OverflowException("div")（wasm i*.div_s 会 trap 且不可 catch）
+                    //   有符号除法 INT_MIN/-1   → OverflowException("div")（函数体运行期，
+                    //                              w142c 复核；wasm i*.div_s 会 trap 且不可 catch）
                     let is_signed_ast = matches!(ty,
                         crate::ast::Type::Int8 | crate::ast::Type::Int16 | crate::ast::Type::Int32
                         | crate::ast::Type::Int64 | crate::ast::Type::IntNative);
@@ -5272,10 +5280,24 @@ impl<'a> LoweringContext<'a> {
                                             left: Box::new(a_min), right: Box::new(b_neg1) },
                                         Type::Bool, ValType::I32);
                                     match self.overflow_mode {
-                                        OverflowMode::Normal => checks.push((
-                                            ovf,
-                                            self.build_raise_exc_block("div", "OverflowException"),
-                                        )),
+                                        // w142c 实测（cjc 1.0.5，运行期不可折叠值）：
+                                        // 有符号除法 INT_MIN/-1 在 **词法 try 体**内取饱和值
+                                        // INT_MAX（不抛异常）；try 外（含 catch/finally 体、
+                                        // 以及 try 内调用到的其它函数）抛 OverflowException
+                                        // ("div")。除零检查不受影响。
+                                        OverflowMode::Normal => {
+                                            if self.div_lex_try_depth > 0 {
+                                                let val = signed_int_max(&ty).unwrap_or(min_v);
+                                                let v = CHIRExpr::new(
+                                                    CHIRExprKind::Integer(val), ty.clone(), target);
+                                                div_override = Some((ovf, v));
+                                            } else {
+                                                checks.push((
+                                                    ovf,
+                                                    self.build_raise_exc_block("div", "OverflowException"),
+                                                ));
+                                            }
+                                        }
                                         mode => {
                                             // Saturating → INT_MAX；Wrapping → INT_MIN。
                                             let val = if mode == OverflowMode::Saturating {
@@ -9901,6 +9923,7 @@ impl<'a> LoweringContext<'a> {
                 // 因 __in_try 为模块级全局）。
                 stmts.push(self.in_try_adjust_stmt(1));
                 self.try_body_depth += 1;
+                self.div_lex_try_depth += 1;
                 // w59b：进入 try 体前压入延迟返回上下文，使 try 体任意嵌套深度
                 // （if/while/for 块）内的 `return` 都先置标志、由 finally 后再返回。
                 if let Some(rf) = ret_flag_local {
@@ -9931,6 +9954,7 @@ impl<'a> LoweringContext<'a> {
                     self.finally_ret.pop();
                 }
                 self.try_body_depth -= 1;
+                self.div_lex_try_depth -= 1;
 
                 // ── catch 分派：按声明顺序，运行期类型 id 匹配；命中即清标志 ──
                 for (var, types, cbody) in &clauses {

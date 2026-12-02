@@ -2820,20 +2820,19 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         .collect();
     let mut user_op_sigs: HashMap<String, Vec<UserOpSig>> = HashMap::new();
     {
-        let mut record_sig = |owner: &str, member: &str, f: &Function| {
+        let mut record_sig = |owner: &str, member: &str, params_in: &[crate::ast::Param]| {
             let is_eq = match member {
                 "op_eq" => true,
                 "op_ne" => false,
                 _ => return,
             };
-            let ps = if f
-                .params
+            let ps = if params_in
                 .first()
                 .map_or(false, |p| p.name == "this" || p.name == "self")
             {
-                &f.params[1..]
+                &params_in[1..]
             } else {
-                &f.params[..]
+                params_in
             };
             let params: Vec<Ty> = ps
                 .iter()
@@ -2848,13 +2847,13 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         for f in &program.functions {
             if let Some((owner, member)) = f.name.rsplit_once('.') {
                 if member == "op_eq" || member == "op_ne" {
-                    record_sig(owner, member, f);
+                    record_sig(owner, member, &f.params);
                 }
             }
         }
         for c in &program.classes {
             for m in &c.methods {
-                record_sig(&c.name, member_name(&m.func.name), &m.func);
+                record_sig(&c.name, member_name(&m.func.name), &m.func.params);
             }
         }
         for ext in &program.extends {
@@ -2865,7 +2864,14 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                 .unwrap_or(&ext.target_type)
                 .trim();
             for m in &ext.methods {
-                record_sig(tb, member_name(&m.name), m);
+                record_sig(tb, member_name(&m.name), &m.params);
+            }
+        }
+        // w142a：接口内声明的 `operator func ==` / `!=` 同样登记，用于接口静态
+        // 类型比较的声明完备性核验（cjc 1.0.5：接口只声明 == 时 `a != b` 拒收）。
+        for i in &program.interfaces {
+            for m in &i.methods {
+                record_sig(&i.name, m.name.as_str(), &m.params);
             }
         }
     }
@@ -4373,6 +4379,135 @@ fn string_builtin_signature(method: &str) -> Option<StrSig> {
         _ => return None,
     };
     Some(sig)
+}
+
+/// w142a：Array 内建方法形参类别（cjc 1.0.5 实测）。
+#[derive(Clone, Copy)]
+enum ArrParamKind {
+    /// `Int64` 形参（整数族与整数字面量保守放宽）。
+    Int64,
+    /// `Range<Int64>` 形参（`clone(range)`）。
+    Range,
+    /// 数组元素类型 `T` 形参（`fill` / `contains`）。
+    Elem,
+}
+
+/// w142a：Array 内建方法签名（位置形参元数区间 + 逐位置类别）。
+fn array_builtin_signature(
+    method: &str,
+) -> Option<(usize, usize, &'static [ArrParamKind], &'static str)> {
+    use ArrParamKind::*;
+    Some(match method {
+        "swap" => (2, 2, &[Int64, Int64], "(Int64, Int64)"),
+        "get" => (1, 1, &[Int64], "(Int64)"),
+        "slice" => (2, 2, &[Int64, Int64], "(Int64, Int64)"),
+        "fill" => (1, 1, &[Elem], "(Generics-T)"),
+        "contains" => (1, 1, &[Elem], "(Generics-T)"),
+        "reverse" => (0, 0, &[], "()"),
+        "toString" | "iterator" | "toArray" | "isEmpty" => (0, 0, &[], "()"),
+        // `clone()` 或 `clone(range: Range<Int64>)`。
+        "clone" => (0, 1, &[Range], "(Struct-Range<Int64>)"),
+        _ => return None,
+    })
+}
+
+/// 整数族 / 整数字面量 / 未知类型（对 Int64 形参保守放宽）。
+fn arr_int_like(t: &Ty) -> bool {
+    matches!(
+        t,
+        Ty::Int8
+            | Ty::Int16
+            | Ty::Int32
+            | Ty::Int64
+            | Ty::IntNative
+            | Ty::UInt8
+            | Ty::UInt16
+            | Ty::UInt32
+            | Ty::UInt64
+            | Ty::UIntNative
+            | Ty::IntLit
+            | Ty::Unknown
+    )
+}
+
+/// 元素类型核验仅覆盖的标量族（用户类型/容器/元组等保守放行）。
+/// 字面量标记（IntLit/FloatLit）按默认落地类型（Int64/Float64）参与比较。
+fn arr_scalarish(t: &Ty) -> bool {
+    matches!(
+        t,
+        Ty::Int8
+            | Ty::Int16
+            | Ty::Int32
+            | Ty::Int64
+            | Ty::IntNative
+            | Ty::UInt8
+            | Ty::UInt16
+            | Ty::UInt32
+            | Ty::UInt64
+            | Ty::UIntNative
+            | Ty::Float16
+            | Ty::Float32
+            | Ty::Float64
+            | Ty::Bool
+            | Ty::Rune
+            | Ty::String
+            | Ty::Unit
+            | Ty::IntLit
+            | Ty::FloatLit
+    )
+}
+
+/// 字面量已落地的整数元素类型（整数字面量按 Int64 处理）。
+fn arr_elem_is_int(elem: &Ty) -> bool {
+    matches!(
+        elem,
+        Ty::Int8
+            | Ty::Int16
+            | Ty::Int32
+            | Ty::Int64
+            | Ty::IntNative
+            | Ty::UInt8
+            | Ty::UInt16
+            | Ty::UInt32
+            | Ty::UInt64
+            | Ty::UIntNative
+            | Ty::IntLit
+    )
+}
+
+/// 字面量类别描述（与 cjc 诊断文案对齐）。
+fn arr_literal_desc(t: &Ty) -> Option<&'static str> {
+    match t {
+        Ty::IntLit => Some("an integer literal"),
+        Ty::FloatLit => Some("a floating-point literal"),
+        Ty::Rune => Some("a character literal"),
+        Ty::Bool => Some("a boolean literal"),
+        _ => None,
+    }
+}
+
+/// cjc 风格的简单类型显示（`Struct-String` / `Struct-Array<...>` 等）。
+fn arr_ty_display(t: &Ty) -> String {
+    match t {
+        Ty::IntLit => "Int64".to_string(),
+        Ty::FloatLit => "Float64".to_string(),
+        Ty::String => "Struct-String".to_string(),
+        Ty::Array(inner) => format!("Struct-Array<{}>", arr_ty_display(inner)),
+        other => other.name().to_string(),
+    }
+}
+
+/// 形参类型不匹配的诊断（字面量按 cjc 的 cannot convert 文案）。
+fn arr_param_err(t: &Ty, expected: &str) -> String {
+    if let Some(kind) = arr_literal_desc(t) {
+        format!("cannot convert {} to type '{}'", kind, expected)
+    } else {
+        format!(
+            "mismatched types: expected '{}', found '{}'",
+            expected,
+            arr_ty_display(t)
+        )
+    }
 }
 
 fn collect_owner_members(program: &Program) -> HashMap<String, HashSet<String>> {
@@ -12887,6 +13022,16 @@ impl<'a> Checker<'a> {
                 self.err(format!("元组变量 '{}' 的元素不能被赋值", array));
             }
             Ty::User(ty) => {
+                // w142a：cjc 1.0.5 实测——接口静态类型的下标赋值一律拒收
+                //（`cannot assign to this subscript expression`），即使接口同时声明了
+                // get/set 两种 [] 运算符（b141c_n09）。下标赋值不做接口虚派发。
+                if matches!(self.type_kinds.get(ty), Some(TypeKind::Interface)) {
+                    self.err(format!(
+                        "cannot assign to this subscript expression（接口类型 '{}' 的索引不能赋值，4.13.4）",
+                        ty
+                    ));
+                    return;
+                }
                 // w120a：接口默认 getter 被 class 继承时，仍缺 set 形态则拒收
                 // （cjc：cannot assign to this subscript expression）。
                 let has_get = self.index_op_types.contains(ty)
@@ -15720,6 +15865,41 @@ impl<'a> Checker<'a> {
         ));
     }
 
+    /// w142b：cjc 1.0.5 的 `Array` 成员面缺失项（本地扩展别名）收紧。
+    ///
+    /// `Array.count()` 是 cjwasm 的历史本地扩展（等价 `size`），cjc 1.0.5 报
+    /// `'count' is not a member of struct 'Array<T>'`。仅当头表达式静态类型为
+    /// Array 且本编译单元未 extend Array 追加同名成员时拒收；`Iterator.count()`
+    /// （cjc 存在，消费式）与用户枚举/类型方法不受影响。
+    fn check_array_absent_member(&mut self, obj_ty: &Ty, method: &str) {
+        if method != "count" {
+            return;
+        }
+        let Ty::Array(elem) = obj_ty else {
+            return;
+        };
+        if self.type_names.contains("Array")
+            || self
+                .owner_members
+                .get("Array")
+                .map_or(false, |s| s.contains(method))
+        {
+            return;
+        }
+        // cjc 把 `[1,2,3].count()` 报为 `Array<Int64>`（默认字面量落地类型），
+        // 本地 Ty::IntLit/FloatLit 显示为“整数字面量/浮点字面量”，此处按其
+        // 默认落地类型显示，贴合 cjc 诊断。
+        let elem_name = match elem.as_ref() {
+            Ty::IntLit => "Int64".to_string(),
+            Ty::FloatLit => "Float64".to_string(),
+            t => t.name().to_string(),
+        };
+        self.err(format!(
+            "'count' is not a member of struct 'Array<{}>'",
+            elem_name
+        ));
+    }
+
     /// w141a：`String` 内建方法的实参元数/类型核验（cjc 1.0.5 实测签名矩阵）。
     ///
     /// 覆盖 cjc 1.0.5 中确定的 String 成员方法签名：
@@ -15758,9 +15938,62 @@ impl<'a> Checker<'a> {
         {
             return;
         }
+        // w142b：cjc 1.0.5 确定不存在的 String 成员（cjwasm 亦无降低实现）——
+        // `substring` / `bytes` 在 cjc 报 `'X' is not a member of struct 'String'`，
+        // 此前落入未知方法占位被误接受。要求接收者为确定 String（上方已判定），
+        // 同编译单元 extend String 追加同名成员时上方已放行。
+        if matches!(method, "substring" | "bytes") {
+            self.err(format!(
+                "'{}' is not a member of struct 'String'",
+                method
+            ));
+            return;
+        }
         let Some(sig) = string_builtin_signature(method) else {
             return;
         };
+        // w142b：trimStart/trimEnd 的实参组合规则（cjc 1.0.5 实测）：
+        // - 0 个实参为恒等；
+        // - 全部为 Rune 时可变长（`trimStart(r'a', r'b')`）；
+        // - 恰好 1 个 String 或 Array<Rune> 实参（隐式/重载）；
+        // - 其余组合（如两个 String、String+Rune、两个 Array）cjc 报
+        //   `extra argument given for parameter list '(Struct-Array<Rune>)'`，
+        //   w141a 的逐实参 RuneSet 放宽会把它们误接受。
+        if matches!(method, "trimStart" | "trimEnd") && !args.is_empty() {
+            // `[..]` 数组字面量在 peek 中不可判定（Unknown），但语法上属
+            // Array<Rune> 候选，需单独识别（否则 `[r'a'], r'b'` 会被保守放行）。
+            let mut all_rune = true;
+            let mut any_unknown = false;
+            let mut single_ok = args.len() == 1;
+            for a in args {
+                let t = self.check_expr_ty_peek(a);
+                let is_array = matches!(a, Expr::Array(_)) || matches!(t, Ty::Array(_));
+                let is_rune = matches!(t, Ty::Rune);
+                let is_str = matches!(t, Ty::String);
+                if matches!(t, Ty::Unknown) && !is_array {
+                    any_unknown = true;
+                }
+                if !is_rune {
+                    all_rune = false;
+                }
+                if single_ok && !(is_str || is_array) {
+                    single_ok = false;
+                }
+            }
+            if !any_unknown {
+                if !all_rune && !single_ok {
+                    if args.len() > 1 {
+                        self.err(format!(
+                            "extra argument given for parameter list '{}' in call",
+                            sig.display
+                        ));
+                        return;
+                    }
+                    // 单个非 String/Array/Rune 实参：交由下方逐位置核验报
+                    // `cannot convert ... to type 'Struct-Array<Rune>'`。
+                }
+            }
+        }
         // `size()`（属性被当方法调用）：cjc 报 no matching function。
         if method == "size" {
             self.err("no matching function for operator '()' function call".to_string());
@@ -15808,6 +16041,188 @@ impl<'a> Checker<'a> {
                         param.display(),
                         at.name()
                     ));
+                }
+            }
+        }
+    }
+
+    /// w142a：`Array<T>` 内建方法的实参元数/类型核验（cjc 1.0.5 实测矩阵，
+    /// 见 batch-142 报告）。
+    ///
+    /// 覆盖 cjc 实测签名：
+    /// - `swap(i: Int64, j: Int64)`；`get(i: Int64)`；`slice(start: Int64, len: Int64)`；
+    /// - `fill(value: T)`；`contains(element: T)`；
+    /// - `reverse()`、`toString()`、`iterator()`、`toArray()`、`isEmpty()`：0 参；
+    /// - `clone()` 或 `clone(range: Range<Int64>)`；
+    /// - `copyTo(dst: Array<T>)`（cjc 另有 Int64 起始量重载形态，故仅核验首参
+    ///   确为 Array 时的元数/元素类型；`copyTo()` 无参在 cjc 合法）。
+    ///
+    /// 保守约束：接收者须为确定 `Array<T>` / 数组聚合；同单元 extend 覆写同名
+    /// 成员时放行；实参类型无法确定（Unknown）放行；整数族对 Int64 形参统一
+    /// 放宽（cjc 无隐式整型拓宽，这里只收紧明显不相容的形态）；元素类型仅对
+    /// 标量族做核验，用户类型（可能涉及继承/接口实现）保守放行。
+    fn check_array_builtin_signature(
+        &mut self,
+        obj_ty: &Ty,
+        object: &Expr,
+        method: &str,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) {
+        let elem_from_recv = match obj_ty {
+            Ty::Array(e) => Some((**e).clone()),
+            Ty::Agg("array") => None,
+            _ => return,
+        };
+        // 用户在同一编译单元内定义了同名类型，或通过 extend 给 Array 追加成员：
+        // 重载集可能被改变，保守放行。
+        if self.type_names.contains("Array")
+            || self
+                .owner_members
+                .get("Array")
+                .map_or(false, |s| s.contains(method))
+        {
+            return;
+        }
+        let elem = elem_from_recv
+            .filter(|t| *t != Ty::Unknown)
+            .or_else(|| self.receiver_elem_ty(object).filter(|t| *t != Ty::Unknown));
+        let n = args.len();
+        // copyTo：cjc 1.0.5 实测两种合法形态——
+        //   `copyTo(dst: Array<T>)` 与 `copyTo(dst: Array<T>, srcStart: Int64,
+        //   dstStart: Int64, count: Int64)`；`copyTo()` 无参亦合法。另有以整型
+        //   起始量开头的重载形态（`copyTo(5)` / `copyTo(1, 2)` 在 cjc 可编译），
+        //   故仅对「首参确为 Array」的形态核验元数（1 或 4）与元素类型/下标类型。
+        if method == "copyTo" {
+            if named_args.is_empty() {
+                if let Some(first) = args.first() {
+                    let at = self.check_expr_ty_peek(first);
+                    let is_array = matches!(at, Ty::Array(_) | Ty::Agg("array"));
+                    match &at {
+                        Ty::Array(u) => {
+                            if let Some(e) = elem.as_ref() {
+                                if !array_elem_invariant_compatible(e, u) {
+                                    self.err(format!(
+                                        "mismatched types: expected 'Struct-Array<{}>', found 'Struct-Array<{}>'",
+                                        arr_ty_display(e),
+                                        arr_ty_display(u)
+                                    ));
+                                }
+                            }
+                        }
+                        // 元素类型未知的数组聚合：形状合法，跳过元素核验。
+                        Ty::Agg("array") => {}
+                        // cjc 的 Int64 重载形态（`copyTo(5)` / `copyTo(1, 2)`）合法。
+                        Ty::Unknown
+                        | Ty::Int8
+                        | Ty::Int16
+                        | Ty::Int32
+                        | Ty::Int64
+                        | Ty::IntNative
+                        | Ty::UInt8
+                        | Ty::UInt16
+                        | Ty::UInt32
+                        | Ty::UInt64
+                        | Ty::UIntNative
+                        | Ty::IntLit => {}
+                        _ => {
+                            let expected = match elem.as_ref() {
+                                Some(e) => format!("Struct-Array<{}>", arr_ty_display(e)),
+                                None => "Struct-Array<Generics-T>".to_string(),
+                            };
+                            self.err(arr_param_err(&at, &expected));
+                        }
+                    }
+                    if is_array && n != 1 {
+                        if n == 4 {
+                            // copyTo(dst, srcStart, dstStart, count)：后三参须 Int64 族。
+                            for a in &args[1..] {
+                                let t = self.check_expr_ty_peek(a);
+                                if !arr_int_like(&t) {
+                                    self.err(arr_param_err(&t, "Int64"));
+                                }
+                            }
+                        } else if n > 1 {
+                            let extra = if n - 1 == 1 {
+                                "extra argument given for parameter list '(Struct-Array<Generics-T>)' in call"
+                            } else {
+                                "extra arguments given for parameter list '(Struct-Array<Generics-T>)' in call"
+                            };
+                            self.err(extra.to_string());
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let Some((min, max, params, display)) = array_builtin_signature(method) else {
+            return;
+        };
+        if named_args.is_empty() {
+            if n > max {
+                let extra = n - max;
+                self.err(if extra == 1 {
+                    format!(
+                        "extra argument given for parameter list '{}' in call",
+                        display
+                    )
+                } else {
+                    format!(
+                        "extra arguments given for parameter list '{}' in call",
+                        display
+                    )
+                });
+            } else if n < min {
+                let missing = min - n;
+                self.err(if missing == 1 {
+                    format!(
+                        "missing argument for parameter list '{}' in call",
+                        display
+                    )
+                } else {
+                    format!(
+                        "missing arguments for parameter list '{}' in call",
+                        display
+                    )
+                });
+            }
+        }
+        for (i, a) in args.iter().enumerate() {
+            if i >= max {
+                break;
+            }
+            let Some(kind) = params.get(i).copied() else {
+                break;
+            };
+            let at = self.check_expr_ty_peek(a);
+            match kind {
+                ArrParamKind::Int64 => {
+                    if !arr_int_like(&at) {
+                        self.err(arr_param_err(&at, "Int64"));
+                    }
+                }
+                ArrParamKind::Range => {
+                    if !matches!(at, Ty::Agg("range") | Ty::Unknown) {
+                        self.err(arr_param_err(&at, "Struct-Range<Int64>"));
+                    }
+                }
+                ArrParamKind::Elem => {
+                    let Some(e) = elem.as_ref() else { continue };
+                    // 仅核验确定标量元素与确定标量/字面量实参；用户类型、容器、
+                    // 元组等（可能涉及继承关系）保守放行。
+                    if !arr_scalarish(e) {
+                        continue;
+                    }
+                    if !(arr_scalarish(&at) || matches!(at, Ty::IntLit | Ty::FloatLit)) {
+                        continue;
+                    }
+                    // 浮点字面量不能隐式适配整数元素（cjc：cannot convert a
+                    // floating-point literal to type 'Int64'）。
+                    let incompatible = (matches!(at, Ty::FloatLit) && arr_elem_is_int(e))
+                        || !compatible(e, &at);
+                    if incompatible {
+                        self.err(arr_param_err(&at, &arr_ty_display(e)));
+                    }
                 }
             }
         }
@@ -16394,6 +16809,15 @@ impl<'a> Checker<'a> {
                 // 签名矩阵）。此前 `removePrefix("a","b")` / `removePrefix(1)` /
                 // `trimStart(1)` 等落入未知方法占位被接受（b140c_n03/n06/n07）。
                 self.check_string_builtin_signature(&obj_ty, method, args, named_args);
+                // w142b：cjc 1.0.5 的 Array 无 `count` 成员（`a.count()` 报
+                // `'count' is not a member of struct 'Array<T>'`）。此前
+                // container_method_allowed 对 Array 一律放行而误接受。
+                self.check_array_absent_member(&obj_ty, method);
+                // w142a：内建 Array 方法的实参元数/类型核验（cjc 1.0.5 实测
+                // 签名矩阵；swap(0)/swap(true,1)/copyTo(dst,0) 等此前被宽松接受）。
+                self.check_array_builtin_signature(
+                    &obj_ty, object, method, args, named_args,
+                );
                 // w99b（NS17）：HashSet 的 add/contains/remove 实参类型须与元素类型
                 // 一致（cjc 1.0.5：`mismatched types: expected 'Int64', found
                 // 'String'`）。仅在接收者为本地登记的容器变量、元素与实参类型均
@@ -19029,6 +19453,18 @@ impl<'a> Checker<'a> {
                             lt.name(),
                             rt.name()
                         ));
+                    } else if matches!(self.type_kinds.get(a), Some(TypeKind::Interface))
+                        && !self.interface_operator_available(a, is_eq)
+                    {
+                        // w142a：cjc 1.0.5 实测接口静态类型比较同样要求接口（或其
+                        // 父接口）显式声明对应运算符；`!=` 不能由 `==` 派生
+                        //（b141c_n07：只声明 == 时 `a != b` 报 invalid binary operator）。
+                        self.err(format!(
+                            "invalid binary operator '{}' on type 'Interface-{}' and 'Interface-{}'（接口未声明对应 operator func）",
+                            bin_symbol(op),
+                            lt.name(),
+                            rt.name()
+                        ));
                     }
                 } else if !self.user_type_operator_matches(a, is_eq, rt) {
                     // w119a：跨用户类型比较按逐签名决议——只有左操作数类型（接收者
@@ -19092,8 +19528,14 @@ impl<'a> Checker<'a> {
     fn user_type_operator_matches(&self, tn: &str, is_eq: bool, other: &Ty) -> bool {
         let is_struct = self.struct_names.contains(tn);
         let is_class = matches!(self.type_kinds.get(tn), Some(TypeKind::Class));
-        if !is_struct && !is_class {
+        let is_iface = matches!(self.type_kinds.get(tn), Some(TypeKind::Interface));
+        if !is_struct && !is_class && !is_iface {
             return true;
+        }
+        if is_iface {
+            // w142a：接口静态类型比较按接口（含父接口链）是否声明对应运算符
+            // 判定；`!=` 不从 `==` 派生（cjc 1.0.5 实测）。
+            return self.interface_operator_available(tn, is_eq);
         }
         if self.user_op_sig_matches(tn, is_eq, other) {
             return true;
@@ -19154,6 +19596,33 @@ impl<'a> Checker<'a> {
             }
         }
         // 实现 Equatable/Comparable 的类由接口默认实现获得 ==/!=。
+        self.implements_equatable_like(tn)
+    }
+
+    /// w142a：接口（含父接口链）是否声明了 `operator func ==` / `!=`。
+    ///
+    /// cjc 1.0.5 实测：接口静态类型的 `a == b` / `a != b` 要求接口（或它继承的
+    /// 父接口）显式声明对应运算符；`!=` 不能由 `==` 派生。实现 Equatable /
+    /// Comparable 的接口由接口默认实现提供两者。
+    fn interface_operator_available(&self, tn: &str, is_eq: bool) -> bool {
+        let mut stack: Vec<&str> = vec![tn];
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            if self.user_op_sigs.get(n).map_or(false, |sigs| {
+                sigs.iter()
+                    .any(|s| s.is_eq == is_eq && s.params.len() == 1)
+            }) {
+                return true;
+            }
+            if let Some(ps) = self.user_parents.get(n) {
+                for p in ps {
+                    stack.push(p.as_str());
+                }
+            }
+        }
         self.implements_equatable_like(tn)
     }
 
@@ -21239,6 +21708,53 @@ mod tests {
         );
         assert_ok("main() { let x = 1.5; let d: Float64 = 1.0; let c = d * x }");
         assert_ok("main() { let x = 1; let y: Int64 = 2; let c = x + y }");
+    }
+
+    #[test]
+    fn test_w142b_trimstart_arg_combinations() {
+        // cjc 1.0.5：trimStart/trimEnd 接受 0 参、全 Rune 变长、单个 String 或
+        // Array<Rune>；其余组合（两个 String、String+Rune、Array+Rune、两个 Array）
+        // 报 extra argument。
+        assert_ok(r#"main() { println("abc".trimStart()) }"#);
+        assert_ok(r#"main() { println("abc".trimStart("ab")) }"#);
+        assert_ok(r#"main() { println("abc".trimStart(r'a', r'b')) }"#);
+        assert_ok(r#"main() { println("abc".trimStart([r'a', r'b'])) }"#);
+        assert_err(
+            r#"main() { println("abc".trimStart("a", "b")) }"#,
+            "extra argument",
+        );
+        assert_err(
+            r#"main() { println("abc".trimStart([r'a'], r'b')) }"#,
+            "extra argument",
+        );
+        assert_err(
+            r#"main() { println("abc".trimStart(r'a', "b")) }"#,
+            "extra argument",
+        );
+        assert_err(
+            r#"main() { println("abc".trimEnd("a", "b")) }"#,
+            "extra argument",
+        );
+    }
+
+    #[test]
+    fn test_w142b_absent_string_array_members() {
+        // cjc 1.0.5 无 String.substring/bytes、Array.count 成员；Iterator.count
+        // 与 Array.size 合法。
+        assert_err(
+            r#"main() { println("abc".substring(1, 2)) }"#,
+            "'substring' is not a member of struct 'String'",
+        );
+        assert_err(
+            r#"main() { println("abc".bytes()) }"#,
+            "'bytes' is not a member of struct 'String'",
+        );
+        assert_err(
+            r#"main() { let a = [1, 2, 3]; println(a.count()) }"#,
+            "'count' is not a member of struct 'Array<Int64>'",
+        );
+        assert_ok(r#"main() { let a = [1, 2, 3]; println(a.size) }"#);
+        assert_ok(r#"main() { let a = [1, 2, 3]; println(a.iterator().count()) }"#);
     }
 
     #[test]
