@@ -1331,6 +1331,23 @@ pub fn resolve_package_qualified_ctors(
                 named_args,
             };
         }
+        // w136a：`pkg.Type.staticMember` / `pkg.Type.staticFunc()` 的限定前缀
+        // `Field{Var(pkg), Type}` 归一为 `Var(Type)`，使静态成员访问复用既有
+        // 「类型限定静态成员」路径。此前该 Field 链原样下沉到 sema/CHIR，可编译
+        // 但静默产出错误值（b134a_s04：`p1.C.s()` 输出空、`p1.C.sf` 输出 0）。
+        let mut field_repl: Option<String> = None;
+        if let Expr::Field { object, field } = e {
+            if types.contains(field.as_str()) {
+                if let Expr::Var(n) = &**object {
+                    if pkgs.contains(n) {
+                        field_repl = Some(field.clone());
+                    }
+                }
+            }
+        }
+        if let Some(name) = field_repl {
+            *e = Expr::Var(name);
+        }
         rewrite_children(e, pkgs, types);
     }
 

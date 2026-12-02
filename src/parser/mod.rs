@@ -85,6 +85,11 @@ pub struct Parser {
     /// 变体名，如 `Type<Bool,Bool>.idPackage`）不能被折叠为静态方法 receiver，
     /// 否则枚举变体构造落入静态方法解析（sema 报“构造函数不能作为成员调用”）。
     enum_names: std::collections::HashSet<String>,
+    /// w136b：本文件已解析声明过的类型名（class/struct/interface/enum）。
+    /// `Name(...)` 是否为构造调用不再只凭首字母大写判断——cjc 1.0.5 允许小写
+    /// 类型名（如 conformance a07 的 `myIterator`），需按已声明类型识别。
+    /// 注：解析为单遍，前向引用的类型（声明在使用之后）仍落普通 Call 路径。
+    declared_type_names: std::collections::HashSet<String>,
     /// w109a：本文件声明的枚举 → 变体名集合。用于区分泛型枚举的
     /// `Enum<Args>.Variant`（变体构造）与 `Enum<Args>.StaticFunc`（静态方法引用）：
     /// 仅当成员名确为该枚举的变体时才构造 `VariantConst`（保留类型实参以驱动
@@ -98,6 +103,8 @@ pub struct Parser {
     local_derive_types: std::collections::HashSet<String>,
     /// w102b：本文件中确实提供 `toString` 的类型名（`@Derive[ToString]` 派生或手写）。
     tostring_impl_types: std::collections::HashSet<String>,
+    /// w143c：复合赋值脱糖生成的临时变量计数器（保证每处临时名唯一）。
+    compound_tmp_counter: u32,
 }
 
 impl Parser {
@@ -134,10 +141,12 @@ impl Parser {
             pattern_int_suffixes: Vec::new(),
             suppress_shift_as: false,
             enum_names: std::collections::HashSet::new(),
+            declared_type_names: std::collections::HashSet::new(),
             enum_variants: std::collections::HashMap::new(),
             attr_meta: AttrMeta::default(),
             local_derive_types: std::collections::HashSet::new(),
             tostring_impl_types: std::collections::HashSet::new(),
+            compound_tmp_counter: 0,
         }
     }
 
@@ -1056,13 +1065,44 @@ main() {
 
     #[test]
     fn test_parse_match_range_pattern() {
-        let source = "func test(n: Int64): Int64 { match n { 0..10 => 1, 10..100 => 2, _ => 3 } }";
+        // b139b：cjc 1.0.5 无范围模式语法，`case 0..10` 应被拒收
+        // （expected '=>' in case, found '..'）。
+        let source = "func test(n: Int64): Int64 { match (n) { case 0..10 => 1 case _ => 3 } }";
         let lexer = Lexer::new(source);
         let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
         let mut parser = Parser::new(tokens);
-        let program = parser.parse_program().unwrap();
+        let err = parser.parse_program().expect_err("范围模式应被拒收");
+        assert!(
+            matches!(&err.error, ParseError::Message(m) if m.contains("expected '=>' in case, found '..'")),
+            "实际错误: {:?}",
+            err.error
+        );
+    }
 
-        assert_eq!(program.functions.len(), 1);
+    #[test]
+    fn test_b139b_nested_or_pattern_rejected() {
+        // b139b：`|` 仅允许 match case 顶层，嵌套在元组/变体载荷内报
+        // `'|' is not allowed here`（cjc 1.0.5）。
+        for source in [
+            "main() { let t = (1, 2); match (t) { case (1 | 2, _) => 0 case _ => 1 } }",
+            "main() { let o: Option<Int64> = Some(1); match (o) { case Some(1 | 2) => 0 case _ => 1 } }",
+        ] {
+            let lexer = Lexer::new(source);
+            let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+            let mut parser = Parser::new(tokens);
+            let err = parser.parse_program().expect_err("嵌套 | 应被拒收");
+            assert!(
+                matches!(&err.error, ParseError::Message(m) if m.contains("'|' is not allowed here")),
+                "实际错误: {:?}",
+                err.error
+            );
+        }
+        // 顶层常量并列仍可解析。
+        let source = "main() { let n = 1; match (n) { case 1 | 2 => 0 case _ => 1 } }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        assert!(parser.parse_program().is_ok());
     }
 
     #[test]

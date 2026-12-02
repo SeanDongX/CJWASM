@@ -29,6 +29,43 @@ impl Parser {
         Ok(pattern)
     }
 
+    /// b139b：嵌套位置的模式（元组元素 / 变体载荷 / 结构体字段）。
+    /// cjc 1.0.5 实测：`|` 只能出现在 match case 模式顶层，嵌套处报
+    /// `'|' is not allowed here`（如 `case (1 | 2, _)`、`case Some(1 | 2)`）。
+    /// 顶层 `parse_pattern` 仍允许 `|`。
+    pub(crate) fn parse_nested_pattern(&mut self) -> Result<Pattern, ParseErrorAt> {
+        let pattern = self.parse_primary_pattern()?;
+        if self.check(&Token::Pipe) {
+            let (s, e) = self.at_prev();
+            return Err(ParseErrorAt {
+                error: ParseError::Message("'|' is not allowed here".to_string()),
+                byte_start: s,
+                byte_end: e,
+            });
+        }
+        Ok(pattern)
+    }
+
+    /// b139b：cjc 1.0.5 不接受范围模式（`case 1..3` 报
+    /// `expected '=>' in case, found '..'`；1.0.5 无范围模式语法）。
+    /// 递归检测（含元组/变体载荷/结构体字段内的范围模式）。
+    pub(crate) fn pattern_contains_range(p: &Pattern) -> bool {
+        match p {
+            Pattern::Range { .. } => true,
+            Pattern::Tuple(ps) | Pattern::Or(ps) => {
+                ps.iter().any(Self::pattern_contains_range)
+            }
+            Pattern::Variant {
+                payload: Some(inner),
+                ..
+            } => Self::pattern_contains_range(inner),
+            Pattern::Struct { fields, .. } => {
+                fields.iter().any(|(_, q)| Self::pattern_contains_range(q))
+            }
+            _ => false,
+        }
+    }
+
     /// 解析基础模式（含字面量常量模式后的比较守卫，如 case b'0' <= c && c <= b'9'）
     pub(crate) fn parse_primary_pattern(&mut self) -> Result<Pattern, ParseErrorAt> {
         let pattern = self.parse_primary_pattern_base()?;
@@ -98,7 +135,7 @@ impl Parser {
                 let payload = if self.check(&Token::LParen) {
                     self.advance();
                     // 支持嵌套模式：Some((x, y)) 或 Some(x)
-                    let pattern = self.parse_pattern()?;
+                    let pattern = self.parse_nested_pattern()?;
                     self.expect(Token::RParen)?;
                     Some(Box::new(pattern))
                 } else {
@@ -122,7 +159,7 @@ impl Parser {
                 self.advance();
                 let payload = if self.check(&Token::LParen) {
                     self.advance();
-                    let pattern = self.parse_pattern()?;
+                    let pattern = self.parse_nested_pattern()?;
                     self.expect(Token::RParen)?;
                     Some(Box::new(pattern))
                 } else {
@@ -138,7 +175,7 @@ impl Parser {
                 self.advance();
                 let payload = if self.check(&Token::LParen) {
                     self.advance();
-                    let pattern = self.parse_pattern()?;
+                    let pattern = self.parse_nested_pattern()?;
                     self.expect(Token::RParen)?;
                     Some(Box::new(pattern))
                 } else {
@@ -280,12 +317,12 @@ impl Parser {
                             }
 
                             // 解析一个或多个模式（逗号分隔，多个时包成 Tuple）
-                            let first = self.parse_pattern()?;
+                            let first = self.parse_nested_pattern()?;
                             let payload = if self.check(&Token::Comma) {
                                 let mut patterns = vec![first];
                                 while self.check(&Token::Comma) {
                                     self.advance();
-                                    patterns.push(self.parse_pattern()?);
+                                    patterns.push(self.parse_nested_pattern()?);
                                 }
                                 Pattern::Tuple(patterns)
                             } else {
@@ -340,12 +377,12 @@ impl Parser {
                         None
                     } else {
                         // cjc: 变体可以有多个关联值，如 Short(r, _) 或 Full(s, r, _, _)
-                        let first = self.parse_pattern()?;
+                        let first = self.parse_nested_pattern()?;
                         if self.check(&Token::Comma) {
                             let mut patterns = vec![first];
                             while self.check(&Token::Comma) {
                                 self.advance();
-                                patterns.push(self.parse_pattern()?);
+                                patterns.push(self.parse_nested_pattern()?);
                             }
                             Some(Box::new(Pattern::Tuple(patterns)))
                         } else {
@@ -368,7 +405,7 @@ impl Parser {
                 self.pattern_tuple_depth += 1;
                 if !self.check(&Token::RParen) {
                     loop {
-                        patterns.push(self.parse_pattern()?);
+                        patterns.push(self.parse_nested_pattern()?);
                         if !self.check(&Token::Comma) {
                             break;
                         }
@@ -409,7 +446,7 @@ impl Parser {
 
             let pattern = if self.check(&Token::Colon) {
                 self.advance();
-                self.parse_pattern()?
+                self.parse_nested_pattern()?
             } else {
                 Pattern::Binding(name.clone())
             };

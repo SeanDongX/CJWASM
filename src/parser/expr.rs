@@ -2480,6 +2480,11 @@ impl Parser {
                     .next()
                     .map(|c| c.is_uppercase())
                     .unwrap_or(false);
+                // w136b：已声明的类型名同样视为构造调用（cjc 允许小写类型名，
+                // 如 conformance a07 的 `myIterator`）。仅影响 `Name(...)` /
+                // `Name { ... }` 的分类，不改变 `.` 枚举变体启发式。
+                let looks_like_ctor_type = looks_like_type
+                    || self.declared_type_names.contains(&name);
                 if looks_like_type && self.check(&Token::Dot) {
                     // 变体名可为标识符或枚举关键字（None/Some/Ok/Err），后者是
                     // 关键字 token（如 `Msg.None`），此前只接受 Ident，使关键字变体
@@ -2499,7 +2504,24 @@ impl Parser {
                         // 交给 postfix 的泛型方法调用路径处理。
                         let followed_by_type_args =
                             matches!(self.peek_at(2), Some(Token::Lt));
-                        if variant_looks_like_type && !followed_by_type_args {
+                        // b151a：`Type.Member` 的大写成员此前一律当枚举变体构造，
+                        // 使类/结构体上的大写静态方法调用（`Klass.Check(7)`）被解析成
+                        // `VariantConst{enum_name:"Klass"}`：运行期值退化为 0，且载荷
+                        // 走 `parse_expr` 而非 `parse_args`，命名实参直接语法错误。
+                        // 仅对“本地已声明且确为枚举”的类型保留变体路径；本地声明的
+                        // 非枚举类型（class/struct/interface/typealias）一律按静态方法
+                        // 访问解析。枚举名但成员不属已知变体集合同样按静态方法处理
+                        //（如枚举上的大写静态函数）。未本地声明（跨包导入）的名字无
+                        // 从判定，保持原有启发式。
+                        let local_enum = self.enum_names.contains(name.as_str());
+                        let deny_variant = if local_enum {
+                            self.enum_variants
+                                .get(name.as_str())
+                                .map_or(false, |vs| !vs.contains(&variant_kw))
+                        } else {
+                            self.declared_type_names.contains(&name)
+                        };
+                        if variant_looks_like_type && !followed_by_type_args && !deny_variant {
                             self.advance();
                             self.advance();
                             let variant = variant_kw;
@@ -2554,8 +2576,8 @@ impl Parser {
                         self.advance();
                         let (args, named_args) = self.parse_args()?;
                         self.expect(Token::RParen)?;
-                        // 首字母大写视为构造函数调用，否则为普通函数调用
-                        if looks_like_type {
+                        // 首字母大写（或已声明类型名）视为构造函数调用，否则为普通函数调用
+                        if looks_like_ctor_type {
                             Ok(Expr::ConstructorCall {
                                 name,
                                 type_args,
@@ -2571,7 +2593,7 @@ impl Parser {
                             })
                         }
                     }
-                    Some(Token::LBrace) if looks_like_type => {
+                    Some(Token::LBrace) if looks_like_ctor_type => {
                         // `TypeName<T...> { params => body }` 形式（如 VArray<Int64,$5>{i=>i}）
                         // 是带尾随闭包的构造调用，不是结构体字面量。
                         let is_lambda = matches!(self.peek_next(), Some(Token::FatArrow))
@@ -2727,16 +2749,14 @@ impl Parser {
                                 && matches!(self.peek_at(1), Some(Token::Ident(_)))
                                 && {
                                     // w73b（项 3）：除 `.member<...>` 外，`.member(`（方法名
-                                    // 后直接左括号、无显式类型实参）也须折叠。仅限小写开头
-                                    // 的方法名，避免误伤 `Box2<Int64>.Has(3)` 这类大写枚举
-                                    // 变体构造（其依赖 object 仍是 Var）。
-                                    let lower_member = matches!(
-                                        self.peek_at(1),
-                                        Some(Token::Ident(m))
-                                            if m.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
-                                    );
+                                    // 后直接左括号、无显式类型实参）也须折叠。b151a：
+                                    // 大写方法名同样折叠（`Sub<Int32>.Verify(...)`），
+                                    // 否则类前缀的类型实参被丢弃、访问退化为 Var；枚举
+                                    // 前缀的变体构造（`Box2<Int64>.Has(3)`）仍由外层
+                                    // enum_names 判定排除在外。
                                     matches!(self.peek_at(2), Some(Token::Lt))
-                                        || (lower_member && matches!(self.peek_at(2), Some(Token::LParen)))
+                                        || (matches!(self.peek_at(2), Some(Token::LParen))
+                                            && !self.enum_names.contains(name.as_str()))
                                 }
                                 && (!self.enum_names.contains(name.as_str())
                                     // w114a：枚举前缀上的显式泛型静态方法调用
@@ -2855,19 +2875,18 @@ impl Parser {
                         self.advance();
                         let rhs = self.parse_expr()?;
                         let target = self.expr_to_assign_target(first)?;
-                        let value = match bin_op {
-                            None => rhs,
-                            Some(op) => Expr::Binary {
-                                op,
-                                left: Box::new(self.assign_target_to_expr(&target)),
-                                right: Box::new(rhs),
-                            },
-                        };
                         self.expect(Token::RParen)?;
-                        return Ok(Expr::Block(
-                            vec![Stmt::Assign { target, value }],
-                            None,
-                        ));
+                        let mut stmts: Vec<Stmt> = Vec::new();
+                        let assign = match bin_op {
+                            None => Stmt::Assign { target, value: rhs },
+                            Some(op) => {
+                                let (prelude, assign) = self.desugar_compound_assign(target, op, rhs);
+                                stmts = prelude;
+                                assign
+                            }
+                        };
+                        stmts.push(assign);
+                        return Ok(Expr::Block(stmts, None));
                     }
                     // 普通括号表达式
                     self.expect(Token::RParen)?;
@@ -3888,6 +3907,14 @@ impl Parser {
             }
             self.pattern_int_suffixes.clear();
             let pattern = self.parse_pattern()?;
+            // b139b：cjc 1.0.5 无范围模式语法（`case 1..3` 报
+            // `expected '=>' in case, found '..'`）。
+            if Self::pattern_contains_range(&pattern) {
+                return self.bail_at(
+                    ParseError::Message("expected '=>' in case, found '..'".to_string()),
+                    self.at_prev(),
+                );
+            }
             self.check_tuple_pattern_literal_types(selector, &pattern)?;
 
             // 可选的守卫条件 (cjc 用 where / == expr，cjwasm 兼容 if)

@@ -18,13 +18,12 @@ pub fn stdlib_method_return_type(type_name: &str, type_args: &[Type], method: &s
     match (type_name, method) {
         // ── ArrayList / LinkedList / ArrayStack ──────────────────────────────
         // w134b：cjc 1.0.5 的 ArrayList.get 返回 Option<T>（越界 None）。
-        // LinkedList/ArrayStack 在 cjc 中无 get 成员（既有假接受），保持裸元素
-        // 以与 lowering 一致；remove/pop 本批未改，仍按裸元素建模。
+        // w136b：LinkedList/ArrayStack 在 cjc 中无 get 成员（sema 已按
+        // `'get' is not a member of class …` 拒收），此处不再为其推测返回类型。
         ("ArrayList", "get") => Some(Type::Option(Box::new(elem()))),
         ("ArrayList" | "LinkedList" | "ArrayStack", "pop" | "remove") => {
             Some(elem())
         }
-        ("LinkedList" | "ArrayStack", "get") => Some(elem()),
         // w81d（D1）：cjc 的 first/last 返回 Option<T>（Some(v)/None）。
         ("ArrayList" | "LinkedList" | "ArrayStack", "first" | "last") => {
             Some(Type::Option(Box::new(elem())))
@@ -303,10 +302,11 @@ mod tests {
             stdlib_method_return_type("ArrayList", &type_args, "get"),
             Some(Type::Option(Box::new(Type::String)))
         );
-        // LinkedList/ArrayStack 在 cjc 中无 get 成员（既有假接受，保持裸元素）。
+        // w136b：LinkedList/ArrayStack 在 cjc 中无 get 成员，sema 拒收；
+        // metadata 不再为其推测返回类型。
         assert_eq!(
             stdlib_method_return_type("LinkedList", &type_args, "get"),
-            Some(Type::String)
+            None
         );
         assert_eq!(
             stdlib_method_return_type("ArrayList", &type_args, "add"),

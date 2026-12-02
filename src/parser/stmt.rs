@@ -399,18 +399,17 @@ impl Parser {
                         self.advance();
                         let rhs = self.parse_expr()?;
                         let target = self.expr_to_assign_target(expr)?;
-                        let value = match op {
-                            None => rhs,
-                            Some(bin) => Expr::Binary {
-                                op: bin,
-                                left: Box::new(self.assign_target_to_expr(&target)),
-                                right: Box::new(rhs),
-                            },
+                        let mut stmts: Vec<Stmt> = Vec::new();
+                        let assign = match op {
+                            None => Stmt::Assign { target, value: rhs },
+                            Some(bin) => {
+                                let (prelude, assign) = self.desugar_compound_assign(target, bin, rhs);
+                                stmts = prelude;
+                                assign
+                            }
                         };
-                        Ok(Stmt::Return(Some(Expr::Block(
-                            vec![Stmt::Assign { target, value }],
-                            None,
-                        ))))
+                        stmts.push(assign);
+                        Ok(Stmt::Return(Some(Expr::Block(stmts, None))))
                     } else {
                         Ok(Stmt::Return(Some(expr)))
                     }
@@ -565,11 +564,15 @@ impl Parser {
                     self.no_trailing_lambda = true;
                 }
                 let iterable = self.parse_for_iterable()?;
-                // cjc: for (x in iter where cond) { ... } — 跳过 where 过滤子句
-                if self.check(&Token::Where) {
+                // cjc 4.5.1(9)：for (x in iter where cond) { ... } —— where 是逐元素
+                // 过滤条件（模式守卫），此前被解析后静默丢弃导致过滤失效。这里保留
+                // 条件，稍后降糖为循环体首部的 `if (!cond) { continue }`。
+                let guard = if self.check(&Token::Where) {
                     self.advance();
-                    self.parse_expr()?; // 解析并丢弃 where 条件
-                }
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
                 self.no_trailing_lambda = saved_no_lambda;
                 if has_paren {
                     self.expect(Token::RParen)?;
@@ -577,6 +580,9 @@ impl Parser {
                 self.expect(Token::LBrace)?;
                 let mut body = self.parse_stmts()?;
                 self.expect(Token::RBrace)?;
+                // 前缀语句（元组元素绑定 / 解构模式绑定）必须在 where 条件求值前执行，
+                // 因为条件可引用这些新绑定的名字。记录前缀长度作为 guard 插入点。
+                let mut prelude_len = 0usize;
                 if !tuple_vars.is_empty() {
                     let mut prefix = Vec::new();
                     for (i, name) in tuple_vars.into_iter().enumerate() {
@@ -592,6 +598,7 @@ impl Parser {
                             });
                         }
                     }
+                    prelude_len = prefix.len();
                     prefix.extend(body);
                     body = prefix;
                 }
@@ -604,6 +611,22 @@ impl Parser {
                             ty: None,
                             value: Expr::Var(var.clone()),
                         },
+                    );
+                    prelude_len += 1;
+                }
+                if let Some(g) = guard {
+                    // 降糖：`for (x in it where g) { body }` →
+                    // `for (x in it) { <prelude>; if (g) { } else { continue }; body }`
+                    // 条件直接用 g（不再包 `g == true`：`==` 不可结合，会与
+                    // `where a == b` 形成链式比较误报）。g 非 Bool 的拒收属
+                    // `if` 条件类型核验的既有缺口，暂按残余申报。
+                    body.insert(
+                        prelude_len,
+                        Stmt::Expr(Expr::If {
+                            cond: Box::new(g),
+                            then_branch: Box::new(Expr::Block(vec![], None)),
+                            else_branch: Some(Box::new(Expr::Block(vec![Stmt::Continue], None))),
+                        }),
                     );
                 }
                 Ok(Stmt::For {
@@ -780,15 +803,20 @@ impl Parser {
                     self.advance();
                     let rhs = self.parse_expr()?;
                     let target = self.expr_to_assign_target(expr)?;
-                    let value = match bin_op {
-                        None => rhs,
-                        Some(op) => Expr::Binary {
-                            op,
-                            left: Box::new(self.assign_target_to_expr(&target)),
-                            right: Box::new(rhs),
-                        },
+                    let mut stmts: Vec<Stmt> = Vec::new();
+                    let assign = match bin_op {
+                        None => Stmt::Assign { target, value: rhs },
+                        Some(op) => {
+                            let (prelude, assign) = self.desugar_compound_assign(target, op, rhs);
+                            stmts = prelude;
+                            assign
+                        }
                     };
-                    return Ok(Stmt::Assign { target, value });
+                    stmts.push(assign);
+                    if stmts.len() == 1 {
+                        return Ok(stmts.pop().unwrap());
+                    }
+                    return Ok(Stmt::Expr(Expr::Block(stmts, None)));
                 }
                 Ok(Stmt::Expr(expr))
             }
@@ -863,6 +891,163 @@ impl Parser {
                 field: field.clone(),
             },
         }
+    }
+
+    /// w143c：复合赋值脱糖——把左值中可能带副作用、需单次求值的子表达式
+    /// （数组下标、复杂数组/接收者表达式）提升为临时 `let`，再展开成
+    /// `<target> = <target 读> op rhs`。cjc 1.0.5 实测：`a[idx()] += rhs()` 中
+    /// idx 只求值一次且在 RHS 之前；旧实现直接展开会重复求值 idx（探针 b143c_s01）。
+    /// 可选链目标（OptionalField）保留原展开形态——CHIR 侧依赖同构识别
+    /// （w128a `chain_compound_rhs` / w129c `optional_field_compound_rhs`）。
+    /// 返回 (前缀语句, 赋值语句)；前缀为空表示无需临时变量。
+    pub(crate) fn desugar_compound_assign(
+        &mut self,
+        target: AssignTarget,
+        op: BinOp,
+        rhs: Expr,
+    ) -> (Vec<Stmt>, Stmt) {
+        let mut prelude: Vec<Stmt> = Vec::new();
+        let target = self.hoist_compound_target(target, &mut prelude);
+        let left = self.assign_target_to_expr(&target);
+        let value = Expr::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(rhs),
+        };
+        (prelude, Stmt::Assign { target, value })
+    }
+
+    /// 提升复合赋值左值中需单次求值的子表达式（见 `desugar_compound_assign`）。
+    fn hoist_compound_target(
+        &mut self,
+        target: AssignTarget,
+        prelude: &mut Vec<Stmt>,
+    ) -> AssignTarget {
+        match target {
+            AssignTarget::Index { array, index } => {
+                let index = self.hoist_compound_subexpr(index, "__eq_idx", prelude);
+                AssignTarget::Index { array, index: Box::new(index) }
+            }
+            AssignTarget::IndexPath { base, fields, index } => {
+                let index = self.hoist_compound_subexpr(index, "__eq_idx", prelude);
+                AssignTarget::IndexPath { base, fields, index: Box::new(index) }
+            }
+            AssignTarget::ExprIndex { expr, index } => {
+                let expr = self.hoist_compound_subexpr(expr, "__eq_arr", prelude);
+                let index = self.hoist_compound_subexpr(index, "__eq_idx", prelude);
+                AssignTarget::ExprIndex { expr: Box::new(expr), index: Box::new(index) }
+            }
+            // w144b/w145a：`getC().x op= v` / `d.getC().inner.x op= v` /
+            // `d.get(idx).x op= v` / `arr[idx()].x op= v` 的接收者链，cjc 1.0.5
+            // 实测只求值一次（探针 b144b_s01、b145a_s02/s10/q01/q10/q12，日志
+            // `G` 而非 `GG`）。旧实现直接展开会把接收者求值两次（单层仅对调用
+            // 形态提升，链式/下标形态未覆盖）。
+            //
+            // 提升策略：沿 Field 链向下找到**最深**的带副作用节点（调用 /
+            // 构造 / 下标），只把它提升为临时 `let`，链上的纯字段访问保留。
+            // 不能把整条链提升为临时值：中间 struct 字段（`C.inner: S2`）被
+            // 拷贝后，`t.x = …` 会写到副本而非原对象（b145a_s03/q05 语义）。
+            // 提升后若对象是「Var 根 + 纯字段链」，重建为 FieldPath 复用写路径
+            // 可变性核验（中间 struct 字段不可变时能正确拒收，q05）；否则保持
+            // ExprField（下标/可选链形态）。
+            AssignTarget::ExprField { object, field } => {
+                let object = self.hoist_compound_chain(object, "__eq_recv", prelude);
+                if let Some((base, mut path)) = Self::as_field_chain(&object) {
+                    path.push(field);
+                    if path.len() == 1 {
+                        AssignTarget::Field {
+                            object: base,
+                            field: path.into_iter().next().unwrap(),
+                        }
+                    } else {
+                        AssignTarget::FieldPath { base, fields: path }
+                    }
+                } else {
+                    AssignTarget::ExprField { object, field }
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// w145a：沿 Field 链找到最深的带副作用节点（调用/构造/结构体字面量/
+    /// 下标/函数值调用）并提升为临时 `let`，链上纯字段访问保持原位。
+    /// 可选链（`?`）子树保持原样（`hoist_compound_subexpr` 内已有守卫），
+    /// 以免改变 `?` 的词法上下文。
+    fn hoist_compound_chain(
+        &mut self,
+        expr: Box<Expr>,
+        prefix: &str,
+        prelude: &mut Vec<Stmt>,
+    ) -> Box<Expr> {
+        match *expr {
+            Expr::Field { object, field } => {
+                let object = self.hoist_compound_chain(object, prefix, prelude);
+                Box::new(Expr::Field { object, field })
+            }
+            e @ (Expr::Call { .. }
+            | Expr::MethodCall { .. }
+            | Expr::ConstructorCall { .. }
+            | Expr::StructInit { .. }
+            | Expr::Index { .. }
+            | Expr::Invoke { .. }) => {
+                Box::new(self.hoist_compound_subexpr(Box::new(e), prefix, prelude))
+            }
+            e => Box::new(e),
+        }
+    }
+
+    /// 若 `expr` 是「变量 + 纯字段链」，返回 (根基变量名, 字段序列)。
+    /// 供提升后的赋值目标重建为 `Field` / `FieldPath`。
+    fn as_field_chain(expr: &Expr) -> Option<(String, Vec<String>)> {
+        match expr {
+            Expr::Var(name) => Some((name.clone(), Vec::new())),
+            Expr::Field { object, field } => {
+                let (base, mut path) = Self::as_field_chain(object)?;
+                path.push(field.clone());
+                Some((base, path))
+            }
+            _ => None,
+        }
+    }
+
+    /// 字面量/变量无副作用，保持原样（常见 `a[0] += 1` 不增加临时变量）；
+    /// 其余表达式提升为唯一命名的临时 `let` 并以该变量替换。
+    fn hoist_compound_subexpr(
+        &mut self,
+        expr: Box<Expr>,
+        prefix: &str,
+        prelude: &mut Vec<Stmt>,
+    ) -> Expr {
+        if matches!(
+            &*expr,
+            Expr::Integer(_)
+                | Expr::IntegerSuffixed(..)
+                | Expr::IntegerOverflow(..)
+                | Expr::Float(_)
+                | Expr::Float32(_)
+                | Expr::FloatSuffixed(..)
+                | Expr::Bool(_)
+                | Expr::Rune(_)
+                | Expr::String(_)
+        ) {
+            return *expr;
+        }
+        // 含后缀 `?`（Expr::Try）/可选链的表达式不能移入普通 let 初始化：
+        // 提前返回糖要求所在函数返回 Option/Result（4.13），提升会改变其
+        // 词法上下文（conformance a13_01 的 `aq?[0] += 2` 回归）。
+        let dbg = format!("{:?}", &*expr);
+        if dbg.contains("Try(") || dbg.contains("OptionalChain") {
+            return *expr;
+        }
+        self.compound_tmp_counter += 1;
+        let name = format!("{}{}", prefix, self.compound_tmp_counter);
+        prelude.push(Stmt::Let {
+            pattern: Pattern::Binding(name.clone()),
+            ty: None,
+            value: *expr,
+        });
+        Expr::Var(name)
     }
 
     /// 将表达式转换为赋值目标

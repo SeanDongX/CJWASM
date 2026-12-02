@@ -875,6 +875,8 @@ pub fn validate_program_with_cross_package(
     check_w33c_fnvalue_call_arity(program, &mut errors);
     // 6.1.2.1(60)：构造函数之间的循环调用依赖。
     check_ctor_cycles(program, &index, &mut errors);
+    // b138b：构造函数调用/委派的歧义重载匹配（cjc ambiguous match）。
+    check_ctor_call_ambiguity(program, &mut errors);
     // 6.1.2(1)：本地类实例/类型上访问不存在的成员。
     check_local_class_member_existence(program, &index, &mut errors);
     // w126a：源码级拒收（显式 tuple.N / 泛型形参构造 T()）。
@@ -1098,10 +1100,21 @@ struct MutFnTables<'a> {
     iface_names: HashSet<&'a str>,
     /// struct 名 → 字段名集合。
     struct_fields: HashMap<&'a str, HashSet<&'a str>>,
+    /// 类型名（struct / class）→ 字段名 → 声明信息（w135b：mut 接收者与非 mut
+    /// 函数嵌套写入的类型/可变性解析）。
+    type_fields: HashMap<&'a str, HashMap<&'a str, FieldInfo<'a>>>,
     /// 类型名（struct / extend 目标）→ mut 成员函数名集合。
     mut_methods: HashMap<String, HashSet<String>>,
     /// 接口名 → mut 成员函数名集合（直接声明）。
     iface_mut_methods: HashMap<String, HashSet<String>>,
+}
+
+/// 字段声明信息（只读借用），用于沿字段链解析静态类型与可变性。
+#[derive(Clone, Copy)]
+struct FieldInfo<'a> {
+    ty: &'a Type,
+    /// `var` 字段为 true（let/const 为 false）。
+    is_mut: bool,
 }
 
 /// 5.8 / 5.8.1 / 5.8.2 / 5.8.3：mut 函数相关的静态检查。
@@ -1122,6 +1135,28 @@ fn check_mut_functions(program: &Program, errors: &mut Vec<SemanticError>) {
             s.name.as_str(),
             s.fields.iter().map(|f| f.name.as_str()).collect(),
         );
+    }
+    // w135b：struct/class 字段声明表（字段名 → 类型/可变性/static）。
+    let mut type_fields: HashMap<&str, HashMap<&str, FieldInfo<'_>>> = HashMap::new();
+    for s in &program.structs {
+        let mut m = HashMap::new();
+        for f in &s.fields {
+            m.insert(
+                f.name.as_str(),
+                FieldInfo { ty: &f.ty, is_mut: f.is_mut },
+            );
+        }
+        type_fields.insert(s.name.as_str(), m);
+    }
+    for c in &program.classes {
+        let mut m = HashMap::new();
+        for f in &c.fields {
+            m.insert(
+                f.name.as_str(),
+                FieldInfo { ty: &f.ty, is_mut: f.is_mut },
+            );
+        }
+        type_fields.insert(c.name.as_str(), m);
     }
     let mut mut_methods: HashMap<String, HashSet<String>> = HashMap::new();
     for f in &program.functions {
@@ -1161,6 +1196,7 @@ fn check_mut_functions(program: &Program, errors: &mut Vec<SemanticError>) {
         class_names,
         iface_names,
         struct_fields,
+        type_fields,
         mut_methods,
         iface_mut_methods,
     };
@@ -1402,7 +1438,7 @@ fn check_mut_function_body(
         && !last_name_segment(fn_name).starts_with("__")
     {
         for s in body {
-            scan_struct_field_assign(s, &field_names, &locals, errors);
+            scan_struct_field_assign(s, &field_names, &locals, tables, owner, errors);
         }
     }
 
@@ -1441,8 +1477,15 @@ fn check_mut_function_body(
                 }
                 return;
             }
-            // 通过变量 / 构造值调用 mut 函数：接收者必须是可变绑定。
-            let Some(recv_ty) = mut_recv_type(object, &var_types, &type_names) else {
+            // 通过变量 / 字段链 / 构造值 / 数组元素调用 mut 函数：接收者必须是
+            // 可变位置（5.8.3(1)）。
+            let Some(recv_ty) = local_expr_type(
+                object,
+                owner,
+                tables,
+                &var_types,
+                &type_names,
+            ) else {
                 return;
             };
             match recv_ty {
@@ -1454,17 +1497,22 @@ fn check_mut_function_body(
                     if !is_mut_method {
                         return;
                     }
-                    // 构造值临时量（`S().f()`）官方未约束，保守放行。
-                    let Expr::Var(recv_var) = &**object else {
-                        return;
-                    };
-                    if var_mut.get(recv_var).copied().unwrap_or(true) {
-                        return;
+                    match recv_place_mutability(
+                        object,
+                        owner,
+                        tables,
+                        &var_types,
+                        &var_mut,
+                        &type_names,
+                    ) {
+                        Some(true) => return,
+                        Some(false) => {}
+                        None => return,
                     }
                     errors.push(SemanticError {
                         message: format!(
-                            "不可变变量 '{}' 不能调用结构体 '{}' 的 mut 函数 '{}'（5.8.3(1)）",
-                            recv_var, ty_name, method
+                            "不可变值不能调用结构体 '{}' 的 mut 函数 '{}'（5.8.3(1)）",
+                            ty_name, method
                         ),
                     });
                 }
@@ -1487,7 +1535,9 @@ fn check_mut_function_body(
             if matches!(&**object, Expr::Var(n) if n == "this" || n == "self") {
                 return;
             }
-            let Some(recv_ty) = mut_recv_type(object, &var_types, &type_names) else {
+            let Some(recv_ty) =
+                local_expr_type(object, owner, tables, &var_types, &type_names)
+            else {
                 return;
             };
             match recv_ty {
@@ -1605,6 +1655,40 @@ fn mut_var_types(
                                 );
                             }
                         }
+                        // w135b：`var a = [S()]` 的数组元素构造类型推断，供
+                        // `a[0].mutMethod()` 的接收者可变性判定使用。
+                        if !map.contains_key(n) {
+                            if let Expr::Array(elems) = value {
+                                let elem_name = |e: &Expr| -> Option<String> {
+                                    if let Some(tn) = expr_ctor_type_name(e) {
+                                        return Some(tn);
+                                    }
+                                    if let Expr::Call { name, .. } = e {
+                                        let b =
+                                            name.split('<').next().unwrap_or(name).trim();
+                                        if type_names.contains(b) {
+                                            return Some(b.to_string());
+                                        }
+                                    }
+                                    None
+                                };
+                                if let Some(first) = elems.first() {
+                                    if let Some(tn) = elem_name(first) {
+                                        let all_same = elems.iter().all(|e| {
+                                            elem_name(e).map_or(false, |t| t == tn)
+                                        });
+                                        if all_same {
+                                            map.insert(
+                                                n.clone(),
+                                                Type::Array(Box::new(Type::Struct(
+                                                    tn, vec![],
+                                                ))),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     walk_expr_blocks(value, map, type_names);
                 }
@@ -1648,20 +1732,158 @@ fn mut_var_types(
     map
 }
 
-/// 方法调用接收者的静态类型（含被解析为普通 `Call` 的用户类型构造）。
-fn mut_recv_type(
+/// w135b：表达式可静态确定的类型（在 `static_expr_type` 基础上补充隐式
+/// this 字段与字段链解析；无法判定时返回 None）。
+fn local_expr_type(
     e: &Expr,
+    owner: &str,
+    tables: &MutFnTables<'_>,
     vars: &HashMap<String, Type>,
     type_names: &HashSet<&str>,
 ) -> Option<Type> {
     if let Some(t) = static_expr_type(e, vars) {
         return Some(t);
     }
-    if let Expr::Call { name, .. } = e {
-        let base = name.split('<').next().unwrap_or(name).trim();
-        if type_names.contains(base) {
-            return Some(Type::Struct(base.to_string(), vec![]));
+    match e {
+        Expr::Var(n) if n == "this" || n == "self" => {
+            if owner.is_empty() {
+                None
+            } else {
+                Some(Type::Struct(owner.to_string(), vec![]))
+            }
         }
+        Expr::Var(n) => tables
+            .type_fields
+            .get(owner)
+            .and_then(|m| m.get(n.as_str()))
+            .map(|fi| fi.ty.clone()),
+        Expr::Field { object, field } => {
+            let obj_ty = local_expr_type(object, owner, tables, vars, type_names)?;
+            let Type::Struct(tn, _) = obj_ty else {
+                return None;
+            };
+            tables
+                .type_fields
+                .get(tn.as_str())
+                .and_then(|m| m.get(field.as_str()))
+                .map(|fi| fi.ty.clone())
+        }
+        Expr::Index { array, .. } => {
+            let arr_ty = local_expr_type(array, owner, tables, vars, type_names)?;
+            match arr_ty {
+                Type::Array(el) | Type::VArray(el, _) => Some(*el),
+                _ => None,
+            }
+        }
+        Expr::Call { name, .. } => {
+            let base = name.split('<').next().unwrap_or(name).trim();
+            if type_names.contains(base) {
+                Some(Type::Struct(base.to_string(), vec![]))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// w135b：方法接收者表达式的「可变位置」判定。
+/// Some(true)=可变；Some(false)=确定不可变；None=无法判定（保守放行）。
+fn recv_place_mutability(
+    e: &Expr,
+    owner: &str,
+    tables: &MutFnTables<'_>,
+    vars: &HashMap<String, Type>,
+    var_mut: &HashMap<String, bool>,
+    type_names: &HashSet<&str>,
+) -> Option<bool> {
+    match e {
+        Expr::Var(n) => {
+            if n == "this" || n == "self" {
+                return Some(var_mut.get(n).copied().unwrap_or(false));
+            }
+            if let Some(m) = var_mut.get(n) {
+                return Some(*m);
+            }
+            // 成员函数内裸字段名即 `this.field`：字段位置可变性 = this 可变 && var 字段。
+            if let Some(fi) = tables
+                .type_fields
+                .get(owner)
+                .and_then(|m| m.get(n.as_str()))
+            {
+                let this_mut = var_mut
+                    .get("this")
+                    .or_else(|| var_mut.get("self"))
+                    .copied()
+                    .unwrap_or(false);
+                return Some(this_mut && fi.is_mut);
+            }
+            None
+        }
+        Expr::Field { object, field } => {
+            let obj_ty = local_expr_type(object, owner, tables, vars, type_names)?;
+            let Type::Struct(tn, _) = obj_ty else {
+                return None;
+            };
+            let fi = *tables.type_fields.get(tn.as_str())?.get(field.as_str())?;
+            if tables.class_names.contains(tn.as_str()) {
+                // class 引用：字段可写性只取决于字段本身（引用对象恒可写）。
+                Some(fi.is_mut)
+            } else if tables.struct_names.contains(tn.as_str()) {
+                let obj_mut =
+                    recv_place_mutability(object, owner, tables, vars, var_mut, type_names)?;
+                Some(obj_mut && fi.is_mut)
+            } else {
+                None
+            }
+        }
+        // struct 数组元素是值拷贝，不是可变位置（cjc：`a[0].inc()` 拒收）。
+        Expr::Index { .. } => Some(false),
+        // 构造值 / 调用结果为临时值。
+        Expr::ConstructorCall { .. } | Expr::StructInit { .. } => Some(false),
+        Expr::Call { name, .. } => {
+            let base = name.split('<').next().unwrap_or(name).trim();
+            if type_names.contains(base) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// w135b：非 mut 函数中从 `this` 起点的字段写入链是否非法。
+///
+/// 起点类型为 `start_ty`（this 的 struct 类型，或隐式字段的类型），`segments`
+/// 为从起点开始的字段序列。语义与 cjc 1.0.5 实测一致：
+/// - 写入落在不可变 struct 值内（未先经过 class 引用）→ 非法；
+/// - 末层字段为 let/const → 非法；
+/// - 路径中经过 class 引用后，后续写入作用于引用对象，基础不可变不再是限制。
+/// 无法判定时返回 None（保守放行）。
+fn struct_write_chain_invalid(
+    start_ty: &Type,
+    segments: &[&str],
+    start_place_mutable: bool,
+    tables: &MutFnTables<'_>,
+) -> Option<bool> {
+    let mut cur_ty = start_ty.clone();
+    let mut place_mutable = start_place_mutable;
+    for (i, seg) in segments.iter().enumerate() {
+        let Type::Struct(tn, _) = cur_ty.clone() else {
+            return None;
+        };
+        if tables.class_names.contains(tn.as_str()) {
+            place_mutable = true;
+        }
+        let fi = *tables.type_fields.get(tn.as_str())?.get(*seg)?;
+        if i + 1 == segments.len() {
+            if !place_mutable {
+                return Some(true);
+            }
+            return Some(!fi.is_mut);
+        }
+        cur_ty = fi.ty.clone();
     }
     None
 }
@@ -1742,34 +1964,99 @@ fn local_var_mutability(
 }
 
 /// 5.8(2)：在非 mut struct 实例成员函数中查找对自身字段的赋值。
+/// w135b：从赋值目标解析「以 this 为起点的字段写入链」。
+/// 返回从 owner 类型出发的字段序列；目标不是本类型字段位置时返回 None。
+/// 裸字段名（隐式 this）与显式 `this.` 前缀等价。
+fn assign_target_field_chain<'t>(
+    target: &'t crate::ast::AssignTarget,
+    fields: &HashSet<&str>,
+    locals: &HashSet<String>,
+) -> Option<Vec<&'t str>> {
+    use crate::ast::AssignTarget;
+    match target {
+        AssignTarget::Var(n) => {
+            if fields.contains(n.as_str()) && !locals.contains(n.as_str()) {
+                Some(vec![n.as_str()])
+            } else {
+                None
+            }
+        }
+        AssignTarget::Field { object, field } => {
+            if object == "this" || object == "self" {
+                Some(vec![field.as_str()])
+            } else if fields.contains(object.as_str()) && !locals.contains(object.as_str()) {
+                Some(vec![object.as_str(), field.as_str()])
+            } else {
+                None
+            }
+        }
+        AssignTarget::FieldPath { base, fields: path } => {
+            let mut segs: Vec<&str> = Vec::new();
+            if !(base == "this" || base == "self") {
+                if !(fields.contains(base.as_str()) && !locals.contains(base.as_str())) {
+                    return None;
+                }
+                segs.push(base.as_str());
+            }
+            segs.extend(path.iter().map(|f| f.as_str()));
+            Some(segs)
+        }
+        _ => None,
+    }
+}
+
+/// 自增减表达式的字段写入链（与赋值目标同口径）。
+fn expr_field_chain<'t>(
+    e: &'t Expr,
+    fields: &HashSet<&str>,
+    locals: &HashSet<String>,
+) -> Option<Vec<&'t str>> {
+    match e {
+        Expr::Var(n) => {
+            if fields.contains(n.as_str()) && !locals.contains(n.as_str()) {
+                Some(vec![n.as_str()])
+            } else {
+                None
+            }
+        }
+        Expr::Field { object, field } => match &**object {
+            Expr::Var(b) if b == "this" || b == "self" => Some(vec![field.as_str()]),
+            Expr::Var(b) if fields.contains(b.as_str()) && !locals.contains(b.as_str()) => {
+                Some(vec![b.as_str(), field.as_str()])
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 5.8(2)：在非 mut struct 实例成员函数中查找对自身字段的写入。
+///
+/// w135b：写入链沿嵌套字段传播（`i.x = 5` ≡ `this.i.x = 5`），并区分
+/// class 引用：路径经过 class 引用后的写入作用于引用对象，合法（cjc 1.0.5 实测）。
 fn scan_struct_field_assign(
     s: &Stmt,
     fields: &HashSet<&str>,
     locals: &HashSet<String>,
+    tables: &MutFnTables<'_>,
+    owner: &str,
     errors: &mut Vec<SemanticError>,
 ) {
-    use crate::ast::AssignTarget;
+    let owner_ty = Type::Struct(owner.to_string(), vec![]);
+    let mut report = |invalid: bool| {
+        if invalid {
+            errors.push(SemanticError {
+                message: "struct 的非 mut 实例成员函数不能修改自身字段（5.8(2)）".to_string(),
+            });
+        }
+    };
     match s {
         Stmt::Assign { target, .. } => {
-            let is_field = match target {
-                AssignTarget::Var(n) => {
-                    fields.contains(n.as_str()) && !locals.contains(n.as_str())
-                }
-                AssignTarget::Field { object, field } => {
-                    (object == "this" || object == "self") && fields.contains(field.as_str())
-                }
-                AssignTarget::FieldPath { base, fields: path } => {
-                    (base == "this" || base == "self")
-                        && path
-                            .first()
-                            .map_or(false, |f| fields.contains(f.as_str()))
-                }
-                _ => false,
-            };
-            if is_field {
-                errors.push(SemanticError {
-                    message: "struct 的非 mut 实例成员函数不能修改自身字段（5.8(2)）".to_string(),
-                });
+            if let Some(segs) = assign_target_field_chain(target, fields, locals) {
+                report(
+                    struct_write_chain_invalid(&owner_ty, &segs, false, tables)
+                        == Some(true),
+                );
             }
         }
         // `field++` / `--field` 等自增减表达式同样修改字段，等价于一次赋值。
@@ -1777,18 +2064,11 @@ fn scan_struct_field_assign(
         | Expr::PostfixDecr(inner)
         | Expr::PrefixIncr(inner)
         | Expr::PrefixDecr(inner)) => {
-            let is_field = match &**inner {
-                Expr::Var(n) => fields.contains(n.as_str()) && !locals.contains(n.as_str()),
-                Expr::Field { object, field } => {
-                    matches!(object.as_ref(), Expr::Var(b) if b == "this" || b == "self")
-                        && fields.contains(field.as_str())
-                }
-                _ => false,
-            };
-            if is_field {
-                errors.push(SemanticError {
-                    message: "struct 的非 mut 实例成员函数不能修改自身字段（5.8(2)）".to_string(),
-                });
+            if let Some(segs) = expr_field_chain(inner, fields, locals) {
+                report(
+                    struct_write_chain_invalid(&owner_ty, &segs, false, tables)
+                        == Some(true),
+                );
             }
         }
         Stmt::While { body, .. }
@@ -1798,7 +2078,7 @@ fn scan_struct_field_assign(
         | Stmt::For { body, .. }
         | Stmt::WhileLet { body, .. } => {
             for sub in body {
-                scan_struct_field_assign(sub, fields, locals, errors);
+                scan_struct_field_assign(sub, fields, locals, tables, owner, errors);
             }
         }
         Stmt::LocalFunc(_) => {
@@ -2199,6 +2479,49 @@ fn check_const_init_parent_requirement(program: &Program, errors: &mut Vec<Seman
     }
 }
 
+/// 16.2(4)：初始化式是否在可静态遍历的子位置出现 Array 字面量。
+///
+/// w135b：与 expr_check 中顶层/局部 const 的判定同口径。类/结构体的
+/// `static const A: Array<Int64> = [1]` 此前只走 `ConstDeclCtx::is_const`，
+/// 而 `Expr::Array` 被当作常量表达式放行（cjc 1.0.5 实测拒收：
+/// 「expressions of type 'Array' are not constant」）。无法遍历的形态保守返回
+/// false。
+fn const_default_has_array_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Array(_) => true,
+        Expr::Inout(inner) | Expr::Unary { expr: inner, .. } => {
+            const_default_has_array_literal(inner)
+        }
+        Expr::Binary { left, right, .. } => {
+            const_default_has_array_literal(left) || const_default_has_array_literal(right)
+        }
+        Expr::Tuple(es) => es.iter().any(const_default_has_array_literal),
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            const_default_has_array_literal(cond)
+                || const_default_has_array_literal(then_branch)
+                || else_branch
+                    .as_ref()
+                    .map_or(false, |b| const_default_has_array_literal(b))
+        }
+        Expr::Block(stmts, tail) => {
+            stmts.iter().any(|s| match s {
+                Stmt::Expr(x) => const_default_has_array_literal(x),
+                Stmt::Let { value: x, .. }
+                | Stmt::Var { value: x, .. }
+                | Stmt::Const { value: x, .. } => const_default_has_array_literal(x),
+                _ => false,
+            }) || tail
+                .as_ref()
+                .map_or(false, |t| const_default_has_array_literal(t))
+        }
+        _ => false,
+    }
+}
+
 /// 16.1(2)/16.2：检查 class/struct 的 const 成员变量的初始值是否为常量表达式。
 fn check_const_field_initializers(
     program: &Program,
@@ -2210,6 +2533,16 @@ fn check_const_field_initializers(
             return;
         }
         if let Some(def) = &f.default {
+            // w135b：16.2(4) Array 字面量不是常量表达式；标注为 VArray 时放行
+            //（`static const A: VArray<Int64, $2> = [1,2]` cjc 接受）。
+            if !matches!(f.ty, Type::VArray(..)) && const_default_has_array_literal(def) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "const 成员变量 '{}.{}' 不能用 Array 数组字面量初始化（16.2(4)）",
+                        owner, f.name
+                    ),
+                });
+            }
             if !ctx.is_const(def) {
                 errors.push(SemanticError {
                     message: format!(
@@ -11657,25 +11990,67 @@ fn check_enum_constructor_member_resolution(program: &Program, errors: &mut Vec<
         })
         .collect();
     let mut reported: HashSet<(String, String)> = HashSet::new();
+    // b151a：静态方法名大小写修正后，`Enum.Unknown`（无调用括号、大写成员）与
+    // `Enum.unknownMethod(...)` 不再被 parser 折叠为 VariantConst，而是普通的
+    // Field/MethodCall；这里对本地枚举同样断言成员存在，覆盖“静态方法名可大写”
+    // 修复后泄漏的未知成员负例（2.1.11(2)：引用成员必须是构造器或声明的成员）。
+    // 声明面较广（枚举体内方法、接口静态方法、extend 静态方法/属性等都会以不同
+    // 形式登记），按“任意类型/扩展上存在同名成员声明”保守放行，只拒绝完全无法
+    // 解析到任何声明的名字（如 `Color.Blue`）。
+    let member_declared = |member: &str| -> bool {
+        let dotted = format!(".{}", member);
+        let getter = format!(".__get_{}", member);
+        let setter = format!(".__set_{}", member);
+        let matches = |full: &str| {
+            full == member
+                || full.ends_with(&dotted)
+                || full.ends_with(&getter)
+                || full.ends_with(&setter)
+        };
+        program.functions.iter().any(|f| matches(&f.name))
+            || program.classes.iter().any(|c| {
+                c.methods.iter().any(|m| matches(&m.func.name))
+            })
+            || program.interfaces.iter().any(|i| {
+                i.methods.iter().any(|m| matches(&m.name))
+            })
+            || program.extends.iter().any(|e| {
+                e.methods.iter().any(|m| matches(&m.name))
+            })
+            || program
+                .enums
+                .iter()
+                .any(|e| e.props.iter().any(|p| p.name == member))
+    };
     let mut scan_body = |body: &[Stmt]| {
         walk_stmts(body, &mut |e| {
-            if let Expr::VariantConst {
-                enum_name,
-                variant_name,
-                ..
-            } = e
-            {
-                if let Some(vs) = variants.get(enum_name.as_str()) {
-                    if !vs.contains(variant_name.as_str())
-                        && reported.insert((enum_name.clone(), variant_name.clone()))
-                    {
-                        errors.push(SemanticError {
-                            message: format!(
-                                "枚举 '{}' 没有成员 '{}'（'{}' is not a member of enum '{}'）",
-                                enum_name, variant_name, variant_name, enum_name
-                            ),
-                        });
-                    }
+            let (enum_name, member_name) = match e {
+                Expr::VariantConst {
+                    enum_name,
+                    variant_name,
+                    ..
+                } => (enum_name, variant_name),
+                Expr::Field { object, field } => match object.as_ref() {
+                    Expr::Var(en) => (en, field),
+                    _ => return,
+                },
+                Expr::MethodCall { object, method, .. } => match object.as_ref() {
+                    Expr::Var(en) => (en, method),
+                    _ => return,
+                },
+                _ => return,
+            };
+            if let Some(vs) = variants.get(enum_name.as_str()) {
+                if !vs.contains(member_name.as_str())
+                    && !member_declared(member_name)
+                    && reported.insert((enum_name.clone(), member_name.clone()))
+                {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "枚举 '{}' 没有成员 '{}'（'{}' is not a member of enum '{}'）",
+                            enum_name, member_name, member_name, enum_name
+                        ),
+                    });
                 }
             }
         });
@@ -18980,6 +19355,114 @@ fn local_var_types_full(params: &[Param], body: &[Stmt]) -> HashMap<String, Type
     map
 }
 
+/// w141b：为重载实参判定补登记「无标注、由字面量（或已登记变量）初始化」的
+/// 局部绑定推断类型。
+///
+/// `local_var_types_full` 只登记显式标注与构造调用；无标注的 `let x = 1.5`
+/// 因此对实参判定不可见（`func take(h: Float32)` + `take(x)` 漏拒）。cjc 规则：
+/// 无标注绑定的浮点字面量落地 Float64、整数字面量落地 Int64，带后缀字面量取
+/// 后缀类型；变量作初始化式时传递其已确定类型（`let y = x`）；w142b 起同型
+/// 算术/位运算二元式（`let x = 1.5 + 0.0` → Float64）亦登记结果类型。其余形态
+/// （调用结果、`??`、比较等）保持不登记，避免误伤上下文定型（cjc 对
+/// `let x = a + 1.5` 的结果类型依赖 a 的类型，本处仅在两侧类型相同时精确建模）。
+fn augment_literal_binding_vars(stmts: &[Stmt], vars: &mut HashMap<String, Type>) {
+    fn inferred(e: &Expr, vars: &HashMap<String, Type>) -> Option<Type> {
+        match e {
+            Expr::Integer(_) | Expr::IntegerOverflow(..) => Some(Type::Int64),
+            Expr::IntegerSuffixed(_, s) => Some(s.ty()),
+            Expr::Float(_) => Some(Type::Float64),
+            Expr::Float32(_) => Some(Type::Float32),
+            Expr::FloatSuffixed(_, s) => Some(s.ty()),
+            Expr::Bool(_) => Some(Type::Bool),
+            Expr::Rune(_) => Some(Type::Rune),
+            Expr::String(_) | Expr::Interpolate(_) => Some(Type::String),
+            Expr::Unary {
+                op: crate::ast::UnaryOp::Neg,
+                expr,
+            } => inferred(expr, vars),
+            // w142b：算术/位运算二元的无标注绑定推断。两操作数类型均可确定且
+            // 相同（如 `1.5 + 0.0` → Float64、`1u8 + 2u8` → UInt8），结果类型即
+            // 该类型（cjc 1.0.5：`let x = 1.5 + 0.0; take(x)` 传 Float32 拒收）。
+            // 两侧不同或不可判定时保持不登记（含 `??`/比较/逻辑等，避免 w140b
+            // 曾出现的 `??` 连锁误伤）。
+            Expr::Binary { op, left, right } => {
+                use crate::ast::BinOp::*;
+                if matches!(
+                    op,
+                    Add | Sub | Mul | Div | Mod | BitAnd | BitOr | BitXor | Shl | Shr
+                ) {
+                    let l = inferred(left, vars)?;
+                    let r = inferred(right, vars)?;
+                    if l == r && is_scalar_scalar_ty(&l) {
+                        Some(l)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Expr::Call { name, .. } => primitive_ty_by_name(name),
+            Expr::Var(n) => vars.get(n).cloned(),
+            _ => None,
+        }
+    }
+    fn walk(
+        stmts: &[Stmt],
+        vars: &mut HashMap<String, Type>,
+        inserted: &mut HashSet<String>,
+        conflicts: &mut HashSet<String>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Let {
+                    pattern: Pattern::Binding(n),
+                    ty: None,
+                    value,
+                    ..
+                }
+                | Stmt::Var {
+                    pattern: Pattern::Binding(n),
+                    ty: None,
+                    value,
+                    ..
+                } => {
+                    if vars.contains_key(n) && !inserted.contains(n) {
+                        // 显式标注 / 形参 / 构造调用等已登记的确定类型。
+                        continue;
+                    }
+                    let Some(t) = inferred(value, vars) else { continue };
+                    if !is_scalar_scalar_ty(&t) {
+                        continue;
+                    }
+                    if let Some(old) = vars.get(n) {
+                        if *old != t {
+                            conflicts.insert(n.clone());
+                        }
+                    } else {
+                        vars.insert(n.clone(), t);
+                        inserted.insert(n.clone());
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body }
+                | Stmt::For { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::WhileLet { body, .. } => walk(body, vars, inserted, conflicts),
+                Stmt::Expr(Expr::Block(body, _)) => walk(body, vars, inserted, conflicts),
+                _ => {}
+            }
+        }
+    }
+    let mut inserted: HashSet<String> = HashSet::new();
+    let mut conflicts: HashSet<String> = HashSet::new();
+    walk(stmts, vars, &mut inserted, &mut conflicts);
+    for c in conflicts {
+        vars.remove(&c);
+    }
+}
+
 /// 表达式在本地可确定的静态类型（保守：无法确定时返回 None）。
 fn static_expr_type(e: &Expr, vars: &HashMap<String, Type>) -> Option<Type> {
     match e {
@@ -19240,6 +19723,204 @@ fn check_ctor_cycles(program: &Program, index: &ProgramIndex, errors: &mut Vec<S
         if color[u] == 0 {
             dfs(u, &edges, &mut color, &nodes, &mut reported, errors);
         }
+    }
+}
+
+/// b138b：构造函数调用/委派的歧义匹配（cjc `ambiguous match for constructor
+/// call 'S'` / `ambiguous match for function call 'this'`，2.1.10 构造函数重载）。
+///
+/// 带默认值的形参会生成多个可调用签名：`init(x: Int64, y!: Int64 = 10)` 同时
+/// 接受 `(x)` 与 `(x, y:)`。若另有 `init(v: Int64)` 并列，则单位置实参的调用
+/// 在两个候选上签名完全相同 → cjc 报歧义拒绝；cjwasm 此前按声明顺序选精确
+/// arity 的自身，使 `init(v) { this(v) }` 展开为自我委托（运行期无限递归）。
+///
+/// 判定口径：有效候选 ≥ 2，且存在两个候选在「前 args.len() 个位置形参」上类型
+/// 逐一相同（多余形参均有默认值 → 生成同签名）。仅同类型前缀才判歧义——不同
+/// 参数类型的重载（`init(Int64)` + `init(String)`）由 cjc 按实参类型解析，合法。
+fn check_ctor_call_ambiguity(program: &Program, errors: &mut Vec<SemanticError>) {
+    fn accepts(init: &InitDef, args: &[Expr], named: &[(String, Expr)]) -> bool {
+        if args.len() > init.params.len() {
+            return false;
+        }
+        if !named
+            .iter()
+            .all(|(n, _)| init.params.iter().any(|p| &p.name == n))
+        {
+            return false;
+        }
+        init.params.iter().skip(args.len()).all(|p| {
+            p.default.is_some() || named.iter().any(|(n, _)| n == &p.name)
+        })
+    }
+    /// b139b：按「已给实参（位置 + 命名）在每个候选上的对应形参类型」比较两个
+    /// 候选签名是否相同。位置实参取 `params[k]`，命名实参按形参名匹配（cjc 命名
+    /// 实参可与声明顺序不同，如 `init(b: String, a: Int64)` 的 `S(a: 1, b: "s")`）。
+    fn sig_collision(cands: &[&InitDef], args: &[Expr], named: &[(String, Expr)]) -> bool {
+        for i in 0..cands.len() {
+            for j in (i + 1)..cands.len() {
+                let mut same = true;
+                for k in 0..args.len() {
+                    if cands[i].params.get(k).map(|p| &p.ty)
+                        != cands[j].params.get(k).map(|p| &p.ty)
+                    {
+                        same = false;
+                        break;
+                    }
+                }
+                if same {
+                    for (n, _) in named {
+                        let ti = cands[i].params.iter().find(|p| &p.name == n).map(|p| &p.ty);
+                        let tj = cands[j].params.iter().find(|p| &p.name == n).map(|p| &p.ty);
+                        if ti != tj {
+                            same = false;
+                            break;
+                        }
+                    }
+                }
+                if same {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    fn ambiguous(inits: &[&InitDef], args: &[Expr], named: &[(String, Expr)]) -> bool {
+        // b139b：命名实参调用纳入同一判定通道。cjc 1.0.5 实测：
+        // - `init(x!: Int64)` + `init(x!: Int64, y!: Int64 = 5)`，`Box(x: 1)` → ambiguous；
+        // - 重排形参（`init(a!: Int64, b!: String)` + `init(b!: String, a!: Int64)`）
+        //   的 `S(a: 1, b: "s")` → ambiguous（按名映射后类型逐一相同）；
+        // - 不同类型（`init(x!: Parent)` / `init(x!: Child)`）→ 按命名实参静态类型
+        //   解析，接受。故仅当已给实参在各候选上的对应形参类型逐一相同才判歧义。
+        let cands: Vec<&InitDef> = inits
+            .iter()
+            .copied()
+            .filter(|i| accepts(i, args, named))
+            .collect();
+        cands.len() >= 2 && sig_collision(&cands, args, named)
+    }
+    fn delegation_of(s: &Stmt) -> Option<(bool, Vec<Expr>, Vec<(String, Expr)>)> {
+        let e = match s {
+            Stmt::Expr(e) => e,
+            _ => return None,
+        };
+        match e {
+            Expr::SuperCall { method, args, named_args }
+                if method == "init" || method.is_empty() =>
+            {
+                Some((true, args.clone(), named_args.clone()))
+            }
+            Expr::Invoke { callee, args, named_args } => match callee.as_ref() {
+                Expr::Var(n) if n == "this" || n == "self" => {
+                    Some((false, args.clone(), named_args.clone()))
+                }
+                _ => None,
+            },
+            Expr::Call { name, args, named_args, .. } if name == "this" || name == "self" => {
+                Some((false, args.clone(), named_args.clone()))
+            }
+            _ => None,
+        }
+    }
+    fn class_inits(c: &ClassDef) -> Vec<&InitDef> {
+        if c.inits.is_empty() {
+            c.init.iter().collect()
+        } else {
+            c.inits.iter().collect()
+        }
+    }
+
+    // 1) init 体首句的 this(...)/super(...) 委派。
+    for c in &program.classes {
+        let own = class_inits(c);
+        for init in &c.inits {
+            let Some((is_super, args, named)) = init.body.first().and_then(delegation_of) else {
+                continue;
+            };
+            let target: Vec<&InitDef> = if is_super {
+                match c
+                    .extends
+                    .as_ref()
+                    .and_then(|p| program.classes.iter().find(|x| &x.name == p))
+                {
+                    Some(p) => class_inits(p),
+                    None => continue,
+                }
+            } else {
+                own.clone()
+            };
+            if ambiguous(&target, &args, &named) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "构造函数调用存在歧义（ambiguous match for function call '{}'）：'{}' 的多个 init 均匹配该实参列表（2.1.10）",
+                        if is_super { "super" } else { "this" },
+                        c.name
+                    ),
+                });
+            }
+        }
+    }
+    for st in &program.structs {
+        let inits: Vec<&InitDef> = st.inits.iter().collect();
+        for init in &st.inits {
+            let Some((is_super, args, named)) = init.body.first().and_then(delegation_of) else {
+                continue;
+            };
+            if !is_super && ambiguous(&inits, &args, &named) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "构造函数调用存在歧义（ambiguous match for function call 'this'）：'{}' 的多个 init 均匹配该实参列表（2.1.10.2）",
+                        st.name
+                    ),
+                });
+            }
+        }
+    }
+
+    // 2) 显式构造调用 `S(args)`（parser 对已声明类型产出 ConstructorCall）。
+    let mut by_name: HashMap<&str, Vec<&InitDef>> = HashMap::new();
+    for c in &program.classes {
+        by_name.insert(c.name.as_str(), class_inits(c));
+    }
+    for st in &program.structs {
+        by_name.insert(st.name.as_str(), st.inits.iter().collect());
+    }
+    if by_name.is_empty() {
+        return;
+    }
+    let mut check_stmts = |stmts: &[Stmt], errors: &mut Vec<SemanticError>| {
+        walk_stmts(stmts, &mut |e| {
+            if let Expr::ConstructorCall { name, args, named_args, .. } = e {
+                if let Some(inits) = by_name.get(name.as_str()) {
+                    if ambiguous(inits, args, named_args) {
+                        errors.push(SemanticError {
+                            message: format!(
+                                "构造函数调用存在歧义（ambiguous match for constructor call '{}'）：多个构造函数均匹配该实参列表（2.1.10）",
+                                name
+                            ),
+                        });
+                    }
+                }
+            }
+        });
+    };
+    for f in &program.functions {
+        check_stmts(&f.body, errors);
+    }
+    for c in &program.classes {
+        for init in &c.inits {
+            check_stmts(&init.body, errors);
+        }
+        for m in &c.methods {
+            check_stmts(&m.func.body, errors);
+        }
+    }
+    for st in &program.structs {
+        for init in &st.inits {
+            check_stmts(&init.body, errors);
+        }
+    }
+    for cd in &program.constants {
+        check_stmts(&[Stmt::Expr(cd.init.clone())], errors);
     }
 }
 
@@ -21361,14 +22042,54 @@ fn check_extension_member_shadowing_type_members(
         let target = ext.target_type.trim();
         let base = target.split('<').next().unwrap_or(target).trim();
         let mut members: Vec<(String, Vec<Type>)> = Vec::new();
+        // w137c：cjc 实测（b18/b19/b20/b21）——扩展成员与被扩展类「自身成员、
+        // 祖先类成员、所实现接口的默认实现成员」同名同签名，均在声明处报
+        // `extend member 'x' is not allowed to shadow members of 'Class-A'`。
+        // 此前仅收集类自身成员，继承来的成员与接口默认方法遗漏，导致
+        // `class A <: Greeter` + `extend A { func greet() }` 被误接受。
         if let Some(cls) = index.classes.get(base) {
-            for m in &cls.methods {
-                let seg = last_name_segment(&m.func.name);
-                if seg.starts_with("__") {
-                    continue;
+            let mut visited_ifaces: HashSet<String> = HashSet::new();
+            // 自身 + 祖先类的成员，以及每一层所实现接口的默认实现成员。
+            let mut cur: Option<String> = Some(base.to_string());
+            let mut visited_cls: HashSet<String> = HashSet::new();
+            while let Some(cname) = cur {
+                if !visited_cls.insert(cname.clone()) {
+                    break;
                 }
-                let (ps, _, _) = split_receiver(&m.func.params);
-                members.push((seg, ps));
+                let Some(c) = index.classes.get(cname.as_str()) else {
+                    break;
+                };
+                for m in &c.methods {
+                    let seg = last_name_segment(&m.func.name);
+                    if seg.starts_with("__") {
+                        continue;
+                    }
+                    let (ps, _, _) = split_receiver(&m.func.params);
+                    members.push((seg, ps));
+                }
+                for iface in &c.implements {
+                    let ib = iface.split('<').next().unwrap_or(iface).trim();
+                    collect_iface_default_members(
+                        index,
+                        ib,
+                        &mut visited_ifaces,
+                        &mut members,
+                    );
+                }
+                // parser 把 `<:` 的首个父类型一律记为 extends（类或接口皆然），
+                // 因此接口也可能出现在 extends 位（`class A <: Greeter`）。
+                if let Some(sup) = &c.extends {
+                    let sb = sup.split('<').next().unwrap_or(sup).trim();
+                    if index.interfaces.contains_key(sb) {
+                        collect_iface_default_members(
+                            index,
+                            sb,
+                            &mut visited_ifaces,
+                            &mut members,
+                        );
+                    }
+                }
+                cur = c.extends.clone();
             }
         }
         for f in &program.functions {
@@ -21436,6 +22157,37 @@ fn check_extension_member_shadowing_type_members(
                 });
             }
         }
+    }
+}
+
+/// w137c：收集接口（含其父接口链）中带默认实现体的实例方法签名。
+/// 用于扩展成员遮蔽检查——cjc 实测扩展同签名成员遮蔽接口默认实现属非法。
+/// 抽象方法不计入：其实现由类自身成员提供（已单独收集）。
+fn collect_iface_default_members(
+    index: &ProgramIndex<'_>,
+    iface_name: &str,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<(String, Vec<Type>)>,
+) {
+    if !visited.insert(iface_name.to_string()) {
+        return;
+    }
+    let Some(iface) = index.interfaces.get(iface_name) else {
+        return;
+    };
+    for m in &iface.methods {
+        if m.is_static || m.default_body.is_none() {
+            continue;
+        }
+        let seg = last_name_segment(&m.name);
+        if seg.starts_with("__") {
+            continue;
+        }
+        out.push((seg, m.params.iter().map(|p| p.ty.clone()).collect()));
+    }
+    for parent in &iface.parents {
+        let pb = parent.split('<').next().unwrap_or(parent).trim();
+        collect_iface_default_members(index, pb, visited, out);
     }
 }
 
@@ -25230,7 +25982,77 @@ fn check_call_arguments(program: &Program, errors: &mut Vec<SemanticError>) {
         }
     }
 
-    let mut check_stmts = |stmts: &[Stmt], errors: &mut Vec<SemanticError>| {
+    /// w138c：收集模式中引入的绑定名（局部变量/解构/循环变量）。
+    fn collect_pattern_bindings<'a>(p: &'a Pattern, out: &mut HashSet<&'a str>) {
+        match p {
+            Pattern::Binding(n) => {
+                out.insert(n.as_str());
+            }
+            Pattern::Tuple(ps) | Pattern::Or(ps) => {
+                for q in ps {
+                    collect_pattern_bindings(q, out);
+                }
+            }
+            Pattern::Struct { fields, .. } => {
+                for (_, q) in fields {
+                    collect_pattern_bindings(q, out);
+                }
+            }
+            Pattern::Variant { payload: Some(q), .. } => collect_pattern_bindings(q, out),
+            Pattern::TypeTest { binding, .. } => {
+                out.insert(binding.as_str());
+            }
+            _ => {}
+        }
+    }
+
+    /// w138c：本函数体内会遮蔽同名顶层函数的局部绑定（形参、let/var/const、
+    /// 循环变量、局部函数与 λ 形参）。此前未收集，导致
+    /// `func apply<T>(x: T, f: (T) -> T) { f(x) }` 中的 `f(x)` 被误按顶层
+    /// 泛型函数 `f(a!, b!)` 检查 → 误报「位置实参过多」（cjc 接受）。
+    fn collect_shadowed<'a>(stmts: &'a [Stmt], out: &mut HashSet<&'a str>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { pattern, .. } | Stmt::Var { pattern, .. } => {
+                    collect_pattern_bindings(pattern, out);
+                }
+                Stmt::Const { name, .. } => {
+                    out.insert(name.as_str());
+                }
+                Stmt::For { var, body, .. } => {
+                    out.insert(var.as_str());
+                    collect_shadowed(body, out);
+                }
+                Stmt::WhileLet { pattern, body, .. } => {
+                    collect_pattern_bindings(pattern, out);
+                    collect_shadowed(body, out);
+                }
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body } => collect_shadowed(body, out),
+                Stmt::LocalFunc(f) => {
+                    // 局部函数自身不是「变量遮蔽」——其调用由 local_funcs 按
+                    // 局部函数签名单独检查；其形参/体内绑定仍是遮蔽名。
+                    for p in &f.params {
+                        out.insert(p.name.as_str());
+                    }
+                    collect_shadowed(&f.body, out);
+                }
+                Stmt::Expr(Expr::Block(body, _)) => collect_shadowed(body, out),
+                _ => {}
+            }
+        }
+        walk_stmts(stmts, &mut |e| {
+            if let Expr::Lambda { params, .. } = e {
+                for (n, _) in params {
+                    out.insert(n.as_str());
+                }
+            }
+        });
+    }
+
+    let mut check_stmts = |stmts: &[Stmt], params: &[Param], errors: &mut Vec<SemanticError>| {
         // 宏实参由宏自行解释（如 @PowerAssert），其中的调用不做普通语义检查。
         // 先收集宏实参子树内表达式的地址，检查时跳过。
         let mut macro_roots: Vec<&Expr> = Vec::new();
@@ -25247,7 +26069,13 @@ fn check_call_arguments(program: &Program, errors: &mut Vec<SemanticError>) {
                 in_macro.insert(x as *const Expr as usize);
             });
         }
-        // 本函数体内（含嵌套块）的局部函数：调用时同样按形参列表做静态检查。
+        // 本函数体内（含嵌套块、嵌套局部函数体）的局部函数：调用时同样按形参
+        // 列表做静态检查。
+        //
+        // w149a：`walk_stmts` 会进入嵌套 `LocalFunc` 体，但此前收集只停在直接
+        // 层级——内层体里对「内层新增 arity」的同名调用会按外层唯一实例误判
+        // 「位置实参过多」（cjc 接受跨作用域重载合并）。递归进入嵌套体后，同名
+        // 多实例整体跳过数量检查，与既有同作用域重载的保守口径一致。
         fn collect_local_funcs<'a>(
             stmts: &'a [Stmt],
             out: &mut HashMap<&'a str, Vec<&'a Function>>,
@@ -25257,6 +26085,7 @@ fn check_call_arguments(program: &Program, errors: &mut Vec<SemanticError>) {
                     Stmt::LocalFunc(f) => {
                         let n = f.name.rsplit('.').next().unwrap_or(&f.name);
                         out.entry(n).or_default().push(f);
+                        collect_local_funcs(&f.body, out);
                     }
                     Stmt::While { body, .. }
                     | Stmt::Loop { body }
@@ -25271,6 +26100,13 @@ fn check_call_arguments(program: &Program, errors: &mut Vec<SemanticError>) {
         }
         let mut local_funcs: HashMap<&str, Vec<&Function>> = HashMap::new();
         collect_local_funcs(stmts, &mut local_funcs);
+        // w138c：形参与局部绑定会遮蔽同名顶层函数，此时裸名调用不按顶层
+        // 函数签名检查（否则误报位置实参过多）。
+        let mut shadowed: HashSet<&str> = HashSet::new();
+        for p in params {
+            shadowed.insert(p.name.as_str());
+        }
+        collect_shadowed(stmts, &mut shadowed);
         walk_stmts(stmts, &mut |e| {
             if in_macro.contains(&(e as *const Expr as usize)) {
                 return;
@@ -25284,6 +26120,9 @@ fn check_call_arguments(program: &Program, errors: &mut Vec<SemanticError>) {
             else {
                 return;
             };
+            if shadowed.contains(name.as_str()) {
+                return;
+            }
             let f: &Function = if let Some(v) = local_funcs.get(name.as_str()) {
                 if v.len() != 1 {
                     return;
@@ -25344,30 +26183,30 @@ fn check_call_arguments(program: &Program, errors: &mut Vec<SemanticError>) {
     };
 
     for f in &program.functions {
-        check_stmts(&f.body, errors);
+        check_stmts(&f.body, &f.params, errors);
     }
     for cls in &program.classes {
         for m in &cls.methods {
-            check_stmts(&m.func.body, errors);
+            check_stmts(&m.func.body, &m.func.params, errors);
         }
         for init in &cls.inits {
-            check_stmts(&init.body, errors);
+            check_stmts(&init.body, &init.params, errors);
         }
     }
     for s in &program.structs {
         for init in &s.inits {
-            check_stmts(&init.body, errors);
+            check_stmts(&init.body, &init.params, errors);
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
-            check_stmts(&m.body, errors);
+            check_stmts(&m.body, &m.params, errors);
         }
     }
     for iface in &program.interfaces {
         for m in &iface.methods {
             if let Some(b) = &m.default_body {
-                check_stmts(b, errors);
+                check_stmts(b, &m.params, errors);
             }
         }
     }
@@ -26572,6 +27411,14 @@ fn check_index_operator_arity(
             if same_form.iter().any(|s| s.index_types.len() == count) {
                 continue;
             }
+            // w136b：5.3.4(6) 变长实参糖——末位下标形参为 `Array<T>` 时，多余下标
+            // 实参打包为该数组（`o[r, 1, 2, 3]`）。此形态下个数判定不可靠，跳过。
+            if same_form
+                .iter()
+                .any(|s| matches!(s.index_types.last(), Some(Type::Array(_))))
+            {
+                continue;
+            }
             // w119a：按下标运算符集合逐形态决议——有 getter 才允许读、有 setter 才
             // 允许写。类型本身或其继承链无法静态判定时保守跳过。
             if !index_op_resolution_known(&tbase, program, index) {
@@ -26795,7 +27642,9 @@ fn check_operator_function_signatures(program: &Program, errors: &mut Vec<Semant
             "op_and" => ("&&", &[]),
             "op_or" => ("||", &[]),
             "op_not" => ("!", &[0]),
-            "op_bitnot" => ("~", &[0]),
+            // w142a：cjc 1.0.5 实测 `~` 运算符本身不可重载
+            //（`cannot overload operator '~'`），接口/类/结构体声明均拒收。
+            "op_bitnot" => ("~", &[]),
             // `-` 既可一元（0 参）也可二元（1 参）。
             "op_sub" => ("-", &[0, 1]),
             "op_add" => ("+", &[1]),
@@ -31363,6 +32212,89 @@ fn verify_call_arg_types(
     }
 }
 
+/// w142b：命名实参的类型核验。`check_overload_candidate_types` 在命名实参存在时
+/// 跳过位置实参通道，此前命名参数的值也完全不做类型检查（`func take(h!: Float32)`
+/// + `take(h: x)`，x 推断 Float64 仍被接受；cjc 报 mismatched types）。
+///
+/// 仅对“候选签名中存在同名命名形参”的实参核验；全部候选的同名形参类型均须为
+/// 可判定原始标量，实参类型不可判定时放行。位置实参通道仍保持原有跳过行为。
+fn verify_named_call_arg_types(
+    display: &str,
+    named_args: &[(String, Expr)],
+    sigs: &[CallArgSig],
+    vars: &HashMap<String, Type>,
+    errors: &mut Vec<SemanticError>,
+) {
+    for (n, e) in named_args {
+        // 收集各候选签名中名为 n 的命名形参类型。泛型候选同样纳入：其类型
+        // 形参（如 `func f<A>(a: A, b!: A)`）非原始标量，下方的 all-scalar
+        // 门槛会整体放弃本次核验（调用点可能显式选择泛型重载，不能据非泛型
+        // 候选误报，如 a03_01 的 `myFunc0<Rune>(r'f', b: r'Q')`）。
+        let mut cand_tys: Vec<Type> = Vec::new();
+        for s in sigs {
+            for p in s.params {
+                if p.is_named && &p.name == n && !p.variadic {
+                    cand_tys.push(p.ty.clone());
+                }
+            }
+        }
+        if cand_tys.is_empty() {
+            // 非命名形参：由 check_call_arguments 的 5.3.1(3) 检查负责。
+            continue;
+        }
+        // 任一候选形参类型非原始标量（泛型/用户类型/聚合/函数）：无法安全判定，放行。
+        if !cand_tys.iter().all(is_scalar_scalar_ty) {
+            continue;
+        }
+        let k = classify_arg(e, vars);
+        if matches!(k, ArgClass::Unknown) {
+            continue;
+        }
+        if cand_tys.iter().any(|t| arg_param_ok(&k, t)) {
+            continue;
+        }
+        let found = match &k {
+            ArgClass::IntLit => "Int64",
+            ArgClass::FloatLit => "Float64",
+            ArgClass::Scalar(t) | ArgClass::Nominal(t) => {
+                scalar_type_name(t).unwrap_or("<type>")
+            }
+            ArgClass::FuncVal => "<function>",
+            ArgClass::Unknown => continue,
+        };
+        let expected = scalar_type_name(&cand_tys[0]).unwrap_or("<type>");
+        errors.push(SemanticError {
+            message: format!(
+                "调用 '{}' 的命名实参 '{}' 类型不匹配（mismatched types: expected '{}', found '{}'）",
+                display, n, expected, found
+            ),
+        });
+    }
+}
+
+/// w142b：原始标量类型的 cjc 显示名（命名实参类型错误信息用）。
+fn scalar_type_name(t: &Type) -> Option<&'static str> {
+    Some(match t {
+        Type::Int8 => "Int8",
+        Type::Int16 => "Int16",
+        Type::Int32 => "Int32",
+        Type::Int64 => "Int64",
+        Type::IntNative => "IntNative",
+        Type::UInt8 => "UInt8",
+        Type::UInt16 => "UInt16",
+        Type::UInt32 => "UInt32",
+        Type::UInt64 => "UInt64",
+        Type::UIntNative => "UIntNative",
+        Type::Float16 => "Float16",
+        Type::Float32 => "Float32",
+        Type::Float64 => "Float64",
+        Type::Bool => "Bool",
+        Type::Rune => "Rune",
+        Type::String => "Struct-String",
+        _ => return None,
+    })
+}
+
 /// 接收者表达式的本地类型名（仅当可确定且为本地类型时返回）。
 fn receiver_type_name(
     object: &Expr,
@@ -31387,7 +32319,35 @@ fn receiver_type_name(
             Some(name.split('<').next().unwrap_or(name).trim().to_string())
         }
         Expr::VariantConst { enum_name, .. } => Some(enum_name.clone()),
+        // w149d：包/模块限定类型名作接收者（`pkg.Type.Method(args)`）。CJWasm 把
+        // 多文件包折叠到同一命名空间，类型名不带包前缀，故 `pkg.Type` 解析为
+        // Field{Var(pkg), Type}。仅当限定链的根不是局部值（即 pkg 是包名而非
+        // 变量）且末端字段是本地类型名时，视为静态成员调用接收者；
+        // `v.Field.method()` 这类实例字段链保持放行（返回 None，不做重载核验）。
+        Expr::Field {
+            object: inner,
+            field,
+        } => {
+            if type_names.contains(field.as_str())
+                && !expr_chain_root_is_local_value(inner, vars)
+            {
+                Some(field.clone())
+            } else {
+                None
+            }
+        }
         _ => None,
+    }
+}
+
+/// w149d：限定访问链（`a.b.c` 的 Field 链）的根是否为局部变量/已知值。
+/// 用于区分「包名限定的类型名」与「局部值的字段访问」。
+fn expr_chain_root_is_local_value(e: &Expr, vars: &HashMap<String, Type>) -> bool {
+    match e {
+        Expr::Var(v) => vars.contains_key(v.as_str()),
+        Expr::Field { object, .. } => expr_chain_root_is_local_value(object, vars),
+        // 非常规链形态：保守视为值，不参与静态重载核验。
+        _ => true,
     }
 }
 
@@ -31630,6 +32590,9 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
 
     let scan = |params: &[Param], body: &[Stmt], errors: &mut Vec<SemanticError>| {
         let mut vars = local_var_types_full(params, body);
+        // w141b：补登记无标注字面量绑定的推断类型，使 `let x = 1.5; take(x)`
+        // 参与实参类型匹配（cjc 拒收 Float64 → Float32 实参）。
+        augment_literal_binding_vars(body, &mut vars);
         // 未被局部定义遮蔽的顶层常量/变量也参与实参类型推断（如以全局 i8/f64 作实参）。
         let mut local_defs: HashSet<String> = HashSet::new();
         collect_local_def_names(body, &mut local_defs);
@@ -31689,6 +32652,19 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                     ..
                 } => {
                     if !named_args.is_empty() {
+                        // w142b：命名实参仍需核验类型（位置通道因命名混排保守跳过）。
+                        if !name.contains('.')
+                            && !type_names.contains(name.as_str())
+                            && !global_names.contains(name.as_str())
+                            && !alias_names.contains(name.as_str())
+                            && !local_names.contains(name.as_str())
+                        {
+                            if let Some(sigs) = free_sigs.get(name.as_str()) {
+                                verify_named_call_arg_types(
+                                    name, named_args, sigs, &vars, errors,
+                                );
+                            }
+                        }
                         return;
                     }
                     // 局部变量持有用户类型值时的 `v(args)`：解析为 Call，实为 `op_call` 运算符调用。
@@ -31733,6 +32709,19 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                     ..
                 } => {
                     if !named_args.is_empty() {
+                        // w142b：命名实参类型核验（同 Expr::Call 通道）。
+                        if !name.contains('.')
+                            && !type_names.contains(name.as_str())
+                            && !global_names.contains(name.as_str())
+                            && !alias_names.contains(name.as_str())
+                            && !local_names.contains(name.as_str())
+                        {
+                            if let Some(sigs) = free_sigs.get(name.as_str()) {
+                                verify_named_call_arg_types(
+                                    name, named_args, sigs, &vars, errors,
+                                );
+                            }
+                        }
                         return;
                     }
                     if name.contains('.') {
@@ -31757,9 +32746,6 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                     named_args,
                     ..
                 } => {
-                    if !named_args.is_empty() {
-                        return;
-                    }
                     let Some(rt) = receiver_type_name(object, &vars, &type_names) else {
                         return;
                     };
@@ -31775,6 +32761,11 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                         method,
                         &mut cands,
                     ) {
+                        return;
+                    }
+                    // w142b：命名实参只核验命名形参类型（位置通道保守跳过）。
+                    if !named_args.is_empty() {
+                        verify_named_call_arg_types(method, named_args, &cands, &vars, errors);
                         return;
                     }
                     verify_call_arg_types(method, args, &cands, &vars, errors);
@@ -31828,9 +32819,6 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                     args,
                     named_args,
                 } => {
-                    if !named_args.is_empty() {
-                        return;
-                    }
                     let Expr::Var(v) = callee.as_ref() else {
                         return;
                     };
@@ -31852,6 +32840,11 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
                         "op_call",
                         &mut cands,
                     ) {
+                        return;
+                    }
+                    // w142b：命名实参只核验命名形参类型（位置通道保守跳过）。
+                    if !named_args.is_empty() {
+                        verify_named_call_arg_types("()", named_args, &cands, &vars, errors);
                         return;
                     }
                     verify_call_arg_types("()", args, &cands, &vars, errors);
@@ -31882,6 +32875,13 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
             scan(&m.params, &m.body, errors);
         }
     }
+    // w148d：顶层 `let/var` 初始化式中的调用此前不在扫描范围。首字母大写的
+    // 自由函数调用（如 `let c = F2('z', 8_i8)`）会被解析器记为 ConstructorCall，
+    // 导致其重载实参类型完全未核验（cjc 1.0.5 报 mismatched types）。
+    for c in &program.constants {
+        let one = [Stmt::Expr(c.init.clone())];
+        scan(&[], &one, errors);
+    }
 }
 
 /// 6.1.2.7(4)/10.1.2.1：以泛型类类型名限定访问成员时必须提供类型实参。
@@ -31906,22 +32906,44 @@ fn check_generic_class_qualifier_without_args(
     let mut reported: HashSet<(String, String)> = HashSet::new();
     let mut scan_body = |body: &[Stmt]| {
         walk_stmts(body, &mut |e| {
-            if let Expr::VariantConst {
-                enum_name,
-                variant_name,
-                ..
-            } = e
+            // b151a：大写静态方法不再被 parser 折叠为 VariantConst，而是
+            // MethodCall/Field；泛型类限定访问同样须检出（`Klass.SCheck(i8)`）。
+            // 仅限大写开头成员——小写静态字段 `G.x` 的访问 cjc 接受（沿用
+            // VariantConst 时代只覆盖大写成员的行为）。
+            let (enum_name, variant_name, member_upper) = match e {
+                Expr::VariantConst {
+                    enum_name,
+                    variant_name,
+                    ..
+                } => (enum_name, variant_name, true),
+                Expr::MethodCall { object, method, .. } => match object.as_ref() {
+                    Expr::Var(en) => (
+                        en,
+                        method,
+                        method.chars().next().map_or(false, |c| c.is_uppercase()),
+                    ),
+                    _ => return,
+                },
+                Expr::Field { object, field } => match object.as_ref() {
+                    Expr::Var(en) => (
+                        en,
+                        field,
+                        field.chars().next().map_or(false, |c| c.is_uppercase()),
+                    ),
+                    _ => return,
+                },
+                _ => return,
+            };
+            if member_upper
+                && generic_classes.contains(enum_name.as_str())
+                && reported.insert((enum_name.clone(), variant_name.clone()))
             {
-                if generic_classes.contains(enum_name.as_str())
-                    && reported.insert((enum_name.clone(), variant_name.clone()))
-                {
-                    errors.push(SemanticError {
-                        message: format!(
-                            "泛型类 '{}' 的成员 '{}' 访问必须提供类型实参（6.1.2.7(4)）",
-                            enum_name, variant_name
-                        ),
-                    });
-                }
+                errors.push(SemanticError {
+                    message: format!(
+                        "泛型类 '{}' 的成员 '{}' 访问必须提供类型实参（6.1.2.7(4)）",
+                        enum_name, variant_name
+                    ),
+                });
             }
         });
     };
@@ -35351,13 +36373,21 @@ fn check_call_return_context(
     }
 
     // 解析表达式（Call/MethodCall）的返回类型；无法保守判定时返回 None。
-    let call_return = |e: &Expr, vars: &HashMap<String, Type>| -> Option<Type> {
+    let call_return = |e: &Expr,
+                       vars: &HashMap<String, Type>,
+                       shadow: &HashSet<String>|
+     -> Option<Type> {
         match e {
             Expr::Call { name, args, named_args, .. } => {
                 if !named_args.is_empty() {
                     return None;
                 }
                 let base = name.split('<').next().unwrap_or(name).trim();
+                // w145c：同名局部声明（局部函数 / λ 变量 / let）遮蔽顶层函数，
+                // 不得按顶层签名判定返回值（cjc：局部作用域优先）。
+                if shadow.contains(base) {
+                    return None;
+                }
                 // 类型名作为构造调用（小写类名 `var x = cls()`）不在此处理。
                 if type_names.contains(base) {
                     return None;
@@ -35397,7 +36427,7 @@ fn check_call_return_context(
         // 判定一次绑定/赋值：期望类型 exp 与调用返回类型是否兼容。
         let mut check_bind = |expected: &Type, value: &Expr, errors: &mut Vec<SemanticError>| {
             let exp = w23_resolve_alias_ty(index, expected);
-            let Some(r) = call_return(value, &vars) else {
+            let Some(r) = call_return(value, &vars, &local_defs) else {
                 return;
             };
             let r = w23_resolve_alias_ty(index, &r);
@@ -38707,6 +39737,10 @@ enum W28Ty {
     Str,
     Unit,
     Array(Box<W28Ty>),
+    /// w135a：范围值（`a..b` / `let r = 0..3` 的绑定）。用于识别
+    /// `a[r]` 这类 Range 下标切片的结果仍为数组（而非元素），从而放行
+    /// `a[r][0]`（cjc 1.0.5 支持；此前被误判「下标访问的操作数不是数组」）。
+    Range,
     User,
     Unknown,
 }
@@ -38723,6 +39757,9 @@ fn w28_ty_of_type(t: &Type) -> W28Ty {
         Type::Unit => W28Ty::Unit,
         Type::Array(x) => W28Ty::Array(Box::new(w28_ty_of_type(x))),
         Type::VArray(x, _) => W28Ty::Array(Box::new(w28_ty_of_type(x))),
+        // w135a：Range 标注（`let r: Range<Int64> = 0..3`）与 `Range` 结构拼写。
+        Type::Range => W28Ty::Range,
+        Type::Struct(name, _) if name == "Range" => W28Ty::Range,
         Type::Nothing => W28Ty::Unknown,
         _ => W28Ty::User,
     }
@@ -38754,10 +39791,19 @@ fn w28_infer_expr(
                 W28Ty::Array(Box::new(w28_infer_expr(&items[0], env, retmap)))
             }
         }
-        Expr::Index { array, .. } => match w28_infer_expr(array, env, retmap) {
-            W28Ty::Array(t) => *t,
-            _ => W28Ty::Unknown,
-        },
+        // w135a：Range 值（`0..3`）及其绑定。
+        Expr::Range { .. } => W28Ty::Range,
+        // w135a：Range 下标是切片——`a[r]` 的结果仍是数组（`Array<E>`），不是
+        // 元素类型；据此 `a[r][0]` 不应被判为对标量再次下标。
+        Expr::Index { array, index } => {
+            let idx_is_range = matches!(**index, Expr::Range { .. })
+                || matches!(w28_infer_expr(index, env, retmap), W28Ty::Range);
+            match w28_infer_expr(array, env, retmap) {
+                W28Ty::Array(t) if idx_is_range => W28Ty::Array(t),
+                W28Ty::Array(t) => *t,
+                _ => W28Ty::Unknown,
+            }
+        }
         Expr::Var(n) => env
             .get(n)
             .map(|(t, _, _)| t.clone())
@@ -41569,6 +42615,72 @@ mod tests {
             Ok(()) => panic!("非法程序未被拒绝: {}", source),
             Err(errs) => errs,
         }
+    }
+
+    // w141b：无标注字面量绑定的实参类型通道（check_overload_candidate_types）。
+    #[test]
+    fn test_w141b_inferred_literal_binding_arg_channel() {
+        // 无标注 `let x = 1.5` 的类型是 Float64，传 Float32 形参应拒收。
+        assert_invalid("func take(h: Float32) { }\nmain() { let x = 1.5; take(x) }");
+        assert_valid("func take(h: Float64) { }\nmain() { let x = 1.5; take(x) }");
+        // 整数字面量绑定落地 Int64，窄化实参拒收；带后缀字面量取后缀类型。
+        assert_invalid("func take(n: Int8) { }\nmain() { let n = 1; take(n) }");
+        assert_invalid("func take(n: Int32) { }\nmain() { let n = 1; take(n) }");
+        assert_valid("func take(n: UInt8) { }\nmain() { let n = 1u8; take(n) }");
+        // `let y = x` 传递已推断类型。
+        assert_invalid(
+            "func take(h: Float32) { }\nmain() { let x = 1.5; let y = x; take(y) }",
+        );
+    }
+
+    /// w142b：同型算术/位运算二元式的无标注绑定登记结果类型。
+    #[test]
+    fn test_w142b_arithmetic_binding_arg_channel() {
+        assert_invalid("func take(h: Float32) { }\nmain() { let x = 1.5 + 0.0; take(x) }");
+        assert_invalid("func take(n: UInt8) { }\nmain() { let x = 1 + 2; take(x) }");
+        assert_invalid("func take(h: Float32) { }\nmain() { let x = 2.5 * 2.0; take(x) }");
+        assert_valid(
+            "func take(h: Float32) { }\nmain() { let x = 1.5f32 + 0.0f32; take(x) }",
+        );
+        assert_valid("func take(n: UInt8) { }\nmain() { let x = 1u8 + 2u8; take(x) }");
+        // 混合类型/`??` 等非算术二元保持不登记（保守放行，避免 w140b 连锁误伤）。
+        assert_valid("func take(h: Float64) { }\nmain() { let x = 1.5 + 0.0; take(x) }");
+    }
+
+    /// w142b：命名实参的值须与同名命名形参类型匹配（字面量仍可适配）。
+    #[test]
+    fn test_w142b_named_arg_type_channel() {
+        let errs = assert_invalid(
+            "func take(h!: Float32) { }\nmain() { let x = 1.5; take(h: x) }",
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("命名实参 'h' 类型不匹配")),
+            "期望命名实参类型错误，实际: {:?}",
+            errs
+        );
+        assert_valid(
+            "func take(h!: Float32) { }\nmain() { let x: Float32 = 1.5; take(h: x) }",
+        );
+        assert_valid("func take(h!: Float32) { }\nmain() { take(h: 1.5) }");
+    }
+
+    // b139b：命名实参构造重载歧义（check_ctor_call_ambiguity 命名实参通道）。
+    #[test]
+    fn test_b139b_named_ctor_ambiguity() {
+        // 首形参类型相同 + 多余形参有默认值 → 歧义。
+        let errs = assert_invalid(
+            "class Box {\n init(x!: Int64) { }\n init(x!: Int64, y!: Int64 = 5) { }\n}\nmain() { Box(x: 1) }",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("歧义")),
+            "期望歧义错误，实际: {:?}",
+            errs
+        );
+        // 命名实参静态类型可区分（Parent / Child）→ 接受。
+        assert_valid(
+            "open class P {}\nclass C <: P {}\nclass Box {\n init(x!: P) { }\n init(x!: C) { }\n}\nmain() { let p: P = P()\n Box(x: p) }",
+        );
     }
 
     // w104d：@Derive[Hashable, Equatable] 合成的 hashCode/op_eq 使派生 struct 可作
@@ -45709,6 +46821,28 @@ main() {}"#,
         );
     }
 
+    #[test]
+    fn test_b138b_ctor_ambiguous_match() {
+        // b138b：带默认值形参生成同签名——init(v) 与 init(x, y!: Int64 = 10)
+        // 对 `this(v)` / `S(3)` 都匹配，cjc 报 ambiguous match；此前按精确 arity
+        // 选中自身，展开为自我委托（运行期无限递归）。
+        assert_invalid(
+            "struct S {\n var a: Int64\n init(v: Int64) { this(v) }\n init(x: Int64, y!: Int64 = 10) { a = x + y }\n}\nmain() { let s = S(3)\n println(s.a) }",
+        );
+        // 零实参同样歧义：init() 与 init(x! = 5)。
+        assert_invalid(
+            "struct S {\n var a: Int64\n init() { a = 1 }\n init(x!: Int64 = 5) { a = x }\n}\nmain() { println(S().a) }",
+        );
+        // 不同参数类型的重载由 cjc 按实参类型解析，合法。
+        assert_valid(
+            "struct S {\n var a: Int64\n init(x: Int64) { a = x }\n init(x: String) { a = 0 }\n}\nmain() { let s = S(3)\n println(s.a) }",
+        );
+        // 仅首个位置形参类型不同（默认值在第二形参）也不构成同签名，合法。
+        assert_valid(
+            "struct S {\n var a: Int64\n init(x: Int64) { a = x }\n init(x: String, y!: Int64 = 1) { a = 0 }\n}\nmain() { let s = S(3)\n println(s.a) }",
+        );
+    }
+
     // ─── w18a: 6.1.2(1) 本地类成员存在性 ────────────────────────────────────
 
     #[test]
@@ -47554,6 +48688,58 @@ main() {}"#,
         assert_invalid("class C1<T> {}\npublic var v = C1<Int64>()\nmain() {}\n");
         // 合法：internal 变量引用 internal 类型。
         assert_valid("class C1<T> {}\nvar v = C1<Int64>()\nmain() {}\n");
+    }
+
+    #[test]
+    fn test_w137c_ext_shadows_iface_default_rejected() {
+        // w137c：cjc 1.0.5 实测——扩展成员与类所实现接口的默认实现同名同签名，
+        // 声明处即非法（extend member 'greet' is not allowed to shadow members）。
+        let errs = assert_invalid(
+            "interface Greeter {\n\
+             \x20   func greet(): String { return \"default\" }\n\
+             }\n\
+             class A <: Greeter {}\n\
+             extend A {\n\
+             \x20   public func greet(): String { return \"ext\" }\n\
+             }\n\
+             main() {}\n",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("遮蔽")),
+            "{:?}",
+            errs
+        );
+        // 合法：扩展提供不同签名的重载。
+        assert_valid(
+            "interface Greeter {\n\
+             \x20   func greet(): String { return \"default\" }\n\
+             }\n\
+             class A <: Greeter {}\n\
+             extend A {\n\
+             \x20   public func greet(x: Int64): String { return \"ext\" }\n\
+             }\n\
+             main() {}\n",
+        );
+    }
+
+    #[test]
+    fn test_w137c_ext_shadows_inherited_member_rejected() {
+        // w137c：扩展成员与祖先类成员同名同签名同样非法（cjc 声明处拒收）。
+        let errs = assert_invalid(
+            "open class Base {\n\
+             \x20   public func greet(): String { return \"base\" }\n\
+             }\n\
+             class A <: Base {}\n\
+             extend A {\n\
+             \x20   public func greet(): String { return \"ext\" }\n\
+             }\n\
+             main() {}\n",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("遮蔽")),
+            "{:?}",
+            errs
+        );
     }
 
     #[test]

@@ -427,6 +427,56 @@ fn ctor_expand_body(
     Some(out)
 }
 
+/// b137a：struct 的 `this(...)` 构造委派展开。
+///
+/// 结构体（值类型）没有虚派发表，`this(args)` 在 init 体内若原样保留，会按
+/// 「函数值调用」降低为 `call_indirect`（把对象指针当函数表下标），运行期
+/// `indirect call type mismatch`。构造器集合在合成期静态可知，故与 class 三态
+/// 模型同口径展开：入口 `__S_init` 保留字段默认值 + 展开后的 init 体（字段只
+/// 初始化一次）；`this(args)` 改写为对目标重载 tail 合成函数的**直接调用**
+///（参数首项为 this，不再重复字段初始化）。
+///
+/// 返回 `(是否含委派, 展开后的 init 体)`。目标无法静态确定时保持原体（不破坏
+/// 既有降级路径），由调用方照常合成。
+fn struct_ctor_expand_body(
+    struct_name: &str,
+    init_index: usize,
+    body: &[crate::ast::Stmt],
+    inits: &[crate::ast::InitDef],
+) -> (bool, Vec<crate::ast::Stmt>) {
+    let deleg_idx = body.iter().position(|s| ctor_delegation_of(s).is_some());
+    let Some(idx) = deleg_idx else {
+        return (false, body.to_vec());
+    };
+    let Some((is_super, args, named)) = ctor_delegation_of(&body[idx]) else {
+        return (false, body.to_vec());
+    };
+    // struct 无父类，`super(...)` 不是合法委派；保守保持原样。
+    if is_super {
+        return (false, body.to_vec());
+    }
+    let refs: Vec<&crate::ast::InitDef> = inits.iter().collect();
+    let src_params = inits
+        .get(init_index)
+        .map(|i| i.params.clone())
+        .unwrap_or_default();
+    let Some(target) = select_ctor_init(&refs, &args, &named, &src_params) else {
+        return (false, body.to_vec());
+    };
+    let target_idx = refs
+        .iter()
+        .position(|i| std::ptr::eq(*i, target))
+        .unwrap_or(0);
+    let mut params_with_this = vec![ctor_this_param(struct_name)];
+    params_with_this.extend(target.params.iter().cloned());
+    let key = ctor_variant_key(struct_name, "tail", target_idx, &params_with_this);
+    let mut out: Vec<crate::ast::Stmt> = Vec::new();
+    out.extend(body[..idx].iter().cloned());
+    out.push(ctor_call_stmt_named(key, args, named));
+    out.extend(body[idx + 1..].iter().cloned());
+    (true, out)
+}
+
 /// 降低函数
 pub fn lower_function(
     func: &Function,
@@ -449,7 +499,9 @@ pub fn lower_function(
     lambda_caps: &[(String, Type)],
     lambda_ref_caps: &HashSet<String>,
     boxed_vars: &HashSet<String>,
-    localfn_infos: &HashMap<String, LocalFuncInfo>,
+    localfn_infos: &HashMap<String, Vec<LocalFuncInfo>>,
+    // w147a：合成函数名 → 捕获局部函数 (捕获槽名, 原函数名, 声明信息)。
+    localfn_cap_infos: &HashMap<String, Vec<(String, String, LocalFuncInfo)>>,
     // w118b：局部函数声明节点地址 → 自身合成信息（同名声明互不覆盖）。
     localfn_by_decl: &HashMap<usize, LocalFuncInfo>,
     class_dispatch: &ClassDispatchInfo,
@@ -489,9 +541,11 @@ pub fn lower_function(
     // w91a(g08)：可见局部函数名以函数值类型入作用域（在函数体 let/var 扫描之前，
     // 使同名局部声明仍可遮蔽）。λ 体内直接调用外层局部函数 f 时据此把它作为
     // 捕获值（闭包对象指针）解析为函数类型的局部调用（call_indirect）。
-    for (n, info) in localfn_infos {
+    for (n, infos) in localfn_infos {
         if !type_ctx.locals.contains_key(n.as_str()) {
-            type_ctx.add_local(n.clone(), local_fn_ast_type(info));
+            if let Some(info) = infos.last() {
+                type_ctx.add_local(n.clone(), local_fn_ast_type(info));
+            }
         }
     }
     // 预扫描函数体中的 let/var 声明类型
@@ -557,7 +611,10 @@ pub fn lower_function(
     ctx.current_func_name = Some(func.name.clone());
     ctx.overflow_mode = overflow_mode;
     // w58b：局部函数声明点构造闭包所需的合成信息，以及外层可变变量的装箱集合。
-    ctx.local_funcs = localfn_infos.clone();
+    ctx.local_funcs = localfn_infos
+        .iter()
+        .filter_map(|(k, v)| v.last().map(|i| (k.clone(), i.clone())))
+        .collect();
     ctx.local_funcs_by_decl = localfn_by_decl.clone();
     ctx.boxed_vars = boxed_vars.clone();
 
@@ -582,6 +639,17 @@ pub fn lower_function(
         // 使 Stmt::Assign 对参数赋值时能正确插入类型强制转换（如 TCO 生成的 param = tmp）
         let local_idx = ctx.alloc_local_typed(param.name.clone(), wasm_ty);
         ctx.local_ast_types.insert(param.name.clone(), param.ty.clone());
+        // w139a：接口类型的可迭代形参（`it: Iterable<T>` / `it: Iterator<T>`）
+        // 登记到 user_iter_locals，供 for-in 走 iterator()/next() 协议（此前形参
+        // 未登记 → for-in 退化为把对象当数组迭代，读 type-id 作长度）。
+        if let Type::Struct(n, args) = &param.ty {
+            if (n == "Iterator" || n == "Iterable") && !args.is_empty() {
+                ctx.user_iter_locals.insert(
+                    param.name.clone(),
+                    (args[0].clone(), n == "Iterable", None),
+                );
+            }
+        }
         params.push(CHIRParam {
             name: param.name.clone(),
             ty: param.ty.clone(),
@@ -721,6 +789,20 @@ pub fn lower_function(
         }
     }
 
+    // w147a：捕获链上的局部函数（含重载多槽）在合成函数体内按名注册闭包槽绑定，
+    // 使 `g()` 体内 `f(1)` / `f(1,2)` 各自解析到捕获的对应重载闭包。信息来自
+    // 捕获分析阶段记录的 cap_infos（不受本函数体内同名嵌套声明遮蔽）。
+    if let Some(entries) = localfn_cap_infos.get(&func.name) {
+        for (cap_name, orig, info) in entries {
+            if let Some(idx) = ctx.get_local(cap_name) {
+                ctx.local_fn_bindings
+                    .entry(orig.clone())
+                    .or_default()
+                    .push(crate::chir::lower_expr::LocalFnBinding { slot: idx, info: info.clone() });
+            }
+        }
+    }
+
     // w69a（D5）：λ 合成函数 —— 捕获的 this 作为隐式 receiver 上下文。
     // 常规实例方法/构造函数已在上方设置 current_class；λ 函数首参是 __env，
     // 其 this 来自捕获序言分配的局部，此处接为 receiver，使 λ 体内裸字段
@@ -741,7 +823,13 @@ pub fn lower_function(
     // w60a：注入顶层语句行旁路表（parser 记录），lower_stmts_to_block 会在每条
     // 顶层语句前写入运行期 `__exc_line`，供未捕获异常栈打印源码行号。
     ctx.pending_body_lines = crate::chir::srcmap::function_lines(&func.name);
+    // w136b：返回类型为 Option<T> 时，顶层尾表达式按 Option 期望降低，使尾 if
+    // 的各分支分别做 T→?T 提升（None 分支保持 None），避免整体再包一层。
+    if LoweringContext::is_option_ast_type(&return_ty) {
+        ctx.pending_tail_ret_expect = Some(return_ty.clone());
+    }
     let mut body = ctx.lower_stmts_to_block(&func.body, Some(&return_ty))?;
+    // w125c：隐式返回（尾表达式）按声明返回类型做 T→?T 提升。
     ctx.coerce_tail_implicit_option(&mut body, &return_ty)?;
     if !prologue.is_empty() {
         body.stmts.splice(0..0, prologue);
@@ -893,6 +981,206 @@ fn build_static_fields_init_func(name: &str, fields: &[crate::ast::FieldDef]) ->
 }
 
 /// 降低程序
+/// w139a：用户 `iterator()` 产出物形态。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IterProducerKind {
+    /// 内建数组迭代器三元组 `[游标@0][长度@4][数据@8]`。
+    Builtin,
+    /// 用户迭代器对象（对象首字 type-id，`next()` 按接口虚派发）。
+    User,
+}
+
+/// w139a：沿类继承链（extends）查找带函数体的方法定义。接口默认方法不参与
+/// `iterator()` 产出物分类（接口静态类型下实现者未知，保守返回 None）。
+fn find_class_method<'a>(
+    program: &'a Program,
+    class_name: &str,
+    method: &str,
+    depth: usize,
+) -> Option<&'a crate::ast::Function> {
+    if depth > 16 {
+        return None;
+    }
+    let c = program
+        .classes
+        .iter()
+        .find(|c| c.name == class_name)
+        .or_else(|| {
+            let base = class_name.split('$').next().unwrap_or(class_name);
+            program.classes.iter().find(|c| c.name == base)
+        })?;
+    if let Some(m) = c.methods.iter().find(|m| {
+        m.has_body
+            && (m.func.name == method
+                || m.func.name.rsplit('.').next().map_or(false, |s| s == method))
+    }) {
+        return Some(&m.func);
+    }
+    if let Some(p) = &c.extends {
+        return find_class_method(program, p, method, depth + 1);
+    }
+    None
+}
+
+/// w139a：判定某类型作为 `iterator()` 接收者时，产出的迭代器对象形态。
+fn classify_iter_receiver_ty(
+    cd: &ClassDispatchInfo,
+    program: &Program,
+    ty: &Type,
+    depth: usize,
+) -> Option<IterProducerKind> {
+    match ty {
+        Type::Array(_) | Type::VArray(_, _) => Some(IterProducerKind::Builtin),
+        Type::Struct(n, _) if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList" => {
+            Some(IterProducerKind::Builtin)
+        }
+        Type::Struct(n, _) => classify_iter_producer(cd, program, n, depth + 1),
+        _ => None,
+    }
+}
+
+/// w139a：分类用户类 `iterator()` 方法体的返回形态（Builtin / User）。
+/// 所有返回路径一致才给出结论；任一返回路径无法静态判定（或相互矛盾）返回 None。
+/// 典型：
+/// - `return data.iterator()`（data: Array/VArray/ArrayList）→ Builtin；
+/// - `return ArrIter<T>(data)`（ArrIter 实现 Iterator）→ User；
+/// - `return inner.iterator()`（inner: Iterable 接口）→ Unknown（None）。
+fn classify_iter_producer(
+    cd: &ClassDispatchInfo,
+    program: &Program,
+    class_name: &str,
+    depth: usize,
+) -> Option<IterProducerKind> {
+    if depth > 8 {
+        return None;
+    }
+    let def = program
+        .classes
+        .iter()
+        .find(|c| c.name == class_name)
+        .or_else(|| {
+            let base = class_name.split('$').next().unwrap_or(class_name);
+            program.classes.iter().find(|c| c.name == base)
+        })?;
+    let m = find_class_method(program, class_name, "iterator", 0)?;
+    let mut rets: Vec<&crate::ast::Expr> = Vec::new();
+    let n = m.body.len();
+    for (i, s) in m.body.iter().enumerate() {
+        match s {
+            crate::ast::Stmt::Return(Some(e)) => rets.push(e),
+            crate::ast::Stmt::Expr(e) if i + 1 == n => rets.push(e),
+            _ => {}
+        }
+    }
+    if rets.is_empty() {
+        return None;
+    }
+    let mut kind: Option<IterProducerKind> = None;
+    for e in rets {
+        let k = classify_iter_ret_expr(cd, program, def, e, depth)?;
+        match kind {
+            Some(prev) if prev != k => return None,
+            _ => kind = Some(k),
+        }
+    }
+    kind
+}
+
+/// w139a：分类单条 `iterator()` 返回表达式的产出形态。
+fn classify_iter_ret_expr(
+    cd: &ClassDispatchInfo,
+    program: &Program,
+    def: &crate::ast::ClassDef,
+    e: &crate::ast::Expr,
+    depth: usize,
+) -> Option<IterProducerKind> {
+    use crate::ast::Expr as E;
+    match e {
+        E::MethodCall {
+            object,
+            method,
+            args,
+            ..
+        } if method == "iterator" && args.is_empty() => {
+            let oty = match object.as_ref() {
+                E::Var(n) if n == "this" || n == "self" => {
+                    Some(Type::Struct(def.name.clone(), vec![]))
+                }
+                E::Var(n) => def
+                    .fields
+                    .iter()
+                    .find(|f| &f.name == n)
+                    .map(|f| f.ty.clone()),
+                _ => None,
+            }?;
+            classify_iter_receiver_ty(cd, program, &oty, depth)
+        }
+        E::ConstructorCall { name, .. } | E::Call { name, .. } => {
+            if cd.is_subtype(name, "Iterator") {
+                Some(IterProducerKind::User)
+            } else {
+                None
+            }
+        }
+        E::Var(n) => {
+            if n == "this" || n == "self" {
+                return if cd.is_subtype(&def.name, "Iterator") {
+                    Some(IterProducerKind::User)
+                } else {
+                    None
+                };
+            }
+            let ty = def.fields.iter().find(|f| &f.name == n)?.ty.clone();
+            match &ty {
+                Type::Struct(n2, _) if cd.is_subtype(n2, "Iterator") => {
+                    Some(IterProducerKind::User)
+                }
+                _ => None,
+            }
+        }
+        E::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let a = classify_iter_ret_expr(cd, program, def, then_branch, depth)?;
+            let eb = else_branch.as_ref()?;
+            let b = classify_iter_ret_expr(cd, program, def, eb, depth)?;
+            if a == b {
+                Some(a)
+            } else {
+                None
+            }
+        }
+        E::Block(stmts, tail) => {
+            let mut kind: Option<IterProducerKind> = None;
+            let bn = stmts.len();
+            let mut push = |x: &crate::ast::Expr| -> Option<()> {
+                let k = classify_iter_ret_expr(cd, program, def, x, depth)?;
+                match kind {
+                    Some(prev) if prev != k => None,
+                    _ => {
+                        kind = Some(k);
+                        Some(())
+                    }
+                }
+            };
+            for (i, s) in stmts.iter().enumerate() {
+                match s {
+                    crate::ast::Stmt::Return(Some(x)) => push(x)?,
+                    crate::ast::Stmt::Expr(x) if i + 1 == bn => push(x)?,
+                    _ => {}
+                }
+            }
+            if let Some(t) = tail {
+                push(t)?;
+            }
+            kind
+        }
+        _ => None,
+    }
+}
+
 pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // w58a：若程序未自定义 `Exception` 类，注入合成基类
     //（字段 `message: String` + `init(message)`）。使 `Exception.message`、
@@ -2034,9 +2322,21 @@ fn lower_program_with(
                 continue;
             }
             struct_init_ctor_names.push(format!("__{}_init", s.name));
-            for init_def in inits {
+            // b137a：struct 次构造器 `this(...)` 委派。与 class 三态模型同口径：
+            // 入口 `__S_init` 执行字段默认值 + 展开后的 init 体；每个重载额外合成
+            // `S.__ctor_tail$idx`（首参 this、仅 init 体），供委派点直接调用。
+            // 仅当存在委派语句时合成 tail，其余 struct 的构造路径不变。
+            let has_deleg = inits
+                .iter()
+                .any(|i| i.body.iter().any(|st| ctor_delegation_of(st).is_some()));
+            for (init_index, init_def) in inits.iter().enumerate() {
+                let expanded_body = if has_deleg {
+                    struct_ctor_expand_body(&s.name, init_index, &init_def.body, &inits).1
+                } else {
+                    init_def.body.clone()
+                };
                 let mut body = field_inits.clone();
-                body.extend(init_def.body.iter().cloned());
+                body.extend(expanded_body.iter().cloned());
                 out.push(Function {
                     is_unsafe: false,
                     is_mut: false,
@@ -2046,12 +2346,33 @@ fn lower_program_with(
                     name: format!("__{}_init", s.name),
                     type_params: vec![],
                     constraints: vec![],
-                    params: init_def.params,
+                    params: init_def.params.clone(),
                     return_type: Some(Type::Struct(s.name.clone(), vec![])),
                     throws: None,
                     body,
                     extern_import: None,
                 });
+                if has_deleg {
+                    // tail：无字段默认值（由入口构造完成），仅展开后的 init 体；
+                    // 首参 this 使 lower_function 按结构体实例上下文解析裸字段/方法。
+                    let mut params_with_this = vec![ctor_this_param(&s.name)];
+                    params_with_this.extend(init_def.params.iter().cloned());
+                    out.push(Function {
+                        is_unsafe: false,
+                        is_mut: false,
+                        is_c_func: false,
+                        is_const: false,
+                        visibility: crate::ast::Visibility::Public,
+                        name: ctor_variant_name(&s.name, "tail", init_index),
+                        type_params: vec![],
+                        constraints: vec![],
+                        params: params_with_this,
+                        return_type: Some(Type::Unit),
+                        throws: None,
+                        body: expanded_body,
+                        extern_import: None,
+                    });
+                }
             }
         }
         out
@@ -2124,7 +2445,12 @@ fn lower_program_with(
     let mut lambda_localfns: Vec<Function> = Vec::new();
     let mut localfn_caps: HashMap<String, Vec<(String, Type)>> = HashMap::new();
     let mut localfn_refcaps: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut localfn_infos: HashMap<String, HashMap<String, LocalFuncInfo>> = HashMap::new();
+    let mut localfn_infos: HashMap<String, HashMap<String, Vec<LocalFuncInfo>>> = HashMap::new();
+    // w147a：合成函数名 → 捕获局部函数的 (捕获槽名, 原函数名, 声明信息) 列表。
+    // 捕获分析阶段记录（不受函数体内同名嵌套声明遮蔽），lower_function 据此
+    // 在函数体内按名注册捕获到的（多重）重载闭包槽。
+    let mut localfn_cap_infos: HashMap<String, Vec<(String, String, LocalFuncInfo)>> =
+        HashMap::new();
     // w118b：局部函数声明节点地址 → 自身合成信息（同一函数内重名声明的声明点
     // 据此取得各自的闭包信息，避免 last-wins 串味）。
     let mut localfn_by_decl: HashMap<usize, LocalFuncInfo> = HashMap::new();
@@ -2149,6 +2475,7 @@ fn lower_program_with(
                 &mut localfn_caps,
                 &mut localfn_refcaps,
                 &mut localfn_infos,
+                &mut localfn_cap_infos,
                 &mut localfn_by_decl,
                 &mut localfn_boxed,
                 class_ctx.as_ref().map(|(c, s)| (c.as_str(), *s)),
@@ -2246,26 +2573,45 @@ fn lower_program_with(
             // 每个函数用独立的外层局部类型作用域做 λ 捕获分析；λ 合成函数还需
             // 把自身捕获名纳入作用域，使嵌套 λ 能继续捕获外层 λ 的捕获（捕获链）。
             let mut fctx = type_ctx.clone();
-            // w91a(g08)：外层（含合成链）已声明的局部函数名以函数值入作用域，
-            // 使 λ 体内直接调用外层局部函数成为可捕获的闭包对象值。
-            // 先于 collect_locals_from_function 加入，局部同名 let/var 仍可遮蔽。
-            for (n, info) in visible_local_funcs(&func.name, &localfn_infos, &synthetic_owner) {
-                if !fctx.locals.contains_key(n.as_str()) {
-                    fctx.add_local(n, local_fn_ast_type(&info));
-                }
-            }
-            fctx.collect_locals_from_function(&func);
-            fctx.lambda_owner_class = owner_class.clone();
-            fctx.lambda_static_class = static_owner.clone();
+            // 自身捕获名入作用域（捕获链：嵌套 λ 可继续捕获外层 λ 的捕获）。
             if let Some(caps) = caps_by_name.get(&func.name) {
                 for (cn, ct) in caps {
                     fctx.add_local(cn.clone(), ct.clone());
                 }
             }
+            // w91a(g08)：外层（含合成链）已声明的局部函数名以函数值入作用域，
+            // 使 λ 体内直接调用外层局部函数成为可捕获的闭包对象值。
+            // 先于 collect_locals_from_function 加入，局部同名 let/var 仍可遮蔽。
+            // w149a：以「可见局部函数（跨作用域合并后的最后实例）」覆盖捕获表
+            // (caps_by_name) 与全局 type_ctx 的同名陈旧条目——捕获表记录的是
+            // 声明点外层实例类型，本体内同名新增 arity 的声明才是 λ 体内的最后
+            // 可见实例。若不覆盖，λ 捕获展开的「locals 类型 == 可见局部函数签名」
+            // 判定失败 → λ 捕获槽不展开，而创建点（local_fn_bindings）已展开
+            // → 闭包布局错位（call_indirect 失配 trap）。
+            for (n, info) in visible_local_funcs(&func.name, &localfn_infos, &synthetic_owner) {
+                fctx.add_local(n, local_fn_ast_type(&info));
+            }
+            fctx.lambda_owner_class = owner_class.clone();
+            fctx.lambda_static_class = static_owner.clone();
+            fctx.collect_locals_from_function(&func);
             let parent_mut = mut_by_func.get(&func.name).cloned().unwrap_or_default();
             let before = lambda_caps_list.len();
             for stmt in &func.body {
                 collect_lambdas_from_stmt(stmt, &mut lambda_counter, &mut lambda_funcs, &mut lambda_caps_list, &fctx);
+            }
+            // w148b：λ 按名捕获的局部函数若是重载（本例所在作用域可见多个实例），
+            // 按 `name__ov{i}` 多槽展开并登记该 λ 的 cap_infos。
+            {
+                let vis_for_lambda = visible_local_funcs_multi(&func.name, &localfn_infos, &synthetic_owner);
+                for (lname, caps) in &mut lambda_caps_list[before..] {
+                    expand_lambda_localfn_caps(
+                        caps,
+                        &vis_for_lambda,
+                        &fctx.locals,
+                        lname,
+                        &mut localfn_cap_infos,
+                    );
+                }
             }
             for (name, caps) in &lambda_caps_list[before..] {
                 caps_by_name.insert(name.clone(), caps.clone());
@@ -2368,6 +2714,7 @@ fn lower_program_with(
                 &mut localfn_caps,
                 &mut localfn_refcaps,
                 &mut localfn_infos,
+                &mut localfn_cap_infos,
                 &mut localfn_by_decl,
                 &mut localfn_boxed,
                 class_ctx,
@@ -2618,6 +2965,14 @@ fn lower_program_with(
         // w128c：修订版整数 parse（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__parse_int_i8", "__parse_int_i16", "__parse_int_i32", "__parse_int_i64",
         "__parse_int_u8", "__parse_int_u16", "__parse_int_u32", "__parse_int_u64",
+        // w135b：Range 变量切片 step 校验（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__range_step_check",
+        // w143a：Array.copyTo 4 参区间拷贝 / Array.clone(Range) 计数核验
+        // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__arr_copy_to_range", "__arr_range_count",
+        // w146b：用户键 contains/get/remove 的 hashCode 预筛桶查找
+        // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__hashmap_struct_hashop", "__hashset_struct_hashop",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -3084,6 +3439,9 @@ fn lower_program_with(
     // 仅保留出现 ≥2 次的名字，单候选调用点直接走原有 name$arity 路径。
     {
         let mut function_overloads: HashMap<String, Vec<(Vec<Type>, Type, u32)>> = HashMap::new();
+        // b151a：按函数基名的完整形参表重载表（跨 arity，含默认/命名形参）。
+        let mut function_overloads_named:
+            HashMap<String, Vec<(Vec<crate::ast::Param>, Type, u32)>> = HashMap::new();
         for (i, func) in all_funcs.iter().enumerate() {
             if func.name.starts_with("__") && func.name.ends_with("_init") {
                 continue;
@@ -3096,12 +3454,17 @@ fn lower_program_with(
             let key = format!("{}${}", func.name, func.params.len());
             function_overloads.entry(key).or_default().push((
                 func.params.iter().map(|p| p.ty.clone()).collect(),
-                ret,
+                ret.clone(),
                 import_offset + i as u32,
             ));
+            function_overloads_named
+                .entry(func.name.clone())
+                .or_default()
+                .push((func.params.clone(), ret, import_offset + i as u32));
         }
         function_overloads.retain(|_, v| v.len() > 1);
         type_ctx.function_overloads = function_overloads;
+        type_ctx.function_overloads_named = function_overloads_named;
     }
 
     // w56a：类名集合（区分 class/struct 值语义）、static 字段类型表（class → field
@@ -3321,8 +3684,13 @@ fn lower_program_with(
                 Some(f) => &f.body,
                 None => continue,
             };
-            if let Some(lname) = find_returned_local_fn(body, infos) {
-                if let Some(fty) = localfn_type_of.get(&infos[&lname].synthetic_name) {
+            // w147a：多实例表按名取 last-wins 视图（返回函数值语义维持旧行为）。
+            let infos_single: HashMap<String, LocalFuncInfo> = infos
+                .iter()
+                .filter_map(|(k, v)| v.last().map(|i| (k.clone(), i.clone())))
+                .collect();
+            if let Some(lname) = find_returned_local_fn(body, &infos_single) {
+                if let Some(fty) = localfn_type_of.get(&infos_single[&lname].synthetic_name) {
                     func_return_types.insert(enclosing.clone(), fty.clone());
                 }
             }
@@ -3390,6 +3758,9 @@ fn lower_program_with(
     // 无法虚派发到最派生默认实现（静态解析到该接口自身默认体，D2）。
     // 以接口名为 key 插入其父接口，供 is_subtype/resolve_class_method 沿链上溯。
     for it in &program.interfaces {
+        // w141c：登记接口名，供运算符重载降低区分「接口静态类型」（走虚派发）
+        // 与具体类/结构体（静态解析到自身 op_*）。
+        class_dispatch.iface_names.insert(it.name.clone());
         let e = class_dispatch.supers.entry(it.name.clone()).or_insert_with(Vec::new);
         // w75b（项 4）：接口类型参数名同样登记，供方法模板签名代入。
         class_dispatch
@@ -3400,6 +3771,28 @@ fn lower_program_with(
                 e.push(p.clone());
             }
         }
+        // w138a：父接口泛型实参（`III<T> <: II<T>`），供迭代器元素类型沿接口
+        // 继承链代换解析（supertype_args 只登记类）。
+        let mut pe: Vec<(String, Vec<Type>)> = Vec::new();
+        for (i, p) in it.parents.iter().enumerate() {
+            let args = match it.parent_types.get(i) {
+                Some(crate::ast::Type::Struct(_, a)) => a.clone(),
+                _ => vec![],
+            };
+            pe.push((p.clone(), args));
+        }
+        class_dispatch.iface_parent_args.insert(it.name.clone(), pe);
+    }
+    // w139a：登记用户 Iterable 实现的 `iterator()` 产出物形态（见
+    // `iter_producer_builtin`）。在类/接口层次图（supers/supertype_args）建好后进行。
+    {
+        let mut kinds: HashMap<String, bool> = HashMap::new();
+        for c in &program.classes {
+            if let Some(k) = classify_iter_producer(&class_dispatch, program, &c.name, 0) {
+                kinds.insert(c.name.clone(), k == IterProducerKind::Builtin);
+            }
+        }
+        class_dispatch.iter_producer_builtin = kinds;
     }
     // w67a：结构体实现的接口（`struct Wrap<T> <: Container<T>`）。解析器把结构体的
     // `<: I1 & I2` 记入 constraints（param = 结构体名，bounds = 接口名）。结构体实例
@@ -3577,7 +3970,7 @@ fn lower_program_with(
         let lambda_base = global_lambda_offset;
         global_lambda_offset += lambda_counts[fi];
         // w91a(g08)：λ / 嵌套局部函数继承外层已声明的局部函数表（内层优先）。
-        let func_localfns = visible_local_funcs(&func.name, &localfn_infos, &synthetic_owner);
+        let func_localfns = visible_local_funcs_multi(&func.name, &localfn_infos, &synthetic_owner);
         // w124a：逐函数按声明属性选择溢出策略；λ / 局部函数沿合成链继承外层声明。
         let func_overflow_mode =
             function_overflow_mode_with_owner(&program.attr_meta, &func.name, &synthetic_owner);
@@ -3617,6 +4010,7 @@ fn lower_program_with(
             localfn_refcaps.get(&func.name).unwrap_or(&empty_set),
             localfn_boxed.get(&func.name).unwrap_or(&empty_set),
             &func_localfns,
+            &localfn_cap_infos,
             &localfn_by_decl,
             &class_dispatch,
             &static_prop_getters,
@@ -4225,7 +4619,9 @@ fn collect_local_funcs_closure(
     out_funcs: &mut Vec<Function>,
     out_caps: &mut HashMap<String, Vec<(String, Type)>>,
     out_refcaps: &mut HashMap<String, HashSet<String>>,
-    out_infos: &mut HashMap<String, HashMap<String, LocalFuncInfo>>,
+    out_infos: &mut HashMap<String, HashMap<String, Vec<LocalFuncInfo>>>,
+    // w147a：合成函数名 → 捕获局部函数信息（捕获槽名、原函数名、声明信息）。
+    out_cap_infos: &mut HashMap<String, Vec<(String, String, LocalFuncInfo)>>,
     // w118b：声明节点地址 → 自身合成信息（重名声明按节点区分）。
     out_by_decl: &mut HashMap<usize, LocalFuncInfo>,
     out_boxed: &mut HashMap<String, HashSet<String>>,
@@ -4284,17 +4680,50 @@ fn collect_local_funcs_closure(
                 // w91a(g08)：外层作用域中已声明的局部函数名以函数值参与本函数的
                 // 自由变量分析——`func g() { f() }` / λ 体内调用外层局部函数 f 时，
                 // 先前因 f 不在 ctx.locals 中而未捕获，调用点解析不到（Nop）。
+                // w147a：可见局部函数按「名 → 重载列表」展开。同名重载整体捕获：
+                // 重载数 > 1 时每个实例用独立捕获名 `name__ov{i}`（捕获槽并存），
+                // 单实例仍沿用原名以兼容既有调用路径。
+                let vis_multi = visible_local_funcs_multi(enclosing, out_infos, out_owners);
+                // w148b：本作用域内声明的局部函数名（跨作用域重载合并时，这些
+                // 名字即使出现在 bound 中也不能整名屏蔽外层同名重载）。
+                let mut scope_localfns: HashSet<String> = HashSet::new();
+                collect_scope_localfn_names(&f.body, &mut scope_localfns);
+                let mut cap_infos_entry: Vec<(String, String, LocalFuncInfo)> = Vec::new();
                 let ctx_vis = {
                     let mut c = ctx.clone();
-                    for (n, info) in visible_local_funcs(enclosing, out_infos, out_owners) {
+                    for (n, infos) in &vis_multi {
                         if !c.locals.contains_key(n.as_str()) {
-                            c.add_local(n, local_fn_ast_type(&info));
+                            if let Some(info) = infos.last() {
+                                c.add_local(n.clone(), local_fn_ast_type(info));
+                            }
                         }
                     }
                     c
                 };
                 for name in &used {
-                    if bound.iter().any(|b| b == name) {
+                    let is_scope_localfn = scope_localfns.contains(name.as_str());
+                    // 普通 let/var/形参绑定的同名变量整名遮蔽外层局部函数。
+                    if bound.iter().any(|b| b == name) && !is_scope_localfn {
+                        continue;
+                    }
+                    if let Some(infos) = vis_multi.get(name) {
+                        let multi = infos.len() > 1;
+                        for (i, info) in infos.iter().enumerate() {
+                            let cap_name = if multi {
+                                format!("{}__ov{}", name, i)
+                            } else {
+                                name.clone()
+                            };
+                            if caps.iter().any(|(n, _)| n == &cap_name) {
+                                continue;
+                            }
+                            caps.push((cap_name.clone(), local_fn_ast_type(info)));
+                            cap_infos_entry.push((cap_name, name.clone(), info.clone()));
+                        }
+                        continue;
+                    }
+                    // 本作用域声明了同名局部函数、外层无同名实例：不捕获。
+                    if is_scope_localfn {
                         continue;
                     }
                     if caps.iter().any(|(n, _)| n == name) {
@@ -4345,6 +4774,9 @@ fn collect_local_funcs_closure(
                     // 局部函数名作为函数值捕获时构造 Function 类型。
                     params: f.params.iter().map(|p| p.ty.clone()).collect(),
                     ret: f.return_type.clone(),
+                    // w146a：保留完整形参定义（名字 / 默认值 / 命名标记），供
+                    // 闭包调用点补全默认实参与按名匹配。
+                    param_defs: f.params.clone(),
                 };
                 out_caps.insert(synth_name.clone(), caps.clone());
                 out_refcaps.insert(synth_name.clone(), ref_caps.clone());
@@ -4354,10 +4786,14 @@ fn collect_local_funcs_closure(
                     .extend(ref_caps.iter().cloned());
                 // w118b：按声明节点地址登记自身信息（同名声明互不覆盖）。
                 out_by_decl.insert(f as *const crate::ast::Function as usize, info.clone());
+                cap_infos_entry.push((f.name.clone(), f.name.clone(), info.clone()));
+                out_cap_infos.insert(synth_name.clone(), cap_infos_entry.clone());
                 out_infos
                     .entry(enclosing.to_string())
                     .or_default()
-                    .insert(f.name.clone(), info);
+                    .entry(f.name.clone())
+                    .or_default()
+                    .push(info);
                 out_funcs.push(synth_fn);
                 // ── 嵌套局部函数：以本合成函数为新的 enclosing 作用域递归 ──
                 let mut sub_ctx = ctx.clone();
@@ -4380,6 +4816,7 @@ fn collect_local_funcs_closure(
                     out_caps,
                     out_refcaps,
                     out_infos,
+                    out_cap_infos,
                     out_by_decl,
                     out_boxed,
                     class_ctx,
@@ -4404,6 +4841,7 @@ fn collect_local_funcs_closure(
                         out_caps,
                         out_refcaps,
                         out_infos,
+                        out_cap_infos,
                         out_by_decl,
                         out_boxed,
                         class_ctx,
@@ -4426,26 +4864,124 @@ fn local_fn_ast_type(info: &LocalFuncInfo) -> Type {
 
 /// w91a(g08)：某函数可见的局部函数表——先取自身声明层，再沿合成链（λ / 局部
 /// 函数的声明点外层）向外逐层并入外层已声明的局部函数；内层同名优先。
+/// w147a：解析重载局部函数的捕获槽名 `name__ov{i}` → (name, i)。
+pub(crate) fn parse_overload_cap_name(cap: &str) -> Option<(&str, usize)> {
+    let pos = cap.rfind("__ov")?;
+    let idx_s = &cap[pos + 4..];
+    if idx_s.is_empty() || !idx_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Option::None;
+    }
+    idx_s.parse::<usize>().ok().map(|i| (&cap[..pos], i))
+}
+
 fn visible_local_funcs(
     fname: &str,
-    localfn_infos: &HashMap<String, HashMap<String, LocalFuncInfo>>,
+    localfn_infos: &HashMap<String, HashMap<String, Vec<LocalFuncInfo>>>,
     owner_of: &HashMap<String, String>,
 ) -> HashMap<String, LocalFuncInfo> {
-    let mut out: HashMap<String, LocalFuncInfo> = HashMap::new();
+    // w147a：按名 last-wins 视图（保持既有调用点语义）。
+    visible_local_funcs_multi(fname, localfn_infos, owner_of)
+        .into_iter()
+        .filter_map(|(k, v)| v.last().map(|i| (k, i.clone())))
+        .collect()
+}
+
+/// w147a：某函数可见的局部函数重载表（名 → 声明顺序的实例列表）。
+///
+/// w148b：cjc 的重载是「跨作用域合并」而非整名遮蔽——内层同名声明只遮蔽**同签名**
+/// 的外层实例，不同 arity / 参数类型的同名重载仍然叠加（`outer f(Int64)` 与
+/// `inner f(Int64,Int64)` 两个实例在 inner 体内都可用）。因此这里按「最外层→最内层」
+/// 依次拼接各作用域的同名实例，不做整名遮蔽（同签名的遮蔽交给调用点决议的最后
+/// 声明优先规则）。顺序之所以必须是外→内：合成函数体的局部函数绑定槽依次是
+/// 「捕获到的外层实例（prologue）→ 本体内声明实例」，与捕获槽名 `name__ov{i}` 的
+/// 下标一一对应（`lower_local_func_decl` 按 idx 取声明点绑定表）。
+fn visible_local_funcs_multi(
+    fname: &str,
+    localfn_infos: &HashMap<String, HashMap<String, Vec<LocalFuncInfo>>>,
+    owner_of: &HashMap<String, String>,
+) -> HashMap<String, Vec<LocalFuncInfo>> {
+    // 合成链（最内层 → 最外层），随后反转为最外层 → 最内层拼接。
+    let mut chain: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut cur = Some(fname.to_string());
     while let Some(n) = cur {
         if !seen.insert(n.clone()) {
             break;
         }
-        if let Some(infos) = localfn_infos.get(&n) {
-            for (k, v) in infos {
-                out.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-        }
+        chain.push(n.clone());
         cur = owner_of.get(&n).cloned();
     }
+    let mut out: HashMap<String, Vec<LocalFuncInfo>> = HashMap::new();
+    for n in chain.iter().rev() {
+        if let Some(infos) = localfn_infos.get(n) {
+            for (k, v) in infos {
+                out.entry(k.clone()).or_default().extend(v.iter().cloned());
+            }
+        }
+    }
     out
+}
+
+/// w148b：λ 捕获同名局部函数重载时按多重槽展开。
+///
+/// 与嵌套局部函数一致：`{ => f(4) + f(5,6) }` 中 f 有 2 个重载时，λ 需按
+/// `f__ov{i}` 分别捕获每个重载的闭包对象（单槽只能存 last-wins 的一个，导致
+/// 另一 arity 的调用绑错槽）。展开仅针对确实来自「可见局部函数」的捕获名
+/// （其静态类型等于局部函数签名），普通函数类型变量不受影响。展开出的
+/// `(捕获槽名, 原函数名, 声明信息)` 记入该 λ 合成函数的 cap_infos，供
+/// `lower_function` 在 λ 体内按名注册多槽绑定。
+pub(crate) fn expand_lambda_localfn_caps(
+    caps: &mut Vec<(String, Type)>,
+    vis: &HashMap<String, Vec<LocalFuncInfo>>,
+    locals: &HashMap<String, Type>,
+    lambda_name: &str,
+    cap_infos: &mut HashMap<String, Vec<(String, String, LocalFuncInfo)>>,
+) {
+    let mut expanded: Vec<(String, Type)> = Vec::with_capacity(caps.len());
+    let mut entries: Vec<(String, String, LocalFuncInfo)> = Vec::new();
+    for (name, ty) in caps.drain(..) {
+        if let Some(infos) = vis.get(&name) {
+            let is_localfn = infos
+                .last()
+                .map(|i| locals.get(&name) == Some(&local_fn_ast_type(i)))
+                .unwrap_or(false);
+            if is_localfn && infos.len() > 1 {
+                for (i, info) in infos.iter().enumerate() {
+                    let cap_name = format!("{}__ov{}", name, i);
+                    expanded.push((cap_name.clone(), local_fn_ast_type(info)));
+                    entries.push((cap_name, name.clone(), info.clone()));
+                }
+                continue;
+            }
+        }
+        expanded.push((name, ty));
+    }
+    if !entries.is_empty() {
+        cap_infos.insert(lambda_name.to_string(), entries);
+    }
+    *caps = expanded;
+}
+
+/// w148b：收集当前函数作用域内声明的局部函数名（含 if/while/match 等内嵌块，
+/// 但不进入嵌套局部函数 / λ 的体——它们各属独立作用域）。用于判断某个自由名
+/// 是由「本作用域的同名局部函数声明」绑定（此时仍需按跨作用域重载合并捕获
+/// 外层不同签名的实例），还是由普通 let/var/形参绑定（此时外层同名一律不可见）。
+fn collect_scope_localfn_names(stmts: &[crate::ast::Stmt], out: &mut HashSet<String>) {
+    use crate::ast::Stmt;
+    for s in stmts {
+        match s {
+            Stmt::LocalFunc(f) => {
+                out.insert(f.name.clone());
+            }
+            _ => {
+                let mut blocks: Vec<&[Stmt]> = Vec::new();
+                for_each_nested_stmt_block(s, &mut |b| blocks.push(b));
+                for b in blocks {
+                    collect_scope_localfn_names(b, out);
+                }
+            }
+        }
+    }
 }
 
 fn collect_lambdas_from_stmt(
@@ -6071,12 +6607,12 @@ fn expr_uses_exception(e: &crate::ast::Expr) -> bool {
     match e {
         Expr::Throw(_) => true,
         Expr::Call { name, args, named_args, .. } => {
-            name == "Exception"
+            is_builtin_exc_name(name)
                 || args.iter().any(expr_uses_exception)
                 || named_args.iter().any(|(_, a)| expr_uses_exception(a))
         }
         Expr::ConstructorCall { name, args, named_args, .. } => {
-            name == "Exception"
+            is_builtin_exc_name(name)
                 || args.iter().any(expr_uses_exception)
                 || named_args.iter().any(|(_, a)| expr_uses_exception(a))
         }
@@ -6210,7 +6746,113 @@ pub(crate) const BUILTIN_EXCEPTION_SUBTYPES: &[&str] = &[
     "NoneValueException",
 ];
 
-/// w61a：合成内建异常子类。无自有字段/方法，继承 Exception 的 `message` 字段
+/// b146c：合成异常类的 `toString()` 方法体 AST。
+///
+/// cjc 1.0.5 实测（std.core `Exception`）：
+/// - `Exception("m").toString()` → `"Exception: m"`；
+/// - 空 message（`Exception("")`）→ `"Exception"`（无冒号/空格）；
+/// - 自定义子类未覆写时继承基类实现（前缀仍是 `Exception`）；
+/// - 内建子类（`OverflowException` 等）各自以自己的类名为前缀
+///   （`OverflowException: m`），空 message 时仅类名。
+///
+/// 方法体：`if (message.size == 0) { return "<name>" }
+///          return "<name>: " + message`
+fn exception_to_string_method(class_name: &str) -> crate::ast::ClassMethod {
+    use crate::ast::{BinOp, ClassMethod, Expr, Function, Param, Stmt, Type, Visibility};
+    let msg = || Expr::Field {
+        object: Box::new(Expr::Var("this".to_string())),
+        field: "message".to_string(),
+    };
+    let size = || Expr::Field {
+        object: Box::new(msg()),
+        field: "size".to_string(),
+    };
+    let func = Function {
+        visibility: Visibility::Public,
+        // 类方法的 lowered 名必须是 `Class.method`（parser 对源码成员做同样
+        // 限定）；裸 `toString` 会被当作全局函数，导致 `Exception.toString`
+        // 解析到用户类的同名覆写（b146c 实测）。
+        name: format!("{}.toString", class_name),
+        type_params: vec![],
+        constraints: vec![],
+        params: vec![Param {
+            name: "this".to_string(),
+            ty: Type::Struct(class_name.to_string(), vec![]),
+            default: None,
+            variadic: false,
+            is_named: false,
+            is_inout: false,
+        }],
+        return_type: Some(Type::String),
+        throws: None,
+        body: vec![
+            Stmt::Expr(Expr::If {
+                cond: Box::new(Expr::Binary {
+                    op: BinOp::Eq,
+                    left: Box::new(size()),
+                    right: Box::new(Expr::Integer(0)),
+                }),
+                then_branch: Box::new(Expr::Block(
+                    vec![Stmt::Return(Some(Expr::String(class_name.to_string())))],
+                    None,
+                )),
+                else_branch: None,
+            }),
+            Stmt::Return(Some(Expr::Binary {
+                op: BinOp::Add,
+                left: Box::new(Expr::String(format!("{}: ", class_name))),
+                right: Box::new(msg()),
+            })),
+        ],
+        extern_import: None,
+        is_const: false,
+        is_unsafe: false,
+        is_c_func: false,
+        is_mut: false,
+    };
+    ClassMethod {
+        override_: false,
+        has_override_kw: false,
+        is_static: false,
+        is_open: true,
+        is_abstract: false,
+        has_body: true,
+        is_prop_mut: false,
+        is_const: false,
+        func,
+    }
+}
+
+/// b146c：合成异常类的 `init(message: String)`（写入继承来的 `message` 字段）。
+/// 内建异常子类此前无构造函数，`OverflowException("ovf")` 的实参被丢弃，
+/// `message` 恒为空指针（cjc：写入 message）。
+fn exception_message_init() -> crate::ast::InitDef {
+    use crate::ast::{AssignTarget, Expr, InitDef, Param, Stmt, Type, Visibility};
+    InitDef {
+        params: vec![Param {
+            name: "message".to_string(),
+            ty: Type::String,
+            default: None,
+            variadic: false,
+            is_named: false,
+            is_inout: false,
+        }],
+        body: vec![Stmt::Assign {
+            target: AssignTarget::Field {
+                object: "this".to_string(),
+                field: "message".to_string(),
+            },
+            value: Expr::Var("message".to_string()),
+        }],
+        member_param_flags: vec![false],
+        member_param_vis: vec![Visibility::Internal],
+        member_param_mut: vec![false],
+        is_const: false,
+        visibility: Visibility::Public,
+    }
+}
+
+/// w61a：合成内建异常子类。继承 Exception 的 `message` 字段
 /// （offset 4，父类 RTTI 头占 4 字节）；仅用于运行期类型 id 与 catch 匹配。
 pub(crate) fn synthetic_exception_subclass(name: &str) -> crate::ast::ClassDef {
     // w65c：cjc 的 OverflowException <: ArithmeticException（溢出属算术异常，
@@ -6234,11 +6876,11 @@ pub(crate) fn synthetic_exception_subclass(name: &str) -> crate::ast::ClassDef {
         implements: vec![],
         supertype_args: vec![],
         fields: vec![],
-        init: None,
-        inits: vec![],
+        init: Some(exception_message_init()),
+        inits: vec![exception_message_init()],
         deinit: None,
         static_init: None,
-        methods: vec![],
+        methods: vec![exception_to_string_method(name)],
         primary_ctor_params: vec![],
         primary_ctor_member_flags: vec![],
     }
@@ -6302,7 +6944,7 @@ pub(crate) fn synthetic_exception_class() -> crate::ast::ClassDef {
         inits: vec![init],
         deinit: None,
         static_init: None,
-        methods: vec![],
+        methods: vec![exception_to_string_method("Exception")],
         primary_ctor_params: vec![],
         primary_ctor_member_flags: vec![],
     }
@@ -6417,6 +7059,7 @@ mod tests {
             &std::collections::HashSet::new(),
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
             &ClassDispatchInfo::default(),
             &std::collections::HashSet::new(),
             crate::chir::lower_expr::OverflowMode::Normal,
@@ -6469,6 +7112,7 @@ mod tests {
             &[],
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &ClassDispatchInfo::default(),
@@ -6577,6 +7221,7 @@ mod tests {
             &[],
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &ClassDispatchInfo::default(),
@@ -7720,8 +8365,88 @@ main() {\n let c = Cache<String, Int64>()\n let n = Node<String, Int64>(\"a\", 1
         assert_eq!(named[0].0, "b");
     }
 
-    // w117b：局部函数可声明在 if/match/try/普通块等表达式内嵌块中，收集遍历
-    // 必须下降进这些块（此前仅循环体被下降，块内 func 从未提升）。
+    /// b137a：struct 的 `this(...)` 委派展开为对目标重载 tail 的直接调用
+    /// （此前保留为 `this` 的 Invoke → call_indirect，运行期 trap）。
+    #[test]
+    fn test_b137a_struct_ctor_expand_direct_tail_call() {
+        let target = w93a_init(
+            vec![w93a_param("x", Type::Int64, None)],
+            vec![Stmt::Assign {
+                target: crate::ast::AssignTarget::Field {
+                    object: "this".to_string(),
+                    field: "a".to_string(),
+                },
+                value: Expr::Var("x".to_string()),
+            }],
+        );
+        let delegating = w93a_init(
+            vec![],
+            vec![Stmt::Expr(Expr::Call {
+                name: "this".to_string(),
+                type_args: None,
+                args: vec![Expr::Integer(42)],
+                named_args: vec![],
+            })],
+        );
+        let inits = vec![target.clone(), delegating.clone()];
+        let (has_deleg, out) = struct_ctor_expand_body("S", 1, &inits[1].body, &inits);
+        assert!(has_deleg, "应识别出 this() 委派");
+        let expected_key = ctor_variant_key(
+            "S",
+            "tail",
+            0,
+            &[ctor_this_param("S"), w93a_param("x", Type::Int64, None)],
+        );
+        let call = out.iter().find_map(|s| match s {
+            Stmt::Expr(Expr::Call { name, args, named_args, .. }) => {
+                Some((name.clone(), args.clone(), named_args.clone()))
+            }
+            _ => None,
+        });
+        let (name, args, named) = call.expect("委派应改写为直接调用");
+        assert_eq!(name, expected_key, "应直接调用目标重载的 __ctor_tail");
+        assert_eq!(args.len(), 2, "首参 this + 位置实参");
+        assert!(
+            matches!(&args[0], Expr::Var(n) if n == "this"),
+            "首参应为 this"
+        );
+        assert!(named.is_empty());
+    }
+
+    /// b137a：真实 lowering 中，含委派的 struct 必须合成 `S.__ctor_tail$*`，
+    /// 且委派入口体不再出现 `this(...)` 的 Invoke 形态（间接调用），只剩对
+    /// tail 的直接 Call。
+    #[test]
+    fn test_b137a_struct_ctor_delegation_synthesizes_tail() {
+        let p = parse_and_lower(
+            "struct S {\n let a: Int64\n init(x: Int64) { this.a = x }\n init() { this(42) }\n}\n\
+             main() { println(S().a) }",
+        );
+        assert!(
+            p.functions.iter().any(|f| f.name.starts_with("S.__ctor_tail")),
+            "应合成 struct 构造 tail 函数"
+        );
+        let entry = p
+            .functions
+            .iter()
+            .find(|f| f.name == "__S_init" && f.params.is_empty())
+            .expect("应存在无参入口 __S_init");
+        // 入口体应包含对 tail 的直接 Call（func_idx 非间接调用形态）。
+        fn block_has_direct_call(b: &crate::chir::CHIRBlock) -> bool {
+            b.stmts.iter().any(|s| match s {
+                crate::chir::CHIRStmt::Expr(e) => {
+                    matches!(e.kind, crate::chir::CHIRExprKind::Call { .. })
+                }
+                _ => false,
+            })
+        }
+        assert!(
+            block_has_direct_call(&entry.body),
+            "入口体应含直接 Call（tail 委派），而非 call_indirect"
+        );
+    }
+
+    // w117b：局部函数可声明在 if/match/try/普通块等表达式内嵌块中，收集遍历    // 必须下降进这些块（此前仅循环体被下降，块内 func 从未提升）。
     #[test]
     fn test_w117b_nested_block_walk_finds_localfunc() {
         let lf = make_func(

@@ -25,7 +25,7 @@ main() {
     let i: Int64 = 7
     let fv = i.toFloat64()
     // fv 应该是 Float64 类型; 7.0 或 7.000000 均可接受
-    let fv_as_int = fv as Int64
+    let fv_as_int = Int64(fv)
     println(fv_as_int) // expect: 7 (验证 toFloat64 值正确)
 
     let pi: Float64 = 3.14

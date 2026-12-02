@@ -176,6 +176,15 @@ pub struct TypeInferenceContext {
     /// 精确推断（ArrayList<T_ref>.get/remove/first/last → T/Option<T>）；默认路径
     /// 保持历史保守推断（Int64），保证产物逐字节一致。
     pub gc_mode: bool,
+
+    /// b151a：按**函数基名**（不含 `$arity`）汇总的同名重载候选，覆盖不同
+    /// arity 的声明（含带默认值形参的重载）。每项为 `(形参表, 返回类型,
+    /// 函数索引)`。`function_overloads` 以 `name$arity` 为键，跨 arity 的重载
+    /// （如 `f(Int8)` / `f(String, off!: Int64 = 0)`）互不可见，且命名实参缺失
+    /// 时无法按声明序补默认值；调用点用本表按实参形状（位置/命名/缺省）做完整
+    /// 重载决议，并在静态调用补默认值时直接取形参的默认表达式。
+    pub function_overloads_named:
+        HashMap<String, Vec<(Vec<crate::ast::Param>, Type, u32)>>,
 }
 
 impl TypeInferenceContext {
@@ -205,6 +214,7 @@ impl TypeInferenceContext {
             lambda_owner_class: None,
             function_overloads: HashMap::new(),
             gc_mode: crate::chir::gc::gc_mode(),
+            function_overloads_named: HashMap::new(),
         }
     }
 
@@ -726,6 +736,23 @@ impl TypeInferenceContext {
             Expr::Binary { op, left, right } => {
                 let left_ty = self.infer_expr(left)?;
                 let right_ty = self.infer_expr(right)?;
+                // w139c：无后缀浮点字面量按对侧 Float32/Float16 上下文定型。
+                // cjc 1.0.5 实测 `let m: Float32 = …; m * 1.5` 以 f32 计算、结果
+                // 为 f32（字面量在任意一侧，`1.5 * m` 亦然）；此前字面量默认
+                // Float64，使整个表达式按 f64 计算（大数不溢出为 inf、精度口径
+                // 与 cjc 不同）。
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+                    if Self::is_ctx_float_literal(left)
+                        && matches!(right_ty, Type::Float32 | Type::Float16)
+                    {
+                        return Ok(right_ty);
+                    }
+                    if Self::is_ctx_float_literal(right)
+                        && matches!(left_ty, Type::Float32 | Type::Float16)
+                    {
+                        return Ok(left_ty);
+                    }
+                }
                 self.infer_binary_result(op, &left_ty, &right_ty)
             }
 
@@ -933,6 +960,18 @@ impl TypeInferenceContext {
                 if let Expr::Var(n) = object.as_ref() {
                     if n == "String" && method == "join" && args.len() == 1 {
                         return Ok(Type::String);
+                    }
+                }
+                // w139c：core 浮点类型的静态 `Float64.max/min(a, b, ...)` → 同类型。
+                // cjc 1.0.5 实测：首参 + 变长尾参（≥2 个实参），NaN 参与时结果为 NaN。
+                if let Expr::Var(n) = object.as_ref() {
+                    if args.len() >= 2 && (method == "max" || method == "min") {
+                        match n.as_str() {
+                            "Float16" => return Ok(Type::Float16),
+                            "Float32" => return Ok(Type::Float32),
+                            "Float64" => return Ok(Type::Float64),
+                            _ => {}
+                        }
                     }
                 }
                 // w127a：以可选链为接收者的普通方法调用是链续段——在链的当前值
@@ -1276,6 +1315,19 @@ impl TypeInferenceContext {
             // 兜底生成 → 载荷恒 0。仅对 Any 源 + 内建/已知用户类型目标返回
             // Option<T>；其余保持原保守行为（Int32）。
             Expr::Cast { expr: inner, target_ty } => {
+                // w152b：源为完全静态的值语义类型、目标为内建标量时，`as` 恒为
+                // Option<T>（同型 Some、异型 None，见 lower_static_builtin_as）。
+                if let Some(target_norm) =
+                    crate::chir::types::normalize_builtin_scalar_ty(target_ty)
+                {
+                    if let Ok(src) = self.infer_expr(inner) {
+                        let src_norm = crate::chir::types::normalize_builtin_scalar_ty(&src)
+                            .unwrap_or(src);
+                        if crate::chir::types::is_static_value_ty(&src_norm) {
+                            return Ok(Type::Option(Box::new(target_norm)));
+                        }
+                    }
+                }
                 let any_src = matches!(
                     self.infer_expr(inner),
                     Ok(Type::Struct(ref n, ref a)) if n == "Any" && a.is_empty()
@@ -1355,6 +1407,17 @@ impl TypeInferenceContext {
                 }
             }
             _ => self.infer_expr(expr),
+        }
+    }
+
+    /// w139c：无后缀浮点字面量（`1.5`，含前置负号 `-1.5`）。其具体浮点类型由
+    /// 上下文决定——cjc 1.0.5 允许被对侧 Float32/Float16 操作数定型为对应类型
+    /// （显式后缀 `1.5f64` 不在此列，与 Float32 混用会被两者共同拒收）。
+    fn is_ctx_float_literal(e: &Expr) -> bool {
+        match e {
+            Expr::Float(_) => true,
+            Expr::Unary { op: UnaryOp::Neg, expr } => matches!(**expr, Expr::Float(_)),
+            _ => false,
         }
     }
 
@@ -1607,7 +1670,24 @@ impl TypeInferenceContext {
                 // w54b: String API 余项
                 "trimAscii" | "toAsciiLower" | "toAsciiUpper"
                 | "padStart" | "padEnd" => return Ok(Type::String),
-                "split" | "lines" => return Ok(Type::Array(Box::new(Type::String))),
+                // w140c: trim 家族的方向变体与 removePrefix/removeSuffix 均返回 String
+                "trimStart" | "trimEnd" | "trimAsciiStart" | "trimAsciiEnd"
+                | "removePrefix" | "removeSuffix" => return Ok(Type::String),
+                "split" => return Ok(Type::Array(Box::new(Type::String))),
+                // w143b：cjc 1.0.5 的 lines()/runes()/iterator() 返回 Iterator<…>，
+                // 不再视为裸数组（lower_expr 同步以迭代器三元组包装，见三条分支）。
+                "lines" => {
+                    return Ok(Type::Struct(
+                        "Iterator".to_string(),
+                        vec![Type::String],
+                    ))
+                }
+                "runes" => {
+                    return Ok(Type::Struct("Iterator".to_string(), vec![Type::Rune]))
+                }
+                "iterator" => {
+                    return Ok(Type::Struct("Iterator".to_string(), vec![Type::UInt8]))
+                }
                 // w75b（项 4）：String.size() 返回 Int64（此前缺项落 Int32 兜底，
                 // 使 `s => s.size` 的 λ 返回类型被误判，方法级类型实参推断失败）。
                 "size" | "count" => return Ok(Type::Int64),
@@ -1618,6 +1698,8 @@ impl TypeInferenceContext {
                 // 与 cjc 对齐，不再用 i64 -1 哨兵。
                 // w52b: lastIndexOf 同返回 Option<Int64>（UInt8/String 重载均如此）。
                 "indexOf" | "lastIndexOf" => return Ok(Type::Option(Box::new(Type::Int64))),
+                // b136c：String.get(i) 返回 Option<UInt8>（越界/负下标 → None）。
+                "get" => return Ok(Type::Option(Box::new(Type::UInt8))),
                 "isEmpty" | "isBlank" | "contains" | "startsWith" | "endsWith" => {
                     return Ok(Type::Bool)
                 }
@@ -1638,7 +1720,7 @@ impl TypeInferenceContext {
                 // w134b：cjc 1.0.5 的 Array.get 返回 Option<T>（动态越界 → None）。
                 "get" => return Ok(Type::Option(elem.clone())),
                 "contains" => return Ok(Type::Bool),
-                "reverse" | "fill" => return Ok(Type::Unit),
+                "reverse" | "fill" | "swap" | "copyTo" => return Ok(Type::Unit),
                 "slice" | "concat" | "clone" => return Ok(Type::Array(elem.clone())),
                 "toArray" => return Ok(Type::Array(elem.clone())),
                 "size" | "count" => return Ok(Type::Int64),
@@ -3470,9 +3552,18 @@ mod tests {
             ctx.infer_expr(&m("split", vec![Expr::String(",".into())], vec![])).unwrap(),
             Type::Array(Box::new(Type::String))
         );
+        // w143b：lines()/runes()/iterator() 返回 Iterator<…>（不再视为裸数组）。
         assert_eq!(
             ctx.infer_expr(&m("lines", vec![], vec![])).unwrap(),
-            Type::Array(Box::new(Type::String))
+            Type::Struct("Iterator".to_string(), vec![Type::String])
+        );
+        assert_eq!(
+            ctx.infer_expr(&m("runes", vec![], vec![])).unwrap(),
+            Type::Struct("Iterator".to_string(), vec![Type::Rune])
+        );
+        assert_eq!(
+            ctx.infer_expr(&m("iterator", vec![], vec![])).unwrap(),
+            Type::Struct("Iterator".to_string(), vec![Type::UInt8])
         );
         assert_eq!(ctx.infer_expr(&m("trimAscii", vec![], vec![])).unwrap(), Type::String);
         assert_eq!(ctx.infer_expr(&m("toAsciiLower", vec![], vec![])).unwrap(), Type::String);

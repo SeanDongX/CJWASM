@@ -366,11 +366,15 @@ pub struct NestedTagCheck {
 /// `ptr_path` 语义同 [`PayloadBind::ptr_path`]；在末端指针 + `value_off` 处按
 /// `wasm_ty` 读取并与 `value` 整数比较。
 #[derive(Debug, Clone)]
+/// w148a：`str_value` 为 `Some` 时表示字符串常量载荷（`case S("abc")`），
+/// 在末端 + `value_off` 处读字符串指针并与 intern 地址按内容比较（忽略
+/// `value`/`wasm_ty`）。
 pub struct PayloadLitCheck {
     pub ptr_path: Vec<u32>,
     pub value_off: u32,
     pub value: i64,
     pub wasm_ty: wasm_encoder::ValType,
+    pub str_value: Option<String>,
 }
 
 /// §10：`Any` 盒载荷族（对应 GC struct 的载荷字段与 wasm 槽类型）。
@@ -496,6 +500,15 @@ pub enum CHIRTuplePatElem {
     /// 给出元组分量下标：对象指针 ptr+4 读出元组指针，再按 `payload_elem*8`
     /// 读该分量。`None` 表示单值载荷（直接读 ptr+4）。
     VariantPayload { path: Vec<usize>, local_idx: u32, wasm_ty: wasm_encoder::ValType, payload_elem: Option<usize> },
+    /// w148a：元组元素为字符串常量模式（`case ("abc", _)`，含嵌套层）。
+    /// 槽内存字符串指针，按内容比较（intern 字符串地址 + `__checked_str_eq`）。
+    /// 此前该形态落入 `Wildcard`，令任何元组都命中，例如 `case ("", _)` 误匹配
+    /// 非空名字。
+    StringLiteral { path: Vec<usize>, value: String },
+    /// w148a：元组元素为浮点常量模式（`case (_, 0.5)`，含嵌套层）。按 `wasm_ty`
+    /// 为 F32/F64 读取槽值并比较（F32 常量由 f64 收窄）。此前该形态落入
+    /// `Wildcard`，令浮点常量臂恒命中。
+    FloatLiteral { path: Vec<usize>, value: f64, wasm_ty: wasm_encoder::ValType },
 }
 
 
@@ -516,6 +529,7 @@ pub enum StructPatternField {
 #[derive(Debug, Clone)]
 pub enum CHIRLiteral {
     Integer(i64),
+    Float(f64),
     Bool(bool),
     String(String),
 }
@@ -623,6 +637,92 @@ impl CHIRBlock {
             result: Some(Box::new(expr)),
         }
     }
+}
+
+/// w152b：把内建标量类型规范化到 `Type` 的专用变体。
+///
+/// 解析器通常直接产生 `Type::Int64` / `Type::String` 等，但类型实参、限定名或
+/// 单态化后的形态可能是 `Struct("Int64", [])` / `Qualified(["std","core","Int64"])`。
+/// 识别这些别名形态并返回规范内建类型，供 `as` 静态判型比对（`as` 的语义是
+/// 类型判定：同型 `Some`、异型 `None`）。非内建标量返回 `None`。
+pub(crate) fn normalize_builtin_scalar_ty(t: &Type) -> Option<Type> {
+    let name: Option<&str> = match t {
+        Type::Struct(n, a) if a.is_empty() => Some(n.as_str()),
+        Type::Qualified(parts) => parts.last().map(|s| s.as_str()),
+        _ => None,
+    };
+    if let Some(name) = name {
+        let canon = match name {
+            "Int8" => Type::Int8,
+            "Int16" => Type::Int16,
+            "Int32" => Type::Int32,
+            "Int64" => Type::Int64,
+            "IntNative" => Type::IntNative,
+            "UInt8" => Type::UInt8,
+            "UInt16" => Type::UInt16,
+            "UInt32" => Type::UInt32,
+            "UInt64" => Type::UInt64,
+            "UIntNative" => Type::UIntNative,
+            "Float16" => Type::Float16,
+            "Float32" => Type::Float32,
+            "Float64" => Type::Float64,
+            "Rune" => Type::Rune,
+            "Bool" => Type::Bool,
+            "String" => Type::String,
+            _ => return None,
+        };
+        return Some(canon);
+    }
+    match t {
+        Type::Int8
+        | Type::Int16
+        | Type::Int32
+        | Type::Int64
+        | Type::IntNative
+        | Type::UInt8
+        | Type::UInt16
+        | Type::UInt32
+        | Type::UInt64
+        | Type::UIntNative
+        | Type::Float16
+        | Type::Float32
+        | Type::Float64
+        | Type::Rune
+        | Type::Bool
+        | Type::String => Some(t.clone()),
+        _ => None,
+    }
+}
+
+/// w152b：`as` 的源类型是否为「值语义、运行期无子类型关系」的类型。
+///
+/// 对内建标量及其复合值语义类型（数组/元组/Option/Result/Slice/Map/Range 等），
+/// cjc 1.0.5 的 `e as T`（T 为内建标量）是纯静态判定：静态类型与 T 相同才
+/// `Some`，否则恒 `None`，无需运行期判型。类/接口/Any/未定类型不在此列，仍走
+/// 运行期判型（`lower_as_cast`）或兜底路径。
+pub(crate) fn is_static_value_ty(t: &Type) -> bool {
+    if normalize_builtin_scalar_ty(t).is_some() {
+        return true;
+    }
+    matches!(
+        t,
+        Type::Array(_)
+            | Type::VArray(..)
+            | Type::Tuple(_)
+            | Type::Range
+            | Type::Option(_)
+            | Type::Result(..)
+            | Type::Slice(_)
+            | Type::Map(..)
+            | Type::Function { .. }
+    ) || matches!(
+        t,
+        Type::Struct(n, _)
+            if matches!(
+                n.as_str(),
+                "Option" | "Result" | "Array" | "HashMap" | "ArrayList" | "HashSet"
+            )
+    )
 }
 
 #[cfg(test)]
