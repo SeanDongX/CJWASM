@@ -26027,7 +26027,13 @@ fn check_call_arguments(program: &Program, errors: &mut Vec<SemanticError>) {
                 in_macro.insert(x as *const Expr as usize);
             });
         }
-        // 本函数体内（含嵌套块）的局部函数：调用时同样按形参列表做静态检查。
+        // 本函数体内（含嵌套块、嵌套局部函数体）的局部函数：调用时同样按形参
+        // 列表做静态检查。
+        //
+        // w149a：`walk_stmts` 会进入嵌套 `LocalFunc` 体，但此前收集只停在直接
+        // 层级——内层体里对「内层新增 arity」的同名调用会按外层唯一实例误判
+        // 「位置实参过多」（cjc 接受跨作用域重载合并）。递归进入嵌套体后，同名
+        // 多实例整体跳过数量检查，与既有同作用域重载的保守口径一致。
         fn collect_local_funcs<'a>(
             stmts: &'a [Stmt],
             out: &mut HashMap<&'a str, Vec<&'a Function>>,
@@ -26037,6 +26043,7 @@ fn check_call_arguments(program: &Program, errors: &mut Vec<SemanticError>) {
                     Stmt::LocalFunc(f) => {
                         let n = f.name.rsplit('.').next().unwrap_or(&f.name);
                         out.entry(n).or_default().push(f);
+                        collect_local_funcs(&f.body, out);
                     }
                     Stmt::While { body, .. }
                     | Stmt::Loop { body }
@@ -32270,7 +32277,35 @@ fn receiver_type_name(
             Some(name.split('<').next().unwrap_or(name).trim().to_string())
         }
         Expr::VariantConst { enum_name, .. } => Some(enum_name.clone()),
+        // w149d：包/模块限定类型名作接收者（`pkg.Type.Method(args)`）。CJWasm 把
+        // 多文件包折叠到同一命名空间，类型名不带包前缀，故 `pkg.Type` 解析为
+        // Field{Var(pkg), Type}。仅当限定链的根不是局部值（即 pkg 是包名而非
+        // 变量）且末端字段是本地类型名时，视为静态成员调用接收者；
+        // `v.Field.method()` 这类实例字段链保持放行（返回 None，不做重载核验）。
+        Expr::Field {
+            object: inner,
+            field,
+        } => {
+            if type_names.contains(field.as_str())
+                && !expr_chain_root_is_local_value(inner, vars)
+            {
+                Some(field.clone())
+            } else {
+                None
+            }
+        }
         _ => None,
+    }
+}
+
+/// w149d：限定访问链（`a.b.c` 的 Field 链）的根是否为局部变量/已知值。
+/// 用于区分「包名限定的类型名」与「局部值的字段访问」。
+fn expr_chain_root_is_local_value(e: &Expr, vars: &HashMap<String, Type>) -> bool {
+    match e {
+        Expr::Var(v) => vars.contains_key(v.as_str()),
+        Expr::Field { object, .. } => expr_chain_root_is_local_value(object, vars),
+        // 非常规链形态：保守视为值，不参与静态重载核验。
+        _ => true,
     }
 }
 

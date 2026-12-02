@@ -2078,22 +2078,27 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             // 每个函数用独立的外层局部类型作用域做 λ 捕获分析；λ 合成函数还需
             // 把自身捕获名纳入作用域，使嵌套 λ 能继续捕获外层 λ 的捕获（捕获链）。
             let mut fctx = type_ctx.clone();
-            // w91a(g08)：外层（含合成链）已声明的局部函数名以函数值入作用域，
-            // 使 λ 体内直接调用外层局部函数成为可捕获的闭包对象值。
-            // 先于 collect_locals_from_function 加入，局部同名 let/var 仍可遮蔽。
-            for (n, info) in visible_local_funcs(&func.name, &localfn_infos, &synthetic_owner) {
-                if !fctx.locals.contains_key(n.as_str()) {
-                    fctx.add_local(n, local_fn_ast_type(&info));
-                }
-            }
-            fctx.collect_locals_from_function(&func);
-            fctx.lambda_owner_class = owner_class.clone();
-            fctx.lambda_static_class = static_owner.clone();
+            // 自身捕获名入作用域（捕获链：嵌套 λ 可继续捕获外层 λ 的捕获）。
             if let Some(caps) = caps_by_name.get(&func.name) {
                 for (cn, ct) in caps {
                     fctx.add_local(cn.clone(), ct.clone());
                 }
             }
+            // w91a(g08)：外层（含合成链）已声明的局部函数名以函数值入作用域，
+            // 使 λ 体内直接调用外层局部函数成为可捕获的闭包对象值。
+            // 先于 collect_locals_from_function 加入，局部同名 let/var 仍可遮蔽。
+            // w149a：以「可见局部函数（跨作用域合并后的最后实例）」覆盖捕获表
+            // (caps_by_name) 与全局 type_ctx 的同名陈旧条目——捕获表记录的是
+            // 声明点外层实例类型，本体内同名新增 arity 的声明才是 λ 体内的最后
+            // 可见实例。若不覆盖，λ 捕获展开的「locals 类型 == 可见局部函数签名」
+            // 判定失败 → λ 捕获槽不展开，而创建点（local_fn_bindings）已展开
+            // → 闭包布局错位（call_indirect 失配 trap）。
+            for (n, info) in visible_local_funcs(&func.name, &localfn_infos, &synthetic_owner) {
+                fctx.add_local(n, local_fn_ast_type(&info));
+            }
+            fctx.lambda_owner_class = owner_class.clone();
+            fctx.lambda_static_class = static_owner.clone();
+            fctx.collect_locals_from_function(&func);
             let parent_mut = mut_by_func.get(&func.name).cloned().unwrap_or_default();
             let before = lambda_caps_list.len();
             for stmt in &func.body {

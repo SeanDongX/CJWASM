@@ -9407,6 +9407,72 @@ impl<'a> Checker<'a> {
             ));
             return;
         }
+        // 2.1.11.2(5)：唯一候选构造器在使用点的关联值实参须匹配载荷签名。
+        // w148d 残余：cjc 对 `F2("z", 8i8)`（载荷 Rune）报 mismatched types，
+        // 元数不符报 undeclared identifier，此前均放行。泛型载荷（Unknown）
+        // 与不可判定实参保守跳过；字面量适配走 compatible（IntLit→任意数值、
+        // FloatLit→浮点），与 cjc 的 `F2(r'z', 8)` / `F2(1)`（Float64 载荷）一致。
+        if cands.len() == 1 {
+            let sig = &cands[0];
+            // 枚举类型定义了 `operator func ()` 时，`V(args)` 可能是对枚举值的
+            // 调用运算符（官方正例 10_02_03_a21_03：`Y(1)` 走 operator ()），
+            // 不按构造器载荷签名判元数/类型。
+            if self.type_has_call_op(&sig.enum_name) {
+                return;
+            }
+            // 构造器真实实参个数：载荷形参表展平为 `params`；调用既可逐元素
+            // 传（`F2(r'z', 8i8)`），也可传一个同元数的元组字面量
+            // （官方正例 `B((false, false))`，载荷为元组类型）。
+            let n = sig.params.len();
+            let arity_ok = arg_tys.len() == n
+                || (arg_tys.len() == 1
+                    && matches!(&arg_tys[0], Ty::Tuple(tys) if tys.len() == n));
+            if !arity_ok {
+                self.err(format!(
+                    "枚举构造器 '{}' 的关联值实参个数不匹配：期望 {} 个，实际 {} 个（2.1.11.2(5)）",
+                    name,
+                    n,
+                    arg_tys.len()
+                ));
+                return;
+            }
+            // 类型核对：简单载荷按 1:1 比较；元组载荷的单个元组实参逐元素比较。
+            let mismatch: Option<(String, String)> = if sig.params.len() == arg_tys.len() {
+                sig.params
+                    .iter()
+                    .zip(arg_tys)
+                    .find(|(p, a)| {
+                        p.is_definite()
+                            && a.is_definite()
+                            && ((matches!(a, Ty::IntLit) && p.is_float()) || !compatible(p, a))
+                    })
+                    .map(|(p, a)| (p.name().to_string(), a.name().to_string()))
+            } else if arg_tys.len() == 1 {
+                match &arg_tys[0] {
+                    Ty::Tuple(tys) if tys.len() == sig.params.len() => sig
+                        .params
+                        .iter()
+                        .zip(tys.iter())
+                        .find(|(p, a)| {
+                            p.is_definite()
+                                && a.is_definite()
+                                && ((matches!(a, Ty::IntLit) && p.is_float())
+                                    || !compatible(p, a))
+                        })
+                        .map(|(p, a)| (p.name().to_string(), a.name().to_string())),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((p, a)) = mismatch {
+                self.err(format!(
+                    "mismatched types: expected '{}', found '{}'",
+                    p, a
+                ));
+                return;
+            }
+        }
         // 与同名顶层函数的冲突：仅无 import/package 的单文件（符号集完整）判定。
         if !self.strict_scope {
             return;
@@ -15996,6 +16062,40 @@ impl<'a> Checker<'a> {
             return;
         };
         if elems.is_empty() {
+            return;
+        }
+        // 2.2.1.1(2)：无上下文标注的数组字面量，元素静态类型必须完全一致，
+        // 不做字面量默认类型之外的隐式提升。cjc 1.0.5 实测：
+        //   `[1, 2i32]` / `[1, 2.0]` / `[1.0f32, 2.0]` / `[1, 2u8]` /
+        //   `[1, x]`（x: Int32）→ inconsistent element type for array literal；
+        //   `[1, 2]`（均默认 Int64）、`[1, 2i64]`、`[x, 1]`（x: Int64）、
+        //   `[1, 2] : Array<Int32>`（有标注走上下文）合法。
+        // 仅在全部元素都能静态确定为标量时判定；含调用/聚合/用户类型等不可判定
+        // 形态时交回下方 class 公共超类型逻辑或保守放行（避免误伤）。
+        let scalar_tys: Vec<Ty> = elems
+            .iter()
+            .map(|e| {
+                // `check_expr_ty_peek` 把 f32 后缀字面量折叠为 FloatLit；数组元素
+                // 一致性需要区分 Float32 与默认 Float64（cjc：`[1.0f32, 2.0]`
+                // 为 inconsistent element type），此处按语法形态还原。
+                let ty = match e {
+                    Expr::Float32(_) => Ty::Float32,
+                    _ => self.check_expr_ty_peek(e),
+                };
+                default_literal(&ty)
+            })
+            .collect();
+        if scalar_tys.iter().all(is_definite_scalar_ty) {
+            if scalar_tys.windows(2).any(|w| w[0] != w[1]) {
+                self.err(format!(
+                    "inconsistent element type for array literal（2.2.1.1(2)：{}）",
+                    scalar_tys
+                        .iter()
+                        .map(|t| t.name())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
             return;
         }
         let mut names: Vec<String> = Vec::new();

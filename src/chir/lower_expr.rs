@@ -2578,6 +2578,17 @@ impl<'a> LoweringContext<'a> {
         if let Some(z) = self.try_lower_zip_curried(expr, expected)? {
             return Ok(z);
         }
+        // w149a：重载局部函数名作一等值逃逸——按期望函数类型的形参列表选槽。
+        // last-wins 会取最后声明的重载，形参列表不同时间接调用签名失配。
+        if let (Expr::Var(name), Some(Type::Function { params, .. })) = (expr, expected) {
+            if let Some(b) = self.select_local_fn_binding_for_fn_ty(name, params) {
+                return Ok(CHIRExpr::new(
+                    CHIRExprKind::Local(b.slot),
+                    expected.unwrap().clone(),
+                    ValType::I32,
+                ));
+            }
+        }
         // w73b（项 4）：λ 实参按被调方法实例化后的形参函数类型注入未标注的
         // 参数/返回类型（`d.map<Int64>({ s => s.size })` 中 s 应为 String）。
         // 仅覆盖未显式标注的形参，已标注者保持不变。
@@ -6322,6 +6333,21 @@ impl<'a> LoweringContext<'a> {
                                     ValType::I32,
                                 ));
                             }
+                            // w149b：HashMap<K,V> 打印 "[(k, v), ...]"（元素文本化）。
+                            let map_kv = match &arg_expr.ty {
+                                crate::ast::Type::Map(k, v) => Some(((**k).clone(), (**v).clone())),
+                                crate::ast::Type::Struct(n, a) if n == "HashMap" && a.len() == 2 =>
+                                    Some((a[0].clone(), a[1].clone())),
+                                _ => None,
+                            };
+                            if let Some((k, v)) = map_kv {
+                                let s = self.lower_hashmap_to_string(arg_expr, &k, &v);
+                                return Ok(CHIRExpr::new(
+                                    CHIRExprKind::Print { arg: Some(Box::new(s)), newline, fd },
+                                    crate::ast::Type::Unit,
+                                    ValType::I32,
+                                ));
+                            }
                             // w65d: ArrayList / HashSet 打印 "[e0, e1]"（元素 ToString）。
                             let coll = match &arg_expr.ty {
                                 crate::ast::Type::Struct(n, a) if n == "ArrayList" && a.len() == 1 =>
@@ -6331,7 +6357,11 @@ impl<'a> LoweringContext<'a> {
                                 _ => None,
                             };
                             if let Some((kind, elem)) = coll {
-                                let s = self.lower_collection_to_string(arg_expr, kind, &elem);
+                                let s = if kind == "HashSet" {
+                                    self.lower_hashset_to_string_ordered(arg_expr, &elem)
+                                } else {
+                                    self.lower_collection_to_string(arg_expr, kind, &elem)
+                                };
                                 return Ok(CHIRExpr::new(
                                     CHIRExprKind::Print { arg: Some(Box::new(s)), newline, fd },
                                     crate::ast::Type::Unit,
@@ -9075,9 +9105,27 @@ impl<'a> LoweringContext<'a> {
 
             // 结构体初始化
             Expr::StructInit { name, fields, .. } => {
+                // w149a：字段值为重载局部函数名的逃逸引用时，按字段函数类型选槽。
+                // StructInit 的字段 lowering 原本只走通用路径（last-wins），
+                // `Box(f)` 存进字段后再间接调用会 call_indirect 签名失配。
+                let field_tys = self.type_ctx.struct_fields.get(name.as_str());
                 let fields_chir: Result<Vec<(String, CHIRExpr)>, String> = fields.iter()
                     .map(|(fname, fexpr)| {
-                        let fchir = self.lower_expr(fexpr)?;
+                        let fty = field_tys.and_then(|m| m.get(fname.as_str()));
+                        let fchir = match (fexpr, fty) {
+                            (
+                                Expr::Var(n),
+                                Some(crate::ast::Type::Function { params, .. }),
+                            ) => match self.select_local_fn_binding_for_fn_ty(n, params) {
+                                Some(b) => CHIRExpr::new(
+                                    CHIRExprKind::Local(b.slot),
+                                    fty.unwrap().clone(),
+                                    ValType::I32,
+                                ),
+                                None => self.lower_expr(fexpr)?,
+                            },
+                            _ => self.lower_expr(fexpr)?,
+                        };
                         Ok((fname.clone(), fchir))
                     })
                     .collect();
@@ -10036,10 +10084,30 @@ impl<'a> LoweringContext<'a> {
                     }
                     out
                 } else {
-                    // 无法取得签名：保持既有行为，逐个降低位置实参。
-                    args.iter()
-                        .map(|a| self.lower_expr(a))
-                        .collect::<Result<Vec<CHIRExpr>, String>>()?
+                    // 无法精确决议 init 重载（如实参类型推断对重载局部函数名给出
+                    // last-wins 签名）时，仍按候选构造签名逐个位置传期望类型降低，
+                    // 使逃逸的局部函数实参可按形参函数类型选槽（w149a）。
+                    let fallback_params = self
+                        .func_params
+                        .get(mangled_init.as_str())
+                        .or_else(|| self.func_params.get(format!("{}${}", init_name, args.len()).as_str()))
+                        .or_else(|| self.func_params.get(init_name.as_str()))
+                        .cloned();
+                    match fallback_params {
+                        Some(ps) => {
+                            let positional_defs: Vec<&crate::ast::Param> =
+                                ps.iter().filter(|p| !p.is_named).collect();
+                            let mut out = Vec::with_capacity(args.len());
+                            for (i, a) in args.iter().enumerate() {
+                                let expected = positional_defs.get(i).map(|p| p.ty.clone());
+                                out.push(self.lower_expr_expected(a, expected.as_ref())?);
+                            }
+                            out
+                        }
+                        None => args.iter()
+                            .map(|a| self.lower_expr(a))
+                            .collect::<Result<Vec<CHIRExpr>, String>>()?,
+                    }
                 };
 
                 CHIRExprKind::Call {
@@ -11635,6 +11703,9 @@ impl<'a> LoweringContext<'a> {
                                 // w126b：ArrayList<T>/HashSet<T> 需按集合布局遍历文本化
                                 //（否则落入 wasm_ty 分派把 i32 集合指针当字符串）。
                                 || matches!(&inner.ty, crate::ast::Type::Struct(n, _) if n == "ArrayList" || n == "HashSet")
+                                // w149b：HashMap<K,V> 插值文本化（"[(k, v), ...]"）。
+                                || matches!(&inner.ty, crate::ast::Type::Map(_, _))
+                                || matches!(&inner.ty, crate::ast::Type::Struct(n, _) if n == "HashMap")
                                 // w81a(D7)：无符号整型插值按零扩展/无符号十进制
                                 //（此前落入 wasm_ty 分派按有符号扩展，UInt32 打成 -1）。
                                 || matches!(
@@ -16003,6 +16074,13 @@ impl<'a> LoweringContext<'a> {
                             Type::Bool, ValType::I32,
                         )));
                     }
+                    // w149b：显式 `HashSet<T>.toString()` —— 此前本 arm 早于通用
+                    // Struct arm 命中且无 toString 分支，落到 Nop 得空串。
+                    "toString" if args.is_empty() => {
+                        let obj = self.lower_expr(object)?;
+                        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                        return Ok(Some(self.lower_hashset_to_string_ordered(obj, &elem)));
+                    }
                     _ => {}
                 }
             }
@@ -17156,6 +17234,14 @@ impl<'a> LoweringContext<'a> {
                 let key_is_str = matches!(k.as_ref(), Type::String);
                 // w72a（D5）：键为实现 Hashable 的用户 struct 时走用户 hashCode/== 路径。
                 let key_is_struct = !key_is_str && self.user_key_hash_eq(&**k).is_some();
+                // w149b：HashMap<K,V>.toString() → "[(k, v), ...]"（插入序、逗号空格分隔）。
+                if method == "toString" && args.is_empty() {
+                    let obj = self.lower_expr(object)?;
+                    let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                    let k_ty = (**k).clone();
+                    let v_ty = (**v).clone();
+                    return Ok(Some(self.lower_hashmap_to_string(obj, &k_ty, &v_ty)));
+                }
                 match method {
                     // w59b：cjc HashMap 的插入方法名为 `add`（另有既有 `put` 别名）。
                     "put" | "add" if args.len() == 2 => {
@@ -22494,6 +22580,204 @@ impl<'a> LoweringContext<'a> {
         )
     }
 
+    /// w149b：HashMap<K,V> 文本化 —— cjc 1.0.5 格式 `[(k1, v1), (k2, v2)]`
+    /// （插入序、逗号空格分隔）。复用 `__hashmap_to_array`：返回 `Array<(K,V)>`，
+    /// 头 +0 为元素个数，元素为 4 字节指针，指向 16 字节元组 [key@0][val@8]。
+    /// 逐项解码 K/V 后经 lower_to_string 文本化。用户 Hashable 键传 eq/hash 钩子。
+    fn lower_hashmap_to_string(
+        &mut self,
+        obj: CHIRExpr,
+        k_ty: &crate::ast::Type,
+        v_ty: &crate::ast::Type,
+    ) -> CHIRExpr {
+        use crate::ast::Type;
+        let concat_idx = match self.func_indices.get("__str_concat").copied() {
+            Some(i) => i,
+            None => return obj,
+        };
+        let to_array_idx = match self.func_indices.get("__hashmap_to_array").copied() {
+            Some(i) => i,
+            None => return obj,
+        };
+        let k_wasm = match k_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let v_wasm = match v_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let is_str = Self::is_string_elem_ty(k_ty);
+        let user_hooks = if is_str { None } else { self.user_key_hash_eq(k_ty) };
+        let eq_i = user_hooks.map(|(_, e)| e as i64).unwrap_or(0);
+        let hash_i = user_hooks.map(|(h, _)| h as i64).unwrap_or(0);
+
+        let arr_l = self.alloc_local_typed("__hms_arr".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__hms_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__hms_i".into(), ValType::I64);
+        let res_l = self.alloc_local_typed("__hms_res".into(), ValType::I32);
+        let tup_l = self.alloc_local_typed("__hms_tup".into(), ValType::I32);
+
+        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
+        let res_get = || CHIRExpr::new(CHIRExprKind::Local(res_l), Type::String, ValType::I32);
+        let tup_get = || CHIRExpr::new(CHIRExprKind::Local(tup_l), Type::Int32, ValType::I32);
+        let ilit = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let i32_of = |e: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(e), from_ty: ValType::I64, to_ty: ValType::I32 },
+            Type::Int32, ValType::I32,
+        );
+        let add = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(a), right: Box::new(b) },
+            Type::Int32, ValType::I32,
+        );
+        let concat = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: concat_idx, args: vec![a, b] },
+            Type::String, ValType::I32,
+        );
+        let res_assign = |rhs: CHIRExpr| crate::chir::CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Local(res_l),
+            value: concat(res_get(), rhs),
+        };
+        let str_lit = |s: &str| CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, ValType::I32);
+
+        // arr = __hashmap_to_array(obj, is_str, eq_fn, hash_fn)
+        let arr_expr = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: to_array_idx, args: vec![
+                self.insert_cast_if_needed(obj, ValType::I32),
+                ilit(if is_str { 1 } else { 0 }),
+                ilit(eq_i),
+                ilit(hash_i),
+            ] },
+            Type::Array(Box::new(Type::Tuple(vec![k_ty.clone(), v_ty.clone()]))), ValType::I32,
+        );
+        // n = (i64)(*(i32*)arr)
+        let n_expr = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(arr_get()), offset: 0, align: 2 },
+                    Type::Int32, ValType::I32,
+                )),
+                from_ty: ValType::I32, to_ty: ValType::I64,
+            },
+            Type::Int64, ValType::I64,
+        );
+        // tup = *(i32*)(arr + 4 + i*4)
+        let tup_expr = CHIRExpr::new(
+            CHIRExprKind::Load {
+                ptr: Box::new(add(arr_get(), add(ilit(4), i32_of(CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Mul,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int64, ValType::I64)) },
+                    Type::Int64, ValType::I64,
+                ))))),
+                offset: 0, align: 2,
+            },
+            Type::Int32, ValType::I32,
+        );
+        // key_slot = *(i64*)(tup+0); val_slot = *(i64*)(tup+8)
+        let key_slot = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(tup_get()), offset: 0, align: 3 },
+            Type::Int64, ValType::I64,
+        );
+        let val_slot = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(tup_get()), offset: 8, align: 3 },
+            Type::Int64, ValType::I64,
+        );
+        let key_elem = self.slot_decode(key_slot, k_ty, k_wasm);
+        let val_elem = self.slot_decode(val_slot, v_ty, v_wasm);
+        let key_str = self.lower_to_string(key_elem, k_ty);
+        let val_str = self.lower_to_string(val_elem, v_ty);
+
+        // 体：if (i>0) res += ", "; tup=...; res += "(" + key + ", " + val + ")"; i++
+        let sep_if = crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Gt,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)) },
+                    Type::Bool, ValType::I32,
+                )),
+                then_block: crate::chir::CHIRBlock { stmts: vec![res_assign(str_lit(", "))], result: None },
+                else_block: None,
+            },
+            Type::Unit, ValType::I32,
+        ));
+        let incr = crate::chir::CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary { op: crate::ast::BinOp::Add,
+                    left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)) },
+                Type::Int64, ValType::I64,
+            ),
+        };
+        let body = crate::chir::CHIRBlock {
+            stmts: vec![
+                sep_if,
+                crate::chir::CHIRStmt::Let { local_idx: tup_l, value: tup_expr },
+                res_assign(str_lit("(")),
+                res_assign(key_str),
+                res_assign(str_lit(", ")),
+                res_assign(val_str),
+                res_assign(str_lit(")")),
+                incr,
+            ],
+            result: None,
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt,
+                left: Box::new(i_get()), right: Box::new(n_get()) },
+            Type::Bool, ValType::I32,
+        );
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: arr_l, value: arr_expr },
+            crate::chir::CHIRStmt::Let { local_idx: n_l, value: n_expr },
+            crate::chir::CHIRStmt::Let { local_idx: i_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64) },
+            crate::chir::CHIRStmt::Let { local_idx: res_l, value: str_lit("[") },
+            crate::chir::CHIRStmt::While { cond, body },
+            crate::chir::CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Local(res_l),
+                value: concat(res_get(), str_lit("]")),
+            },
+        ];
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(res_get())) }),
+            Type::String, ValType::I32,
+        )
+    }
+
+    /// w149b：HashSet<T> 文本化（插入序，对齐 cjc）。复用 `__hashset_iter_array`
+    /// 快照（ord 插入序表 + 存活位，头 4 字节元素数），再按普通数组文本化。
+    /// 此前桶扫描序与 cjc 的插入序不一致（多元素时 `[y, x]` vs `[x, y]`）。
+    /// Float16/Float32 元素保留桶扫描：快照按 esize=4 截断 i64 槽会破坏浮点位型。
+    fn lower_hashset_to_string_ordered(
+        &mut self,
+        obj: CHIRExpr,
+        elem_ty: &crate::ast::Type,
+    ) -> CHIRExpr {
+        use crate::ast::Type;
+        if matches!(elem_ty, Type::Float16 | Type::Float32) {
+            return self.lower_collection_to_string(obj, "HashSet", elem_ty);
+        }
+        let iter_idx = match self.func_indices.get("__hashset_iter_array").copied() {
+            Some(i) => i,
+            None => return self.lower_collection_to_string(obj, "HashSet", elem_ty),
+        };
+        let (_, esize) = Self::array_elem_kind(elem_ty);
+        let arr = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: iter_idx, args: vec![
+                self.insert_cast_if_needed(obj, ValType::I32),
+                CHIRExpr::new(CHIRExprKind::Integer(esize as i64), Type::Int32, ValType::I32),
+                // eq_fn 参数保留但快照助手不再使用。
+                CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+            ] },
+            Type::Array(Box::new(elem_ty.clone())), ValType::I32,
+        );
+        self.lower_array_to_string(arr, elem_ty)
+    }
+
     /// HashSet.clone() → 新集合，逐元素 add（覆盖入参、返回新集合）。
     fn lower_hashset_clone(&mut self, object: &Expr) -> Result<CHIRExpr, String> {
         use crate::ast::Type;
@@ -26448,7 +26732,19 @@ impl<'a> LoweringContext<'a> {
             Type::Struct(n, a) if n == "HashSet" && a.len() == 1 => {
                 let inner = self.insert_cast_if_needed(val, ValType::I32);
                 let elem = a[0].clone();
-                self.lower_collection_to_string(inner, "HashSet", &elem)
+                self.lower_hashset_to_string_ordered(inner, &elem)
+            }
+            // w149b：HashMap<K,V> 文本化 → "[(k, v), ...]"（插入序、逗号空格分隔）。
+            // 此前落入 `_` 兜底按 i64 打印得空串。
+            Type::Map(k, v) => {
+                let inner = self.insert_cast_if_needed(val, ValType::I32);
+                self.lower_hashmap_to_string(inner, k, v)
+            }
+            Type::Struct(n, a) if n == "HashMap" && a.len() == 2 => {
+                let inner = self.insert_cast_if_needed(val, ValType::I32);
+                let k = a[0].clone();
+                let v = a[1].clone();
+                self.lower_hashmap_to_string(inner, &k, &v)
             }
             // w65d: Option 元素文本化（Array<Option<T>> 打印 Some(x)/None）。
             Type::Option(inner) => self.lower_option_to_string(val, (**inner).clone()),
@@ -31488,6 +31784,53 @@ impl<'a> LoweringContext<'a> {
             }
         }
         best.map(|(b, _, _)| b.clone())
+    }
+
+    /// w149a：局部函数名作为一等值（逃逸：`let h: (Int64) -> Int64 = f`、
+    /// 传参/结构体字段初始化等）时，按**期望函数类型的形参列表**选择声明点
+    /// 闭包槽。
+    ///
+    /// `local_map` 对同名局部函数只保留 last-wins 单槽；若同名重载的形参个数/
+    /// 类型不同，逃逸值会指向最后声明的实例——经该值间接调用时 `call_indirect`
+    /// 签名与闭包体不符（wasmtime `indirect call type mismatch` trap）。
+    /// 仅在存在多于一个可见实例且形参列表精确匹配唯一候选时改写，单实例保持
+    /// 原 last-wins 语义（cell 指针完全不敏感）。
+    fn select_local_fn_binding_for_fn_ty(
+        &self,
+        name: &str,
+        params: &[crate::ast::Type],
+    ) -> Option<LocalFnBinding> {
+        let binds = self.local_fn_bindings.get(name)?;
+        if binds.len() < 2 {
+            return None;
+        }
+        // 仅当该名字当前确实解析到某个局部函数闭包槽时才改写；若被普通
+        // let/var/形参遮蔽（解析到别的槽），保持既有变量语义。
+        let cur = self.local_map.get(name).copied();
+        if !binds.iter().any(|b| Some(b.slot) == cur) {
+            return None;
+        }
+        let mut chosen: Option<&LocalFnBinding> = None;
+        let mut count = 0usize;
+        for b in binds {
+            let defs = &b.info.param_defs;
+            if defs.len() != params.len() {
+                continue;
+            }
+            // 命名形参不能作为位置实参加入函数值签名，跳过。
+            if defs.iter().any(|d| d.is_named) {
+                continue;
+            }
+            if defs.iter().zip(params).all(|(d, p)| &d.ty == p) {
+                chosen = Some(b); // 后声明优先
+                count += 1;
+            }
+        }
+        // 多个同签名声明（遮蔽）：后声明优先，与调用点平手规则一致。
+        if count == 0 {
+            return None;
+        }
+        chosen.cloned()
     }
 
     /// w146a：局部函数 / 捕获局部函数的闭包间接调用。
