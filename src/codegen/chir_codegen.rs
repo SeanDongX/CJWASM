@@ -1038,6 +1038,24 @@ impl CHIRCodeGen {
                 for a in args { self.collect_strings_from_expr(a); }
                 self.collect_strings_from_expr(callee);
             }
+            // 探针环 fix#5：以下内置/GC 节点此前落入 `_ => {}`，内部字符串字面量
+            // 未在 collect 阶段 intern——G9 下该字面量没有模块级全局，发射时回退
+            // `array.new_data(seg=0)`，读出别的串/越界（如 `let n = "abcdef".size`
+            // 的 ArrayLen(String) 触发 out-of-bounds memory access）。补齐递归。
+            CHIRExprKind::ArrayLen(a)
+            | CHIRExprKind::ArrayNewDefault(a)
+            | CHIRExprKind::RefIsNull(a)
+            | CHIRExprKind::RefAsNonNull(a)
+            | CHIRExprKind::ItableBase(a) => self.collect_strings_from_expr(a),
+            CHIRExprKind::RefEq(a, b) => {
+                self.collect_strings_from_expr(a);
+                self.collect_strings_from_expr(b);
+            }
+            CHIRExprKind::RefTest { expr: a, .. } | CHIRExprKind::RefCast { expr: a, .. } => {
+                self.collect_strings_from_expr(a)
+            }
+            CHIRExprKind::StructBoxNew { value, .. } => self.collect_strings_from_expr(value),
+            CHIRExprKind::StructBoxGet { box_ref, .. } => self.collect_strings_from_expr(box_ref),
             _ => {}
         }
     }
@@ -3908,8 +3926,17 @@ impl CHIRCodeGen {
         };
     }
 
+    /// 键是否为「字符串内容」语义（String 或 Option<String>；后者 None=null）。
     fn gc_hash_is_str(k: &crate::ast::Type) -> bool {
-        matches!(k, crate::ast::Type::String)
+        matches!(k, crate::ast::Type::String) || Self::gc_hash_is_option_str(k)
+    }
+
+    /// `Option<String>` 键族：可空 str ref，None = ref.null（hash/eq 需 null 守卫）。
+    fn gc_hash_is_option_str(k: &crate::ast::Type) -> bool {
+        matches!(
+            crate::chir::gc::option_inner(k),
+            Some(crate::ast::Type::String)
+        )
     }
 
     /// GC hash 键是否可能为 null ref（`Option<ref>` 键族：None = ref.null）。
@@ -3922,12 +3949,25 @@ impl CHIRCodeGen {
     }
 
     /// 压入键的 i64 哈希。
-    fn gc_hash_emit_hash(&self, f: &mut wasm_encoder::Function, key_local: u32, is_str: bool) {
+    fn gc_hash_emit_hash(&self, f: &mut wasm_encoder::Function, key_local: u32, k: &crate::ast::Type) {
         use wasm_encoder::Instruction::*;
+        let is_str = Self::gc_hash_is_str(k);
         if is_str {
             if let Some(&w) = self.func_indices.get(RT_GC_STR_WYHASH) {
-                f.instruction(&LocalGet(key_local));
-                f.instruction(&Call(w));
+                if Self::gc_hash_is_option_str(k) {
+                    // None 键（null）哈希为 0；否则按内容 wyhash。
+                    f.instruction(&LocalGet(key_local));
+                    f.instruction(&RefIsNull);
+                    f.instruction(&If(BlockType::Result(ValType::I64)));
+                    f.instruction(&I64Const(0));
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(key_local));
+                    f.instruction(&Call(w));
+                    f.instruction(&End);
+                } else {
+                    f.instruction(&LocalGet(key_local));
+                    f.instruction(&Call(w));
+                }
                 return;
             }
         }
@@ -3941,24 +3981,48 @@ impl CHIRCodeGen {
         entry_s: u32,
         entry_local: u32,
         key_local: u32,
-        is_str: bool,
+        k: &crate::ast::Type,
     ) {
         use wasm_encoder::Instruction::*;
-        f.instruction(&LocalGet(entry_local));
-        f.instruction(&StructGet {
-            struct_type_index: entry_s,
-            field_index: crate::chir::gc::HME_FIELD_KEY,
-        });
-        f.instruction(&LocalGet(key_local));
+        let is_str = Self::gc_hash_is_str(k);
+        let entry_key = |f: &mut wasm_encoder::Function| {
+            f.instruction(&LocalGet(entry_local));
+            f.instruction(&StructGet {
+                struct_type_index: entry_s,
+                field_index: crate::chir::gc::HME_FIELD_KEY,
+            });
+        };
         if is_str {
             if let Some(&eq) = self.func_indices.get(RT_GC_STR_EQ) {
+                if Self::gc_hash_is_option_str(k) {
+                    // 两侧均非 null → 内容比较；否则引用比较（None==None / 单侧 null）。
+                    entry_key(f);
+                    f.instruction(&RefIsNull);
+                    f.instruction(&If(BlockType::Result(ValType::I32)));
+                    f.instruction(&LocalGet(key_local));
+                    f.instruction(&RefIsNull);
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(key_local));
+                    f.instruction(&RefIsNull);
+                    f.instruction(&If(BlockType::Result(ValType::I32)));
+                    f.instruction(&I32Const(0));
+                    f.instruction(&Else);
+                    entry_key(f);
+                    f.instruction(&LocalGet(key_local));
+                    f.instruction(&Call(eq));
+                    f.instruction(&End);
+                    f.instruction(&End);
+                    return;
+                }
+                entry_key(f);
+                f.instruction(&LocalGet(key_local));
                 f.instruction(&Call(eq));
-            } else {
-                f.instruction(&RefEq);
+                return;
             }
-        } else {
-            f.instruction(&RefEq);
         }
+        entry_key(f);
+        f.instruction(&LocalGet(key_local));
+        f.instruction(&RefEq);
     }
 
     /// idx = (h & 0x7fffffff) % cap。
@@ -4211,7 +4275,6 @@ impl CHIRCodeGen {
         use crate::chir::gc::*;
         let map_s = l.type_index;
         let entry_s = l.entry_type_index;
-        let is_str = Self::gc_hash_is_str(&l.key_ty);
         let arr_ty = Self::gc_hash_arr_ty(hra);
         let entry_ty = Self::gc_hash_entry_ty(entry_s);
         // params 0=map,1=key,2=val; locals 3=cap,4=idx,5=h,6=slot,7=entry,8=tomb,9=order_new,10=i
@@ -4226,7 +4289,7 @@ impl CHIRCodeGen {
             (1, ValType::I32),
         ]);
         // h = hash(key)
-        self.gc_hash_emit_hash(&mut f, 1, is_str);
+        self.gc_hash_emit_hash(&mut f, 1, &l.key_ty);
         f.instruction(&LocalSet(5));
         // if cap == 0 -> grow(16)
         f.instruction(&LocalGet(0));
@@ -4341,7 +4404,7 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(5));
         f.instruction(&I64Eq);
         f.instruction(&If(BlockType::Empty));
-        self.gc_hash_emit_eq(&mut f, entry_s, 7, 1, is_str);
+        self.gc_hash_emit_eq(&mut f, entry_s, 7, 1, &l.key_ty);
         f.instruction(&If(BlockType::Empty));
         f.instruction(&LocalGet(7));
         f.instruction(&LocalGet(2));
@@ -4376,7 +4439,6 @@ impl CHIRCodeGen {
         use crate::chir::gc::*;
         let map_s = l.type_index;
         let entry_s = l.entry_type_index;
-        let is_str = Self::gc_hash_is_str(&l.key_ty);
         let anyref = Self::gc_hash_anyref();
         let entry_ty = Self::gc_hash_entry_ty(entry_s);
         let ret_ty = if want_val {
@@ -4406,7 +4468,7 @@ impl CHIRCodeGen {
         }
         f.instruction(&Return);
         f.instruction(&End);
-        self.gc_hash_emit_hash(&mut f, 1, is_str);
+        self.gc_hash_emit_hash(&mut f, 1, &l.key_ty);
         f.instruction(&LocalSet(4));
         Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
         f.instruction(&Block(BlockType::Empty));
@@ -4437,7 +4499,7 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(4));
         f.instruction(&I64Eq);
         f.instruction(&If(BlockType::Empty));
-        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, is_str);
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, &l.key_ty);
         f.instruction(&If(BlockType::Empty));
         if want_val {
             f.instruction(&LocalGet(6));
@@ -4478,7 +4540,6 @@ impl CHIRCodeGen {
         use crate::chir::gc::*;
         let map_s = l.type_index;
         let entry_s = l.entry_type_index;
-        let is_str = Self::gc_hash_is_str(&l.key_ty);
         let anyref = Self::gc_hash_anyref();
         let entry_ty = Self::gc_hash_entry_ty(entry_s);
         let ret_ty = self.gc_types.hashmap_val_storage(l);
@@ -4502,7 +4563,7 @@ impl CHIRCodeGen {
         Self::gc_hash_push_zero(&mut f, ret_ty.clone());
         f.instruction(&Return);
         f.instruction(&End);
-        self.gc_hash_emit_hash(&mut f, 1, is_str);
+        self.gc_hash_emit_hash(&mut f, 1, &l.key_ty);
         f.instruction(&LocalSet(4));
         Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
         f.instruction(&Block(BlockType::Empty));
@@ -4529,7 +4590,7 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(4));
         f.instruction(&I64Eq);
         f.instruction(&If(BlockType::Empty));
-        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, is_str);
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, &l.key_ty);
         f.instruction(&If(BlockType::Empty));
         // 墓碑覆盖
         f.instruction(&StructNewDefault(entry_s));
@@ -4709,7 +4770,6 @@ impl CHIRCodeGen {
         use crate::chir::gc::*;
         let map_s = l.type_index;
         let entry_s = l.entry_type_index;
-        let is_str = Self::gc_hash_is_str(&l.elem_ty);
         let arr_ty = Self::gc_hash_arr_ty(hra);
         let entry_ty = Self::gc_hash_entry_ty(entry_s);
         // params 0=set,1=key; locals 2=cap,3=idx,4=h,5=slot,6=entry,7=tomb,8=order_new,9=i
@@ -4723,7 +4783,7 @@ impl CHIRCodeGen {
             (1, arr_ty),
             (1, ValType::I32),
         ]);
-        self.gc_hash_emit_hash(&mut f, 1, is_str);
+        self.gc_hash_emit_hash(&mut f, 1, &l.elem_ty);
         f.instruction(&LocalSet(4));
         f.instruction(&LocalGet(0));
         f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
@@ -4825,7 +4885,7 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(4));
         f.instruction(&I64Eq);
         f.instruction(&If(BlockType::Empty));
-        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, is_str);
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, &l.elem_ty);
         f.instruction(&If(BlockType::Empty));
         f.instruction(&I32Const(0));
         f.instruction(&Return);
@@ -4856,7 +4916,6 @@ impl CHIRCodeGen {
         use crate::chir::gc::*;
         let map_s = l.type_index;
         let entry_s = l.entry_type_index;
-        let is_str = Self::gc_hash_is_str(&l.elem_ty);
         let anyref = Self::gc_hash_anyref();
         let entry_ty = Self::gc_hash_entry_ty(entry_s);
         let mut f = wasm_encoder::Function::new(vec![
@@ -4875,7 +4934,7 @@ impl CHIRCodeGen {
         f.instruction(&I32Const(0));
         f.instruction(&Return);
         f.instruction(&End);
-        self.gc_hash_emit_hash(&mut f, 1, is_str);
+        self.gc_hash_emit_hash(&mut f, 1, &l.elem_ty);
         f.instruction(&LocalSet(4));
         Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
         f.instruction(&Block(BlockType::Empty));
@@ -4902,7 +4961,7 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(4));
         f.instruction(&I64Eq);
         f.instruction(&If(BlockType::Empty));
-        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, is_str);
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, &l.elem_ty);
         f.instruction(&If(BlockType::Empty));
         f.instruction(&I32Const(1));
         f.instruction(&Return);
@@ -4933,7 +4992,6 @@ impl CHIRCodeGen {
         use crate::chir::gc::*;
         let map_s = l.type_index;
         let entry_s = l.entry_type_index;
-        let is_str = Self::gc_hash_is_str(&l.elem_ty);
         let anyref = Self::gc_hash_anyref();
         let entry_ty = Self::gc_hash_entry_ty(entry_s);
         // params 0,1; locals 2=cap,3=idx,4=h,5=slot,6=entry,7=i,8=j,9=tomb
@@ -4956,7 +5014,7 @@ impl CHIRCodeGen {
         f.instruction(&I32Const(0));
         f.instruction(&Return);
         f.instruction(&End);
-        self.gc_hash_emit_hash(&mut f, 1, is_str);
+        self.gc_hash_emit_hash(&mut f, 1, &l.elem_ty);
         f.instruction(&LocalSet(4));
         Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
         f.instruction(&Block(BlockType::Empty));
@@ -4982,7 +5040,7 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(4));
         f.instruction(&I64Eq);
         f.instruction(&If(BlockType::Empty));
-        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, is_str);
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, &l.elem_ty);
         f.instruction(&If(BlockType::Empty));
         // 墓碑
         f.instruction(&StructNewDefault(entry_s));
