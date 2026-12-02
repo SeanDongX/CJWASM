@@ -18487,7 +18487,7 @@ impl CHIRCodeGen {
         result_ty: ValType,
         func: &mut wasm_encoder::Function,
     ) {
-        use crate::chir::CHIRPattern;
+        use crate::chir::{CHIRLiteral, CHIRPattern};
         let match_base_depth = self.loop_break_depth.get();
         let block_ty = BlockType::Result(result_ty);
         let arm_count = arms.len();
@@ -18522,12 +18522,81 @@ impl CHIRCodeGen {
                         return;
                     }
                 }
-                CHIRPattern::Variant { discriminant, payload_binds, .. } => {
+                CHIRPattern::Literal(lit) => {
+                    // --gc：String 常量模式按内容比较（__gc_str_eq）。此前字面量臂缺失，
+                    // 落入 `_` 兜底被当成无条件通配——`match (s) { case "a" ... case "b" }`
+                    // 恒命中首臂。
+                    match lit {
+                        CHIRLiteral::String(s) => {
+                            self.emit_expr(subject, func);
+                            let lit_expr = CHIRExpr::new(
+                                CHIRExprKind::String(s.clone()),
+                                Type::String,
+                                self.gc_types.string_val_ty(),
+                            );
+                            self.emit_expr(&lit_expr, func);
+                            if let Some(&eq_idx) = self.func_indices.get("__gc_str_eq") {
+                                func.instruction(&Instruction::Call(eq_idx));
+                            } else {
+                                func.instruction(&Instruction::RefEq);
+                            }
+                        }
+                        _ => {
+                            // ref 选择子与整数/布尔常量不构成合法模式（cjc 拒绝）；
+                            // 保守地判为不命中。
+                            self.emit_expr(subject, func);
+                            func.instruction(&Instruction::Drop);
+                            func.instruction(&Instruction::I32Const(0));
+                        }
+                    }
+                    if let Some(guard_expr) = &arm.guard {
+                        func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                        self.emit_guard_cond(guard_expr, func);
+                        func.instruction(&Instruction::Else);
+                        func.instruction(&Instruction::I32Const(0));
+                        func.instruction(&Instruction::End);
+                    }
+                    func.instruction(&Instruction::If(block_ty));
+                    self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
+                    func.instruction(&Instruction::Else);
+                    if is_last {
+                        emit_zero(result_ty, func);
+                    }
+                    opened += 1;
+                }
+                CHIRPattern::Variant { discriminant, payload_binds, payload_lit_checks, .. } => {
                     // Option 的 GC 表示：discriminant 1=Some（非 null），0=None（null）。
                     self.emit_expr(subject, func);
                     func.instruction(&Instruction::RefIsNull);
                     if *discriminant == 1 {
                         func.instruction(&Instruction::I32Eqz);
+                    }
+                    // w148a（GC 补齐）：Some(常量) 载荷校验——GC 可空 ref 的 Some 载荷
+                    // 即主体本身；仅当非 null 时按 GC 串内容比较（null 短路为命中，
+                    // 外层 && 已保证 null 不会进入本臂）。
+                    for c in payload_lit_checks {
+                        if let Some(s) = &c.str_value {
+                            self.emit_expr(subject, func);
+                            func.instruction(&Instruction::RefIsNull);
+                            func.instruction(&Instruction::I32Eqz);
+                            func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                            self.emit_expr(subject, func);
+                            let lit_expr = CHIRExpr::new(
+                                CHIRExprKind::String(s.clone()),
+                                Type::String,
+                                self.gc_types.string_val_ty(),
+                            );
+                            self.emit_expr(&lit_expr, func);
+                            if let Some(&eq_idx) = self.func_indices.get("__gc_str_eq") {
+                                func.instruction(&Instruction::Call(eq_idx));
+                            } else {
+                                func.instruction(&Instruction::RefEq);
+                            }
+                            func.instruction(&Instruction::Else);
+                            func.instruction(&Instruction::I32Const(1));
+                            func.instruction(&Instruction::End);
+                            func.instruction(&Instruction::I32And);
+                        }
                     }
                     func.instruction(&Instruction::If(block_ty));
                     for b in payload_binds {
@@ -18633,6 +18702,17 @@ impl CHIRCodeGen {
                                         me.emit_cast(got, *binding_wasm_ty, f);
                                     }
                                 }
+                                // w108b（GC 补齐）：枚举绑定 = 盒载荷（i32 族，枚举值）。
+                                CHIRAnyTest::Enum { subject_is_box, .. } => {
+                                    if *subject_is_box {
+                                        emit_payload(f, subject, F::I32, None, me);
+                                    } else {
+                                        me.emit_expr(subject, f);
+                                    }
+                                    if ValType::I32 != *binding_wasm_ty {
+                                        me.emit_cast(ValType::I32, *binding_wasm_ty, f);
+                                    }
+                                }
                                 _ => {}
                             }
                             f.instruction(&Instruction::LocalSet(*local_idx));
@@ -18690,6 +18770,37 @@ impl CHIRCodeGen {
                         CHIRAnyTest::DirectClass { heap_idx } => {
                             self.emit_expr(subject, func);
                             func.instruction(&Instruction::RefTestNullable(HeapType::Concrete(*heap_idx)));
+                        }
+                        // w108b（GC 补齐）：枚举类型判别（`case _: E` / `x is E`）。
+                        // 枚举值在 Any 盒载荷（i32 族）：带载荷枚举为 `[disc@0]` 堆指针，
+                        // 无载荷枚举为内联判别值。此前该臂落入兜底恒真，`case _: Suit`
+                        // 会吞掉后续 `case _: Int64` 等分支。
+                        CHIRAnyTest::Enum { span, has_payload, subject_is_box } => {
+                            let emit_base = |f: &mut wasm_encoder::Function, me: &Self| {
+                                if *subject_is_box {
+                                    emit_payload(f, subject, F::I32, None, me);
+                                } else {
+                                    me.emit_expr(subject, f);
+                                }
+                            };
+                            if *has_payload {
+                                // 指针形态：base >= ENUM_DISC_LIMIT 且 head@0 < span。
+                                emit_base(func, self);
+                                func.instruction(&Instruction::I32Const(
+                                    crate::chir::lower_expr::ENUM_DISC_LIMIT as i32,
+                                ));
+                                func.instruction(&Instruction::I32GeS);
+                                emit_base(func, self);
+                                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                func.instruction(&Instruction::I32Const(*span as i32));
+                                func.instruction(&Instruction::I32LtS);
+                                func.instruction(&Instruction::I32And);
+                            } else {
+                                // 内联判别值形态：value < span。
+                                emit_base(func, self);
+                                func.instruction(&Instruction::I32Const(*span as i32));
+                                func.instruction(&Instruction::I32LtS);
+                            }
                         }
                         _ => { func.instruction(&Instruction::I32Const(1)); }
                     }
