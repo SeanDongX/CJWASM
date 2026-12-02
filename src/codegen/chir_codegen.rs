@@ -926,6 +926,22 @@ impl CHIRCodeGen {
             CHIRPattern::Literal(crate::chir::CHIRLiteral::String(s)) => {
                 self.intern_string(s);
             }
+            // w148a：元组模式内嵌字符串常量（`case ("abc", _)`）同样需要 intern。
+            CHIRPattern::Tuple { elements } => {
+                for e in elements {
+                    if let crate::chir::CHIRTuplePatElem::StringLiteral { value, .. } = e {
+                        self.intern_string(value);
+                    }
+                }
+            }
+            // w148a：枚举载荷位置的字符串常量（`case S("abc")`）需要 intern。
+            CHIRPattern::Variant { payload_lit_checks, .. } => {
+                for c in payload_lit_checks {
+                    if let Some(s) = &c.str_value {
+                        self.intern_string(s);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -9608,10 +9624,28 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::I32GeU);
         f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
         {
+            // w148c：cjc 1.0.5 实测 ArrayList/ArrayStack 扩容为 1.5x 增长
+            // （ArrayStack 8→12→18→27；ArrayList 16→24→36→54），且新容量不足
+            // 容纳 `len+1` 时取 `len+1`（如 cap=0 add→1、cap=1 add→2、cap=3 add→4）。
+            // 此前按 2x 翻倍，容量序列与 cjc 不一致。
             f.instruction(&Instruction::LocalGet(3));
-            f.instruction(&Instruction::I32Const(2));
-            f.instruction(&Instruction::I32Mul);
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32ShrU);
+            f.instruction(&Instruction::I32Add);
             f.instruction(&Instruction::LocalSet(5));
+            // if newcap < len + 1 { newcap = len + 1 }
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::I32LtU);
+            f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(5));
+            f.instruction(&Instruction::End);
             f.instruction(&Instruction::LocalGet(5));
             f.instruction(&Instruction::I32Const(8));
             f.instruction(&Instruction::I32Mul);
@@ -14605,6 +14639,10 @@ impl CHIRCodeGen {
         self.emit_expr(subject, func);
         match subject.wasm_ty {
             ValType::I64 => func.instruction(&Instruction::I64Store(MemArg { offset: 0, align: 3, memory_index: 0 })),
+            // w148a：浮点选择子按各自宽度存槽（此前 F32/F64 落 I32Store，
+            // 生成非法 wasm）。
+            ValType::F32 => func.instruction(&Instruction::F32Store(MemArg { offset: 0, align: 2, memory_index: 0 })),
+            ValType::F64 => func.instruction(&Instruction::F64Store(MemArg { offset: 0, align: 3, memory_index: 0 })),
             _ => func.instruction(&Instruction::I32Store(MemArg { offset: 0, align: 2, memory_index: 0 })),
         };
 
@@ -14630,6 +14668,9 @@ impl CHIRCodeGen {
                         func.instruction(&Instruction::I32Const(MATCH_SAVE));
                         let loaded_ty = match subject.wasm_ty {
                             ValType::I64 => { func.instruction(&Instruction::I64Load(MemArg { offset: 0, align: 3, memory_index: 0 })); ValType::I64 }
+                            // w148a：浮点选择子的通配/绑定臂按宽度取回。
+                            ValType::F32 => { func.instruction(&Instruction::F32Load(MemArg { offset: 0, align: 2, memory_index: 0 })); ValType::F32 }
+                            ValType::F64 => { func.instruction(&Instruction::F64Load(MemArg { offset: 0, align: 3, memory_index: 0 })); ValType::F64 }
                             _ => { func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 })); ValType::I32 }
                         };
                         if let Some(&local_ty) = self.current_local_types.borrow().get(local_idx) {
@@ -14701,6 +14742,23 @@ impl CHIRCodeGen {
                                 _ => func.instruction(&Instruction::I64Const(0)),
                             };
                             func.instruction(&Instruction::I64Eq);
+                        }
+                        // w148a：浮点选择子的常量模式按 F32/F64 比较。
+                        ValType::F32 => {
+                            func.instruction(&Instruction::F32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                            match lit {
+                                CHIRLiteral::Float(f) => func.instruction(&Instruction::F32Const(*f as f32)),
+                                _ => func.instruction(&Instruction::F32Const(0.0)),
+                            };
+                            func.instruction(&Instruction::F32Eq);
+                        }
+                        ValType::F64 => {
+                            func.instruction(&Instruction::F64Load(MemArg { offset: 0, align: 3, memory_index: 0 }));
+                            match lit {
+                                CHIRLiteral::Float(f) => func.instruction(&Instruction::F64Const(*f)),
+                                _ => func.instruction(&Instruction::F64Const(0.0)),
+                            };
+                            func.instruction(&Instruction::F64Eq);
                         }
                         _ => {
                             func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
@@ -14907,7 +14965,8 @@ impl CHIRCodeGen {
                     use crate::chir::CHIRTuplePatElem;
                     let has_literal = elements.iter().any(|e| matches!(e,
                         CHIRTuplePatElem::Literal { .. } | CHIRTuplePatElem::NestedLiteral { .. }
-                        | CHIRTuplePatElem::VariantTag { .. }));
+                        | CHIRTuplePatElem::VariantTag { .. } | CHIRTuplePatElem::StringLiteral { .. }
+                        | CHIRTuplePatElem::FloatLiteral { .. }));
                     // w62c：`case (a, b) where a == b` —— 元组解构 pattern 的 where
                     // 守卫此前被整体忽略（命中即执行 body）。守卫求值依赖绑定后的
                     // a/b 局部，故纳入 has_condition 走统一的 if-else 链。
@@ -15003,6 +15062,36 @@ impl CHIRCodeGen {
                                 func.instruction(&Instruction::I32Eq);
                                 if ci > 0 { func.instruction(&Instruction::I32And); }
                                 ci += 1;
+                            } else if let CHIRTuplePatElem::FloatLiteral { path, value, wasm_ty } = e {
+                                // w148a：元组元素浮点常量：按元素静态类型（F32/F64）
+                                // 读取槽值并与常量比较。
+                                emit_tuple_nested_value(path, *wasm_ty, func);
+                                match wasm_ty {
+                                    ValType::F32 => {
+                                        func.instruction(&Instruction::F32Const(*value as f32));
+                                        func.instruction(&Instruction::F32Eq);
+                                    }
+                                    _ => {
+                                        func.instruction(&Instruction::F64Const(*value));
+                                        func.instruction(&Instruction::F64Eq);
+                                    }
+                                }
+                                if ci > 0 { func.instruction(&Instruction::I32And); }
+                                ci += 1;
+                            } else if let CHIRTuplePatElem::StringLiteral { path, value } = e {
+                                // w148a：元组元素字符串常量（`case ("abc", _)`）按内容
+                                // 比较：取槽内字符串指针，与 intern 后的字面量地址交给
+                                // __checked_str_eq 逐字节比较。
+                                emit_tuple_nested_value(path, ValType::I32, func);
+                                let addr = self.string_addresses.get(value).copied().unwrap_or(0);
+                                func.instruction(&Instruction::I32Const(addr as i32));
+                                if let Some(&eq_idx) = self.func_indices.get("__checked_str_eq") {
+                                    func.instruction(&Instruction::Call(eq_idx));
+                                } else {
+                                    func.instruction(&Instruction::I32Eq);
+                                }
+                                if ci > 0 { func.instruction(&Instruction::I32And); }
+                                ci += 1;
                             }
                         }
                         if let Some(guard_expr) = &arm.guard {
@@ -15038,7 +15127,8 @@ impl CHIRCodeGen {
                                     use crate::chir::CHIRTuplePatElem;
                                     elements.iter().any(|e| matches!(e,
                                         CHIRTuplePatElem::Literal { .. } | CHIRTuplePatElem::NestedLiteral { .. }
-                                        | CHIRTuplePatElem::VariantTag { .. }))
+                                        | CHIRTuplePatElem::VariantTag { .. } | CHIRTuplePatElem::StringLiteral { .. }
+                                        | CHIRTuplePatElem::FloatLiteral { .. }))
                                         || prev_arm.guard.is_some()
                                 }
                                 _ => true,
@@ -15299,11 +15389,34 @@ impl CHIRCodeGen {
             func.instruction(&Instruction::I32Const(c.value_off as i32));
             func.instruction(&Instruction::I32Add);
         }
+        // w148a：字符串载荷常量：槽内存字符串指针，按内容与 intern 地址比较。
+        if let Some(s) = &c.str_value {
+            func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+            let addr = self.string_addresses.get(s).copied().unwrap_or(0);
+            func.instruction(&Instruction::I32Const(addr as i32));
+            if let Some(&eq_idx) = self.func_indices.get("__checked_str_eq") {
+                func.instruction(&Instruction::Call(eq_idx));
+            } else {
+                func.instruction(&Instruction::I32Eq);
+            }
+            return;
+        }
         match c.wasm_ty {
             ValType::I64 => {
                 func.instruction(&Instruction::I64Load(MemArg { offset: 0, align: 3, memory_index: 0 }));
                 func.instruction(&Instruction::I64Const(c.value));
                 func.instruction(&Instruction::I64Eq);
+            }
+            // w148a：浮点载荷常量：`value` 存 f64 位模式，按 F32/F64 还原比较。
+            ValType::F32 => {
+                func.instruction(&Instruction::F32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                func.instruction(&Instruction::F32Const(f64::from_bits(c.value as u64) as f32));
+                func.instruction(&Instruction::F32Eq);
+            }
+            ValType::F64 => {
+                func.instruction(&Instruction::F64Load(MemArg { offset: 0, align: 3, memory_index: 0 }));
+                func.instruction(&Instruction::F64Const(f64::from_bits(c.value as u64)));
+                func.instruction(&Instruction::F64Eq);
             }
             _ => {
                 func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));

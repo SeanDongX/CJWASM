@@ -32798,6 +32798,13 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
             scan(&m.params, &m.body, errors);
         }
     }
+    // w148d：顶层 `let/var` 初始化式中的调用此前不在扫描范围。首字母大写的
+    // 自由函数调用（如 `let c = F2('z', 8_i8)`）会被解析器记为 ConstructorCall，
+    // 导致其重载实参类型完全未核验（cjc 1.0.5 报 mismatched types）。
+    for c in &program.constants {
+        let one = [Stmt::Expr(c.init.clone())];
+        scan(&[], &one, errors);
+    }
 }
 
 /// 6.1.2.7(4)/10.1.2.1：以泛型类类型名限定访问成员时必须提供类型实参。

@@ -7240,6 +7240,44 @@ fn check_array_equatable_members(program: &Program, errors: &mut Vec<SemanticErr
         }
         collect_array_bindings(&f.body, &mut env, &ctor_types, &type_names);
         super::walk_stmts(&f.body, &mut |e| {
+            // 2.2.1(7)：`Array<T> == / !=` 要求 T <: Equatable<T>（cjc 1.0.5：
+            // `Array<Interface-I> ==` 报 invalid binary operator，仅当元素为
+            // 可确定的非 Equatable 用户类型时拒绝；未知/内建类型保守放行）。
+            if let Expr::Binary { op, left, right } = e {
+                if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                    let elem_of = |x: &Expr| -> Option<Ty> {
+                        match x {
+                            Expr::Var(n) => env.get(n).cloned(),
+                            Expr::Array(es) => es
+                                .iter()
+                                .map(|y| array_elem_expr_ty(y, &env, &ctor_types))
+                                .find(|t| *t != Ty::Unknown),
+                            _ => None,
+                        }
+                    };
+                    // 两侧都必须是可确定的数组元素类型，避免误伤非数组比较。
+                    if let (Some(l), Some(r)) = (elem_of(left), elem_of(right)) {
+                        let bad = if !ty_is_equatable(&l, &parents) {
+                            Some(l)
+                        } else if !ty_is_equatable(&r, &parents) {
+                            Some(r)
+                        } else {
+                            None
+                        };
+                        if let Some(t) = bad {
+                            errors.push(SemanticError {
+                                message: format!(
+                                    "invalid binary operator '{}' on type 'Struct-Array<{}>' and 'Struct-Array<{}>'（2.2.1(7)：元素类型未实现 Equatable）",
+                                    bin_symbol(op),
+                                    ty_display_name(&t),
+                                    ty_display_name(&t)
+                                ),
+                            });
+                        }
+                    }
+                }
+                return;
+            }
             let Expr::MethodCall { object, method, .. } = e else {
                 return;
             };
@@ -15917,6 +15955,23 @@ impl<'a> Checker<'a> {
             if !vt.is_definite() {
                 continue;
             }
+            // 2.2.1.1(2)：本地用户类型元素按继承关系判定（cjc 1.0.5 实测
+            // `Array<I> = [C1(), CM2()]` 报 `expected 'Interface-I', found
+            // 'Class-CM2'`）；`compatible` 对任意 User/User 恒真，不能用于此。
+            if let (Ty::User(an), Ty::User(vn)) = (&**t, &vt) {
+                if self.type_names.contains(an)
+                    && self.type_names.contains(vn)
+                    && closure_is_local(vn, &self.type_kinds, &self.user_parents)
+                    && !is_same_or_subtype_name(vn, an, &self.user_parents)
+                {
+                    self.err(format!(
+                        "数组字面量元素类型 {} 与声明元素类型 {} 不匹配（2.2.1.1(2)）",
+                        vt.name(),
+                        t.name()
+                    ));
+                    continue;
+                }
+            }
             // w94b（NS7）：数组字面量逐元素按声明元素类型适配——允许元素子类型
             // （`Array<Base> = [Derived()]`）与字面量适配，但拒绝不一致元素。
             if !compatible(t, &vt) {
@@ -15926,6 +15981,51 @@ impl<'a> Checker<'a> {
                     t.name()
                 ));
             }
+        }
+    }
+
+    /// 2.2.1.1(2)（cjc 1.0.5 实测）：**无类型标注**的数组字面量，若元素全为本地
+    /// class 且不存在公共 class 祖先（仅共享接口不算），报 `inconsistent element
+    /// type for array literal`（如 `[C1(), C2(), C3()]` 仅共同实现 I）。
+    ///
+    /// 带 `Array<T>` 标注时由 `check_array_literal_elems` 按声明元素类型逐元素适配
+    /// （`Array<I> = [A(), B()]` 合法），因此本检查只在无标注初始化式上运行；任一
+    /// 元素类型未知 / 非本地 class 时保守放行。
+    fn check_inferred_array_literal(&mut self, value: &Expr) {
+        let Expr::Array(elems) = value else {
+            return;
+        };
+        if elems.is_empty() {
+            return;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for e in elems {
+            match self.check_expr_ty_peek(e) {
+                Ty::User(n) => {
+                    if self.type_kinds.get(&n) != Some(&TypeKind::Class)
+                        || !closure_is_local(&n, &self.type_kinds, &self.user_parents)
+                    {
+                        return;
+                    }
+                    names.push(n);
+                }
+                _ => return,
+            }
+        }
+        let mut common: Option<HashSet<String>> = None;
+        for n in &names {
+            let mut set = self.user_class_ancestors(n);
+            set.insert(n.clone());
+            common = Some(match common {
+                Some(c) => c.intersection(&set).cloned().collect(),
+                None => set,
+            });
+        }
+        if common.map_or(true, |c| c.is_empty()) {
+            self.err(format!(
+                "inconsistent element type for array literal（2.2.1.1(2)：类型 {} 没有最小公共超类型）",
+                names.join(", ")
+            ));
         }
     }
 
@@ -16607,6 +16707,10 @@ impl<'a> Checker<'a> {
         }
         let t = self.check_expr(value);
         self.lambda_ret_ctx = None;
+        // 2.2.1.1(2)：无标注数组字面量按元素类型求最小公共 class 超类型判定。
+        if ann_ty.is_none() {
+            self.check_inferred_array_literal(value);
+        }
         t
     }
 

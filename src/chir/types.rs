@@ -308,11 +308,15 @@ pub struct NestedTagCheck {
 /// `ptr_path` 语义同 [`PayloadBind::ptr_path`]；在末端指针 + `value_off` 处按
 /// `wasm_ty` 读取并与 `value` 整数比较。
 #[derive(Debug, Clone)]
+/// w148a：`str_value` 为 `Some` 时表示字符串常量载荷（`case S("abc")`），
+/// 在末端 + `value_off` 处读字符串指针并与 intern 地址按内容比较（忽略
+/// `value`/`wasm_ty`）。
 pub struct PayloadLitCheck {
     pub ptr_path: Vec<u32>,
     pub value_off: u32,
     pub value: i64,
     pub wasm_ty: wasm_encoder::ValType,
+    pub str_value: Option<String>,
 }
 
 /// v65：`case n: T` 类型模式对 Any 盒的判别方式。
@@ -378,6 +382,15 @@ pub enum CHIRTuplePatElem {
     /// 给出元组分量下标：对象指针 ptr+4 读出元组指针，再按 `payload_elem*8`
     /// 读该分量。`None` 表示单值载荷（直接读 ptr+4）。
     VariantPayload { path: Vec<usize>, local_idx: u32, wasm_ty: wasm_encoder::ValType, payload_elem: Option<usize> },
+    /// w148a：元组元素为字符串常量模式（`case ("abc", _)`，含嵌套层）。
+    /// 槽内存字符串指针，按内容比较（intern 字符串地址 + `__checked_str_eq`）。
+    /// 此前该形态落入 `Wildcard`，令任何元组都命中，例如 `case ("", _)` 误匹配
+    /// 非空名字。
+    StringLiteral { path: Vec<usize>, value: String },
+    /// w148a：元组元素为浮点常量模式（`case (_, 0.5)`，含嵌套层）。按 `wasm_ty`
+    /// 为 F32/F64 读取槽值并比较（F32 常量由 f64 收窄）。此前该形态落入
+    /// `Wildcard`，令浮点常量臂恒命中。
+    FloatLiteral { path: Vec<usize>, value: f64, wasm_ty: wasm_encoder::ValType },
 }
 
 
@@ -398,6 +411,7 @@ pub enum StructPatternField {
 #[derive(Debug, Clone)]
 pub enum CHIRLiteral {
     Integer(i64),
+    Float(f64),
     Bool(bool),
     String(String),
 }

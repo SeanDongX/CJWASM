@@ -2099,6 +2099,20 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             for stmt in &func.body {
                 collect_lambdas_from_stmt(stmt, &mut lambda_counter, &mut lambda_funcs, &mut lambda_caps_list, &fctx);
             }
+            // w148b：λ 按名捕获的局部函数若是重载（本例所在作用域可见多个实例），
+            // 按 `name__ov{i}` 多槽展开并登记该 λ 的 cap_infos。
+            {
+                let vis_for_lambda = visible_local_funcs_multi(&func.name, &localfn_infos, &synthetic_owner);
+                for (lname, caps) in &mut lambda_caps_list[before..] {
+                    expand_lambda_localfn_caps(
+                        caps,
+                        &vis_for_lambda,
+                        &fctx.locals,
+                        lname,
+                        &mut localfn_cap_infos,
+                    );
+                }
+            }
             for (name, caps) in &lambda_caps_list[before..] {
                 caps_by_name.insert(name.clone(), caps.clone());
                 if let Some(cls) = &owner_class {
@@ -4092,6 +4106,10 @@ fn collect_local_funcs_closure(
                 // 重载数 > 1 时每个实例用独立捕获名 `name__ov{i}`（捕获槽并存），
                 // 单实例仍沿用原名以兼容既有调用路径。
                 let vis_multi = visible_local_funcs_multi(enclosing, out_infos, out_owners);
+                // w148b：本作用域内声明的局部函数名（跨作用域重载合并时，这些
+                // 名字即使出现在 bound 中也不能整名屏蔽外层同名重载）。
+                let mut scope_localfns: HashSet<String> = HashSet::new();
+                collect_scope_localfn_names(&f.body, &mut scope_localfns);
                 let mut cap_infos_entry: Vec<(String, String, LocalFuncInfo)> = Vec::new();
                 let ctx_vis = {
                     let mut c = ctx.clone();
@@ -4105,7 +4123,9 @@ fn collect_local_funcs_closure(
                     c
                 };
                 for name in &used {
-                    if bound.iter().any(|b| b == name) {
+                    let is_scope_localfn = scope_localfns.contains(name.as_str());
+                    // 普通 let/var/形参绑定的同名变量整名遮蔽外层局部函数。
+                    if bound.iter().any(|b| b == name) && !is_scope_localfn {
                         continue;
                     }
                     if let Some(infos) = vis_multi.get(name) {
@@ -4122,6 +4142,10 @@ fn collect_local_funcs_closure(
                             caps.push((cap_name.clone(), local_fn_ast_type(info)));
                             cap_infos_entry.push((cap_name, name.clone(), info.clone()));
                         }
+                        continue;
+                    }
+                    // 本作用域声明了同名局部函数、外层无同名实例：不捕获。
+                    if is_scope_localfn {
                         continue;
                     }
                     if caps.iter().any(|(n, _)| n == name) {
@@ -4284,28 +4308,102 @@ fn visible_local_funcs(
         .collect()
 }
 
-/// w147a：某函数可见的局部函数重载表（名 → 声明顺序的实例列表）。内层同名
-/// 声明整体遮蔽外层（与按名 last-wins 的 `visible_local_funcs` 一致）。
+/// w147a：某函数可见的局部函数重载表（名 → 声明顺序的实例列表）。
+///
+/// w148b：cjc 的重载是「跨作用域合并」而非整名遮蔽——内层同名声明只遮蔽**同签名**
+/// 的外层实例，不同 arity / 参数类型的同名重载仍然叠加（`outer f(Int64)` 与
+/// `inner f(Int64,Int64)` 两个实例在 inner 体内都可用）。因此这里按「最外层→最内层」
+/// 依次拼接各作用域的同名实例，不做整名遮蔽（同签名的遮蔽交给调用点决议的最后
+/// 声明优先规则）。顺序之所以必须是外→内：合成函数体的局部函数绑定槽依次是
+/// 「捕获到的外层实例（prologue）→ 本体内声明实例」，与捕获槽名 `name__ov{i}` 的
+/// 下标一一对应（`lower_local_func_decl` 按 idx 取声明点绑定表）。
 fn visible_local_funcs_multi(
     fname: &str,
     localfn_infos: &HashMap<String, HashMap<String, Vec<LocalFuncInfo>>>,
     owner_of: &HashMap<String, String>,
 ) -> HashMap<String, Vec<LocalFuncInfo>> {
-    let mut out: HashMap<String, Vec<LocalFuncInfo>> = HashMap::new();
+    // 合成链（最内层 → 最外层），随后反转为最外层 → 最内层拼接。
+    let mut chain: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut cur = Some(fname.to_string());
     while let Some(n) = cur {
         if !seen.insert(n.clone()) {
             break;
         }
-        if let Some(infos) = localfn_infos.get(&n) {
-            for (k, v) in infos {
-                out.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-        }
+        chain.push(n.clone());
         cur = owner_of.get(&n).cloned();
     }
+    let mut out: HashMap<String, Vec<LocalFuncInfo>> = HashMap::new();
+    for n in chain.iter().rev() {
+        if let Some(infos) = localfn_infos.get(n) {
+            for (k, v) in infos {
+                out.entry(k.clone()).or_default().extend(v.iter().cloned());
+            }
+        }
+    }
     out
+}
+
+/// w148b：λ 捕获同名局部函数重载时按多重槽展开。
+///
+/// 与嵌套局部函数一致：`{ => f(4) + f(5,6) }` 中 f 有 2 个重载时，λ 需按
+/// `f__ov{i}` 分别捕获每个重载的闭包对象（单槽只能存 last-wins 的一个，导致
+/// 另一 arity 的调用绑错槽）。展开仅针对确实来自「可见局部函数」的捕获名
+/// （其静态类型等于局部函数签名），普通函数类型变量不受影响。展开出的
+/// `(捕获槽名, 原函数名, 声明信息)` 记入该 λ 合成函数的 cap_infos，供
+/// `lower_function` 在 λ 体内按名注册多槽绑定。
+pub(crate) fn expand_lambda_localfn_caps(
+    caps: &mut Vec<(String, Type)>,
+    vis: &HashMap<String, Vec<LocalFuncInfo>>,
+    locals: &HashMap<String, Type>,
+    lambda_name: &str,
+    cap_infos: &mut HashMap<String, Vec<(String, String, LocalFuncInfo)>>,
+) {
+    let mut expanded: Vec<(String, Type)> = Vec::with_capacity(caps.len());
+    let mut entries: Vec<(String, String, LocalFuncInfo)> = Vec::new();
+    for (name, ty) in caps.drain(..) {
+        if let Some(infos) = vis.get(&name) {
+            let is_localfn = infos
+                .last()
+                .map(|i| locals.get(&name) == Some(&local_fn_ast_type(i)))
+                .unwrap_or(false);
+            if is_localfn && infos.len() > 1 {
+                for (i, info) in infos.iter().enumerate() {
+                    let cap_name = format!("{}__ov{}", name, i);
+                    expanded.push((cap_name.clone(), local_fn_ast_type(info)));
+                    entries.push((cap_name, name.clone(), info.clone()));
+                }
+                continue;
+            }
+        }
+        expanded.push((name, ty));
+    }
+    if !entries.is_empty() {
+        cap_infos.insert(lambda_name.to_string(), entries);
+    }
+    *caps = expanded;
+}
+
+/// w148b：收集当前函数作用域内声明的局部函数名（含 if/while/match 等内嵌块，
+/// 但不进入嵌套局部函数 / λ 的体——它们各属独立作用域）。用于判断某个自由名
+/// 是由「本作用域的同名局部函数声明」绑定（此时仍需按跨作用域重载合并捕获
+/// 外层不同签名的实例），还是由普通 let/var/形参绑定（此时外层同名一律不可见）。
+fn collect_scope_localfn_names(stmts: &[crate::ast::Stmt], out: &mut HashSet<String>) {
+    use crate::ast::Stmt;
+    for s in stmts {
+        match s {
+            Stmt::LocalFunc(f) => {
+                out.insert(f.name.clone());
+            }
+            _ => {
+                let mut blocks: Vec<&[Stmt]> = Vec::new();
+                for_each_nested_stmt_block(s, &mut |b| blocks.push(b));
+                for b in blocks {
+                    collect_scope_localfn_names(b, out);
+                }
+            }
+        }
+    }
 }
 
 fn collect_lambdas_from_stmt(
