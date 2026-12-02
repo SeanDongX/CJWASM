@@ -21,13 +21,13 @@ func main(): Int64 {
     // ── 4. WASM 原生数学指令 ──
     // sqrt(16.0) = 4.0
     let sq = sqrt(16.0)
-    let sq_i = nearest(sq) as Int64  // 4
+    let sq_i = Int64(nearest(sq))  // 4
 
     // floor(3.7) = 3.0, ceil(3.2) = 4.0, trunc(-2.9) = -2.0
-    let fl = floor(3.7) as Int64   // 3
-    let ce = ceil(3.2) as Int64    // 4
-    let tr = trunc(-2.9) as Int64  // -2
-    let ne = nearest(2.5) as Int64 // 2 (banker's rounding)
+    let fl = Int64(floor(3.7))   // 3
+    let ce = Int64(ceil(3.2))    // 4
+    let tr = Int64(trunc(-2.9))  // -2
+    let ne = Int64(nearest(2.5)) // 2 (banker's rounding)
 
     println("sqrt(16) = ${sq_i}")
     println("floor(3.7) = ${fl}")
@@ -37,11 +37,11 @@ func main(): Int64 {
 
     // ── 5. 三角函数 (泰勒级数) ──
     // sin(0) ≈ 0, cos(0) ≈ 1
-    let sin0 = nearest(sin(0.0)) as Int64  // 0
-    let cos0 = nearest(cos(0.0)) as Int64  // 1
+    let sin0 = Int64(nearest(sin(0.0)))  // 0
+    let cos0 = Int64(nearest(cos(0.0)))  // 1
 
     // sin(PI/2) ≈ 1
-    let sin_hp = nearest(sin(PI / 2.0)) as Int64  // 1
+    let sin_hp = Int64(nearest(sin(PI / 2.0)))  // 1
 
     println("sin(0) = ${sin0}")
     println("cos(0) = ${cos0}")
@@ -49,14 +49,14 @@ func main(): Int64 {
 
     // ── 6. exp / log / pow ──
     // exp(0) = 1, exp(1) ≈ 2.718
-    let exp0 = nearest(exp(0.0)) as Int64  // 1
-    let exp1 = nearest(exp(1.0)) as Int64  // 3 (nearest rounds 2.718... to 3)
+    let exp0 = Int64(nearest(exp(0.0)))  // 1
+    let exp1 = Int64(nearest(exp(1.0)))  // 3 (nearest rounds 2.718... to 3)
 
     // log(E) ≈ 1.0
-    let logE = nearest(log(E)) as Int64    // 1
+    let logE = Int64(nearest(log(E)))    // 1
 
     // pow(2, 10) = 1024
-    let p = nearest(pow(2.0, 10.0)) as Int64  // 1024
+    let p = Int64(nearest(pow(2.0, 10.0)))  // 1024
 
     println("exp(0) = ${exp0}")
     println("exp(1) = ${exp1}")
@@ -64,8 +64,8 @@ func main(): Int64 {
     println("pow(2, 10) = ${p}")
 
     // ── 7. 常数 ──
-    let pi_i = nearest(PI * 100.0) as Int64   // 314
-    let e_i = nearest(E * 100.0) as Int64      // 272
+    let pi_i = Int64(nearest(PI * 100.0))   // 314
+    let e_i = Int64(nearest(E * 100.0))      // 272
     println("PI*100 = ${pi_i}")
     println("E*100 = ${e_i}")
 

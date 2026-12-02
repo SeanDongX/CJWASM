@@ -515,6 +515,92 @@ impl CHIRBlock {
     }
 }
 
+/// w152b：把内建标量类型规范化到 `Type` 的专用变体。
+///
+/// 解析器通常直接产生 `Type::Int64` / `Type::String` 等，但类型实参、限定名或
+/// 单态化后的形态可能是 `Struct("Int64", [])` / `Qualified(["std","core","Int64"])`。
+/// 识别这些别名形态并返回规范内建类型，供 `as` 静态判型比对（`as` 的语义是
+/// 类型判定：同型 `Some`、异型 `None`）。非内建标量返回 `None`。
+pub(crate) fn normalize_builtin_scalar_ty(t: &Type) -> Option<Type> {
+    let name: Option<&str> = match t {
+        Type::Struct(n, a) if a.is_empty() => Some(n.as_str()),
+        Type::Qualified(parts) => parts.last().map(|s| s.as_str()),
+        _ => None,
+    };
+    if let Some(name) = name {
+        let canon = match name {
+            "Int8" => Type::Int8,
+            "Int16" => Type::Int16,
+            "Int32" => Type::Int32,
+            "Int64" => Type::Int64,
+            "IntNative" => Type::IntNative,
+            "UInt8" => Type::UInt8,
+            "UInt16" => Type::UInt16,
+            "UInt32" => Type::UInt32,
+            "UInt64" => Type::UInt64,
+            "UIntNative" => Type::UIntNative,
+            "Float16" => Type::Float16,
+            "Float32" => Type::Float32,
+            "Float64" => Type::Float64,
+            "Rune" => Type::Rune,
+            "Bool" => Type::Bool,
+            "String" => Type::String,
+            _ => return None,
+        };
+        return Some(canon);
+    }
+    match t {
+        Type::Int8
+        | Type::Int16
+        | Type::Int32
+        | Type::Int64
+        | Type::IntNative
+        | Type::UInt8
+        | Type::UInt16
+        | Type::UInt32
+        | Type::UInt64
+        | Type::UIntNative
+        | Type::Float16
+        | Type::Float32
+        | Type::Float64
+        | Type::Rune
+        | Type::Bool
+        | Type::String => Some(t.clone()),
+        _ => None,
+    }
+}
+
+/// w152b：`as` 的源类型是否为「值语义、运行期无子类型关系」的类型。
+///
+/// 对内建标量及其复合值语义类型（数组/元组/Option/Result/Slice/Map/Range 等），
+/// cjc 1.0.5 的 `e as T`（T 为内建标量）是纯静态判定：静态类型与 T 相同才
+/// `Some`，否则恒 `None`，无需运行期判型。类/接口/Any/未定类型不在此列，仍走
+/// 运行期判型（`lower_as_cast`）或兜底路径。
+pub(crate) fn is_static_value_ty(t: &Type) -> bool {
+    if normalize_builtin_scalar_ty(t).is_some() {
+        return true;
+    }
+    matches!(
+        t,
+        Type::Array(_)
+            | Type::VArray(..)
+            | Type::Tuple(_)
+            | Type::Range
+            | Type::Option(_)
+            | Type::Result(..)
+            | Type::Slice(_)
+            | Type::Map(..)
+            | Type::Function { .. }
+    ) || matches!(
+        t,
+        Type::Struct(n, _)
+            if matches!(
+                n.as_str(),
+                "Option" | "Result" | "Array" | "HashMap" | "ArrayList" | "HashSet"
+            )
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -692,6 +692,17 @@ enum SpinePlan {
         type_args: Option<Vec<crate::ast::Type>>,
         recv_ty: crate::ast::Type,
     },
+    /// w152c：属性 getter 段（`a?.prop` 的 prop 不是普通字段）。属性访问在
+    /// lowering 中是 `Cls.__get_<prop>` 方法调用，spine 需按同一路径取值。
+    Getter {
+        getter: String,
+        dispatch_cls: String,
+        /// 非类 struct/单态实例的直接 getter 函数下标（虚派发不可用时的回退）。
+        static_fi: Option<u32>,
+        ret_ty: crate::ast::Type,
+        optional: bool,
+        recv_ty: crate::ast::Type,
+    },
 }
 
 impl<'a> LoweringContext<'a> {
@@ -1700,6 +1711,49 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// w152c：`strip_option` 的借用版本（静态类型推断用）。
+    fn strip_option_ast(ty: &crate::ast::Type) -> Option<crate::ast::Type> {
+        match ty {
+            crate::ast::Type::Option(inner) => Some((**inner).clone()),
+            crate::ast::Type::Struct(n, a) if n == "Option" && a.len() == 1 => {
+                Some(a[0].clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// w152c：是否为 Option 糖形态或显式 `Struct("Option",[T])`。
+    fn is_option_ast_ty(ty: &crate::ast::Type) -> bool {
+        matches!(ty, crate::ast::Type::Option(_))
+            || matches!(ty, crate::ast::Type::Struct(n, a) if n == "Option" && a.len() == 1)
+    }
+
+    /// w152c：可选链「当前值」的静态类型（已去掉 `?.` 引入的 Option 外壳）。
+    /// 与 type_inference 的 chain_cur_ty 同义，但字段/属性解析复用 lowering 端的
+    /// 字段表与属性 getter 表（type_ctx 不认识属性 getter）。
+    fn chain_static_cur_ty(&self, e: &Expr) -> Option<crate::ast::Type> {
+        match e {
+            Expr::OptionalChain { object, field, .. } => {
+                let base = self
+                    .chain_static_cur_ty(object)
+                    .or_else(|| self.expr_static_ast_ty(object))?;
+                let recv = Self::spine_strip_option(base)?;
+                self.field_value_type(&recv, field)
+                    .or_else(|| self.spine_prop_getter(&recv, field).map(|(_, _, t)| t))
+            }
+            Expr::Field { object, field } if Self::is_chain_expr(object) => {
+                let recv = self.chain_static_cur_ty(object)?;
+                self.field_value_type(&recv, field)
+                    .or_else(|| self.spine_prop_getter(&recv, field).map(|(_, _, t)| t))
+            }
+            Expr::MethodCall { object, method, args, .. } if Self::is_chain_expr(object) => {
+                let recv = self.chain_static_cur_ty(object)?;
+                self.type_ctx.infer_method_return(&recv, method, args).ok()
+            }
+            _ => self.expr_static_ast_ty(e),
+        }
+    }
+
     /// w127a：在类字段表里查 `(recv, field)` 的偏移与静态类型。
     fn spine_field_info(
         &self,
@@ -1775,17 +1829,39 @@ impl<'a> LoweringContext<'a> {
                     } else {
                         cur_ty.clone()
                     };
-                    let (offset, fty) = match self.spine_field_info(&recv_ty, field) {
-                        Some(x) => x,
-                        None => return Ok(None),
-                    };
-                    plans.push(SpinePlan::Field {
-                        offset,
-                        fty: fty.clone(),
-                        optional: *optional,
-                        recv_ty,
-                    });
-                    cur_ty = fty;
+                    if let Some((offset, fty)) = self.spine_field_info(&recv_ty, field) {
+                        plans.push(SpinePlan::Field {
+                            offset,
+                            fty: fty.clone(),
+                            optional: *optional,
+                            recv_ty,
+                        });
+                        cur_ty = fty;
+                    } else if let Some((dispatch_cls, getter, ret_ty)) =
+                        self.spine_prop_getter(&recv_ty, field)
+                    {
+                        // w152c：属性 getter 段（`o.child?.maybe` / `o.child?.plain`）。
+                        let static_fi = self
+                            .func_indices
+                            .get(&format!("{}.{}", dispatch_cls, getter))
+                            .copied()
+                            .or_else(|| {
+                                self.func_indices
+                                    .get(&format!("{}.{}$1", dispatch_cls, getter))
+                                    .copied()
+                            });
+                        plans.push(SpinePlan::Getter {
+                            getter,
+                            dispatch_cls,
+                            static_fi,
+                            ret_ty: ret_ty.clone(),
+                            optional: *optional,
+                            recv_ty,
+                        });
+                        cur_ty = ret_ty;
+                    } else {
+                        return Ok(None);
+                    }
                 }
                 SpineSeg::Method {
                     method,
@@ -1950,7 +2026,208 @@ impl<'a> LoweringContext<'a> {
                 stmts.extend(rest_stmts);
                 Ok((stmts, result))
             }
+            SpinePlan::Getter {
+                getter,
+                dispatch_cls,
+                static_fi,
+                ret_ty,
+                optional,
+                recv_ty,
+            } => {
+                // w152c：属性 getter 段。与 Field 段同构：`?.` 时先按箱 tag 守卫，
+                // Some 分支把载荷（recv_ty 指针）传给 getter；无 `?.` 直接在当前值
+                // 上调用 getter。
+                let recv_class = match recv_ty {
+                    crate::ast::Type::Struct(n, _) => n.clone(),
+                    _ => dispatch_cls.clone(),
+                };
+                let make_call = |this: &mut Self, recv: CHIRExpr| -> CHIRExpr {
+                    this.build_spine_getter_call(
+                        dispatch_cls,
+                        getter,
+                        &recv_class,
+                        *static_fi,
+                        ret_ty,
+                        recv,
+                    )
+                };
+                if *optional {
+                    let tmp = self.alloc_local_typed("__spine_box".into(), ValType::I32);
+                    let tmp_get = || {
+                        CHIRExpr::new(
+                            CHIRExprKind::Local(tmp),
+                            crate::ast::Type::Int32,
+                            ValType::I32,
+                        )
+                    };
+                    let let_stmt = crate::chir::CHIRStmt::Let {
+                        local_idx: tmp,
+                        value: cur,
+                    };
+                    let tag = CHIRExpr::new(
+                        CHIRExprKind::Load {
+                            ptr: Box::new(tmp_get()),
+                            offset: 0,
+                            align: 2,
+                        },
+                        crate::ast::Type::Int32,
+                        ValType::I32,
+                    );
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Eq,
+                            left: Box::new(tag),
+                            right: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(1),
+                                crate::ast::Type::Int32,
+                                ValType::I32,
+                            )),
+                        },
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    );
+                    let payload = CHIRExpr::new(
+                        CHIRExprKind::Load {
+                            ptr: Box::new(tmp_get()),
+                            offset: 4,
+                            align: 2,
+                        },
+                        recv_ty.clone(),
+                        ValType::I32,
+                    );
+                    let call = make_call(self, payload);
+                    let (then_stmts, then_result) = self.build_spine(
+                        plans,
+                        i + 1,
+                        call,
+                        final_cur_ty,
+                        result_ty,
+                    )?;
+                    let none = self.lower_option_none(final_cur_ty.clone());
+                    let if_expr = CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(cond),
+                            then_block: crate::chir::CHIRBlock {
+                                stmts: then_stmts,
+                                result: Some(Box::new(then_result)),
+                            },
+                            else_block: Some(crate::chir::CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(none)),
+                            }),
+                        },
+                        result_ty.clone(),
+                        ValType::I32,
+                    );
+                    Ok((vec![let_stmt], if_expr))
+                } else {
+                    let call = make_call(self, cur);
+                    self.build_spine(plans, i + 1, call, final_cur_ty, result_ty)
+                }
+            }
         }
+    }
+
+    /// w152c：spine 属性 getter 段的调用构造。类/接口走既有虚派发；非类 struct
+    /// 走直接调用（计划期已解析出 static_fi）。返回 Nop 仅作不可达兜底。
+    fn build_spine_getter_call(
+        &mut self,
+        dispatch_cls: &str,
+        getter: &str,
+        _recv_class: &str,
+        static_fi: Option<u32>,
+        ret_ty: &crate::ast::Type,
+        recv: CHIRExpr,
+    ) -> CHIRExpr {
+        let ret_wasm = match ret_ty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let obj = self.insert_cast_if_needed(recv, ValType::I32);
+        if self.is_known_class_type(dispatch_cls) {
+            if let Some(e) = self.build_virtual_dispatch(
+                dispatch_cls,
+                getter,
+                vec![obj.clone()],
+                ret_ty.clone(),
+                ret_wasm,
+            ) {
+                return e;
+            }
+        }
+        if let Some(fi) = static_fi {
+            return CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: fi,
+                    args: vec![obj],
+                },
+                ret_ty.clone(),
+                ret_wasm,
+            );
+        }
+        CHIRExpr::new(CHIRExprKind::Nop, ret_ty.clone(), ret_wasm)
+    }
+
+    /// w152c：`recv.field` 是否为属性 getter（非普通字段），是则返回
+    /// `(派发类, getter 名, getter 返回类型)`。先按类层次解析 `Cls.__get_<field>`，
+    /// 再查非类 struct / 单态实例的直接登记。
+    fn spine_prop_getter(
+        &self,
+        recv: &crate::ast::Type,
+        field: &str,
+    ) -> Option<(String, String, crate::ast::Type)> {
+        let crate::ast::Type::Struct(cls, _args) = recv else {
+            return None;
+        };
+        let getter = format!("__get_{}", field);
+        let dispatch_cls = self.dispatch_class_name(recv, cls);
+        if self.is_known_class_type(&dispatch_cls) {
+            if let Some((_, key)) = self.resolve_class_method(&dispatch_cls, &getter, 1) {
+                if let Some(t) = self.func_return_types.get(&key).cloned() {
+                    return Some((dispatch_cls, getter, t));
+                }
+            }
+            // w152c：接口/抽象类上的抽象属性——自身没有 getter 实现，
+            // 沿实现者查找同名 getter（`Dog.__get_name`），返回类型取首个实现
+            //（同一接口属性的各实现返回类型必须一致）。
+            let suffix = format!(".{}", getter);
+            let mut impl_keys: Vec<String> = self
+                .func_indices
+                .keys()
+                .map(|k| Self::strip_arity_suffix(k).to_string())
+                .filter(|k| k.ends_with(&suffix))
+                .filter(|k| {
+                    let cls_part = &k[..k.len() - suffix.len()];
+                    let cls_base = cls_part.split('$').next().unwrap_or(cls_part);
+                    self.class_dispatch.is_subtype(cls_base, &dispatch_cls)
+                })
+                .collect();
+            impl_keys.sort();
+            impl_keys.dedup();
+            if let Some(k) = impl_keys.first() {
+                if let Some(t) = self.func_return_types.get(k.as_str()).cloned() {
+                    return Some((dispatch_cls, getter, t));
+                }
+            }
+        }
+        for key in [
+            format!("{}.{}", cls, getter),
+            format!("{}.{}$1", cls, getter),
+        ] {
+            if self.func_indices.contains_key(&key) {
+                let t = self
+                    .func_return_types
+                    .get(&key)
+                    .or_else(|| {
+                        self.func_return_types
+                            .get(&format!("{}.{}", cls, getter))
+                    })
+                    .cloned()
+                    .unwrap_or(crate::ast::Type::Int64);
+                return Some((dispatch_cls, getter, t));
+            }
+        }
+        None
     }
 
     // ==== w128a（S3）：写链 lowering（读链 spine 同构）====
@@ -2279,6 +2556,11 @@ impl<'a> LoweringContext<'a> {
                     CHIRStmt::Expr(rest),
                 ]))
             }
+            SpinePlan::Getter { .. } => {
+                // 写链计划（try_lower_optional_chain_assign）只生成 Field/Method
+                // 段；属性写由 setter 专用路径处理。此臂不可达，保守空块。
+                Ok(Self::spine_write_unit_block(vec![]))
+            }
         }
     }
 
@@ -2478,6 +2760,11 @@ impl<'a> LoweringContext<'a> {
         expr: &Expr,
         expected: Option<&Type>,
     ) -> Result<CHIRExpr, String> {
+        // w152c：`return e` 位于值位置且外围有期望类型（声明/实参/元素类型）时，
+        // 按该期望类型给出不可达占位值，保证 wasm 栈类型平衡。
+        if let Expr::Return(Some(inner)) = expr {
+            return self.lower_return_value_position(inner);
+        }
         // w91b(NF1)：`let x: ?(A) -> R = None` —— 期望类型为 Option<函数类型> 时
         // None 采用可空指针表示（0），而非装箱 [tag=0]（其非空指针使 x.isSome()
         // 误判 Some，且 x?() 会把 tag 当表槽调用）。
@@ -3405,7 +3692,11 @@ impl<'a> LoweringContext<'a> {
         } else {
             // w59b：内层为实现了 ToString 的类/结构体/枚举时，先文本化再打印
             // （cjc：Some(class) 打印 "Some(<toString>)"，而非底层指针）。
-            let value = if self.has_tostring(&inner_ty) {
+            // w152b：Rune 载荷按字符文本化（cjc `r as Rune` → "Some(a)"，此前
+            // 直接按 i32 码点打印成 "Some(97)"）。
+            let value = if self.has_tostring(&inner_ty)
+                || matches!(inner_ty, crate::ast::Type::Rune)
+            {
                 self.lower_to_string(value, &inner_ty)
             } else {
                 value
@@ -3908,17 +4199,42 @@ impl<'a> LoweringContext<'a> {
                 }
             }
             // w99a：`f ?? g`（f 为 Option<函数类型>）——取函数值，静态类型为函数类型。
-            Expr::NullCoalesce { option, .. } => {
+            Expr::NullCoalesce { option, default } => {
                 if let Some(t) = self.expr_static_ast_ty(option) {
                     if let Some(f) = Self::option_function_inner(&t) {
                         return Some(f);
                     }
+                    // w152c：`Option<T> ?? default` 的结果类型为载荷 T（RHS 本身为
+                    // Option 时结果保持 RHS 的 Option，交回 type_ctx 处理）。此前
+                    // 一律走 type_ctx，而 `o.prop?.f ?? d` 这类可选链在 type_ctx
+                    // 中推不出属性类型（默认 Int32），打印时把指针当整数。
+                    let rhs_is_option = self
+                        .expr_static_ast_ty(default)
+                        .map(|d| Self::is_option_ast_ty(&d))
+                        .unwrap_or(false);
+                    if !rhs_is_option {
+                        if let Some(inner) = Self::strip_option_ast(&t) {
+                            return Some(inner);
+                        }
+                    }
                 }
                 self.type_ctx.infer_expr(e).ok()
             }
+            // w152c：可选链表达式静态类型为 `Option<末段类型>`。此前无此臂，
+            // 落入 type_ctx（属性 getter 推不出、默认 Int32），使 `?.prop ?? d`
+            // 的 `??` 结果按 Int32 打印指针。
+            Expr::OptionalChain { .. } => {
+                self.chain_static_cur_ty(e).map(|t| Type::Option(Box::new(t)))
+            }
             Expr::Field { object, field } => {
                 let base = self.expr_static_ast_ty(object)?;
-                self.field_value_type(&base, field)
+                if let Some(t) = self.field_value_type(&base, field) {
+                    return Some(t);
+                }
+                // w152c：属性 getter（`Cls.__get_<prop>`）不是普通字段，静态类型
+                // 取 getter 返回类型（此前 `p.child?.n` 因 base `p.child` 推断失败
+                // 而整体退化为旧路径，`?.` 得到 None）。
+                self.spine_prop_getter(&base, field).map(|(_, _, t)| t)
             }
             Expr::Index { array, index } => {
                 let arr = self.expr_static_ast_ty(array)?;
@@ -4677,6 +4993,32 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// w152c：`return e` 作为值位置表达式的降低。
+    ///
+    /// cjc 1.0.5 实测：`let y = return 7` / `f(return 5)` / `[1, return 2, 3]` /
+    /// `(1, return 2)` 中 return 立即结束函数并返回 e（外围语句/表达式不可达，
+    /// cjc 仅给 unreachable 告警）。CHIR 没有跳转表达式，旧路径把 Expr::Return
+    /// 落入 `_ => Nop`，return 被静默丢弃（`let y = return 7` 后继续执行、y 得
+    /// 零值）。这里把 return 语句包进 Block：块体先执行 Return（复用 Stmt::Return
+    /// 的全部收尾语义——Any 装箱、返回类型强制转换、finally 延迟返回、main 未捕获
+    /// 异常退出等），块结果按期望类型（无期望时取函数返回类型）给零值；该零值位于
+    /// Return 之后不可达，仅用于维持 wasm 栈类型平衡。
+    fn lower_return_value_position(&mut self, inner: &Expr) -> Result<CHIRExpr, String> {
+        let stmt = self.lower_stmt(&crate::ast::Stmt::Return(Some(inner.clone())))?;
+        // 结果类型取 Unit：块体只有 Return 语句、不产出值。Return 之后的 wasm
+        // 帧已是 unreachable，消费方（local.set / 实参 / 元素存储等）以多态栈
+        // 弹出即可通过校验；若在此再推一个零值，反而会在 void 型内层块结束时
+        // 留下多余栈值（wasm 校验 "values remaining on stack at end of block"）。
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![stmt],
+                result: None,
+            }),
+            Type::Unit,
+            ValType::I32,
+        ))
+    }
+
     /// 降低表达式
     pub fn lower_expr(&mut self, expr: &Expr) -> Result<CHIRExpr, String> {
         // C 互操作实参 `inout x`：按值传递，语义等价于内部表达式（C 侧经指针修改
@@ -4694,6 +5036,12 @@ impl<'a> LoweringContext<'a> {
             Expr::PrefixIncr(inner) => return self.lower_incr_decr(inner, true, true),
             Expr::PrefixDecr(inner) => return self.lower_incr_decr(inner, false, true),
             _ => {}
+        }
+        // w152c：`return e` 位于值位置（`let y = return b`、调用实参、数组/元组
+        // 元素等）时 cjc 立即返回 e（外围代码不可达，仅告警）。CHIR 没有跳转
+        // 表达式，旧路径落入 `_ => Nop` 静默丢弃 return。此处先于类型推断拦截。
+        if let Expr::Return(Some(inner)) = expr {
+            return self.lower_return_value_position(inner);
         }
         // w127a（S2）：可选链脊读 lowering（`a.b?.c?.v` / `w?.a2.b2` /
         // `w?.a2.m()`）。先于类型推断拦截，无力解析时自动回退既有分支。
@@ -10806,6 +11154,16 @@ impl<'a> LoweringContext<'a> {
                 let inner_chir = self.lower_expr(inner)?;
                 // w56b：类/接口 `as` —— 返回 Option<Target>（运行期判型）
                 if let Some(opt) = self.lower_as_cast(target_ty, inner_chir.clone()) {
+                    return Ok(opt);
+                }
+                // w152b：内建标量目标的 `as` 是「类型判定转换」而非数值转换。
+                // cjc 1.0.5 实测：源为完全静态确定的值语义类型时，同型得
+                // `Some(e)`、异型得 `None`（`5 as Int64`=Some(5)、`300 as Int32`=None、
+                // `"x" as Int64`=None、链式 `(n as Int64) as Int64`=None）。此前按
+                // 目标类型做裸值转换（跨型截断/重解释），与 cjc 分歧（b121b_s04-s08、
+                // b123b_s01-s03、b151c_s17-s19/s21）。此处按 Option<T> 装箱实现。
+                // 源为 Any / 类 / 接口 / 未定类型时仍走既有运行期判型或兜底路径。
+                if let Some(opt) = self.lower_static_builtin_as(inner, target_ty, inner_chir.clone())? {
                     return Ok(opt);
                 }
                 let target_wasm = target_ty.to_wasm();
@@ -33373,6 +33731,51 @@ impl<'a> LoweringContext<'a> {
         Some(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(opt_get())) }),
             Type::Option(Box::new(Type::Struct("ToString".to_string(), vec![]))), ValType::I32))
+    }
+
+    /// w152b：内建标量目标的 `as` 静态判型。
+    ///
+    /// cjc 1.0.5 的 `e as T` 是类型判定转换，结果恒为 `Option<T>`：源静态类型与 T
+    /// 相同 → `Some(e)`，否则 → `None`（`5 as Int64`=Some(5)、`300 as Int32`=None、
+    /// `"x" as Int64`=None、`(n as Int64) as Int64`=None）。此处仅处理源类型已完全
+    /// 静态确定的值语义类型（见 [`crate::chir::types::is_static_value_ty`]），且 T 为
+    /// 内建标量；其余情形返回 `Ok(None)` 交由类/接口运行期判型或既有兜底路径。
+    fn lower_static_builtin_as(
+        &mut self,
+        inner: &Expr,
+        target: &crate::ast::Type,
+        inner_chir: CHIRExpr,
+    ) -> Result<Option<CHIRExpr>, String> {
+        let target_norm = match crate::chir::types::normalize_builtin_scalar_ty(target) {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        let src_ty = match self
+            .expr_static_ast_ty(inner)
+            .or_else(|| self.type_ctx.infer_expr(inner).ok())
+        {
+            Some(t) if crate::chir::types::is_static_value_ty(&t) => {
+                crate::chir::types::normalize_builtin_scalar_ty(&t).unwrap_or(t)
+            }
+            _ => return Ok(None),
+        };
+        let opt_ty = crate::ast::Type::Option(Box::new(target_norm.clone()));
+        if src_ty == target_norm {
+            // 同型：Some(e)（装箱 Behavior 与 `Expr::Some` 一致）。
+            let some = self.lower_option_some(inner_chir, target_norm)?;
+            return Ok(Some(some));
+        }
+        // 异型：保留 inner 求值副作用（如 `f() as Int32` 的调用），结果为 None。
+        let none = self.lower_option_none(target_norm);
+        let block = CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Expr(inner_chir)],
+                result: Some(Box::new(none)),
+            }),
+            opt_ty,
+            ValType::I32,
+        );
+        Ok(Some(block))
     }
 
     /// w56b：`expr as Target` 的类类型转换，返回 Option<Target>。

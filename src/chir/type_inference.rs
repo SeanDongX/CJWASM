@@ -1309,6 +1309,19 @@ impl TypeInferenceContext {
             // 兜底生成 → 载荷恒 0。仅对 Any 源 + 内建/已知用户类型目标返回
             // Option<T>；其余保持原保守行为（Int32）。
             Expr::Cast { expr: inner, target_ty } => {
+                // w152b：源为完全静态的值语义类型、目标为内建标量时，`as` 恒为
+                // Option<T>（同型 Some、异型 None，见 lower_static_builtin_as）。
+                if let Some(target_norm) =
+                    crate::chir::types::normalize_builtin_scalar_ty(target_ty)
+                {
+                    if let Ok(src) = self.infer_expr(inner) {
+                        let src_norm = crate::chir::types::normalize_builtin_scalar_ty(&src)
+                            .unwrap_or(src);
+                        if crate::chir::types::is_static_value_ty(&src_norm) {
+                            return Ok(Type::Option(Box::new(target_norm)));
+                        }
+                    }
+                }
                 let any_src = matches!(
                     self.infer_expr(inner),
                     Ok(Type::Struct(ref n, ref a)) if n == "Any" && a.is_empty()

@@ -1557,6 +1557,10 @@ struct VarInfo {
     /// 是否为 `const` 声明绑定（仅 `Stmt::Const` / 顶层 `const`；形参/`this`/字段
     /// 虽为不可变绑定但此处为 false）。用于 16.1(14) 深度 const 左值判定。
     const_decl: bool,
+    /// w152a：声明处的 AST 类型标注（赋值语句路径的期望类型传播）。
+    /// 例：`var x: G<Int64> = V(1); x = V("s")` 按左侧目标类型核验 RHS 的
+    /// 裸泛型枚举构造器实参。非泛型枚举/非枚举标注在检查端自然跳过。
+    ann_ast: Option<Type>,
 }
 
 /// 单趟表达式类型检查器。
@@ -1821,6 +1825,13 @@ struct Checker<'a> {
     /// init/主构造、struct 的 init）。用于构造调用实参数组字面量核验。
     /// `None` 表示存在命名/变长/inout 形参，保守放行。
     ctor_ast_param_types: HashMap<String, Option<Vec<Vec<Type>>>>,
+    /// w152a：限定名 `Owner.member` → 各重载的**命名形参**（名, 原始 AST 类型）。
+    /// 用于命名实参位置的数组字面量核验（`c.m(a: [1, 2i32])`：`a!: Array<Int64>`
+    /// → cannot convert）。`method_ast_param_types` 在存在命名形参时整键置 None，
+    /// 故单列一表；变长/inout 仍置 `None` 保守放行。
+    method_ast_named_params: HashMap<String, Option<Vec<Vec<(String, Type)>>>>,
+    /// w152a：构造类型名 → 各显式构造函数的命名形参（名, 原始 AST 类型）。
+    ctor_ast_named_params: HashMap<String, Option<Vec<Vec<(String, Type)>>>>,
     /// (类型, 泛型成员方法裸名)：带类型形参的成员方法集合。作为值引用
     /// （无调用括号、无类型实参）时非法（4.13/a04_04）。
     generic_method_names: HashSet<(String, String)>,
@@ -2402,7 +2413,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         let gty = global_const_ty(c);
         globals.insert(
             c.name.clone(),
-            VarInfo {
+            VarInfo { ann_ast: Some(c.ty.clone()),
                 is_const: c.is_const,
                 const_int: const_binding_init(&c.init, &gty),
                 ty: gty,
@@ -3439,6 +3450,97 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         }
     }
 
+    // w152a：命名形参（名 + 原始 AST 类型）表——命名实参位置的数组字面量核验。
+    // `c.m(a: [1, 2i32])`（`a!: Array<Int64>`）cjc 报 cannot convert；w151b 的
+    // 位置表在存在命名形参时整键置 `None`，故单列两表（方法 / 构造）。
+    let mut method_ast_named_params: HashMap<String, Option<Vec<Vec<(String, Type)>>>> =
+        HashMap::new();
+    {
+        let mut record = |fq: &str, params: &[crate::ast::Param]| {
+            let member = fq.rsplit_once('.').map(|(_, m)| m).unwrap_or("");
+            if member.starts_with("op_") || member.starts_with("__") || member.is_empty() {
+                return;
+            }
+            let entry = method_ast_named_params
+                .entry(fq.to_string())
+                .or_insert_with(|| Some(Vec::new()));
+            if entry.is_none() {
+                return;
+            }
+            if params.iter().any(|p| p.variadic || p.is_inout) {
+                *entry = None;
+                return;
+            }
+            if let Some(Some(v)) = method_ast_named_params.get_mut(fq) {
+                let named: Vec<(String, Type)> = params
+                    .iter()
+                    .filter(|p| p.is_named)
+                    .map(|p| (p.name.clone(), p.ty.clone()))
+                    .collect();
+                v.push(named);
+            }
+        };
+        for f in &program.functions {
+            if f.name.contains('.') {
+                record(&f.name, &f.params);
+            }
+        }
+        for c in &program.classes {
+            for m in &c.methods {
+                record(&m.func.name, &m.func.params);
+            }
+        }
+        for ext in &program.extends {
+            for f in &ext.methods {
+                record(&f.name, &f.params);
+            }
+        }
+        for itf in &program.interfaces {
+            for m in &itf.methods {
+                record(&format!("{}.{}", itf.name, m.name), &m.params);
+            }
+        }
+    }
+    let mut ctor_ast_named_params: HashMap<String, Option<Vec<Vec<(String, Type)>>>> =
+        HashMap::new();
+    {
+        let mut record = |name: &str, params: &[crate::ast::Param]| {
+            let entry = ctor_ast_named_params
+                .entry(name.to_string())
+                .or_insert_with(|| Some(Vec::new()));
+            if entry.is_none() {
+                return;
+            }
+            if params.iter().any(|p| p.variadic || p.is_inout) {
+                *entry = None;
+                return;
+            }
+            if let Some(Some(v)) = ctor_ast_named_params.get_mut(name) {
+                let named: Vec<(String, Type)> = params
+                    .iter()
+                    .filter(|p| p.is_named)
+                    .map(|p| (p.name.clone(), p.ty.clone()))
+                    .collect();
+                v.push(named);
+            }
+        };
+        for c in &program.classes {
+            let init_refs: Vec<&crate::ast::InitDef> = if c.inits.is_empty() {
+                c.init.iter().collect()
+            } else {
+                c.inits.iter().collect()
+            };
+            for init in init_refs {
+                record(&c.name, &init.params);
+            }
+        }
+        for s in &program.structs {
+            for init in &s.inits {
+                record(&s.name, &init.params);
+            }
+        }
+    }
+
     // 继承闭包展开：父类/父接口的方法元数并入子类键（06/02 a15：`c1.f()`
     // 的 f 声明在父类/接口时，接收者类型解析为子类）。空 Vec（跳过哨兵）
     // 不传播；至多 32 轮不动点迭代（含环防御）。
@@ -3870,6 +3972,8 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         method_param_types,
         method_ast_param_types,
         ctor_ast_param_types,
+        method_ast_named_params,
+        ctor_ast_named_params,
         generic_method_names,
         builtin_ext_members,
         try_suffix_depth: 0,
@@ -3925,7 +4029,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             .map(|f| {
                 (
                     f.name.clone(),
-                    VarInfo {
+                    VarInfo { ann_ast: None,
                         is_const: false,
                         ty: field_ty(f),
                         mutable: f.is_mut,
@@ -3947,7 +4051,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                     !f.is_mut && f.is_static && f.default.is_none();
                 (
                     f.name.clone(),
-                    VarInfo {
+                    VarInfo { ann_ast: None,
                         is_const: false,
                         ty: field_ty(f),
                         mutable: f.is_mut || deferred_static_let,
@@ -4024,7 +4128,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             .map(|f| {
                 (
                     f.name.clone(),
-                    VarInfo {
+                    VarInfo { ann_ast: None,
                         is_const: false,
                         ty: field_ty(f),
                         mutable: f.is_mut,
@@ -4040,7 +4144,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         // `message: String`（cjc 允许方法体内不加 `this.` 直接引用）。
         // 本程序的类继承图不含内建基类，故在此按继承链补入该字段。
         if checker.inherits_exception_message(&cls.name) {
-            fields.entry("message".to_string()).or_insert(VarInfo {
+            fields.entry("message".to_string()).or_insert(VarInfo { ann_ast: None,
                 is_const: false,
                 ty: Ty::String,
                 mutable: false,
@@ -4059,7 +4163,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                 let deferred_let = !f.is_mut && !f.is_static && f.default.is_none();
                 (
                     f.name.clone(),
-                    VarInfo {
+                    VarInfo { ann_ast: None,
                         is_const: false,
                         ty: field_ty(f),
                         mutable: f.is_mut || deferred_let,
@@ -4085,7 +4189,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                     !f.is_mut && f.is_static && f.default.is_none();
                 (
                     f.name.clone(),
-                    VarInfo {
+                    VarInfo { ann_ast: None,
                         is_const: false,
                         ty: field_ty(f),
                         mutable: f.is_mut || deferred_static_let,
@@ -4188,7 +4292,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             for p in &cls.primary_ctor_params {
                 scope.insert(
                     p.name.clone(),
-                    VarInfo {
+                    VarInfo { ann_ast: None,
                         is_const: true,
                         ty: checker.ty_of_ann(&p.ty),
                         mutable: true,
@@ -8864,9 +8968,6 @@ impl<'a> Checker<'a> {
         args: &[Expr],
         named_args: &[(String, Expr)],
     ) {
-        if !named_args.is_empty() || args.is_empty() {
-            return;
-        }
         let recv = match self.receiver_user(object) {
             Some((n, _)) => n,
             None => match obj_ty {
@@ -8874,11 +8975,73 @@ impl<'a> Checker<'a> {
                 _ => return,
             },
         };
-        let key = format!("{}.{}", recv, method);
-        let Some(Some(sigs)) = self.method_ast_param_types.get(&key).cloned() else {
-            return;
-        };
-        self.check_call_args_array_literals(&sigs, args);
+        // w152a：位置实参——沿继承链查找形参表（接收者静态类型为子类、方法声明
+        // 在父类/父接口时旧实现按 `Child.m` 查不到而放行；cjc 实测仍按继承方法
+        // 形参元素类型核验，`d.m([1, 2i32])` 报 cannot convert）。
+        if named_args.is_empty() && !args.is_empty() {
+            if let Some(sigs) = self.method_ast_sigs_inherited(&recv, method) {
+                self.check_call_args_array_literals(&sigs, args);
+            }
+        }
+        // w152a：命名实参位置的数组字面量（`c.m(a: [1, 2i32])`，`a!:` 命名形参）。
+        // w151b 的位置表在存在命名形参时整键置 None，故单列命名形参表。
+        if !named_args.is_empty() {
+            if let Some(sigs) = self.method_named_sigs_inherited(&recv, method) {
+                self.check_call_args_named_array_literals(&sigs, named_args);
+            }
+        }
+    }
+
+    /// w152a：沿继承链（class extends / implements、接口 extends、struct/enum
+    /// 约束）查找方法位置形参 AST 类型表。命中 `None` 哨兵（存在变长/inout 等
+    /// 不可建模重载）时保守停止，与 w151b 的放行口径一致。
+    fn method_ast_sigs_inherited(&self, recv: &str, method: &str) -> Option<Vec<Vec<Type>>> {
+        let mut stack: Vec<String> = vec![recv.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t.clone()) {
+                continue;
+            }
+            if let Some(entry) = self
+                .method_ast_param_types
+                .get(&format!("{}.{}", t, method))
+            {
+                return entry.clone();
+            }
+            if let Some(ps) = self.user_parents.get(&t) {
+                for p in ps {
+                    stack.push(p.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// w152a：继承链上的命名形参表查找（见 `method_ast_sigs_inherited`）。
+    fn method_named_sigs_inherited(
+        &self,
+        recv: &str,
+        method: &str,
+    ) -> Option<Vec<Vec<(String, Type)>>> {
+        let mut stack: Vec<String> = vec![recv.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t.clone()) {
+                continue;
+            }
+            if let Some(entry) = self
+                .method_ast_named_params
+                .get(&format!("{}.{}", t, method))
+            {
+                return entry.clone();
+            }
+            if let Some(ps) = self.user_parents.get(&t) {
+                for p in ps {
+                    stack.push(p.clone());
+                }
+            }
+        }
+        None
     }
 
     /// w151b：构造调用实参的数组字面量元素类型核验（见
@@ -8889,13 +9052,17 @@ impl<'a> Checker<'a> {
         args: &[Expr],
         named_args: &[(String, Expr)],
     ) {
-        if !named_args.is_empty() || args.is_empty() {
-            return;
+        if named_args.is_empty() && !args.is_empty() {
+            if let Some(Some(sigs)) = self.ctor_ast_param_types.get(name).cloned() {
+                self.check_call_args_array_literals(&sigs, args);
+            }
         }
-        let Some(Some(sigs)) = self.ctor_ast_param_types.get(name).cloned() else {
-            return;
-        };
-        self.check_call_args_array_literals(&sigs, args);
+        // w152a：构造调用的命名实参数组字面量（`C(a: [1, 2i32])`）。
+        if !named_args.is_empty() {
+            if let Some(Some(sigs)) = self.ctor_ast_named_params.get(name).cloned() {
+                self.check_call_args_named_array_literals(&sigs, named_args);
+            }
+        }
     }
 
     /// 按重载形参 AST 类型表核验位置实参数组字面量。仅当所有重载在位置 `i`
@@ -8912,6 +9079,51 @@ impl<'a> Checker<'a> {
             let mut checkable = true;
             for sig in sigs {
                 let Some(inner) = sig.get(i).and_then(ast_array_elem_type) else {
+                    checkable = false;
+                    break;
+                };
+                match expected {
+                    None => expected = Some(inner),
+                    Some(e) if e == inner => {}
+                    Some(_) => {
+                        checkable = false;
+                        break;
+                    }
+                }
+            }
+            let Some(inner) = expected.filter(|_| checkable) else {
+                continue;
+            };
+            let elem_ty = resolve_ann_ty(inner, &self.type_names);
+            if self.check_array_literal_against(arg, &Ty::Array(Box::new(elem_ty))) {
+                // 每个调用只报首个元素错误，避免连锁噪声。
+                return;
+            }
+        }
+    }
+
+    /// w152a：按命名形参表核验命名实参位置的数组字面量。仅当**全部重载**都
+    /// 声明同名命名形参且其元素类型一致时核验；否则保守跳过（与位置版口径一致）。
+    fn check_call_args_named_array_literals(
+        &mut self,
+        sigs: &[Vec<(String, Type)>],
+        named_args: &[(String, Expr)],
+    ) {
+        if sigs.is_empty() || named_args.is_empty() {
+            return;
+        }
+        for (name, arg) in named_args {
+            if !matches!(arg, Expr::Array(_)) {
+                continue;
+            }
+            let mut expected: Option<&Type> = None;
+            let mut checkable = true;
+            for sig in sigs {
+                let Some((_, t)) = sig.iter().find(|(pn, _)| pn == name) else {
+                    checkable = false;
+                    break;
+                };
+                let Some(inner) = ast_array_elem_type(t) else {
                     checkable = false;
                     break;
                 };
@@ -10722,7 +10934,7 @@ impl<'a> Checker<'a> {
             let mutable = is_self || p.is_inout || p.variadic;
             scope.insert(
                 p.name.clone(),
-                VarInfo {
+                VarInfo { ann_ast: None,
                     is_const: true,
                     ty,
                     mutable,
@@ -10741,7 +10953,7 @@ impl<'a> Checker<'a> {
         // 静态成员体内不存在 `this`（由 check_expr 另行报错）。
         if let Some(iface) = self.cur_interface.clone() {
             if !self.cur_iface_static {
-                scope.entry("this".to_string()).or_insert(VarInfo {
+                scope.entry("this".to_string()).or_insert(VarInfo { ann_ast: None,
                     is_const: true,
                     ty: Ty::User(iface),
                     mutable: false,
@@ -11079,6 +11291,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 self.bind_pattern_const(pattern, bind_ty, deferred, cinit, false, deferred);
+                self.attach_ann_ast(pattern, ty.as_ref());
                 if matches!(ty.as_ref(), Some(Type::Bool)) {
                     self.mark_explicit_bool(pattern);
                 }
@@ -11238,6 +11451,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 self.bind_pattern_const(pattern, bind_ty, true, cinit, false, deferred);
+                self.attach_ann_ast(pattern, ty.as_ref());
                 if matches!(ty.as_ref(), Some(Type::Bool)) {
                     self.mark_explicit_bool(pattern);
                 }
@@ -11275,6 +11489,18 @@ impl<'a> Checker<'a> {
                 };
                 let straight = self.cond_depth == 0 && self.loop_depth == 0;
                 let value_ty = self.check_expr(value);
+                // w152a：赋值语句路径的期望类型传播。左侧目标（仅变量）若带声明
+                // 标注，则把该 AST 类型作为 RHS 的期望类型——`var x: G<Int64> =
+                // V(1); x = V("s")` 中裸泛型枚举构造器按 G<Int64> 实例化载荷后
+                // 核验实参（cjc 报 unable to infer generic argument；w151b 只接入
+                // 了声明初始化与位置实参路径，赋值路径此前漏检）。
+                // 额外通道只在泛型本地枚举实例上生效（w151b 逻辑本身保守跳过）。
+                if let AssignTarget::Var(n) = target {
+                    let ann = self.lookup(n).and_then(|v| v.ann_ast.clone());
+                    if let Some(ann) = ann {
+                        self.check_enum_ctor_expected_ast(value, &ann);
+                    }
+                }
                 // w94b（NS7）：数组字面量按目标声明的元素类型逐元素适配（允许元素
                 // 子类型）；跳过聚合不变性检查，避免把 `a = [Derived()]`（a: Array<Base>）
                 // 误判为数组协变赋值。
@@ -11469,7 +11695,7 @@ impl<'a> Checker<'a> {
                 let mut scope = HashMap::new();
                 scope.insert(
                     var.clone(),
-                    VarInfo {
+                    VarInfo { ann_ast: None,
                         is_const: false,
                         ty: elem_ty,
                         mutable: true,
@@ -11546,7 +11772,7 @@ impl<'a> Checker<'a> {
                         if let Some(scope) = self.scopes.last_mut() {
                             scope.insert(
                                 name,
-                                VarInfo {
+                                VarInfo { ann_ast: None,
                                     ty: bind_ty,
                                     mutable: false,
                                     is_const: false,
@@ -11966,7 +12192,7 @@ impl<'a> Checker<'a> {
             Pattern::Binding(name) => {
                 scope.insert(
                     name.clone(),
-                    VarInfo {
+                    VarInfo { ann_ast: None,
                         is_const: false,
                         ty: ty.clone(),
                         mutable,
@@ -12025,7 +12251,7 @@ impl<'a> Checker<'a> {
             Pattern::TypeTest { binding, .. } => {
                 scope.insert(
                     binding.clone(),
-                    VarInfo {
+                    VarInfo { ann_ast: None,
                         is_const: false,
                         ty: Ty::Unknown,
                         mutable,
@@ -12586,7 +12812,7 @@ impl<'a> Checker<'a> {
                 let elem_ty = default_literal(ty);
                 scope.insert(
                     name.clone(),
-                    VarInfo {
+                    VarInfo { ann_ast: None,
                         is_const: false,
                         ty: elem_ty,
                         mutable,
@@ -12621,7 +12847,7 @@ impl<'a> Checker<'a> {
         is_const: bool,
         uninit_let: bool,
     ) {
-        let info = VarInfo {
+        let info = VarInfo { ann_ast: None,
             is_const,
             ty,
             mutable,
@@ -12634,6 +12860,24 @@ impl<'a> Checker<'a> {
             scope.insert(name.to_string(), info);
         } else {
             self.globals.insert(name.to_string(), info);
+        }
+    }
+
+    /// w152a：把声明处的 AST 类型标注挂到刚绑定的变量上（赋值语句路径的期望
+    /// 类型传播）。仅处理 `Binding` 形参模式；解构/枚举模式保守跳过。
+    /// 绑定已由 `bind_pattern_const` 写入最内层作用域（或全局表）。
+    fn attach_ann_ast(&mut self, pattern: &Pattern, ann: Option<&Type>) {
+        let (Some(t), Pattern::Binding(name)) = (ann, pattern) else {
+            return;
+        };
+        if let Some(scope) = self.scopes.last_mut() {
+            if let Some(v) = scope.get_mut(name) {
+                v.ann_ast = Some(t.clone());
+                return;
+            }
+        }
+        if let Some(v) = self.globals.get_mut(name) {
+            v.ann_ast = Some(t.clone());
         }
     }
 
@@ -18682,7 +18926,7 @@ impl<'a> Checker<'a> {
                                     let mut scope = HashMap::new();
                                     scope.insert(
                                         params[0].0.clone(),
-                                        VarInfo {
+                                        VarInfo { ann_ast: None,
                                             ty: elem.clone(),
                                             mutable: true,
                                             is_const: true,
@@ -20308,7 +20552,7 @@ impl<'a> Checker<'a> {
                     param_tys.push(pty.clone());
                     scope.insert(
                         name.clone(),
-                        VarInfo {
+                        VarInfo { ann_ast: None,
                             is_const: true,
                             ty: pty,
                             mutable: true,
@@ -22983,7 +23227,7 @@ fn bind_pattern_unknown_mut(
         Pattern::Binding(name) => {
             scope.insert(
                 name.clone(),
-                VarInfo {
+                VarInfo { ann_ast: None,
                     is_const: false,
                     ty: Ty::Unknown,
                     mutable,
@@ -23010,7 +23254,7 @@ fn bind_pattern_unknown_mut(
         Pattern::TypeTest { binding, .. } => {
             scope.insert(
                 binding.clone(),
-                VarInfo {
+                VarInfo { ann_ast: None,
                     is_const: false,
                     ty: Ty::Unknown,
                     mutable,

@@ -53,7 +53,7 @@ main() {
     // #51: Int64.toFloat64() / Float64.toInt64()
     let i7: Int64 = 7
     let fv = i7.toFloat64()
-    let fv_int = fv as Int64
+    let fv_int = Int64(fv)
     @Assert(fv_int, 7)
 
     let pi: Float64 = 3.14
@@ -94,34 +94,34 @@ main() {
     // =============================================================
 
     // #55: sqrt
-    @Assert(sqrt(16.0) as Int64, 4)
+    @Assert(Int64(sqrt(16.0)), 4)
 
     // #56: floor / ceil / trunc / nearest
-    @Assert(floor(3.7) as Int64, 3)
-    @Assert(ceil(3.2) as Int64, 4)
-    @Assert(trunc(3.9) as Int64, 3)
-    @Assert(nearest(3.5) as Int64, 4)
+    @Assert(Int64(floor(3.7)), 3)
+    @Assert(Int64(ceil(3.2)), 4)
+    @Assert(Int64(trunc(3.9)), 3)
+    @Assert(Int64(nearest(3.5)), 4)
 
     // #57: abs (Float)
-    @Assert(abs(-2.5) as Int64, 2)
+    @Assert(Int64(abs(-2.5)), 2)
 
     // #60: sin / cos
-    @Assert(sin(0.0) as Int64, 0)
-    @Assert(cos(0.0) as Int64, 1)
+    @Assert(Int64(sin(0.0)), 0)
+    @Assert(Int64(cos(0.0)), 1)
 
     // #61: exp
-    @Assert(exp(0.0) as Int64, 1)
+    @Assert(Int64(exp(0.0)), 1)
 
     // #61: log — 泰勒级数精度有限，仅验证调用不崩溃
     let logE_f = log(2.718281828)
     println(logE_f)
 
     // #61: pow — 精度受 log 影响，量级验证
-    @Assert(pow(2.0, 10.0) as Int64 > 1020)
+    @Assert(Int64(pow(2.0, 10.0)) > 1020)
 
     // #62: 数学常数 (PI, E)
-    @Assert(PI as Int64, 3)
-    @Assert(E as Int64, 2)
+    @Assert(Int64(PI), 3)
+    @Assert(Int64(E), 2)
 
     // =============================================================
     // Phase 7.4: std.convert 格式化 (#63-#66)
