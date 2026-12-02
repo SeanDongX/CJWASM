@@ -259,6 +259,14 @@ const RT_PARSE_INT_U64: &str = "__parse_int_u64";
 /// w135b：Range 变量作数组下标切片时的 step 校验（step != 1 抛
 /// IllegalArgumentException）。
 const RT_RANGE_STEP_CHECK: &str = "__range_step_check";
+/// w143a：`Array.copyTo(dst, srcStart, dstStart, count)` 区间拷贝。
+/// cjc 1.0.5 实测：count<0 → IAE "Negative copy length."；count>0 且
+/// srcStart/dstStart<0 → IOOB "Array negative index access."；越界 →
+/// IOOB "Copy length out of bounds."；重叠区间按 memmove 语义（memory.copy）。
+const RT_ARR_COPY_TO_RANGE: &str = "__arr_copy_to_range";
+/// w143a：`Array.clone(Range)` 的边界核验 + 元素个数计算（步长可为负）。
+/// 越界抛 IOOB "The length of the array is N, and the range is out of bounds."。
+const RT_ARR_RANGE_COUNT: &str = "__arr_range_count";
 /// w69d：String.toRuneArray() —— 按 UTF-8 解码为 Array<Rune>（元素 4 字节码点）。
 const RT_STR_TO_RUNE_ARRAY: &str = "__str_to_rune_array";
 /// w69d：String(Array<Rune>) —— 逐 Rune 编码为 UTF-8 字符串。
@@ -381,6 +389,8 @@ const RT_NAMES: &[&str] = &[
     RT_PARSE_INT_U8, RT_PARSE_INT_U16, RT_PARSE_INT_U32, RT_PARSE_INT_U64,
     // w135b：Range 变量切片 step 校验（追加于末尾；lower.rs 镜像须同步）
     RT_RANGE_STEP_CHECK,
+    // w143a：Array.copyTo 4 参区间拷贝 / Array.clone(Range) 计数核验（追加于末尾）
+    RT_ARR_COPY_TO_RANGE, RT_ARR_RANGE_COUNT,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1068,6 +1078,10 @@ impl CHIRCodeGen {
             // w135b：Range 变量切片 step≠1 的 IllegalArgumentException 动态消息片段
             //（对齐 cjc 1.0.5："Illegal step N, step should be 1."）。
             "Illegal step ", ", step should be 1.",
+            // w143a：Array.copyTo(dst, srcStart, dstStart, count) 的异常消息
+            //（对齐 cjc 1.0.5；运行期助手 __arr_copy_to_range 使用）。
+            "Negative copy length.", "Array negative index access.",
+            "Copy length out of bounds.",
         ] {
             self.intern_string(m);
         }
@@ -1344,6 +1358,15 @@ impl CHIRCodeGen {
             (RT_PARSE_INT_U64, vec![ValType::I32, ValType::I64, ValType::I32]),
             // w135b：Range 变量切片 step 校验 —— (step: i64) → ()
             (RT_RANGE_STEP_CHECK, vec![ValType::I64]),
+            // w143a：Array.copyTo 4 参区间拷贝 / clone(Range) 计数 ——
+            // (src, dst, srcStart, dstStart, count, esize) → ();
+            // (arr, start, end, step, inclusive) → i64
+            (RT_ARR_COPY_TO_RANGE, vec![
+                ValType::I32, ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I32,
+            ]),
+            (RT_ARR_RANGE_COUNT, vec![
+                ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I64,
+            ]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -2164,6 +2187,22 @@ impl CHIRCodeGen {
         // w135b: __range_step_check (step: i64) → ()（顺序须与 RT_NAMES 尾部一致）
         functions.function(ty_i64_void);
         rt_type_indices.push(ty_i64_void);
+        // w143a: __arr_copy_to_range (i32,i32,i64,i64,i64,i32) → ()
+        let ty_copy_range = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I32],
+            vec![],
+        );
+        functions.function(ty_copy_range);
+        rt_type_indices.push(ty_copy_range);
+        // w143a: __arr_range_count (i32,i64,i64,i64,i64) → i64
+        let ty_range_count = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+            vec![ValType::I64],
+        );
+        functions.function(ty_range_count);
+        rt_type_indices.push(ty_range_count);
         rt_type_indices
     }
 
@@ -2429,6 +2468,9 @@ impl CHIRCodeGen {
         codes.function(&self.build_rt_parse_int("UInt64", false, 64));
         // w135b：Range 变量切片 step 校验（顺序须与 RT_NAMES 尾部一致）
         codes.function(&self.build_rt_range_step_check());
+        // w143a：Array.copyTo 4 参区间拷贝 / Array.clone(Range) 计数（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&self.build_rt_arr_copy_to_range());
+        codes.function(&self.build_rt_arr_range_count());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -15832,6 +15874,312 @@ impl CHIRCodeGen {
             );
         }
         f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// w143a：`__arr_copy_to_range(src, dst, src_start, dst_start, count, esize)`。
+    ///
+    /// cjc 1.0.5 `Array.copyTo(dst, srcStart, dstStart, count)` 实测语义：
+    /// - `count < 0` → IllegalArgumentException("Negative copy length.")（优先于偏移检查）；
+    /// - `count == 0` → 直接返回（不检查偏移/越界，`copyTo(dst, -1, -1, 0)` 合法）；
+    /// - `count > 0` 且 `srcStart < 0 || dstStart < 0` → IndexOutOfBoundsException
+    ///   ("Array negative index access.")；
+    /// - `srcStart+count > src.size || dstStart+count > dst.size` → IOOB
+    ///   ("Copy length out of bounds.")；
+    /// - 数据搬运按 memmove 语义（WASM `memory.copy`），自拷贝/重叠安全。
+    fn build_rt_arr_copy_to_range(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // params: 0=src 1=dst 2=src_start 3=dst_start 4=count 5=esize
+        // locals: 6=exc(i32) 7=slen(i64) 8=dlen(i64)
+        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32), (2, ValType::I64)]);
+        // count < 0 → IAE
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Const(0));
+        f.instruction(&I64LtS);
+        f.instruction(&If(BlockType::Empty));
+        self.emit_raise_exc(&mut f, 6, "Negative copy length.", "IllegalArgumentException", None, false);
+        f.instruction(&Return);
+        f.instruction(&End);
+        // count == 0 → 无操作
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Const(0));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // src_start < 0 || dst_start < 0 → IOOB "Array negative index access."
+        f.instruction(&LocalGet(2));
+        f.instruction(&I64Const(0));
+        f.instruction(&I64LtS);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I64Const(0));
+        f.instruction(&I64LtS);
+        f.instruction(&I32Or);
+        f.instruction(&If(BlockType::Empty));
+        self.emit_raise_exc(&mut f, 6, "Array negative index access.", "IndexOutOfBoundsException", None, false);
+        f.instruction(&Return);
+        f.instruction(&End);
+        // slen = (load(src) & MAX) as u32 → i64
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&LocalSet(7));
+        // dlen
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&LocalSet(8));
+        // 越界：src_start > slen || count > slen-src_start || dst_start > dlen || count > dlen-dst_start
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(7));
+        f.instruction(&I64GtS);
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I64Sub);
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64LtS);
+        f.instruction(&I32Or);
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(8));
+        f.instruction(&I64GtS);
+        f.instruction(&I32Or);
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I64Sub);
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64LtS);
+        f.instruction(&I32Or);
+        f.instruction(&If(BlockType::Empty));
+        self.emit_raise_exc(&mut f, 6, "Copy length out of bounds.", "IndexOutOfBoundsException", None, false);
+        f.instruction(&Return);
+        f.instruction(&End);
+        // memory.copy(dst_base + dst_start*esize, src_base + src_start*esize, count*esize)
+        // dst 地址
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MIN));
+        f.instruction(&I32And);
+        f.instruction(&If(BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32WrapI64);
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Mul);
+        f.instruction(&I32Add);
+        // src 地址
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MIN));
+        f.instruction(&I32And);
+        f.instruction(&If(BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&End);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32WrapI64);
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Mul);
+        f.instruction(&I32Add);
+        // 长度
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32WrapI64);
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Mul);
+        f.instruction(&MemoryCopy { src_mem: 0, dst_mem: 0 });
+        f.instruction(&End);
+        f
+    }
+
+    /// w143a：`__arr_range_count(arr, start, end, step, inclusive) -> i64`。
+    ///
+    /// `Array.clone(Range)` 的边界核验 + 结果元素个数。cjc 1.0.5 实测：
+    /// - step > 0：有效范围 `0 <= start <= end' <= size`（end' = end + inclusive），
+    ///   n = ceil((end'-start)/step)（end' <= start 时为 0）；
+    /// - step < 0：有效范围 `0 <= end' <= start <= size-1`（end' = end - inclusive），
+    ///   n = ceil((start-end')/|step|)（start <= end' 时为 0）；
+    /// - 越界统一抛 IOOB("The length of the array is N, and the range is out of bounds.")，
+    ///   返回 0（守卫后调用方不再拷贝）。
+    fn build_rt_arr_range_count(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
+        let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
+        let prefix = self.string_addresses.get("The length of the array is ").copied().unwrap_or(0) as i32;
+        let suffix = self.string_addresses.get(", and the range is out of bounds.").copied().unwrap_or(0) as i32;
+        // params: 0=arr 1=start 2=end 3=step 4=inclusive → i64
+        // locals: 5=size(i64) 6=boundary(i64) 7=num(i64) 8=den(i64) 9=n(i64) 10=tmp(i64) 11=msg(i32) 12=exc(i32)
+        let mut f = wasm_encoder::Function::new(vec![
+            (6, ValType::I64), (2, ValType::I32),
+        ]);
+        // size = (load(arr) & MAX) as u32 → i64
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&LocalSet(5));
+        // if step > 0 { 正步长分支 } else { 负步长分支 }
+        f.instruction(&LocalGet(3));
+        f.instruction(&I64Const(0));
+        f.instruction(&I64GtS);
+        f.instruction(&If(BlockType::Empty));
+        {
+            // boundary = end + inclusive
+            f.instruction(&LocalGet(2));
+            f.instruction(&LocalGet(4));
+            f.instruction(&I64Add);
+            f.instruction(&LocalSet(6));
+            // bad = start<0 || start>boundary || boundary>size
+            f.instruction(&LocalGet(1));
+            f.instruction(&I64Const(0));
+            f.instruction(&I64LtS);
+            f.instruction(&LocalGet(1));
+            f.instruction(&LocalGet(6));
+            f.instruction(&I64GtS);
+            f.instruction(&I32Or);
+            f.instruction(&LocalGet(6));
+            f.instruction(&LocalGet(5));
+            f.instruction(&I64GtS);
+            f.instruction(&I32Or);
+            f.instruction(&If(BlockType::Empty));
+            {
+                f.instruction(&I32Const(prefix));
+                f.instruction(&LocalGet(5));
+                f.instruction(&Call(i64s));
+                f.instruction(&Call(concat));
+                f.instruction(&I32Const(suffix));
+                f.instruction(&Call(concat));
+                f.instruction(&LocalSet(11));
+                self.emit_raise_exc_msg_local(
+                    &mut f, 12, 11, "IndexOutOfBoundsException", Some(ValType::I64),
+                );
+                f.instruction(&I64Const(0));
+                f.instruction(&Return);
+            }
+            f.instruction(&End);
+            // num = boundary > start ? boundary-start : 0
+            f.instruction(&LocalGet(6));
+            f.instruction(&LocalGet(1));
+            f.instruction(&I64GtS);
+            f.instruction(&If(BlockType::Result(ValType::I64)));
+            f.instruction(&LocalGet(6));
+            f.instruction(&LocalGet(1));
+            f.instruction(&I64Sub);
+            f.instruction(&Else);
+            f.instruction(&I64Const(0));
+            f.instruction(&End);
+            f.instruction(&LocalSet(7));
+            // den = step
+            f.instruction(&LocalGet(3));
+            f.instruction(&LocalSet(8));
+            // n = num/den + (num%den != 0)
+            f.instruction(&LocalGet(7));
+            f.instruction(&LocalGet(8));
+            f.instruction(&I64DivS);
+            f.instruction(&LocalGet(7));
+            f.instruction(&LocalGet(8));
+            f.instruction(&I64RemS);
+            f.instruction(&I64Const(0));
+            f.instruction(&I64Ne);
+            f.instruction(&I64ExtendI32U);
+            f.instruction(&I64Add);
+            f.instruction(&LocalSet(9));
+            f.instruction(&LocalGet(9));
+            f.instruction(&Return);
+        }
+        f.instruction(&Else);
+        {
+            // boundary = end - inclusive
+            f.instruction(&LocalGet(2));
+            f.instruction(&LocalGet(4));
+            f.instruction(&I64Sub);
+            f.instruction(&LocalSet(6));
+            // bad = step==0 || start<0 || start>=size || boundary<0 || boundary>start
+            f.instruction(&LocalGet(3));
+            f.instruction(&I64Const(0));
+            f.instruction(&I64Eq);
+            f.instruction(&LocalGet(1));
+            f.instruction(&I64Const(0));
+            f.instruction(&I64LtS);
+            f.instruction(&I32Or);
+            f.instruction(&LocalGet(1));
+            f.instruction(&LocalGet(5));
+            f.instruction(&I64GeS);
+            f.instruction(&I32Or);
+            f.instruction(&LocalGet(6));
+            f.instruction(&I64Const(0));
+            f.instruction(&I64LtS);
+            f.instruction(&I32Or);
+            f.instruction(&LocalGet(6));
+            f.instruction(&LocalGet(1));
+            f.instruction(&I64GtS);
+            f.instruction(&I32Or);
+            f.instruction(&If(BlockType::Empty));
+            {
+                f.instruction(&I32Const(prefix));
+                f.instruction(&LocalGet(5));
+                f.instruction(&Call(i64s));
+                f.instruction(&Call(concat));
+                f.instruction(&I32Const(suffix));
+                f.instruction(&Call(concat));
+                f.instruction(&LocalSet(11));
+                self.emit_raise_exc_msg_local(
+                    &mut f, 12, 11, "IndexOutOfBoundsException", Some(ValType::I64),
+                );
+                f.instruction(&I64Const(0));
+                f.instruction(&Return);
+            }
+            f.instruction(&End);
+            // num = start > boundary ? start-boundary : 0
+            f.instruction(&LocalGet(1));
+            f.instruction(&LocalGet(6));
+            f.instruction(&I64GtS);
+            f.instruction(&If(BlockType::Result(ValType::I64)));
+            f.instruction(&LocalGet(1));
+            f.instruction(&LocalGet(6));
+            f.instruction(&I64Sub);
+            f.instruction(&Else);
+            f.instruction(&I64Const(0));
+            f.instruction(&End);
+            f.instruction(&LocalSet(7));
+            // den = 0 - step
+            f.instruction(&I64Const(0));
+            f.instruction(&LocalGet(3));
+            f.instruction(&I64Sub);
+            f.instruction(&LocalSet(8));
+            // n = num/den + (num%den != 0)
+            f.instruction(&LocalGet(7));
+            f.instruction(&LocalGet(8));
+            f.instruction(&I64DivS);
+            f.instruction(&LocalGet(7));
+            f.instruction(&LocalGet(8));
+            f.instruction(&I64RemS);
+            f.instruction(&I64Const(0));
+            f.instruction(&I64Ne);
+            f.instruction(&I64ExtendI32U);
+            f.instruction(&I64Add);
+            f.instruction(&LocalSet(9));
+            f.instruction(&LocalGet(9));
+            f.instruction(&Return);
+        }
+        f.instruction(&End);
+        f.instruction(&I64Const(0));
         f.instruction(&End);
         f
     }

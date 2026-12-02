@@ -2425,6 +2425,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__parse_int_u8", "__parse_int_u16", "__parse_int_u32", "__parse_int_u64",
         // w135b：Range 变量切片 step 校验（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__range_step_check",
+        // w143a：Array.copyTo 4 参区间拷贝 / Array.clone(Range) 计数核验
+        // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__arr_copy_to_range", "__arr_range_count",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);

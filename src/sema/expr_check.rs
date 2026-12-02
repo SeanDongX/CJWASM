@@ -1663,6 +1663,11 @@ struct Checker<'a> {
     /// `let d: D<Int64> = …`）。for-in 元素类型由使用点实参代入（此前无使用点
     /// 实参时保守 Unknown，循环体类型核验过宽）。
     cur_user_ty_args: HashMap<String, Vec<Type>>,
+    /// w143b：当前函数内绑定到 `String.lines()/runes()/iterator()` 结果的变量名
+    /// → 迭代器元素在 cjc 诊断中的展示名（`Struct-String`/`Rune`/`UInt8`）。
+    /// cjc 的 `Iterator<T>` 无 `size` 成员，据此拒收 `v.size`（b142b_p22）。
+    /// 每个函数开始时清空。
+    cur_iter_result_vars: HashMap<String, &'static str>,
     /// b139b：当前正在检查的类的字段名 → 声明类型参数名（`var v: T`）。
     /// 方法/构造器体内字段读取（不带 `this.`）同样按类型参数 T 参与
     /// 无上界泛型运算符核验。进入类检查时设置，退出恢复。
@@ -3617,6 +3622,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         cur_cont_tys: HashMap::new(),
         cur_generic_ann: HashMap::new(),
         cur_user_ty_args: HashMap::new(),
+        cur_iter_result_vars: HashMap::new(),
         cur_class_field_tps: HashMap::new(),
         cur_array_elem_tps: HashMap::new(),
         coalesce_print_ctx: 0,
@@ -9241,6 +9247,8 @@ impl<'a> Checker<'a> {
         self.cur_generic_ann.clear();
         // w139a：用户泛型类型显式实参表同样按函数作用域重置。
         self.cur_user_ty_args.clear();
+        // w143b：String 迭代器结果变量表按函数作用域重置。
+        self.cur_iter_result_vars.clear();
         // w98c(NS12 推广)：类型参数变量表按函数作用域重置，避免前一方法的
         // 同名形参（`x: T`）在另一方法体的同名无类型变量上误触发。
         self.tp_vars.clear();
@@ -9531,6 +9539,16 @@ impl<'a> Checker<'a> {
                     if let Some(tas) = self.user_ty_args_from(ty.as_ref(), value) {
                         self.cur_user_ty_args.insert(bn.clone(), tas);
                     }
+                    // w143b：登记 `let/var v = <String>.lines()/runes()/iterator()`
+                    // 的迭代器结果（供 `.size` 不存在成员拒收，b142b_p22）。
+                    match self.string_iter_result_elem(value) {
+                        Some(elem) => {
+                            self.cur_iter_result_vars.insert(bn.clone(), elem);
+                        }
+                        None => {
+                            self.cur_iter_result_vars.remove(bn);
+                        }
+                    }
                 }
                 if ann_ty.is_none() {
                     self.check_overloaded_func_value(value);
@@ -9679,6 +9697,16 @@ impl<'a> Checker<'a> {
                     // / `let d: D<Int64> = …`），供后续 `for (x in d)` 代入元素类型。
                     if let Some(tas) = self.user_ty_args_from(ty.as_ref(), value) {
                         self.cur_user_ty_args.insert(bn.clone(), tas);
+                    }
+                    // w143b：登记 `let/var v = <String>.lines()/runes()/iterator()`
+                    // 的迭代器结果（供 `.size` 不存在成员拒收，b142b_p22）。
+                    match self.string_iter_result_elem(value) {
+                        Some(elem) => {
+                            self.cur_iter_result_vars.insert(bn.clone(), elem);
+                        }
+                        None => {
+                            self.cur_iter_result_vars.remove(bn);
+                        }
                     }
                 }
                 if ann_ty.is_none() {
@@ -15829,6 +15857,43 @@ impl<'a> Checker<'a> {
     /// w97c(NS11)：内建容器接收者的成员名核验（cjc 1.0.5 API 面）。
     /// `HashSet.isSubsetOf` 等 cjc 不存在的成员按
     /// `'X' is not a member of class 'TYPE'` 拒绝。
+    /// w143b：cjc 1.0.5 的 `String.lines()/runes()/iterator()` 返回 `Iterator<…>`。
+    /// 若表达式是该形态（直接调用，或经局部绑定传递），返回其元素类型在 cjc
+    /// 诊断中的展示名（`Struct-String`/`Rune`/`UInt8`），供成员存在性核验使用。
+    fn string_iter_result_elem(&self, e: &Expr) -> Option<&'static str> {
+        if let Expr::MethodCall { object, method, args, .. } = e {
+            if args.is_empty()
+                && matches!(method.as_str(), "lines" | "runes" | "iterator")
+                && matches!(self.check_expr_ty_peek(object), Ty::String)
+            {
+                return Some(match method.as_str() {
+                    "lines" => "Struct-String",
+                    "runes" => "Rune",
+                    _ => "UInt8",
+                });
+            }
+        }
+        if let Expr::Var(n) = e {
+            return self.cur_iter_result_vars.get(n).copied();
+        }
+        None
+    }
+
+    /// w143b：String 迭代器结果上的不存在成员核验。cjc 的 `Iterator<T>` 无
+    /// `size` 属性（b142b_p22：`let v = "a\nb".lines(); v.size` 报
+    /// `'size' is not a member of class 'Iterator<Struct-String>'`）。
+    fn check_iterator_absent_member(&mut self, object: &Expr, method: &str) {
+        if method != "size" {
+            return;
+        }
+        if let Some(elem) = self.string_iter_result_elem(object) {
+            self.err(format!(
+                "'size' is not a member of class 'Iterator<{}>'",
+                elem
+            ));
+        }
+    }
+
     fn check_container_member_exists(&mut self, object: &Expr, method: &str) {
         let Some(kind) = self.receiver_container_kind(object) else {
             return;
@@ -16805,6 +16870,8 @@ impl<'a> Checker<'a> {
                 // w97c(NS11)：内建容器接收者的成员名按 cjc 1.0.5 真实 API 面核验
                 // （`HashSet.isSubsetOf` 等不存在的成员拒绝，真名 `subsetOf`）。
                 self.check_container_member_exists(object, method);
+                // w143b：String 迭代器结果（lines/runes/iterator）无 size 成员。
+                self.check_iterator_absent_member(object, method);
                 // w141a：内建 String 方法的实参元数/类型核验（cjc 1.0.5 实测
                 // 签名矩阵）。此前 `removePrefix("a","b")` / `removePrefix(1)` /
                 // `trimStart(1)` 等落入未知方法占位被接受（b140c_n03/n06/n07）。
@@ -17456,6 +17523,9 @@ impl<'a> Checker<'a> {
                 }
                 // w37a（4.13.1(2)）：数字字面量上的成员访问窄化。
                 self.check_literal_member(object, field);
+                // w143b：String 迭代器结果（lines/runes/iterator）无 size 属性
+                // （b142b_p22：`let v = "a\nb".lines(); v.size`）。
+                self.check_iterator_absent_member(object, field);
                 // 2.1.11.2：枚举构造值上访问构造器（`A(0).B`）非法。
                 self.check_enum_ctor_member(object, field);
                 // 2.1.4(2)：Unit 类型未定义成员访问运算符 '.'。
@@ -21755,6 +21825,31 @@ mod tests {
         );
         assert_ok(r#"main() { let a = [1, 2, 3]; println(a.size) }"#);
         assert_ok(r#"main() { let a = [1, 2, 3]; println(a.iterator().count()) }"#);
+    }
+
+    #[test]
+    fn test_w143b_string_iterator_size_reject() {
+        // w143b：cjc 1.0.5 的 lines()/runes()/iterator() 返回 Iterator<…>，
+        // 无 size 属性（b142b_p22）；同时 count()/next() 等迭代器成员照常放行。
+        assert_err(
+            r#"main() { let v = "a\nb".lines(); println(v.size) }"#,
+            "'size' is not a member of class 'Iterator<Struct-String>'",
+        );
+        assert_err(
+            r#"main() { let v = "abc".runes(); println(v.size) }"#,
+            "'size' is not a member of class 'Iterator<Rune>'",
+        );
+        assert_err(
+            r#"main() { let v = "abc".iterator(); println(v.size) }"#,
+            "'size' is not a member of class 'Iterator<UInt8>'",
+        );
+        assert_err(
+            r#"main() { println("abc".lines().size) }"#,
+            "'size' is not a member of class 'Iterator<Struct-String>'",
+        );
+        assert_ok(r#"main() { let v = "a\nb".lines(); println(v.count()) }"#);
+        assert_ok(r#"main() { let v = "abc".runes(); println(v.count()) }"#);
+        assert_ok(r#"main() { let v = "abc".iterator(); println(v.count()) }"#);
     }
 
     #[test]

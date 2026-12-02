@@ -399,18 +399,17 @@ impl Parser {
                         self.advance();
                         let rhs = self.parse_expr()?;
                         let target = self.expr_to_assign_target(expr)?;
-                        let value = match op {
-                            None => rhs,
-                            Some(bin) => Expr::Binary {
-                                op: bin,
-                                left: Box::new(self.assign_target_to_expr(&target)),
-                                right: Box::new(rhs),
-                            },
+                        let mut stmts: Vec<Stmt> = Vec::new();
+                        let assign = match op {
+                            None => Stmt::Assign { target, value: rhs },
+                            Some(bin) => {
+                                let (prelude, assign) = self.desugar_compound_assign(target, bin, rhs);
+                                stmts = prelude;
+                                assign
+                            }
                         };
-                        Ok(Stmt::Return(Some(Expr::Block(
-                            vec![Stmt::Assign { target, value }],
-                            None,
-                        ))))
+                        stmts.push(assign);
+                        Ok(Stmt::Return(Some(Expr::Block(stmts, None))))
                     } else {
                         Ok(Stmt::Return(Some(expr)))
                     }
@@ -804,15 +803,20 @@ impl Parser {
                     self.advance();
                     let rhs = self.parse_expr()?;
                     let target = self.expr_to_assign_target(expr)?;
-                    let value = match bin_op {
-                        None => rhs,
-                        Some(op) => Expr::Binary {
-                            op,
-                            left: Box::new(self.assign_target_to_expr(&target)),
-                            right: Box::new(rhs),
-                        },
+                    let mut stmts: Vec<Stmt> = Vec::new();
+                    let assign = match bin_op {
+                        None => Stmt::Assign { target, value: rhs },
+                        Some(op) => {
+                            let (prelude, assign) = self.desugar_compound_assign(target, op, rhs);
+                            stmts = prelude;
+                            assign
+                        }
                     };
-                    return Ok(Stmt::Assign { target, value });
+                    stmts.push(assign);
+                    if stmts.len() == 1 {
+                        return Ok(stmts.pop().unwrap());
+                    }
+                    return Ok(Stmt::Expr(Expr::Block(stmts, None)));
                 }
                 Ok(Stmt::Expr(expr))
             }
@@ -887,6 +891,97 @@ impl Parser {
                 field: field.clone(),
             },
         }
+    }
+
+    /// w143c：复合赋值脱糖——把左值中可能带副作用、需单次求值的子表达式
+    /// （数组下标、复杂数组/接收者表达式）提升为临时 `let`，再展开成
+    /// `<target> = <target 读> op rhs`。cjc 1.0.5 实测：`a[idx()] += rhs()` 中
+    /// idx 只求值一次且在 RHS 之前；旧实现直接展开会重复求值 idx（探针 b143c_s01）。
+    /// 可选链目标（OptionalField）保留原展开形态——CHIR 侧依赖同构识别
+    /// （w128a `chain_compound_rhs` / w129c `optional_field_compound_rhs`）。
+    /// 返回 (前缀语句, 赋值语句)；前缀为空表示无需临时变量。
+    pub(crate) fn desugar_compound_assign(
+        &mut self,
+        target: AssignTarget,
+        op: BinOp,
+        rhs: Expr,
+    ) -> (Vec<Stmt>, Stmt) {
+        let mut prelude: Vec<Stmt> = Vec::new();
+        let target = self.hoist_compound_target(target, &mut prelude);
+        let left = self.assign_target_to_expr(&target);
+        let value = Expr::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(rhs),
+        };
+        (prelude, Stmt::Assign { target, value })
+    }
+
+    /// 提升复合赋值左值中需单次求值的子表达式（见 `desugar_compound_assign`）。
+    fn hoist_compound_target(
+        &mut self,
+        target: AssignTarget,
+        prelude: &mut Vec<Stmt>,
+    ) -> AssignTarget {
+        match target {
+            AssignTarget::Index { array, index } => {
+                let index = self.hoist_compound_subexpr(index, "__eq_idx", prelude);
+                AssignTarget::Index { array, index: Box::new(index) }
+            }
+            AssignTarget::IndexPath { base, fields, index } => {
+                let index = self.hoist_compound_subexpr(index, "__eq_idx", prelude);
+                AssignTarget::IndexPath { base, fields, index: Box::new(index) }
+            }
+            AssignTarget::ExprIndex { expr, index } => {
+                let expr = self.hoist_compound_subexpr(expr, "__eq_arr", prelude);
+                let index = self.hoist_compound_subexpr(index, "__eq_idx", prelude);
+                AssignTarget::ExprIndex { expr: Box::new(expr), index: Box::new(index) }
+            }
+            // ExprField 不做提升：`d.getC().x += v` 的不可变字段检查（4.23(15)）
+            // 依赖「接收者为调用表达式」的原形态，提升为临时变量会漏检
+            // （conformance a15_035..047 负例回归）。接收者重复求值属已知残余。
+            other => other,
+            other => other,
+        }
+    }
+
+    /// 字面量/变量无副作用，保持原样（常见 `a[0] += 1` 不增加临时变量）；
+    /// 其余表达式提升为唯一命名的临时 `let` 并以该变量替换。
+    fn hoist_compound_subexpr(
+        &mut self,
+        expr: Box<Expr>,
+        prefix: &str,
+        prelude: &mut Vec<Stmt>,
+    ) -> Expr {
+        if matches!(
+            &*expr,
+            Expr::Integer(_)
+                | Expr::IntegerSuffixed(..)
+                | Expr::IntegerOverflow(..)
+                | Expr::Float(_)
+                | Expr::Float32(_)
+                | Expr::FloatSuffixed(..)
+                | Expr::Bool(_)
+                | Expr::Rune(_)
+                | Expr::String(_)
+        ) {
+            return *expr;
+        }
+        // 含后缀 `?`（Expr::Try）/可选链的表达式不能移入普通 let 初始化：
+        // 提前返回糖要求所在函数返回 Option/Result（4.13），提升会改变其
+        // 词法上下文（conformance a13_01 的 `aq?[0] += 2` 回归）。
+        let dbg = format!("{:?}", &*expr);
+        if dbg.contains("Try(") || dbg.contains("OptionalChain") {
+            return *expr;
+        }
+        self.compound_tmp_counter += 1;
+        let name = format!("{}{}", prefix, self.compound_tmp_counter);
+        prelude.push(Stmt::Let {
+            pattern: Pattern::Binding(name.clone()),
+            ty: None,
+            value: *expr,
+        });
+        Expr::Var(name)
     }
 
     /// 将表达式转换为赋值目标

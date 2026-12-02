@@ -1644,7 +1644,21 @@ impl TypeInferenceContext {
                 // w140c: trim 家族的方向变体与 removePrefix/removeSuffix 均返回 String
                 "trimStart" | "trimEnd" | "trimAsciiStart" | "trimAsciiEnd"
                 | "removePrefix" | "removeSuffix" => return Ok(Type::String),
-                "split" | "lines" => return Ok(Type::Array(Box::new(Type::String))),
+                "split" => return Ok(Type::Array(Box::new(Type::String))),
+                // w143b：cjc 1.0.5 的 lines()/runes()/iterator() 返回 Iterator<…>，
+                // 不再视为裸数组（lower_expr 同步以迭代器三元组包装，见三条分支）。
+                "lines" => {
+                    return Ok(Type::Struct(
+                        "Iterator".to_string(),
+                        vec![Type::String],
+                    ))
+                }
+                "runes" => {
+                    return Ok(Type::Struct("Iterator".to_string(), vec![Type::Rune]))
+                }
+                "iterator" => {
+                    return Ok(Type::Struct("Iterator".to_string(), vec![Type::UInt8]))
+                }
                 // w75b（项 4）：String.size() 返回 Int64（此前缺项落 Int32 兜底，
                 // 使 `s => s.size` 的 λ 返回类型被误判，方法级类型实参推断失败）。
                 "size" | "count" => return Ok(Type::Int64),
@@ -3474,9 +3488,18 @@ mod tests {
             ctx.infer_expr(&m("split", vec![Expr::String(",".into())], vec![])).unwrap(),
             Type::Array(Box::new(Type::String))
         );
+        // w143b：lines()/runes()/iterator() 返回 Iterator<…>（不再视为裸数组）。
         assert_eq!(
             ctx.infer_expr(&m("lines", vec![], vec![])).unwrap(),
-            Type::Array(Box::new(Type::String))
+            Type::Struct("Iterator".to_string(), vec![Type::String])
+        );
+        assert_eq!(
+            ctx.infer_expr(&m("runes", vec![], vec![])).unwrap(),
+            Type::Struct("Iterator".to_string(), vec![Type::Rune])
+        );
+        assert_eq!(
+            ctx.infer_expr(&m("iterator", vec![], vec![])).unwrap(),
+            Type::Struct("Iterator".to_string(), vec![Type::UInt8])
         );
         assert_eq!(ctx.infer_expr(&m("trimAscii", vec![], vec![])).unwrap(), Type::String);
         assert_eq!(ctx.infer_expr(&m("toAsciiLower", vec![], vec![])).unwrap(), Type::String);

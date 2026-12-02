@@ -2860,19 +2860,18 @@ impl Parser {
                         self.advance();
                         let rhs = self.parse_expr()?;
                         let target = self.expr_to_assign_target(first)?;
-                        let value = match bin_op {
-                            None => rhs,
-                            Some(op) => Expr::Binary {
-                                op,
-                                left: Box::new(self.assign_target_to_expr(&target)),
-                                right: Box::new(rhs),
-                            },
-                        };
                         self.expect(Token::RParen)?;
-                        return Ok(Expr::Block(
-                            vec![Stmt::Assign { target, value }],
-                            None,
-                        ));
+                        let mut stmts: Vec<Stmt> = Vec::new();
+                        let assign = match bin_op {
+                            None => Stmt::Assign { target, value: rhs },
+                            Some(op) => {
+                                let (prelude, assign) = self.desugar_compound_assign(target, op, rhs);
+                                stmts = prelude;
+                                assign
+                            }
+                        };
+                        stmts.push(assign);
+                        return Ok(Expr::Block(stmts, None));
                     }
                     // 普通括号表达式
                     self.expect(Token::RParen)?;

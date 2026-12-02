@@ -103,6 +103,8 @@ pub struct Parser {
     local_derive_types: std::collections::HashSet<String>,
     /// w102b：本文件中确实提供 `toString` 的类型名（`@Derive[ToString]` 派生或手写）。
     tostring_impl_types: std::collections::HashSet<String>,
+    /// w143c：复合赋值脱糖生成的临时变量计数器（保证每处临时名唯一）。
+    compound_tmp_counter: u32,
 }
 
 impl Parser {
@@ -144,6 +146,7 @@ impl Parser {
             attr_meta: AttrMeta::default(),
             local_derive_types: std::collections::HashSet::new(),
             tostring_impl_types: std::collections::HashSet::new(),
+            compound_tmp_counter: 0,
         }
     }
 
