@@ -1380,7 +1380,15 @@ impl<'a> LoweringContext<'a> {
             Stmt::WhileLet { pattern, expr, body } => {
                 use crate::ast::Pattern;
                 let expr_chir = self.lower_expr(expr)?;
-                let ptr_local = self.alloc_local_typed("__wl_ptr".into(), wasm_encoder::ValType::I32);
+                // --gc：Option<类/接口> 是可空 typed ref（None=ref.null），无
+                // [tag@0][payload@4] 盒。守卫改 `ref.is_null`，载荷即该 ref 本身。
+                let gc_opt = matches!(expr_chir.wasm_ty, wasm_encoder::ValType::Ref(_));
+                let ptr_wasm = if gc_opt {
+                    expr_chir.wasm_ty
+                } else {
+                    wasm_encoder::ValType::I32
+                };
+                let ptr_local = self.alloc_local_typed("__wl_ptr".into(), ptr_wasm);
 
                 let mut loop_stmts: Vec<crate::chir::CHIRStmt> = Vec::new();
 
@@ -1390,29 +1398,40 @@ impl<'a> LoweringContext<'a> {
                     value: expr_chir.clone(),
                 });
 
-                // Load tag at offset 0
-                let tag_load = crate::chir::CHIRExpr::new(
-                    crate::chir::CHIRExprKind::Load {
-                        ptr: Box::new(crate::chir::CHIRExpr::new(
-                            crate::chir::CHIRExprKind::Local(ptr_local),
-                            crate::ast::Type::Int32, wasm_encoder::ValType::I32,
-                        )),
-                        offset: 0, align: 2,
-                    },
-                    crate::ast::Type::Int32, wasm_encoder::ValType::I32,
-                );
-                // if tag != 1 { break }
-                let cond_ne = crate::chir::CHIRExpr::new(
-                    crate::chir::CHIRExprKind::Binary {
-                        op: crate::ast::BinOp::NotEq,
-                        left: Box::new(tag_load),
-                        right: Box::new(crate::chir::CHIRExpr::new(
-                            crate::chir::CHIRExprKind::Integer(1),
-                            crate::ast::Type::Int32, wasm_encoder::ValType::I32,
-                        )),
-                    },
-                    crate::ast::Type::Bool, wasm_encoder::ValType::I32,
-                );
+                let ptr_get = || {
+                    crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Local(ptr_local),
+                        crate::ast::Type::Int32,
+                        ptr_wasm,
+                    )
+                };
+                // if None { break }：线性 `tag != 1`；GC `ref.is_null`。
+                let cond_ne = if gc_opt {
+                    crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::RefIsNull(Box::new(ptr_get())),
+                        crate::ast::Type::Bool, wasm_encoder::ValType::I32,
+                    )
+                } else {
+                    // Load tag at offset 0
+                    let tag_load = crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Load {
+                            ptr: Box::new(ptr_get()),
+                            offset: 0, align: 2,
+                        },
+                        crate::ast::Type::Int32, wasm_encoder::ValType::I32,
+                    );
+                    crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::NotEq,
+                            left: Box::new(tag_load),
+                            right: Box::new(crate::chir::CHIRExpr::new(
+                                crate::chir::CHIRExprKind::Integer(1),
+                                crate::ast::Type::Int32, wasm_encoder::ValType::I32,
+                            )),
+                        },
+                        crate::ast::Type::Bool, wasm_encoder::ValType::I32,
+                    )
+                };
                 let break_block = crate::chir::CHIRBlock {
                     stmts: vec![crate::chir::CHIRStmt::Break],
                     result: None,
@@ -1436,28 +1455,35 @@ impl<'a> LoweringContext<'a> {
                     };
                     match &**payload_pat {
                         Pattern::Binding(ref name) => {
-                            let payload_wasm = match &payload_ty {
-                                crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                                t => t.to_wasm(),
+                            let (payload_wasm, val_load) = if gc_opt {
+                                let pw = self.gc_wasm_ty(&payload_ty);
+                                let load = crate::chir::CHIRExpr::new(
+                                    crate::chir::CHIRExprKind::RefAsNonNull(Box::new(ptr_get())),
+                                    payload_ty.clone(), pw,
+                                );
+                                (pw, load)
+                            } else {
+                                let payload_wasm = match &payload_ty {
+                                    crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                                    t => t.to_wasm(),
+                                };
+                                // w95c(NF18)：对齐宽度须与载荷宽度一致。此前恒取 3 对
+                                // i64/f64 合法，但载荷为枚举/对象指针（i32）时 `i32.load`
+                                // align=3 超过自然对齐 2 → 生成非法 wasm。i64/f64 仍取 3。
+                                let payload_align = match payload_wasm {
+                                    wasm_encoder::ValType::I64 | wasm_encoder::ValType::F64 => 3u32,
+                                    _ => 2u32,
+                                };
+                                let val_load = crate::chir::CHIRExpr::new(
+                                    crate::chir::CHIRExprKind::Load {
+                                        ptr: Box::new(ptr_get()),
+                                        offset: 4, align: payload_align,
+                                    },
+                                    payload_ty.clone(), payload_wasm,
+                                );
+                                (payload_wasm, val_load)
                             };
                             let bind_local = self.alloc_local_typed(name.clone(), payload_wasm);
-                            // w95c(NF18)：对齐宽度须与载荷宽度一致。此前恒取 3 对
-                            // i64/f64 合法，但载荷为枚举/对象指针（i32）时 `i32.load`
-                            // align=3 超过自然对齐 2 → 生成非法 wasm。i64/f64 仍取 3。
-                            let payload_align = match payload_wasm {
-                                wasm_encoder::ValType::I64 | wasm_encoder::ValType::F64 => 3u32,
-                                _ => 2u32,
-                            };
-                            let val_load = crate::chir::CHIRExpr::new(
-                                crate::chir::CHIRExprKind::Load {
-                                    ptr: Box::new(crate::chir::CHIRExpr::new(
-                                        crate::chir::CHIRExprKind::Local(ptr_local),
-                                        crate::ast::Type::Int32, wasm_encoder::ValType::I32,
-                                    )),
-                                    offset: 4, align: payload_align,
-                                },
-                                payload_ty.clone(), payload_wasm,
-                            );
                             loop_stmts.push(crate::chir::CHIRStmt::Let { local_idx: bind_local, value: val_load });
                             self.local_ast_types.insert(name.clone(), payload_ty.clone());
                         }

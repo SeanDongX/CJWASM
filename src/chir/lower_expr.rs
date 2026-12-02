@@ -1865,10 +1865,12 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// w127a：构造对象指针上的字段读取 CHIR。
-    fn spine_field_get(obj: CHIRExpr, offset: u32, fty: &crate::ast::Type) -> CHIRExpr {
+    fn spine_field_get(&self, obj: CHIRExpr, offset: u32, fty: &crate::ast::Type) -> CHIRExpr {
+        // --gc 下字段的存储类型是 GC 表示（Option<类>/类/String 为 typed ref），
+        // 表达式语义宽度必须与之一致，否则 FieldGet 按线性 i32 读取 GC ref 槽。
         let fw = match fty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-            t => t.to_wasm(),
+            t => self.gc_wasm_ty(t),
         };
         CHIRExpr::new(
             CHIRExprKind::FieldGet {
@@ -1976,6 +1978,12 @@ impl<'a> LoweringContext<'a> {
         }
         let final_cur_ty = cur_ty;
         let result_ty = crate::ast::Type::Option(Box::new(final_cur_ty.clone()));
+        // --gc：Option<类/Any/String> 是可空 typed ref，结果宽度取 GC 表示；
+        // 标量载荷仍为线性 Option 盒（I32）。
+        let result_wasm = match &result_ty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
         // base 只求值一次。
         let base_chir = self.lower_expr(base)?;
         let (stmts, result) =
@@ -1986,7 +1994,7 @@ impl<'a> LoweringContext<'a> {
                 result: Some(Box::new(result)),
             }),
             result_ty,
-            ValType::I32,
+            result_wasm,
         )))
     }
 
@@ -2004,6 +2012,7 @@ impl<'a> LoweringContext<'a> {
             // 链尾：整条链只包一层 Some。
             return Ok((vec![], self.wrap_value_in_option(cur, final_cur_ty.clone())));
         }
+        let result_wasm = self.gc_wasm_ty(result_ty);
         match &plans[i] {
             SpinePlan::Field {
                 offset,
@@ -2012,50 +2021,94 @@ impl<'a> LoweringContext<'a> {
                 recv_ty,
             } => {
                 if *optional {
-                    let tmp = self.alloc_local_typed("__spine_box".into(), ValType::I32);
-                    let tmp_get = || {
-                        CHIRExpr::new(
-                            CHIRExprKind::Local(tmp),
-                            crate::ast::Type::Int32,
+                    // --gc：Option<类/Any/String> 是可空 typed ref（None = ref.null），
+                    // 守卫改为 ref.is_null，Some 载荷即该 ref 本身（ref.as_non_null
+                    // 收紧）。线性模式 Option 是 [tag@0][payload@4] 盒，沿用 tag 守卫
+                    // 与载荷读取。
+                    let (let_stmt, cond, payload) = if matches!(cur.wasm_ty, ValType::Ref(_)) {
+                        let opt_wasm = cur.wasm_ty;
+                        let tmp =
+                            self.alloc_local_typed("__spine_optref".into(), opt_wasm);
+                        let tmp_get = || {
+                            CHIRExpr::new(
+                                CHIRExprKind::Local(tmp),
+                                crate::ast::Type::Option(Box::new(recv_ty.clone())),
+                                opt_wasm,
+                            )
+                        };
+                        // Some 条件 = 非空（与线性 `tag == 1` 语义对齐）。
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Unary {
+                                op: crate::ast::UnaryOp::Not,
+                                expr: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::RefIsNull(Box::new(tmp_get())),
+                                    crate::ast::Type::Bool,
+                                    ValType::I32,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
                             ValType::I32,
+                        );
+                        let payload = CHIRExpr::new(
+                            CHIRExprKind::RefAsNonNull(Box::new(tmp_get())),
+                            recv_ty.clone(),
+                            self.gc_wasm_ty(recv_ty),
+                        );
+                        (
+                            crate::chir::CHIRStmt::Let {
+                                local_idx: tmp,
+                                value: cur,
+                            },
+                            cond,
+                            payload,
                         )
-                    };
-                    let let_stmt = crate::chir::CHIRStmt::Let {
-                        local_idx: tmp,
-                        value: cur,
-                    };
-                    let tag = CHIRExpr::new(
-                        CHIRExprKind::Load {
-                            ptr: Box::new(tmp_get()),
-                            offset: 0,
-                            align: 2,
-                        },
-                        crate::ast::Type::Int32,
-                        ValType::I32,
-                    );
-                    let cond = CHIRExpr::new(
-                        CHIRExprKind::Binary {
-                            op: crate::ast::BinOp::Eq,
-                            left: Box::new(tag),
-                            right: Box::new(CHIRExpr::new(
-                                CHIRExprKind::Integer(1),
+                    } else {
+                        let tmp = self.alloc_local_typed("__spine_box".into(), ValType::I32);
+                        let tmp_get = || {
+                            CHIRExpr::new(
+                                CHIRExprKind::Local(tmp),
                                 crate::ast::Type::Int32,
                                 ValType::I32,
-                            )),
-                        },
-                        crate::ast::Type::Bool,
-                        ValType::I32,
-                    );
-                    let payload = CHIRExpr::new(
-                        CHIRExprKind::Load {
-                            ptr: Box::new(tmp_get()),
-                            offset: 4,
-                            align: 2,
-                        },
-                        recv_ty.clone(),
-                        ValType::I32,
-                    );
-                    let next_cur = Self::spine_field_get(payload, *offset, fty);
+                            )
+                        };
+                        let let_stmt = crate::chir::CHIRStmt::Let {
+                            local_idx: tmp,
+                            value: cur,
+                        };
+                        let tag = CHIRExpr::new(
+                            CHIRExprKind::Load {
+                                ptr: Box::new(tmp_get()),
+                                offset: 0,
+                                align: 2,
+                            },
+                            crate::ast::Type::Int32,
+                            ValType::I32,
+                        );
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Eq,
+                                left: Box::new(tag),
+                                right: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Integer(1),
+                                    crate::ast::Type::Int32,
+                                    ValType::I32,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
+                            ValType::I32,
+                        );
+                        let payload = CHIRExpr::new(
+                            CHIRExprKind::Load {
+                                ptr: Box::new(tmp_get()),
+                                offset: 4,
+                                align: 2,
+                            },
+                            recv_ty.clone(),
+                            ValType::I32,
+                        );
+                        (let_stmt, cond, payload)
+                    };
+                    let next_cur = self.spine_field_get(payload, *offset, fty);
                     let (then_stmts, then_result) = self.build_spine(
                         plans,
                         i + 1,
@@ -2077,11 +2130,11 @@ impl<'a> LoweringContext<'a> {
                             }),
                         },
                         result_ty.clone(),
-                        ValType::I32,
+                        result_wasm,
                     );
                     Ok((vec![let_stmt], if_expr))
                 } else {
-                    let next_cur = Self::spine_field_get(cur, *offset, fty);
+                    let next_cur = self.spine_field_get(cur, *offset, fty);
                     self.build_spine(plans, i + 1, next_cur, final_cur_ty, result_ty)
                 }
             }
@@ -2094,7 +2147,7 @@ impl<'a> LoweringContext<'a> {
             } => {
                 // 把当前值绑定到合成局部，再复用既有方法调用 lowering。
                 let name = format!("__spine_recv_{}", self.next_local);
-                let idx = self.alloc_local_typed(name.clone(), ValType::I32);
+                let idx = self.alloc_local_typed(name.clone(), self.gc_wasm_ty(recv_ty));
                 self.local_ast_types.insert(name.clone(), recv_ty.clone());
                 let let_stmt = crate::chir::CHIRStmt::Let {
                     local_idx: idx,
@@ -2142,49 +2195,90 @@ impl<'a> LoweringContext<'a> {
                     )
                 };
                 if *optional {
-                    let tmp = self.alloc_local_typed("__spine_box".into(), ValType::I32);
-                    let tmp_get = || {
-                        CHIRExpr::new(
-                            CHIRExprKind::Local(tmp),
-                            crate::ast::Type::Int32,
+                    // --gc：Option<ref> 用 ref.is_null 守卫，Some 载荷即 ref 本身。
+                    let (let_stmt, cond, payload) = if matches!(cur.wasm_ty, ValType::Ref(_)) {
+                        let opt_wasm = cur.wasm_ty;
+                        let tmp =
+                            self.alloc_local_typed("__spine_optref".into(), opt_wasm);
+                        let tmp_get = || {
+                            CHIRExpr::new(
+                                CHIRExprKind::Local(tmp),
+                                crate::ast::Type::Option(Box::new(recv_ty.clone())),
+                                opt_wasm,
+                            )
+                        };
+                        // Some 条件 = 非空（与线性 `tag == 1` 语义对齐）。
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Unary {
+                                op: crate::ast::UnaryOp::Not,
+                                expr: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::RefIsNull(Box::new(tmp_get())),
+                                    crate::ast::Type::Bool,
+                                    ValType::I32,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
                             ValType::I32,
+                        );
+                        let payload = CHIRExpr::new(
+                            CHIRExprKind::RefAsNonNull(Box::new(tmp_get())),
+                            recv_ty.clone(),
+                            self.gc_wasm_ty(recv_ty),
+                        );
+                        (
+                            crate::chir::CHIRStmt::Let {
+                                local_idx: tmp,
+                                value: cur,
+                            },
+                            cond,
+                            payload,
                         )
-                    };
-                    let let_stmt = crate::chir::CHIRStmt::Let {
-                        local_idx: tmp,
-                        value: cur,
-                    };
-                    let tag = CHIRExpr::new(
-                        CHIRExprKind::Load {
-                            ptr: Box::new(tmp_get()),
-                            offset: 0,
-                            align: 2,
-                        },
-                        crate::ast::Type::Int32,
-                        ValType::I32,
-                    );
-                    let cond = CHIRExpr::new(
-                        CHIRExprKind::Binary {
-                            op: crate::ast::BinOp::Eq,
-                            left: Box::new(tag),
-                            right: Box::new(CHIRExpr::new(
-                                CHIRExprKind::Integer(1),
+                    } else {
+                        let tmp = self.alloc_local_typed("__spine_box".into(), ValType::I32);
+                        let tmp_get = || {
+                            CHIRExpr::new(
+                                CHIRExprKind::Local(tmp),
                                 crate::ast::Type::Int32,
                                 ValType::I32,
-                            )),
-                        },
-                        crate::ast::Type::Bool,
-                        ValType::I32,
-                    );
-                    let payload = CHIRExpr::new(
-                        CHIRExprKind::Load {
-                            ptr: Box::new(tmp_get()),
-                            offset: 4,
-                            align: 2,
-                        },
-                        recv_ty.clone(),
-                        ValType::I32,
-                    );
+                            )
+                        };
+                        let let_stmt = crate::chir::CHIRStmt::Let {
+                            local_idx: tmp,
+                            value: cur,
+                        };
+                        let tag = CHIRExpr::new(
+                            CHIRExprKind::Load {
+                                ptr: Box::new(tmp_get()),
+                                offset: 0,
+                                align: 2,
+                            },
+                            crate::ast::Type::Int32,
+                            ValType::I32,
+                        );
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Eq,
+                                left: Box::new(tag),
+                                right: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Integer(1),
+                                    crate::ast::Type::Int32,
+                                    ValType::I32,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
+                            ValType::I32,
+                        );
+                        let payload = CHIRExpr::new(
+                            CHIRExprKind::Load {
+                                ptr: Box::new(tmp_get()),
+                                offset: 4,
+                                align: 2,
+                            },
+                            recv_ty.clone(),
+                            ValType::I32,
+                        );
+                        (let_stmt, cond, payload)
+                    };
                     let call = make_call(self, payload);
                     let (then_stmts, then_result) = self.build_spine(
                         plans,
@@ -2207,7 +2301,7 @@ impl<'a> LoweringContext<'a> {
                             }),
                         },
                         result_ty.clone(),
-                        ValType::I32,
+                        result_wasm,
                     );
                     Ok((vec![let_stmt], if_expr))
                 } else {
@@ -2231,9 +2325,14 @@ impl<'a> LoweringContext<'a> {
     ) -> CHIRExpr {
         let ret_wasm = match ret_ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-            t => t.to_wasm(),
+            t => self.gc_wasm_ty(t),
         };
-        let obj = self.insert_cast_if_needed(recv, ValType::I32);
+        // --gc：接收者/返回值可能是 typed ref，不能强转 I32。
+        let obj = if matches!(recv.wasm_ty, ValType::Ref(_)) {
+            recv
+        } else {
+            self.insert_cast_if_needed(recv, ValType::I32)
+        };
         if self.is_known_class_type(dispatch_cls) {
             if let Some(e) = self.build_virtual_dispatch(
                 dispatch_cls,
@@ -2544,46 +2643,85 @@ impl<'a> LoweringContext<'a> {
                 optional, recv_ty, ..
             } => {
                 if *optional {
-                    let tmp = self.alloc_local_typed("__spine_wbox".into(), ValType::I32);
-                    let tmp_get = || {
-                        CHIRExpr::new(
-                            CHIRExprKind::Local(tmp),
-                            crate::ast::Type::Int32,
+                    // --gc：Option<ref> 用 ref.is_null 守卫，Some 载荷即 ref 本身；
+                    // 线性模式沿用 [tag@0][payload@4] 盒守卫。
+                    let (let_stmt, cond, payload) = if matches!(cur.wasm_ty, ValType::Ref(_)) {
+                        let opt_wasm = cur.wasm_ty;
+                        let tmp =
+                            self.alloc_local_typed("__spine_woptref".into(), opt_wasm);
+                        let tmp_get = || {
+                            CHIRExpr::new(
+                                CHIRExprKind::Local(tmp),
+                                crate::ast::Type::Option(Box::new(recv_ty.clone())),
+                                opt_wasm,
+                            )
+                        };
+                        // Some 条件 = 非空（与线性 `tag == 1` 语义对齐）。
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Unary {
+                                op: crate::ast::UnaryOp::Not,
+                                expr: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::RefIsNull(Box::new(tmp_get())),
+                                    crate::ast::Type::Bool,
+                                    ValType::I32,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
                             ValType::I32,
+                        );
+                        let payload = CHIRExpr::new(
+                            CHIRExprKind::RefAsNonNull(Box::new(tmp_get())),
+                            recv_ty.clone(),
+                            self.gc_wasm_ty(recv_ty),
+                        );
+                        (
+                            CHIRStmt::Let { local_idx: tmp, value: cur },
+                            cond,
+                            payload,
                         )
-                    };
-                    let let_stmt = CHIRStmt::Let { local_idx: tmp, value: cur };
-                    let tag = CHIRExpr::new(
-                        CHIRExprKind::Load {
-                            ptr: Box::new(tmp_get()),
-                            offset: 0,
-                            align: 2,
-                        },
-                        crate::ast::Type::Int32,
-                        ValType::I32,
-                    );
-                    let cond = CHIRExpr::new(
-                        CHIRExprKind::Binary {
-                            op: crate::ast::BinOp::Eq,
-                            left: Box::new(tag),
-                            right: Box::new(CHIRExpr::new(
-                                CHIRExprKind::Integer(1),
+                    } else {
+                        let tmp = self.alloc_local_typed("__spine_wbox".into(), ValType::I32);
+                        let tmp_get = || {
+                            CHIRExpr::new(
+                                CHIRExprKind::Local(tmp),
                                 crate::ast::Type::Int32,
                                 ValType::I32,
-                            )),
-                        },
-                        crate::ast::Type::Bool,
-                        ValType::I32,
-                    );
-                    let payload = CHIRExpr::new(
-                        CHIRExprKind::Load {
-                            ptr: Box::new(tmp_get()),
-                            offset: 4,
-                            align: 2,
-                        },
-                        recv_ty.clone(),
-                        ValType::I32,
-                    );
+                            )
+                        };
+                        let let_stmt = CHIRStmt::Let { local_idx: tmp, value: cur };
+                        let tag = CHIRExpr::new(
+                            CHIRExprKind::Load {
+                                ptr: Box::new(tmp_get()),
+                                offset: 0,
+                                align: 2,
+                            },
+                            crate::ast::Type::Int32,
+                            ValType::I32,
+                        );
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Eq,
+                                left: Box::new(tag),
+                                right: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Integer(1),
+                                    crate::ast::Type::Int32,
+                                    ValType::I32,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
+                            ValType::I32,
+                        );
+                        let payload = CHIRExpr::new(
+                            CHIRExprKind::Load {
+                                ptr: Box::new(tmp_get()),
+                                offset: 4,
+                                align: 2,
+                            },
+                            recv_ty.clone(),
+                            ValType::I32,
+                        );
+                        (let_stmt, cond, payload)
+                    };
                     let then_expr = self.build_spine_write_tail(
                         plans, field_names, i, payload, value, compound,
                     )?;
@@ -2619,7 +2757,7 @@ impl<'a> LoweringContext<'a> {
             } => {
                 // 与读链一致：把接收者绑定到合成局部后复用既有方法调用 lowering。
                 let name = format!("__spine_recv_{}", self.next_local);
-                let idx = self.alloc_local_typed(name.clone(), ValType::I32);
+                let idx = self.alloc_local_typed(name.clone(), self.gc_wasm_ty(recv_ty));
                 self.local_ast_types.insert(name.clone(), recv_ty.clone());
                 let let_stmt = CHIRStmt::Let { local_idx: idx, value: cur };
                 let call_ast = Expr::MethodCall {
@@ -2675,15 +2813,18 @@ impl<'a> LoweringContext<'a> {
             _ => return Err("写链末段不是字段".to_string()),
         };
         if i + 1 == plans.len() {
+            // --gc：字段值宽度取 GC 表示（Option<类>/类/String 为 typed ref），
+            // 否则 insert_cast 会把 ref 结果强转 I32 或反之。
             let fw = match &fty {
                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                t => t.to_wasm(),
+                t => self.gc_wasm_ty(t),
             };
             // 复合赋值：把接收者绑定为合成局部，按 AST `recv.field op rhs` 降低，
             // 复用既有 BinOp 语义（饱和/除零/短路等），再把结果写回同一字段。
             if let Some((op, right)) = compound {
                 let rname = format!("__spine_wrecv_{}", self.next_local);
-                let ridx = self.alloc_local_typed(rname.clone(), ValType::I32);
+                let ridx =
+                    self.alloc_local_typed(rname.clone(), self.gc_wasm_ty(&recv_ty));
                 self.local_ast_types.insert(rname.clone(), recv_ty.clone());
                 let field_ast = Expr::Field {
                     object: Box::new(Expr::Var(rname)),
@@ -2705,7 +2846,7 @@ impl<'a> LoweringContext<'a> {
                 let obj = CHIRExpr::new(
                     CHIRExprKind::Local(ridx),
                     recv_ty.clone(),
-                    ValType::I32,
+                    self.gc_wasm_ty(&recv_ty),
                 );
                 // w129a：复合赋值的 RHS（`field op rhs`）抛异常时不写回。
                 let mut stmts =
@@ -2726,7 +2867,7 @@ impl<'a> LoweringContext<'a> {
                 self.guarded_field_write_stmts(recv, offset, v),
             ))
         } else {
-            let next = Self::spine_field_get(recv, offset, &fty);
+            let next = self.spine_field_get(recv, offset, &fty);
             self.build_spine_write(plans, field_names, i + 1, next, value, compound)
         }
     }
@@ -3514,6 +3655,27 @@ impl<'a> LoweringContext<'a> {
     /// 将值包装为 `Some(value)` 的 Option 盒（`[tag=1][value]`）。用于 `??` 的 default
     /// 隐式提升为 `Option<E>`（cjc：`n ?? 整数` 取 default 时得 `Some(整数)`）。
     fn wrap_value_in_option(&mut self, value: CHIRExpr, elem_ty: Type) -> CHIRExpr {
+        // --gc：仅当 `Option<elem>` 本身以可空 typed ref 表示时，Some 载荷即
+        // ref 本身（可空化），不做线性 [tag][payload] 装箱。嵌套 Option（如
+        // `Option<Option<类>>`）在 GC 模型下无 ref 表示，仍走线性盒。
+        if let ValType::Ref(rt) = value.wasm_ty {
+            if self.gc_types.enabled
+                && matches!(
+                    self.gc_wasm_ty(&crate::ast::Type::Option(Box::new(elem_ty.clone()))),
+                    ValType::Ref(_)
+                )
+            {
+                return CHIRExpr {
+                    kind: value.kind,
+                    ty: crate::ast::Type::Option(Box::new(elem_ty)),
+                    wasm_ty: ValType::Ref(wasm_encoder::RefType {
+                        nullable: true,
+                        heap_type: rt.heap_type,
+                    }),
+                    span: value.span,
+                };
+            }
+        }
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let elem_wasm = match &elem_ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
@@ -5788,7 +5950,9 @@ impl<'a> LoweringContext<'a> {
             .unwrap_or_else(|| crate::ast::Type::Struct(cls.clone(), tas.clone()));
         let ret_wasm = match &ret_ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-            t => t.to_wasm(),
+            // --gc：单态实例的返回类型可能是 GC ref（如 `make<String>`），
+            // 宽度须取 GC 表示，否则 call 结果被当 i32 再强转 ref。
+            t => self.gc_wasm_ty(t),
         };
         Ok(Some(CHIRExpr::new(
             CHIRExprKind::Call { func_idx, args: call_args },
@@ -6334,10 +6498,11 @@ impl<'a> LoweringContext<'a> {
                 if name == "super" {
                     if let Some((cls, this_idx)) = self.current_class.clone() {
                         let parent = self.class_extends.get(&cls).cloned().unwrap_or(cls);
+                        let pty = crate::ast::Type::Struct(parent, vec![]);
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Local(this_idx),
-                            crate::ast::Type::Struct(parent, vec![]),
-                            ValType::I32,
+                            pty.clone(),
+                            self.gc_wasm_ty(&pty),
                         ));
                     }
                 }
@@ -6375,10 +6540,13 @@ impl<'a> LoweringContext<'a> {
                     // 统一入口；build_virtual_dispatch 在无候选时返回 None，从而
                     // 落到后续全局引用路径（普通字段已在上面命中）。
                     {
+                        let this_ty = crate::ast::Type::Struct(class_name.clone(), vec![]);
                         let this_expr = CHIRExpr::new(
                             CHIRExprKind::Local(this_idx),
-                            crate::ast::Type::Struct(class_name.clone(), vec![]),
-                            ValType::I32,
+                            this_ty.clone(),
+                            // --gc：隐式 this 是 typed ref（此前 i32 使虚派发
+                            // 接收者与 GC 类 this 形参失配）。
+                            self.gc_wasm_ty(&this_ty),
                         );
                         if let Some(e) = self.build_virtual_dispatch(
                             &class_name, &format!("__get_{}", name), vec![this_expr],
@@ -10190,7 +10358,8 @@ impl<'a> LoweringContext<'a> {
                                     .map(|rt| {
                                         let wt = match rt {
                                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                            t => t.to_wasm(),
+                                            // --gc：父类方法可能返回 GC ref（String 等）。
+                                            t => self.gc_wasm_ty(t),
                                         };
                                         (rt.clone(), wt)
                                     })
@@ -10211,10 +10380,11 @@ impl<'a> LoweringContext<'a> {
             // 实现（getter 或字段），不经过运行期类型分派。
             Expr::SuperFieldAccess { field } => {
                 if let Some((class_name, this_idx)) = self.current_class.clone() {
+                    let this_ast = crate::ast::Type::Struct(class_name.clone(), vec![]);
                     let this_expr = CHIRExpr::new(
                         CHIRExprKind::Local(this_idx),
-                        crate::ast::Type::Struct(class_name.clone(), vec![]),
-                        ValType::I32,
+                        this_ast.clone(),
+                        self.gc_wasm_ty(&this_ast),
                     );
                     if let Some(parent) = self.class_extends.get(&class_name).cloned() {
                         // 1) 父类（含祖先链）上的 prop getter 实现，非虚调用。
@@ -10224,7 +10394,7 @@ impl<'a> LoweringContext<'a> {
                                 .unwrap_or_else(|| ty.clone());
                             let ret_wasm = match &ret_ty {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                t => self.gc_wasm_ty(t),
                             };
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx: fi, args: vec![this_expr] },
@@ -10238,7 +10408,7 @@ impl<'a> LoweringContext<'a> {
                                 .unwrap_or(crate::ast::Type::Int64);
                             let fw = match &field_ty {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                t => self.gc_wasm_ty(t),
                             };
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::FieldGet {
@@ -10280,7 +10450,7 @@ impl<'a> LoweringContext<'a> {
                             .unwrap_or(crate::ast::Type::Int64);
                         let ret_wasm = match &ret_ty {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            t => t.to_wasm(),
+                            t => self.gc_wasm_ty(t),
                         };
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Call { func_idx, args: vec![] },
@@ -35064,42 +35234,79 @@ impl<'a> LoweringContext<'a> {
         named_args: &[(String, Expr)],
     ) -> Result<CHIRExpr, String> {
         let obj = self.lower_expr(object)?;
-        let obj = self.insert_cast_if_needed(obj, ValType::I32);
-        let ptr = self.alloc_local_typed("__optmc_ptr".into(), ValType::I32);
-        let ptr_get = || CHIRExpr::new(CHIRExprKind::Local(ptr), crate::ast::Type::Int32, ValType::I32);
-        let tag = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 },
-            crate::ast::Type::Int32, ValType::I32,
-        );
-        let cond = CHIRExpr::new(
-            CHIRExprKind::Binary {
-                op: crate::ast::BinOp::Eq,
-                left: Box::new(tag),
-                right: Box::new(CHIRExpr::new(
-                    CHIRExprKind::Integer(1),
-                    crate::ast::Type::Int32,
-                    ValType::I32,
-                )),
-            },
-            crate::ast::Type::Bool,
-            ValType::I32,
-        );
-        // w131a：载荷宽度按载荷静态类型决定（Int64/UInt64/IntNative/Float64 为 8 字节，
-        // 其余装箱载荷指针/标量为 4 字节），否则标量 Int64 载荷只读回低 4 字节。
-        let payload_wasm = match payload_ty {
-            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-            t => t.to_wasm(),
+        // --gc：Option<类/接口> 是可空 typed ref，无 [tag][payload] 盒：守卫改
+        // `ref.is_null`，接收者即该 ref（ref.as_non_null）。线性模式沿用盒。
+        let gc_opt = matches!(obj.wasm_ty, ValType::Ref(_));
+        let obj = if gc_opt {
+            obj
+        } else {
+            self.insert_cast_if_needed(obj, ValType::I32)
         };
-        let payload_align = match payload_wasm {
-            ValType::I64 | ValType::F64 => 3u32,
-            _ => 2u32,
+        let opt_wasm = if gc_opt { obj.wasm_ty } else { ValType::I32 };
+        let ptr = self.alloc_local_typed("__optmc_ptr".into(), opt_wasm);
+        let ptr_get = || {
+            CHIRExpr::new(
+                CHIRExprKind::Local(ptr),
+                crate::ast::Type::Option(Box::new(payload_ty.clone())),
+                opt_wasm,
+            )
         };
-        let recv = self.alloc_local_typed("__optmc_recv".into(), payload_wasm);
-        let recv_load = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align: payload_align },
-            payload_ty.clone(),
-            payload_wasm,
-        );
+        let (cond, recv_wasm, recv_load) = if gc_opt {
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Unary {
+                    op: crate::ast::UnaryOp::Not,
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(ptr_get())),
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool,
+                ValType::I32,
+            );
+            let recv_wasm = self.gc_wasm_ty(payload_ty);
+            let recv_load = CHIRExpr::new(
+                CHIRExprKind::RefAsNonNull(Box::new(ptr_get())),
+                payload_ty.clone(),
+                recv_wasm,
+            );
+            (cond, recv_wasm, recv_load)
+        } else {
+            let tag = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(tag),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(1),
+                        crate::ast::Type::Int32,
+                        ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool,
+                ValType::I32,
+            );
+            // w131a：载荷宽度按载荷静态类型决定（Int64/UInt64/IntNative/Float64 为 8 字节，
+            // 其余装箱载荷指针/标量为 4 字节），否则标量 Int64 载荷只读回低 4 字节。
+            let payload_wasm = match payload_ty {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                t => t.to_wasm(),
+            };
+            let payload_align = match payload_wasm {
+                ValType::I64 | ValType::F64 => 3u32,
+                _ => 2u32,
+            };
+            let recv_load = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align: payload_align },
+                payload_ty.clone(),
+                payload_wasm,
+            );
+            (cond, payload_wasm, recv_load)
+        };
+        let recv = self.alloc_local_typed("__optmc_recv".into(), recv_wasm);
         // 合成接收者局部变量（唯一名，避免与用户变量冲突）。
         let recv_name = format!("__optmc_recv_{}", recv);
         self.local_map.insert(recv_name.clone(), recv);
@@ -35148,6 +35355,10 @@ impl<'a> LoweringContext<'a> {
         let some = self.wrap_value_in_option(call, ret_ty.clone());
         let none = self.lower_option_none(ret_ty.clone());
         let result_ty = crate::ast::Type::Option(Box::new(ret_ty));
+        let result_wasm = match &result_ty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
         let then_block = crate::chir::CHIRBlock {
             stmts: vec![crate::chir::CHIRStmt::Let { local_idx: recv, value: recv_load }],
             result: Some(Box::new(some)),
@@ -35162,7 +35373,7 @@ impl<'a> LoweringContext<'a> {
                 }),
             },
             result_ty.clone(),
-            ValType::I32,
+            result_wasm,
         );
         Ok(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock {
@@ -35170,7 +35381,7 @@ impl<'a> LoweringContext<'a> {
                 result: Some(Box::new(if_expr)),
             }),
             result_ty,
-            ValType::I32,
+            result_wasm,
         ))
     }
 
@@ -35338,35 +35549,65 @@ impl<'a> LoweringContext<'a> {
             return Ok(None);
         }
         let obj = self.lower_expr(object)?;
-        let obj = self.insert_cast_if_needed(obj, ValType::I32);
-        let ptr = self.alloc_local_typed("__optbf_ptr".into(), ValType::I32);
+        // --gc：Option<String/类> 是可空 typed ref，守卫/载荷改 ref 语义。
+        let gc_opt = matches!(obj.wasm_ty, ValType::Ref(_));
+        let obj = if gc_opt {
+            obj
+        } else {
+            self.insert_cast_if_needed(obj, ValType::I32)
+        };
+        let opt_wasm = if gc_opt { obj.wasm_ty } else { ValType::I32 };
+        let ptr = self.alloc_local_typed("__optbf_ptr".into(), opt_wasm);
         let ptr_get =
-            || CHIRExpr::new(CHIRExprKind::Local(ptr), crate::ast::Type::Int32, ValType::I32);
-        let tag = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 },
-            crate::ast::Type::Int32,
-            ValType::I32,
-        );
-        let cond = CHIRExpr::new(
-            CHIRExprKind::Binary {
-                op: crate::ast::BinOp::Eq,
-                left: Box::new(tag),
-                right: Box::new(CHIRExpr::new(
-                    CHIRExprKind::Integer(1),
-                    crate::ast::Type::Int32,
-                    ValType::I32,
-                )),
-            },
-            crate::ast::Type::Bool,
-            ValType::I32,
-        );
-        // String / Array 载荷均为 4 字节指针。
-        let recv = self.alloc_local_typed("__optbf_recv".into(), ValType::I32);
-        let recv_load = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align: 2 },
-            payload_ty.clone(),
-            ValType::I32,
-        );
+            || CHIRExpr::new(CHIRExprKind::Local(ptr), crate::ast::Type::Int32, opt_wasm);
+        let (cond, recv_wasm, recv_load) = if gc_opt {
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Unary {
+                    op: crate::ast::UnaryOp::Not,
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(ptr_get())),
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool,
+                ValType::I32,
+            );
+            let rw = self.gc_wasm_ty(payload_ty);
+            let load = CHIRExpr::new(
+                CHIRExprKind::RefAsNonNull(Box::new(ptr_get())),
+                payload_ty.clone(),
+                rw,
+            );
+            (cond, rw, load)
+        } else {
+            let tag = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 },
+                crate::ast::Type::Int32,
+                ValType::I32,
+            );
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(tag),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(1),
+                        crate::ast::Type::Int32,
+                        ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool,
+                ValType::I32,
+            );
+            // String / Array 载荷均为 4 字节指针。
+            let load = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align: 2 },
+                payload_ty.clone(),
+                ValType::I32,
+            );
+            (cond, ValType::I32, load)
+        };
+        let recv = self.alloc_local_typed("__optbf_recv".into(), recv_wasm);
         let recv_name = format!("__optbf_recv_{}", recv);
         self.local_map.insert(recv_name.clone(), recv);
         self.local_ast_types.insert(recv_name.clone(), payload_ty.clone());
@@ -35386,6 +35627,10 @@ impl<'a> LoweringContext<'a> {
         let some = self.wrap_value_in_option(fval, ret_ty.clone());
         let none = self.lower_option_none(ret_ty.clone());
         let result_ty = crate::ast::Type::Option(Box::new(ret_ty));
+        let result_wasm = match &result_ty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
         let then_block = crate::chir::CHIRBlock {
             stmts: vec![crate::chir::CHIRStmt::Let { local_idx: recv, value: recv_load }],
             result: Some(Box::new(some)),
@@ -35400,7 +35645,7 @@ impl<'a> LoweringContext<'a> {
                 }),
             },
             result_ty.clone(),
-            ValType::I32,
+            result_wasm,
         );
         Ok(Some(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock {
@@ -35408,7 +35653,7 @@ impl<'a> LoweringContext<'a> {
                 result: Some(Box::new(if_expr)),
             }),
             result_ty,
-            ValType::I32,
+            result_wasm,
         )))
     }
 

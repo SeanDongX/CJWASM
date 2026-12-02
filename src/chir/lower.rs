@@ -1380,18 +1380,26 @@ fn collect_chir_unsafe(
                 match target {
                     crate::chir::CHIRLValue::Global(_) => {
                         // 全局（static 字段 / __exc_val 等）是线性 i32 槽：ref 不得写入。
-                        collect_ref_class_in_expr(value, map, out);
+                        // 仅当值本身是 ref 才会写入 ref；由 GC 读出的标量（如
+                        // `FieldGet` 的 I64 结果）其接收者 ref 只是被消费，非泄漏。
+                        if matches!(value.wasm_ty, ValType::Ref(_)) {
+                            collect_ref_class_in_expr(value, map, out);
+                        }
                     }
                     crate::chir::CHIRLValue::Field { object, .. } => {
                         scan_expr(object, out);
-                        if !matches!(object.wasm_ty, ValType::Ref(_)) {
+                        if !matches!(object.wasm_ty, ValType::Ref(_))
+                            && matches!(value.wasm_ty, ValType::Ref(_))
+                        {
                             collect_ref_class_in_expr(value, map, out);
                         }
                     }
                     crate::chir::CHIRLValue::Index { array, index } => {
                         scan_expr(array, out);
                         scan_expr(index, out);
-                        if !matches!(array.wasm_ty, ValType::Ref(_)) {
+                        if !matches!(array.wasm_ty, ValType::Ref(_))
+                            && matches!(value.wasm_ty, ValType::Ref(_))
+                        {
                             collect_ref_class_in_expr(value, map, out);
                         }
                     }
@@ -1484,8 +1492,11 @@ fn collect_chir_expr(
         K::Load { ptr, .. } => scan(ptr, out),
         K::Store { ptr, value, .. } => {
             scan(ptr, out); scan(value, out);
-            // Store 恒写线性内存：ref 值流入即违反 R2 → 该类回退。
-            collect_ref_class_in_expr(value, map, out);
+            // Store 恒写线性内存：仅当值本身是 ref 才构成 R2 泄漏；由 GC 读
+            // （FieldGet/ArrayGet 等）得出的标量，其接收者 ref 只是被消费。
+            if matches!(value.wasm_ty, ValType::Ref(_)) {
+                collect_ref_class_in_expr(value, map, out);
+            }
             // String ref 写入线性槽（如 Any 线性盒 payload）→ String 回退。
             if matches!(value.wasm_ty, ValType::Ref(_))
                 && matches!(value.ty, Type::String)
@@ -1521,7 +1532,9 @@ fn collect_chir_expr(
         K::ArraySet { array, index, value } => {
             scan(array, out); scan(index, out); scan(value, out);
             // 线性数组（非 GC array ref）的元素是线性槽：ref 值不得写入。
-            if !matches!(array.wasm_ty, ValType::Ref(_)) {
+            if !matches!(array.wasm_ty, ValType::Ref(_))
+                && matches!(value.wasm_ty, ValType::Ref(_))
+            {
                 collect_ref_class_in_expr(value, map, out);
             }
         }
@@ -1532,7 +1545,9 @@ fn collect_chir_expr(
         K::FieldSet { object, value, .. } => {
             scan(object, out); scan(value, out);
             // 非 ref 对象（线性布局类）的字段是线性槽：ref 值不得写入。
-            if !matches!(object.wasm_ty, ValType::Ref(_)) {
+            if !matches!(object.wasm_ty, ValType::Ref(_))
+                && matches!(value.wasm_ty, ValType::Ref(_))
+            {
                 collect_ref_class_in_expr(value, map, out);
             }
         }

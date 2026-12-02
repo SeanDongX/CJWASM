@@ -3327,21 +3327,29 @@ impl GcTypeMap {
             Type::Array(t) | Type::VArray(t, _) => t.as_ref(),
             // 构造函数推断形态 `Struct("Array",[T])`（仅 String / 接口元素走 GC array）。
             Type::Struct(n, a) if n == "Array" && a.len() == 1 => {
-                if matches!(a[0], Type::String) {
+                // GC 数组元素一律以可空 ref 存储：`Array<Option<类>>` 的元素
+                // （None=null / Some(x)=x）与 `Array<类>` 表示一致，按内层解析。
+                let inner0 = option_inner(&a[0]).unwrap_or(&a[0]);
+                if matches!(inner0, Type::String) {
                     return self.string_array_type_index;
                 }
                 // 阶段 8a：`Array<接口>` → 共享 `$GArr$Iface`。
                 if self.proto_iface {
-                    if let Type::Struct(iname, iargs) = &a[0] {
+                    if let Type::Struct(iname, iargs) = inner0 {
                         if iargs.is_empty() && self.iface_names.contains(iname) {
                             return self.iface_array_type_index;
                         }
                     }
                 }
-                return None;
+                return self
+                    .resolve_struct_name(inner0)
+                    .and_then(|n| self.arrays.get(n).map(|a| a.type_index));
             }
             _ => return None,
         };
+        // GC 数组元素一律可空 ref：`Array<Option<类|Any|String>>` 复用对应
+        // `$GArr$<T>`（元素存储即 `(ref null $T)`，与 Option 表示逐位相同）。
+        let elem = option_inner(elem).unwrap_or(elem);
         // §10（item3）：Array<Any> → 元素为可空 Any 盒 ref 的 wasm array。
         if matches!(elem, Type::Struct(n, a) if n == "Any" && a.is_empty()) {
             return self.any_array_type_index;
