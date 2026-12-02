@@ -234,6 +234,12 @@ pub enum CHIRExprKind {
     // 特殊
     Nop,                     // 无操作
     Unreachable,             // 不可达代码
+    /// fix#7：GC 非空引用的默认占位值（异常传播路径的返回值）。
+    /// 非空 GC 引用不能用 `ref.null`（可空）冒充，否则 `Return` 与函数结果类型
+    /// `(ref $T)` 失配。codegen 经 `emit_zero_gc` 生成合法占位对象：
+    /// GC struct/ArrayList/Hash 容器 → `struct.new_default`；GC array/String →
+    /// `array.new_default 0`。仅当 `wasm_ty` 为非空 `(ref $T)` 时使用。
+    GcDefault,
 }
 
 /// CHIR 语句

@@ -3068,7 +3068,13 @@ impl<'a> LoweringContext<'a> {
             }
         }
         if let (Expr::Array(elems), Some(Type::Array(elem))) = (expr, expected) {
-            let elem_ast_ty = self.gc_array_elem_join(elems, &(**elem).clone());
+            // fix#7：上下文已给出声明元素类型时，数组字面量的静态类型必须严格取该
+            // 声明类型（`let xs: Array<I> = [Base(1), Mid(2), Leaf(3)]` → Array<I>）。
+            // GC 数组为可变字段（不协变），若此处按元素最小公共祖先 join 成
+            // Array<Base>，初始化值类型 Array<Base> 与变量声明 Array<I> 不兼容
+            //（array.new_fixed 产出 (ref $Arr$Base) 赋给 (ref null $Arr$I) 校验失败）。
+            // join 仅在无上下文类型的路径（下方通用数组字面量分支）用于推断。
+            let elem_ast_ty = (**elem).clone();
             let elem_wasm = match &elem_ast_ty {
                 Type::Unit | Type::Nothing => ValType::I32,
                 t => self.gc_wasm_ty(t),
@@ -44179,8 +44185,26 @@ impl<'a> LoweringContext<'a> {
     /// 返回当前函数默认值返回语句（用于未捕获异常跨函数传播）。
     fn default_return_stmt(&self) -> crate::chir::CHIRStmt {
         match self.return_wasm_ty {
+            // fix#7：非空 GC 引用的默认返回值不能用可空 `ref.null` 冒充——
+            // `Return` 期望 `(ref $T)`，而 `ref.null $T` 是 `(ref null $T)`，
+            // wasm 校验失败（`expected (ref $type), found (ref null $type)`）。
+            // 生成 `GcDefault`，由 codegen 按 emit_zero_gc 语义给出合法的非空
+            // 默认占位对象（struct.new_default / array.new_default 0）。该值只在
+            // 异常传播路径返回、由调用方据 `__exc_flag` 忽略，故占位内容无关语义。
+            Some(w) if matches!(&w, ValType::Ref(rt) if !rt.nullable) => {
+                let ty = self
+                    .return_ast_ty
+                    .clone()
+                    .unwrap_or(crate::ast::Type::Int32);
+                crate::chir::CHIRStmt::Return(Some(CHIRExpr::new(
+                    crate::chir::CHIRExprKind::GcDefault,
+                    ty,
+                    w,
+                )))
+            }
             // 阶段 6（6b-2）：GC ref 返回值零值须为 `ref.null`（chir_zero 只产出
-            // i32 0，--gc 下乘 String/类返回会生成非法 wasm）。
+            // i32 0，--gc 下乘 String/类返回会生成非法 wasm）。可空 ref 用
+            // `ref.null` 即与 `(ref null $T)` 结果类型一致。
             Some(w) if matches!(w, ValType::Ref(_)) => {
                 let z = self
                     .return_ast_ty

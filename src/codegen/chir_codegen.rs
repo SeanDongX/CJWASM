@@ -17767,6 +17767,13 @@ impl CHIRCodeGen {
             CHIRExprKind::Unreachable => {
                 func.instruction(&Instruction::Unreachable);
             }
+            // fix#7：非空 GC 引用的默认占位值（异常传播路径的返回值）。经
+            // emit_zero_gc 生成合法非空对象：GC struct/ArrayList/Hash 容器 →
+            // struct.new_default；GC array/String → array.new_default 0。
+            // 不能退化为 `ref.null`（可空），否则与 `(ref $T)` 返回/消费类型失配。
+            CHIRExprKind::GcDefault => {
+                emit_zero_gc(expr.wasm_ty.clone(), &self.gc_types, func);
+            }
             CHIRExprKind::StructNew { struct_name, fields } => {
                 // G1：GC struct 构造——按声明顺序把全部字段值压栈后 `struct.new`；
                 // 未提供的字段补默认零值（叶子类无 vtable，字段下标即声明序）。
@@ -22862,6 +22869,9 @@ fn emit_zero_gc(
                 let is_array = gc.string_type_index == Some(idx)
                     || gc.string_array_type_index == Some(idx)
                     || gc.any_array_type_index == Some(idx)
+                    || gc.iface_array_type_index == Some(idx)
+                    || gc.ref_array_type_index == Some(idx)
+                    || gc.hash_ref_array_type_index == Some(idx)
                     || gc.str_i64_tuple_array_type_index == Some(idx)
                     || gc.arrays.values().any(|a| a.type_index == idx);
                 if is_array {
@@ -22874,8 +22884,14 @@ fn emit_zero_gc(
                 // 返回类型（`expected (ref $T), found (ref null $T)`）。
                 // 所有 GC struct 字段均可默认化（引用字段存 nullable ref），
                 // `struct.new_default` 给出合法占位对象。
+                // fix#7：补齐 Hash 容器族与元组原型 struct，避免其非空返回值的
+                // 异常传播占位值仍退化为可空 `ref.null`（同样的校验失配）。
                 let is_struct = gc.structs.values().any(|l| l.type_index == idx)
-                    || gc.arraylists.values().any(|l| l.type_index == idx);
+                    || gc.arraylists.values().any(|l| l.type_index == idx)
+                    || gc.hashmaps.values().any(|l| l.type_index == idx)
+                    || gc.hashsets.values().any(|l| l.type_index == idx)
+                    || gc.any_box_type_index == Some(idx)
+                    || gc.str_i64_tuple_type_index == Some(idx);
                 if is_struct {
                     func.instruction(&Instruction::StructNewDefault(idx));
                     return;
