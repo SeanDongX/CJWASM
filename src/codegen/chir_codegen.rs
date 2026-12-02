@@ -1256,7 +1256,7 @@ impl CHIRCodeGen {
             &[ValType::I32, ValType::I32],            // __hashmap_remove_str (map, key)
             &[ValType::I32, ValType::I64],            // __hashset_remove (set, val)
             &[ValType::F64],                          // __f64_int_str (val) → i32
-            &[ValType::I32, ValType::I32, ValType::I32, ValType::I32], // __hashmap_keys (map, mode, esize, eq_fn) → i32
+            &[ValType::I32, ValType::I32, ValType::I32, ValType::I32, ValType::I32], // __hashmap_keys (map, mode, esize, eq_fn, hash_fn) → i32
             // w59b（补齐此前缺失的条目，保持 RT_PARAM_TYPES 与 RT_NAMES 位置一一对应）
             &[ValType::I32],                          // __rt_eprint_str (str) → ()
             &[ValType::I32],                          // __rt_eprintln_str (str) → ()
@@ -1289,9 +1289,9 @@ impl CHIRCodeGen {
             // w70b（项 1）: zip(b) 部分应用闭包调用目标
             &[ValType::I32, ValType::I32],            // __zip_curried (env, a) → i32
             // w70b（项 3）: HashMap.toArray() → Array<(K,V)>
-            &[ValType::I32, ValType::I32, ValType::I32], // __hashmap_to_array (map, key_is_str, eq_fn) → i32
+            &[ValType::I32, ValType::I32, ValType::I32, ValType::I32], // __hashmap_to_array (map, key_is_str, eq_fn, hash_fn) → i32
             // w72a（D5）：Hashable struct 键（须与 RT_NAMES 尾部同序）
-            &[ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I32], // __hashmap_put_struct (map, key, val, hash, eq_fn) → ()
+            &[ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I32, ValType::I32], // __hashmap_put_struct (map, key, val, hash, eq_fn, hash_fn) → ()
             &[ValType::I32, ValType::I64, ValType::I32], // __hashmap_get_struct (map, key, eq_fn) → i64
             &[ValType::I32, ValType::I64, ValType::I32], // __hashmap_contains_struct (map, key, eq_fn) → i32
             &[ValType::I32, ValType::I64, ValType::I32], // __hashmap_remove_struct (map, key, eq_fn) → i64
@@ -1307,7 +1307,7 @@ impl CHIRCodeGen {
         // 形参类型，避免依赖位置数组的对齐（该数组历史上短于 RT_NAMES）。
         for (name, params) in [
             (RT_ARR_SLICE_GUARD, vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32]),
-            (RT_HASHSET_ADD_STRUCT, vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32]),
+            (RT_HASHSET_ADD_STRUCT, vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32, ValType::I32]),
             (RT_HASHSET_CONTAINS_STRUCT, vec![ValType::I32, ValType::I64, ValType::I32]),
             (RT_HASHSET_REMOVE_STRUCT, vec![ValType::I32, ValType::I64, ValType::I32]),
             // w74b（D5）：Option 键助手
@@ -1981,11 +1981,15 @@ impl CHIRCodeGen {
         types.ty().function(vec![ValType::F64], vec![ValType::I32]);
         functions.function(ty_f64_i32);
         rt_type_indices.push(ty_f64_i32);
-        // __hashmap_keys: (i32, i32, i32, i32) → i32
-        let ty_i32x4_i32 = types.len();
-        types.ty().function(vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32], vec![ValType::I32]);
-        functions.function(ty_i32x4_i32);
-        rt_type_indices.push(ty_i32x4_i32);
+        // __hashmap_keys: (i32, i32, i32, i32, i32) → i32
+        // w147b：末位追加 hash_fn（用户键的 hashCode），供内部迭代按 hash+eq 取值。
+        let ty_hm_keys_i32 = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+            vec![ValType::I32],
+        );
+        functions.function(ty_hm_keys_i32);
+        rt_type_indices.push(ty_hm_keys_i32);
         // ── w59b: stderr 字符串打印（顺序须与 RT_NAMES 一致）──
         // __rt_eprint_str / __rt_eprintln_str: (i32) → ()
         functions.function(ty_i32_void);
@@ -2035,10 +2039,11 @@ impl CHIRCodeGen {
         );
         functions.function(ty_guard);
         rt_type_indices.push(ty_guard);
-        // w67d: __hashset_add_struct: (i32, i64, i64, i32) → i32
+        // w67d: __hashset_add_struct: (i32, i64, i64, i32, i32) → i32
+        // w147b：末位追加 hash_fn，插入前按 hashCode + == 判重（cjc：hash 不同的等值键新建入口）。
         let ty_hs_add_struct = types.len();
         types.ty().function(
-            vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32],
+            vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32, ValType::I32],
             vec![ValType::I32],
         );
         functions.function(ty_hs_add_struct);
@@ -2077,15 +2082,20 @@ impl CHIRCodeGen {
         // w70b（项 1）: __zip_curried: (i32, i32) → i32
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
-        // w70b（项 3）: __hashmap_to_array: (i32, i32, i32) → i32
-        let ty_i32x3_i32 = types.len();
-        types.ty().function(vec![ValType::I32, ValType::I32, ValType::I32], vec![ValType::I32]);
-        functions.function(ty_i32x3_i32);
-        rt_type_indices.push(ty_i32x3_i32);
-        // w72a（D5）: __hashmap_put_struct: (i32, i64, i64, i64, i32) → ()
+        // w70b（项 3）: __hashmap_to_array: (i32, i32, i32, i32) → i32
+        // w147b：末位追加 hash_fn（用户键 hashCode），内部迭代按 hash+eq 取键/值。
+        let ty_hm_to_array_i32 = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
+            vec![ValType::I32],
+        );
+        functions.function(ty_hm_to_array_i32);
+        rt_type_indices.push(ty_hm_to_array_i32);
+        // w72a（D5）: __hashmap_put_struct: (i32, i64, i64, i64, i32, i32) → ()
+        // w147b：末位追加 hash_fn，扫描先按 hashCode 预筛再 `operator ==`。
         let ty_hm_put_struct = types.len();
         types.ty().function(
-            vec![ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I32],
+            vec![ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I32, ValType::I32],
             vec![],
         );
         functions.function(ty_hm_put_struct);
@@ -2153,6 +2163,8 @@ impl CHIRCodeGen {
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
         // w94a: __hashset_iter_array: (i32, i32, i32) → i32
+        let ty_i32x3_i32 = types.len();
+        types.ty().function(vec![ValType::I32, ValType::I32, ValType::I32], vec![ValType::I32]);
         functions.function(ty_i32x3_i32);
         rt_type_indices.push(ty_i32x3_i32);
         // w95a: __hashset_grow_str: (i32) → ()
@@ -11530,9 +11542,15 @@ impl CHIRCodeGen {
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let con_struct = self.func_indices.get(RT_HASHMAP_CONTAINS_STRUCT).copied().unwrap_or(0);
         let get_struct = self.func_indices.get(RT_HASHMAP_GET_STRUCT).copied().unwrap_or(0);
-        // params 0=map,1=mode,2=esize,3=eq_fn
-        // locals: 4=cap 5=buckets 6=idx 7=out 8=arr 9=addr 10=base 11=ord 12=olen 13=tmp 14=tmp2 (i32); 15=val (i64)
-        let mut f = wasm_encoder::Function::new(vec![(11, ValType::I32), (1, ValType::I64)]);
+        let hashop = self.func_indices.get(RT_HASHMAP_STRUCT_HASHOP).copied();
+        let hash_ty = self.find_or_create_func_type_idx(&[ValType::I32], &[ValType::I64]);
+        // params 0=map,1=mode,2=esize,3=eq_fn,4=hash_fn（w147b）。
+        // 原局部 4（cap）改由可写形参槽 4 承载，5..14 不变；15=val(i64)；
+        // 16=hash_fn 拷贝(i32)；17=entry(i64)。
+        let mut f = wasm_encoder::Function::new(vec![
+            (10, ValType::I32), (1, ValType::I64), (1, ValType::I32), (1, ValType::I64),
+        ]);
+        f.instruction(&LocalGet(4)); f.instruction(&LocalSet(16));
         f.instruction(&LocalGet(3));
         f.instruction(&I32Eqz);
         f.instruction(&If(wasm_encoder::BlockType::Empty));
@@ -11660,24 +11678,55 @@ impl CHIRCodeGen {
                 f.instruction(&LocalGet(9));
                 f.instruction(&I64Load(mem(0, 3)));
                 f.instruction(&LocalSet(15));
-                // if contains_struct(map, key, eq_fn)
-                f.instruction(&LocalGet(0));
-                f.instruction(&LocalGet(15));
-                f.instruction(&LocalGet(3));
-                f.instruction(&Call(con_struct));
-                f.instruction(&If(wasm_encoder::BlockType::Empty));
-                {
-                    // mode != 0 → val = get_struct(map, key, eq_fn)
-                    f.instruction(&LocalGet(1));
-                    f.instruction(&I32Eqz);
-                    f.instruction(&If(wasm_encoder::BlockType::Empty));
-                    f.instruction(&Else);
+                if let Some(hop_idx) = hashop {
+                    // w147b：entry = hashop(map, key, hash_fn(key), hash_fn, eq_fn, 1)
+                    // —— hashCode 预筛 + operator==，等价键但 hash 不同时取到各自入口。
+                    f.instruction(&LocalGet(0));
+                    f.instruction(&LocalGet(15));
+                    f.instruction(&LocalGet(15)); f.instruction(&I32WrapI64);
+                    f.instruction(&LocalGet(16));
+                    f.instruction(&CallIndirect { type_index: hash_ty, table_index: 0 });
+                    f.instruction(&LocalGet(16));
+                    f.instruction(&LocalGet(3));
+                    f.instruction(&I32Const(1));
+                    f.instruction(&Call(hop_idx));
+                    f.instruction(&LocalSet(17));
+                    f.instruction(&LocalGet(17));
+                    f.instruction(&I64Const(0));
+                    f.instruction(&I64Ne);
+                } else {
+                    // 回退：contains_struct(map, key, eq_fn)
                     f.instruction(&LocalGet(0));
                     f.instruction(&LocalGet(15));
                     f.instruction(&LocalGet(3));
-                    f.instruction(&Call(get_struct));
-                    f.instruction(&LocalSet(15));
-                    f.instruction(&End);
+                    f.instruction(&Call(con_struct));
+                }
+                f.instruction(&If(wasm_encoder::BlockType::Empty));
+                {
+                    if hashop.is_some() {
+                        // mode != 0 → val = i64.load(entry+12)
+                        f.instruction(&LocalGet(1));
+                        f.instruction(&I32Eqz);
+                        f.instruction(&If(wasm_encoder::BlockType::Empty));
+                        f.instruction(&Else);
+                        f.instruction(&LocalGet(17));
+                        f.instruction(&I32WrapI64);
+                        f.instruction(&I64Load(mem(12, 3)));
+                        f.instruction(&LocalSet(15));
+                        f.instruction(&End);
+                    } else {
+                        // mode != 0 → val = get_struct(map, key, eq_fn)
+                        f.instruction(&LocalGet(1));
+                        f.instruction(&I32Eqz);
+                        f.instruction(&If(wasm_encoder::BlockType::Empty));
+                        f.instruction(&Else);
+                        f.instruction(&LocalGet(0));
+                        f.instruction(&LocalGet(15));
+                        f.instruction(&LocalGet(3));
+                        f.instruction(&Call(get_struct));
+                        f.instruction(&LocalSet(15));
+                        f.instruction(&End);
+                    }
                     // base = arr + 4 + out*esize
                     f.instruction(&LocalGet(8));
                     f.instruction(&I32Const(4));
@@ -16570,7 +16619,13 @@ impl CHIRCodeGen {
         // 4=cap 5=buckets 6=i 7=entry 8=idx/target 9=size 10=newcap 11=newbuckets
         // 12=j 13=old_buckets；14..18 供 w94a 插入序表追加使用。
         // w99b（NFC4）：扩展至 14..21 供空闲槽 LIFO 复用的插入助手使用。
-        let mut f = wasm_encoder::Function::new(vec![(18, ValType::I32)]);
+        // w147b：params 追加 4=hash_fn。为保持既有局部号（4..21）不变，原局部 4
+        // 改由可写形参槽 4 承载；hash_fn 先拷到 22；23（i64）= 桶内存键哈希。
+        let hash_ty = self.find_or_create_func_type_idx(&[ValType::I32], &[ValType::I64]);
+        let mut f = wasm_encoder::Function::new(vec![
+            (17, ValType::I32), (1, ValType::I32), (1, ValType::I64),
+        ]);
+        f.instruction(&LocalGet(4)); f.instruction(&LocalSet(22));
         // cap / size
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(4, 2)));
@@ -16718,16 +16773,31 @@ impl CHIRCodeGen {
             f.instruction(&I32Load(mem(8, 2)));
             f.instruction(&If(BlockType::Empty));
             {
+                // w147b：stored_hash = hash_fn(entry val)；相等才派发 operator ==
+                // （cjc：== 为真但 hashCode 不同的键视为不同入口，继续探测插入）。
                 f.instruction(&LocalGet(7));
                 f.instruction(&I64Load(mem(0, 3)));
                 f.instruction(&I32WrapI64);
-                f.instruction(&LocalGet(1));
-                f.instruction(&I32WrapI64);
-                f.instruction(&LocalGet(3));
-                f.instruction(&CallIndirect { type_index: eq_ty, table_index: 0 });
+                f.instruction(&LocalGet(22));
+                f.instruction(&CallIndirect { type_index: hash_ty, table_index: 0 });
+                f.instruction(&LocalSet(23));
+                f.instruction(&LocalGet(23));
+                f.instruction(&LocalGet(2));
+                f.instruction(&I64Eq);
                 f.instruction(&If(BlockType::Empty));
-                f.instruction(&I32Const(0));
-                f.instruction(&Return);
+                {
+                    f.instruction(&LocalGet(7));
+                    f.instruction(&I64Load(mem(0, 3)));
+                    f.instruction(&I32WrapI64);
+                    f.instruction(&LocalGet(1));
+                    f.instruction(&I32WrapI64);
+                    f.instruction(&LocalGet(3));
+                    f.instruction(&CallIndirect { type_index: eq_ty, table_index: 0 });
+                    f.instruction(&If(BlockType::Empty));
+                    f.instruction(&I32Const(0));
+                    f.instruction(&Return);
+                    f.instruction(&End);
+                }
                 f.instruction(&End);
             }
             f.instruction(&End);
@@ -16885,9 +16955,13 @@ impl CHIRCodeGen {
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let grow_idx = self.func_indices.get(RT_HASHMAP_GROW).copied().unwrap_or(0);
         let eq_ty = self.find_or_create_func_type_idx(&[ValType::I32, ValType::I32], &[ValType::I32]);
-        // params 0=map,1=key,2=val,3=hash,4=eq；locals 5=cap,6=buckets,7=i,8=entry；
-        // 9..13 由 emit_hashmap_ord_append 使用（ord/olen/ocap/nptr/newcap）。
-        let mut f = wasm_encoder::Function::new(vec![(10, ValType::I32)]);
+        let hash_ty = self.find_or_create_func_type_idx(&[ValType::I32], &[ValType::I64]);
+        // params 0=map,1=key,2=val,3=hash,4=eq,5=hash_fn。原局部 5（cap）改由可写
+        // 形参槽 5 承载以保持 6..14 不变；15=桶内存键哈希(i64)；16=hash_fn 拷贝(i32)。
+        let mut f = wasm_encoder::Function::new(vec![
+            (9, ValType::I32), (1, ValType::I64), (1, ValType::I32),
+        ]);
+        f.instruction(&LocalGet(5)); f.instruction(&LocalSet(16));
         // 负载因子扩容
         f.instruction(&LocalGet(0));
         f.instruction(&Call(grow_idx));
@@ -16906,15 +16980,26 @@ impl CHIRCodeGen {
             f.instruction(&I32Const(1)); f.instruction(&I32Eq);
             f.instruction(&If(wasm_encoder::BlockType::Empty));
             {
+                // w147b：stored_hash = hash_fn(entry key)；相等才派发 operator ==
+                // （cjc：== 为真但 hashCode 不同的键作为新入口插入）。
                 f.instruction(&LocalGet(8)); f.instruction(&I64Load(mem(4, 3))); f.instruction(&I32WrapI64);
-                f.instruction(&LocalGet(1)); f.instruction(&I32WrapI64);
-                f.instruction(&LocalGet(4));
-                f.instruction(&CallIndirect { type_index: eq_ty, table_index: 0 });
+                f.instruction(&LocalGet(16));
+                f.instruction(&CallIndirect { type_index: hash_ty, table_index: 0 });
+                f.instruction(&LocalSet(15));
+                f.instruction(&LocalGet(15)); f.instruction(&LocalGet(3)); f.instruction(&I64Eq);
                 f.instruction(&If(wasm_encoder::BlockType::Empty));
                 {
-                    f.instruction(&LocalGet(8)); f.instruction(&LocalGet(2));
-                    f.instruction(&I64Store(mem(12, 3)));
-                    f.instruction(&Return);
+                    f.instruction(&LocalGet(8)); f.instruction(&I64Load(mem(4, 3))); f.instruction(&I32WrapI64);
+                    f.instruction(&LocalGet(1)); f.instruction(&I32WrapI64);
+                    f.instruction(&LocalGet(4));
+                    f.instruction(&CallIndirect { type_index: eq_ty, table_index: 0 });
+                    f.instruction(&If(wasm_encoder::BlockType::Empty));
+                    {
+                        f.instruction(&LocalGet(8)); f.instruction(&LocalGet(2));
+                        f.instruction(&I64Store(mem(12, 3)));
+                        f.instruction(&Return);
+                    }
+                    f.instruction(&End);
                 }
                 f.instruction(&End);
             }
@@ -18021,9 +18106,15 @@ impl CHIRCodeGen {
         let get_str_idx = self.func_indices.get(RT_HASHMAP_GET_STR).copied().unwrap_or(0);
         let contains_struct_idx = self.func_indices.get(RT_HASHMAP_CONTAINS_STRUCT).copied().unwrap_or(0);
         let get_struct_idx = self.func_indices.get(RT_HASHMAP_GET_STRUCT).copied().unwrap_or(0);
-        // params: 0=map, 1=key_is_str, 2=eq_fn
-        // locals: 3=ord 4=olen 5=i 6=count 7=dst 8=tup 9=out 10=live 11=karg 12=tmp 13=tmp2(i32); 14=key 15=val(i64)
-        let mut f = wasm_encoder::Function::new(vec![(11, ValType::I32), (2, ValType::I64)]);
+        let hashop = self.func_indices.get(RT_HASHMAP_STRUCT_HASHOP).copied();
+        let hash_ty = self.find_or_create_func_type_idx(&[ValType::I32], &[ValType::I64]);
+        // params: 0=map, 1=key_is_str, 2=eq_fn, 3=hash_fn（w147b）。
+        // 原局部 3（ord）改由可写形参槽 3 承载，4..13 不变；14=key 15=val(i64)；
+        // 16=hash_fn 拷贝(i32)；17=entry(i64)。
+        let mut f = wasm_encoder::Function::new(vec![
+            (10, ValType::I32), (2, ValType::I64), (1, ValType::I32), (1, ValType::I64),
+        ]);
+        f.instruction(&LocalGet(3)); f.instruction(&LocalSet(16));
         // ord = map[16]; olen = map[24]
         f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(16, 2))); f.instruction(&LocalSet(3));
         f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(24, 2))); f.instruction(&LocalSet(4));
@@ -18051,8 +18142,25 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(0)); f.instruction(&LocalGet(14)); f.instruction(&Call(contains_idx));
         f.instruction(&End);
         f.instruction(&Else);
-        f.instruction(&LocalGet(0)); f.instruction(&LocalGet(14)); f.instruction(&LocalGet(2));
-        f.instruction(&Call(contains_struct_idx));
+        if let Some(hop_idx) = hashop {
+            // w147b：entry = hashop(map, key, hash_fn(key), hash_fn, eq_fn, 1)
+            f.instruction(&LocalGet(0));
+            f.instruction(&LocalGet(14));
+            f.instruction(&LocalGet(14)); f.instruction(&I32WrapI64);
+            f.instruction(&LocalGet(16));
+            f.instruction(&CallIndirect { type_index: hash_ty, table_index: 0 });
+            f.instruction(&LocalGet(16));
+            f.instruction(&LocalGet(2));
+            f.instruction(&I32Const(1));
+            f.instruction(&Call(hop_idx));
+            f.instruction(&LocalSet(17));
+            f.instruction(&LocalGet(17));
+            f.instruction(&I64Const(0));
+            f.instruction(&I64Ne);
+        } else {
+            f.instruction(&LocalGet(0)); f.instruction(&LocalGet(14)); f.instruction(&LocalGet(2));
+            f.instruction(&Call(contains_struct_idx));
+        }
         f.instruction(&End);
         f.instruction(&LocalSet(10));
         // if live: count++
@@ -18094,8 +18202,25 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(0)); f.instruction(&LocalGet(14)); f.instruction(&Call(contains_idx));
         f.instruction(&End);
         f.instruction(&Else);
-        f.instruction(&LocalGet(0)); f.instruction(&LocalGet(14)); f.instruction(&LocalGet(2));
-        f.instruction(&Call(contains_struct_idx));
+        if let Some(hop_idx) = hashop {
+            // w147b：entry = hashop(map, key, hash_fn(key), hash_fn, eq_fn, 1)
+            f.instruction(&LocalGet(0));
+            f.instruction(&LocalGet(14));
+            f.instruction(&LocalGet(14)); f.instruction(&I32WrapI64);
+            f.instruction(&LocalGet(16));
+            f.instruction(&CallIndirect { type_index: hash_ty, table_index: 0 });
+            f.instruction(&LocalGet(16));
+            f.instruction(&LocalGet(2));
+            f.instruction(&I32Const(1));
+            f.instruction(&Call(hop_idx));
+            f.instruction(&LocalSet(17));
+            f.instruction(&LocalGet(17));
+            f.instruction(&I64Const(0));
+            f.instruction(&I64Ne);
+        } else {
+            f.instruction(&LocalGet(0)); f.instruction(&LocalGet(14)); f.instruction(&LocalGet(2));
+            f.instruction(&Call(contains_struct_idx));
+        }
         f.instruction(&End);
         f.instruction(&LocalSet(10));
         f.instruction(&LocalGet(10));
@@ -18115,8 +18240,15 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(0)); f.instruction(&LocalGet(14)); f.instruction(&Call(get_idx));
         f.instruction(&End);
         f.instruction(&Else);
-        f.instruction(&LocalGet(0)); f.instruction(&LocalGet(14)); f.instruction(&LocalGet(2));
-        f.instruction(&Call(get_struct_idx));
+        if hashop.is_some() {
+            // w147b：val = i64.load(entry+12)（第二趟 live 计算已把 entry 存入局部 17）
+            f.instruction(&LocalGet(17));
+            f.instruction(&I32WrapI64);
+            f.instruction(&I64Load(mem(12, 3)));
+        } else {
+            f.instruction(&LocalGet(0)); f.instruction(&LocalGet(14)); f.instruction(&LocalGet(2));
+            f.instruction(&Call(get_struct_idx));
+        }
         f.instruction(&End);
         f.instruction(&LocalSet(15));
         // tup[8] = val

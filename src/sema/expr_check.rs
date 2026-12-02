@@ -20490,8 +20490,10 @@ impl<'a> Checker<'a> {
                                 bin_symbol(op)
                             ));
                         }
-                    } else if matches!(self.type_kinds.get(a), Some(TypeKind::Class))
-                        && !self.class_operator_available(a, is_eq)
+                    } else if matches!(
+                        self.type_kinds.get(a).copied().or_else(|| prelude_kind(a)),
+                        Some(TypeKind::Class)
+                    ) && !self.class_operator_available(a, is_eq)
                     {
                         // w118b：cjc 1.0.5 实测 class 默认不支持 == / !=（即使定义了
                         // `operator func ==`，`!=` 也须单独定义），运算符沿类继承链可见；
@@ -20502,7 +20504,8 @@ impl<'a> Checker<'a> {
                             lt.name(),
                             rt.name()
                         ));
-                    } else if matches!(self.type_kinds.get(a), Some(TypeKind::Interface))
+                    } else if (matches!(self.type_kinds.get(a), Some(TypeKind::Interface))
+                        || a == "Any")
                         && !self.interface_operator_available(a, is_eq)
                     {
                         // w142a：cjc 1.0.5 实测接口静态类型比较同样要求接口（或其
@@ -20576,8 +20579,16 @@ impl<'a> Checker<'a> {
     /// struct/class 沿继承链查找；类型类别无法判定（枚举/接口/未知）时保守返回 true。
     fn user_type_operator_matches(&self, tn: &str, is_eq: bool, other: &Ty) -> bool {
         let is_struct = self.struct_names.contains(tn);
-        let is_class = matches!(self.type_kinds.get(tn), Some(TypeKind::Class));
-        let is_iface = matches!(self.type_kinds.get(tn), Some(TypeKind::Interface));
+        // w147b：prelude class（Object/Exception/Error）同样按 class 处理 ——
+        // cjc 1.0.5 实测 `Exception == Exception` / `Object == Object` 均报
+        // invalid binary operator（需显式 operator func ==）。
+        let is_class = matches!(
+            self.type_kinds.get(tn).copied().or_else(|| prelude_kind(tn)),
+            Some(TypeKind::Class)
+        );
+        // w147b：prelude 接口 `Any` 同样要求显式运算符（cjc：Interface-Any == 报
+        // invalid binary operator）；其余 prelude 接口暂保守放行。
+        let is_iface = matches!(self.type_kinds.get(tn), Some(TypeKind::Interface)) || tn == "Any";
         if !is_struct && !is_class && !is_iface {
             return true;
         }

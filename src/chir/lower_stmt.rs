@@ -3093,6 +3093,29 @@ impl<'a> LoweringContext<'a> {
             let is_self = info.self_name.as_deref() == Some(cname.as_str());
             let (val, align) = if is_self {
                 (obj_get(), 2u32)
+            } else if let Some((orig, oi)) = crate::chir::lower::parse_overload_cap_name(cname) {
+                // w147a：捕获的重载局部函数第 oi 个实例——取声明点绑定表中对应
+                // 的闭包槽（同块内按声明顺序登记；inner body 再按名 + 形参决议）。
+                match self
+                    .local_fn_bindings
+                    .get(orig)
+                    .and_then(|v| v.get(oi))
+                    .map(|b| b.slot)
+                {
+                    Some(slot) => (
+                        CHIRExpr::new(CHIRExprKind::Local(slot), crate::ast::Type::Int32, ValType::I32),
+                        2u32,
+                    ),
+                    None => {
+                        // 回退：按原名字面量求值（外层唯一同名绑定）。
+                        let v = self.lower_expr(&crate::ast::Expr::Var(orig.to_string()))?;
+                        let align = match v.wasm_ty {
+                            ValType::I64 | ValType::F64 => 3u32,
+                            _ => 2u32,
+                        };
+                        (v, align)
+                    }
+                }
             } else if info.ref_caps.contains(cname) && self.boxed_vars.contains(cname.as_str()) {
                 // 引用捕获：存外层变量所在 cell 的指针（i32）。
                 let cell = self.get_local(cname.as_str()).unwrap_or(0);

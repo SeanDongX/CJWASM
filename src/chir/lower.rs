@@ -496,7 +496,9 @@ pub fn lower_function(
     lambda_caps: &[(String, Type)],
     lambda_ref_caps: &HashSet<String>,
     boxed_vars: &HashSet<String>,
-    localfn_infos: &HashMap<String, LocalFuncInfo>,
+    localfn_infos: &HashMap<String, Vec<LocalFuncInfo>>,
+    // w147a：合成函数名 → 捕获局部函数 (捕获槽名, 原函数名, 声明信息)。
+    localfn_cap_infos: &HashMap<String, Vec<(String, String, LocalFuncInfo)>>,
     // w118b：局部函数声明节点地址 → 自身合成信息（同名声明互不覆盖）。
     localfn_by_decl: &HashMap<usize, LocalFuncInfo>,
     class_dispatch: &ClassDispatchInfo,
@@ -535,9 +537,11 @@ pub fn lower_function(
     // w91a(g08)：可见局部函数名以函数值类型入作用域（在函数体 let/var 扫描之前，
     // 使同名局部声明仍可遮蔽）。λ 体内直接调用外层局部函数 f 时据此把它作为
     // 捕获值（闭包对象指针）解析为函数类型的局部调用（call_indirect）。
-    for (n, info) in localfn_infos {
+    for (n, infos) in localfn_infos {
         if !type_ctx.locals.contains_key(n.as_str()) {
-            type_ctx.add_local(n.clone(), local_fn_ast_type(info));
+            if let Some(info) = infos.last() {
+                type_ctx.add_local(n.clone(), local_fn_ast_type(info));
+            }
         }
     }
     // 预扫描函数体中的 let/var 声明类型
@@ -602,7 +606,10 @@ pub fn lower_function(
     ctx.current_func_name = Some(func.name.clone());
     ctx.overflow_mode = overflow_mode;
     // w58b：局部函数声明点构造闭包所需的合成信息，以及外层可变变量的装箱集合。
-    ctx.local_funcs = localfn_infos.clone();
+    ctx.local_funcs = localfn_infos
+        .iter()
+        .filter_map(|(k, v)| v.last().map(|i| (k.clone(), i.clone())))
+        .collect();
     ctx.local_funcs_by_decl = localfn_by_decl.clone();
     ctx.boxed_vars = boxed_vars.clone();
 
@@ -763,6 +770,20 @@ pub fn lower_function(
                     cty.clone(), wasm_ty,
                 ),
             });
+        }
+    }
+
+    // w147a：捕获链上的局部函数（含重载多槽）在合成函数体内按名注册闭包槽绑定，
+    // 使 `g()` 体内 `f(1)` / `f(1,2)` 各自解析到捕获的对应重载闭包。信息来自
+    // 捕获分析阶段记录的 cap_infos（不受本函数体内同名嵌套声明遮蔽）。
+    if let Some(entries) = localfn_cap_infos.get(&func.name) {
+        for (cap_name, orig, info) in entries {
+            if let Some(idx) = ctx.get_local(cap_name) {
+                ctx.local_fn_bindings
+                    .entry(orig.clone())
+                    .or_default()
+                    .push(crate::chir::lower_expr::LocalFnBinding { slot: idx, info: info.clone() });
+            }
         }
     }
 
@@ -1929,7 +1950,12 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let mut lambda_localfns: Vec<Function> = Vec::new();
     let mut localfn_caps: HashMap<String, Vec<(String, Type)>> = HashMap::new();
     let mut localfn_refcaps: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut localfn_infos: HashMap<String, HashMap<String, LocalFuncInfo>> = HashMap::new();
+    let mut localfn_infos: HashMap<String, HashMap<String, Vec<LocalFuncInfo>>> = HashMap::new();
+    // w147a：合成函数名 → 捕获局部函数的 (捕获槽名, 原函数名, 声明信息) 列表。
+    // 捕获分析阶段记录（不受函数体内同名嵌套声明遮蔽），lower_function 据此
+    // 在函数体内按名注册捕获到的（多重）重载闭包槽。
+    let mut localfn_cap_infos: HashMap<String, Vec<(String, String, LocalFuncInfo)>> =
+        HashMap::new();
     // w118b：局部函数声明节点地址 → 自身合成信息（同一函数内重名声明的声明点
     // 据此取得各自的闭包信息，避免 last-wins 串味）。
     let mut localfn_by_decl: HashMap<usize, LocalFuncInfo> = HashMap::new();
@@ -1954,6 +1980,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 &mut localfn_caps,
                 &mut localfn_refcaps,
                 &mut localfn_infos,
+                &mut localfn_cap_infos,
                 &mut localfn_by_decl,
                 &mut localfn_boxed,
                 class_ctx.as_ref().map(|(c, s)| (c.as_str(), *s)),
@@ -2173,6 +2200,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 &mut localfn_caps,
                 &mut localfn_refcaps,
                 &mut localfn_infos,
+                &mut localfn_cap_infos,
                 &mut localfn_by_decl,
                 &mut localfn_boxed,
                 class_ctx,
@@ -3088,8 +3116,13 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 Some(f) => &f.body,
                 None => continue,
             };
-            if let Some(lname) = find_returned_local_fn(body, infos) {
-                if let Some(fty) = localfn_type_of.get(&infos[&lname].synthetic_name) {
+            // w147a：多实例表按名取 last-wins 视图（返回函数值语义维持旧行为）。
+            let infos_single: HashMap<String, LocalFuncInfo> = infos
+                .iter()
+                .filter_map(|(k, v)| v.last().map(|i| (k.clone(), i.clone())))
+                .collect();
+            if let Some(lname) = find_returned_local_fn(body, &infos_single) {
+                if let Some(fty) = localfn_type_of.get(&infos_single[&lname].synthetic_name) {
                     func_return_types.insert(enclosing.clone(), fty.clone());
                 }
             }
@@ -3351,7 +3384,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         let lambda_base = global_lambda_offset;
         global_lambda_offset += lambda_counts[fi];
         // w91a(g08)：λ / 嵌套局部函数继承外层已声明的局部函数表（内层优先）。
-        let func_localfns = visible_local_funcs(&func.name, &localfn_infos, &synthetic_owner);
+        let func_localfns = visible_local_funcs_multi(&func.name, &localfn_infos, &synthetic_owner);
         // w124a：逐函数按声明属性选择溢出策略；λ / 局部函数沿合成链继承外层声明。
         let func_overflow_mode =
             function_overflow_mode_with_owner(&program.attr_meta, &func.name, &synthetic_owner);
@@ -3390,6 +3423,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             localfn_refcaps.get(&func.name).unwrap_or(&empty_set),
             localfn_boxed.get(&func.name).unwrap_or(&empty_set),
             &func_localfns,
+            &localfn_cap_infos,
             &localfn_by_decl,
             &class_dispatch,
             // w123a：逐函数按声明属性选择溢出策略。
@@ -3993,7 +4027,9 @@ fn collect_local_funcs_closure(
     out_funcs: &mut Vec<Function>,
     out_caps: &mut HashMap<String, Vec<(String, Type)>>,
     out_refcaps: &mut HashMap<String, HashSet<String>>,
-    out_infos: &mut HashMap<String, HashMap<String, LocalFuncInfo>>,
+    out_infos: &mut HashMap<String, HashMap<String, Vec<LocalFuncInfo>>>,
+    // w147a：合成函数名 → 捕获局部函数信息（捕获槽名、原函数名、声明信息）。
+    out_cap_infos: &mut HashMap<String, Vec<(String, String, LocalFuncInfo)>>,
     // w118b：声明节点地址 → 自身合成信息（重名声明按节点区分）。
     out_by_decl: &mut HashMap<usize, LocalFuncInfo>,
     out_boxed: &mut HashMap<String, HashSet<String>>,
@@ -4052,17 +4088,40 @@ fn collect_local_funcs_closure(
                 // w91a(g08)：外层作用域中已声明的局部函数名以函数值参与本函数的
                 // 自由变量分析——`func g() { f() }` / λ 体内调用外层局部函数 f 时，
                 // 先前因 f 不在 ctx.locals 中而未捕获，调用点解析不到（Nop）。
+                // w147a：可见局部函数按「名 → 重载列表」展开。同名重载整体捕获：
+                // 重载数 > 1 时每个实例用独立捕获名 `name__ov{i}`（捕获槽并存），
+                // 单实例仍沿用原名以兼容既有调用路径。
+                let vis_multi = visible_local_funcs_multi(enclosing, out_infos, out_owners);
+                let mut cap_infos_entry: Vec<(String, String, LocalFuncInfo)> = Vec::new();
                 let ctx_vis = {
                     let mut c = ctx.clone();
-                    for (n, info) in visible_local_funcs(enclosing, out_infos, out_owners) {
+                    for (n, infos) in &vis_multi {
                         if !c.locals.contains_key(n.as_str()) {
-                            c.add_local(n, local_fn_ast_type(&info));
+                            if let Some(info) = infos.last() {
+                                c.add_local(n.clone(), local_fn_ast_type(info));
+                            }
                         }
                     }
                     c
                 };
                 for name in &used {
                     if bound.iter().any(|b| b == name) {
+                        continue;
+                    }
+                    if let Some(infos) = vis_multi.get(name) {
+                        let multi = infos.len() > 1;
+                        for (i, info) in infos.iter().enumerate() {
+                            let cap_name = if multi {
+                                format!("{}__ov{}", name, i)
+                            } else {
+                                name.clone()
+                            };
+                            if caps.iter().any(|(n, _)| n == &cap_name) {
+                                continue;
+                            }
+                            caps.push((cap_name.clone(), local_fn_ast_type(info)));
+                            cap_infos_entry.push((cap_name, name.clone(), info.clone()));
+                        }
                         continue;
                     }
                     if caps.iter().any(|(n, _)| n == name) {
@@ -4125,10 +4184,14 @@ fn collect_local_funcs_closure(
                     .extend(ref_caps.iter().cloned());
                 // w118b：按声明节点地址登记自身信息（同名声明互不覆盖）。
                 out_by_decl.insert(f as *const crate::ast::Function as usize, info.clone());
+                cap_infos_entry.push((f.name.clone(), f.name.clone(), info.clone()));
+                out_cap_infos.insert(synth_name.clone(), cap_infos_entry.clone());
                 out_infos
                     .entry(enclosing.to_string())
                     .or_default()
-                    .insert(f.name.clone(), info);
+                    .entry(f.name.clone())
+                    .or_default()
+                    .push(info);
                 out_funcs.push(synth_fn);
                 // ── 嵌套局部函数：以本合成函数为新的 enclosing 作用域递归 ──
                 let mut sub_ctx = ctx.clone();
@@ -4151,6 +4214,7 @@ fn collect_local_funcs_closure(
                     out_caps,
                     out_refcaps,
                     out_infos,
+                    out_cap_infos,
                     out_by_decl,
                     out_boxed,
                     class_ctx,
@@ -4175,6 +4239,7 @@ fn collect_local_funcs_closure(
                         out_caps,
                         out_refcaps,
                         out_infos,
+                        out_cap_infos,
                         out_by_decl,
                         out_boxed,
                         class_ctx,
@@ -4197,12 +4262,36 @@ fn local_fn_ast_type(info: &LocalFuncInfo) -> Type {
 
 /// w91a(g08)：某函数可见的局部函数表——先取自身声明层，再沿合成链（λ / 局部
 /// 函数的声明点外层）向外逐层并入外层已声明的局部函数；内层同名优先。
+/// w147a：解析重载局部函数的捕获槽名 `name__ov{i}` → (name, i)。
+pub(crate) fn parse_overload_cap_name(cap: &str) -> Option<(&str, usize)> {
+    let pos = cap.rfind("__ov")?;
+    let idx_s = &cap[pos + 4..];
+    if idx_s.is_empty() || !idx_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Option::None;
+    }
+    idx_s.parse::<usize>().ok().map(|i| (&cap[..pos], i))
+}
+
 fn visible_local_funcs(
     fname: &str,
-    localfn_infos: &HashMap<String, HashMap<String, LocalFuncInfo>>,
+    localfn_infos: &HashMap<String, HashMap<String, Vec<LocalFuncInfo>>>,
     owner_of: &HashMap<String, String>,
 ) -> HashMap<String, LocalFuncInfo> {
-    let mut out: HashMap<String, LocalFuncInfo> = HashMap::new();
+    // w147a：按名 last-wins 视图（保持既有调用点语义）。
+    visible_local_funcs_multi(fname, localfn_infos, owner_of)
+        .into_iter()
+        .filter_map(|(k, v)| v.last().map(|i| (k, i.clone())))
+        .collect()
+}
+
+/// w147a：某函数可见的局部函数重载表（名 → 声明顺序的实例列表）。内层同名
+/// 声明整体遮蔽外层（与按名 last-wins 的 `visible_local_funcs` 一致）。
+fn visible_local_funcs_multi(
+    fname: &str,
+    localfn_infos: &HashMap<String, HashMap<String, Vec<LocalFuncInfo>>>,
+    owner_of: &HashMap<String, String>,
+) -> HashMap<String, Vec<LocalFuncInfo>> {
+    let mut out: HashMap<String, Vec<LocalFuncInfo>> = HashMap::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut cur = Some(fname.to_string());
     while let Some(n) = cur {
@@ -6236,6 +6325,7 @@ mod tests {
             &std::collections::HashSet::new(),
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
             &ClassDispatchInfo::default(),
             crate::chir::lower_expr::OverflowMode::Normal,
         ).unwrap();
@@ -6286,6 +6376,7 @@ mod tests {
             &[],
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &ClassDispatchInfo::default(),
@@ -6392,6 +6483,7 @@ mod tests {
             &[],
             &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
+            &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
             &ClassDispatchInfo::default(),
