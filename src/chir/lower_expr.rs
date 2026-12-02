@@ -6474,6 +6474,16 @@ impl<'a> LoweringContext<'a> {
                 }
             }
         }
+        // GC：AST 类型别名（`type P = Point`）在表达式推断中保留别名名，而
+        // `gc_wasm_ty`/`array_index_of` 按类名查表 → 别名查不到，实际为 GC ref
+        // 的构造结果被当成 I32（数组字面量元素被 gc_ref_zero_preserving 折成
+        // `ref.null`，运行期解引用 trap；无注解数组则生成 i32/ref 混排的非法
+        // wasm）。注释处的别名已由 parser 解析，但表达式侧（`P(1,1)` 的推断类型）
+        // 仍是别名，故在 GC 模式下把推断类型展开到别名底层再算槽类型。
+        // 仅 GC 生效，线性模式（gc_types.enabled=false）字节不变。
+        if self.gc_types.enabled {
+            ty = self.type_ctx.expand_type_alias(&ty);
+        }
         // Unit/Nothing 不映射到 WASM 值类型，用 I32 占位（不会被实际使用）
         // w81b（R2）：二元算术的操作数若为无标注局部（其类型已按类内非限定方法
         // 返回类型登记进 local_ast_types 为浮点），而 type_ctx 因隐式 this 方法调用
