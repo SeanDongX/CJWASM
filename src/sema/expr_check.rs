@@ -1668,6 +1668,11 @@ struct Checker<'a> {
     /// cjc 的 `Iterator<T>` 无 `size` 成员，据此拒收 `v.size`（b142b_p22）。
     /// 每个函数开始时清空。
     cur_iter_result_vars: HashMap<String, &'static str>,
+    /// w144a：当前函数内静态类型为数组/切片视图的局部绑定名（`let s =
+    /// a.slice(1, 2)` / `let v = a.clone()` / 数组字面量）。用于 `size()` 方法
+    /// 形态拒收——这类变量在既有推断中退化为 Unknown，但 cjc 1.0.5 明确拒绝
+    /// `s.size()`（size 是属性）。每个函数开始时清空。
+    cur_array_vars: HashSet<String>,
     /// b139b：当前正在检查的类的字段名 → 声明类型参数名（`var v: T`）。
     /// 方法/构造器体内字段读取（不带 `this.`）同样按类型参数 T 参与
     /// 无上界泛型运算符核验。进入类检查时设置，退出恢复。
@@ -2085,6 +2090,70 @@ fn type_head_name(t: &Type) -> Option<String> {
     }
 }
 
+/// w144b：确定的标量类型（显式类型实参代入后的形参类型）。
+fn is_definite_scalar_ty(t: &Ty) -> bool {
+    matches!(
+        t,
+        Ty::Int8
+            | Ty::Int16
+            | Ty::Int32
+            | Ty::Int64
+            | Ty::IntNative
+            | Ty::UInt8
+            | Ty::UInt16
+            | Ty::UInt32
+            | Ty::UInt64
+            | Ty::UIntNative
+            | Ty::Float16
+            | Ty::Float32
+            | Ty::Float64
+            | Ty::Bool
+            | Ty::Rune
+            | Ty::String
+    )
+}
+
+/// w144b：类型形参从实参推断后被约束检查使用的类型头名。
+fn ty_head_name(t: &Ty) -> Option<String> {
+    Some(match t {
+        Ty::Int8 | Ty::Int16 | Ty::Int32 | Ty::Int64 | Ty::IntNative | Ty::UInt8
+        | Ty::UInt16 | Ty::UInt32 | Ty::UInt64 | Ty::UIntNative | Ty::Float16 | Ty::Float32
+        | Ty::Float64 | Ty::Bool | Ty::Rune | Ty::String | Ty::Unit => t.name().to_string(),
+        Ty::User(n) => n.clone(),
+        _ => return None,
+    })
+}
+
+/// w144b：实参静态类型与形参标量类型是否确定冲突。
+///
+/// 仅在双方都可确定、且不属于字面量自适应时返回 true：整数字面量可适配任意
+/// 数值类型，浮点字面量可适配 Float16/32/64；Rune 形参接受单字符字符串字面量
+/// 的惰性转换（w133a 既有口径）。其余跨类别/跨宽度组合均为冲突。
+fn scalar_arg_conflicts(expected: &Ty, actual: &Ty) -> bool {
+    use Ty::*;
+    let is_int = |t: &Ty| {
+        matches!(
+            t,
+            Int8 | Int16 | Int32 | Int64 | IntNative | UInt8 | UInt16 | UInt32 | UInt64
+                | UIntNative
+        )
+    };
+    let is_float = |t: &Ty| matches!(t, Float16 | Float32 | Float64);
+    let is_num = |t: &Ty| is_int(t) || is_float(t);
+    match actual {
+        // cjc 1.0.5 实测：整数字面量只能适配整数类型，转 Float64 形参报
+        // `cannot convert an integer literal to type 'Float64'`（不只是比较）。
+        IntLit => !is_int(expected),
+        FloatLit => !is_float(expected),
+        // 单字符字符串字面量到 Rune 的惰性转换（w133a）保守放行。
+        String => !matches!(expected, String | Rune),
+        Bool => !matches!(expected, Bool),
+        Rune => !matches!(expected, Rune),
+        _ if is_num(actual) => !(*expected == *actual),
+        _ => false,
+    }
+}
+
 /// 判断 `arg <: bound`，仅在能确定时返回 `Some`（保守用于约束满足检查）。
 ///
 /// `kinds` 为用户类型（class/struct/enum/interface）类别表，`parents` 为
@@ -2185,6 +2254,15 @@ fn subtype_relation(
             }
             // Object 与 Any 不实现任何 prelude 接口。
             if arg == "Object" {
+                return Some(false);
+            }
+            // w144b：上界是**本地声明的用户接口**时，实参若为 prelude/内建具体
+            // 类型（不在用户继承图中），确定不满足——用户接口只能由本文件内
+            // class/struct/enum 实现或 extend 实现，后者已由上方继承图判定覆盖
+            // （cjc 1.0.5 实测：`need<T>(x: T) where T <: I` 传 `Int64` 报
+            // `type arguments do not match the constraint` / note
+            // `'Int64' is not a subtype of 'Interface-I'`，探针 b144b_m03）。
+            if kinds.contains_key(bound) && ak.is_some() {
                 return Some(false);
             }
             // 保守：本地用户 class/enum 与 prelude 接口的满足性不在此判定
@@ -3623,6 +3701,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         cur_generic_ann: HashMap::new(),
         cur_user_ty_args: HashMap::new(),
         cur_iter_result_vars: HashMap::new(),
+        cur_array_vars: HashSet::new(),
         cur_class_field_tps: HashMap::new(),
         cur_array_elem_tps: HashMap::new(),
         coalesce_print_ctx: 0,
@@ -7302,10 +7381,22 @@ fn collect_constraint_parents(program: &Program) -> HashMap<String, Vec<String>>
         m.insert(i.name.clone(), i.parents.clone());
     }
     for ext in &program.extends {
+        // w144b（修复 b73_op1_genbox 回归）：`extend T <: A & B & C` 的全部接口
+        // 都构成「目标类型 → 接口」的约束满足边——此前仅收集首个 `interface`，
+        // 多接口扩展的后续接口缺失，导致 prelude 类型经本地扩展满足约束的合法
+        // 泛型实例化被误拒（cjc 接受）。
+        let mut ifaces: Vec<&String> = Vec::new();
         if let Some(iface) = &ext.interface {
-            m.entry(ext.target_type.clone())
-                .or_default()
-                .push(iface.clone());
+            ifaces.push(iface);
+        }
+        ifaces.extend(ext.interfaces.iter().filter(|i| {
+            ext.interface.as_ref().map_or(true, |f| *i != f)
+        }));
+        for iface in ifaces {
+            let entry = m.entry(ext.target_type.clone()).or_default();
+            if !entry.contains(iface) {
+                entry.push(iface.clone());
+            }
         }
     }
     m
@@ -8356,6 +8447,141 @@ impl<'a> Checker<'a> {
         for (p_ty, arg) in sig.positional_ast_types.iter().zip(args.iter()) {
             let sub = subst_type_params_local(p_ty, &subst);
             self.check_explicit_type_arg_at(&format!("函数 '{}' 调用", name), &sub, arg);
+            // w144b：形参原本是裸类型形参时（`id<T>(x: T)`），显式实参代入后
+            // 得到确定的内建标量类型，需核验实参静态类型（`id<Int64>("s")` →
+            // cjc 报 mismatched types，探针 b144b_m07）。
+            if matches!(p_ty, Type::TypeParam(_))
+                || matches!(p_ty, Type::Struct(n, a) if a.is_empty() && subst.contains_key(n))
+            {
+                self.check_explicit_scalar_arg_at(&format!("函数 '{}' 调用", name), &sub, arg);
+            }
+        }
+    }
+
+    /// w144b：显式类型实参代入后形参为确定的内建标量类型时，核验实参静态类型
+    /// 兼容性。仅在双方都可确定、且不属于字面量自适应时拒收（保守）：
+    /// 整数字面量可适配任意数值类型，浮点字面量可适配 Float16/32/64。
+    fn check_explicit_scalar_arg_at(&mut self, ctx: &str, param: &Type, arg: &Expr) {
+        let expected = ty_of_known(param, &self.type_names);
+        if !is_definite_scalar_ty(&expected) {
+            return;
+        }
+        let actual = self.check_expr_ty_peek(arg);
+        if !scalar_arg_conflicts(&expected, &actual) {
+            return;
+        }
+        self.err(format!(
+            "{}：实参类型 '{}' 与形参类型 '{}' 不匹配（mismatched types，显式类型实参）",
+            ctx,
+            actual.name(),
+            expected.name()
+        ));
+    }
+
+    /// w144b：隐式泛型调用的约束可满足性核验。仅在能从「形参类型恰为裸类型
+    /// 形参」的位置、按实参静态类型唯一确定各类型形参、且约束上界可判定时，
+    /// 报告确定的违例（`need(3)` where `T <: I` → cjc 报
+    /// `unable to infer generic argument`，探针 b144b_m04）。
+    fn check_implicit_type_param_constraints(
+        &mut self,
+        name: &str,
+        type_args: Option<&[Type]>,
+        args: &[Expr],
+        arg_tys: &[Ty],
+    ) {
+        if type_args.map_or(false, |v| !v.is_empty()) {
+            return;
+        }
+        if args.is_empty() || matches!(args.last(), Some(Expr::Lambda { .. })) {
+            return;
+        }
+        if !self.free_func_set_complete(name) {
+            return;
+        }
+        let Some(def) = self.generic_defs.get(name).cloned() else {
+            return;
+        };
+        if def.type_params.is_empty() {
+            return;
+        }
+        let Some(sigs) = self.free_func_sigs.get(name) else {
+            return;
+        };
+        // 存在重载时，泛型候选不满足约束意味着该候选不参与重载决议，可能由
+        // 另一个非泛型重载入选（9.7(8)，conformance a08_01：`foo(E(), E())`
+        // 选中非泛型 `foo(E, E)`）。本检查无法枚举重载适用性，仅对唯一签名的
+        // 函数名判定。
+        if sigs.len() != 1 {
+            return;
+        }
+        let cands: Vec<FreeFuncSig> = sigs
+            .iter()
+            .filter(|s| {
+                s.type_params == def.type_params.len()
+                    && !s.variadic
+                    && !s.has_named
+                    && s.positional == args.len()
+            })
+            .cloned()
+            .collect();
+        if cands.len() != 1 {
+            return;
+        }
+        let sig = &cands[0];
+        if sig.type_param_names.len() != def.type_params.len() {
+            return;
+        }
+        // 从「形参类型恰为裸类型形参」的位置推断实参类型；多处不一致时放弃。
+        let mut inferred: HashMap<String, Ty> = HashMap::new();
+        for (p_ty, t) in sig.positional_ast_types.iter().zip(arg_tys.iter()) {
+            let bare = match p_ty {
+                Type::TypeParam(n) => Some(n.as_str()),
+                Type::Struct(n, a)
+                    if a.is_empty() && def.type_params.iter().any(|p| p == n) =>
+                {
+                    Some(n.as_str())
+                }
+                _ => None,
+            };
+            let Some(pn) = bare else { continue };
+            let definite = match t {
+                Ty::IntLit => Ty::Int64,
+                Ty::FloatLit => Ty::Float64,
+                other if other.is_definite() => other.clone(),
+                _ => continue,
+            };
+            match inferred.get(pn) {
+                Some(prev) if *prev != definite => return,
+                None => {
+                    inferred.insert(pn.to_string(), definite);
+                }
+                _ => {}
+            }
+        }
+        for c in &def.constraints {
+            let Some(arg_ty) = inferred.get(&c.param) else {
+                continue;
+            };
+            let Some(arg_head) = ty_head_name(arg_ty) else {
+                continue;
+            };
+            for b in &c.bounds {
+                let bound_head = b.split('<').next().unwrap_or(b).trim();
+                if bound_head.is_empty() || def.type_params.iter().any(|p| p == bound_head) {
+                    continue;
+                }
+                if let Some(false) = subtype_relation(
+                    &arg_head,
+                    bound_head,
+                    &self.type_kinds,
+                    &self.constraint_parents,
+                ) {
+                    self.err(format!(
+                        "无法推断泛型 '{}' 的类型参数 '{}' 满足约束 '<: {}'（unable to infer generic argument，9.2(1)/9.2(2)）",
+                        name, c.param, bound_head
+                    ));
+                }
+            }
         }
     }
 
@@ -9249,6 +9475,8 @@ impl<'a> Checker<'a> {
         self.cur_user_ty_args.clear();
         // w143b：String 迭代器结果变量表按函数作用域重置。
         self.cur_iter_result_vars.clear();
+        // w144a：数组/切片视图绑定表同样按函数作用域重置。
+        self.cur_array_vars.clear();
         // w98c(NS12 推广)：类型参数变量表按函数作用域重置，避免前一方法的
         // 同名形参（`x: T`）在另一方法体的同名无类型变量上误触发。
         self.tp_vars.clear();
@@ -9549,6 +9777,14 @@ impl<'a> Checker<'a> {
                             self.cur_iter_result_vars.remove(bn);
                         }
                     }
+                    // w144a：登记静态数组/切片视图绑定（`let s = a.slice(..)` /
+                    // 数组字面量 / `a.clone()`），供 `s.size()` 方法形态拒收。
+                    let is_arr = self.expr_is_array_shaped(value);
+                    if is_arr {
+                        self.cur_array_vars.insert(bn.clone());
+                    } else {
+                        self.cur_array_vars.remove(bn);
+                    }
                 }
                 if ann_ty.is_none() {
                     self.check_overloaded_func_value(value);
@@ -9707,6 +9943,14 @@ impl<'a> Checker<'a> {
                         None => {
                             self.cur_iter_result_vars.remove(bn);
                         }
+                    }
+                    // w144a：登记静态数组/切片视图绑定（`let s = a.slice(..)` /
+                    // 数组字面量 / `a.clone()`），供 `s.size()` 方法形态拒收。
+                    let is_arr = self.expr_is_array_shaped(value);
+                    if is_arr {
+                        self.cur_array_vars.insert(bn.clone());
+                    } else {
+                        self.cur_array_vars.remove(bn);
                     }
                 }
                 if ann_ty.is_none() {
@@ -15930,6 +16174,90 @@ impl<'a> Checker<'a> {
         ));
     }
 
+    /// w144a：表达式是否静态为数组/切片视图（用于 `size()` 方法形态拒收的
+    /// 结构化兜底——既有类型推断对 `let s = a.slice(..)` 等退化为 Unknown）。
+    /// 覆盖数组字面量、已登记数组绑定、数组上的 slice/clone/toArray 以及
+    /// Range 下标切片；用户类型/容器构造名不在其列。
+    fn expr_is_array_shaped(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Array(_) => true,
+            Expr::ConstructorCall { name, .. } | Expr::Call { name, .. } => {
+                container_kind_of_name(name).is_some()
+            }
+            Expr::Var(n) => self.cur_array_vars.contains(n),
+            Expr::Index { array, index } => {
+                matches!(&**index, Expr::Range { .. }) && self.expr_is_array_shaped(array)
+            }
+            Expr::MethodCall {
+                object,
+                method,
+                args,
+                ..
+            } => match method.as_str() {
+                "slice" | "toArray" => self.expr_is_array_shaped(object),
+                "clone" => args.is_empty() && self.expr_is_array_shaped(object),
+                _ => false,
+            },
+            _ => matches!(
+                self.check_expr_ty_peek(e),
+                Ty::Array(_) | Ty::Container(_, _)
+            ),
+        }
+    }
+
+    /// w144a：cjc 1.0.5 中 std 容器的 `size` 是**属性**（`a.size`），方法调用
+    /// 形态 `a.size()` 报 `no matching function for operator '()' function call`
+    /// （Array/ArrayList/HashSet/HashMap/StringBuilder/String 实测一致；String 已由
+    /// `check_string_builtin_signature` 拒收，此处不重复）。仅当接收者静态类型为
+    /// 内建容器 / StringBuilder 且本编译单元未定义同名类型或 extend 追加成员时
+    /// 拒收；用户接口/类上的 `size()` 方法不受影响。
+    fn check_size_property_as_method(
+        &mut self,
+        object: &Expr,
+        obj_ty: &Ty,
+        method: &str,
+        args: &[Expr],
+    ) {
+        if method != "size" || !args.is_empty() {
+            return;
+        }
+        // w144a：`size` 是属性，`size()` 方法形态拒收。未标注局部/构造调用的
+        // 静态类型可能退化为 Unknown，按容器接收者表 / 数组结构形态兜底识别。
+        let unknown_kind: Option<&str> = match obj_ty {
+            Ty::Unknown => self
+                .receiver_container_kind(object)
+                .or_else(|| {
+                    if self.expr_is_array_shaped(object) {
+                        Some("Array")
+                    } else {
+                        None
+                    }
+                }),
+            _ => None,
+        };
+        let kind: &str = match obj_ty {
+            Ty::Array(_) => "Array",
+            // w135a：内建 std 泛型容器（ArrayList/HashMap/HashSet/…）。
+            Ty::Container(head, _) => head.as_str(),
+            Ty::User(n) if n == "StringBuilder" => n.as_str(),
+            Ty::Unknown => match unknown_kind {
+                Some(k) => k,
+                None => return,
+            },
+            _ => return,
+        };
+        // 同单元用户类型/extend 可能改变成员面，保守放行（与容器成员核验一致）。
+        if self.type_names.contains(kind)
+            || self
+                .owner_members
+                .get(kind)
+                .map_or(false, |s| s.contains("size"))
+        {
+            return;
+        }
+        self.err("no matching function for operator '()' function call".to_string());
+    }
+
     /// w142b：cjc 1.0.5 的 `Array` 成员面缺失项（本地扩展别名）收紧。
     ///
     /// `Array.count()` 是 cjwasm 的历史本地扩展（等价 `size`），cjc 1.0.5 报
@@ -16190,12 +16518,36 @@ impl<'a> Checker<'a> {
                         | Ty::UInt64
                         | Ty::UIntNative
                         | Ty::IntLit => {}
-                        _ => {
-                            let expected = match elem.as_ref() {
-                                Some(e) => format!("Struct-Array<{}>", arr_ty_display(e)),
-                                None => "Struct-Array<Generics-T>".to_string(),
-                            };
-                            self.err(arr_param_err(&at, &expected));
+                        _ => {}
+                    }
+                    // w144a：非数组首参 = cjc 的「数组形参多实参聚合」——全部
+                    // 实参作为目标数组的元素（`a.copyTo(1, 2)` ≡ `a.copyTo([1, 2])`，
+                    // `a.copyTo("x", "y")` 对 Array<String> 合法）。双方均为确定
+                    // 标量时逐实参核验元素相容性；用户类型/容器/未知保守放行。
+                    // 覆盖整数字面量形态（`["x"].copyTo(1)` 在 cjc 报 cannot convert）。
+                    if !is_array {
+                        let expected = match elem.as_ref() {
+                            Some(e) => format!("Struct-Array<{}>", arr_ty_display(e)),
+                            None => "Struct-Array<Generics-T>".to_string(),
+                        };
+                        if let Some(e) = elem.as_ref() {
+                            if arr_scalarish(e) {
+                                for a in args {
+                                    let t = self.check_expr_ty_peek(a);
+                                    if !(arr_scalarish(&t)
+                                        || matches!(t, Ty::IntLit | Ty::FloatLit))
+                                    {
+                                        continue;
+                                    }
+                                    let bad = (matches!(t, Ty::FloatLit)
+                                        && arr_elem_is_int(e))
+                                        || !compatible(e, &t);
+                                    if bad {
+                                        self.err(arr_param_err(&t, &expected));
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                     if is_array && n != 1 {
@@ -16705,6 +17057,14 @@ impl<'a> Checker<'a> {
                     args,
                     !named_args.is_empty(),
                 );
+                // w144b：隐式泛型调用的约束可满足性（`need(3)` 推断 T=Int64 后
+                // 不满足 `T <: I` 时 cjc 报 unable to infer generic argument）。
+                self.check_implicit_type_param_constraints(
+                    name,
+                    type_args.as_deref(),
+                    args,
+                    &arg_tys,
+                );
                 // w127b：内建 `sort<T>` 的 T 与容器元素类型核验
                 //（`sort<Int64>(ArrayList<String>)` 应拒收）。
                 self.check_builtin_sort_type_args(name, type_args.as_deref(), args);
@@ -16784,7 +17144,15 @@ impl<'a> Checker<'a> {
                 if self.ctor_types.contains(name) {
                     return Ty::User(name.clone());
                 }
-                self.call_return_ty(name, type_args.as_deref())
+                // w144b：自由函数调用返回用户类型时保留 `Ty::User`（`funcs`
+                // 把用户类型折叠为 Unknown，需回退到 user_call_ret 登记表）。
+                // 与 rvalue_static_ty 的 Call 分支同口径，使
+                // `let t = getC(); t.x = v` 的字段可变性检查可用。
+                let t = self.call_return_ty(name, type_args.as_deref());
+                if t != Ty::Unknown {
+                    return t;
+                }
+                self.user_call_ret.get(name).cloned().unwrap_or(Ty::Unknown)
             }
 
             Expr::MethodCall {
@@ -16880,6 +17248,9 @@ impl<'a> Checker<'a> {
                 // `'count' is not a member of struct 'Array<T>'`）。此前
                 // container_method_allowed 对 Array 一律放行而误接受。
                 self.check_array_absent_member(&obj_ty, method);
+                // w144a：`size` 是属性，方法调用形态 `a.size()`/`s.size()` 在
+                // cjc 1.0.5 报 no matching function（含 slice 视图接收者）。
+                self.check_size_property_as_method(object, &obj_ty, method, args);
                 // w142a：内建 Array 方法的实参元数/类型核验（cjc 1.0.5 实测
                 // 签名矩阵；swap(0)/swap(true,1)/copyTo(dst,0) 等此前被宽松接受）。
                 self.check_array_builtin_signature(
@@ -17228,6 +17599,17 @@ impl<'a> Checker<'a> {
                 // 'Enum-Option<Int64>'）。未知接收者/成员返回 None 保守放行。
                 if let Some(t) = self.container_accessor_static_ty(object, method, args.len()) {
                     if t != Ty::Unknown {
+                        return t;
+                    }
+                }
+                // w144b：用户类型成员方法的静态返回类型推断（`func getC() { c }`
+                // 的返回类型即字段 c 的类型，见 collect_method_returns）。此前
+                // 这类调用折叠为 Unknown，使 `let t = d.getC(); t.x = v` 的
+                // 字段可变性/值类型不可变检查失效（conformance a15_035..047
+                // 负例在复合赋值接收者提升后回归）。仅在接收者为已知用户类型
+                // 且返回类型可确定时启用，其余保持 Unknown 保守放行。
+                if let Some(t) = self.user_method_ty(&obj_ty, method) {
+                    if t.is_definite() {
                         return t;
                     }
                 }
@@ -21247,6 +21629,10 @@ fn container_kind_of_name(name: &str) -> Option<&'static str> {
         // w136b：LinkedList/ArrayStack 纳入成员名核验（cjc 1.0.5 均无 get 成员）。
         "LinkedList" => Some("LinkedList"),
         "ArrayStack" => Some("ArrayStack"),
+        // w144a：StringBuilder 同样以属性形式暴露 `size`（`sb.size` 合法，
+        // `sb.size()` 报 no matching function）。纳入种类表以便 size() 方法
+        // 形态按容器接收者拒收（成员名核验对该头默认放行，无其它影响）。
+        "StringBuilder" => Some("StringBuilder"),
         _ => None,
     }
 }
@@ -22306,6 +22692,86 @@ mod tests {
              \x20   var x: T\n\
              }\n\
              main() { var g = GenericClass<C>() }",
+        );
+    }
+
+    // ── w144b: 泛型函数显式/隐式类型实参核验 ─────────────────────────────
+
+    #[test]
+    fn test_w144b_explicit_type_arg_constraint_builtin_vs_local_iface() {
+        // 内建 Int64 未实现本地接口 I → 显式类型实参不满足约束（cjc：
+        // type arguments do not match the constraint）。
+        assert_err(
+            "interface I { func f(): Int64 }\n\
+             func need<T>(x: T) where T <: I { }\n\
+             main() { need<Int64>(3) }",
+            "不满足泛型",
+        );
+        // extend 为 Int64 实现 I 后合法。
+        assert_ok(
+            "interface I { func f(): Int64 }\n\
+             extend Int64 <: I { public func f(): Int64 { this } }\n\
+             func need<T>(x: T) where T <: I { }\n\
+             main() { need<Int64>(3); need(3) }",
+        );
+    }
+
+    #[test]
+    fn test_w144b_implicit_type_arg_constraint_violation() {
+        // 隐式推断 T=Int64 后不满足 T <: I（cjc：unable to infer generic argument）。
+        assert_err(
+            "interface I { func f(): Int64 }\n\
+             func need<T>(x: T) where T <: I { }\n\
+             main() { need(3) }",
+            "无法推断泛型",
+        );
+        // 用户类满足本地接口约束 → 合法。
+        assert_ok(
+            "interface I { func f(): Int64 }\n\
+             class C <: I { public func f(): Int64 { 1 } }\n\
+             func need<T>(x: T) where T <: I { }\n\
+             main() { need(C()); need<C>(C()) }",
+        );
+    }
+
+    #[test]
+    fn test_w144b_implicit_constraint_overload_fallback_ok() {
+        // 9.7(8)：泛型候选不满足约束时不参与重载决议，由非泛型重载入选，
+        // 不得据此报错（conformance 09/07/a08/test_a08_01）。
+        assert_ok(
+            "open class A {}\n\
+             open class B <: A {}\n\
+             open class E {}\n\
+             func foo<T>(x1: T) where T <: A { 1 }\n\
+             func foo(x1: E) { 2 }\n\
+             main() { foo(E()) }",
+        );
+    }
+
+    #[test]
+    fn test_w144b_explicit_type_arg_scalar_mismatch() {
+        // 显式类型实参代入后形参为确定标量类型，实参类型不匹配 → 拒收
+        // （cjc：mismatched types）。
+        assert_err(
+            "func id<T>(x: T): T { x }\n\
+             main() { id<Int64>(\"s\") }",
+            "mismatched types",
+        );
+        // 整数字面量适配整数类型；浮点字面量适配浮点类型。
+        assert_ok(
+            "func id<T>(x: T): T { x }\n\
+             main() { id<Int64>(41); id<Float64>(1.0); id<String>(\"s\") }",
+        );
+        // cjc：整数字面量不能转 Float64 形参，浮点字面量不能转 Int64 形参。
+        assert_err(
+            "func id<T>(x: T): T { x }\n\
+             main() { id<Float64>(1) }",
+            "mismatched types",
+        );
+        assert_err(
+            "func id<T>(x: T): T { x }\n\
+             main() { id<Int64>(1.0) }",
+            "mismatched types",
         );
     }
 

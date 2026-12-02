@@ -937,10 +937,30 @@ impl Parser {
                 let index = self.hoist_compound_subexpr(index, "__eq_idx", prelude);
                 AssignTarget::ExprIndex { expr: Box::new(expr), index: Box::new(index) }
             }
-            // ExprField 不做提升：`d.getC().x += v` 的不可变字段检查（4.23(15)）
-            // 依赖「接收者为调用表达式」的原形态，提升为临时变量会漏检
-            // （conformance a15_035..047 负例回归）。接收者重复求值属已知残余。
-            other => other,
+            // w144b：`getC().x op= v` / `d.getC().x op= v` 的接收者是调用表达式，
+            // cjc 1.0.5 实测只求值一次（探针 b144b_s01，日志 `GR` 而非 `GRG`）。
+            // 旧实现直接展开会把接收者求值两次。提升为临时 `let` 后，sema 侧
+            // 对调用表达式做返回类型推断（expr_check MethodCall 返回类型），
+            // 使 `let __eq_recv = getC(); __eq_recv.x = …` 仍按 C 的字段可变性
+            // 判定（conformance a15_035..047 负例保持拒收）。
+            // 仅对已确知静态类型的调用形态提升：构造函数/普通调用/成员方法。
+            // 其余对象（变量、字段链、下标、可选链）已由各自目标形态处理或
+            // 不具备「重复求值」语义。
+            AssignTarget::ExprField { object, field }
+                if matches!(
+                    &*object,
+                    Expr::Call { .. } | Expr::MethodCall { .. } | Expr::ConstructorCall { .. }
+                ) =>
+            {
+                let object = self.hoist_compound_subexpr(object, "__eq_recv", prelude);
+                // 提升成功时接收者已是临时变量；生成 Field 目标（而非 ExprField），
+                // 让 sema 复用「实例成员赋值」通道：struct 值绑定的不可变性
+                // （`d.getS().x op= v` 应拒收）与 class 字段可变性都能正确判定。
+                match object {
+                    Expr::Var(name) => AssignTarget::Field { object: name, field },
+                    other => AssignTarget::ExprField { object: Box::new(other), field },
+                }
+            }
             other => other,
         }
     }
