@@ -14566,12 +14566,8 @@ impl<'a> LoweringContext<'a> {
             local_args.push(CHIRExpr::new(CHIRExprKind::Local(l), lty, lwt));
         }
         let res = self.alloc_local_typed("__call_res".into(), ret_wasm);
-        let zero = match ret_wasm {
-            ValType::I64 => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int64, ValType::I64),
-            ValType::F32 => CHIRExpr::new(CHIRExprKind::Float32(0.0), crate::ast::Type::Float32, ValType::F32),
-            ValType::F64 => CHIRExpr::new(CHIRExprKind::Float(0.0), crate::ast::Type::Float64, ValType::F64),
-            _ => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
-        };
+        // 同 guard_rhs_after_raising_left：返回 ref 时零值为 `ref.null $T`。
+        let zero = self.chir_zero(ret_wasm);
         stmts.push(CHIRStmt::Let { local_idx: res, value: zero });
         let call = CHIRExpr::new(
             CHIRExprKind::Call { func_idx, args: local_args },
@@ -14615,12 +14611,11 @@ impl<'a> LoweringContext<'a> {
         let rty = right.ty.clone();
         let rwt = right.wasm_ty;
         let tmp = self.alloc_local_typed("__rhs_exc".into(), rwt);
-        let zero = match rwt {
-            ValType::I64 => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int64, ValType::I64),
-            ValType::F32 => CHIRExpr::new(CHIRExprKind::Float32(0.0), crate::ast::Type::Float32, ValType::F32),
-            ValType::F64 => CHIRExpr::new(CHIRExprKind::Float(0.0), crate::ast::Type::Float64, ValType::F64),
-            _ => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
-        };
+        // 零值按 WASM 类型生成：GC ref 必须 `ref.null $T`（i32 0 写入 ref 槽
+        // 非法——`@Derive[Hashable]+[Equatable]` 的 `__option_eq_user_C` 中
+        // `a.getOrThrow() == b.getOrThrow()` 右操作数为 ref，此前落入默认 i32 0
+        // 分支，使整模块 wasm 校验失败）。复用 chir_zero 统一分派。
+        let zero = self.chir_zero(rwt);
         let guard = CHIRExpr::new(
             CHIRExprKind::If {
                 cond: Box::new(self.exc_flag_clear_cond()),
