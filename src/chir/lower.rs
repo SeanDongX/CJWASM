@@ -2898,6 +2898,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // 仅保留出现 ≥2 次的名字，单候选调用点直接走原有 name$arity 路径。
     {
         let mut function_overloads: HashMap<String, Vec<(Vec<Type>, Type, u32)>> = HashMap::new();
+        // b151a：按函数基名的完整形参表重载表（跨 arity，含默认/命名形参）。
+        let mut function_overloads_named:
+            HashMap<String, Vec<(Vec<crate::ast::Param>, Type, u32)>> = HashMap::new();
         for (i, func) in all_funcs.iter().enumerate() {
             if func.name.starts_with("__") && func.name.ends_with("_init") {
                 continue;
@@ -2910,12 +2913,17 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             let key = format!("{}${}", func.name, func.params.len());
             function_overloads.entry(key).or_default().push((
                 func.params.iter().map(|p| p.ty.clone()).collect(),
-                ret,
+                ret.clone(),
                 import_offset + i as u32,
             ));
+            function_overloads_named
+                .entry(func.name.clone())
+                .or_default()
+                .push((func.params.clone(), ret, import_offset + i as u32));
         }
         function_overloads.retain(|_, v| v.len() > 1);
         type_ctx.function_overloads = function_overloads;
+        type_ctx.function_overloads_named = function_overloads_named;
     }
 
     // w56a：类名集合（区分 class/struct 值语义）、static 字段类型表（class → field

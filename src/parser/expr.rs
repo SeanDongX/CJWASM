@@ -2504,7 +2504,24 @@ impl Parser {
                         // 交给 postfix 的泛型方法调用路径处理。
                         let followed_by_type_args =
                             matches!(self.peek_at(2), Some(Token::Lt));
-                        if variant_looks_like_type && !followed_by_type_args {
+                        // b151a：`Type.Member` 的大写成员此前一律当枚举变体构造，
+                        // 使类/结构体上的大写静态方法调用（`Klass.Check(7)`）被解析成
+                        // `VariantConst{enum_name:"Klass"}`：运行期值退化为 0，且载荷
+                        // 走 `parse_expr` 而非 `parse_args`，命名实参直接语法错误。
+                        // 仅对“本地已声明且确为枚举”的类型保留变体路径；本地声明的
+                        // 非枚举类型（class/struct/interface/typealias）一律按静态方法
+                        // 访问解析。枚举名但成员不属已知变体集合同样按静态方法处理
+                        //（如枚举上的大写静态函数）。未本地声明（跨包导入）的名字无
+                        // 从判定，保持原有启发式。
+                        let local_enum = self.enum_names.contains(name.as_str());
+                        let deny_variant = if local_enum {
+                            self.enum_variants
+                                .get(name.as_str())
+                                .map_or(false, |vs| !vs.contains(&variant_kw))
+                        } else {
+                            self.declared_type_names.contains(&name)
+                        };
+                        if variant_looks_like_type && !followed_by_type_args && !deny_variant {
                             self.advance();
                             self.advance();
                             let variant = variant_kw;
@@ -2732,16 +2749,14 @@ impl Parser {
                                 && matches!(self.peek_at(1), Some(Token::Ident(_)))
                                 && {
                                     // w73b（项 3）：除 `.member<...>` 外，`.member(`（方法名
-                                    // 后直接左括号、无显式类型实参）也须折叠。仅限小写开头
-                                    // 的方法名，避免误伤 `Box2<Int64>.Has(3)` 这类大写枚举
-                                    // 变体构造（其依赖 object 仍是 Var）。
-                                    let lower_member = matches!(
-                                        self.peek_at(1),
-                                        Some(Token::Ident(m))
-                                            if m.chars().next().map(|c| c.is_lowercase()).unwrap_or(false)
-                                    );
+                                    // 后直接左括号、无显式类型实参）也须折叠。b151a：
+                                    // 大写方法名同样折叠（`Sub<Int32>.Verify(...)`），
+                                    // 否则类前缀的类型实参被丢弃、访问退化为 Var；枚举
+                                    // 前缀的变体构造（`Box2<Int64>.Has(3)`）仍由外层
+                                    // enum_names 判定排除在外。
                                     matches!(self.peek_at(2), Some(Token::Lt))
-                                        || (lower_member && matches!(self.peek_at(2), Some(Token::LParen)))
+                                        || (matches!(self.peek_at(2), Some(Token::LParen))
+                                            && !self.enum_names.contains(name.as_str()))
                                 }
                                 && (!self.enum_names.contains(name.as_str())
                                     // w114a：枚举前缀上的显式泛型静态方法调用

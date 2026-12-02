@@ -5205,6 +5205,21 @@ impl<'a> LoweringContext<'a> {
             //   a || b → if a { true } else { b }
             // 右侧 CHIR 只是预先构建，实际发射在对应分支内，故不会提前求值。
             Expr::Binary { op: crate::ast::BinOp::LogicalAnd, left, right } => {
+                // w151c：左操作数为跳转表达式（break/continue/return）时，短路逻辑
+                // 在求值右操作数之前即无条件跳转——`break && e` 立即 break，`e` 不
+                // 求值（cjc 1.0.5：b125a_s11 `break || (x == 0)` 首轮即 break、无输出）。
+                // 旧路径把跳转降低为 Nop 后继续求值右操作数，跳转被静默丢弃。
+                if let Some(jump) = self.lower_jump_operand_stmt(left)? {
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::Block(CHIRBlock {
+                            stmts: vec![jump],
+                            result: Some(Box::new(CHIRExpr::new(
+                                CHIRExprKind::Bool(false), Type::Bool, ValType::I32,
+                            ))),
+                        }),
+                        Type::Bool, ValType::I32,
+                    ));
+                }
                 let left_chir = self.lower_expr(left)?;
                 let left_chir = self.insert_cast_if_needed(left_chir, ValType::I32);
                 // w125a：右操作数为跳转表达式（break/continue/return）时走条件跳转
@@ -5251,6 +5266,19 @@ impl<'a> LoweringContext<'a> {
             }
 
             Expr::Binary { op: crate::ast::BinOp::LogicalOr, left, right } => {
+                // w151c：左操作数为跳转表达式时同 LogicalAnd——先执行跳转，右操作数
+                // 不求值（b125a_s11 `break || (x == 0)`）。
+                if let Some(jump) = self.lower_jump_operand_stmt(left)? {
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::Block(CHIRBlock {
+                            stmts: vec![jump],
+                            result: Some(Box::new(CHIRExpr::new(
+                                CHIRExprKind::Bool(false), Type::Bool, ValType::I32,
+                            ))),
+                        }),
+                        Type::Bool, ValType::I32,
+                    ));
+                }
                 let left_chir = self.lower_expr(left)?;
                 let left_chir = self.insert_cast_if_needed(left_chir, ValType::I32);
                 // w125a：右操作数为跳转表达式（break/continue/return）时走条件跳转
@@ -6957,7 +6985,18 @@ impl<'a> LoweringContext<'a> {
                 let mangled_plus_this = format!("{}${}", name, args.len() + 1);
                 // w82f：同 arity 的重载（`name$arity` 有多个候选）按实参静态类型
                 // 决议，避免 func_indices 的 last-wins 让调用一律派发到后声明的重载。
-                let overload_pick = self.resolve_function_overload(&mangled, args, named_args);
+                // b151a：同 arity 表无候选时（如带默认值形参的重载跨 arity，或
+                // `f("x", off: 9)` 的位置+命名实参组合），按函数基名跨 arity 决议。
+                let mut overload_pick = self.resolve_function_overload(&mangled, args, named_args);
+                if overload_pick.is_none() {
+                    overload_pick = self.resolve_overload_by_name(
+                        name,
+                        &[],
+                        args,
+                        named_args,
+                        self.func_indices.get(&mangled).copied(),
+                    );
+                }
                 let mut resolved_param_ast_tys: Option<Vec<crate::ast::Type>> = None;
                 let (func_idx_opt, needs_this) = if local_fn_shadow {
                     // w145c：局部函数值/λ 变量优先于同名全局函数 → 走闭包间接调用。
@@ -7667,6 +7706,49 @@ impl<'a> LoweringContext<'a> {
                             .copied();
                         let mut resolved_static_key = mangled.clone();
                         let mut resolved_static_ret: Option<crate::ast::Type> = None;
+                        // b151a：静态方法同名重载（同 arity 或跨 arity + 默认参数）
+                        // 按实参静态类型决议。此前 `func_indices` 的 last-wins 使
+                        // `K.c(Int8(1))`/`K.c(Int64(2))` 都派发到后声明的重载。
+                        let mut resolved_static_param_ast_tys: Option<Vec<crate::ast::Type>> = None;
+                        let mut resolved_static_defs: Option<Vec<crate::ast::Param>> = None;
+                        // 用基名跨 arity 表决议（含命名实参/默认参数），平手时保持
+                        // `func_indices` 的 last-wins 目标，避免追加的单态化/接口默认
+                        // 派生副本（`D.f` 的接口默认实现）抢占类自身声明。
+                        if let Some((idx, params, ret)) = self.resolve_overload_by_name(
+                            &mangled,
+                            &[],
+                            args,
+                            named_args,
+                            self.func_indices
+                                .get(&arity_mangled)
+                                .or_else(|| self.func_indices.get(&mangled))
+                                .copied(),
+                        ) {
+                            func_idx = Some(idx);
+                            resolved_static_key = mangled.clone();
+                            resolved_static_ret = Some(ret);
+                            resolved_static_param_ast_tys = Some(params);
+                            resolved_static_defs = self
+                                .type_ctx
+                                .function_overloads_named
+                                .get(&mangled)
+                                .and_then(|cands| {
+                                    cands.iter().find(|(_, _, i)| *i == idx).map(|(ps, _, _)| ps.clone())
+                                });
+                        }
+                        // 无重载时也取一次完整形参表，供默认参数补全（`K.P(2)`）。
+                        if resolved_static_defs.is_none() {
+                            resolved_static_defs = self
+                                .type_ctx
+                                .function_overloads_named
+                                .get(&mangled)
+                                .and_then(|cands| {
+                                    cands
+                                        .iter()
+                                        .find(|(_, _, i)| Some(*i) == func_idx)
+                                        .map(|(ps, _, _)| ps.clone())
+                                });
+                        }
                         // w120b：接口静态泛型方法。直接名（`I.id$Int64`）查不到时，
                         // 沿 owner 的接口继承链查找（`Derived.id` / 实现类 `C.id`
                         // 访问祖先接口声明的静态方法）；隐式调用（`I.id(7)`）再按
@@ -7703,38 +7785,102 @@ impl<'a> LoweringContext<'a> {
                         }
                         if let Some(func_idx) = func_idx {
                             // w66b：静态方法形参 AST 类型，用于「实参 → Any」装箱。
-                            let param_ast_tys: Vec<crate::ast::Type> = {
-                                let mangled_key =
-                                    format!("{}${}", resolved_static_key, args.len() + named_args.len());
-                                self.type_ctx.functions
-                                    .get(mangled_key.as_str())
-                                    .or_else(|| self.type_ctx.functions.get(resolved_static_key.as_str()))
-                                    .map(|sig| sig.params.clone())
-                                    // w119b：接口静态方法未进入 type_ctx.functions
-                                    //（其降低实体是合成的 "I.f"），按 func_params 取
-                                    // 形参类型（含 arity 别名）。
-                                    .or_else(|| {
-                                        self.func_params
-                                            .get(mangled_key.as_str())
-                                            .or_else(|| self.func_params.get(resolved_static_key.as_str()))
-                                            .map(|ps| ps.iter().map(|p| p.ty.clone()).collect())
-                                    })
-                                    .unwrap_or_default()
-                            };
-                            let mut call_args = Vec::new();
-                            for (i, arg) in args.iter().enumerate() {
-                                let mut a = self.lower_expr_expected(arg, param_ast_tys.get(i))?;
-                                if let Some(pt) = param_ast_tys.get(i) {
-                                    a = self.coerce_value_to_any(a, Some(pt));
+                            let mut param_ast_tys: Vec<crate::ast::Type> =
+                                resolved_static_param_ast_tys.clone().unwrap_or_else(|| {
+                                    let mangled_key =
+                                        format!("{}${}", resolved_static_key, args.len() + named_args.len());
+                                    self.type_ctx.functions
+                                        .get(mangled_key.as_str())
+                                        .or_else(|| self.type_ctx.functions.get(resolved_static_key.as_str()))
+                                        .map(|sig| sig.params.clone())
+                                        // w119b：接口静态方法未进入 type_ctx.functions
+                                        //（其降低实体是合成的 "I.f"），按 func_params 取
+                                        // 形参类型（含 arity 别名）。
+                                        .or_else(|| {
+                                            self.func_params
+                                                .get(mangled_key.as_str())
+                                                .or_else(|| self.func_params.get(resolved_static_key.as_str()))
+                                                .map(|ps| ps.iter().map(|p| p.ty.clone()).collect())
+                                        })
+                                        .unwrap_or_default()
+                                });
+                            if param_ast_tys.is_empty() {
+                                if let Some(defs) = &resolved_static_defs {
+                                    param_ast_tys = defs.iter().map(|p| p.ty.clone()).collect();
                                 }
-                                call_args.push(a);
                             }
-                            for (j, (_, val)) in named_args.iter().enumerate() {
-                                let mut a = self.lower_expr_expected(val, param_ast_tys.get(args.len() + j))?;
-                                if let Some(pt) = param_ast_tys.get(args.len() + j) {
-                                    a = self.coerce_value_to_any(a, Some(pt));
+                            // b151a：带命名实参或形参数多于实参数（默认参数补全）时，
+                            // 按形参声明序降低实参；此前位置实参后直接追加命名实参，
+                            // 默认值形参未被补全（`K.P(2)` 的 `b` 为未初始化 String）。
+                            let ordered = !named_args.is_empty()
+                                || resolved_static_defs
+                                    .as_ref()
+                                    .map_or(false, |d| d.len() > args.len() + named_args.len());
+                            let mut call_args = Vec::new();
+                            if ordered {
+                                if let Some(defs) = resolved_static_defs.clone() {
+                                    let mut pi = 0usize;
+                                    for p in defs.iter() {
+                                        let mut a = if let Some((_, e)) =
+                                            named_args.iter().find(|(n, _)| n == &p.name)
+                                        {
+                                            self.lower_expr_expected(e, Some(&p.ty))?
+                                        } else if !p.is_named && pi < args.len() {
+                                            let a = self.lower_expr_expected(&args[pi], Some(&p.ty))?;
+                                            pi += 1;
+                                            a
+                                        } else if let Some(def_expr) = &p.default {
+                                            self.lower_default_param_expr(
+                                                def_expr, &defs, &mut call_args, None,
+                                            )?
+                                        } else {
+                                            let wt = p.ty.to_wasm();
+                                            let sub_ty = match wt {
+                                                ValType::I64 => crate::ast::Type::Int64,
+                                                ValType::F32 => crate::ast::Type::Float32,
+                                                ValType::F64 => crate::ast::Type::Float64,
+                                                _ => crate::ast::Type::Int32,
+                                            };
+                                            CHIRExpr::new(CHIRExprKind::Nop, sub_ty, wt)
+                                        };
+                                        a = self.coerce_value_to_any(a, Some(&p.ty));
+                                        let target_wasm = match &p.ty {
+                                            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                            t => t.to_wasm(),
+                                        };
+                                        call_args.push(self.insert_cast_if_needed(a, target_wasm));
+                                    }
+                                } else {
+                                    for (i, arg) in args.iter().enumerate() {
+                                        let mut a = self.lower_expr_expected(arg, param_ast_tys.get(i))?;
+                                        if let Some(pt) = param_ast_tys.get(i) {
+                                            a = self.coerce_value_to_any(a, Some(pt));
+                                        }
+                                        call_args.push(a);
+                                    }
+                                    for (j, (_, val)) in named_args.iter().enumerate() {
+                                        let mut a = self.lower_expr_expected(val, param_ast_tys.get(args.len() + j))?;
+                                        if let Some(pt) = param_ast_tys.get(args.len() + j) {
+                                            a = self.coerce_value_to_any(a, Some(pt));
+                                        }
+                                        call_args.push(a);
+                                    }
                                 }
-                                call_args.push(a);
+                            } else {
+                                for (i, arg) in args.iter().enumerate() {
+                                    let mut a = self.lower_expr_expected(arg, param_ast_tys.get(i))?;
+                                    if let Some(pt) = param_ast_tys.get(i) {
+                                        a = self.coerce_value_to_any(a, Some(pt));
+                                    }
+                                    call_args.push(a);
+                                }
+                                for (j, (_, val)) in named_args.iter().enumerate() {
+                                    let mut a = self.lower_expr_expected(val, param_ast_tys.get(args.len() + j))?;
+                                    if let Some(pt) = param_ast_tys.get(args.len() + j) {
+                                        a = self.coerce_value_to_any(a, Some(pt));
+                                    }
+                                    call_args.push(a);
+                                }
                             }
                             let ret_ty = self.func_return_types.get(&resolved_static_key)
                                 .cloned()
@@ -11731,7 +11877,13 @@ impl<'a> LoweringContext<'a> {
                                 );
                             // w59b：Option<T> 文本化为 Some(...)/None；实现 ToString 的
                             // 类/结构体/枚举按 toString() 输出（与 println 路径统一）。
-                            if let Some(inner_ty) = Self::option_payload_type(&inner.ty) {
+                            // w151c：`Array<Rune>` 插值按字符直接拼接（cjc 1.0.5：
+                            // `"${runeArray}"` → "a中😀"），与 toString 的 "[a, b]" 不同。
+                            if matches!(&inner.ty, crate::ast::Type::Array(e)
+                                if matches!(**e, crate::ast::Type::Rune))
+                            {
+                                self.lower_rune_array_to_string(inner)
+                            } else if let Some(inner_ty) = Self::option_payload_type(&inner.ty) {
                                 self.lower_option_to_string(inner, inner_ty)
                             } else if let Some(e) = self.lower_tostring_value(inner.clone(), &inner.ty.clone()) {
                                 e
@@ -27506,6 +27658,31 @@ impl<'a> LoweringContext<'a> {
     /// String 元素不加引号，空数组 "[]"，嵌套数组递归）。在 lowering 阶段展开为
     /// 「局部结果串 + while 循环 + __str_concat」的 CHIR，无需新增运行期助手。
     fn lower_array_to_string(&mut self, arr: CHIRExpr, elem_ty: &crate::ast::Type) -> CHIRExpr {
+        self.lower_array_to_string_mode(arr, elem_ty, "[", ", ", "]")
+    }
+
+    /// w151c：`Array<Rune>` 插值文本化——cjc 1.0.5 对 Rune 数组的字符串插值输出
+    /// 各字符直接拼接（`"${runeArray}"` → "a中😀"），无方括号/分隔符；而
+    /// `toString()`/`println` 仍走 "[a, 中, 😀]"。用空开/闭合与空分隔复用同一
+    /// 遍历逻辑（b136c_s13）。
+    fn lower_rune_array_to_string(&mut self, arr: CHIRExpr) -> CHIRExpr {
+        self.lower_array_to_string_mode(
+            arr,
+            &crate::ast::Type::Rune,
+            "",
+            "",
+            "",
+        )
+    }
+
+    fn lower_array_to_string_mode(
+        &mut self,
+        arr: CHIRExpr,
+        elem_ty: &crate::ast::Type,
+        open: &str,
+        sep: &str,
+        close: &str,
+    ) -> CHIRExpr {
         use crate::ast::Type;
         let concat_idx = match self.func_indices.get("__str_concat").copied() {
             Some(i) => i,
@@ -27564,7 +27741,7 @@ impl<'a> LoweringContext<'a> {
             },
             crate::chir::CHIRStmt::Let {
                 local_idx: res_local,
-                value: CHIRExpr::new(CHIRExprKind::String("[".to_string()), Type::String, ValType::I32),
+                value: CHIRExpr::new(CHIRExprKind::String(open.to_string()), Type::String, ValType::I32),
             },
         ];
         // cond: idx < len
@@ -27587,7 +27764,7 @@ impl<'a> LoweringContext<'a> {
             target: crate::chir::CHIRLValue::Local(res_local),
             value: concat(
                 str_get(res_local),
-                CHIRExpr::new(CHIRExprKind::String(", ".to_string()), Type::String, ValType::I32),
+                CHIRExpr::new(CHIRExprKind::String(sep.to_string()), Type::String, ValType::I32),
             ),
         };
         let sep_if = CHIRExpr::new(
@@ -27644,7 +27821,7 @@ impl<'a> LoweringContext<'a> {
             target: crate::chir::CHIRLValue::Local(res_local),
             value: concat(
                 str_get(res_local),
-                CHIRExpr::new(CHIRExprKind::String("]".to_string()), Type::String, ValType::I32),
+                CHIRExpr::new(CHIRExprKind::String(close.to_string()), Type::String, ValType::I32),
             ),
         };
         let mut stmts = init_stmts;
@@ -31911,6 +32088,114 @@ impl<'a> LoweringContext<'a> {
             }
         }
         best.map(|(idx, params, ret, _, _)| (idx, params, ret))
+    }
+
+    /// b151a：按函数**基名**的跨 arity 重载决议。`function_overloads` 以
+    /// `name$arity` 为键，同名的不同 arity 重载互不可见（`f(Int8)` 与
+    /// `f(String, off!: Int64 = 0)`），且带默认值形参的候选在位置实参不足时
+    /// 被跳过，使 `f("x", off: 9)` 之类调用回退到 `func_indices` 的 last-wins。
+    /// 本函数按「位置实参依序填非命名形参、命名实参按名匹配、其余形参须有默认
+    /// 值」筛选候选并按实参静态类型打分（精确 > 隐式拓宽）。`lead` 为接收者
+    /// 前导实参（静态调用为空）。返回 `(函数索引, 形参类型表, 返回类型)`。
+    fn resolve_overload_by_name(
+        &self,
+        name: &str,
+        lead: &[Option<crate::ast::Type>],
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+        preferred: Option<u32>,
+    ) -> Option<(u32, Vec<crate::ast::Type>, crate::ast::Type)> {
+        let cands = self.type_ctx.function_overloads_named.get(name)?;
+        if cands.len() < 2 {
+            return None;
+        }
+        let pos_tys: Vec<Option<crate::ast::Type>> = args.iter().map(|a| self.overload_arg_ty(a)).collect();
+        let named_tys: Vec<(String, Option<crate::ast::Type>)> = named_args
+            .iter()
+            .map(|(n, e)| (n.clone(), self.overload_arg_ty(e)))
+            .collect();
+        let mut best: Option<(
+            u32,
+            Vec<crate::ast::Type>,
+            crate::ast::Type,
+            i32,
+            usize,
+            bool,
+        )> = None;
+        for (params, ret, idx) in cands.iter() {
+            if params.len() < lead.len() {
+                continue;
+            }
+            let mut score: i32 = 0;
+            let mut type_params = 0usize;
+            let mut acceptable = true;
+            let mut pi = 0usize;
+            let mut named_hit = vec![false; named_tys.len()];
+            for (i, p) in params.iter().enumerate() {
+                let at: Option<&crate::ast::Type> = if i < lead.len() {
+                    lead[i].as_ref()
+                } else if let Some(j) = named_tys.iter().position(|(n, _)| n == &p.name) {
+                    named_hit[j] = true;
+                    named_tys[j].1.as_ref()
+                } else if !p.is_named && pi < args.len() {
+                    let t = pos_tys[pi].as_ref();
+                    pi += 1;
+                    t
+                } else if p.default.is_some() {
+                    continue; // 缺省补全：不参与类型打分
+                } else {
+                    acceptable = false;
+                    break;
+                };
+                if matches!(p.ty, crate::ast::Type::TypeParam(_)) {
+                    type_params += 1;
+                }
+                match at {
+                    None => {} // 未知：通配
+                    Some(a) if p.ty == *a => score += 2,
+                    Some(a) if Self::overload_accepts(&p.ty, a) => score += 1,
+                    Some(_) => {
+                        acceptable = false;
+                        break;
+                    }
+                }
+            }
+            if !acceptable || pi != args.len() || !named_hit.iter().all(|h| *h) {
+                continue;
+            }
+            let exact = params.len() == lead.len() + args.len() + named_args.len();
+            let better = match &best {
+                None => true,
+                Some((bidx, _, _, bs, bt, be)) => {
+                    // 同分同具体度时的裁决顺序：
+                    // 1) 优先 `func_indices` 的 last-wins 目标（保持重载表外追加的
+                    //    单态化/接口默认派生副本不抢占类自身声明：`D.f(3)` 应得 30）；
+                    // 2) 都非目标时精确形参数优先，再保持声明序靠前者（确定性）。
+                    let best_is_pref = preferred == Some(*bidx);
+                    let new_is_pref = preferred == Some(*idx);
+                    score > *bs
+                        || (score == *bs
+                            && (type_params < *bt
+                                || (type_params == *bt
+                                    && if new_is_pref != best_is_pref {
+                                        new_is_pref
+                                    } else {
+                                        exact && !*be
+                                    })))
+                }
+            };
+            if better {
+                best = Some((
+                    *idx,
+                    params.iter().map(|p| p.ty.clone()).collect(),
+                    ret.clone(),
+                    score,
+                    type_params,
+                    exact,
+                ));
+            }
+        }
+        best.map(|(idx, params, ret, _, _, _)| (idx, params, ret))
     }
 
     /// w146a：在局部函数声明绑定表中选择本次调用对应的闭包槽。

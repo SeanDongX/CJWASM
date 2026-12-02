@@ -171,6 +171,15 @@ pub struct TypeInferenceContext {
     /// 的 last-wins 覆盖使同 arity 不同形参类型的重载在运行期一律派发到最后
     /// 一个声明（`f(Int8(1))` 与 `f(UInt8(1))` 都打印后者的值）。
     pub function_overloads: HashMap<String, Vec<(Vec<Type>, Type, u32)>>,
+
+    /// b151a：按**函数基名**（不含 `$arity`）汇总的同名重载候选，覆盖不同
+    /// arity 的声明（含带默认值形参的重载）。每项为 `(形参表, 返回类型,
+    /// 函数索引)`。`function_overloads` 以 `name$arity` 为键，跨 arity 的重载
+    /// （如 `f(Int8)` / `f(String, off!: Int64 = 0)`）互不可见，且命名实参缺失
+    /// 时无法按声明序补默认值；调用点用本表按实参形状（位置/命名/缺省）做完整
+    /// 重载决议，并在静态调用补默认值时直接取形参的默认表达式。
+    pub function_overloads_named:
+        HashMap<String, Vec<(Vec<crate::ast::Param>, Type, u32)>>,
 }
 
 impl TypeInferenceContext {
@@ -199,6 +208,7 @@ impl TypeInferenceContext {
             ctor_field_types: HashMap::new(),
             lambda_owner_class: None,
             function_overloads: HashMap::new(),
+            function_overloads_named: HashMap::new(),
         }
     }
 

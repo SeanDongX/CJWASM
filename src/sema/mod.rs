@@ -11990,25 +11990,67 @@ fn check_enum_constructor_member_resolution(program: &Program, errors: &mut Vec<
         })
         .collect();
     let mut reported: HashSet<(String, String)> = HashSet::new();
+    // b151a：静态方法名大小写修正后，`Enum.Unknown`（无调用括号、大写成员）与
+    // `Enum.unknownMethod(...)` 不再被 parser 折叠为 VariantConst，而是普通的
+    // Field/MethodCall；这里对本地枚举同样断言成员存在，覆盖“静态方法名可大写”
+    // 修复后泄漏的未知成员负例（2.1.11(2)：引用成员必须是构造器或声明的成员）。
+    // 声明面较广（枚举体内方法、接口静态方法、extend 静态方法/属性等都会以不同
+    // 形式登记），按“任意类型/扩展上存在同名成员声明”保守放行，只拒绝完全无法
+    // 解析到任何声明的名字（如 `Color.Blue`）。
+    let member_declared = |member: &str| -> bool {
+        let dotted = format!(".{}", member);
+        let getter = format!(".__get_{}", member);
+        let setter = format!(".__set_{}", member);
+        let matches = |full: &str| {
+            full == member
+                || full.ends_with(&dotted)
+                || full.ends_with(&getter)
+                || full.ends_with(&setter)
+        };
+        program.functions.iter().any(|f| matches(&f.name))
+            || program.classes.iter().any(|c| {
+                c.methods.iter().any(|m| matches(&m.func.name))
+            })
+            || program.interfaces.iter().any(|i| {
+                i.methods.iter().any(|m| matches(&m.name))
+            })
+            || program.extends.iter().any(|e| {
+                e.methods.iter().any(|m| matches(&m.name))
+            })
+            || program
+                .enums
+                .iter()
+                .any(|e| e.props.iter().any(|p| p.name == member))
+    };
     let mut scan_body = |body: &[Stmt]| {
         walk_stmts(body, &mut |e| {
-            if let Expr::VariantConst {
-                enum_name,
-                variant_name,
-                ..
-            } = e
-            {
-                if let Some(vs) = variants.get(enum_name.as_str()) {
-                    if !vs.contains(variant_name.as_str())
-                        && reported.insert((enum_name.clone(), variant_name.clone()))
-                    {
-                        errors.push(SemanticError {
-                            message: format!(
-                                "枚举 '{}' 没有成员 '{}'（'{}' is not a member of enum '{}'）",
-                                enum_name, variant_name, variant_name, enum_name
-                            ),
-                        });
-                    }
+            let (enum_name, member_name) = match e {
+                Expr::VariantConst {
+                    enum_name,
+                    variant_name,
+                    ..
+                } => (enum_name, variant_name),
+                Expr::Field { object, field } => match object.as_ref() {
+                    Expr::Var(en) => (en, field),
+                    _ => return,
+                },
+                Expr::MethodCall { object, method, .. } => match object.as_ref() {
+                    Expr::Var(en) => (en, method),
+                    _ => return,
+                },
+                _ => return,
+            };
+            if let Some(vs) = variants.get(enum_name.as_str()) {
+                if !vs.contains(member_name.as_str())
+                    && !member_declared(member_name)
+                    && reported.insert((enum_name.clone(), member_name.clone()))
+                {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "枚举 '{}' 没有成员 '{}'（'{}' is not a member of enum '{}'）",
+                            enum_name, member_name, member_name, enum_name
+                        ),
+                    });
                 }
             }
         });
@@ -32864,22 +32906,44 @@ fn check_generic_class_qualifier_without_args(
     let mut reported: HashSet<(String, String)> = HashSet::new();
     let mut scan_body = |body: &[Stmt]| {
         walk_stmts(body, &mut |e| {
-            if let Expr::VariantConst {
-                enum_name,
-                variant_name,
-                ..
-            } = e
+            // b151a：大写静态方法不再被 parser 折叠为 VariantConst，而是
+            // MethodCall/Field；泛型类限定访问同样须检出（`Klass.SCheck(i8)`）。
+            // 仅限大写开头成员——小写静态字段 `G.x` 的访问 cjc 接受（沿用
+            // VariantConst 时代只覆盖大写成员的行为）。
+            let (enum_name, variant_name, member_upper) = match e {
+                Expr::VariantConst {
+                    enum_name,
+                    variant_name,
+                    ..
+                } => (enum_name, variant_name, true),
+                Expr::MethodCall { object, method, .. } => match object.as_ref() {
+                    Expr::Var(en) => (
+                        en,
+                        method,
+                        method.chars().next().map_or(false, |c| c.is_uppercase()),
+                    ),
+                    _ => return,
+                },
+                Expr::Field { object, field } => match object.as_ref() {
+                    Expr::Var(en) => (
+                        en,
+                        field,
+                        field.chars().next().map_or(false, |c| c.is_uppercase()),
+                    ),
+                    _ => return,
+                },
+                _ => return,
+            };
+            if member_upper
+                && generic_classes.contains(enum_name.as_str())
+                && reported.insert((enum_name.clone(), variant_name.clone()))
             {
-                if generic_classes.contains(enum_name.as_str())
-                    && reported.insert((enum_name.clone(), variant_name.clone()))
-                {
-                    errors.push(SemanticError {
-                        message: format!(
-                            "泛型类 '{}' 的成员 '{}' 访问必须提供类型实参（6.1.2.7(4)）",
-                            enum_name, variant_name
-                        ),
-                    });
-                }
+                errors.push(SemanticError {
+                    message: format!(
+                        "泛型类 '{}' 的成员 '{}' 访问必须提供类型实参（6.1.2.7(4)）",
+                        enum_name, variant_name
+                    ),
+                });
             }
         });
     };
