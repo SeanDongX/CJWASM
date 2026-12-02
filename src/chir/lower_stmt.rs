@@ -3119,6 +3119,15 @@ impl<'a> LoweringContext<'a> {
         }
         // 绑定同名局部变量 = 闭包对象指针，并登记其函数类型（供 `f(...)` 解析）。
         let fl = self.alloc_local_typed(f.name.clone(), ValType::I32);
+        // w146a：按声明逐条登记闭包槽（同名重载按实参形态决议；`local_map`
+        // 的名字单槽仅保留 last-wins 供「作为函数值」的兼容用法）。
+        self.local_fn_bindings
+            .entry(f.name.clone())
+            .or_default()
+            .push(crate::chir::lower_expr::LocalFnBinding {
+                slot: fl,
+                info: info.clone(),
+            });
         // w88b：函数类型以「合成函数的实际返回类型」为准（无标注时由 lower_program
         // 的局部函数推断装入 func_return_types；否则 Unit）。
         let eff_ret = f

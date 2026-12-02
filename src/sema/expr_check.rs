@@ -21,7 +21,7 @@
 
 use super::SemanticError;
 use crate::ast::{
-    AssignTarget, BinOp, Expr, FloatSuffix, Function, IntSuffix, Literal, MatchArm, Pattern, Program,
+    AssignTarget, BinOp, Expr, FloatSuffix, Function, IntSuffix, Literal, MatchArm, Param, Pattern, Program,
     Stmt, Type, TypeConstraint, UnaryOp, Visibility,
 };
 use std::collections::{HashMap, HashSet};
@@ -5066,6 +5066,89 @@ fn check_class_field_defaults(
     type_names: &HashSet<String>,
     errors: &mut Vec<SemanticError>,
 ) {
+    // b146c：6.1.2.1 — 字段默认初始化式在「全部实例成员初始化完成前」求值，
+    // 此时不得访问本类（含继承链）的实例成员方法或实例属性（cjc 1.0.5 实测：
+    // `var x: Int64 = mk()` / `= this.mk()` / `= p`（prop getter）均报
+    // `'mk'/'p' is not allowed to be accessed before all member variables are
+    // initialized`）。全局函数、static 方法、其它对象的方法调用均合法。
+    // 此前 CJWasm 放行并在运行期读到未初始化字段。
+    {
+        let class_map: HashMap<&str, &crate::ast::ClassDef> =
+            program.classes.iter().map(|c| (c.name.as_str(), c)).collect();
+        for cls in &program.classes {
+            let mut inst_methods: HashSet<String> = HashSet::new();
+            let mut inst_props: HashSet<String> = HashSet::new();
+            let mut cur = Some(cls.name.as_str());
+            let mut depth = 0usize;
+            while let Some(cn) = cur {
+                if depth > 64 {
+                    break;
+                }
+                let Some(cd) = class_map.get(cn) else { break };
+                for m in &cd.methods {
+                    if m.is_static {
+                        continue;
+                    }
+                    let leaf = m.func.name.rsplit('.').next().unwrap_or(m.func.name.as_str());
+                    if let Some(p) = leaf.strip_prefix("__get_") {
+                        inst_props.insert(p.to_string());
+                    } else if let Some(p) = leaf.strip_prefix("__set_") {
+                        inst_props.insert(p.to_string());
+                    } else if leaf != "__static_init" {
+                        inst_methods.insert(leaf.to_string());
+                    }
+                }
+                cur = cd.extends.as_deref();
+                depth += 1;
+            }
+            if inst_methods.is_empty() && inst_props.is_empty() {
+                continue;
+            }
+            for f in &cls.fields {
+                let Some(d) = &f.default else { continue };
+                let mut hit: Option<String> = None;
+                {
+                    use crate::monomorph::AstWalk;
+                    d.walk(&mut |e| {
+                        if hit.is_some() {
+                            return;
+                        }
+                        match e {
+                            Expr::Call { name, .. } if inst_methods.contains(name) => {
+                                hit = Some(name.clone());
+                            }
+                            Expr::MethodCall { object, method, .. } => {
+                                if matches!(object.as_ref(), Expr::Var(n) if n == "this")
+                                    && (inst_methods.contains(method) || inst_props.contains(method))
+                                {
+                                    hit = Some(method.clone());
+                                }
+                            }
+                            Expr::Field { object, field } => {
+                                if matches!(object.as_ref(), Expr::Var(n) if n == "this")
+                                    && inst_props.contains(field)
+                                {
+                                    hit = Some(field.clone());
+                                }
+                            }
+                            Expr::Var(n) if inst_props.contains(n) => {
+                                hit = Some(n.clone());
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+                if let Some(name) = hit {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "'{}' is not allowed to be accessed before all member variables are initialized",
+                            name
+                        ),
+                    });
+                }
+            }
+        }
+    }
     for cls in &program.classes {
         for f in &cls.fields {
             let Some(d) = &f.default else {
@@ -7217,75 +7300,116 @@ fn check_collection_equatable_binary(program: &Program, errors: &mut Vec<Semanti
         kinds.insert(i.name.clone(), "Interface");
     }
     for f in &program.functions {
-        let mut env: HashMap<String, (String, Vec<Type>)> = HashMap::new();
-        for p in &f.params {
-            if let Some(v) = container_ann_ty(&p.ty, &type_names) {
-                env.insert(p.name.clone(), v);
+        check_collection_eq_body(&f.params, &f.body, &type_names, &parents, &kinds, errors);
+    }
+    // w146b：类方法/构造器/析构/静态初始化体（cjc 1.0.5 实测类体内同样拒收）。
+    for c in &program.classes {
+        for m in &c.methods {
+            check_collection_eq_body(&m.func.params, &m.func.body, &type_names, &parents, &kinds, errors);
+        }
+        for init in &c.inits {
+            check_collection_eq_body(&init.params, &init.body, &type_names, &parents, &kinds, errors);
+        }
+        if let Some(body) = &c.deinit {
+            check_collection_eq_body(&[], body, &type_names, &parents, &kinds, errors);
+        }
+        if let Some(body) = &c.static_init {
+            check_collection_eq_body(&[], body, &type_names, &parents, &kinds, errors);
+        }
+    }
+    // w146b：extend 块方法体（struct/enum 扩展成员，cjc 同样拒收）。
+    for ext in &program.extends {
+        for m in &ext.methods {
+            check_collection_eq_body(&m.params, &m.body, &type_names, &parents, &kinds, errors);
+        }
+    }
+    // w146b：接口默认方法体（有实现体时同样适用）。
+    for it in &program.interfaces {
+        for m in &it.methods {
+            if let Some(body) = &m.default_body {
+                check_collection_eq_body(&m.params, body, &type_names, &parents, &kinds, errors);
             }
         }
-        collect_container_bindings(&f.body, &mut env, &type_names);
-        super::walk_stmts(&f.body, &mut |e| {
-            let Expr::Binary { op, left, right } = e else {
-                return;
-            };
-            if !matches!(op, BinOp::Eq | BinOp::NotEq) {
-                return;
-            }
-            let l = container_operand_ty(left, &env);
-            let r = container_operand_ty(right, &env);
-            let Some((head, args)) = l.clone().or(r.clone()) else {
-                return;
-            };
-            // 只在两侧容器头一致时按本规则判定（头不同由类型匹配规则负责）。
-            if let (Some((lh, _)), Some((rh, _))) = (&l, &r) {
-                if lh != rh {
-                    return;
-                }
-            }
-            let mut bad_slot: Option<&str> = None;
-            match head.as_str() {
-                "ArrayList" | "HashSet" => {
-                    if let Some(elem) = args.first() {
-                        if !coll_ann_is_equatable(elem, &type_names, &parents) {
-                            bad_slot = Some("元素类型");
-                        }
-                    }
-                }
-                "HashMap" => {
-                    if let Some(k) = args.first() {
-                        if !coll_ann_is_equatable(k, &type_names, &parents) {
-                            bad_slot = Some("键类型");
-                        }
-                    }
-                    if bad_slot.is_none() {
-                        if let Some(v) = args.get(1) {
-                            if !coll_ann_is_equatable(v, &type_names, &parents) {
-                                bad_slot = Some("值类型");
-                            }
-                        }
-                    }
-                }
-                _ => return,
-            }
-            let Some(slot) = bad_slot else {
-                return;
-            };
-            let disp_l = cjc_container_display(&head, &args, &kinds);
-            let disp_r = match &r {
-                Some((rh, ra)) => cjc_container_display(rh, ra, &kinds),
-                None => disp_l.clone(),
-            };
-            errors.push(SemanticError {
-                message: format!(
-                    "invalid binary operator '{}' on type '{}' and '{}'（14.1.2(4)：{}未实现 Equatable）",
-                    bin_symbol(op),
-                    disp_l,
-                    disp_r,
-                    slot
-                ),
-            });
-        });
     }
+}
+
+/// w145b/w146b：单个函数体（形参 + 语句序列）内的容器 `==`/`!=` Equatable 约束核验。
+fn check_collection_eq_body(
+    params: &[Param],
+    body: &[Stmt],
+    type_names: &HashSet<String>,
+    parents: &HashMap<String, Vec<String>>,
+    kinds: &HashMap<String, &'static str>,
+    errors: &mut Vec<SemanticError>,
+) {
+    let mut env: HashMap<String, (String, Vec<Type>)> = HashMap::new();
+    for p in params {
+        if let Some(v) = container_ann_ty(&p.ty, type_names) {
+            env.insert(p.name.clone(), v);
+        }
+    }
+    collect_container_bindings(body, &mut env, type_names);
+    super::walk_stmts(body, &mut |e| {
+        let Expr::Binary { op, left, right } = e else {
+            return;
+        };
+        if !matches!(op, BinOp::Eq | BinOp::NotEq) {
+            return;
+        }
+        let l = container_operand_ty(left, &env);
+        let r = container_operand_ty(right, &env);
+        let Some((head, args)) = l.clone().or(r.clone()) else {
+            return;
+        };
+        // 只在两侧容器头一致时按本规则判定（头不同由类型匹配规则负责）。
+        if let (Some((lh, _)), Some((rh, _))) = (&l, &r) {
+            if lh != rh {
+                return;
+            }
+        }
+        let mut bad_slot: Option<&str> = None;
+        match head.as_str() {
+            "ArrayList" | "HashSet" => {
+                if let Some(elem) = args.first() {
+                    if !coll_ann_is_equatable(elem, type_names, parents) {
+                        bad_slot = Some("元素类型");
+                    }
+                }
+            }
+            "HashMap" => {
+                if let Some(k) = args.first() {
+                    if !coll_ann_is_equatable(k, type_names, parents) {
+                        bad_slot = Some("键类型");
+                    }
+                }
+                if bad_slot.is_none() {
+                    if let Some(v) = args.get(1) {
+                        if !coll_ann_is_equatable(v, type_names, parents) {
+                            bad_slot = Some("值类型");
+                        }
+                    }
+                }
+            }
+            _ => return,
+        }
+        let Some(slot) = bad_slot else {
+            return;
+        };
+        let disp_l = cjc_container_display(&head, &args, kinds);
+        let disp_r = match &r {
+            Some((rh, ra)) => cjc_container_display(rh, ra, kinds),
+            None => disp_l.clone(),
+        };
+        errors.push(SemanticError {
+            message: format!(
+                "invalid binary operator '{}' on type '{}' and '{}'（14.1.2(4)：{}未实现 Equatable）",
+                bin_symbol(op),
+                disp_l,
+                disp_r,
+                slot
+            ),
+        });
+    });
 }
 
 /// w145b：绑定/形参标注是否为本规则关注的 std 容器（`ArrayList`/`HashMap`/
@@ -16248,6 +16372,14 @@ impl<'a> Checker<'a> {
 
     /// 类型（含继承链/扩展实现）是否实现 prelude 的 `ToString` 接口。
     fn implements_to_string(&self, name: &str) -> bool {
+        // b146c：cjc 1.0.5 的 std.core `Exception` 实现 ToString（`toString()`
+        // 返回 `"Exception: msg"`，空 message 为 `"Exception"`），因此其全部
+        // 子类（含内建异常子类与用户自定义异常）都可用作插值/打印实参。
+        // 此前只查显式 `implements ToString`/用户父链，`"${MyErr(...)}"` 被
+        // 误拒（cjc 接受并打印 `Exception: ...`）。
+        if self.is_throwable_type(name) {
+            return true;
+        }
         let mut stack: Vec<&str> = vec![name];
         let mut seen: HashSet<&str> = HashSet::new();
         while let Some(t) = stack.pop() {

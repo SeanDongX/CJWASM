@@ -2428,6 +2428,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // w143a：Array.copyTo 4 参区间拷贝 / Array.clone(Range) 计数核验
         // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__arr_copy_to_range", "__arr_range_count",
+        // w146b：用户键 contains/get/remove 的 hashCode 预筛桶查找
+        // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__hashmap_struct_hashop", "__hashset_struct_hashop",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -4110,6 +4113,9 @@ fn collect_local_funcs_closure(
                     // 局部函数名作为函数值捕获时构造 Function 类型。
                     params: f.params.iter().map(|p| p.ty.clone()).collect(),
                     ret: f.return_type.clone(),
+                    // w146a：保留完整形参定义（名字 / 默认值 / 命名标记），供
+                    // 闭包调用点补全默认实参与按名匹配。
+                    param_defs: f.params.clone(),
                 };
                 out_caps.insert(synth_name.clone(), caps.clone());
                 out_refcaps.insert(synth_name.clone(), ref_caps.clone());
@@ -5779,12 +5785,12 @@ fn expr_uses_exception(e: &crate::ast::Expr) -> bool {
     match e {
         Expr::Throw(_) => true,
         Expr::Call { name, args, named_args, .. } => {
-            name == "Exception"
+            is_builtin_exc_name(name)
                 || args.iter().any(expr_uses_exception)
                 || named_args.iter().any(|(_, a)| expr_uses_exception(a))
         }
         Expr::ConstructorCall { name, args, named_args, .. } => {
-            name == "Exception"
+            is_builtin_exc_name(name)
                 || args.iter().any(expr_uses_exception)
                 || named_args.iter().any(|(_, a)| expr_uses_exception(a))
         }
@@ -5918,7 +5924,113 @@ pub(crate) const BUILTIN_EXCEPTION_SUBTYPES: &[&str] = &[
     "NoneValueException",
 ];
 
-/// w61a：合成内建异常子类。无自有字段/方法，继承 Exception 的 `message` 字段
+/// b146c：合成异常类的 `toString()` 方法体 AST。
+///
+/// cjc 1.0.5 实测（std.core `Exception`）：
+/// - `Exception("m").toString()` → `"Exception: m"`；
+/// - 空 message（`Exception("")`）→ `"Exception"`（无冒号/空格）；
+/// - 自定义子类未覆写时继承基类实现（前缀仍是 `Exception`）；
+/// - 内建子类（`OverflowException` 等）各自以自己的类名为前缀
+///   （`OverflowException: m`），空 message 时仅类名。
+///
+/// 方法体：`if (message.size == 0) { return "<name>" }
+///          return "<name>: " + message`
+fn exception_to_string_method(class_name: &str) -> crate::ast::ClassMethod {
+    use crate::ast::{BinOp, ClassMethod, Expr, Function, Param, Stmt, Type, Visibility};
+    let msg = || Expr::Field {
+        object: Box::new(Expr::Var("this".to_string())),
+        field: "message".to_string(),
+    };
+    let size = || Expr::Field {
+        object: Box::new(msg()),
+        field: "size".to_string(),
+    };
+    let func = Function {
+        visibility: Visibility::Public,
+        // 类方法的 lowered 名必须是 `Class.method`（parser 对源码成员做同样
+        // 限定）；裸 `toString` 会被当作全局函数，导致 `Exception.toString`
+        // 解析到用户类的同名覆写（b146c 实测）。
+        name: format!("{}.toString", class_name),
+        type_params: vec![],
+        constraints: vec![],
+        params: vec![Param {
+            name: "this".to_string(),
+            ty: Type::Struct(class_name.to_string(), vec![]),
+            default: None,
+            variadic: false,
+            is_named: false,
+            is_inout: false,
+        }],
+        return_type: Some(Type::String),
+        throws: None,
+        body: vec![
+            Stmt::Expr(Expr::If {
+                cond: Box::new(Expr::Binary {
+                    op: BinOp::Eq,
+                    left: Box::new(size()),
+                    right: Box::new(Expr::Integer(0)),
+                }),
+                then_branch: Box::new(Expr::Block(
+                    vec![Stmt::Return(Some(Expr::String(class_name.to_string())))],
+                    None,
+                )),
+                else_branch: None,
+            }),
+            Stmt::Return(Some(Expr::Binary {
+                op: BinOp::Add,
+                left: Box::new(Expr::String(format!("{}: ", class_name))),
+                right: Box::new(msg()),
+            })),
+        ],
+        extern_import: None,
+        is_const: false,
+        is_unsafe: false,
+        is_c_func: false,
+        is_mut: false,
+    };
+    ClassMethod {
+        override_: false,
+        has_override_kw: false,
+        is_static: false,
+        is_open: true,
+        is_abstract: false,
+        has_body: true,
+        is_prop_mut: false,
+        is_const: false,
+        func,
+    }
+}
+
+/// b146c：合成异常类的 `init(message: String)`（写入继承来的 `message` 字段）。
+/// 内建异常子类此前无构造函数，`OverflowException("ovf")` 的实参被丢弃，
+/// `message` 恒为空指针（cjc：写入 message）。
+fn exception_message_init() -> crate::ast::InitDef {
+    use crate::ast::{AssignTarget, Expr, InitDef, Param, Stmt, Type, Visibility};
+    InitDef {
+        params: vec![Param {
+            name: "message".to_string(),
+            ty: Type::String,
+            default: None,
+            variadic: false,
+            is_named: false,
+            is_inout: false,
+        }],
+        body: vec![Stmt::Assign {
+            target: AssignTarget::Field {
+                object: "this".to_string(),
+                field: "message".to_string(),
+            },
+            value: Expr::Var("message".to_string()),
+        }],
+        member_param_flags: vec![false],
+        member_param_vis: vec![Visibility::Internal],
+        member_param_mut: vec![false],
+        is_const: false,
+        visibility: Visibility::Public,
+    }
+}
+
+/// w61a：合成内建异常子类。继承 Exception 的 `message` 字段
 /// （offset 4，父类 RTTI 头占 4 字节）；仅用于运行期类型 id 与 catch 匹配。
 pub(crate) fn synthetic_exception_subclass(name: &str) -> crate::ast::ClassDef {
     // w65c：cjc 的 OverflowException <: ArithmeticException（溢出属算术异常，
@@ -5942,11 +6054,11 @@ pub(crate) fn synthetic_exception_subclass(name: &str) -> crate::ast::ClassDef {
         implements: vec![],
         supertype_args: vec![],
         fields: vec![],
-        init: None,
-        inits: vec![],
+        init: Some(exception_message_init()),
+        inits: vec![exception_message_init()],
         deinit: None,
         static_init: None,
-        methods: vec![],
+        methods: vec![exception_to_string_method(name)],
         primary_ctor_params: vec![],
         primary_ctor_member_flags: vec![],
     }
@@ -6010,7 +6122,7 @@ pub(crate) fn synthetic_exception_class() -> crate::ast::ClassDef {
         inits: vec![init],
         deinit: None,
         static_init: None,
-        methods: vec![],
+        methods: vec![exception_to_string_method("Exception")],
         primary_ctor_params: vec![],
         primary_ctor_member_flags: vec![],
     }

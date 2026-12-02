@@ -123,6 +123,14 @@ const RT_HASHMAP_PUT_STRUCT: &str = "__hashmap_put_struct";
 const RT_HASHMAP_GET_STRUCT: &str = "__hashmap_get_struct";
 const RT_HASHMAP_CONTAINS_STRUCT: &str = "__hashmap_contains_struct";
 const RT_HASHMAP_REMOVE_STRUCT: &str = "__hashmap_remove_struct";
+/// w146b：用户键 contains/get/remove 带 hashCode 预筛的哈希桶查找。
+/// `(map:i32, key:i64, hash:i64, hash_fn:i32, eq_fn:i32, mode:i32) -> i64`，
+/// 返回命中桶地址（0=未命中）；mode 0=contains、1=get、2=remove（清占用位）。
+const RT_HASHMAP_STRUCT_HASHOP: &str = "__hashmap_struct_hashop";
+/// w146b：HashSet 用户元素 contains 带 hashCode 预筛的哈希桶查找。
+/// `(set:i32, val:i64, hash:i64, hash_fn:i32, eq_fn:i32, mode:i32) -> i64`，
+/// 返回命中桶地址（0=未命中）；mode 0=contains、2=remove（清占用位）。
+const RT_HASHSET_STRUCT_HASHOP: &str = "__hashset_struct_hashop";
 // w74b（D5）：Option<Int64> 等 i64 载荷 Option 作 HashMap 键的哈希/相等助手。
 // 与 w72a 的 struct 键助手复用同一套桶操作（键槽存 Option 盒指针，查找经
 // call_indirect 派发到 __option_eq_i64；put 的桶选择用 __option_hash_i64）。
@@ -391,6 +399,8 @@ const RT_NAMES: &[&str] = &[
     RT_RANGE_STEP_CHECK,
     // w143a：Array.copyTo 4 参区间拷贝 / Array.clone(Range) 计数核验（追加于末尾）
     RT_ARR_COPY_TO_RANGE, RT_ARR_RANGE_COUNT,
+    // w146b：用户键 contains/get/remove 的 hashCode 预筛桶查找（追加于末尾；lower.rs 镜像须同步）
+    RT_HASHMAP_STRUCT_HASHOP, RT_HASHSET_STRUCT_HASHOP,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1367,6 +1377,13 @@ impl CHIRCodeGen {
             (RT_ARR_RANGE_COUNT, vec![
                 ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I64,
             ]),
+            // w146b：用户键 contains/get/remove 的 hashCode 预筛桶查找
+            (RT_HASHMAP_STRUCT_HASHOP, vec![
+                ValType::I32, ValType::I64, ValType::I64, ValType::I32, ValType::I32, ValType::I32,
+            ]),
+            (RT_HASHSET_STRUCT_HASHOP, vec![
+                ValType::I32, ValType::I64, ValType::I64, ValType::I32, ValType::I32, ValType::I32,
+            ]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -1667,6 +1684,12 @@ impl CHIRCodeGen {
         // i32 → i64: __str_to_i64 (string pointer → i64)
         let ty_i32_i64 = types.len();
         types.ty().function(vec![ValType::I32], vec![ValType::I64]);
+        // w146b：登记到 CallIndirect 签名表——用户键桶查找助手的 hashCode
+        // call_indirect 依赖该签名索引；此前未登记会回退 type 0（fd_write）非法。
+        self.func_type_by_sig
+            .borrow_mut()
+            .entry((vec![ValType::I32], vec![ValType::I64]))
+            .or_insert(ty_i32_i64);
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
         // (i32, i32) → i32: __str_concat (str_ptr, str_ptr → str_ptr)
@@ -2203,6 +2226,17 @@ impl CHIRCodeGen {
         );
         functions.function(ty_range_count);
         rt_type_indices.push(ty_range_count);
+        // w146b：__hashmap_struct_hashop / __hashset_struct_hashop
+        // (i32,i64,i64,i32,i32,i32) → i64（顺序须与 RT_NAMES 尾部一致）
+        let ty_struct_hashop = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32, ValType::I32, ValType::I32],
+            vec![ValType::I64],
+        );
+        functions.function(ty_struct_hashop);
+        rt_type_indices.push(ty_struct_hashop);
+        functions.function(ty_struct_hashop);
+        rt_type_indices.push(ty_struct_hashop);
         rt_type_indices
     }
 
@@ -2471,6 +2505,9 @@ impl CHIRCodeGen {
         // w143a：Array.copyTo 4 参区间拷贝 / Array.clone(Range) 计数（顺序须与 RT_NAMES 尾部一致）
         codes.function(&self.build_rt_arr_copy_to_range());
         codes.function(&self.build_rt_arr_range_count());
+        // w146b：用户键 contains/get/remove 的 hashCode 预筛桶查找（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&self.build_rt_hashmap_struct_hashop());
+        codes.function(&self.build_rt_hashset_struct_hashop());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -17021,6 +17058,153 @@ impl CHIRCodeGen {
         f.instruction(&End);
         f.instruction(&End);
         f.instruction(&I32Const(0));
+        f.instruction(&End);
+        f
+    }
+
+    /// w146b：`__hashmap_struct_hashop(map, key, hash, hash_fn, eq_fn, mode) -> i64`
+    /// —— 用户键桶查找的 hashCode 预筛版本：逐占用桶先以 `call_indirect(hash_fn)`
+    /// 计算桶内存键的哈希，等于查询键哈希才派发 `operator ==`；命中返回桶地址
+    /// （0=未命中）。mode 0=contains、1=get、2=remove（命中时清占用位并递减 size/
+    /// 递增 modCount，值槽保留供调用方读取）。
+    fn build_rt_hashmap_struct_hashop(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let hash_ty = self.find_or_create_func_type_idx(&[ValType::I32], &[ValType::I64]);
+        let eq_ty = self.find_or_create_func_type_idx(&[ValType::I32, ValType::I32], &[ValType::I32]);
+        // params 0=map,1=key,2=hash,3=hash_fn,4=eq_fn,5=mode；
+        // locals 6=cap,7=buckets,8=i,9=entry；10=stored_hash(i64)
+        let mut f = wasm_encoder::Function::new(vec![(4, ValType::I32), (1, ValType::I64)]);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(4, 2))); f.instruction(&LocalSet(6));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(8, 2))); f.instruction(&LocalSet(7));
+        f.instruction(&I32Const(0)); f.instruction(&LocalSet(8));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        {
+            f.instruction(&LocalGet(8)); f.instruction(&LocalGet(6)); f.instruction(&I32GeU);
+            f.instruction(&BrIf(1));
+            f.instruction(&LocalGet(7)); f.instruction(&LocalGet(8)); f.instruction(&I32Const(20));
+            f.instruction(&I32Mul); f.instruction(&I32Add); f.instruction(&LocalSet(9));
+            f.instruction(&LocalGet(9)); f.instruction(&I32Load(mem(0, 2)));
+            f.instruction(&I32Const(1)); f.instruction(&I32Eq);
+            f.instruction(&If(BlockType::Empty));
+            {
+                // stored_hash = hash_fn(i32.wrap(bucket key))
+                f.instruction(&LocalGet(9)); f.instruction(&I64Load(mem(4, 3))); f.instruction(&I32WrapI64);
+                f.instruction(&LocalGet(3));
+                f.instruction(&CallIndirect { type_index: hash_ty, table_index: 0 });
+                f.instruction(&LocalSet(10));
+                f.instruction(&LocalGet(10)); f.instruction(&LocalGet(2)); f.instruction(&I64Eq);
+                f.instruction(&If(BlockType::Empty));
+                {
+                    f.instruction(&LocalGet(9)); f.instruction(&I64Load(mem(4, 3))); f.instruction(&I32WrapI64);
+                    f.instruction(&LocalGet(1)); f.instruction(&I32WrapI64);
+                    f.instruction(&LocalGet(4));
+                    f.instruction(&CallIndirect { type_index: eq_ty, table_index: 0 });
+                    f.instruction(&If(BlockType::Empty));
+                    {
+                        // mode == 2 → remove：清占用位、size--、modCount++
+                        f.instruction(&LocalGet(5)); f.instruction(&I32Const(2)); f.instruction(&I32Eq);
+                        f.instruction(&If(BlockType::Empty));
+                        {
+                            f.instruction(&LocalGet(9)); f.instruction(&I32Const(0));
+                            f.instruction(&I32Store(mem(0, 2)));
+                            f.instruction(&LocalGet(0)); f.instruction(&LocalGet(0));
+                            f.instruction(&I32Load(mem(0, 2)));
+                            f.instruction(&I32Const(1)); f.instruction(&I32Sub);
+                            f.instruction(&I32Store(mem(0, 2)));
+                            f.instruction(&LocalGet(0)); f.instruction(&LocalGet(0));
+                            f.instruction(&I32Load(mem(12, 2)));
+                            f.instruction(&I32Const(1)); f.instruction(&I32Add);
+                            f.instruction(&I32Store(mem(12, 2)));
+                        }
+                        f.instruction(&End);
+                        f.instruction(&LocalGet(9)); f.instruction(&I64ExtendI32U); f.instruction(&Return);
+                    }
+                    f.instruction(&End);
+                }
+                f.instruction(&End);
+            }
+            f.instruction(&End);
+            f.instruction(&LocalGet(8)); f.instruction(&I32Const(1)); f.instruction(&I32Add);
+            f.instruction(&LocalSet(8));
+            f.instruction(&Br(0));
+        }
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I64Const(0));
+        f.instruction(&End);
+        f
+    }
+
+    /// w146b：`__hashset_struct_hashop(set, val, hash, hash_fn, eq_fn, mode) -> i64`
+    /// —— HashSet 用户元素桶查找的 hashCode 预筛版本。桶布局
+    /// `[val:i64 @0][occupied:i32 @8]`（步长 12）；命中返回桶地址（0=未命中）。
+    /// mode 0=contains、2=remove（清占用位、递减 size、同步插入序表）。
+    fn build_rt_hashset_struct_hashop(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let hash_ty = self.find_or_create_func_type_idx(&[ValType::I32], &[ValType::I64]);
+        let eq_ty = self.find_or_create_func_type_idx(&[ValType::I32, ValType::I32], &[ValType::I32]);
+        // params 0=set,1=val,2=hash,3=hash_fn,4=eq_fn,5=mode；
+        // locals 6=cap,7=buckets,8=i,9=entry；10..17=ord_remove scratch；18=stored_hash(i64)
+        let mut f = wasm_encoder::Function::new(vec![(12, ValType::I32), (1, ValType::I64)]);
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(4, 2))); f.instruction(&LocalSet(6));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(8, 2))); f.instruction(&LocalSet(7));
+        f.instruction(&I32Const(0)); f.instruction(&LocalSet(8));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        {
+            f.instruction(&LocalGet(8)); f.instruction(&LocalGet(6)); f.instruction(&I32GeU);
+            f.instruction(&BrIf(1));
+            f.instruction(&LocalGet(7)); f.instruction(&LocalGet(8)); f.instruction(&I32Const(12));
+            f.instruction(&I32Mul); f.instruction(&I32Add); f.instruction(&LocalSet(9));
+            f.instruction(&LocalGet(9)); f.instruction(&I32Load(mem(8, 2)));
+            f.instruction(&If(BlockType::Empty));
+            {
+                f.instruction(&LocalGet(9)); f.instruction(&I64Load(mem(0, 3))); f.instruction(&I32WrapI64);
+                f.instruction(&LocalGet(3));
+                f.instruction(&CallIndirect { type_index: hash_ty, table_index: 0 });
+                f.instruction(&LocalSet(18));
+                f.instruction(&LocalGet(18)); f.instruction(&LocalGet(2)); f.instruction(&I64Eq);
+                f.instruction(&If(BlockType::Empty));
+                {
+                    f.instruction(&LocalGet(9)); f.instruction(&I64Load(mem(0, 3))); f.instruction(&I32WrapI64);
+                    f.instruction(&LocalGet(1)); f.instruction(&I32WrapI64);
+                    f.instruction(&LocalGet(4));
+                    f.instruction(&CallIndirect { type_index: eq_ty, table_index: 0 });
+                    f.instruction(&If(BlockType::Empty));
+                    {
+                        // mode == 2 → remove：清占用位、size--、同步插入序表
+                        f.instruction(&LocalGet(5)); f.instruction(&I32Const(2)); f.instruction(&I32Eq);
+                        f.instruction(&If(BlockType::Empty));
+                        {
+                            f.instruction(&LocalGet(9)); f.instruction(&I32Const(0));
+                            f.instruction(&I32Store(mem(8, 2)));
+                            f.instruction(&LocalGet(0)); f.instruction(&LocalGet(0));
+                            f.instruction(&I32Load(mem(0, 2)));
+                            f.instruction(&I32Const(1)); f.instruction(&I32Sub);
+                            f.instruction(&I32Store(mem(0, 2)));
+                            self.emit_hashset_ord_remove(
+                                &mut f, false,
+                                HashsetOrdCmp::Struct { eq_ty, eq_local: 4 }, 10,
+                            );
+                        }
+                        f.instruction(&End);
+                        f.instruction(&LocalGet(9)); f.instruction(&I64ExtendI32U); f.instruction(&Return);
+                    }
+                    f.instruction(&End);
+                }
+                f.instruction(&End);
+            }
+            f.instruction(&End);
+            f.instruction(&LocalGet(8)); f.instruction(&I32Const(1)); f.instruction(&I32Add);
+            f.instruction(&LocalSet(8));
+            f.instruction(&Br(0));
+        }
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I64Const(0));
         f.instruction(&End);
         f
     }
