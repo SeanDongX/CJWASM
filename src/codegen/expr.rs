@@ -638,7 +638,7 @@ impl CodeGen {
             Expr::PrefixIncr(inner) | Expr::PrefixDecr(inner) => {
                 self.collect_locals_from_expr(inner, locals);
             }
-            Expr::None => {}
+            Expr::None { .. } => {}
             Expr::TryBlock {
                 resources,
                 body,
@@ -792,7 +792,7 @@ impl CodeGen {
                     None
                 }
             }
-            Expr::TupleIndex { object, index } => self.infer_ast_type(object).and_then(|ty| {
+            Expr::TupleIndex { object, index, .. } => self.infer_ast_type(object).and_then(|ty| {
                 if let Type::Tuple(types) = ty {
                     types.get(*index as usize).cloned()
                 } else {
@@ -1024,7 +1024,7 @@ impl CodeGen {
             Expr::Some(inner) => self
                 .infer_ast_type(inner)
                 .map(|t| Type::Option(Box::new(t))),
-            Expr::None => None, // 需要类型注解
+            Expr::None { .. } => None, // 需要类型注解
             Expr::Ok(inner) => self
                 .infer_ast_type(inner)
                 .map(|t| Type::Result(Box::new(t), Box::new(Type::String))),
@@ -1465,7 +1465,7 @@ impl CodeGen {
                     None
                 }
             }
-            Expr::TupleIndex { object, index } => self
+            Expr::TupleIndex { object, index, .. } => self
                 .infer_ast_type_with_locals(object, locals)
                 .and_then(|ty| {
                     if let Type::Tuple(types) = ty {
@@ -1821,7 +1821,7 @@ impl CodeGen {
             Expr::Some(inner) => self
                 .infer_ast_type_with_locals(inner, locals)
                 .map(|t| Type::Option(Box::new(t))),
-            Expr::None => None,
+            Expr::None { .. } => None,
             Expr::Ok(inner) => self
                 .infer_ast_type_with_locals(inner, locals)
                 .map(|t| Type::Result(Box::new(t), Box::new(Type::String))),
@@ -2362,7 +2362,7 @@ impl CodeGen {
             Expr::IsType { .. } => ValType::I32, // Bool
             Expr::IfLet { then_branch, .. } => self.infer_type(then_branch),
             Expr::Lambda { .. } => ValType::I32, // 函数表索引
-            Expr::Some(_) | Expr::None | Expr::Ok(_) | Expr::Err(_) => ValType::I32, // 指针
+            Expr::Some(_) | Expr::None { .. } | Expr::Ok(_) | Expr::Err(_) => ValType::I32, // 指针
             Expr::Try(inner) => {
                 // expr? 解包后的类型
                 match self.infer_ast_type(inner) {
@@ -6477,7 +6477,7 @@ impl CodeGen {
                 // 返回元组地址
                 func.instruction(&Instruction::LocalGet(tmp_local));
             }
-            Expr::TupleIndex { object, index } => {
+            Expr::TupleIndex { object, index, .. } => {
                 // tuple.N -> load from (tuple_ptr + N * 8)
                 self.compile_expr(object, locals, func, loop_ctx);
                 func.instruction(&Instruction::I32Const(*index as i32 * 8));
@@ -8004,7 +8004,7 @@ impl CodeGen {
                 func.instruction(&Instruction::I32Add);
                 func.instruction(&Instruction::GlobalSet(0));
             }
-            Expr::None => {
+            Expr::None { .. } => {
                 // Option::None -> 堆分配 [tag=0: i32]
                 func.instruction(&Instruction::GlobalGet(0)); // 保存指针
 

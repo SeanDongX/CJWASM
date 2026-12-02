@@ -151,11 +151,11 @@ main() {
     list.add(10)
     list.add(20)
     list.add(30)
-    @Assert(list.get(0), 10)
-    @Assert(list.get(1), 20)
-    @Assert(list.get(2), 30)
+    @Assert(list.get(0).getOrThrow(), 10)
+    @Assert(list.get(1).getOrThrow(), 20)
+    @Assert(list.get(2).getOrThrow(), 30)
     list[1] = 99
-    @Assert(list.get(1), 99)
+    @Assert(list.get(1).getOrThrow(), 99)
 
     // #70: ArrayStack<T> — push/peek (基于 ArrayList)
     let stack = ArrayStack()

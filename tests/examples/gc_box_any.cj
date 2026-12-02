@@ -39,7 +39,7 @@ main(): Int64 {
     // (2) Box<Any> 装 String：is + match 解包 + toString
     let b2 = Box<Any>("hello")
     if (b2.value is String) { r = r + 8 }
-    let s = match (b2.value as String) { case Some(x) => x case None => "<none>" }
+    let s = match (b2.value as String) { case Some(x) => x case None => "<none>" case _ => "<none>" }
     if (s == "hello") { r = r + 16 }
     if (b2.value.toString() == "hello") { r = r + 32 }
 

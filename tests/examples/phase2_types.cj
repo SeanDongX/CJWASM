@@ -19,8 +19,9 @@ func unsignedDemo(): Int64 {
 
 // === 2. Rune 类型 ===
 func charDemo(): Int64 {
-    let ch = 'A'           // 字符字面量
-    let newline = '\n'     // 转义字符
+    // w133a：单引号字符字面量是 1 字符 String；Rune 需显式标注才隐式转换。
+    let ch: Rune = 'A'     // 字符字面量（Rune 标注上下文）
+    let newline = '\n'     // 转义字符（String）
     let tab = '\t'
 
     // cjc: as returns Option, use Int64() constructor for Rune->Int64

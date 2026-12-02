@@ -230,6 +230,15 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                 }
+                // w128a（S3）：写链 `a.b?.c?.v = v`（脊展平，逐段 tag 守卫、
+                // None 短路不执行且 RHS 不求值）。段数 <2 时返回 None 交回。
+                if let Some(stmt) = self.try_lower_optional_chain_assign(target, value)? {
+                    return Ok(stmt);
+                }
+                // w125c：`a?.field = v`（a: Option<Class>，装箱 [tag@0][payload@4]）。
+                if let Some(stmt) = self.try_lower_optional_field_assign(target, value)? {
+                    return Ok(stmt);
+                }
                 // w89b：可选调用结果字段赋值 `f?(args).field = v` /
                 // `obj.optFn?().field = v`：callee 为 `Option<函数>`，None 时
                 // cjc 语义为整条赋值不执行（不求值 RHS）。此前 callee 降低为
@@ -578,6 +587,22 @@ impl<'a> LoweringContext<'a> {
                             CHIRStmt::Expr(expr) => {
                                 let expr = replace_continue_in_expr(expr, make_inc);
                                 new_stmts.push(CHIRStmt::Expr(expr));
+                            }
+                            // w125a：Continue 可能位于赋值/声明/返回的**值表达式**内
+                            // （如 `var r = x != 2 || continue` 的短路跳转分支）。
+                            // 此前只递归 Expr 语句，Let 值里的 continue 不会被补步进
+                            // → for-in 死循环。此处对值表达式一并递归。
+                            CHIRStmt::Let { local_idx, value } => {
+                                let value = replace_continue_in_expr(value, make_inc);
+                                new_stmts.push(CHIRStmt::Let { local_idx, value });
+                            }
+                            CHIRStmt::Assign { target, value } => {
+                                let value = replace_continue_in_expr(value, make_inc);
+                                new_stmts.push(CHIRStmt::Assign { target, value });
+                            }
+                            CHIRStmt::Return(Some(expr)) => {
+                                let expr = replace_continue_in_expr(expr, make_inc);
+                                new_stmts.push(CHIRStmt::Return(Some(expr)));
                             }
                             other => new_stmts.push(other),
                         }
@@ -1857,6 +1882,169 @@ impl<'a> LoweringContext<'a> {
         ))))
     }
 
+    /// w125c：`a?.field = v`（a: Option<Class>）。
+    ///
+    /// `Option<Class>` 在本实现中为装箱 `[tag@0][payload ptr@4]`，None 亦为非空
+    /// 指针（tag=0）。cjc 语义：a 为 Some 时对载荷类实例的目标字段写入 v；None 时
+    /// 整条赋值不执行（RHS 不求值）。此前 `OptionalField` 落到裸字段写：按箱体偏移
+    /// 写入、且 None 也执行，读回亦错位。返回 None 表示目标非 Option<Class> 字段，
+    /// 交回既有路径。
+    fn try_lower_optional_field_assign(
+        &mut self,
+        target: &AssignTarget,
+        value: &crate::ast::Expr,
+    ) -> Result<Option<CHIRStmt>, String> {
+        let (object, field) = match target {
+            AssignTarget::OptionalField { object, field } => (object.as_ref(), field.as_str()),
+            _ => return Ok(None),
+        };
+        let obj_ty = match object {
+            crate::ast::Expr::Var(n) => self
+                .var_ast_type(n)
+                .or_else(|| self.type_ctx.infer_expr(object).ok()),
+            _ => self.type_ctx.infer_expr(object).ok(),
+        };
+        let inner = match obj_ty {
+            Some(crate::ast::Type::Option(i)) => *i,
+            Some(crate::ast::Type::Struct(n, a)) if n == "Option" && a.len() == 1 => a[0].clone(),
+            _ => return Ok(None),
+        };
+        let (cname, cargs) = match &inner {
+            crate::ast::Type::Struct(n, a) => (n.clone(), a.clone()),
+            _ => return Ok(None),
+        };
+        // 与 lower_expr 的 resolve_type_names 同语义（泛型实例名 + 基名）。
+        let mut names: Vec<String> = Vec::new();
+        if !cargs.is_empty() {
+            names.push(crate::monomorph::mangle_name(&cname, &cargs));
+        }
+        names.push(cname.clone());
+        let found = names.iter().find_map(|n| {
+            self.class_field_info
+                .get(n.as_str())
+                .and_then(|fs| fs.get(field))
+                .cloned()
+        });
+        let (offset, fty) = match found {
+            Some(v) => v,
+            None => return Ok(None),
+        };
+        let fw = match &fty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let tmp = self.alloc_local_typed("__opt_field_obj".into(), ValType::I32);
+        let tmp_get = || {
+            crate::chir::CHIRExpr::new(
+                crate::chir::CHIRExprKind::Local(tmp),
+                crate::ast::Type::Int32,
+                ValType::I32,
+            )
+        };
+        let tag = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Load {
+                ptr: Box::new(tmp_get()),
+                offset: 0,
+                align: 2,
+            },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
+        let cond = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Eq,
+                left: Box::new(tag),
+                right: Box::new(crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Integer(1),
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                )),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let recv = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Load {
+                ptr: Box::new(tmp_get()),
+                offset: 4,
+                align: 2,
+            },
+            inner.clone(),
+            ValType::I32,
+        );
+        // w129c：RHS 按字段声明类型降低——`a.b?.c = C()`（c: ?C）须隐式提升为
+        // Some(C())；此前裸 lower_expr 直接写入对象指针，读链按箱 tag 读取判为 None。
+        // 复合赋值 `o?.v += rhs` 被 parser 展开为 `o?.v = o?.v + rhs`，此处识别
+        // RHS 左操作数即本目标的可选链读形态，改为「载荷字段 op rhs」写入，避免
+        // 把 Option 盒指针参与算术（此前 `o?.v += 2` 得指针+2）。
+        let compound = Self::optional_field_compound_rhs(value, object, field);
+        let mut head_stmts: Vec<CHIRStmt> = Vec::new();
+        let (recv_obj, mut val): (crate::chir::CHIRExpr, crate::chir::CHIRExpr) =
+            if let Some((op, right)) = compound {
+                let rname = "__opt_cmpd_recv".to_string();
+                let ridx = self.alloc_local_typed(rname.clone(), ValType::I32);
+                self.local_ast_types.insert(rname.clone(), inner.clone());
+                head_stmts.push(CHIRStmt::Let { local_idx: ridx, value: recv.clone() });
+                let field_ast = crate::ast::Expr::Field {
+                    object: Box::new(crate::ast::Expr::Var(rname)),
+                    field: field.to_string(),
+                };
+                let bin = crate::ast::Expr::Binary {
+                    op: op.clone(),
+                    left: Box::new(field_ast),
+                    right: Box::new(right),
+                };
+                let v = self.lower_expr_expected(&bin, Some(&fty))?;
+                (
+                    crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Local(ridx),
+                        inner.clone(),
+                        ValType::I32,
+                    ),
+                    v,
+                )
+            } else {
+                (recv.clone(), self.lower_expr_expected(value, Some(&fty))?)
+            };
+        if let crate::ast::Type::Struct(sname, _) = &fty {
+            if self.is_value_struct(sname) {
+                val = self.copy_struct_value_typed(val, &fty)?;
+            }
+        }
+        val = self.coerce_value_to_any(val, Some(&fty));
+        let val = self.insert_cast_if_needed(val, fw);
+        // w129a：RHS 抛异常时不写回（仅 Some 分支内求值 RHS，保持 None 不求值）。
+        let mut then_stmts = self.guarded_field_write_stmts(recv_obj, offset, val);
+        for s in head_stmts.into_iter().rev() {
+            then_stmts.insert(0, s);
+        }
+        let if_expr = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: then_stmts,
+                    result: None,
+                },
+                else_block: None,
+            },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        );
+        Ok(Some(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: tmp, value: obj },
+                    CHIRStmt::Expr(if_expr),
+                ],
+                result: None,
+            }),
+            crate::ast::Type::Unit,
+            ValType::I32,
+        ))))
+    }
+
     /// w54a: ArrayList[i] = v → __arraylist_set；HashMap[k] = v → __hashmap_put。
     ///
     /// 原生数组下标写仍走 Empty 分支（CHIRLValue::Index）；这里只拦截集合类型，
@@ -2196,6 +2384,71 @@ impl<'a> LoweringContext<'a> {
             Some(crate::ast::Type::Struct(n, _)) => n.clone(),
             _ => return Ok(None),
         };
+        // w117b：`obj.prop = v` 的 setter 同样需要按运行期 type-id 虚派发。
+        // 此前只按静态类型直连 `Cls.__set_prop`：父类/接口类型引用指向覆写
+        // setter 的子类时仍调用基类 setter（m10 类），接口类型则因声明处无
+        // setter 实现而回退为字段写入 → 写到错误偏移（m8 类，读回 0）。
+        // 静态类型为类型名本身（`C.p = v` 静态属性）时跳过，交给原路径。
+        let is_type_name_receiver = matches!(
+            &obj_expr,
+            crate::ast::Expr::Var(n) if self.class_names.contains(n)
+        );
+        if !is_type_name_receiver {
+            let setter_field = format!("__set_{}", field);
+            let dispatch_cls = match &obj_ty {
+                Some(t) => self.dispatch_class_name(t, &cls),
+                None => cls.clone(),
+            };
+            if self.is_known_class_type(&dispatch_cls)
+                && self.has_dispatch_candidates(&dispatch_cls, &setter_field, 2)
+            {
+                // 属性值静态类型：沿类链找 `Cls.__set_prop$2` 签名的第二形参；
+                // 接口声明无实现时退回表达式自身推断类型。
+                let mut expected_ty: Option<crate::ast::Type> = None;
+                let mut cur = Some(cls.clone());
+                let mut guard = 0usize;
+                while let Some(c) = cur {
+                    if guard > 64 {
+                        break;
+                    }
+                    guard += 1;
+                    let key = format!("{}.{}$2", c, setter_field);
+                    if let Some(sig) = self.type_ctx.functions.get(&key) {
+                        expected_ty = sig.params.get(1).cloned();
+                        break;
+                    }
+                    cur = self.class_extends.get(&c).cloned();
+                }
+                if expected_ty.is_none() {
+                    expected_ty = self.type_ctx.infer_expr(value).ok();
+                }
+                let recv = self.lower_expr(&obj_expr)?;
+                let recv = self.insert_cast_if_needed(recv, wasm_encoder::ValType::I32);
+                let mut val = match &expected_ty {
+                    Some(t) => self.lower_expr_expected(value, Some(t))?,
+                    None => self.lower_expr(value)?,
+                };
+                if let Some(t) = &expected_ty {
+                    val = self.coerce_value_to_any(val, Some(t));
+                    let w = match t {
+                        crate::ast::Type::Unit | crate::ast::Type::Nothing => {
+                            wasm_encoder::ValType::I32
+                        }
+                        t => t.to_wasm(),
+                    };
+                    val = self.insert_cast_if_needed(val, w);
+                }
+                if let Some(e) = self.build_virtual_dispatch(
+                    &dispatch_cls,
+                    &setter_field,
+                    vec![recv, val],
+                    crate::ast::Type::Unit,
+                    wasm_encoder::ValType::I32,
+                ) {
+                    return Ok(Some(CHIRStmt::Expr(e)));
+                }
+            }
+        }
         let mangled = format!("{}.__set_{}", cls, field);
         let func_idx = self.func_indices.get(&format!("{}${}", mangled, 2))
             .or_else(|| self.func_indices.get(&mangled))
@@ -2304,7 +2557,26 @@ impl<'a> LoweringContext<'a> {
         }
         let (func_idx, key, arity) = match found {
             Some(f) => f,
-            None => return Ok(None),
+            None => {
+                // w130c：接口默认方法/抽象模板方法体内裸写抽象 mut prop——
+                // 静态类链上无 setter 实现（只有实现类有 `Cls.__set_x`），
+                // 改按接收者运行期 type-id 虚派发（与读侧 `__get_x` 一致）。
+                // 例：`interface I { mut prop count: Int64; func bump() {
+                // count = count + 1 } }`。
+                if let Some(this_idx) = this_idx {
+                    if let Some(owner_name) = chain.first().cloned() {
+                        if let Some(stmt) = self.try_lower_virtual_property_set(
+                            &owner_name,
+                            name,
+                            this_idx,
+                            value,
+                        )? {
+                            return Ok(Some(stmt));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
         };
         let (param_tys, param_ast_tys): (Vec<wasm_encoder::ValType>, Vec<crate::ast::Type>) = {
             let keya = format!("{}${}", key, arity);
@@ -2361,6 +2633,74 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Unit,
             wasm_encoder::ValType::I32,
         ))))
+    }
+
+    /// w130c：接口默认方法/抽象模板方法体内裸写抽象 mut prop 的虚派发 setter。
+    /// 静态类型为接口时，声明处只有抽象 prop、无 `__set_x` 实现，setter 分属各
+    /// 实现类；按接收者运行期 type-id 在实现者中派发 `Cls.__set_x$2(this, value)`。
+    fn try_lower_virtual_property_set(
+        &mut self,
+        owner: &str,
+        name: &str,
+        this_idx: u32,
+        value: &crate::ast::Expr,
+    ) -> Result<Option<CHIRStmt>, String> {
+        let setter_field = format!("__set_{}", name);
+        if !self.has_dispatch_candidates(owner, &setter_field, 2) {
+            return Ok(None);
+        }
+        // 候选接收者类：owner 的子类型（接口 → 实现类）。
+        let mut cands: Vec<String> = Vec::new();
+        for c in self.class_dispatch.all_classes.iter() {
+            if self.class_dispatch.generic_templates.contains(c) {
+                continue;
+            }
+            if self.class_dispatch.is_subtype(c, owner) {
+                cands.push(c.clone());
+            }
+        }
+        // 值期望类型：沿候选类找 setter 第二形参，否则退回 RHS 推断。
+        let mut expected_ty: Option<crate::ast::Type> = None;
+        for c in &cands {
+            if let Some(sig) = self
+                .type_ctx
+                .functions
+                .get(&format!("{}.{}$2", c, setter_field))
+            {
+                expected_ty = sig.params.get(1).cloned();
+                break;
+            }
+        }
+        if expected_ty.is_none() {
+            expected_ty = self.type_ctx.infer_expr(value).ok();
+        }
+        let recv = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::Local(this_idx),
+            crate::ast::Type::Struct(owner.to_string(), vec![]),
+            wasm_encoder::ValType::I32,
+        );
+        let mut val = match &expected_ty {
+            Some(t) => self.lower_expr_expected(value, Some(t))?,
+            None => self.lower_expr(value)?,
+        };
+        if let Some(t) = &expected_ty {
+            val = self.coerce_value_to_any(val, Some(t));
+            let w = match t {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                t => t.to_wasm(),
+            };
+            val = self.insert_cast_if_needed(val, w);
+        }
+        if let Some(e) = self.build_virtual_dispatch(
+            owner,
+            &setter_field,
+            vec![recv, val],
+            crate::ast::Type::Unit,
+            wasm_encoder::ValType::I32,
+        ) {
+            return Ok(Some(CHIRStmt::Expr(e)));
+        }
+        Ok(None)
     }
 
     /// w88b：`super.field = v` —— 父类 prop setter（非虚）或父类普通字段写入。
@@ -2898,8 +3238,11 @@ impl<'a> LoweringContext<'a> {
     /// break/continue（按需分配了挂起标志局部），则在循环体首显式清零，避免异常
     /// 路径下挂起标志残留到后续迭代。
     pub(crate) fn lower_loop_body_ctx(&mut self, body: &[Stmt]) -> Result<CHIRBlock, String> {
+        // w119b：循环体为独立作用域（体内同名 let/var 遮蔽外层，循环结束后恢复）。
+        let scope_snap = self.begin_block_scope();
         self.loop_ctx.push(super::lower_expr::LoopCtx::default());
         let mut block = self.lower_stmts_to_block(body, None)?;
+        self.end_block_scope(scope_snap);
         let pending = self.loop_ctx.pop().and_then(|c| c.pending);
         if let Some(p) = pending {
             block.stmts.insert(0, CHIRStmt::Assign {
@@ -2973,7 +3316,14 @@ impl<'a> LoweringContext<'a> {
     ) -> Result<CHIRStmt, String> {
         use crate::chir::{CHIRExpr, CHIRExprKind, CHIRStmt, CHIRBlock};
         use wasm_encoder::ValType;
-        let info = match self.local_funcs.get(&f.name).cloned() {
+        // w118b：优先按声明节点地址取自身合成信息（同一函数内重名局部函数在
+        // 互斥分支中各用各自闭包体）；回退按名（兼容未登记指针的路径）。
+        let info = match self
+            .local_funcs_by_decl
+            .get(&(f as *const crate::ast::Function as usize))
+            .cloned()
+            .or_else(|| self.local_funcs.get(&f.name).cloned())
+        {
             Some(i) => i,
             None => {
                 return Ok(CHIRStmt::Expr(CHIRExpr::new(
@@ -3281,6 +3631,20 @@ impl<'a> LoweringContext<'a> {
                         expr, make_inc,
                     )));
                 }
+                // w125a：与 for-range/数组路径同源修复 —— Continue 可能位于
+                // Let/Assign/Return 的值表达式内（短路跳转），须同样补步进。
+                crate::chir::CHIRStmt::Let { local_idx, value } => {
+                    let value = Self::replace_continue_inc_expr(value, make_inc);
+                    new_stmts.push(crate::chir::CHIRStmt::Let { local_idx, value });
+                }
+                crate::chir::CHIRStmt::Assign { target, value } => {
+                    let value = Self::replace_continue_inc_expr(value, make_inc);
+                    new_stmts.push(crate::chir::CHIRStmt::Assign { target, value });
+                }
+                crate::chir::CHIRStmt::Return(Some(expr)) => {
+                    let expr = Self::replace_continue_inc_expr(expr, make_inc);
+                    new_stmts.push(crate::chir::CHIRStmt::Return(Some(expr)));
+                }
                 other => new_stmts.push(other),
             }
         }
@@ -3358,7 +3722,7 @@ impl<'a> LoweringContext<'a> {
                 ..
             } = st
             {
-                if let crate::ast::Expr::TupleIndex { object, index } = value {
+                if let crate::ast::Expr::TupleIndex { object, index, .. } = value {
                     if let crate::ast::Expr::Var(v) = object.as_ref() {
                         if v == var {
                             bindings.push((name.clone(), *index as usize));
@@ -4680,6 +5044,20 @@ fn patch_continue_in_block(block: &mut CHIRBlock, make_inc: &dyn Fn() -> CHIRStm
             CHIRStmt::Expr(expr) => {
                 new_stmts.push(CHIRStmt::Expr(patch_continue_in_expr(expr, make_inc)));
             }
+            // w125a：Continue 可能位于 Let/Assign/Return 的值表达式内（短路跳转
+            // `var r = cond || continue`），须同样补步进，否则 ArrayList for-in 死循环。
+            CHIRStmt::Let { local_idx, value } => {
+                let value = patch_continue_in_expr(value, make_inc);
+                new_stmts.push(CHIRStmt::Let { local_idx, value });
+            }
+            CHIRStmt::Assign { target, value } => {
+                let value = patch_continue_in_expr(value, make_inc);
+                new_stmts.push(CHIRStmt::Assign { target, value });
+            }
+            CHIRStmt::Return(Some(expr)) => {
+                let expr = patch_continue_in_expr(expr, make_inc);
+                new_stmts.push(CHIRStmt::Return(Some(expr)));
+            }
             other => new_stmts.push(other),
         }
     }
@@ -4837,6 +5215,53 @@ mod tests {
         assert_eq!(block.stmts.len(), 2);
     }
 
+    #[test]
+    fn test_w119b_block_scope_restores_shadowed_local() {
+        // w119b：嵌套块内同名 let 遮蔽外层绑定，块结束后名字映射须恢复指向外层槽
+        //（否则块后读取外层变量会读到内层值）。
+        let type_ctx = TypeInferenceContext::new();
+        let func_indices = HashMap::new();
+        let func_params = HashMap::new();
+        let struct_offsets = HashMap::new();
+        let class_offsets = HashMap::new();
+        let class_field_info = HashMap::new();
+        let mut ctx = make_ctx(
+            &type_ctx,
+            &func_indices,
+            &func_params,
+            &struct_offsets,
+            &class_offsets,
+            &class_field_info,
+        );
+        // 外层 `let x = 1`
+        let outer = Stmt::Let {
+            pattern: Pattern::Binding("x".to_string()),
+            ty: Some(Type::Int64),
+            value: Expr::Integer(1),
+        };
+        ctx.lower_stmt(&outer).unwrap();
+        let outer_idx = ctx.get_local("x").expect("outer x bound");
+        // `if (true) { let x = 2; x }`：块内同名遮蔽
+        let if_expr = Expr::If {
+            cond: Box::new(Expr::Bool(true)),
+            then_branch: Box::new(Expr::Block(
+                vec![Stmt::Let {
+                    pattern: Pattern::Binding("x".to_string()),
+                    ty: Some(Type::Int64),
+                    value: Expr::Integer(2),
+                }],
+                Some(Box::new(Expr::Var("x".to_string()))),
+            )),
+            else_branch: None,
+        };
+        ctx.lower_expr_to_block(&if_expr).unwrap();
+        assert_eq!(
+            ctx.get_local("x"),
+            Some(outer_idx),
+            "块结束后 x 应恢复为外层绑定"
+        );
+    }
+
     fn make_ctx<'a>(
         type_ctx: &'a TypeInferenceContext,
         func_indices: &'a HashMap<String, u32>,
@@ -4979,6 +5404,46 @@ mod tests {
         let stmt = Stmt::Continue;
         let chir = ctx.lower_stmt(&stmt).unwrap();
         assert!(matches!(chir, CHIRStmt::Continue));
+    }
+
+    /// w125a：for-in 的 continue 补步进必须递归到 Let/Assign/Return 的值表达式
+    /// （`var r = cond || continue` 的短路跳转分支），否则循环变量不前进→死循环。
+    #[test]
+    fn test_w125a_patch_continue_inside_let_value() {
+        use crate::chir::{CHIRExpr, CHIRExprKind};
+        let if_expr = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Bool(true),
+                    crate::ast::Type::Bool,
+                    ValType::I32,
+                )),
+                then_block: CHIRBlock { stmts: vec![], result: None },
+                else_block: Some(CHIRBlock {
+                    stmts: vec![CHIRStmt::Continue],
+                    result: None,
+                }),
+            },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        );
+        let mut block = CHIRBlock {
+            stmts: vec![CHIRStmt::Let { local_idx: 0, value: if_expr }],
+            result: None,
+        };
+        // 以 Break 作为「增量」标记，便于断言插入位置。
+        patch_continue_in_block(&mut block, &|| CHIRStmt::Break);
+        let CHIRStmt::Let { value, .. } = &block.stmts[0] else {
+            panic!("首语句应为 Let");
+        };
+        let CHIRExprKind::If { else_block: Some(eb), .. } = &value.kind else {
+            panic!("Let 值应为 If");
+        };
+        assert!(
+            matches!(eb.stmts.as_slice(), [CHIRStmt::Break, CHIRStmt::Continue]),
+            "值表达式内的 Continue 应补步进（标记 + Continue），实际 {:?}",
+            eb.stmts
+        );
     }
 
     #[test]

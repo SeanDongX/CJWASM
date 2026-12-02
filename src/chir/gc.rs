@@ -3883,6 +3883,7 @@ mod tests {
         ClassDef {
             visibility: Visibility::Public,
             name: name.to_string(),
+            decl_order: 0,
             type_params: vec![],
             constraints: vec![],
             is_abstract: false,

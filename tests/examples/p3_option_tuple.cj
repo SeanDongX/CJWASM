@@ -69,15 +69,15 @@ func makePair(a: Int64, b: Int64): (Int64, Int64) {
 
 func testTupleBasic(): Int64 {
     let t = (10, 20, 30)
-    let a = t.0  // 10
-    let b = t.1  // 20
-    let c = t.2  // 30
+    let a = t[0]  // 10
+    let b = t[1]  // 20
+    let c = t[2]  // 30
     return a + b + c  // 60
 }
 
 func testTupleReturn(): Int64 {
     let pair = makePair(7, 8)
-    return pair.0 + pair.1  // 15
+    return pair[0] + pair[1]  // 15
 }
 
 // =============================================================

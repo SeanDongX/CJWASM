@@ -222,6 +222,7 @@ impl CodeGen {
             self.structs.insert(
                 c.name.clone(),
                 StructDef {
+                    decl_order: 0,
                     visibility: c.visibility.clone(),
                     name: c.name.clone(),
                     type_params: vec![],

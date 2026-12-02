@@ -25,6 +25,30 @@ fn is_this_or_super_value(e: &Expr) -> bool {
     matches!(e, Expr::Var(n) if n == "this" || n == "super" || n == "self")
 }
 
+/// w120a：括号表达式折叠后，若内层是 λ 则标记 `parenthesized`。
+///
+/// cjc 1.0.5 把 `({ λ })(args)` 视为「非直接调用」：捕获可变变量的括号化 λ
+/// 仍报 `lambda capturing mutable variables needs to be called directly`。
+/// 裸形态 `{ λ }(args)` 则合法。parser 折叠括号时须保留该区别。
+fn mark_paren_lambda(e: Expr) -> Expr {
+    match e {
+        Expr::Lambda {
+            params,
+            param_annotated,
+            return_type,
+            body,
+            ..
+        } => Expr::Lambda {
+            params,
+            param_annotated,
+            return_type,
+            body,
+            parenthesized: true,
+        },
+        other => other,
+    }
+}
+
 impl Parser {
     /// 将组合表达式 `a ~> b` 脱糖为单参闭包 `{ x => b(a(x)) }`
     fn desugar_composition(left: Expr, right: Expr) -> Expr {
@@ -45,6 +69,7 @@ impl Parser {
             param_annotated: vec![true],
             return_type: None,
             body: Box::new(outer),
+            parenthesized: false,
         }
     }
 
@@ -766,7 +791,13 @@ impl Parser {
                 // 立即调用表达式，如零参 lambda `{ => expr }()`：
                 // 无捕获、无参数的 lambda 直接求值其主体（语义等价于立即调用）。
                 Some(Token::LParen) => {
-                    if let Expr::Lambda { params, body, .. } = &expr {
+                    if let Expr::Lambda {
+                        params,
+                        body,
+                        parenthesized,
+                        ..
+                    } = &expr
+                    {
                         if params.is_empty() {
                             self.advance(); // consume (
                             let (args, named_args) = self.parse_args()?;
@@ -775,15 +806,20 @@ impl Parser {
                                 // 4.5.4(6)/4.7(6)：循环不得跨越 lambda 边界。
                                 // 若 lambda 体内出现 break/continue，保留 λ 调用结构，
                                 // 由语义检查判定其不在同一函数的循环体内。
-                                if Self::expr_has_break_continue(body) {
+                                // w120a：括号化的 λ（`({ λ })()`）cjc 视为非直接调用，
+                                // 捕获可变变量须拒收，故保留 Invoke 结构交给 sema；
+                                // 仅裸 λ 直接调用才内联主体。
+                                if !*parenthesized
+                                    && !Self::expr_has_break_continue(body)
+                                {
+                                    expr = (**body).clone();
+                                } else {
                                     expr = Expr::Invoke {
                                         callee: Box::new(expr),
                                         args,
                                         named_args,
                                     };
-                                    continue;
                                 }
-                                expr = (**body).clone();
                                 continue;
                             }
                         }
@@ -877,10 +913,15 @@ impl Parser {
                         } = first
                         {
                             self.expect(Token::RBracket)?;
-                            if crate::checked_mode() && step.is_some() {
-                                // w31a：带步长的 Range 用作切片下标在官方语义中
-                                // 是运行期异常（2.1.8.2(1)）。检查模式下保留
-                                // Range 形态为索引表达式，由 CHIR 降低发射 trap。
+                            // w123c：切片步长必须为 1（cjc `Illegal step N, step
+                            // should be 1.`，2.1.8.2(1)）。常量步长 1 合法，按普通
+                            // 切片处理（此前一律落入 Index(Range) 发射 trap，使
+                            // `a[1..3:1]` 误 trap）；其余步长在检查模式下保留
+                            // Range 形态，由 CHIR 降低发射 trap（对齐运行期异常）。
+                            let step_needs_runtime_check = step.as_deref().is_some_and(|s| {
+                                !matches!(s, Expr::Integer(1) | Expr::IntegerSuffixed(1, _))
+                            });
+                            if crate::checked_mode() && step_needs_runtime_check {
                                 expr = Expr::Index {
                                     array: Box::new(expr),
                                     index: Box::new(Expr::Range {
@@ -1010,9 +1051,12 @@ impl Parser {
                     if let Some(Token::Integer(n)) = self.peek() {
                         let idx = *n as u32;
                         self.advance();
+                        // w126a：源码写法 `tuple.N` 由 sema 拒收（cjc 解析期报错）；
+                        // from_source 仅标记显式写法，解构展开的下标为 false。
                         expr = Expr::TupleIndex {
                             object: Box::new(expr),
                             index: idx,
+                            from_source: true,
                         };
                         continue;
                     }
@@ -1054,6 +1098,36 @@ impl Parser {
                             optional: false,
                         };
                     } else if self.check(&Token::Lt) && self.looks_like_generic_method_call() {
+                        // w114a：枚举构造器后不能带泛型实参（`E.Day<String, Bool>(...)`，
+                        // 2.1.11.2(13)：type arguments cannot appear after 'Day' when
+                        // enum type 'E' is given）。该形态在 w114a 前整体退化为比较链
+                        // 而偶然报语法错误；嵌套泛型调用解析会把它当普通泛型方法调用
+                        // 接受，这里显式拒绝。
+                        let enum_owner = match &expr {
+                            Expr::Var(n) if self.enum_names.contains(n.as_str()) => {
+                                Some(n.clone())
+                            }
+                            Expr::Call { name: owner, args, .. }
+                                if args.is_empty()
+                                    && self.enum_names.contains(owner.as_str()) =>
+                            {
+                                Some(owner.clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(owner) = enum_owner {
+                            if self
+                                .enum_variants
+                                .get(&owner)
+                                .map_or(false, |s| s.contains(&name))
+                            {
+                                return self.bail(ParseError::UnexpectedToken(
+                                    Token::Lt,
+                                    "枚举类型已给出时，构造器后不能再写类型实参（2.1.11.2(13)）"
+                                        .to_string(),
+                                ));
+                            }
+                        }
                         // 泛型方法调用 obj.method<T>(args)
                         // 只有当 < 后面看起来像类型参数时才解析
                         self.advance();
@@ -1087,6 +1161,7 @@ impl Parser {
                                     param_annotated: vec![],
                                     return_type: None,
                                     body: Box::new(body),
+                            parenthesized: false,
                                 },
                             };
                             expr = Expr::MethodCall {
@@ -1241,6 +1316,7 @@ impl Parser {
                                 param_annotated: vec![],
                                 return_type: None,
                                 body: Box::new(Expr::Block(vec![], None)),
+                                parenthesized: false,
                             }
                         } else if self.check(&Token::FatArrow) {
                             // { => body } — 无参 lambda；body 可为语句块
@@ -1251,6 +1327,7 @@ impl Parser {
                                 param_annotated: vec![],
                                 return_type: None,
                                 body: Box::new(body),
+                            parenthesized: false,
                             }
                         } else if let Some(Token::Comma) = self.peek_next() {
                             // { a, b, c => body } — 多参无类型 lambda（trailing closure）
@@ -1298,6 +1375,7 @@ impl Parser {
                                 param_annotated: annotated,
                                 return_type: None,
                                 body: Box::new(body),
+                            parenthesized: false,
                             }
                         } else {
                             // { x: T, y: T => body } — 有参 lambda；body 可为语句块（let/var/for/return 等）
@@ -1309,6 +1387,7 @@ impl Parser {
                                 param_annotated,
                                 return_type: None,
                                 body: Box::new(body),
+                            parenthesized: false,
                             }
                         }
                     } else {
@@ -1322,6 +1401,7 @@ impl Parser {
                                 param_annotated: vec![],
                                 return_type: None,
                                 body: Box::new(body),
+                            parenthesized: false,
                             },
                         }
                     };
@@ -1884,7 +1964,10 @@ impl Parser {
                 }
             }
             Some(Token::ByteLit(b)) => Ok(Expr::Integer(b as i64)),
-            Some(Token::CharLit(c)) => Ok(Expr::Rune(c)),
+            // w133a：单引号单字符字面量 `'a'` 在 cjc 1.0.5 中是 1 字符 String（非 Rune）。
+            // 仅 `r'a'` 前缀字面量（RuneLit）才是 Rune；两者的隐式转换只在
+            // 初始化/赋值/模式三处由 sema 放行、CHIR 按码点降低。
+            Some(Token::CharLit(c)) => Ok(Expr::String(c.to_string())),
             Some(Token::RuneLit(c)) => Ok(Expr::Rune(c)),
             Some(Token::True) => Ok(Expr::Bool(true)),
             Some(Token::False) => Ok(Expr::Bool(false)),
@@ -1917,12 +2000,16 @@ impl Parser {
                 Ok(Expr::Some(Box::new(value)))
             }
             Some(Token::None) => {
-                // 支持 None<T> 泛型语法
+                // 支持 None<T> 泛型语法。w132c：显式类型实参需保留——此前丢弃后
+                // 无法区分 `let n = None`（无期望类型，cjc 拒收）与 `var n = None<C>`
+                // （合法）。在 Expr::None 上记录 typed 标记（不改运行期形态）。
+                let mut typed = false;
                 if self.check(&Token::Lt) {
-                    let _type_args = self.parse_opt_type_args()?;
-                    // None<T> 仍然解析为 Expr::None，类型参数在类型检查时使用
+                    if let Some(tas) = self.parse_opt_type_args()? {
+                        typed = !tas.is_empty();
+                    }
                 }
-                Ok(Expr::None)
+                Ok(Expr::None { typed })
             }
             Some(Token::Ok) => {
                 // w85a(D13)：支持 Ok<T>(value) 显式类型实参（与 Some<T> 一致，
@@ -2092,7 +2179,29 @@ impl Parser {
                 {
                     None
                 } else {
-                    Some(Box::new(self.parse_expr()?))
+                    // w125a：`cond || return` 后换行接赋值语句（`g = g + 10`）——
+                    // 赋值不是表达式，cjc 把 `return` 视为无值返回，赋值作为下一条
+                    // 语句（b125a 实测 nl09：g=12）。此处解析出左值后发现赋值运算符
+                    // 时回退位置、按无值 return 处理（此前把 `g` 当返回值后在 `=` 处
+                    // 报「缺少语句分隔符」）。
+                    let saved_pos = self.pos;
+                    let saved_pushback = self.pushback.clone();
+                    let v = self.parse_expr()?;
+                    if matches!(
+                        self.peek(),
+                        Some(Token::Assign)
+                            | Some(Token::PlusEq)
+                            | Some(Token::MinusEq)
+                            | Some(Token::StarEq)
+                            | Some(Token::SlashEq)
+                            | Some(Token::PercentEq)
+                    ) {
+                        self.pos = saved_pos;
+                        self.pushback = saved_pushback;
+                        None
+                    } else {
+                        Some(Box::new(v))
+                    }
                 };
                 Ok(Expr::Return(value))
             }
@@ -2629,7 +2738,12 @@ impl Parser {
                                     matches!(self.peek_at(2), Some(Token::Lt))
                                         || (lower_member && matches!(self.peek_at(2), Some(Token::LParen)))
                                 }
-                                && !self.enum_names.contains(name.as_str())
+                                && (!self.enum_names.contains(name.as_str())
+                                    // w114a：枚举前缀上的显式泛型静态方法调用
+                                    // （`E<Int64>.of<String>(...)`）也必须保留类前缀实参。
+                                    // 枚举限定访问的歧义只存在于变体形态（大写成员、无
+                                    // `<`），`.member<` 必为泛型方法调用。
+                                    || matches!(self.peek_at(2), Some(Token::Lt)))
                             {
                                 if let Some(tas) = type_args.clone() {
                                     if !tas.is_empty() {
@@ -2677,6 +2791,7 @@ impl Parser {
                             param_annotated,
                             return_type: None,
                             body: Box::new(body),
+                            parenthesized: false,
                         });
                     }
                     self.expect(Token::RParen)?;
@@ -2756,7 +2871,7 @@ impl Parser {
                     }
                     // 普通括号表达式
                     self.expect(Token::RParen)?;
-                    Ok(first)
+                    Ok(mark_paren_lambda(first))
                 }
             }
             Some(Token::LBrace) => {
@@ -2769,6 +2884,7 @@ impl Parser {
                         param_annotated: vec![],
                         return_type: None,
                         body: Box::new(body),
+                            parenthesized: false,
                     });
                 }
                 // 检查是否是 Lambda: { x: T => body } 或 { x => body }（单参无类型）或 { a, b => body }（多参无类型）
@@ -2792,6 +2908,7 @@ impl Parser {
                             param_annotated,
                             return_type: None,
                             body: Box::new(body),
+                            parenthesized: false,
                         });
                     } else if matches!(&second, Some(Token::Comma)) {
                         // 多参无类型 Lambda { a, b, c => body }
@@ -2839,6 +2956,7 @@ impl Parser {
                             param_annotated: annotated,
                             return_type: None,
                             body: Box::new(body),
+                            parenthesized: false,
                         });
                     } else if matches!(&second, Some(Token::FatArrow)) {
                         // 单参无类型 Lambda { name => body }
@@ -2850,6 +2968,7 @@ impl Parser {
                             param_annotated: vec![false],
                             return_type: None,
                             body: Box::new(body),
+                            parenthesized: false,
                         });
                     }
                 }
@@ -3395,6 +3514,7 @@ impl Parser {
             param_annotated,
             return_type,
             body: Box::new(body),
+                            parenthesized: false,
         })
     }
 
@@ -3606,7 +3726,7 @@ impl Parser {
                         first
                     };
                     self.expect(Token::RParen)?;
-                    expr
+                    mark_paren_lambda(expr)
                 }
             }
             Some(Token::LBrace) if self.check(&Token::RBrace) => {
@@ -4124,7 +4244,16 @@ impl Parser {
         // 对于标识符，只有当 <Ident> 后面紧跟 > 或 , 时才认为是泛型类型实参
         // 否则（如 < range.start）视为比较运算符
         if matches!(next, Token::Ident(_)) {
-            return matches!(self.peek_at(2), Some(Token::Gt | Token::Comma));
+            if matches!(self.peek_at(2), Some(Token::Gt | Token::Comma)) {
+                return true;
+            }
+            // w114a：标识符类型实参本身带嵌套泛型实参（`m<Gen<Int64>>(...)`）时，
+            // `<` 后的第二个 token 是 `<`。此前直接判为非泛型调用，整段被当作
+            // `<`/`>` 比较链解析（调用结果静态类型退化为 Bool，`make<Box<Int64>>`
+            // 的链式调用因此读到零值）。这里落到下方配对扫描确认完整闭合。
+            if !matches!(self.peek_at(2), Some(Token::Lt)) {
+                return false;
+            }
         }
         // 显式类型实参的合法性由语义检查保证：这里还需把 `m<1>(...)`、`m<_>(...)`、
         // `m<1 + 2>(...)` 这类“<...> 后紧接调用括号”的形态识别为泛型调用，
@@ -4132,7 +4261,10 @@ impl Parser {
         //
         // 形如 `a < b > (c)` 的链式比较在仓颉中恒为类型错误（Bool 无法与其它类型比较），
         // 因此只要匹配到配对的 `>` 且其后紧跟 `(` / `{`，即可安全判定为泛型调用。
-        let mut depth: usize = 0;
+        //
+        // w114a：depth 以 1 起（当前 `<` 即外层类型实参列表），`>>` 一次关闭两层。
+        // 嵌套泛型实参（`m<Gen<Int64>>(...)`）的 `>>` 必须同时消费内层与外层。
+        let mut depth: usize = 1;
         let mut nest: usize = 0;
         let mut i = 1usize;
         loop {
@@ -4148,7 +4280,7 @@ impl Parser {
                 Some(Token::Semicolon) if nest == 0 => return false,
                 Some(Token::Lt) if nest == 0 => depth += 1,
                 Some(Token::Gt) if nest == 0 => {
-                    if depth == 0 {
+                    if depth == 1 {
                         return matches!(
                             self.peek_at(i + 1),
                             Some(Token::LParen) | Some(Token::LBrace)
@@ -4157,18 +4289,18 @@ impl Parser {
                     depth -= 1;
                 }
                 Some(Token::Shr) if nest == 0 => {
-                    // `>>` 关闭两层泛型
-                    if depth <= 1 {
-                        if depth == 0 {
-                            return matches!(
-                                self.peek_at(i + 1),
-                                Some(Token::LParen) | Some(Token::LBrace)
-                            );
-                        }
-                        depth -= 1;
-                    } else {
-                        depth -= 2;
+                    // `>>` 关闭两层泛型（内层 + 外层在此一并闭合时，下一个 token
+                    // 就是调用括号/尾随闭包）。
+                    if depth == 2 {
+                        return matches!(
+                            self.peek_at(i + 1),
+                            Some(Token::LParen) | Some(Token::LBrace)
+                        );
                     }
+                    if depth < 2 {
+                        return false;
+                    }
+                    depth -= 2;
                 }
                 _ => {}
             }
@@ -4218,6 +4350,44 @@ mod tests {
                 assert!(matches!(*end, Expr::Field { .. }), "上界应保持 a.size");
             }
             other => panic!("应提升为 Range，实际 {:?}", other),
+        }
+    }
+
+    /// w125a：表达式上下文的 `return` 后跟换行赋值语句时按无值返回处理
+    /// （b125a 实测 cjc nl09：`x != 2 || return` + 换行 `g = g + 10` → g=12）；
+    /// 同一行 `return 5` 仍为带值返回（nl07）。
+    #[test]
+    fn test_w125a_return_expr_then_assignment_line() {
+        let src = "x != 2 || return\ng = 1";
+        let tokens: Result<Vec<_>, _> = Lexer::new(src).collect();
+        let tokens = tokens.expect("lex error");
+        let mut parser = Parser::new(tokens).with_source(src);
+        let e = parser.parse_expr().expect("应解析成功");
+        match e {
+            Expr::Binary { op: BinOp::LogicalOr, right, .. } => {
+                assert!(
+                    matches!(*right, Expr::Return(None)),
+                    "换行赋值前应为无值 return，实际 {:?}",
+                    right
+                );
+            }
+            other => panic!("期望 || 表达式，实际 {:?}", other),
+        }
+
+        let src2 = "x || return 5";
+        let tokens: Result<Vec<_>, _> = Lexer::new(src2).collect();
+        let tokens = tokens.expect("lex error");
+        let mut parser = Parser::new(tokens).with_source(src2);
+        let e = parser.parse_expr().expect("应解析成功");
+        match e {
+            Expr::Binary { op: BinOp::LogicalOr, right, .. } => {
+                assert!(
+                    matches!(*right, Expr::Return(Some(_))),
+                    "同一行 return 5 应为带值返回，实际 {:?}",
+                    right
+                );
+            }
+            other => panic!("期望 || 表达式，实际 {:?}", other),
         }
     }
 

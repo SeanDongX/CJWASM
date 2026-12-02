@@ -310,6 +310,9 @@ pub enum CHIRPattern {
         enum_has_payload: bool,
         /// v65：载荷本身是嵌套枚举/嵌套 Option 时的内层 tag 判别链
         nested_checks: Vec<NestedTagCheck>,
+        /// w133a：载荷位置的常量模式（`case Some('a')` / `case A('a')`）。
+        /// 在 tag 判别通过后按常量整数比较（Rune 载荷按码点）。
+        payload_lit_checks: Vec<PayloadLitCheck>,
     },
     /// v65：`case n: T` 类型模式（subject 为 Any 盒 `[tag: i32][payload @4]`）。
     TypeTest {
@@ -351,6 +354,23 @@ pub struct PayloadBind {
 pub struct NestedTagCheck {
     pub ptr_path: Vec<u32>,
     pub discriminant: i32,
+    /// w130c：内层枚举是否为指针表示。含载荷的枚举以堆对象指针承载，tag 在
+    /// 对象 offset 0，需沿 ptr_path 取值后再解引用读取 tag（deref=true）。
+    /// 纯无载荷（nullary）枚举直接以 tag 内联存储，取到槽值即为 tag，不再解引用
+    /// （deref=false）。此前一律解引用，把内联 tag 当指针读，导致
+    /// `match (Option<E>) { case Some(A) ...; case Some(B) ... }` 中 B 误命中 A。
+    pub deref: bool,
+}
+
+/// w133a：枚举载荷位置的常量模式检查（`case Some('a')` / `case A('a')`）。
+/// `ptr_path` 语义同 [`PayloadBind::ptr_path`]；在末端指针 + `value_off` 处按
+/// `wasm_ty` 读取并与 `value` 整数比较。
+#[derive(Debug, Clone)]
+pub struct PayloadLitCheck {
+    pub ptr_path: Vec<u32>,
+    pub value_off: u32,
+    pub value: i64,
+    pub wasm_ty: wasm_encoder::ValType,
 }
 
 /// §10：`Any` 盒载荷族（对应 GC struct 的载荷字段与 wasm 槽类型）。
@@ -446,6 +466,14 @@ pub enum CHIRAnyTest {
 /// Any 盒中类实例的 tag（其余内建 tag 见 lower_expr 的 `any_builtin_tag`）。
 pub const ANY_TAG_OBJECT: i32 = 200;
 
+/// w115a：Any 盒中 Range 值的 tag。
+///
+/// Range 是堆指针 `[start:i64][end:i64][step:i64][inclusive:i64]`，无内建标量
+/// tag、也无类对象的 RTTI 头；若与类实例共用 [`ANY_TAG_OBJECT`]，`Any 盒中的
+/// Range is Range<Int64>` 无法与「任意对象」区分。故装箱为独立 tag，使 `is`
+/// 判型（及类型模式）能精确命中。
+pub const ANY_TAG_RANGE: i32 = 201;
+
 /// 元组模式的单个元素。
 #[derive(Debug, Clone)]
 pub enum CHIRTuplePatElem {
@@ -503,6 +531,10 @@ pub struct CHIRFunction {
     pub body: CHIRBlock,
     /// lowering 阶段记录的局部变量 WASM 类型（idx → wasm_ty）
     pub local_wasm_types: std::collections::HashMap<u32, ValType>,
+    /// w124a：该函数声明上的运行期整数溢出策略（`@OverflowSaturating` /
+    /// `@OverflowWrapping`）。codegen 据此在 checked 模式下选择饱和助手 /
+    /// 原生回绕指令，而非抛 OverflowException。
+    pub overflow_mode: crate::chir::lower_expr::OverflowMode,
 }
 
 /// CHIR 参数
@@ -689,6 +721,7 @@ mod tests {
             locals: vec![],
             body: CHIRBlock::empty(),
             local_wasm_types: std::collections::HashMap::new(),
+            overflow_mode: Default::default(),
         };
         assert_eq!(func.name, "test");
         assert_eq!(func.params.len(), 1);

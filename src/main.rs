@@ -354,6 +354,28 @@ fn cmd_compile(args: &[String]) {
         units.push((path_str, prog));
     }
 
+    // 6.1.2.2：静态字段初始化顺序是文件内声明顺序语义，按文件独立判定。
+    // 显式多文件编译时各文件用 parse_file_ast 仅解析，此处补做逐文件校验。
+    if multi_explicit {
+        if let Err(e) =
+            pipeline::check_static_field_init_order_per_file(units.iter().map(|(_, p)| p))
+        {
+            eprintln!("错误: {}", e);
+            std::process::exit(1);
+        }
+        // w130b：3.3.2.2(9)/(10) 跨文件初始化依赖环（cjc: file circular dependency）。
+        // 顶层/静态字段初始化式跨文件互引导致无法确定初始化顺序时拒收。
+        if units.len() > 1 {
+            let cyc_errs = pipeline::check_cross_file_initializer_cycles(&units);
+            if !cyc_errs.is_empty() {
+                for e in &cyc_errs {
+                    eprintln!("语义错误: {}", e);
+                }
+                std::process::exit(1);
+            }
+        }
+    }
+
     // w86b：多包可见性校验（显式多文件编译时生效；单包/单文件早退，零影响）。
     // 跨包引用非 public 顶层声明、跨包继承/实现 internal 或 sealed 类型应被拒绝。
     if multi_explicit && units.len() > 1 {
@@ -395,6 +417,17 @@ fn cmd_compile(args: &[String]) {
         HashSet::new()
     };
 
+    // w134a：合并前收集各文件的包声明名（merge_programs 只保留首个 package_name，
+    // 逐文件包名会丢失；包限定构造归一变需要「完整名/末段名」集合）。
+    let declared_packages: HashSet<String> = if multi_explicit {
+        units
+            .iter()
+            .filter_map(|(_, p)| p.package_name.clone())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
     let mut program = if units.len() == 1 {
         units.into_iter().next().unwrap().1
     } else {
@@ -402,6 +435,11 @@ fn cmd_compile(args: &[String]) {
         eprintln!("合并 {} 个文件...", file_count);
         pipeline::merge_programs(units.into_iter().map(|(_, p)| p).collect())
     };
+
+    // w134a：包限定构造 `pkg.Type()` 归一（多文件显式编译，合并后、语义校验前）。
+    if multi_explicit && !declared_packages.is_empty() {
+        pipeline::resolve_package_qualified_ctors(&mut program, &declared_packages);
+    }
 
     // w82c(a)：仅在显式多文件编译时对合并后的程序统一做语义校验。
     if multi_explicit {

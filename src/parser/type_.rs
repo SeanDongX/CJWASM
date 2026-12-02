@@ -553,8 +553,33 @@ impl Parser {
                     }
                 }
 
-                // 如果有多个路径段，返回限定类型
+                // 如果有多个路径段，返回限定类型。
+                // w124b：限定类型可带类型实参（A.2.4(8) `package11.Class2<IntNative>`）。
+                // 本地 AST 的 Qualified 变体不承载类型实参，兼容优先：消费并丢弃
+                // 实参列表（解析层放行，单态化仍以末段类型名解析），同时避免把
+                // `<` 泄漏到外层导致「语句之间缺少分隔符」。
                 if path.len() > 1 {
+                    if self.check(&Token::Lt) {
+                        self.advance();
+                        loop {
+                            self.parse_type()?;
+                            if self.check(&Token::Comma) {
+                                self.advance();
+                            } else if self.check(&Token::Gt) {
+                                self.advance();
+                                break;
+                            } else if self.check(&Token::Shr) {
+                                self.advance();
+                                self.pushback = Some(Token::Gt);
+                                break;
+                            } else {
+                                return self.bail(ParseError::UnexpectedToken(
+                                    self.peek().cloned().unwrap_or(Token::Comma),
+                                    "`,` 或 `>`".to_string(),
+                                ));
+                            }
+                        }
+                    }
                     return Ok(Type::Qualified(path));
                 }
 

@@ -188,6 +188,11 @@ pub enum Expr {
     TupleIndex {
         object: Box<Expr>,
         index: u32,
+        /// w126a：是否来自源码显式 `tuple.N` 写法。cjc 1.0.5 把 `.0` 视作字面量
+        /// 并在解析期拒收（"expected ';' or '<NL>', found literal '.0'"）；
+        /// 本字段仅用于 sema 拒收源码写法，解析器内部为元组解构生成的下标
+        /// 置 false（这些是合法展开，不能误拒）。cjc 的元组下标语法为 `t[0]`。
+        from_source: bool,
     },
     /// 数组字面量 [1, 2, 3]
     Array(Vec<Expr>),
@@ -251,11 +256,17 @@ pub enum Expr {
         param_annotated: Vec<bool>,
         return_type: Option<Type>,
         body: Box<Expr>,
+        /// w120a：该 λ 在源码中被一对**冗余括号**包裹（如 `({ => ... })()`）。
+        /// cjc 1.0.5 把「括号包裹的 λ 直接调用」视为非直接调用：捕获可变变量的
+        /// 此类 λ 仍拒收（`lambda capturing mutable variables needs to be called
+        /// directly`）。parser 折叠括号后需保留该信息供 sema 判定。
+        parenthesized: bool,
     },
     /// Some(value) 表达式
     Some(Box<Expr>),
-    /// None 表达式
-    None,
+    /// None 表达式；`typed` 表示源码显式给出类型实参（`None<T>`），
+    /// 供 sema 区分裸 `None`（无期望类型时拒收，cjc 1.0.5 同拒）。
+    None { typed: bool },
     /// Ok(value) 表达式
     Ok(Box<Expr>),
     /// Err(value) 表达式
@@ -557,6 +568,10 @@ pub struct ConstDef {
     pub is_mut: bool,
     /// 是否为顶层 `const`（其初始化式须为常量表达式，16.1(2)）。
     pub is_const: bool,
+    /// w117c：该顶层绑定来自第几个源文件（多文件编译时由 `merge_programs` 编号；
+    /// 单文件解析恒为 0）。用于 3.2.3.1(4)「同一文件内先定义后使用」判定——
+    /// 跨文件的顶层变量相互可见，不受声明顺序限制。
+    pub file_id: u32,
 }
 
 /// 结构体定义
@@ -584,6 +599,10 @@ pub struct StructDef {
     /// 是否为 `@C` 修饰的结构体（13.1.3.5）：隐式满足 CType，且字段/用法受
     /// C 互操作约束。语义阶段据此区分 @C 结构体与普通结构体。
     pub is_c: bool,
+    /// w119c：本类型在该源文件顶层声明序列中的序号（0 起，由 parser 的
+    /// `parse_program` 统一编号）。用于 6.1.2.2 静态字段初始化序的跨类别
+    /// （类↔结构体）交错比较；非 parser 构造处填 0（不参与该判定）。
+    pub decl_order: usize,
 }
 
 impl StructDef {
@@ -807,6 +826,10 @@ pub struct ClassDef {
     /// 主构造函数参数是否为成员变量参数（`var`/`let` 前缀），与
     /// `primary_ctor_params` 一一对应；用于校验“普通参数须在成员变量参数之前”。
     pub primary_ctor_member_flags: Vec<bool>,
+    /// w119c：本类型在该源文件顶层声明序列中的序号（0 起，由 parser 的
+    /// `parse_program` 统一编号）。用于 6.1.2.2 静态字段初始化序的跨类别
+    /// （类↔结构体）交错比较；非 parser 构造处填 0（不参与该判定）。
+    pub decl_order: usize,
 }
 
 /// 构造函数定义
@@ -946,11 +969,28 @@ pub struct Import {
     pub module_path: Vec<String>,
     /// 导入的具体项，None 表示 import * from module
     pub items: Option<Vec<String>>,
+    /// 是否为通配导入（`import a.b.*`）。用于区分通配形式与普通项导入在
+    /// 「导入包路径」计算上的差异（11.1.3(15) 自身导入判定）。
+    pub wildcard: bool,
     /// 别名，如 import foo as bar
     pub alias: Option<String>,
     /// 导入的可见性修饰符（w101b）：`public import` 会把导入项再导出
     /// （11.1.3.2(11)、11.1.3.6）；无修饰的普通 import 仅本文件可用。
     pub visibility: Visibility,
+}
+
+/// w123a：函数声明上的 `@OverflowSaturating` / `@OverflowWrapping` 属性
+/// （声明级溢出策略粒度）。cjc 1.0.5 实测：同文件仅被标注的函数采用饱和/环绕，
+/// 未标注函数保持默认（运行期抛 OverflowException）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverflowAttr {
+    /// 未标注：溢出抛 OverflowException（既有行为）。
+    #[default]
+    Normal,
+    /// `@OverflowSaturating`：溢出饱和到类型边界。
+    Saturating,
+    /// `@OverflowWrapping`：溢出按回绕求值。
+    Wrapping,
 }
 
 /// 声明位置注解/宏的收集元数据（供语义校验阶段的名字解析使用）。
@@ -968,6 +1008,13 @@ pub struct AttrMeta {
     /// 本文件是否以 `macro package` 形式声明包（宏包）。14.2.1(1)：宏声明
     /// 只能位于宏包中；非宏包（含无 package）内的宏声明为非法。
     pub is_macro_package: bool,
+    /// w123a：函数名 → 声明级溢出策略（`@OverflowSaturating`/`@OverflowWrapping`）。
+    /// 未登记的函数按 `Normal` 处理（不再整文件降级）。
+    pub overflow_funcs: std::collections::HashMap<String, OverflowAttr>,
+    /// w127b：本文件以 `public` 声明的类型别名名（2.4.1(15)：别名默认为 internal）。
+    /// `Program::type_aliases` 的 AST 形态不保留可见性，故在此持久化，供跨包
+    /// 可见性判定使用（internal 别名跨包不可见）。
+    pub public_type_aliases: std::collections::HashSet<String>,
 }
 
 impl AttrMeta {
@@ -977,6 +1024,8 @@ impl AttrMeta {
         self.macro_decls.extend(other.macro_decls);
         self.used_decl_attrs.extend(other.used_decl_attrs);
         self.is_macro_package |= other.is_macro_package;
+        self.overflow_funcs.extend(other.overflow_funcs);
+        self.public_type_aliases.extend(other.public_type_aliases);
     }
 }
 

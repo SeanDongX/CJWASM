@@ -14,6 +14,50 @@ mod w82c_tests;
 mod w94b_tests;
 #[cfg(test)]
 mod w111a_tests;
+#[cfg(test)]
+mod w113a_tests;
+#[cfg(test)]
+mod w115a_tests;
+#[cfg(test)]
+mod w117a_tests;
+#[cfg(test)]
+mod w118a_tests;
+#[cfg(test)]
+mod w119c_tests;
+#[cfg(test)]
+mod w118c_tests;
+#[cfg(test)]
+mod w118b_tests;
+#[cfg(test)]
+mod w119a_tests;
+#[cfg(test)]
+mod w120a_tests;
+#[cfg(test)]
+mod w121c_tests;
+#[cfg(test)]
+mod w122a_tests;
+#[cfg(test)]
+mod w123b_tests;
+#[cfg(test)]
+mod w126a_tests;
+#[cfg(test)]
+mod w124c_tests;
+#[cfg(test)]
+mod w125b_tests;
+#[cfg(test)]
+mod w126b_tests;
+#[cfg(test)]
+mod w127b_tests;
+#[cfg(test)]
+mod w127c_tests;
+#[cfg(test)]
+mod w128c_tests;
+#[cfg(test)]
+mod w128b_tests;
+#[cfg(test)]
+mod w123a_tests;
+#[cfg(test)]
+mod w130c_tests;
 use std::collections::HashMap;
 
 /// 语义分析上下文：保存预分析推断出的类型信息
@@ -279,8 +323,9 @@ pub fn infer_expr(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
         Expr::Integer(_) => Some(Type::Int64),
         // 带后缀整数字面量的类型由后缀决定（如 `1u8` → UInt8）。
         Expr::IntegerSuffixed(_, s) => Some(s.ty()),
-        // 超 i64::MAX 的十进制字面量默认按 Int64 处理（上下文由声明/实参推断）。
-        Expr::IntegerOverflow(_, _) => Some(Type::Int64),
+        // 超 i64::MAX 的十进制字面量默认按 Int64 处理（上下文由声明/实参推断）；
+        // w126b：带显式后缀时按后缀定型（`9223372036854775808u64` → UInt64）。
+        Expr::IntegerOverflow(_, s) => Some(s.map(|s| s.ty()).unwrap_or(Type::Int64)),
         Expr::Float(_) => Some(Type::Float64),
         Expr::Float32(_) => Some(Type::Float32),
         Expr::FloatSuffixed(_, s) => Some(s.ty()),
@@ -297,7 +342,7 @@ pub fn infer_expr(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
         Expr::Ok(inner) => infer_expr(inner, known)
             .map(|t| Type::Result(Box::new(t), Box::new(Type::String))),
         Expr::Err(_) => Some(Type::Result(Box::new(Type::Int64), Box::new(Type::String))),
-        Expr::None => None,
+        Expr::None { .. } => None,
 
         // ── 构造函数 / 结构体 ─────────────────────────────────────────────────
         Expr::StructInit { name, type_args, .. } => {
@@ -356,7 +401,20 @@ pub fn infer_expr(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
         Expr::Unary { op, expr } => {
             use crate::ast::UnaryOp;
             match op {
-                UnaryOp::Not => Some(Type::Bool),
+                // w131c：整数上的 `!` 为按位取反，结果类型同操作数。
+                UnaryOp::Not => match infer_expr(expr, known) {
+                    Some(t @ (Type::Int8
+                        | Type::Int16
+                        | Type::Int32
+                        | Type::Int64
+                        | Type::IntNative
+                        | Type::UInt8
+                        | Type::UInt16
+                        | Type::UInt32
+                        | Type::UInt64
+                        | Type::UIntNative)) => Some(t),
+                    _ => Some(Type::Bool),
+                },
                 _ => infer_expr(expr, known),
             }
         }
@@ -527,6 +585,10 @@ pub fn validate_program_with_cross_package(
     check_local_function_redefinitions(program, &mut errors);
     // 3.2.3.1(4)：顶层变量须先定义后使用（初始化式不得引用其后声明的顶层变量）。
     check_top_level_const_ordering(program, &mut errors);
+    // w117c：3.3.2.2(9)/(10)：跨文件顶层变量初始化不得形成文件级循环依赖。
+    check_top_level_cross_file_init_cycles(program, &mut errors);
+    // w128b：class/interface 继承链不得成环（cjc: inheritance cycle detected）。
+    check_inheritance_cycles(program, &mut errors);
     // 3.2.3.2(3)/(6)：局部变量 / 局部函数先使用后声明。
     check_use_before_declaration(program, &mut errors);
     // 3.2.3.3(1)：类型的成员名仅在类型内部可见；顶层自由函数不能无资格引用
@@ -610,6 +672,9 @@ pub fn validate_program_with_cross_package(
         // w93b(NS1)：显式 super(...) 的实参个数不得超过父类构造函数的形参个数
         // （无显式父类时父类为 Object，init 无参 → super(x) 非法）。
         check_super_call_arity(cls, &index, &mut errors);
+        // w128c：显式 super(...) 的字面量实参类别须与父类构造函数形参相容
+        // （cjc 1.0.5：`class D <: B<Int64> { init() { super("x") } }` 拒收）。
+        check_super_call_arg_categories(cls, &index, &mut errors);
         check_ctor_param_order(cls, &mut errors);
         // 6.1.2.1(55)：构造函数返回前须初始化全部实例成员变量。
         check_ctor_definite_assignment(cls, &mut errors);
@@ -782,6 +847,8 @@ pub fn validate_program_with_cross_package(
     check_interface_abstract_static_calls(program, &index, &mut errors);
     // 6.2.3.1(6)/6.2.4.1(9)：多父接口同名默认实现冲突须由子类型自行实现。
     check_interface_default_conflicts(program, &index, &mut errors);
+    // 6.2.3(3)：继承的同名同签名函数成员返回类型须相同或互为子类型（w124c）。
+    check_interface_inherited_return_conflicts(program, &mut errors);
     // 6.2.2.2(7)：接口默认实现不能通过 super 访问。
     check_super_interface_default(program, &index, &mut errors);
 
@@ -810,6 +877,8 @@ pub fn validate_program_with_cross_package(
     check_ctor_cycles(program, &index, &mut errors);
     // 6.1.2(1)：本地类实例/类型上访问不存在的成员。
     check_local_class_member_existence(program, &index, &mut errors);
+    // w126a：源码级拒收（显式 tuple.N / 泛型形参构造 T()）。
+    check_source_syntax_rejections(program, &mut errors);
     // 2.1.10.4/6.1.2(1)：封闭程序内结构体实例访问不存在的成员。
     check_struct_member_existence(program, &index, &mut errors);
     // 2.1.10.4/6.1.2(1)：以值类型字段名做函数调用。
@@ -900,6 +969,14 @@ pub fn validate_program_with_cross_package(
 
     // 7.1(4)：as 的目标泛型类型必须带类型实参。
     check_as_generic_without_args(program, &index, &mut errors);
+
+    // w113a（n01）：`is` 的右操作数若是泛型类型，必须带类型实参
+    // （bare `x is E` → cjc: generic type should be used with type argument）。
+    check_is_generic_type_args(program, &index, &mut errors);
+
+    // w113a（n06）：static 字段不能依赖所属类型的泛型形参
+    // （cjc: static member cannot depend on generic parameter）。
+    check_static_field_no_type_param(program, &mut errors);
 
     // A.2.4(8)：局部变量类型标注中的用户泛型类型必须带类型实参（`var v: Class2`）。
     check_declared_generic_type_args(program, &index, &mut errors);
@@ -1970,7 +2047,7 @@ fn scan_mut_capture_expr(
         Expr::Return(Some(x)) => {
             scan_mut_capture_expr(x, fields, locals, in_lambda, false, errors)
         }
-        Expr::Return(None) | Expr::None => {}
+        Expr::Return(None) | Expr::None { .. } => {}
         Expr::Range {
             start, end, step, ..
         } => {
@@ -2044,7 +2121,7 @@ impl ConstDeclCtx {
             | Expr::Bool(_)
             | Expr::Rune(_)
             | Expr::String(_)
-            | Expr::None => true,
+            | Expr::None { .. } => true,
             Expr::Interpolate(_) => false,
             Expr::Var(name) => {
                 if name == "this" || name == "super" {
@@ -2306,6 +2383,15 @@ fn check_const_declarations(program: &Program, errors: &mut Vec<SemanticError>) 
             continue;
         }
         if let Some((ty, _)) = f.name.rsplit_once('.') {
+            // w125b：仅“实例”成员函数（带 this/self 接收者）要求类型定义 const init；
+            // `static const func` 无实例，不受 16.4 该约束（如 16_04_a04_01 的 S.f）。
+            let is_instance = f
+                .params
+                .iter()
+                .any(|p| p.name == "this" || p.name == "self");
+            if !is_instance {
+                continue;
+            }
             if let Some(st) = program.structs.iter().find(|s| s.name == ty) {
                 if !st.inits.iter().any(|i| i.is_const) {
                     errors.push(SemanticError {
@@ -3379,23 +3465,27 @@ fn type_display(ty: &Type) -> String {
 /// `Program.constants` 保留顶层 `let/var/const` 的源码顺序。若某个顶层变量的
 /// 初始化式引用了在它**之后**才声明的顶层变量，即为“使用前未定义”。
 /// 仅比较“同属 `constants` 的名字”，函数/类型/导入名不参与，避免误报。
+///
+/// w117c：该规则仅在同一源文件内生效（3.2.3.1(3)：其它文件的顶层变量在整包
+/// 可见，不受声明顺序限制）。多文件合并时 `file_id` 标记来源文件，仅当引用
+/// 双方来自同一文件时才判定。
 fn check_top_level_const_ordering(program: &Program, errors: &mut Vec<SemanticError>) {
     if program.constants.len() < 2 {
         return;
     }
-    let position: HashMap<&str, usize> = program
+    let position: HashMap<&str, (usize, u32)> = program
         .constants
         .iter()
         .enumerate()
-        .map(|(i, c)| (c.name.as_str(), i))
+        .map(|(i, c)| (c.name.as_str(), (i, c.file_id)))
         .collect();
     let mut reported: HashSet<(usize, String)> = HashSet::new();
     for (i, c) in program.constants.iter().enumerate() {
         let mut refs: Vec<String> = Vec::new();
         collect_expr_direct_refs(&c.init, &mut refs);
         for r in refs {
-            if let Some(&j) = position.get(r.as_str()) {
-                if j > i && reported.insert((i, r.clone())) {
+            if let Some(&(j, ref_file)) = position.get(r.as_str()) {
+                if j > i && ref_file == c.file_id && reported.insert((i, r.clone())) {
                     errors.push(SemanticError {
                         message: format!(
                             "顶层变量 '{}' 的初始化引用了其后才声明的顶层变量 '{}'（3.2.3.1(4)）",
@@ -3406,6 +3496,211 @@ fn check_top_level_const_ordering(program: &Program, errors: &mut Vec<SemanticEr
             }
         }
     }
+}
+
+/// w117c：3.3.2.2(9)/(10) 顶层变量的初始化不得在**多个源文件之间形成循环依赖**
+/// （编译器无法为全局变量确定初始化顺序）。
+///
+/// 跨文件的顶层变量相互可见（3.2.3.1(3)），初始化式可引用其它文件的顶层变量
+/// ——只要文件级依赖可拓扑排序；一旦多个文件相互依赖（如 a.cj 的 `x = y` 依赖
+/// b.cj 的 y，而 b.cj 的 `y = x` 又依赖 a.cj 的 x），即报错。单文件内部的前向
+/// 引用由 [`check_top_level_const_ordering`] 负责，本检查只处理跨文件边。
+fn check_top_level_cross_file_init_cycles(program: &Program, errors: &mut Vec<SemanticError>) {
+    if program.constants.len() < 2 {
+        return;
+    }
+    // 顶层变量名 → 声明所在文件（同名多处声明时无法确定，跳过）。
+    let mut decl_file: HashMap<&str, Option<u32>> = HashMap::new();
+    for c in &program.constants {
+        match decl_file.get(c.name.as_str()) {
+            None => {
+                decl_file.insert(c.name.as_str(), Some(c.file_id));
+            }
+            Some(_) => {
+                decl_file.insert(c.name.as_str(), None);
+            }
+        }
+    }
+    // 文件级依赖图：file → 其初始化式引用的其它文件集合。
+    let mut edges: HashMap<u32, HashSet<u32>> = HashMap::new();
+    let mut files: HashSet<u32> = HashSet::new();
+    for c in &program.constants {
+        files.insert(c.file_id);
+        let mut refs: Vec<String> = Vec::new();
+        collect_expr_direct_refs(&c.init, &mut refs);
+        for r in refs {
+            if let Some(Some(g)) = decl_file.get(r.as_str()) {
+                if *g != c.file_id {
+                    edges.entry(c.file_id).or_default().insert(*g);
+                }
+            }
+        }
+    }
+    // 找出位于环中的文件（DFS 着色）。
+    let mut color: HashMap<u32, u8> = HashMap::new(); // 0=白 1=灰 2=黑
+    let mut in_cycle: HashSet<u32> = HashSet::new();
+    fn dfs(
+        f: u32,
+        edges: &HashMap<u32, HashSet<u32>>,
+        color: &mut HashMap<u32, u8>,
+        stack: &mut Vec<u32>,
+        in_cycle: &mut HashSet<u32>,
+    ) {
+        color.insert(f, 1);
+        stack.push(f);
+        if let Some(nexts) = edges.get(&f) {
+            let mut list: Vec<u32> = nexts.iter().copied().collect();
+            list.sort_unstable();
+            for g in list {
+                match color.get(&g).copied().unwrap_or(0) {
+                    0 => dfs(g, edges, color, stack, in_cycle),
+                    1 => {
+                        // 回边：从 g 在栈中的位置到栈顶的结点都在环里。
+                        if let Some(pos) = stack.iter().position(|&x| x == g) {
+                            for &n in &stack[pos..] {
+                                in_cycle.insert(n);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        color.insert(f, 2);
+    }
+    let mut order: Vec<u32> = files.iter().copied().collect();
+    order.sort_unstable();
+    for f in order {
+        if color.get(&f).copied().unwrap_or(0) == 0 {
+            let mut stack = Vec::new();
+            dfs(f, &edges, &mut color, &mut stack, &mut in_cycle);
+        }
+    }
+    if !in_cycle.is_empty() {
+        // 环内文件的顶层变量名（排序保证确定性）。
+        let mut names: Vec<&str> = program
+            .constants
+            .iter()
+            .filter(|c| in_cycle.contains(&c.file_id))
+            .map(|c| c.name.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        errors.push(SemanticError {
+            message: format!(
+                "顶层变量的初始化在多个源文件间存在循环依赖（3.3.2.2(9)）：{}",
+                names.join(", ")
+            ),
+        });
+    }
+}
+
+/// w128b：class/interface 继承链不得成环。
+///
+/// cjc 1.0.5 实测：`interface A <: B { }` 与 `interface B <: A { }`（同文件或
+/// 跨文件）报 `inheritance cycle detected: 'A->B->A'`。此处只取“继承”边——
+/// 接口的 `parents` 与类的 `extends`（`implements` 是实现而非继承，不参与；
+/// 接口只能继承接口已由 6.2.3(1) 单独判定，故 class→interface 链不会回到
+/// class）。同名声明出现多份（多文件多包合并）时该名视为歧义节点，跳过，避免
+/// 把不同包中的同名类型误连。DFS 着色找环，按字典序最小旋转规范化后去重。
+fn check_inheritance_cycles(program: &Program, errors: &mut Vec<SemanticError>) {
+    let mut graph: HashMap<String, Vec<String>> = HashMap::new();
+    let mut ambiguous: HashSet<String> = HashSet::new();
+    let mut add = |name: &str, parents: Vec<String>| {
+        if graph.contains_key(name) {
+            ambiguous.insert(name.to_string());
+        } else {
+            graph.insert(name.to_string(), parents);
+        }
+    };
+    for i in &program.interfaces {
+        add(&i.name, i.parents.clone());
+    }
+    for c in &program.classes {
+        if let Some(p) = &c.extends {
+            add(&c.name, vec![p.clone()]);
+        }
+    }
+    let mut nodes: Vec<String> = graph.keys().cloned().collect();
+    nodes.sort();
+    let mut color: HashMap<String, u8> = HashMap::new(); // 0/缺省=白 1=灰 2=黑
+    let mut stack: Vec<String> = Vec::new();
+    let mut reported: HashSet<String> = HashSet::new();
+    for n in nodes {
+        if color.get(&n).copied().unwrap_or(0) == 0 {
+            inheritance_cycle_dfs(
+                &n,
+                &graph,
+                &ambiguous,
+                &mut color,
+                &mut stack,
+                &mut reported,
+                errors,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inheritance_cycle_dfs(
+    node: &str,
+    graph: &HashMap<String, Vec<String>>,
+    ambiguous: &HashSet<String>,
+    color: &mut HashMap<String, u8>,
+    stack: &mut Vec<String>,
+    reported: &mut HashSet<String>,
+    errors: &mut Vec<SemanticError>,
+) {
+    color.insert(node.to_string(), 1);
+    stack.push(node.to_string());
+    if let Some(parents) = graph.get(node) {
+        let mut ps: Vec<&String> = parents.iter().collect();
+        ps.sort();
+        ps.dedup();
+        for p in ps {
+            if ambiguous.contains(p.as_str()) || !graph.contains_key(p.as_str()) {
+                continue;
+            }
+            match color.get(p.as_str()).copied().unwrap_or(0) {
+                0 => inheritance_cycle_dfs(
+                    p, graph, ambiguous, color, stack, reported, errors,
+                ),
+                1 => {
+                    if let Some(pos) = stack.iter().position(|x| x == p) {
+                        let chain: Vec<String> = stack[pos..].to_vec();
+                        let key = canonical_inheritance_cycle(&chain);
+                        if reported.insert(key.clone()) {
+                            errors.push(SemanticError {
+                                message: format!(
+                                    "检测到继承循环（inheritance cycle detected）：'{}'（3.2.3.1(2)）",
+                                    key
+                                ),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    stack.pop();
+    color.insert(node.to_string(), 2);
+}
+
+/// 把环路径（栈上自环起点到当前结点）规范化为 `A->B->...->A`，并旋转到
+/// 字典序最小结点开头，保证同一环不同起点只报告一次。
+fn canonical_inheritance_cycle(cycle: &[String]) -> String {
+    let mut nodes: Vec<&str> = cycle.iter().map(|s| s.as_str()).collect();
+    if let Some(min_pos) = (0..nodes.len()).min_by_key(|&i| nodes[i]) {
+        nodes.rotate_left(min_pos);
+    }
+    let mut key = nodes.join("->");
+    if let Some(first) = nodes.first() {
+        key.push_str("->");
+        key.push_str(first);
+    }
+    key
 }
 
 /// 3.1(3)：变量、函数、类型别名与类型声明在顶层共享同一命名空间，跨类别同名即冲突。
@@ -3493,6 +3788,7 @@ fn check_top_level_name_collisions(program: &Program, errors: &mut Vec<SemanticE
         record(&mut seen, name, "type", "type 别名", report_same_kind, errors);
     }
 }
+
 
 // ─── 03 章：保留关键字不得用作声明名 ───────────────────────────────────────
 
@@ -4119,6 +4415,9 @@ fn walk_stmt_for_dups(
             // 形参自引用式遮蔽（如 std 中常见的 `var low = low`）：最外层作用域内
             // 新声明与形参同名，且初始化表达式直接引用该同名形参时视为合法。
             // 这保留了 a10_02 类（`var x = 1` 遮蔽形参）的拒绝，同时不误伤 std。
+            // w119b 备注：cjc 1.0.5 实测 `var x = x` 亦报 redefinition，但官方
+            // std 的 sync/sync.cj 使用该写法且 run_std 门禁要求其可编译，故保留豁免
+            //（记为已知 GAP，见 batch-119 w119b followups）。
             if scopes.len() == 1 {
                 let mut value_refs = Vec::new();
                 collect_expr_direct_refs(value, &mut value_refs);
@@ -4703,6 +5002,7 @@ fn is_builtin_user_attr(name: &str) -> bool {
             | "Derive"
             | "Annotation"
             | "OverflowWrapping"
+            | "OverflowSaturating"
             | "CallingConv"
             | "Deprecated"
             | "Frozen"
@@ -5615,6 +5915,13 @@ fn collect_global_identifiers(program: &Program) -> HashSet<String> {
         }
         if let Some(items) = &imp.items {
             for it in items {
+                // w129b：完全分组写法保留点分项（`p.AuxTestA0201`），末段才是
+                // 裸名绑定；同时保留完整串以免影响现有按全串比对的使用点。
+                if let Some(seg) = it.rsplit('.').next() {
+                    if !seg.is_empty() && seg != "*" {
+                        g.insert(seg.to_string());
+                    }
+                }
                 g.insert(it.clone());
             }
         } else if let Some(last) = imp.module_path.last() {
@@ -5626,6 +5933,14 @@ fn collect_global_identifiers(program: &Program) -> HashSet<String> {
         "Err",
     ] {
         g.insert(b.to_string());
+    }
+    // w127c：内建 Ordering 的无载荷变体在表达式/模式中可裸名使用（cjc 1.0.5
+    // 实测），属顶层可见标识符，不应被“使用前未声明/已离开作用域”误判。
+    // 用户自定义同名枚举时以其声明为准，不注入。
+    if !program.enums.iter().any(|e| e.name == "Ordering") {
+        for v in ["LT", "EQ", "GT"] {
+            g.insert(v.to_string());
+        }
     }
     g
 }
@@ -6248,7 +6563,7 @@ fn collect_expr_nested_local_names(expr: &Expr, out: &mut HashSet<String>) {
 }
 
 /// 收集语句直接表达式中的标识符引用（不进入嵌套块 / lambda / match 分支）。
-fn collect_stmt_direct_refs(stmt: &Stmt, out: &mut Vec<String>) {
+pub(crate) fn collect_stmt_direct_refs(stmt: &Stmt, out: &mut Vec<String>) {
     match stmt {
         Stmt::Let { value, .. } | Stmt::Var { value, .. } => collect_expr_direct_refs(value, out),
         Stmt::Const { value, .. } => collect_expr_direct_refs(value, out),
@@ -6272,7 +6587,7 @@ fn collect_stmt_direct_refs(stmt: &Stmt, out: &mut Vec<String>) {
     }
 }
 
-fn collect_expr_direct_refs(expr: &Expr, out: &mut Vec<String>) {
+pub(crate) fn collect_expr_direct_refs(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Var(name) => out.push(name.clone()),
         Expr::Call {
@@ -6484,6 +6799,54 @@ fn check_class(cls: &ClassDef, index: &ProgramIndex<'_>, errors: &mut Vec<Semant
     // 接口实现完整性
     check_interface_implementation(cls, index, errors);
 
+    // w127b：标准库 Comparable<T> 的实现完整性（缺 compare 应拒收）。
+    {
+        let args_of = |name: &str| -> Vec<Type> {
+            cls.supertype_args
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, a)| a.clone())
+                .unwrap_or_default()
+        };
+        let mut direct: Vec<(String, Vec<Type>)> = Vec::new();
+        if let Some(p) = cls.extends.clone() {
+            direct.push((p.clone(), args_of(&p)));
+        }
+        for i in &cls.implements {
+            direct.push((i.clone(), args_of(i)));
+        }
+        // w128b：`compare` 的存在性 + 声明返回类型（缺省 None 视为未标注）。
+        let mut compare_ret: Option<Option<Type>> = None;
+        if let Some(m) = cls
+            .methods
+            .iter()
+            .find(|m| qualified_base_name(&m.func.name) == "compare")
+        {
+            compare_ret = Some(m.func.return_type.clone());
+        }
+        if compare_ret.is_none() {
+            if let Some(exts) = index.extends.get(cls.name.as_str()) {
+                if let Some(f) = exts
+                    .iter()
+                    .find(|f| qualified_base_name(&f.name) == "compare")
+                {
+                    compare_ret = Some(f.return_type.clone());
+                }
+            }
+        }
+        if compare_ret.is_none() {
+            if let Some(ps) = collect_parent_methods(cls, index) {
+                if let Some(p) = ps
+                    .iter()
+                    .find(|p| qualified_base_name(&p.sig.name) == "compare")
+                {
+                    compare_ret = Some(p.sig.ret.clone());
+                }
+            }
+        }
+        check_comparable_implementation(&cls.name, &direct, compare_ret, index, errors);
+    }
+
     // 6.2.4.1(9)：抽象类也不能依赖多个父接口的默认实现（无体声明不算实现）。
     if cls.is_abstract {
         check_abstract_class_default_conflicts(cls, index, errors);
@@ -6538,11 +6901,14 @@ fn check_member_modifiers(cls: &ClassDef, errors: &mut Vec<SemanticError>) {
         // 6.1.2.4(12)：抽象实例成员函数默认具有 open 语义，无体成员函数（抽象类中）
         // 同样须显式 public/protected。
         // 属性访问器（__get_/__set_）不适用本规则：open 属性由属性声明自身约束。
-        // 对 `abstract open class` 的无体成员保守放行（项目方言示例依赖隐式 public，
-        // 正测试红线优先）；只对非 open 的抽象类强制该可见性约束。
-        let open_semantics = m.is_open
-            || m.is_abstract
-            || (cls.is_abstract && !cls.is_open && !m.has_body);
+        // w131b：cjc 1.0.5 实测——显式 open 的具体成员仅当所在类为 open/abstract
+        // 时才要求 public/protected（终态类中的 open 无意义但被容忍）；抽象成员（含
+        // 抽象类中无体的隐式 open 成员）仍一律要求。`abstract open class` 中无体且无
+        // open 关键字的成员沿用既有放行路径（项目方言示例依赖隐式 public）。
+        let implicit_abstract_open =
+            m.is_abstract || (cls.is_abstract && !cls.is_open && !m.has_body);
+        let explicit_open_in_open_class = m.is_open && (cls.is_open || cls.is_abstract);
+        let open_semantics = implicit_abstract_open || explicit_open_in_open_class;
         if open_semantics
             && !is_static
             && !is_property_method_name(&sig.name)
@@ -6640,6 +7006,13 @@ fn member_base_name(name: &str) -> &str {
     name.strip_prefix("__get_")
         .or_else(|| name.strip_prefix("__set_"))
         .unwrap_or(name)
+}
+
+/// w127b：成员函数全名（`Type.method` / `Interface.method`）的末段基名
+/// （再去掉 getter/setter 前缀）。类/扩展/枚举成员名在 AST 中带类型前缀，
+/// 接口方法名可能不带；统一取末段后可比较。
+fn qualified_base_name(name: &str) -> &str {
+    member_base_name(name.rsplit('.').next().unwrap_or(name))
 }
 
 /// 沿字段/可选链回溯到表达式根的变量名或枚举类型名。
@@ -9457,6 +9830,87 @@ fn check_super_call_arity(
     }
 }
 
+/// w128c：显式 `super(...)` 的位置实参类别须与父类构造函数形参相容。
+///
+/// cjc 1.0.5 实测：`class D <: B<Int64> { init() { super("x") } }` 编译拒收
+/// （此前 cjwasm 过接受）。本检查只对字面量实参与可直接分类的形参类型做保守
+/// 比较：泛型形参经子类 `supertype_args` 替换后参与比较；无法分类的表达式或
+/// 类型一律跳过（不引入误报）。同名多构造函数时任一候选相容即通过。
+fn check_super_call_arg_categories(
+    cls: &ClassDef,
+    index: &ProgramIndex<'_>,
+    errors: &mut Vec<SemanticError>,
+) {
+    let Some(parent_name) = cls.extends.as_deref() else {
+        return;
+    };
+    let Some(parent) = index.classes.get(parent_name).copied() else {
+        return;
+    };
+    // 子类 `<: 父类<...>>` 的类型实参替换表：父类类型形参 → 实参。
+    let mut subst: HashMap<String, Type> = HashMap::new();
+    if let Some((_, sargs)) = cls.supertype_args.iter().find(|(n, _)| n == parent_name) {
+        for (p, a) in parent.type_params.iter().zip(sargs.iter()) {
+            subst.insert(p.clone(), a.clone());
+        }
+    }
+    let candidates: Vec<Vec<Param>> = if parent.inits.is_empty() {
+        vec![parent.primary_ctor_params.clone()]
+    } else {
+        parent.inits.iter().map(|i| i.params.clone()).collect()
+    };
+    for init in &cls.inits {
+        walk_stmts(&init.body, &mut |e| {
+            let Expr::SuperCall { method, args, named_args } = e else {
+                return;
+            };
+            if method != "init" || !named_args.is_empty() || args.is_empty() {
+                return;
+            }
+            let compatible = candidates.iter().any(|params| {
+                let positional: Vec<&Param> = params.iter().filter(|p| !p.is_named).collect();
+                if positional.len() < args.len() {
+                    return false;
+                }
+                args.iter().enumerate().all(|(i, a)| {
+                    let expected = subst_type(&positional[i].ty, &subst);
+                    super_arg_category_compatible(a, &expected)
+                })
+            });
+            if !compatible {
+                errors.push(SemanticError {
+                    message: format!(
+                        "super(...) 的实参类型与父类 '{}' 构造函数形参不兼容（6.1.2.1）",
+                        parent_name
+                    ),
+                });
+            }
+        });
+    }
+}
+
+/// w128c：字面量实参类别与期望类型类别是否相容（无法分类时保守视为相容）。
+fn super_arg_category_compatible(arg: &Expr, expected: &Type) -> bool {
+    let arg_cat = match arg {
+        Expr::Integer(_) | Expr::IntegerSuffixed(_, _) | Expr::IntegerOverflow(_, _) => 0u8,
+        Expr::Float(_) | Expr::Float32(_) | Expr::FloatSuffixed(_, _) => 1,
+        Expr::String(_) => 2,
+        Expr::Bool(_) => 3,
+        Expr::Rune(_) => 4,
+        _ => return true,
+    };
+    let ty_cat = match expected {
+        Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntNative
+        | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::UIntNative => 0,
+        Type::Float16 | Type::Float32 | Type::Float64 => 1,
+        Type::String => 2,
+        Type::Bool => 3,
+        Type::Rune => 4,
+        _ => return true,
+    };
+    arg_cat == ty_cat
+}
+
 /// 6.1.2.1(48)：没有显式构造函数的非抽象类，若存在没有初始值的实例成员变量，
 /// 隐式无参构造函数无法完成初始化，属于非法声明。
 ///
@@ -10008,7 +10462,7 @@ impl<'a, 'i> InstantiationScan<'a, 'i> {
             | Expr::Var(_)
             | Expr::GenericFunctionRef { .. }
             | Expr::SuperFieldAccess { .. }
-            | Expr::None
+            | Expr::None { .. }
             | Expr::Return(None)
             | Expr::Break
             | Expr::Continue => {}
@@ -10250,10 +10704,20 @@ fn check_extend_interface_implementation<'a>(
             continue;
         };
         if parents.iter().any(|p| p.abstract_) {
-            check_abstract_methods_implemented(target, own, &parents, index, errors);
+            let direct: Vec<(String, Vec<Type>)> =
+                supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
+            check_abstract_methods_implemented(
+                target, own, &parents, index, errors, &direct,
+            );
         } else {
             // 6.2.4.1(9)：多接口默认实现冲突同样适用于 extend 实现。
-            check_multiple_default_conflicts(target, &own, &parents, index, errors, "类型");
+            // w119b：直接父接口名单用于菱形路径检查（经不同父接口路径继承同一
+            // 默认实现同样要求自行实现）。
+            let direct: Vec<(String, Vec<Type>)> =
+                supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
+            check_multiple_default_conflicts(
+                target, &own, &parents, index, errors, "类型", &direct,
+            );
         }
     }
 }
@@ -10693,7 +11157,27 @@ fn check_interface_default_inheritance(
         .filter(|m| m.default_body.is_some() && !is_synthetic_member(&m.name))
         .map(sig_of_interface_method)
         .collect();
-    check_multiple_default_conflicts(&iface.name, &own_defaults, &parents, index, errors, "接口");
+    let direct: Vec<(String, Vec<Type>)> = iface
+        .parents
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let args = match iface.parent_types.get(i) {
+                Some(Type::Struct(_, a)) => a.clone(),
+                _ => Vec::new(),
+            };
+            (n.clone(), args)
+        })
+        .collect();
+    check_multiple_default_conflicts(
+        &iface.name,
+        &own_defaults,
+        &parents,
+        index,
+        errors,
+        "接口",
+        &direct,
+    );
 }
 
 /// 6.2.3(4)/(5)：同一接口不得被以相同泛型实参直接继承多次
@@ -12842,6 +13326,7 @@ fn check_abstract_methods_implemented(
     parents: &[ParentMethod],
     index: &ProgramIndex<'_>,
     errors: &mut Vec<SemanticError>,
+    direct_iface_args: &[(String, Vec<Type>)],
 ) {
     // 真实实现：实现类型自身的方法 + 父类（非接口）方法 + extend 方法。
     let mut real_impls: Vec<Sig> = own_impls;
@@ -12910,7 +13395,40 @@ fn check_abstract_methods_implemented(
 
     // 多个接口为同名同签名的成员提供默认实现时，实现类型不能依赖继承默认实现
     // （6.2.4.1(9)）。
-    check_multiple_default_conflicts(owner, &real_impls, parents, index, errors, "类型");
+    check_multiple_default_conflicts(
+        owner,
+        &real_impls,
+        parents,
+        index,
+        errors,
+        "类型",
+        direct_iface_args,
+    );
+}
+
+/// w119b：class 的直接接口父类型名单（`extends` 位置若为接口也计入，其后接
+/// `implements` 列表）。用于默认实现的菱形路径冲突检查。
+fn class_direct_interfaces(
+    cls: &ClassDef,
+    index: &ProgramIndex<'_>,
+) -> Vec<(String, Vec<Type>)> {
+    let args_of = |name: &str| -> Vec<Type> {
+        cls.supertype_args
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    if let Some(p) = cls.extends.as_deref() {
+        if index.interfaces.contains_key(p) {
+            out.push((p.to_string(), args_of(p)));
+        }
+    }
+    for name in &cls.implements {
+        out.push((name.clone(), args_of(name)));
+    }
+    out
 }
 
 /// 多个父接口为同名同签名成员提供默认实现时，实现类型（class/struct/enum）或
@@ -12925,6 +13443,7 @@ fn check_multiple_default_conflicts(
     index: &ProgramIndex<'_>,
     errors: &mut Vec<SemanticError>,
     kind: &str,
+    direct_iface_args: &[(String, Vec<Type>)],
 ) {
     let mut defaults: HashMap<(String, String, bool), (HashSet<String>, Sig)> = HashMap::new();
     for p in parents {
@@ -12970,6 +13489,147 @@ fn check_multiple_default_conflicts(
             });
         }
     }
+
+    // w119b：默认实现的“菱形”路径冲突。即使同一默认成员只由一个祖父接口声明，
+    // 经两条及以上**直接父接口路径**继承时（`class D <: B & C`，B/C 都继承 A
+    // 的默认体且 D 未覆写），实现类型同样必须自行实现（cjc 实测：
+    // `interface function 'm' must be implemented in 'D'`）。collect_parent_methods
+    // 按接口名去重，路径信息丢失，故此处按直接父接口分别展开闭包判定。
+    if direct_iface_args.len() >= 2 {
+        let mut providers: HashMap<(String, String, bool), (Vec<&str>, Sig)> = HashMap::new();
+        for (root, root_args) in direct_iface_args {
+            let Some(root_def) = index.interfaces.get(root.as_str()) else {
+                continue;
+            };
+            // w122a：按调用点写出的父接口类型实参（`class C <: I1<Int64> & I2<Int64>`）
+            // 代入默认实现签名——否则泛型接口的默认成员签名仍带 TypeParam（`#0`），
+            // 类自身已提供的具体实现被误判为缺失，产生虚假的“多默认实现冲突”。
+            for (key, sig) in iface_path_defaults(root_def, root_args, index) {
+                let e = providers
+                    .entry(key)
+                    .or_insert_with(|| (Vec::new(), sig));
+                if !e.0.contains(&root.as_str()) {
+                    e.0.push(root.as_str());
+                }
+            }
+        }
+        for (key, (roots, sample)) in providers {
+            if roots.len() < 2 || reported.contains(&key) {
+                continue;
+            }
+            let real = own_impls.iter().any(|s| {
+                s.name == sample.name
+                    && canon_params(s) == canon_params(&sample)
+                    && signature_matches(s, &sample, true, index)
+            });
+            if !real {
+                errors.push(SemanticError {
+                    message: format!(
+                        "{} '{}' 的成员 '{}' 在多个父接口中存在默认实现，必须自行实现（不能依赖继承）（6.2.4.1(9)/6.2.3.1(6)）",
+                        kind, owner, sample.display
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// w119b：沿单条直接父接口路径（root 及其祖先接口闭包）收集该路径“可见”的
+/// 默认实现成员（按接口名分层展开：更派生的同层/上层声明遮蔽祖先的默认体；
+/// 只声明无体的重声明使该路径不再提供默认实现）。
+fn iface_path_defaults(
+    root: &InterfaceDef,
+    root_args: &[Type],
+    index: &ProgramIndex<'_>,
+) -> HashMap<(String, String, bool), Sig> {
+    let mut out: HashMap<(String, String, bool), Sig> = HashMap::new();
+    let mut decided: HashSet<(String, String, bool)> = HashSet::new();
+    // w122a：按 (接口名, 该路径上的类型实参) 逐层展开，接口级形参在声明处即时
+    // 代入（`interface I1<T> <: J<T>`，`I1<Int64>` 路径上的 `J<Int64>`）。
+    let mut level: Vec<(String, Vec<Type>)> = vec![(root.name.clone(), root_args.to_vec())];
+    let mut seen: HashSet<String> = HashSet::new();
+    while !level.is_empty() {
+        let mut next: Vec<(String, Vec<Type>)> = Vec::new();
+        let mut level_decl: HashMap<(String, String, bool), (Sig, bool)> = HashMap::new();
+        for (n, args) in &level {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            let Some(def) = index.interfaces.get(n.as_str()) else {
+                continue;
+            };
+            let subst: Option<HashMap<String, Type>> =
+                if def.type_params.len() == args.len() && !args.is_empty() {
+                    Some(
+                        def.type_params
+                            .iter()
+                            .cloned()
+                            .zip(args.iter().cloned())
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+            for m in &def.methods {
+                if is_synthetic_member(&m.name) {
+                    continue;
+                }
+                let mut sig = sig_of_interface_method_tp(m, &def.type_params);
+                if let Some(sp) = &subst {
+                    sig.params = sig.params.iter().map(|t| subst_type(t, sp)).collect();
+                    sig.ret = sig.ret.as_ref().map(|t| subst_type(t, sp));
+                }
+                if sig.ret.is_none() {
+                    if let Some(body) = m.default_body.as_deref() {
+                        if let Some(r) = infer_simple_return_ty(body, index) {
+                            sig.ret = Some(r);
+                        }
+                    }
+                }
+                let key = (sig.name.clone(), canon_params(&sig), sig.is_static);
+                if decided.contains(&key) {
+                    continue;
+                }
+                let has_body = m.default_body.is_some();
+                match level_decl.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        if has_body {
+                            e.insert((sig, true));
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert((sig, has_body));
+                    }
+                }
+            }
+            // 优先用 parent_types（保留泛型实参）组合代入；旧构造路径为空时
+            // 回退到父接口名（无实参）。
+            if !def.parent_types.is_empty() {
+                for pt in &def.parent_types {
+                    if let Type::Struct(pn, pa) = pt {
+                        let pargs: Vec<Type> = if let Some(sp) = &subst {
+                            pa.iter().map(|t| subst_type(t, sp)).collect()
+                        } else {
+                            pa.clone()
+                        };
+                        next.push((pn.clone(), pargs));
+                    }
+                }
+            } else {
+                for p in &def.parents {
+                    next.push((p.clone(), Vec::new()));
+                }
+            }
+        }
+        for (key, (sig, has_body)) in level_decl {
+            decided.insert(key.clone());
+            if has_body {
+                out.entry(key).or_insert(sig);
+            }
+        }
+        level = next;
+    }
+    out
 }
 
 /// 6.2.4.1(9)：抽象类也不能依赖多个父接口的默认实现；无实现体的声明不算实现。
@@ -12995,7 +13655,119 @@ fn check_abstract_class_default_conflicts(
             own.push(sig_of_function(f, &cls.type_params));
         }
     }
-    check_multiple_default_conflicts(&cls.name, &own, &parents, index, errors, "类型");
+    let direct = class_direct_interfaces(cls, index);
+    check_multiple_default_conflicts(
+        &cls.name,
+        &own,
+        &parents,
+        index,
+        errors,
+        "类型",
+        &direct,
+    );
+}
+
+/// w127b：标准库接口 `Comparable<T>` 的实现完整性。
+///
+/// cjc 1.0.5 实测：类型声明 `<: Comparable<T>` 而未提供 `compare` 方法时，在
+/// 类型定义处报错（`class 'Foo' missing abstract modifier, otherwise abstract
+/// function or property should be implemented`，note
+/// `unimplemented interface function compare`）。标准库接口不进入
+/// `ProgramIndex.interfaces`，既有 `check_abstract_methods_implemented` 覆盖不到；
+/// 此处仅对 `Comparable` 做最小完备性判定——自身方法 / 扩展方法 / 父类型继承
+/// 方法 / 其它父接口默认实现中任一名为 `compare` 即视为满足，避免误伤。
+///
+/// w128b：在此基础上核验 `compare` 的**声明返回类型**。cjc 1.0.5 实测
+/// `public func compare(o: Foo): Int64` 报 `return type of 'compare' is not
+/// identical or not a subtype of the overridden/redefined/implement function`；
+/// 标准库 `Comparable<T>.compare` 返回 `Ordering`，故声明返回类型须为
+/// `Ordering`（接受类型别名指向 Ordering）。未标注返回类型（None）、泛型参数
+/// （TypeParam/This）等无法静态判定的形态保守放行。
+fn check_comparable_implementation(
+    owner: &str,
+    direct_supers: &[(String, Vec<Type>)],
+    compare: Option<Option<Type>>,
+    index: &ProgramIndex<'_>,
+    errors: &mut Vec<SemanticError>,
+) {
+    let is_comparable = direct_supers
+        .iter()
+        .any(|(n, args)| n == "Comparable" && args.len() == 1);
+    if !is_comparable {
+        return;
+    }
+    if let Some(ret) = compare {
+        if let Some(ty) = ret {
+            if !resolves_to_ordering(&ty, index) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "类型 '{}' 的 'compare' 返回类型必须是 Ordering（cjc: return type of 'compare' is not identical or not a subtype of the overridden/redefined/implement function）",
+                        owner
+                    ),
+                });
+            }
+        }
+        return;
+    }
+    // 其它父接口若为 `compare` 提供默认实现，也可满足 Comparable 的实现要求。
+    let iface_default_compare = direct_supers.iter().any(|(n, _)| {
+        index.interfaces.get(n.as_str()).map_or(false, |i| {
+            i.methods.iter().any(|m| {
+                qualified_base_name(&m.name) == "compare" && m.default_body.is_some()
+            })
+        })
+    });
+    if iface_default_compare {
+        return;
+    }
+    errors.push(SemanticError {
+        message: format!(
+            "类型 '{}' 未正确实现接口方法 'compare'（缺少实现；cjc: unimplemented interface function compare）",
+            owner
+        ),
+    });
+}
+
+/// w128b：声明返回类型是否为（可解析到）内建 `Ordering`。
+///
+/// - `Ordering` 直接匹配；`Type::Qualified` 取末段；
+/// - 类型别名（`type MyOrd = Ordering`）按 `ProgramIndex.aliases` 解析一层；
+/// - 无法静态判定的形态（类型参数 / This / 函数 / 元组等）保守返回 true，
+///   只对**确定为非 Ordering** 的具名/内建类型返回 false。
+fn resolves_to_ordering(ty: &Type, index: &ProgramIndex<'_>) -> bool {
+    match ty {
+        Type::Struct(name, _) => {
+            if name == "Ordering" {
+                return true;
+            }
+            match index.aliases.get(name.as_str()) {
+                Some(target) => resolves_to_ordering(target, index),
+                None => false,
+            }
+        }
+        Type::Qualified(segs) => segs.last().map_or(true, |s| s == "Ordering"),
+        Type::TypeParam(_) | Type::This => true,
+        // 内建值类型 / 容器 / 函数 / 元组等：确定不是 Ordering。
+        Type::Int8
+        | Type::Int16
+        | Type::Int32
+        | Type::Int64
+        | Type::IntNative
+        | Type::UInt8
+        | Type::UInt16
+        | Type::UInt32
+        | Type::UInt64
+        | Type::UIntNative
+        | Type::Float16
+        | Type::Float32
+        | Type::Float64
+        | Type::Rune
+        | Type::Bool
+        | Type::Nothing
+        | Type::Unit
+        | Type::String => false,
+        _ => true,
+    }
 }
 
 /// 非抽象类必须实现其（本地）接口的抽象方法。
@@ -13025,7 +13797,15 @@ fn check_interface_implementation(
             own_impls.push(sig_of_function(f, &cls.type_params));
         }
     }
-    check_abstract_methods_implemented(&cls.name, own_impls, &parents, index, errors);
+    let direct = class_direct_interfaces(cls, index);
+    check_abstract_methods_implemented(
+        &cls.name,
+        own_impls,
+        &parents,
+        index,
+        errors,
+        &direct,
+    );
 }
 
 /// 接口的 const 函数必须由 const 函数实现（16.4(6) 约束）。
@@ -13191,6 +13971,30 @@ fn check_struct_interfaces<'a>(
     if supers.is_empty() {
         return;
     }
+    // w127b：Comparable<T> 实现完整性（不受后续 parent 解析失败影响）。
+    {
+        let direct: Vec<(String, Vec<Type>)> =
+            supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
+        let mut compare_ret: Option<Option<Type>> = program
+            .functions
+            .iter()
+            .find(|f| {
+                owner_name(&f.name) == Some(st.name.as_str())
+                    && qualified_base_name(&f.name) == "compare"
+            })
+            .map(|f| f.return_type.clone());
+        if compare_ret.is_none() {
+            if let Some(exts) = index.extends.get(st.name.as_str()) {
+                if let Some(f) = exts
+                    .iter()
+                    .find(|f| qualified_base_name(&f.name) == "compare")
+                {
+                    compare_ret = Some(f.return_type.clone());
+                }
+            }
+        }
+        check_comparable_implementation(&st.name, &direct, compare_ret, index, errors);
+    }
     let Some(parents) = collect_interface_methods_with_args(&supers, &st.type_params, index) else {
         return;
     };
@@ -13206,11 +14010,17 @@ fn check_struct_interfaces<'a>(
         }
     }
     check_impl_visibility(&st.name, &own_impls, &parents, index, errors);
+    let direct: Vec<(String, Vec<Type>)> =
+        supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
     if parents.iter().any(|p| p.abstract_) {
-        check_abstract_methods_implemented(&st.name, own_impls.clone(), &parents, index, errors);
+        check_abstract_methods_implemented(
+            &st.name, own_impls.clone(), &parents, index, errors, &direct,
+        );
     } else {
         // 6.2.4.1(9)：结构体实现了多个带默认实现的父接口时，必须自行实现冲突成员。
-        check_multiple_default_conflicts(&st.name, &own_impls, &parents, index, errors, "类型");
+        check_multiple_default_conflicts(
+            &st.name, &own_impls, &parents, index, errors, "类型", &direct,
+        );
     }
     check_interface_property_types(&st.name, &own_impls, &parents, index, errors);
     check_interface_property_mut(&st.name, &own_impls, &parents, errors);
@@ -13391,10 +14201,37 @@ fn check_enum_interfaces<'a>(
     if supers.is_empty() {
         return;
     }
+    // w127b：Comparable<T> 实现完整性（不受后续 parent 解析失败影响）。
+    {
+        let direct: Vec<(String, Vec<Type>)> =
+            supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
+        let mut compare_ret: Option<Option<Type>> = program
+            .functions
+            .iter()
+            .find(|f| {
+                owner_name(&f.name) == Some(en.name.as_str())
+                    && qualified_base_name(&f.name) == "compare"
+            })
+            .map(|f| f.return_type.clone());
+        if compare_ret.is_none() {
+            if let Some(exts) = index.extends.get(en.name.as_str()) {
+                if let Some(f) = exts
+                    .iter()
+                    .find(|f| qualified_base_name(&f.name) == "compare")
+                {
+                    compare_ret = Some(f.return_type.clone());
+                }
+            }
+        }
+        check_comparable_implementation(&en.name, &direct, compare_ret, index, errors);
+    }
     let Some(parents) = collect_interface_methods_with_args(&supers, &en.type_params, index) else {
         return;
     };
     let mut parents = parents;
+    // w119b：直接父接口名单（菱形默认实现路径检查用）。
+    let direct: Vec<(String, Vec<Type>)> =
+        supers.iter().map(|(n, a)| (n.to_string(), a.clone())).collect();
     let has_abstract = parents
         .iter()
         .filter(|p| !is_property_method_name(&p.sig.name))
@@ -13416,7 +14253,9 @@ fn check_enum_interfaces<'a>(
     // 6.2.4.1(9)：枚举实现多个带默认实现的父接口时，必须自行实现冲突成员。
     // 必须在剔除属性脱糖成员之前检查，属性默认实现冲突同样适用。
     if !has_abstract {
-        check_multiple_default_conflicts(&en.name, &own_impls, &parents, index, errors, "类型");
+        check_multiple_default_conflicts(
+            &en.name, &own_impls, &parents, index, errors, "类型", &direct,
+        );
     }
     // 6.2.4.1(1)：枚举必须实现接口的抽象属性（以脱糖后的 getter 为准）。
     for p in parents.iter().filter(|p| {
@@ -13444,7 +14283,9 @@ fn check_enum_interfaces<'a>(
     // 访问级别不得低于接口声明（6.3.5(3)）；即使接口成员带默认实现也同样适用。
     check_impl_visibility(&en.name, &own_impls, &parents, index, errors);
     if has_abstract {
-        check_abstract_methods_implemented(&en.name, own_impls, &parents, index, errors);
+        check_abstract_methods_implemented(
+            &en.name, own_impls, &parents, index, errors, &direct,
+        );
     }
 }
 
@@ -14225,16 +15066,23 @@ pub(crate) fn collect_visibility_refs(program: &Program) -> (HashSet<String>, Ha
     (used, bound)
 }
 
-/// w86b：收集“可推断接收者类型”的成员访问 `(类型名, 成员名)`。
+/// w86b：收集“可推断接收者类型”的成员访问 `(类型名, 成员名, 访问点所在类)`。
 ///
 /// 仅处理能由局部构造推断出接收者类型的形态，避免误报：
 ///   - `let v = Type(...)` / `var v = Type(...)` / `v = Type{...}` 绑定后 `v.member`；
 ///   - `Type(...).member` / `Type{...}.member` 直接链式访问。
 /// 供 pipeline 跨包成员可见性校验使用（成员默认 internal，跨包不可见）。
+///
+/// w126b：第三项为访问点所在的类名（类方法/构造器体内为 `Some(类名)`，顶层函数、
+/// 扩展体为 `None`）。protected 成员跨包仅在**子类体内**可见（cjc 1.0.5 实测：
+/// 另一包子类方法体内 `this.x` / 子类对象 `x` / 父类形参 `x` 均合法，而 `main`
+/// 中通过子类对象访问被拒），故需把上下文类传出去由 pipeline 沿 `class_super`
+/// 判“访问点是否位于声明类型的子类体”。另收集运算符重载调用（`a + b` →
+/// `(T, op_add)`），修复 `02_types a08_07` 类跨包非 public 运算符漏检。
 pub(crate) fn collect_member_accesses(
     program: &Program,
     known_types: &std::collections::HashSet<String>,
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, Option<String>)> {
     use crate::ast::{AssignTarget, Expr, Pattern, Stmt, Type};
     use std::collections::HashMap;
 
@@ -14249,13 +15097,33 @@ pub(crate) fn collect_member_accesses(
         }
     }
 
-    fn ctor_type(e: &Expr) -> Option<String> {
+    fn ctor_type(e: &Expr, known_types: &std::collections::HashSet<String>) -> Option<String> {
+        // `Type.Variant` / `pkg.Type.Variant` 限定名：接收者类型取路径首段
+        //（w125b：`var c = Color.BLUE` 后 `c.getColor()` 的接收者推断）。
+        fn qualified_base(
+            name: &str,
+            known: &std::collections::HashSet<String>,
+        ) -> Option<String> {
+            let first = name.split('.').next()?;
+            if known.contains(first) {
+                Some(first.to_string())
+            } else {
+                None
+            }
+        }
         match e {
             Expr::ConstructorCall { name, .. } | Expr::StructInit { name, .. } => {
                 Some(name.clone())
             }
             // 构造器在本编译器中常被解析为普通 Call。
             Expr::Call { name, .. } => Some(name.clone()),
+            // `Color.BLUE` 等枚举变体常量：接收者/绑定类型即枚举名。
+            Expr::VariantConst { enum_name, .. } => Some(enum_name.clone()),
+            Expr::Var(v) if v.contains('.') => qualified_base(v, known_types),
+            Expr::Field { object, .. } => match object.as_ref() {
+                Expr::Var(v) => qualified_base(v, known_types),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -14275,7 +15143,7 @@ pub(crate) fn collect_member_accesses(
                     None
                 }
             }),
-            other => ctor_type(other),
+            other => ctor_type(other, known_types),
         }
     }
 
@@ -14291,7 +15159,7 @@ pub(crate) fn collect_member_accesses(
                         let t = ty
                             .as_ref()
                             .and_then(type_name_of)
-                            .or_else(|| ctor_type(value))
+                            .or_else(|| ctor_type(value, known_types))
                             .filter(|t| known_types.contains(t));
                         if let Some(t) = t {
                             map.insert(v.clone(), t);
@@ -14308,28 +15176,85 @@ pub(crate) fn collect_member_accesses(
             }
         }
     }
+    // w126b：二元/一元运算符 → 成员名（与 parser parse_operator_name 的映射一致）。
+    fn binop_member_name(op: &crate::ast::BinOp) -> Option<&'static str> {
+        use crate::ast::BinOp;
+        Some(match op {
+            BinOp::Add => "op_add",
+            BinOp::Sub => "op_sub",
+            BinOp::Mul => "op_mul",
+            BinOp::Pow => "op_pow",
+            BinOp::Div => "op_div",
+            BinOp::Mod => "op_mod",
+            BinOp::Eq => "op_eq",
+            BinOp::NotEq => "op_ne",
+            BinOp::Lt => "op_lt",
+            BinOp::Gt => "op_gt",
+            BinOp::LtEq => "op_le",
+            BinOp::GtEq => "op_ge",
+            BinOp::Shl => "op_shl",
+            BinOp::Shr => "op_shr",
+            BinOp::BitAnd => "op_bitand",
+            BinOp::BitOr => "op_bitor",
+            BinOp::BitXor => "op_bitxor",
+            BinOp::LogicalAnd => "op_and",
+            BinOp::LogicalOr => "op_or",
+            _ => return None,
+        })
+    }
+    fn unop_member_name(op: &crate::ast::UnaryOp) -> Option<&'static str> {
+        use crate::ast::UnaryOp;
+        Some(match op {
+            UnaryOp::Not => "op_not",
+            UnaryOp::Neg => "op_sub",
+            UnaryOp::BitNot => "op_bitnot",
+        })
+    }
     fn push_access(
         e: &Expr,
         map: &HashMap<String, String>,
         known_types: &std::collections::HashSet<String>,
-        out: &mut Vec<(String, String)>,
+        ctx: Option<&str>,
+        out: &mut Vec<(String, String, Option<String>)>,
     ) {
+        let ctx = ctx.map(|c| c.to_string());
         match e {
             Expr::MethodCall { object, method, .. } => {
                 if let Some(t) = receiver_type(object, map, known_types) {
-                    out.push((t, method.clone()));
+                    out.push((t, method.clone(), ctx));
                 }
             }
             Expr::Field { object, field } => {
                 if let Some(t) = receiver_type(object, map, known_types) {
-                    out.push((t, field.clone()));
+                    out.push((t, field.clone(), ctx));
                 }
             }
             // w98b：`Type.member(...)` 在本编译器中常脱糖为带点全名的普通 Call。
             Expr::Call { name, .. } => {
                 if let Some((t, m)) = name.split_once('.') {
                     if known_types.contains(t) {
-                        out.push((t.to_string(), m.to_string()));
+                        out.push((t.to_string(), m.to_string(), ctx));
+                    }
+                }
+            }
+            // w126b：运算符重载。接收者取左操作数（一元取唯一操作数）。
+            Expr::Binary { op, left, .. } => {
+                if let (Some(name), Some(t)) = (
+                    binop_member_name(op),
+                    receiver_type(left, map, known_types),
+                ) {
+                    if known_types.contains(&t) {
+                        out.push((t, name.to_string(), ctx));
+                    }
+                }
+            }
+            Expr::Unary { op, expr } => {
+                if let (Some(name), Some(t)) = (
+                    unop_member_name(op),
+                    receiver_type(expr, map, known_types),
+                ) {
+                    if known_types.contains(&t) {
+                        out.push((t, name.to_string(), ctx));
                     }
                 }
             }
@@ -14341,8 +15266,10 @@ pub(crate) fn collect_member_accesses(
         target: &AssignTarget,
         map: &HashMap<String, String>,
         known_types: &std::collections::HashSet<String>,
-        out: &mut Vec<(String, String)>,
+        ctx: Option<&str>,
+        out: &mut Vec<(String, String, Option<String>)>,
     ) {
+        let ctx = ctx.map(|c| c.to_string());
         match target {
             AssignTarget::Field { object, field } => {
                 if let Some(t) = map
@@ -14350,18 +15277,18 @@ pub(crate) fn collect_member_accesses(
                     .cloned()
                     .filter(|t| known_types.contains(t))
                 {
-                    out.push((t, field.clone()));
+                    out.push((t, field.clone(), ctx));
                 }
             }
             AssignTarget::ExprField { object, field }
             | AssignTarget::OptionalField { object, field } => {
                 if let Some(t) = receiver_type(object, map, known_types) {
-                    out.push((t, field.clone()));
+                    out.push((t, field.clone(), ctx));
                 }
             }
             AssignTarget::Tuple(items) => {
                 for t in items {
-                    push_assign_target(t, map, known_types, out);
+                    push_assign_target(t, map, known_types, ctx.as_deref(), out);
                 }
             }
             _ => {}
@@ -14371,7 +15298,8 @@ pub(crate) fn collect_member_accesses(
         body: &[Stmt],
         params: &[crate::ast::Param],
         known_types: &std::collections::HashSet<String>,
-        out: &mut Vec<(String, String)>,
+        ctx: Option<&str>,
+        out: &mut Vec<(String, String, Option<String>)>,
     ) {
         let mut map: HashMap<String, String> = HashMap::new();
         for p in params {
@@ -14382,55 +15310,76 @@ pub(crate) fn collect_member_accesses(
             }
         }
         collect_bindings(body, &mut map, known_types);
-        walk_stmts(body, &mut |e| push_access(e, &map, known_types, out));
+        walk_stmts(body, &mut |e| push_access(e, &map, known_types, ctx, out));
         // 赋值语句的字段目标（walk_stmts 只走 target 中的表达式部分）。
         fn walk_assigns(
             stmts: &[Stmt],
             map: &HashMap<String, String>,
             known_types: &std::collections::HashSet<String>,
-            out: &mut Vec<(String, String)>,
+            ctx: Option<&str>,
+            out: &mut Vec<(String, String, Option<String>)>,
         ) {
             for s in stmts {
                 match s {
                     Stmt::Assign { target, .. } => {
-                        push_assign_target(target, map, known_types, out)
+                        push_assign_target(target, map, known_types, ctx, out)
                     }
                     Stmt::While { body, .. }
                     | Stmt::WhileLet { body, .. }
                     | Stmt::DoWhile { body, .. }
                     | Stmt::For { body, .. }
                     | Stmt::Loop { body }
-                    | Stmt::UnsafeBlock { body } => walk_assigns(body, map, known_types, out),
+                    | Stmt::UnsafeBlock { body } => {
+                        walk_assigns(body, map, known_types, ctx, out)
+                    }
                     _ => {}
                 }
             }
         }
-        walk_assigns(body, &map, known_types, out);
+        walk_assigns(body, &map, known_types, ctx, out);
     }
 
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<(String, String, Option<String>)> = Vec::new();
     for f in &program.functions {
-        scan_body(&f.body, &f.params, known_types, &mut out);
+        scan_body(&f.body, &f.params, known_types, None, &mut out);
     }
     for c in &program.classes {
         for m in &c.methods {
-            scan_body(&m.func.body, &m.func.params, known_types, &mut out);
+            scan_body(
+                &m.func.body,
+                &m.func.params,
+                known_types,
+                Some(c.name.as_str()),
+                &mut out,
+            );
         }
         if let Some(init) = &c.init {
-            scan_body(&init.body, &init.params, known_types, &mut out);
+            scan_body(
+                &init.body,
+                &init.params,
+                known_types,
+                Some(c.name.as_str()),
+                &mut out,
+            );
         }
         for init in &c.inits {
-            scan_body(&init.body, &init.params, known_types, &mut out);
+            scan_body(
+                &init.body,
+                &init.params,
+                known_types,
+                Some(c.name.as_str()),
+                &mut out,
+            );
         }
     }
     for s in &program.structs {
         for init in &s.inits {
-            scan_body(&init.body, &init.params, known_types, &mut out);
+            scan_body(&init.body, &init.params, known_types, None, &mut out);
         }
     }
     for ext in &program.extends {
         for m in &ext.methods {
-            scan_body(&m.body, &m.params, known_types, &mut out);
+            scan_body(&m.body, &m.params, known_types, None, &mut out);
         }
     }
     out
@@ -16839,6 +17788,47 @@ fn check_mutable_closure_capture(program: &Program, errors: &mut Vec<SemanticErr
             }
         }
     }
+    /// w120a：赋值目标中的变量名（`x = ...` / `x += ...` / `(a, b) = ...`）。
+    /// 写只用外层可变变量同样属于「捕获」：cjc 1.0.5 对
+    /// `let f = { => x = 2 }` 亦报 needs to be called directly。
+    fn collect_target_vars(target: &crate::ast::AssignTarget, out: &mut HashSet<String>) {
+        use crate::ast::AssignTarget;
+        match target {
+            AssignTarget::Var(n) => {
+                out.insert(n.clone());
+            }
+            AssignTarget::Tuple(items) => {
+                for t in items {
+                    collect_target_vars(t, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    /// 扫描当前作用域内语句的赋值目标变量（不下钻嵌套 λ / 局部函数体）。
+    fn scan_target_vars(
+        stmts: &[Stmt],
+        skip: &HashSet<usize>,
+        out: &mut HashSet<String>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Assign { target, .. } => collect_target_vars(target, out),
+                Stmt::While { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body }
+                | Stmt::For { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::WhileLet { body, .. } => scan_target_vars(body, skip, out),
+                Stmt::Expr(e @ Expr::Block(body, _)) => {
+                    if !skip.contains(&addr(e)) {
+                        scan_target_vars(body, skip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     /// 直接引用名与调用名（不下钻 lambda/嵌套局部函数体）。
     fn refs_calls(params: &[Param], body: &[Stmt]) -> (HashSet<String>, HashSet<String>) {
         let mut bound: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
@@ -16868,6 +17858,13 @@ fn check_mutable_closure_capture(program: &Program, errors: &mut Vec<SemanticErr
                 _ => {}
             }
         });
+        let mut tgt: HashSet<String> = HashSet::new();
+        scan_target_vars(body, &skip, &mut tgt);
+        for n in tgt {
+            if !bound.contains(&n) {
+                refs.insert(n);
+            }
+        }
         (refs, calls)
     }
     fn lambda_refs(params: &[(String, Type)], body: &Expr) -> HashSet<String> {
@@ -16897,6 +17894,14 @@ fn check_mutable_closure_capture(program: &Program, errors: &mut Vec<SemanticErr
                         }
                     });
                 }
+                // w120a：写只用外层可变变量（`x = ...`）同样构成捕获。
+                let mut tgt: HashSet<String> = HashSet::new();
+                scan_target_vars(stmts, &skip, &mut tgt);
+                for n in tgt {
+                    if !bound.contains(&n) {
+                        refs.insert(n);
+                    }
+                }
             }
             _ => walk_expr(body, &mut |e| {
                 if let Expr::Var(n) = e {
@@ -16907,6 +17912,139 @@ fn check_mutable_closure_capture(program: &Program, errors: &mut Vec<SemanticErr
             }),
         }
         refs
+    }
+
+    /// w119a：λ body 内的直接调用名（不下钻嵌套 λ / 局部函数体）。
+    fn lambda_direct_calls(params: &[(String, Type)], body: &Expr) -> HashSet<String> {
+        let mut calls: HashSet<String> = HashSet::new();
+        let mut record = |e: &Expr, calls: &mut HashSet<String>| match e {
+            Expr::Call { name, .. } => {
+                calls.insert(last_name_segment(name).clone());
+            }
+            Expr::Invoke { callee, .. } => {
+                if let Expr::Var(n) = callee.as_ref() {
+                    calls.insert(n.clone());
+                }
+            }
+            _ => {}
+        };
+        match body {
+            Expr::Block(stmts, tail) => {
+                let mut skip: HashSet<usize> = HashSet::new();
+                closure_body_addrs(stmts, &mut skip);
+                walk_stmts(stmts, &mut |e| {
+                    if skip.contains(&addr(e)) {
+                        return;
+                    }
+                    record(e, &mut calls);
+                });
+                if let Some(t) = tail {
+                    walk_expr(t, &mut |e| record(e, &mut calls));
+                }
+            }
+            _ => walk_expr(body, &mut |e| record(e, &mut calls)),
+        }
+        let _ = params;
+        calls
+    }
+
+    /// w119a：λ 的可变捕获集合。`direct` 为 λ 体内直接引用的外层可变名；
+    /// `transitive` 为经「被调用的局部函数」或嵌套 λ 传递捕获的外层可变名。
+    /// `outer_mut` 为 λ 之外可见的可变变量名集合。
+    fn lambda_capture_sets(
+        params: &[(String, Type)],
+        body: &Expr,
+        outer_mut: &HashSet<String>,
+    ) -> (HashSet<String>, HashSet<String>) {
+        let direct: HashSet<String> = lambda_refs(params, body)
+            .into_iter()
+            .filter(|r| outer_mut.contains(r))
+            .collect();
+        let mut trans: HashSet<String> = HashSet::new();
+        let mut nested: Vec<&Expr> = Vec::new();
+        match body {
+            Expr::Block(stmts, tail) => {
+                let mut funcs: Vec<(&str, &Function)> = Vec::new();
+                collect_direct_local_funcs(stmts, &mut funcs);
+                if !funcs.is_empty() {
+                    let mut caps: HashMap<String, FnCap> = HashMap::new();
+                    for (n, f) in &funcs {
+                        caps.insert(
+                            n.to_string(),
+                            compute_capture(&f.params, &f.body, outer_mut),
+                        );
+                    }
+                    // 同一作用域内局部函数之间的调用传递（与 analyze 一致）。
+                    loop {
+                        let mut changed = false;
+                        let names: Vec<String> = caps.keys().cloned().collect();
+                        for n in &names {
+                            let own = caps[n].own_mut.clone();
+                            let cs = caps[n].calls.clone();
+                            let mut add: HashSet<String> = HashSet::new();
+                            for c in &cs {
+                                if let Some(cj) = caps.get(c) {
+                                    for v in &cj.capture {
+                                        if !own.contains(v) {
+                                            add.insert(v.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            let e = caps.get_mut(n).unwrap();
+                            for v in add {
+                                if e.capture.insert(v) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if !changed {
+                            break;
+                        }
+                    }
+                    for c in lambda_direct_calls(params, body) {
+                        if let Some(cc) = caps.get(&c) {
+                            trans.extend(cc.capture.iter().cloned());
+                        }
+                    }
+                }
+                walk_stmts(stmts, &mut |e| {
+                    if matches!(e, Expr::Lambda { .. }) {
+                        nested.push(e);
+                    }
+                });
+                if let Some(t) = tail {
+                    walk_expr(t, &mut |e| {
+                        if matches!(e, Expr::Lambda { .. }) {
+                            nested.push(e);
+                        }
+                    });
+                }
+            }
+            _ => {
+                // body 本身是 λ 时，其捕获由位置检查单独覆盖，避免自递归。
+                if !matches!(body, Expr::Lambda { .. }) {
+                    walk_expr(body, &mut |e| {
+                        if matches!(e, Expr::Lambda { .. }) {
+                            nested.push(e);
+                        }
+                    });
+                }
+            }
+        }
+        for nl in nested {
+            if let Expr::Lambda {
+                params: np,
+                body: nb,
+                ..
+            } = nl
+            {
+                let (d, t) = lambda_capture_sets(np, nb, outer_mut);
+                trans.extend(d);
+                trans.extend(t);
+            }
+        }
+        (direct, trans)
     }
 
     struct FnCap {
@@ -17063,23 +18201,88 @@ fn check_mutable_closure_capture(program: &Program, errors: &mut Vec<SemanticErr
                         errors.push(SemanticError { message: msg });
                     }
                 }
-                Expr::Lambda { params, body: lb, .. }
-                    if !callee_addrs.contains(&addr(e))
-                        // `~>` 组合运算符脱糖出的闭包是语言内建构造，不适用该限制。
-                        && !params.iter().any(|(n, _)| n == "__compose_arg")
-                        && lambda_refs(params, lb)
-                            .iter()
-                            .any(|r| visible_mut.contains(r)) =>
-                {
-                    let msg = "捕获可变变量的 lambda 只能被调用，不能作为一等值使用（5.6(7)/(10)）"
-                        .to_string();
-                    if seen.insert(msg.clone()) {
-                        errors.push(SemanticError { message: msg });
-                    }
-                }
                 _ => {}
             }
         });
+
+        // w119a：λ 捕获可变变量的逐位置检查（递归覆盖嵌套 λ 与局部函数内的 λ）。
+        // cjc 1.0.5 实测规则：
+        // - 直接引用外层可变变量（或经被调用局部函数/被直接调用的嵌套 λ 传递捕获）
+        //   的 λ 只能被直接调用（作为 Invoke 被调者）；
+        // - 赋值给变量/存入容器/作为实参传入均拒收；
+        // - 经局部函数“传递捕获”时错误文本不同（transitively）。
+        let mut lambda_callees: HashSet<usize> = HashSet::new();
+        walk_stmts(body, &mut |e| {
+            if let Expr::Invoke { callee, .. } = e {
+                lambda_callees.insert(addr(callee));
+            }
+        });
+        let mut lambdas: Vec<(usize, &[(String, Type)], &Expr, bool)> = Vec::new();
+        walk_stmts(body, &mut |e| {
+            if let Expr::Lambda {
+                params,
+                body: lb,
+                parenthesized,
+                ..
+            } = e
+            {
+                lambdas.push((
+                    addr(e),
+                    params.as_slice(),
+                    lb.as_ref(),
+                    *parenthesized,
+                ));
+            }
+        });
+        for (i, (la, params, lbody, paren)) in lambdas.iter().enumerate() {
+            // `~>` 组合运算符脱糖出的闭包是语言内建构造，不适用该限制。
+            if params.iter().any(|(n, _)| n == "__compose_arg") {
+                continue;
+            }
+            // 外层 λ（其 body 包含本 λ）声明的可变局部名 → 本 λ 可见的可变集合。
+            let mut enclosing_mut: HashSet<String> = HashSet::new();
+            for (j, (_, _, abody, _)) in lambdas.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let mut sub: HashSet<usize> = HashSet::new();
+                addrs_expr(abody, &mut sub);
+                if sub.contains(la) {
+                    if let Expr::Block(stmts, _) = abody {
+                        collect_var_names(stmts, &mut enclosing_mut);
+                    }
+                }
+            }
+            let mut visible_here = visible_mut.clone();
+            visible_here.extend(enclosing_mut.iter().cloned());
+            // 本 λ body 自身声明的可变名不是“外层捕获”（传递捕获需过滤掉）。
+            let mut own_mut: HashSet<String> = HashSet::new();
+            if let Expr::Block(stmts, _) = lbody {
+                collect_var_names(stmts, &mut own_mut);
+            }
+            let mut outer_for_capture = visible_here.clone();
+            for n in &own_mut {
+                outer_for_capture.remove(n);
+            }
+            let (direct, trans) = lambda_capture_sets(params, lbody, &outer_for_capture);
+            // w120a：括号包裹的 λ 即使作为 Invoke 被调者，cjc 也不视为「直接调用」
+            // （`({ λ })(args)` 捕获可变变量仍拒收；裸 `{ λ }(args)` 合法）。
+            if lambda_callees.contains(la) && !*paren {
+                continue;
+            }
+            if !direct.is_empty() {
+                let msg =
+                    "lambda capturing mutable variables needs to be called directly".to_string();
+                if seen.insert(msg.clone()) {
+                    errors.push(SemanticError { message: msg });
+                }
+            } else if !trans.is_empty() {
+                let msg = "lambda captured a mutable variable transitively, lambda cannot be assigned to a variable".to_string();
+                if seen.insert(msg.clone()) {
+                    errors.push(SemanticError { message: msg });
+                }
+            }
+        }
 
         for (_, f) in &funcs {
             analyze(&f.params, &f.body, &visible_mut, errors, seen);
@@ -17089,10 +18292,32 @@ fn check_mutable_closure_capture(program: &Program, errors: &mut Vec<SemanticErr
     let mut seen: HashSet<String> = HashSet::new();
     let empty: HashSet<String> = HashSet::new();
     for f in &program.functions {
-        if owner_name(&f.name).is_some() {
-            continue;
-        }
+        // w119a：成员方法（`C.m`）同样应用 λ 可变捕获规则（cjc 1.0.5 实测：
+        // 方法内 `var` 局部变量被 λ 捕获且赋值给变量时拒收）。字段经 `this`
+        // 访问，不进入局部可变名集合，故捕获字段不受该限制（cjc 亦允许）。
         analyze(&f.params, &f.body, &empty, errors, &mut seen);
+        let _ = owner_name(&f.name);
+    }
+    // w119a：class 的方法体/构造函数/静态初始化块不在 `program.functions` 中，
+    // 单独扫描（cjc 对方法内局部可变捕获同样拒收）。
+    for c in &program.classes {
+        for m in &c.methods {
+            if m.has_body {
+                analyze(&m.func.params, &m.func.body, &empty, errors, &mut seen);
+            }
+        }
+        for init in &c.inits {
+            analyze(&init.params, &init.body, &empty, errors, &mut seen);
+        }
+        if let Some(init) = &c.init {
+            analyze(&init.params, &init.body, &empty, errors, &mut seen);
+        }
+        if let Some(body) = &c.static_init {
+            analyze(&[], body, &empty, errors, &mut seen);
+        }
+        if let Some(body) = &c.deinit {
+            analyze(&[], body, &empty, errors, &mut seen);
+        }
     }
 }
 
@@ -17110,6 +18335,67 @@ fn check_closure_capture_scope(program: &Program, errors: &mut Vec<SemanticError
             declared.insert(n, initialized);
         }
     }
+    /// w124b：收集嵌套闭包（Lambda / Spawn）体内声明的绑定名。
+    ///
+    /// 嵌套闭包拥有独立作用域，其内部 `let/var/for` 等绑定不应泄漏进外层闭包的
+    /// 自由引用集合；否则与同名外层函数局部变量相遇时会误报 5.6(15)/(16)
+    /// （如 for 循环变量与 spawn 体内同名局部变量）。嵌套闭包自身的引用由
+    /// scan_lambdas_in_expr 分别检查。
+    fn collect_nested_closure_bindings(e: &Expr, out: &mut HashSet<String>) {
+        walk_expr(e, &mut |x| match x {
+            Expr::Lambda { params, body, .. } => {
+                for (n, _) in params {
+                    out.insert(n.clone());
+                }
+                if let Expr::Block(stmts, _) = body.as_ref() {
+                    collect_bindings_stmts(stmts, out);
+                }
+            }
+            Expr::Spawn { body } => collect_bindings_stmts(body, out),
+            _ => {}
+        });
+    }
+    /// w124b：收集 `synchronized` 块体内确定执行的外层变量赋值。
+    ///
+    /// 本方言中 synchronized 为单线程同步桩，块体顺序执行，故块体内对已声明
+    /// 外层变量的赋值在语句结束后即生效。仅进入顺序执行的块/嵌套 synchronized/
+    /// 裸块；条件与循环分支不计入（保守），保证不会放宽负例。
+    fn collect_sync_assigned_vars(stmts: &[Stmt], out: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Assign {
+                    target: AssignTarget::Var(n),
+                    ..
+                } => {
+                    out.insert(n.clone());
+                }
+                Stmt::Assign {
+                    target: AssignTarget::Tuple(items),
+                    ..
+                } => {
+                    for t in items {
+                        if let AssignTarget::Var(n) = t {
+                            out.insert(n.clone());
+                        }
+                    }
+                }
+                Stmt::Expr(Expr::Synchronized { body, .. }) => {
+                    collect_sync_assigned_vars(body, out)
+                }
+                Stmt::Expr(Expr::Block(inner, _)) => collect_sync_assigned_vars(inner, out),
+                Stmt::UnsafeBlock { body } => collect_sync_assigned_vars(body, out),
+                Stmt::Expr(Expr::TryBlock {
+                    body, finally_body, ..
+                }) => {
+                    collect_sync_assigned_vars(body, out);
+                    if let Some(b) = finally_body {
+                        collect_sync_assigned_vars(b, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     /// 闭包体的自由引用与调用名（包含更深层闭包中的引用；闭包自身绑定被排除）。
     fn closure_free_refs(
         params: &[Param],
@@ -17124,6 +18410,7 @@ fn check_closure_capture_scope(program: &Program, errors: &mut Vec<SemanticError
                 }
             }
         });
+        walk_stmts(body, &mut |e| collect_nested_closure_bindings(e, &mut bound));
         let mut refs: HashSet<String> = HashSet::new();
         let mut calls: HashSet<String> = HashSet::new();
         let mut scan_expr = |e: &Expr, refs: &mut HashSet<String>, calls: &mut HashSet<String>| {
@@ -17188,6 +18475,7 @@ fn check_closure_capture_scope(program: &Program, errors: &mut Vec<SemanticError
         if let Expr::Block(stmts, _) = body {
             collect_bindings_stmts(stmts, &mut bound);
         }
+        collect_nested_closure_bindings(body, &mut bound);
         let mut refs: HashSet<String> = HashSet::new();
         let mut calls: HashSet<String> = HashSet::new();
         walk_expr(body, &mut |x| match x {
@@ -17354,15 +18642,28 @@ fn check_closure_capture_scope(program: &Program, errors: &mut Vec<SemanticError
                         }
                     }
                 }
-                Stmt::Expr(e) => scan_lambdas_in_expr(
-                    e,
-                    declared,
-                    all_local_names,
-                    local_func_names,
-                    globals,
-                    errors,
-                    seen,
-                ),
+                Stmt::Expr(e) => {
+                    scan_lambdas_in_expr(
+                        e,
+                        declared,
+                        all_local_names,
+                        local_func_names,
+                        globals,
+                        errors,
+                        seen,
+                    );
+                    // w124b：synchronized 块体同步执行，块体内对外层变量的赋值
+                    // 在语句结束后生效（供后续闭包 5.6(16)「已初始化」判定）。
+                    if let Expr::Synchronized { body, .. } = e {
+                        let mut assigned = HashSet::new();
+                        collect_sync_assigned_vars(body, &mut assigned);
+                        for n in assigned {
+                            if let Some(v) = declared.get_mut(&n) {
+                                *v = true;
+                            }
+                        }
+                    }
+                }
                 Stmt::Return(Some(e)) => scan_lambdas_in_expr(
                     e,
                     declared,
@@ -18193,6 +19494,147 @@ fn check_local_class_member_existence(
     for_each_fn_body(program, &mut |params, body, _| scan_body(params, body));
 }
 
+/// w126a：两条源码级拒收（cjc 1.0.5 实测，sema 阶段实现）：
+///
+/// 1. 显式元组点号下标 `tuple.N` —— cjc 在解析期报
+///    `expected ';' or '<NL>', found literal '.N'`（cjc 的元组下标语法为 `t[0]`）。
+///    解析器为元组解构（`let (a, b) = ..` / for 元组变量）生成的下标
+///    `from_source=false`，属合法展开，不在此拒收。
+/// 2. 泛型形参构造调用 `T()` / `T(..)` —— cjc 报
+///    `'()' is not a static member of exposed generic parameter 'T'`。
+///    同名值形参 / 局部绑定 / 局部函数遮蔽时按值名优先，跳过判定。
+fn check_source_syntax_rejections(program: &Program, errors: &mut Vec<SemanticError>) {
+    fn reject_tuple_expr(e: &Expr, errors: &mut Vec<SemanticError>) {
+        if let Expr::TupleIndex { from_source: true, index, .. } = e {
+            errors.push(SemanticError {
+                message: format!("expected ';' or '<NL>', found literal '.{}'", index),
+            });
+        }
+    }
+    fn scan_tuple(stmts: &[Stmt], errors: &mut Vec<SemanticError>) {
+        walk_stmts(stmts, &mut |e| reject_tuple_expr(e, errors));
+    }
+    fn scan_tuple_expr(e: &Expr, errors: &mut Vec<SemanticError>) {
+        walk_expr(e, &mut |x| reject_tuple_expr(x, errors));
+    }
+    fn reject_generic_expr(
+        e: &Expr,
+        active: &HashSet<&str>,
+        errors: &mut Vec<SemanticError>,
+    ) {
+        let name = match e {
+            Expr::ConstructorCall { name, .. } | Expr::Call { name, .. } => name.as_str(),
+            _ => return,
+        };
+        if active.contains(name) {
+            errors.push(SemanticError {
+                message: format!(
+                    "'()' is not a static member of exposed generic parameter '{}'",
+                    name
+                ),
+            });
+        }
+    }
+    fn active_type_params<'a>(
+        stmts: &[Stmt],
+        params: &[Param],
+        type_params: &'a [String],
+    ) -> HashSet<&'a str> {
+        let mut shadowed: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+        collect_bindings_stmts(stmts, &mut shadowed);
+        collect_local_func_names(stmts, &mut shadowed);
+        type_params
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|n| !shadowed.contains(*n))
+            .collect()
+    }
+    fn scan_generic(
+        stmts: &[Stmt],
+        params: &[Param],
+        type_params: &[String],
+        errors: &mut Vec<SemanticError>,
+    ) {
+        if type_params.is_empty() {
+            return;
+        }
+        let active = active_type_params(stmts, params, type_params);
+        if active.is_empty() {
+            return;
+        }
+        walk_stmts(stmts, &mut |e| reject_generic_expr(e, &active, errors));
+    }
+    fn scan_generic_expr(
+        e: &Expr,
+        type_params: &[String],
+        errors: &mut Vec<SemanticError>,
+    ) {
+        if type_params.is_empty() {
+            return;
+        }
+        let active: HashSet<&str> = type_params.iter().map(|s| s.as_str()).collect();
+        walk_expr(e, &mut |x| reject_generic_expr(x, &active, errors));
+    }
+
+    // 顶层函数 / struct 成员函数 / extend 成员函数均落在 program.functions。
+    for f in &program.functions {
+        scan_tuple(&f.body, errors);
+        scan_generic(&f.body, &f.params, &f.type_params, errors);
+    }
+    for c in &program.classes {
+        for m in &c.methods {
+            let mut tps = c.type_params.clone();
+            tps.extend(m.func.type_params.iter().cloned());
+            scan_tuple(&m.func.body, errors);
+            scan_generic(&m.func.body, &m.func.params, &tps, errors);
+        }
+        for init in &c.inits {
+            scan_tuple(&init.body, errors);
+            scan_generic(&init.body, &init.params, &c.type_params, errors);
+        }
+        for fld in &c.fields {
+            if let Some(d) = &fld.default {
+                scan_tuple_expr(d, errors);
+                scan_generic_expr(d, &c.type_params, errors);
+            }
+        }
+    }
+    for s in &program.structs {
+        for init in &s.inits {
+            scan_tuple(&init.body, errors);
+            scan_generic(&init.body, &init.params, &s.type_params, errors);
+        }
+        for fld in &s.fields {
+            if let Some(d) = &fld.default {
+                scan_tuple_expr(d, errors);
+                scan_generic_expr(d, &s.type_params, errors);
+            }
+        }
+    }
+    for ext in &program.extends {
+        for m in &ext.methods {
+            let mut tps = ext.type_params.clone();
+            tps.extend(m.type_params.iter().cloned());
+            scan_tuple(&m.body, errors);
+            scan_generic(&m.body, &m.params, &tps, errors);
+        }
+    }
+    for i in &program.interfaces {
+        for m in &i.methods {
+            if let Some(body) = &m.default_body {
+                let mut tps = i.type_params.clone();
+                tps.extend(m.type_params.iter().cloned());
+                scan_tuple(body, errors);
+                scan_generic(body, &m.params, &tps, errors);
+            }
+        }
+    }
+    for cd in &program.constants {
+        scan_tuple_expr(&cd.init, errors);
+        scan_generic_expr(&cd.init, &[], errors);
+    }
+}
+
 /// 2.1.10.4 / 6.1.2(1)：在**封闭**程序（无 import、无 extend）中，顶层结构体实例
 /// 访问不存在的成员（字段/方法/属性）非法。
 ///
@@ -18777,6 +20219,90 @@ pub(crate) fn order_call_names_in_expr(e: &Expr) -> Vec<String> {
         }
     });
     out
+}
+
+/// w126b：收集方法体中的裸名变量引用（`Expr::Var`，不含 `Type.member` 限定名）
+/// 与该方法体内绑定的局部名（形参、let/var/const、for/while-let 模式、局部函数）。
+/// 用于跨包子类方法体内裸名访问父类型扩展属性（如 `v1`）的可见性判定：只有既非
+/// 局部绑定、又命中父类型扩展成员表的裸名才视为扩展成员访问（避免误伤同名局部）。
+/// lambda 形参暂未纳入局部绑定集合（保守：与扩展属性同名时可能漏判）。
+pub(crate) fn bare_refs_and_locals_in_body(
+    body: &[Stmt],
+    params: &[crate::ast::Param],
+) -> (Vec<String>, std::collections::HashSet<String>) {
+    use crate::ast::Pattern;
+    use std::collections::HashSet;
+    let mut refs: Vec<String> = Vec::new();
+    walk_stmts(body, &mut |e| {
+        if let Expr::Var(v) = e {
+            if !v.contains('.') {
+                refs.push(v.clone());
+            }
+        }
+    });
+    let mut locals: HashSet<String> = HashSet::new();
+    for p in params {
+        locals.insert(p.name.clone());
+    }
+    fn bind_pattern(p: &Pattern, locals: &mut HashSet<String>) {
+        match p {
+            Pattern::Binding(n) => {
+                locals.insert(n.clone());
+            }
+            Pattern::Tuple(items) | Pattern::Or(items) => {
+                for it in items {
+                    bind_pattern(it, locals);
+                }
+            }
+            Pattern::Struct { fields, .. } => {
+                for (_, sub) in fields {
+                    bind_pattern(sub, locals);
+                }
+            }
+            Pattern::Variant { payload, .. } => {
+                if let Some(sub) = payload {
+                    bind_pattern(sub, locals);
+                }
+            }
+            Pattern::TypeTest { binding, .. } => {
+                locals.insert(binding.clone());
+            }
+            _ => {}
+        }
+    }
+    fn walk(stmts: &[Stmt], locals: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { pattern, .. } | Stmt::Var { pattern, .. } => {
+                    bind_pattern(pattern, locals)
+                }
+                Stmt::Const { name, .. } => {
+                    locals.insert(name.clone());
+                }
+                Stmt::LocalFunc(f) => {
+                    locals.insert(
+                        f.name.rsplit('.').next().unwrap_or(&f.name).to_string(),
+                    );
+                    for p in &f.params {
+                        locals.insert(p.name.clone());
+                    }
+                    walk(&f.body, locals);
+                }
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body } => walk(body, locals),
+                Stmt::WhileLet { pattern, body, .. } => {
+                    bind_pattern(pattern, locals);
+                    walk(body, locals);
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(body, &mut locals);
+    (refs, locals)
 }
 
 /// 递归收集语句中赋值目标的变量名。
@@ -20013,6 +21539,18 @@ fn check_extension_interface_rules(
             });
             continue;
         }
+        // w125b：合并编译时同名接口可能在多个包各自声明（如 06_02_01_02 a11_02：
+        // 默认包与辅包 a 各有一个 `sealed interface I1`）。不同包的扩展分别实现各自
+        // 包内的接口声明，不构成 8.1.2(9) 的重复实现；仅在接口声明唯一时才判定。
+        if program
+            .interfaces
+            .iter()
+            .filter(|it| it.name == iface_base)
+            .count()
+            > 1
+        {
+            continue;
+        }
         // 其它扩展已为同一类型实现该接口。
         let other_ext = program.extends.iter().enumerate().any(|(j, e2)| {
             j != i
@@ -21135,38 +22673,6 @@ fn member_key(name: &str, is_static: bool, params: &[crate::ast::Param]) -> Memb
     (base.to_string(), is_static, effective_param_types(params))
 }
 
-/// 收集接口（含传递父接口，不含自身）中带默认实现的成员。
-/// 计算接口 `name` 的「成员键 → 默认实现提供者」映射（就近声明遮蔽父接口，
-/// 即本接口的声明优先于父接口同名声明；无 body 的声明记为 None，同样遮蔽）。
-fn iface_default_map<'a>(
-    name: &str,
-    index: &ProgramIndex<'a>,
-    seen: &mut HashSet<String>,
-) -> HashMap<MemberKey, Option<String>> {
-    let mut map: HashMap<MemberKey, Option<String>> = HashMap::new();
-    if !seen.insert(name.to_string()) {
-        return map;
-    }
-    let Some(iface) = index.interfaces.get(name) else {
-        return map;
-    };
-    for m in &iface.methods {
-        let key = member_key(&m.name, m.is_static, &m.params);
-        let val = if m.default_body.is_some() {
-            Some(iface.name.clone())
-        } else {
-            None
-        };
-        map.entry(key).or_insert(val);
-    }
-    for p in &iface.parents {
-        for (k, v) in iface_default_map(p, index, seen) {
-            map.entry(k).or_insert(v);
-        }
-    }
-    map
-}
-
 /// 接口 `name` 的传递父接口集合。
 fn iface_ancestors(name: &str, index: &ProgramIndex<'_>) -> HashSet<String> {
     let mut out: HashSet<String> = HashSet::new();
@@ -21187,17 +22693,22 @@ fn iface_ancestors(name: &str, index: &ProgramIndex<'_>) -> HashSet<String> {
 
 /// 给定一组「直接」接口，计算其中存在多个**互不包含**的默认实现提供者、
 /// 因而必须由子类型自行实现的成员键。
-fn conflicting_default_keys(
-    direct: &[String],
+/// w122a：`conflicting_default_keys` 的代入感知版本。父接口以调用点写出的
+/// 类型实参（`I1<Int64>`、`I2<String>`）展开，使同名但**代入后签名不同**的
+/// 静态默认方法（`f(x: Int64)` 与 `f(x: String)`）不被误判为冲突（cjc 实测
+/// 该形态可由同一类直接实现、无需自行提供实现）。
+fn conflicting_default_keys_args(
+    direct: &[(String, Vec<Type>)],
     index: &ProgramIndex<'_>,
 ) -> Vec<MemberKey> {
     let mut owners: HashMap<MemberKey, HashSet<String>> = HashMap::new();
-    for d in direct {
-        let mut seen = HashSet::new();
-        for (k, v) in iface_default_map(d, index, &mut seen) {
-            if let Some(owner) = v {
-                owners.entry(k).or_default().insert(owner);
-            }
+    for (d, args) in direct {
+        let Some(def) = index.interfaces.get(d.as_str()) else {
+            continue;
+        };
+        for (_k, sig) in iface_path_defaults(def, args, index) {
+            let mk: MemberKey = (sig.name.clone(), sig.is_static, sig.params.clone());
+            owners.entry(mk).or_default().insert(d.clone());
         }
     }
     let mut result: Vec<MemberKey> = Vec::new();
@@ -21221,6 +22732,189 @@ fn conflicting_default_keys(
     }
     result.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
     result
+}
+
+/// 6.2.3(3)：接口从其父接口继承（或自身声明覆盖）的同名、同参数、同 staticness
+/// 的函数成员，其返回类型必须相同或互为子类型关系。cjc 1.0.5 对
+/// `interface C <: A & B {}`（A.f():Int64、B.f():Int64）以及子接口自身声明
+/// 不兼容返回类型的覆盖，均以 "return type ... not identical and not in subtype
+/// relation" 拒收；此前 cjwasm 仅校验默认实现冲突、对抽象成员返回类型冲突放行。
+///
+/// 为避免误判，本轮只处理保守子集：接口及其全部祖先均为**非泛型用户接口**
+/// （祖先含预置/泛型/未知接口时整条跳过），且两侧返回类型都能归约为「内建标量名
+/// 或用户类型名」，任一无法归约即跳过。参数/staticness 由 `member_key` 归并，
+/// 参数不同视为重载不冲突。返回类型判定复用名义子类型闭包（含 Object/Nothing）。
+fn check_interface_inherited_return_conflicts(program: &Program, errors: &mut Vec<SemanticError>) {
+    let by_name: HashMap<&str, &crate::ast::InterfaceDef> = program
+        .interfaces
+        .iter()
+        .map(|i| (i.name.as_str(), i))
+        .collect();
+    // 用户类型父关系表（供返回类型的名义子类型判定）。
+    let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+    for c in &program.classes {
+        let mut ps = c.implements.clone();
+        if let Some(e) = &c.extends {
+            ps.push(e.clone());
+        }
+        parents.insert(c.name.clone(), ps);
+    }
+    for i in &program.interfaces {
+        parents.insert(i.name.clone(), i.parents.clone());
+    }
+    for sd in &program.structs {
+        let ps: Vec<String> = sd
+            .constraints
+            .iter()
+            .filter(|c| c.param == sd.name)
+            .flat_map(|c| c.bounds.clone())
+            .collect();
+        if !ps.is_empty() {
+            parents.insert(sd.name.clone(), ps);
+        }
+    }
+    for en in &program.enums {
+        let ps: Vec<String> = en
+            .constraints
+            .iter()
+            .filter(|c| c.param == en.name)
+            .flat_map(|c| c.bounds.clone())
+            .collect();
+        if !ps.is_empty() {
+            parents.insert(en.name.clone(), ps);
+        }
+    }
+    let builtin = |n: &str| -> bool {
+        matches!(
+            n,
+            "Int8" | "Int16" | "Int32" | "Int64" | "IntNative" | "UInt8" | "UInt16"
+                | "UInt32" | "UInt64" | "UIntNative" | "Float16" | "Float32" | "Float64"
+                | "Rune" | "Bool" | "Unit" | "String" | "Nothing"
+        )
+    };
+    let name_of = |t: &Type| -> Option<String> {
+        match t {
+            Type::Int8 => Some("Int8".into()),
+            Type::Int16 => Some("Int16".into()),
+            Type::Int32 => Some("Int32".into()),
+            Type::Int64 => Some("Int64".into()),
+            Type::IntNative => Some("IntNative".into()),
+            Type::UInt8 => Some("UInt8".into()),
+            Type::UInt16 => Some("UInt16".into()),
+            Type::UInt32 => Some("UInt32".into()),
+            Type::UInt64 => Some("UInt64".into()),
+            Type::UIntNative => Some("UIntNative".into()),
+            Type::Float16 => Some("Float16".into()),
+            Type::Float32 => Some("Float32".into()),
+            Type::Float64 => Some("Float64".into()),
+            Type::Rune => Some("Rune".into()),
+            Type::Bool => Some("Bool".into()),
+            Type::Unit => Some("Unit".into()),
+            Type::Nothing => Some("Nothing".into()),
+            Type::String => Some("String".into()),
+            Type::Struct(n, args) if args.is_empty() => Some(n.clone()),
+            Type::Qualified(p) => p.last().cloned(),
+            _ => None,
+        }
+    };
+    let is_known = |n: &str, parents: &HashMap<String, Vec<String>>| builtin(n) || parents.contains_key(n);
+    let subtype_name = |child: &str, parent: &str, parents: &HashMap<String, Vec<String>>| -> bool {
+        if child == parent || parent == "Object" || child == "Nothing" {
+            return true;
+        }
+        let mut stack: Vec<String> = vec![child.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n.clone()) {
+                continue;
+            }
+            if n == parent {
+                return true;
+            }
+            if let Some(ps) = parents.get(&n) {
+                for p in ps {
+                    stack.push(p.clone());
+                }
+            }
+        }
+        false
+    };
+    for itf in &program.interfaces {
+        if !itf.type_params.is_empty() {
+            continue;
+        }
+        // 收集自身 + 传递父接口的方法签名（返回类型随同）。
+        let mut sigs: Vec<(MemberKey, Option<Type>)> = Vec::new();
+        for m in &itf.methods {
+            if is_synthetic_member(&m.name) {
+                continue;
+            }
+            sigs.push((member_key(&m.name, m.is_static, &m.params), m.return_type.clone()));
+        }
+        let mut stack: Vec<String> = itf.parents.clone();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut resolvable = true;
+        while let Some(p) = stack.pop() {
+            if !seen.insert(p.clone()) {
+                continue;
+            }
+            match by_name.get(p.as_str()) {
+                Some(def) => {
+                    if !def.type_params.is_empty() {
+                        resolvable = false;
+                        break;
+                    }
+                    for m in &def.methods {
+                        if is_synthetic_member(&m.name) {
+                            continue;
+                        }
+                        sigs.push((member_key(&m.name, m.is_static, &m.params), m.return_type.clone()));
+                    }
+                    for gp in &def.parents {
+                        stack.push(gp.clone());
+                    }
+                }
+                None => {
+                    // 预置/未知祖先：无法判定，整条跳过（保守）。
+                    resolvable = false;
+                    break;
+                }
+            }
+        }
+        if !resolvable {
+            continue;
+        }
+        let mut reported: HashSet<MemberKey> = HashSet::new();
+        for i in 0..sigs.len() {
+            for j in (i + 1)..sigs.len() {
+                if sigs[i].0 != sigs[j].0 {
+                    continue;
+                }
+                let (Some(ra), Some(rb)) = (&sigs[i].1, &sigs[j].1) else {
+                    continue;
+                };
+                let (Some(na), Some(nb)) = (name_of(ra), name_of(rb)) else {
+                    continue;
+                };
+                if !is_known(&na, &parents) || !is_known(&nb, &parents) {
+                    continue;
+                }
+                if subtype_name(&na, &nb, &parents) || subtype_name(&nb, &na, &parents) {
+                    continue;
+                }
+                let key = sigs[i].0.clone();
+                if !reported.insert(key.clone()) {
+                    continue;
+                }
+                errors.push(SemanticError {
+                    message: format!(
+                        "接口 '{}' 继承的函数成员 '{}' 返回类型不一致且不成子类型关系（'{}' vs '{}'，6.2.3(3)）",
+                        itf.name, key.0, na, nb
+                    ),
+                });
+            }
+        }
+    }
 }
 
 /// 6.2.3.1(6)：子接口从多个父接口继承同名同签名的默认实现，但自身未提供
@@ -21248,7 +22942,19 @@ fn check_interface_default_conflicts(
 
     // 接口层：父接口（含传递）默认实现冲突。
     for iface in &program.interfaces {
-        let keys = conflicting_default_keys(&iface.parents, index);
+        let direct: Vec<(String, Vec<Type>)> = iface
+            .parents
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let args = match iface.parent_types.get(i) {
+                    Some(Type::Struct(_, a)) => a.clone(),
+                    _ => Vec::new(),
+                };
+                (n.clone(), args)
+            })
+            .collect();
+        let keys = conflicting_default_keys_args(&direct, index);
         if keys.is_empty() {
             continue;
         }
@@ -21265,31 +22971,74 @@ fn check_interface_default_conflicts(
         }
     }
 
+    // w122a：解析器把接口的泛型构造参数记为裸 `Struct("T", [])`（不是
+    // `TypeParam`），因此判断“成员键是否仍含接口级类型参数”需对照直接父接口
+    // 声明的类型参数名。
+    fn ty_mentions_names(t: &Type, names: &HashSet<String>) -> bool {
+        match t {
+            Type::TypeParam(_) => true,
+            Type::Struct(n, a) if a.is_empty() => names.contains(n),
+            Type::Struct(_, a) => a.iter().any(|x| ty_mentions_names(x, names)),
+            Type::Array(i) | Type::Option(i) | Type::Slice(i) => ty_mentions_names(i, names),
+            Type::Map(a, b) | Type::Result(a, b) => {
+                ty_mentions_names(a, names) || ty_mentions_names(b, names)
+            }
+            Type::Tuple(ts) => ts.iter().any(|x| ty_mentions_names(x, names)),
+            Type::Function { params, ret } => {
+                params.iter().any(|x| ty_mentions_names(x, names))
+                    || ret
+                        .as_ref()
+                        .as_ref()
+                        .map_or(false, |r| ty_mentions_names(r, names))
+            }
+            _ => false,
+        }
+    }
+    fn generic_names_of(direct: &[String], index: &ProgramIndex<'_>) -> HashSet<String> {
+        let mut s: HashSet<String> = HashSet::new();
+        for d in direct {
+            if let Some(i) = index.interfaces.get(d.as_str()) {
+                s.extend(i.type_params.iter().cloned());
+            }
+        }
+        s
+    }
+
     // 类型层：class/struct/enum 必须自行实现冲突成员。
     let report_type = |owner: &str,
                        impls: &HashSet<MemberKey>,
                        keys: &[MemberKey],
+                       generic_names: &HashSet<String>,
                        errors: &mut Vec<SemanticError>| {
         for k in keys {
-            if !impls.contains(k) {
+            if impls.contains(k) {
+                continue;
+            }
+            // w122a：泛型接口（`I1<T>`/`I2<T>`）的成员键参数仍是接口级形参，
+            // 与实现类型的已代入签名（`f(x: Int64)`）不等。实现类型提供同名、
+            // 同 static、同实参数量的成员即视为已自行实现（参数类型的严格核验
+            // 由 check_abstract_methods_implemented 的签名匹配负责），避免把
+            // 具体实现误判为“依赖多个父接口默认实现”。
+            let generic_fallback = k
+                .2
+                .iter()
+                .any(|t| ty_mentions_names(t, generic_names))
+                && impls
+                    .iter()
+                    .any(|im| im.0 == k.0 && im.1 == k.1 && im.2.len() == k.2.len());
+            if !generic_fallback {
                 report(&format!("类型 '{}' ", owner), k, errors);
             }
         }
     };
 
     for cls in &program.classes {
-        let mut direct: Vec<String> = Vec::new();
         // `<: I1 & I2` 中第一个父类型被解析为 extends（若为接口亦计入）。
-        if let Some(p) = cls.extends.as_deref() {
-            if index.interfaces.contains_key(p) {
-                direct.push(p.to_string());
-            }
-        }
-        direct.extend(cls.implements.iter().cloned());
+        let direct = class_direct_interfaces(cls, index);
         if direct.is_empty() {
             continue;
         }
-        let keys = conflicting_default_keys(&direct, index);
+        let keys = conflicting_default_keys_args(&direct, index);
         if keys.is_empty() {
             continue;
         }
@@ -21316,20 +23065,29 @@ fn check_interface_default_conflicts(
             }
             cur = parent.extends.clone();
         }
-        report_type(&cls.name, &impls, &keys, errors);
+        let direct_names: Vec<String> = direct.iter().map(|(n, _)| n.clone()).collect();
+        let generic_names = generic_names_of(&direct_names, index);
+        report_type(&cls.name, &impls, &keys, &generic_names, errors);
     }
 
     for st in &program.structs {
-        let bounds: Vec<String> = st
+        let bounds: Vec<(String, Vec<Type>)> = st
             .constraints
             .iter()
             .filter(|c| c.param == st.name)
-            .flat_map(|c| c.bounds.iter().cloned())
+            .flat_map(|c| {
+                c.bounds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        (b.clone(), c.bound_args.get(i).cloned().unwrap_or_default())
+                    })
+            })
             .collect();
         if bounds.is_empty() {
             continue;
         }
-        let keys = conflicting_default_keys(&bounds, index);
+        let keys = conflicting_default_keys_args(&bounds, index);
         if keys.is_empty() {
             continue;
         }
@@ -21346,20 +23104,29 @@ fn check_interface_default_conflicts(
             impls.insert((b.clone(), false, p.clone()));
             impls.insert((b, true, p));
         }
-        report_type(&st.name, &impls, &keys, errors);
+        let bound_names: Vec<String> = bounds.iter().map(|(n, _)| n.clone()).collect();
+        let generic_names = generic_names_of(&bound_names, index);
+        report_type(&st.name, &impls, &keys, &generic_names, errors);
     }
 
     for en in &program.enums {
-        let bounds: Vec<String> = en
+        let bounds: Vec<(String, Vec<Type>)> = en
             .constraints
             .iter()
             .filter(|c| c.param == en.name)
-            .flat_map(|c| c.bounds.iter().cloned())
+            .flat_map(|c| {
+                c.bounds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        (b.clone(), c.bound_args.get(i).cloned().unwrap_or_default())
+                    })
+            })
             .collect();
         if bounds.is_empty() {
             continue;
         }
-        let keys = conflicting_default_keys(&bounds, index);
+        let keys = conflicting_default_keys_args(&bounds, index);
         if keys.is_empty() {
             continue;
         }
@@ -21386,7 +23153,9 @@ fn check_interface_default_conflicts(
                 impls.insert((b, true, vec![prop.ty.clone()]));
             }
         }
-        report_type(&en.name, &impls, &keys, errors);
+        let bound_names: Vec<String> = bounds.iter().map(|(n, _)| n.clone()).collect();
+        let generic_names = generic_names_of(&bound_names, index);
+        report_type(&en.name, &impls, &keys, &generic_names, errors);
     }
 }
 
@@ -22709,8 +24478,14 @@ fn check_struct_this_calls(
 }
 
 /// 2.1.10.2(41)：字段初始值中直接构造同类型实例会导致无限递归。
+/// w127c：仅约束**实例**字段。`static let/var` 的初始值在类型静态初始化时
+/// 构造同类型实例是合法的（cjc 1.0.5 实测 `static let origin = Vec2(0, 0)`
+/// 编译运行均通过），不参与实例构造链，故跳过 is_static 字段。
 fn check_struct_field_self_ctor(st: &crate::ast::StructDef, errors: &mut Vec<SemanticError>) {
     for f in &st.fields {
+        if f.is_static {
+            continue;
+        }
         let Some(d) = &f.default else { continue };
         let mut found = false;
         walk_expr(d, &mut |e| {
@@ -24086,7 +25861,7 @@ fn scan_ct_expr(
         | Expr::String(_)
         | Expr::Var(_)
         | Expr::GenericFunctionRef { .. }
-        | Expr::None
+        | Expr::None { .. }
         | Expr::SuperFieldAccess { .. } => {}
     }
 }
@@ -24459,9 +26234,50 @@ fn collect_index_op_sigs(
             .collect();
         out.push(IndexOpSig { index_types, is_set });
     }
+    // w120a：接口**默认**下标运算符（`interface I { operator func [] ... { } }`）
+    // 由实现类型继承（cjc 1.0.5 实测：class C <: I 可直接用接口默认 []）。
+    // 沿接口链（含父接口）收集；无默认实现的抽象签名由实现类自身方法提供，
+    // 不在此收集（避免掩盖「类未实现接口成员」的其它诊断）。
+    fn push_iface_sig(m: &InterfaceMethod, out: &mut Vec<IndexOpSig>) {
+        if last_name_segment(&m.name) != "op_index" || m.default_body.is_none() {
+            return;
+        }
+        let is_set = m.params.iter().any(|p| p.is_named);
+        let index_types: Vec<Type> = m
+            .params
+            .iter()
+            .filter(|p| !p.is_named)
+            .map(|p| p.ty.clone())
+            .collect();
+        out.push(IndexOpSig { index_types, is_set });
+    }
+    fn collect_iface_defaults(
+        name: &str,
+        index: &ProgramIndex<'_>,
+        out: &mut Vec<IndexOpSig>,
+        seen: &mut HashSet<String>,
+    ) {
+        if !seen.insert(name.to_string()) {
+            return;
+        }
+        if let Some(iface) = index.interfaces.get(name) {
+            for m in &iface.methods {
+                push_iface_sig(m, out);
+            }
+            for p in &iface.parents {
+                collect_iface_defaults(p, index, out, seen);
+            }
+        }
+    }
+    // 接口默认运算符收集的去重集合（base 自身及其继承链共享）。
+    let mut iface_seen: HashSet<String> = HashSet::new();
     if let Some(cls) = index.classes.get(base) {
         for m in &cls.methods {
             push_sig(&m.func, &mut out);
+        }
+        // 直接实现的接口（`class C <: Base & I` 中的 I 记在 implements）。
+        for i in &cls.implements {
+            collect_iface_defaults(i, index, &mut out, &mut iface_seen);
         }
     }
     for f in &program.functions {
@@ -24482,7 +26298,116 @@ fn collect_index_op_sigs(
             }
         }
     }
+    // w119a：class 沿继承链继承父类的下标运算符（cjc 1.0.5 实测：父类定义
+    // `operator func []` 后子类实例可直接下标）。仅沿本地可解析的类链收集。
+    // w120a：父类型为接口（`class C <: I` 的 I 记在 extends 位）时收集接口
+    // 默认运算符并沿接口父链继续。
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut cur = index.classes.get(base).and_then(|c| c.extends.clone());
+    while let Some(parent) = cur {
+        if let Some(cls) = index.classes.get(parent.as_str()) {
+            if !seen.insert(parent.clone()) {
+                break;
+            }
+            for m in &cls.methods {
+                push_sig(&m.func, &mut out);
+            }
+            for f in &program.functions {
+                if owner_name(&f.name) == Some(parent.as_str()) {
+                    push_sig(f, &mut out);
+                }
+            }
+            for ext in &program.extends {
+                let tb = ext
+                    .target_type
+                    .split('<')
+                    .next()
+                    .unwrap_or(&ext.target_type)
+                    .trim();
+                if tb == parent {
+                    for m in &ext.methods {
+                        push_sig(m, &mut out);
+                    }
+                }
+            }
+            for i in &cls.implements {
+                collect_iface_defaults(i, index, &mut out, &mut iface_seen);
+            }
+            cur = cls.extends.clone();
+        } else {
+            collect_iface_defaults(&parent, index, &mut out, &mut iface_seen);
+            break;
+        }
+    }
     out
+}
+
+/// w119a：某类型的下标运算符集合是否可在单文件内完整判定（本地 class 且整条
+/// 继承链均本地可解析，或本地 struct）。无法完整判定时返回 false，调用方应保守
+/// 跳过「缺少对应形态」的拒收。
+fn index_op_resolution_known(
+    base: &str,
+    program: &Program,
+    index: &ProgramIndex<'_>,
+) -> bool {
+    let _ = program;
+    // 接口链是否全部本地可解析（w120a：`class C <: I` 时 I 记在 extends 位，
+    // 需按接口图判定；含父接口递归）。
+    fn iface_chain_known(name: &str, index: &ProgramIndex<'_>, seen: &mut HashSet<String>) -> bool {
+        if !seen.insert(name.to_string()) {
+            return true;
+        }
+        let Some(iface) = index.interfaces.get(name) else {
+            return false;
+        };
+        iface
+            .parents
+            .iter()
+            .all(|p| iface_chain_known(p, index, seen))
+    }
+    if index.structs.contains(base) {
+        return true;
+    }
+    let Some(cls) = index.classes.get(base) else {
+        return false;
+    };
+    let mut iface_seen: HashSet<String> = HashSet::new();
+    for i in &cls.implements {
+        if !iface_chain_known(i, index, &mut iface_seen) {
+            return false;
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut cur = cls.extends.clone();
+    while let Some(parent) = cur {
+        if !seen.insert(parent.clone()) {
+            break;
+        }
+        match index.classes.get(parent.as_str()) {
+            Some(pc) => {
+                for i in &pc.implements {
+                    if !iface_chain_known(i, index, &mut iface_seen) {
+                        return false;
+                    }
+                }
+                cur = pc.extends.clone();
+            }
+            // 接口父类型：本地接口图可解析即可完整判定。
+            None => return iface_chain_known(&parent, index, &mut iface_seen),
+        }
+    }
+    true
+}
+
+/// w119a：cjc 错误文本中的类型类别前缀（`Class-Box` / `Struct-S`）。
+fn index_op_kind_label(base: &str, index: &ProgramIndex<'_>) -> String {
+    if index.classes.contains_key(base) {
+        format!("Class-{}", base)
+    } else if index.structs.contains(base) {
+        format!("Struct-{}", base)
+    } else {
+        base.to_string()
+    }
 }
 
 /// 从构造调用 / 结构体字面量推断表达式的类型名（保守，仅简单形态）。
@@ -24642,14 +26567,30 @@ fn check_index_operator_arity(
         collect_set_index_uses(&f.body, &var_types, &mut uses);
         for (tbase, count, is_set) in uses {
             let sigs = collect_index_op_sigs(&tbase, program, index);
-            if sigs.is_empty() {
+            let same_form: Vec<&IndexOpSig> =
+                sigs.iter().filter(|s| s.is_set == is_set).collect();
+            if same_form.iter().any(|s| s.index_types.len() == count) {
                 continue;
             }
-            let relevant: Vec<&IndexOpSig> = sigs.iter().filter(|s| s.is_set == is_set).collect();
-            if relevant.is_empty() {
+            // w119a：按下标运算符集合逐形态决议——有 getter 才允许读、有 setter 才
+            // 允许写。类型本身或其继承链无法静态判定时保守跳过。
+            if !index_op_resolution_known(&tbase, program, index) {
                 continue;
             }
-            if !relevant.iter().any(|s| s.index_types.len() == count) {
+            if same_form.is_empty() {
+                // 读取位置缺少 get 形态（仅定义 setter 或完全未定义）：cjc 报
+                // `invalid subscript operator [] on type 'Class-Box' with index type 'Int64'`。
+                // 写入位置缺少 set 形态由 expr_check（4.23(15)）报
+                // `cannot assign to this subscript expression`，此处不重复。
+                if !is_set {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "invalid subscript operator [] on type '{}' with index type 'Int64'（10.2.4(7)）",
+                            index_op_kind_label(&tbase, index)
+                        ),
+                    });
+                }
+            } else if !same_form.iter().any(|s| s.index_types.len() == count) {
                 errors.push(SemanticError {
                     message: format!(
                         "对类型 '{}' 的 {} 形态下标运算符提供了 {} 个下标参数，与重载不匹配（10.2.4(3)/(7)）",
@@ -27572,6 +29513,133 @@ fn check_as_generic_without_args(
     }
 }
 
+/// w113a（n01）：`is` 右操作数裸泛型名校验。
+///
+/// cjc 1.0.5：`x is E`（E 为泛型枚举/类/结构体）、`x is Option` 等**不带类型实参**
+/// 的泛型类型名一律拒绝「generic type should be used with type argument」。cjwasm
+/// 此前仅在 `is` 目标带实参时校验实参个数（`check_generic_type_use_arg_counts`），
+/// 裸名（零实参）被放行。此处覆盖：程序内声明的泛型类型（经 `index.type_params`）
+/// 及内建泛型容器（Option/Range/Array/...）作为 `is` 目标且未写实参的形态。
+///
+/// 注意：`Type::Range` 是裸 `Range` 的解析产物（`Range<T>` 为 `Struct("Range",[T])`），
+/// 一并判为缺少类型实参。
+fn check_is_generic_type_args(
+    program: &Program,
+    index: &ProgramIndex<'_>,
+    errors: &mut Vec<SemanticError>,
+) {
+    // 内建泛型容器：`is` 目标裸名同样需要类型实参（Option/Range/Array/...）。
+    const PREDECLARED_GENERIC: &[&str] = &[
+        "Option", "Range", "Array", "VArray", "ArrayList", "HashMap", "HashSet", "Result",
+        "Map", "Slice", "Tuple",
+    ];
+    let is_generic_name = |name: &str| -> bool {
+        PREDECLARED_GENERIC.contains(&name)
+            || index
+                .type_params
+                .get(name)
+                .map_or(false, |tps| !tps.is_empty())
+    };
+    let scan = |body: &[Stmt], errors: &mut Vec<SemanticError>| {
+        walk_stmts(body, &mut |e| {
+            let target = match e {
+                Expr::IsType { target_ty, .. } => target_ty,
+                _ => return,
+            };
+            let bare_name: Option<&str> = match target {
+                Type::Struct(name, args) if args.is_empty() => Some(name.as_str()),
+                // 裸 `Range` 解析为 Type::Range（泛型 `Range<T>` 是 Struct）。
+                Type::Range => Some("Range"),
+                _ => None,
+            };
+            if let Some(name) = bare_name {
+                if is_generic_name(name) {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "'is' 的右操作数泛型类型 '{}' 必须指定类型实参（generic type should be used with type argument）",
+                            name
+                        ),
+                    });
+                }
+            }
+        });
+    };
+    for f in &program.functions {
+        scan(&f.body, errors);
+    }
+    for c in &program.classes {
+        for init in &c.inits {
+            scan(&init.body, errors);
+        }
+        for m in &c.methods {
+            scan(&m.func.body, errors);
+        }
+    }
+    for s in &program.structs {
+        for init in &s.inits {
+            scan(&init.body, errors);
+        }
+    }
+    for ext in &program.extends {
+        for m in &ext.methods {
+            scan(&m.body, errors);
+        }
+    }
+}
+
+/// w113a（n06）：static 成员变量不能依赖所属类型的泛型形参。
+///
+/// cjc 1.0.5：`class C<T> { static let x: T }` 报
+/// 「static member cannot depend on generic parameter 'Generics-T'」——static 成员
+/// 在所有实例化间共享，不存在可用于确定 T 的实例上下文。此前 cjwasm 仅对初始化式
+/// 做值类别检查，类型形参作 static 字段类型被放行。此处仅覆盖 static **字段**
+/// （含 struct/class 的 `fields`），static 函数形参使用类类型形参 cjc 允许，不在此列。
+fn check_static_field_no_type_param(program: &Program, errors: &mut Vec<SemanticError>) {
+    // 类型中是否引用给定的名字（TypeParam 或单大写字母解析成的 Struct("T",[])）。
+    fn mentions(ty: &Type, tps: &[String]) -> Option<String> {
+        match ty {
+            Type::TypeParam(n) if tps.iter().any(|t| t == n) => Some(n.clone()),
+            Type::Struct(n, args) if args.is_empty() && tps.iter().any(|t| t == n) => {
+                Some(n.clone())
+            }
+            Type::Struct(_, args) => args.iter().find_map(|t| mentions(t, tps)),
+            Type::Array(t) | Type::Option(t) | Type::Slice(t) | Type::VArray(t, _) => {
+                mentions(t, tps)
+            }
+            Type::Result(a, b) | Type::Map(a, b) => {
+                mentions(a, tps).or_else(|| mentions(b, tps))
+            }
+            Type::Tuple(ts) => ts.iter().find_map(|t| mentions(t, tps)),
+            Type::Function { params, ret } => params
+                .iter()
+                .find_map(|t| mentions(t, tps))
+                .or_else(|| ret.as_ref().as_ref().and_then(|r| mentions(r, tps))),
+            _ => None,
+        }
+    }
+    let scan = |owner: &str, tps: &[String], fields: &[crate::ast::FieldDef], errors: &mut Vec<SemanticError>| {
+        if tps.is_empty() {
+            return;
+        }
+        for f in fields.iter().filter(|f| f.is_static) {
+            if let Some(tp) = mentions(&f.ty, tps) {
+                errors.push(SemanticError {
+                    message: format!(
+                        "static 成员变量 '{}' 不能依赖泛型形参 '{}'（static member cannot depend on generic parameter，类型 '{}' 的 static 成员）",
+                        f.name, tp, owner
+                    ),
+                });
+            }
+        }
+    };
+    for c in &program.classes {
+        scan(&c.name, &c.type_params, &c.fields, errors);
+    }
+    for s in &program.structs {
+        scan(&s.name, &s.type_params, &s.fields, errors);
+    }
+}
+
 // ─── A.2.4(8)：局部变量类型标注不得省略用户泛型类型的类型实参 ─────────────
 // `open class Class2<T> { }` 后写 `var v: Class2` 缺少 `<...>`，官方拒绝。
 // 仅检查局部 let/var/const 的显式类型标注（保守；参数/返回/字段位置暂不涉及）。
@@ -28306,6 +30374,178 @@ fn check_static_init_order(program: &Program, errors: &mut Vec<SemanticError>) {
                     }
                 }
             });
+        }
+    }
+}
+
+/// 6.1.2.2 / 3.3.2.2：静态变量按（同一源文件内的）声明顺序初始化。
+///
+/// 静态字段的初始化式不得读取「声明在其后（含自身）」的静态字段，否则此时该字段
+/// 尚未初始化。覆盖两类可判定引用：
+/// - 同类/同结构体内：`A.z` 或裸 `z` 指向本类型中后声明的静态字段（含自引用）；
+/// - 同类别（类→类 / 结构体→结构体）且被引用类型在本文件更后面声明。
+///
+/// 该检查按**单个源文件**语义实现：跨文件的类型相互可见、不受本文件声明顺序限制
+/// （3.2.3.1(3)），故多文件编译时由调用方逐文件调用本函数。
+///
+/// w119c：跨类别（类↔结构体）的先后顺序由 parser 记录的 `decl_order` 判定——
+/// 该值来自 `parse_program` 的统一顶层声明序号（按源文件文本序，逐文件独立编号）。
+/// 引用**后声明**类型（任何类别）的静态字段即判错，与 cjc 1.0.5 实测一致。
+pub fn check_static_field_init_order(program: &Program, errors: &mut Vec<SemanticError>) {
+    use std::collections::{HashMap, HashSet};
+
+    // 所有类型名（用于识别 `A.z` 中 `A` 是类型而非普通标识符）。
+    let mut type_names: HashSet<&str> = HashSet::new();
+    for c in &program.classes {
+        type_names.insert(c.name.as_str());
+    }
+    for s in &program.structs {
+        type_names.insert(s.name.as_str());
+    }
+    for i in &program.interfaces {
+        type_names.insert(i.name.as_str());
+    }
+    for e in &program.enums {
+        type_names.insert(e.name.as_str());
+    }
+    for (n, _) in &program.type_aliases {
+        type_names.insert(n.as_str());
+    }
+
+    // 类型名 → (声明序号, 该类型的静态字段名集合)。用于跨类型判定时确认被引用
+    // 成员确为静态字段（静态 prop 等不参与初始化顺序）。
+    let class_static: HashMap<&str, (usize, HashSet<&str>)> = program
+        .classes
+        .iter()
+        .map(|c| {
+            let fs: HashSet<&str> = c
+                .fields
+                .iter()
+                .filter(|f| f.is_static)
+                .map(|f| f.name.as_str())
+                .collect();
+            (c.name.as_str(), (c.decl_order, fs))
+        })
+        .collect();
+    let struct_static: HashMap<&str, (usize, HashSet<&str>)> = program
+        .structs
+        .iter()
+        .map(|s| {
+            let fs: HashSet<&str> = s
+                .fields
+                .iter()
+                .filter(|f| f.is_static)
+                .map(|f| f.name.as_str())
+                .collect();
+            (s.name.as_str(), (s.decl_order, fs))
+        })
+        .collect();
+
+    for c in &program.classes {
+        check_static_field_init_order_ty(
+            &c.name,
+            c.decl_order,
+            &c.fields,
+            &class_static,
+            &struct_static,
+            &type_names,
+            errors,
+        );
+    }
+    for s in &program.structs {
+        check_static_field_init_order_ty(
+            &s.name,
+            s.decl_order,
+            &s.fields,
+            &class_static,
+            &struct_static,
+            &type_names,
+            errors,
+        );
+    }
+}
+
+/// [`check_static_field_init_order`] 的单类型实现。
+#[allow(clippy::too_many_arguments)]
+fn check_static_field_init_order_ty(
+    ty_name: &str,
+    cur_ord: usize,
+    fields: &[crate::ast::FieldDef],
+    class_static: &HashMap<&str, (usize, HashSet<&str>)>,
+    struct_static: &HashMap<&str, (usize, HashSet<&str>)>,
+    type_names: &HashSet<&str>,
+    errors: &mut Vec<SemanticError>,
+) {
+    if fields.is_empty() {
+        return;
+    }
+    // 本类型静态字段名 → 本类型内静态声明序号。
+    let pos_of: HashMap<&str, usize> = fields
+        .iter()
+        .filter(|f| f.is_static)
+        .enumerate()
+        .map(|(p, f)| (f.name.as_str(), p))
+        .collect();
+    for (cur_pos, f) in fields.iter().filter(|f| f.is_static).enumerate() {
+        let Some(init) = &f.default else { continue };
+        // 收集初始化式中的静态字段引用：类型限定（`A.z`）与裸标识符（`z`）。
+        let mut qualified: Vec<(&str, &str)> = Vec::new();
+        let mut bare: Vec<&str> = Vec::new();
+        walk_expr(init, &mut |e| match e {
+            Expr::Field { object, field } => {
+                if let Expr::Var(t) = object.as_ref() {
+                    if type_names.contains(t.as_str()) {
+                        qualified.push((t.as_str(), field.as_str()));
+                    }
+                }
+            }
+            Expr::Var(n) => {
+                if !type_names.contains(n.as_str()) {
+                    bare.push(n.as_str());
+                }
+            }
+            _ => {}
+        });
+        for (t, fld) in qualified {
+            if t == ty_name {
+                // 同类：仅当引用字段在本类型中后声明（或即自身）时尚未初始化。
+                if let Some(&p) = pos_of.get(fld) {
+                    if p >= cur_pos {
+                        errors.push(SemanticError {
+                            message: format!(
+                                "类型 '{}' 的静态初始化器在初始化 '{}' 前读取了本类型的静态字段 '{}'，此时尚未初始化（6.1.2.2）",
+                                ty_name, f.name, fld
+                            ),
+                        });
+                    }
+                }
+                continue;
+            }
+            // w119c：跨类别（类↔结构体）统一按同一文件内的文本声明序判定。
+            let target = class_static.get(t).or_else(|| struct_static.get(t));
+            if let Some(&(oj, ref fs)) = target {
+                // 仅当被引用成员确为该类型的静态字段、且该类型在本文件更后面声明时判错。
+                if oj > cur_ord && fs.contains(fld) {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "类型 '{}' 的静态初始化器读取了声明在其后的类型 '{}' 的静态成员 '{}'，此时尚未初始化（6.1.2.2）",
+                            ty_name, t, fld
+                        ),
+                    });
+                }
+            }
+        }
+        for n in bare {
+            if let Some(&p) = pos_of.get(n) {
+                if p >= cur_pos {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "类型 '{}' 的静态初始化器在初始化 '{}' 前读取了本类型的静态字段 '{}'，此时尚未初始化（6.1.2.2）",
+                            ty_name, f.name, n
+                        ),
+                    });
+                }
+            }
         }
     }
 }
@@ -35487,6 +37727,9 @@ fn w94b_container_key_bad(ty: &Type, index: &ProgramIndex<'_>, depth: usize) -> 
     }
     match ty {
         Type::Array(_) | Type::VArray(_, _) => Some("Array".to_string()),
+        // w123a：元组未实现 Hashable（cjc 1.0.5：`'Tuple<Int64, Int64>' is not a
+        // subtype of 'Interface-Hashable'`），不能作 HashMap 键 / HashSet 元素。
+        Type::Tuple(_) => Some("Tuple".to_string()),
         Type::Option(inner) | Type::Slice(inner) => {
             w94b_container_key_bad(inner, index, depth + 1)
         }
@@ -38804,7 +41047,7 @@ mod tests {
     #[test]
     fn test_infer_expr_none() {
         let known = HashMap::new();
-        assert_eq!(infer_expr(&Expr::None, &known), None);
+        assert_eq!(infer_expr(&Expr::None { typed: false }, &known), None);
     }
 
 
@@ -39056,6 +41299,7 @@ mod tests {
             params: vec![("x".to_string(), Type::Int64)],
             param_annotated: vec![true],
             return_type: Some(Type::Int64),
+            parenthesized: false,
             body: Box::new(Expr::Var("x".to_string())),
         };
         assert_eq!(
@@ -39082,7 +41326,7 @@ mod tests {
     fn test_infer_expr_null_coalesce() {
         let known = HashMap::new();
         let expr = Expr::NullCoalesce {
-            option: Box::new(Expr::None),
+            option: Box::new(Expr::None { typed: false }),
             default: Box::new(Expr::Integer(0)),
         };
         assert_eq!(infer_expr(&expr, &known), Some(Type::Int64));
@@ -39192,6 +41436,7 @@ mod tests {
             structs: vec![],
             interfaces: vec![],
             classes: vec![ClassDef {
+                decl_order: 0,
                 visibility: Visibility::default(),
                 name: "Foo".to_string(),
                 type_params: vec![],
@@ -41826,7 +44071,8 @@ main() {}"#,
         assert_invalid("func f(x: Int64) {\n var x = 1\n}\nmain() {}");
         // 嵌套块内遮蔽形参合法。
         assert_valid("func f(x: Int64) {\n if (true) { let x = 1 }\n}\nmain() {}");
-        // 自引用式遮蔽（var x = x）合法（std 常见写法）。
+        // 自引用式遮蔽（var x = x）合法（std 常见写法）。w119b 备注：cjc 1.0.5
+        // 实测拒绝该写法，但官方 std/sync/sync.cj 依赖它通过 run_std 门禁。
         assert_valid("func f(x: Int64) {\n var x = x\n}\nmain() {}");
     }
 
@@ -42217,12 +44463,44 @@ main() {}"#,
         assert_valid(
             "interface I1 { func f() {} }\ninterface I2 { func f() {} }\ninterface J <: I1 & I2 { func f() {} }\nmain() {}",
         );
-        // 正例：一个父接口是另一个的父接口，只保留最派生的默认实现。
-        assert_valid(
+        // 负例（w119b 按 cjc 1.0.5 实测修正）：父接口与祖父接口同时出现在直接
+        // 父类型列表中时，即使父接口覆写了默认实现，仍要求本接口自行实现
+        // （cjc：`interface function 'f' must be implemented in 'J2'`）。
+        assert_invalid(
             "interface I { func f() {} }\ninterface J1 <: I { func f() {} }\ninterface J2 <: J1 & I {}\nmain() {}",
         );
     }
 
+
+    #[test]
+    fn test_w119b_diamond_inherited_default_requires_impl() {
+        // w119b（cjc 1.0.5 实测）：同一默认实现经两条直接父接口路径可达时，
+        // 实现类型必须自行实现（class/struct/enum 及子接口一致）。
+        let base = "interface A { func m(): Int64 { 1 } }\ninterface B <: A {}\ninterface C <: A {}\n";
+        assert_invalid(&format!("{}class D <: B & C {{}}\nmain() {{}}", base));
+        assert_invalid(&format!("{}struct D <: B & C {{}}\nmain() {{}}", base));
+        assert_invalid(&format!("{}enum D <: B & C {{ X }}\nmain() {{}}", base));
+        assert_invalid(&format!("{}abstract class D <: B & C {{}}\nmain() {{}}", base));
+        assert_invalid(
+            "interface I { func f(): Unit {} }\ninterface J1 <: I { func f(): Unit {} }\ninterface J2 <: J1 & I {}\nmain() {}",
+        );
+        // 单条父接口路径继承、或自行实现冲突成员时合法。
+        assert_valid(&format!("{}class D <: B {{}}\nmain() {{}}", base));
+        assert_valid(&format!(
+            "{}class D <: B & C {{ public func m(): Int64 {{ 3 }} }}\nmain() {{}}",
+            base
+        ));
+    }
+
+    #[test]
+    fn test_w119b_interface_static_method_call_accepted() {
+        // 接口 static 默认实现可经接口类型直接调用（6.2.2.1(8) 仅限制无体声明）。
+        assert_valid("interface I { static func f(): Int64 { 42 } }\nmain() { println(I.f()) }");
+        // 接口 static 方法体内裸调用同接口其它 static 方法合法。
+        assert_valid(
+            "interface I { static func f(): Int64 { g() }\n static func g(): Int64 { 2 } }\nmain() { println(I.f()) }",
+        );
+    }
 
     #[test]
     fn test_w13a_class8_multiple_default_impls_all_types() {
@@ -42535,6 +44813,21 @@ main() {}"#,
         assert_invalid("abstract class A {\n open func f() {}\n}\nmain() {}");
         assert_valid("open class A {\n public open func f() {}\n}\nmain() {}");
         assert_valid("open class A {\n protected open func f() {}\n}\nmain() {}");
+    }
+
+    #[test]
+    fn test_w131b_open_member_final_class() {
+        // w131b：cjc 1.0.5 实测——6.1.2.4(36) 的可见性约束只适用于 open/abstract
+        // 类中的 open 具体成员；终态类（既非 open 也非 abstract）中 open 无解义，
+        // internal 可见性被容忍。
+        assert_valid("class A {\n open func f() {}\n}\nmain() {}");
+        assert_valid("public class A {\n open func f() {}\n}\nmain() {}");
+        assert_invalid("open class A {\n open func f() {}\n}\nmain() {}");
+        assert_invalid("abstract class A {\n open func f() {}\n}\nmain() {}");
+        // 抽象类中无体的隐式 open 成员仍要求 public/protected。
+        assert_invalid("abstract class A {\n open func f(): Unit\n}\nmain() {}");
+        // 抽象类中的具体非 open 成员（internal）合法。
+        assert_valid("abstract class A {\n func f(): Unit {}\n}\nmain() {}");
     }
 
 
@@ -43719,6 +46012,32 @@ main() {}"#,
         // 5.1.3.2(2)：闭包不能调用其后才声明的局部函数。
         assert_invalid(
             "func f() {\n func g() { h() }\n func h() {}\n g()\n}\nmain() {}",
+        );
+    }
+
+    // w124b：synchronized 块体同步执行，块内初始化无初值 let 后，闭包捕获合法；
+    // 初始化之前捕获仍按 5.6(16) 拒收。
+    #[test]
+    fn test_w124b_closure_capture_after_sync_init() {
+        assert_valid(
+            "class M {}\nmain() {\n let m = M()\n let c: Int64\n synchronized(m) { c = 3 }\n let f = { => println(c) }\n f()\n}",
+        );
+        let errs = assert_invalid(
+            "class M {}\nmain() {\n let m = M()\n let c: Int64\n let f = { => println(c) }\n synchronized(m) { c = 3 }\n f()\n}",
+        );
+        assert!(
+            errs.iter().any(|e| e.message.contains("5.6(16)")),
+            "期望 5.6(16)，实际 {:?}",
+            errs
+        );
+    }
+
+    // w124b：嵌套 spawn 体内局部绑定与外层 for 变量同名时，不应泄漏为外层闭包
+    // 的自由引用（否则误报 5.6(15)）。
+    #[test]
+    fn test_w124b_spawn_local_not_leaked_to_outer_closure() {
+        assert_valid(
+            "main() {\n let f = { =>\n let fut = spawn { var tres = 5\n return tres }\n return fut.get() }\n var sum = 0\n for (tres in [1, 2]) { sum = sum + tres }\n let v = f()\n println(v + sum)\n}",
         );
     }
 

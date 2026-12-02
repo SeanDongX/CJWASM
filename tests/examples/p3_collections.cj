@@ -13,13 +13,13 @@ func testArrayList(): Int64 {
     list.add(30)
 
     // get
-    result = result + list.get(0)  // +10
-    result = result + list.get(1)  // +20
-    result = result + list.get(2)  // +30
+    result = result + list.get(0).getOrThrow()  // +10
+    result = result + list.get(1).getOrThrow()  // +20
+    result = result + list.get(2).getOrThrow()  // +30
 
     // set
     list[1] = 99
-    result = result + list.get(1)  // +99
+    result = result + list.get(1).getOrThrow()  // +99
 
     // remove
     let removed = list.remove(0)

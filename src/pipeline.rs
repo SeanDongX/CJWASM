@@ -799,6 +799,9 @@ pub fn parse_source(source: &str) -> Result<Program, String> {
         format!("语义错误: {}", msgs.join("; "))
     })?;
 
+    // 6.1.2.2：静态字段初始化顺序（单文件内声明顺序；多文件路径由调用方逐文件调用）。
+    check_static_field_init_order_per_file(std::iter::once(&program))?;
+
     // 静态字段“无条件 throw”初始化式接入启动序（6.1.2.2(24)）。
     inject_static_field_throws(&mut program);
 
@@ -988,6 +991,179 @@ pub fn finalize_program_with_cross_package(
     Ok(())
 }
 
+/// 逐文件运行静态字段初始化顺序检查（6.1.2.2）。
+///
+/// 静态初始化顺序是**源文件内**的声明顺序语义：跨文件的类型相互可见、不受本文件
+/// 声明顺序限制（3.2.3.1(3)）。因此多文件编译时必须按文件独立判定，不能对合并后的
+/// `Program` 直接判定（会把跨文件的后声明误判为前向引用）。
+pub fn check_static_field_init_order_per_file<'a, I: IntoIterator<Item = &'a Program>>(
+    programs: I,
+) -> Result<(), String> {
+    let mut errs = Vec::new();
+    for p in programs {
+        crate::sema::check_static_field_init_order(p, &mut errs);
+    }
+    if errs.is_empty() {
+        return Ok(());
+    }
+    let msgs: Vec<String> = errs.iter().map(|e| e.message.clone()).collect();
+    Err(format!("语义错误: {}", msgs.join("; ")))
+}
+
+/// w130b：3.3.2.2(9)/(10) 的**跨文件初始化依赖环**（cjc: file circular dependency）。
+///
+/// cjc 1.0.5 实测（03/03/02/02 a09_07）：`test.cj` 的顶层变量初始化式引用
+/// `aux.cj` 中声明的类型 `C1`（`var g = C1.sVar`），而 `aux.cj` 的 `struct S1`
+/// 静态字段初始化式又引用 `test.cj` 的顶层变量 `g` 时，报
+/// `aux.cj and test.cj might have file circular dependency`。
+///
+/// w117c 的合并后检查只追踪顶层变量之间的**值**依赖；本检查在同一包内把
+/// 初始化式（顶层变量初值 + class/struct 静态字段初值 + class `static init` 块）
+/// 引用的**类型名**与**变量名**一并映射到源文件，构建文件级依赖图并按环报错。
+/// 仅显式多文件编译时调用；不同 package 之间不建边（各包独立初始化序），
+/// 与 cjc 的 file 级判定粒度一致。
+pub fn check_cross_file_initializer_cycles(units: &[(String, Program)]) -> Vec<String> {
+    use crate::sema::{collect_expr_direct_refs, collect_stmt_direct_refs};
+    use std::collections::{HashMap, HashSet};
+
+    if units.len() < 2 {
+        return Vec::new();
+    }
+
+    // 归一化包名：None 与 "default" 都视为默认根包。
+    fn pkg_of(p: &Program) -> Option<&str> {
+        match p.package_name.as_deref() {
+            None | Some("default") => None,
+            Some(x) => Some(x),
+        }
+    }
+
+    // 名字 → 声明所在的文件下标（同名出现在多个文件时视为歧义，跳过）。
+    let mut value_owners: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut type_owners: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, (_, p)) in units.iter().enumerate() {
+        for c in &p.constants {
+            value_owners.entry(c.name.as_str()).or_default().push(i);
+        }
+        for s in &p.structs {
+            type_owners.entry(s.name.as_str()).or_default().push(i);
+        }
+        for e in &p.enums {
+            type_owners.entry(e.name.as_str()).or_default().push(i);
+        }
+        for c in &p.classes {
+            type_owners.entry(c.name.as_str()).or_default().push(i);
+        }
+        for it in &p.interfaces {
+            type_owners.entry(it.name.as_str()).or_default().push(i);
+        }
+        for (n, _) in &p.type_aliases {
+            type_owners.entry(n.as_str()).or_default().push(i);
+        }
+    }
+
+    // 文件级依赖图：i → 其初始化式引用的其它文件集合。
+    let mut edges: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for (i, (_, p)) in units.iter().enumerate() {
+        let mut refs: Vec<String> = Vec::new();
+        for c in &p.constants {
+            collect_expr_direct_refs(&c.init, &mut refs);
+        }
+        for st in &p.structs {
+            for f in st.fields.iter().filter(|f| f.is_static) {
+                if let Some(d) = &f.default {
+                    collect_expr_direct_refs(d, &mut refs);
+                }
+            }
+        }
+        for cl in &p.classes {
+            for f in cl.fields.iter().filter(|f| f.is_static) {
+                if let Some(d) = &f.default {
+                    collect_expr_direct_refs(d, &mut refs);
+                }
+            }
+            if let Some(stmts) = &cl.static_init {
+                for s in stmts {
+                    collect_stmt_direct_refs(s, &mut refs);
+                }
+            }
+        }
+        for r in refs {
+            let owners = match value_owners.get(r.as_str()) {
+                Some(v) if v.len() == 1 => v,
+                _ => match type_owners.get(r.as_str()) {
+                    Some(v) if v.len() == 1 => v,
+                    _ => continue,
+                },
+            };
+            let &j = &owners[0];
+            if j != i && pkg_of(&units[i].1) == pkg_of(&units[j].1) {
+                edges.entry(i).or_default().insert(j);
+            }
+        }
+    }
+
+    // DFS 着色找环（0=白 1=灰 2=黑）。
+    let mut color: HashMap<usize, u8> = HashMap::new();
+    let mut in_cycle: HashSet<usize> = HashSet::new();
+    fn dfs(
+        f: usize,
+        edges: &HashMap<usize, HashSet<usize>>,
+        color: &mut HashMap<usize, u8>,
+        stack: &mut Vec<usize>,
+        in_cycle: &mut HashSet<usize>,
+    ) {
+        color.insert(f, 1);
+        stack.push(f);
+        if let Some(nexts) = edges.get(&f) {
+            let mut list: Vec<usize> = nexts.iter().copied().collect();
+            list.sort_unstable();
+            for g in list {
+                match color.get(&g).copied().unwrap_or(0) {
+                    0 => dfs(g, edges, color, stack, in_cycle),
+                    1 => {
+                        if let Some(pos) = stack.iter().position(|&x| x == g) {
+                            for &n in &stack[pos..] {
+                                in_cycle.insert(n);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        color.insert(f, 2);
+    }
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_unstable();
+    for f in order {
+        if color.get(&f).copied().unwrap_or(0) == 0 {
+            let mut stack = Vec::new();
+            dfs(f, &edges, &mut color, &mut stack, &mut in_cycle);
+        }
+    }
+    if in_cycle.is_empty() {
+        return Vec::new();
+    }
+
+    let mut names: Vec<String> = in_cycle
+        .iter()
+        .map(|&i| {
+            Path::new(&units[i].0)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| units[i].0.clone())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    vec![format!(
+        "跨文件初始化依赖形成循环（3.3.2.2(9)/(10)）：{} 可能存在文件循环依赖（cjc: file circular dependency）",
+        names.join(", ")
+    )]
+}
+
 /// 合并多个 Program AST 为一个
 pub fn merge_programs(programs: Vec<Program>) -> Program {
     let mut merged = Program {
@@ -1004,7 +1180,7 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
         constants: vec![],
     };
 
-    for prog in programs {
+    for (file_idx, prog) in programs.into_iter().enumerate() {
         if merged.package_name.is_none() && prog.package_name.is_some() {
             merged.package_name = prog.package_name;
         }
@@ -1016,11 +1192,523 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
         merged.functions.extend(prog.functions);
         merged.extends.extend(prog.extends);
         merged.type_aliases.extend(prog.type_aliases);
+        let const_start = merged.constants.len();
         merged.constants.extend(prog.constants);
+        // w117c：为每个源文件的顶层绑定打上文件编号，供 3.2.3.1(4)
+        // 「同文件内先定义后使用」判定（跨文件可见，不受声明顺序限制）。
+        for c in &mut merged.constants[const_start..] {
+            c.file_id = file_idx as u32;
+        }
         merged.attr_meta.merge(prog.attr_meta);
     }
 
     merged
+}
+
+/// w134a：包限定构造 `pkg.Type()` / `pkg.Type<T>()` 归一为 `ConstructorCall`。
+///
+/// 多文件显式编译时 cjwasm 把各文件/包合并为扁平 `Program`（不做真实包命名
+/// 空间）。表达式位置的点分构造此前被解析为 `MethodCall { object: Var("pkg"),
+/// method: "Type" }`，语义层按「构造函数不能作为成员方法调用（2.1.10.2(3)）」
+/// 拒收。本遍在合并后、语义校验前，按「导入绑定的包标识符集合」+「合并后用户
+/// 类型名集合」把该形态改写为 `ConstructorCall`，使 sema / monomorph / CHIR
+/// 统一走构造路径。
+///
+/// cjc 1.0.5 实测语义（详见 batch-134/w134a.md 矩阵）：
+/// - 包标识符仅在 `import pkg` / `import {pkg, ...}`（pkg 确为包）时绑定；
+///   `import pkg.Type`、`import pkg.*` 不绑定 `pkg`（`pkg.Type()` 报
+///   “undeclared identifier 'pkg'”）；
+/// - 嵌套包 `package a.b` 以 `import a.b` 导入后绑定末段 `b`（`b.C()` 合法，
+///   `a.b.C()` 报 undeclared 'a'）；
+/// - 局部变量与包同名时局部变量遮蔽包名（`let p1 = ...; p1.C()` 按成员调用
+///   检查，报“'C' is not a member”）。本遍不感知局部作用域，因此对同名局部
+///   变量场景保持改写（扁平模型无法完全复现该负例），已在该场景外的语料验证
+///   无回归。
+pub fn resolve_package_qualified_ctors(
+    program: &mut Program,
+    declared_packages: &HashSet<String>,
+) {
+    use crate::ast::{Expr, Stmt, Type};
+    use std::collections::HashSet;
+
+    if program.imports.is_empty() {
+        return;
+    }
+
+    // 包声明的完整名与末段名（`package a.b` 导入后绑定 `b`）。
+    let mut pkg_suffixes: HashSet<String> = HashSet::new();
+    for p in declared_packages {
+        pkg_suffixes.insert(p.clone());
+        if let Some(last) = p.rsplit('.').next() {
+            pkg_suffixes.insert(last.to_string());
+        }
+    }
+    // 包名约定为小写开头；大写开头视作类型/成员名（不绑定为包标识符）。
+    let pkg_like = |s: &str| !s.chars().next().map_or(true, |c| c.is_ascii_uppercase());
+
+    let mut pkg_names: HashSet<String> = HashSet::new();
+    for imp in &program.imports {
+        if imp.wildcard {
+            continue;
+        }
+        match &imp.items {
+            None => {
+                // `import a.b` 绑定 b；`import a.b.C` 末段大写，绑定的是类型 C。
+                if let Some(last) = imp.module_path.last() {
+                    if let Some(alias) = &imp.alias {
+                        if pkg_like(alias) {
+                            pkg_names.insert(alias.clone());
+                        }
+                    } else if pkg_like(last) {
+                        pkg_names.insert(last.clone());
+                    }
+                }
+            }
+            Some(items) => {
+                // 分组导入 `import {p1, p1.Add}`：无点且确为某已声明包末段的项
+                // 视为包标识符绑定（11_packages a05_03 形态）。
+                if !imp.module_path.is_empty() {
+                    continue;
+                }
+                for it in items {
+                    if !it.contains('.') && pkg_like(it) && pkg_suffixes.contains(it) {
+                        pkg_names.insert(it.clone());
+                    }
+                }
+            }
+        }
+    }
+    if pkg_names.is_empty() {
+        return;
+    }
+
+    let type_names: HashSet<String> = program
+        .classes
+        .iter()
+        .map(|c| c.name.clone())
+        .chain(program.structs.iter().map(|s| s.name.clone()))
+        .chain(program.enums.iter().map(|e| e.name.clone()))
+        .collect();
+    if type_names.is_empty() {
+        return;
+    }
+
+    fn rewrite_expr(e: &mut Expr, pkgs: &HashSet<String>, types: &HashSet<String>) {
+        // 节点级改写：MethodCall{Var(pkg), Type, args} -> ConstructorCall{Type, args}
+        let mut replacement: Option<(
+            String,
+            Option<Vec<Type>>,
+            Vec<Expr>,
+            Vec<(String, Expr)>,
+        )> = None;
+        if let Expr::MethodCall {
+            object,
+            method,
+            args,
+            named_args,
+            type_args,
+            optional,
+        } = e
+        {
+            if !*optional && types.contains(method.as_str()) {
+                if let Expr::Var(n) = &**object {
+                    if pkgs.contains(n) {
+                        replacement = Some((
+                            method.clone(),
+                            type_args.take(),
+                            std::mem::take(args),
+                            std::mem::take(named_args),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((name, type_args, args, named_args)) = replacement {
+            *e = Expr::ConstructorCall {
+                name,
+                type_args,
+                args,
+                named_args,
+            };
+        }
+        rewrite_children(e, pkgs, types);
+    }
+
+    fn rewrite_children(e: &mut Expr, pkgs: &HashSet<String>, types: &HashSet<String>) {
+        use crate::ast::InterpolatePart;
+        match e {
+            Expr::Interpolate(parts) => {
+                for p in parts {
+                    if let InterpolatePart::Expr(x) = p {
+                        rewrite_expr(x, pkgs, types);
+                    }
+                }
+            }
+            Expr::Unary { expr, .. } => rewrite_expr(expr, pkgs, types),
+            Expr::Binary { left, right, .. } => {
+                rewrite_expr(left, pkgs, types);
+                rewrite_expr(right, pkgs, types);
+            }
+            Expr::Call { args, named_args, .. } => {
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+                for (_, a) in named_args {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::MethodCall {
+                object,
+                args,
+                named_args,
+                ..
+            } => {
+                rewrite_expr(object, pkgs, types);
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+                for (_, a) in named_args {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::SuperCall { args, named_args, .. } => {
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+                for (_, a) in named_args {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                rewrite_expr(cond, pkgs, types);
+                rewrite_expr(then_branch, pkgs, types);
+                if let Some(x) = else_branch {
+                    rewrite_expr(x, pkgs, types);
+                }
+            }
+            Expr::IfLet {
+                pattern,
+                expr,
+                then_branch,
+                else_branch,
+            } => {
+                rewrite_pattern(pattern, pkgs, types);
+                rewrite_expr(expr, pkgs, types);
+                rewrite_expr(then_branch, pkgs, types);
+                if let Some(x) = else_branch {
+                    rewrite_expr(x, pkgs, types);
+                }
+            }
+            Expr::Block(stmts, tail) => {
+                rewrite_stmts(stmts, pkgs, types);
+                if let Some(x) = tail {
+                    rewrite_expr(x, pkgs, types);
+                }
+            }
+            Expr::Tuple(xs) | Expr::Array(xs) => {
+                for x in xs {
+                    rewrite_expr(x, pkgs, types);
+                }
+            }
+            Expr::TupleIndex { object, .. } => rewrite_expr(object, pkgs, types),
+            Expr::Index { array, index } => {
+                rewrite_expr(array, pkgs, types);
+                rewrite_expr(index, pkgs, types);
+            }
+            Expr::StructInit { fields, .. } => {
+                for (_, x) in fields {
+                    rewrite_expr(x, pkgs, types);
+                }
+            }
+            Expr::ConstructorCall {
+                args, named_args, ..
+            } => {
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+                for (_, a) in named_args {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::Field { object, .. } | Expr::OptionalChain { object, .. } => {
+                rewrite_expr(object, pkgs, types)
+            }
+            Expr::Range {
+                start, end, step, ..
+            } => {
+                rewrite_expr(start, pkgs, types);
+                rewrite_expr(end, pkgs, types);
+                if let Some(s) = step {
+                    rewrite_expr(s, pkgs, types);
+                }
+            }
+            Expr::VariantConst { arg, .. } => {
+                if let Some(a) = arg {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::Match { expr, arms } => {
+                rewrite_expr(expr, pkgs, types);
+                for arm in arms {
+                    rewrite_pattern(&mut arm.pattern, pkgs, types);
+                    if let Some(g) = &mut arm.guard {
+                        rewrite_expr(g, pkgs, types);
+                    }
+                    rewrite_expr(&mut arm.body, pkgs, types);
+                }
+            }
+            Expr::Cast { expr, .. }
+            | Expr::IsType { expr, .. }
+            | Expr::Some(expr)
+            | Expr::Ok(expr)
+            | Expr::Err(expr)
+            | Expr::Try(expr)
+            | Expr::Throw(expr)
+            | Expr::PostfixIncr(expr)
+            | Expr::PostfixDecr(expr)
+            | Expr::PrefixIncr(expr)
+            | Expr::PrefixDecr(expr) => rewrite_expr(expr, pkgs, types),
+            Expr::Lambda { body, .. } => rewrite_expr(body, pkgs, types),
+            Expr::NullCoalesce { option, default } => {
+                rewrite_expr(option, pkgs, types);
+                rewrite_expr(default, pkgs, types);
+            }
+            Expr::Return(opt) => {
+                if let Some(x) = opt {
+                    rewrite_expr(x, pkgs, types);
+                }
+            }
+            Expr::TryBlock {
+                resources,
+                body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                for (_, x) in resources {
+                    rewrite_expr(x, pkgs, types);
+                }
+                rewrite_stmts(body, pkgs, types);
+                rewrite_stmts(catch_body, pkgs, types);
+                if let Some(b) = finally_body {
+                    rewrite_stmts(b, pkgs, types);
+                }
+            }
+            Expr::SliceExpr { array, start, end } => {
+                rewrite_expr(array, pkgs, types);
+                rewrite_expr(start, pkgs, types);
+                rewrite_expr(end, pkgs, types);
+            }
+            Expr::MapLiteral { entries } => {
+                for (k, v) in entries {
+                    rewrite_expr(k, pkgs, types);
+                    rewrite_expr(v, pkgs, types);
+                }
+            }
+            Expr::Spawn { body } => rewrite_stmts(body, pkgs, types),
+            Expr::Synchronized { lock, body } => {
+                rewrite_expr(lock, pkgs, types);
+                rewrite_stmts(body, pkgs, types);
+            }
+            Expr::TrailingClosure {
+                callee,
+                args,
+                closure,
+            } => {
+                rewrite_expr(callee, pkgs, types);
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+                rewrite_expr(closure, pkgs, types);
+            }
+            Expr::Invoke {
+                callee,
+                args,
+                named_args,
+            } => {
+                rewrite_expr(callee, pkgs, types);
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+                for (_, a) in named_args {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::Macro { args, .. } => {
+                for a in args {
+                    rewrite_expr(a, pkgs, types);
+                }
+            }
+            Expr::Inout(inner) => rewrite_expr(inner, pkgs, types),
+            _ => {}
+        }
+    }
+
+    fn rewrite_pattern(
+        p: &mut crate::ast::Pattern,
+        pkgs: &HashSet<String>,
+        types: &HashSet<String>,
+    ) {
+        use crate::ast::Pattern;
+        match p {
+            Pattern::Struct { fields, .. } => {
+                for (_, sub) in fields {
+                    rewrite_pattern(sub, pkgs, types);
+                }
+            }
+            Pattern::Tuple(items) | Pattern::Or(items) => {
+                for sub in items {
+                    rewrite_pattern(sub, pkgs, types);
+                }
+            }
+            Pattern::Variant { payload, .. } => {
+                if let Some(sub) = payload {
+                    rewrite_pattern(sub, pkgs, types);
+                }
+            }
+            Pattern::Guard(e) => rewrite_expr(e, pkgs, types),
+            _ => {}
+        }
+    }
+
+    fn rewrite_assign_target(
+        t: &mut crate::ast::AssignTarget,
+        pkgs: &HashSet<String>,
+        types: &HashSet<String>,
+    ) {
+        use crate::ast::AssignTarget;
+        match t {
+            AssignTarget::Index { index, .. } | AssignTarget::IndexPath { index, .. } => {
+                rewrite_expr(index, pkgs, types)
+            }
+            AssignTarget::ExprIndex { expr, index } => {
+                rewrite_expr(expr, pkgs, types);
+                rewrite_expr(index, pkgs, types);
+            }
+            AssignTarget::ExprField { object, .. } => rewrite_expr(object, pkgs, types),
+            AssignTarget::OptionalField { object, .. } => rewrite_expr(object, pkgs, types),
+            AssignTarget::Slice {
+                array, start, end, ..
+            } => {
+                rewrite_expr(array, pkgs, types);
+                rewrite_expr(start, pkgs, types);
+                rewrite_expr(end, pkgs, types);
+            }
+            AssignTarget::Tuple(items) => {
+                for sub in items {
+                    rewrite_assign_target(sub, pkgs, types);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rewrite_stmts(stmts: &mut [Stmt], pkgs: &HashSet<String>, types: &HashSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { pattern, value, .. } | Stmt::Var { pattern, value, .. } => {
+                    rewrite_pattern(pattern, pkgs, types);
+                    rewrite_expr(value, pkgs, types);
+                }
+                Stmt::Assign { target, value } => {
+                    rewrite_assign_target(target, pkgs, types);
+                    rewrite_expr(value, pkgs, types);
+                }
+                Stmt::Expr(e) => rewrite_expr(e, pkgs, types),
+                Stmt::Return(opt) => {
+                    if let Some(x) = opt {
+                        rewrite_expr(x, pkgs, types);
+                    }
+                }
+                Stmt::While { cond, body } => {
+                    rewrite_expr(cond, pkgs, types);
+                    rewrite_stmts(body, pkgs, types);
+                }
+                Stmt::WhileLet {
+                    pattern,
+                    expr,
+                    body,
+                } => {
+                    rewrite_pattern(pattern, pkgs, types);
+                    rewrite_expr(expr, pkgs, types);
+                    rewrite_stmts(body, pkgs, types);
+                }
+                Stmt::DoWhile { body, cond } => {
+                    rewrite_stmts(body, pkgs, types);
+                    rewrite_expr(cond, pkgs, types);
+                }
+                Stmt::For { iterable, body, .. } => {
+                    rewrite_expr(iterable, pkgs, types);
+                    rewrite_stmts(body, pkgs, types);
+                }
+                Stmt::Loop { body } | Stmt::UnsafeBlock { body } => {
+                    rewrite_stmts(body, pkgs, types)
+                }
+                Stmt::Assert { left, right, .. } | Stmt::Expect { left, right, .. } => {
+                    rewrite_expr(left, pkgs, types);
+                    rewrite_expr(right, pkgs, types);
+                }
+                Stmt::Const { value, .. } => rewrite_expr(value, pkgs, types),
+                Stmt::LocalFunc(func) => {
+                    for p in &mut func.params {
+                        if let Some(d) = &mut p.default {
+                            rewrite_expr(d, pkgs, types);
+                        }
+                    }
+                    rewrite_stmts(&mut func.body, pkgs, types);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for f in &mut program.functions {
+        rewrite_stmts(&mut f.body, &pkg_names, &type_names);
+    }
+    for c in &mut program.classes {
+        for fld in &mut c.fields {
+            if let Some(d) = &mut fld.default {
+                rewrite_expr(d, &pkg_names, &type_names);
+            }
+        }
+        for init in &mut c.inits {
+            rewrite_stmts(&mut init.body, &pkg_names, &type_names);
+        }
+        if let Some(init) = &mut c.init {
+            rewrite_stmts(&mut init.body, &pkg_names, &type_names);
+        }
+        if let Some(body) = &mut c.deinit {
+            rewrite_stmts(body, &pkg_names, &type_names);
+        }
+        if let Some(body) = &mut c.static_init {
+            rewrite_stmts(body, &pkg_names, &type_names);
+        }
+        for m in &mut c.methods {
+            rewrite_stmts(&mut m.func.body, &pkg_names, &type_names);
+        }
+    }
+    for s in &mut program.structs {
+        for fld in &mut s.fields {
+            if let Some(d) = &mut fld.default {
+                rewrite_expr(d, &pkg_names, &type_names);
+            }
+        }
+        for init in &mut s.inits {
+            rewrite_stmts(&mut init.body, &pkg_names, &type_names);
+        }
+    }
+    for ext in &mut program.extends {
+        for m in &mut ext.methods {
+            rewrite_stmts(&mut m.body, &pkg_names, &type_names);
+        }
+    }
+    for k in &mut program.constants {
+        rewrite_expr(&mut k.init, &pkg_names, &type_names);
+    }
 }
 
 /// 多文件包结构校验（仅当多文件编译且显式请求 `--check-packages` 时调用）。
@@ -1815,6 +2503,12 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                     let Some(infos) = iface_info.get(base) else {
                         continue;
                     };
+                    // w125b：当前包也声明了同名接口时，裸名按本包优先解析，不应
+                    // 因其它包存在同名 sealed 接口而误拒（如 a11_02：默认包本地
+                    // `sealed interface I1` 与 aux 包 a 的 `sealed interface I1` 并存）。
+                    if infos.iter().any(|i| i.pkg == pk) {
+                        continue;
+                    }
                     let foreign_sealed = infos.iter().any(|i| i.sealed && i.pkg != pk);
                     if !foreign_sealed {
                         continue;
@@ -1941,9 +2635,13 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 exp.insert(cd.name.clone());
             }
         }
-        // 类型别名无可见性信息：保守视为导出与在作用域内。
+        // w127b：类型别名的可见性（2.4.1(15)：默认 internal）。`public type` 别名
+        // 跨包导出；默认（internal）别名仅进入本包作用域，不导出。可见性在解析期
+        // 记录于 `attr_meta.public_type_aliases`（AST `type_aliases` 不保留可见性）。
         for (n, _) in &prog.type_aliases {
-            exp.insert(n.clone());
+            if prog.attr_meta.public_type_aliases.contains(n) {
+                exp.insert(n.clone());
+            }
             sc.insert(n.clone());
         }
         for imp in &prog.imports {
@@ -2280,6 +2978,11 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 }
             }
         }
+        // w129b：wild_qs 可能因同一包被 `import pkg` 与 `import pkg.*` 重复登记，
+        // 去重后再用于歧义判定，避免把“同一通配包”误算成两个来源
+        //（10_overloading a12：`import pcheck` + `import pcheck.*` 误报 f16 歧义）。
+        wild_qs.sort();
+        wild_qs.dedup();
         let ambiguous: HashSet<String> = amb_keys
             .into_iter()
             .filter(|(_, s)| s.len() > 1)
@@ -2610,6 +3313,25 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
         let mut imported: HashSet<String> = HashSet::new();
         let mut wild: HashSet<String> = HashSet::new();
         for imp in &prog.imports {
+            // w129b：完全分组写法（module_path 为空）逐项按 `item` 自身路径解析。
+            if imp.module_path.is_empty() {
+                if let Some(items) = &imp.items {
+                    for it in items {
+                        let segs: Vec<String> =
+                            it.split('.').map(|s| s.to_string()).collect();
+                        let Some((pkg, rest)) = resolve_import(&segs, known) else {
+                            continue;
+                        };
+                        let last = it.rsplit('.').next().unwrap_or(it.as_str());
+                        if last == "*" || rest.is_empty() {
+                            wild.insert(pkg);
+                        } else {
+                            imported.insert(last.to_string());
+                        }
+                    }
+                }
+                continue;
+            }
             let Some((pkg, rest)) = resolve_import(&imp.module_path, known) else {
                 continue;
             };
@@ -2753,33 +3475,37 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
         if out_of_scope(path) || vendor(&pk) {
             continue;
         }
-        let mut unit_supers: HashSet<String> = HashSet::new();
-        for c in &prog.classes {
-            if let Some(e) = &c.extends {
-                unit_supers.insert(e.clone());
-            }
-            unit_supers.extend(c.implements.iter().cloned());
-        }
-        for it in &prog.interfaces {
-            unit_supers.extend(it.parents.iter().cloned());
-        }
         let (imported, wild) = import_sets(prog, &known_pkgs);
-        for (ty, mem) in crate::sema::collect_member_accesses(prog, &known_type_names) {
+        for (ty, mem, ctx) in crate::sema::collect_member_accesses(prog, &known_type_names) {
             if is_builtin(&ty) {
                 continue;
             }
-            let has_subtype = unit_supers.contains(&ty);
-            let normal_ok = member_map
-                .get(&(ty.clone(), mem.clone()))
-                .map(|es| {
-                    es.iter()
-                        .any(|(p, v)| accessible_member(v, &pk, p, has_subtype))
-                })
-                .unwrap_or(false);
-            if normal_ok {
-                continue;
-            }
-            // 扩展可附着在接收者类型的父类型上（子类接收者访问父类型扩展成员）。
+            // w126b：protected 成员跨包仅在声明类型的子类体内可见（cjc 1.0.5 实测：
+            // 另一包子类方法体内 `this.x` / 子类对象 / 父类形参访问均合法，而
+            // `main` 中通过子类对象访问被拒）。ctx 为访问点所在类名（顶层函数/
+            // 扩展体为 None），沿 class_super 判定访问点是否为 target 的子类体。
+            let ctx_subclass_of = |target: &str| -> bool {
+                let Some(c) = ctx.as_deref() else {
+                    return false;
+                };
+                if c == target {
+                    return true;
+                }
+                let mut cur = class_super.get(c).cloned().flatten();
+                let mut guard = 0;
+                while let Some(s) = cur {
+                    if guard >= 8 {
+                        break;
+                    }
+                    if s == target {
+                        return true;
+                    }
+                    cur = class_super.get(&s).cloned().flatten();
+                    guard += 1;
+                }
+                false
+            };
+            // 接收者类型及继承链（ty 在前，父类依次在后）。
             let mut chain: Vec<String> = vec![ty.clone()];
             let mut cur = class_super.get(&ty).cloned().flatten();
             let mut guard = 0;
@@ -2790,6 +3516,20 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 chain.push(s.clone());
                 cur = class_super.get(&s).cloned().flatten();
                 guard += 1;
+            }
+            // w126b：普通成员沿继承链查找（子类接收者访问父类成员）。
+            let normal_ok = chain.iter().any(|t| {
+                member_map
+                    .get(&(t.clone(), mem.clone()))
+                    .map(|es| {
+                        es.iter().any(|(p, v)| {
+                            accessible_member(v, &pk, p, ctx_subclass_of(t))
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+            if normal_ok {
+                continue;
             }
             let ext_ok = chain.iter().any(|t| {
                 ext_members
@@ -2813,20 +3553,23 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
             if ext_ok {
                 continue;
             }
-            let normal_entries = member_map.get(&(ty.clone(), mem.clone()));
+            let mut normal_entries: Vec<&(Option<String>, Visibility)> = Vec::new();
+            for t in &chain {
+                if let Some(es) = member_map.get(&(t.clone(), mem.clone())) {
+                    normal_entries.extend(es.iter());
+                }
+            }
             let mut ext_entries: Vec<&ExtMember> = Vec::new();
             for t in &chain {
                 if let Some(es) = ext_members.get(&(t.clone(), mem.clone())) {
                     ext_entries.extend(es.iter());
                 }
             }
-            if normal_entries.is_none() && ext_entries.is_empty() {
+            if normal_entries.is_empty() && ext_entries.is_empty() {
                 continue;
             }
             let mut cand: Vec<String> = Vec::new();
-            if let Some(es) = normal_entries {
-                cand.extend(es.iter().map(|(p, _)| pkg_disp(p)));
-            }
+            cand.extend(normal_entries.iter().map(|(p, _)| pkg_disp(p)));
             cand.extend(ext_entries.iter().map(|e| pkg_disp(&e.ext_pkg)));
             cand.sort();
             cand.dedup();
@@ -2869,6 +3612,18 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
             for m in &c.methods {
                 for n in crate::sema::order_call_names_in_body(&m.func.body) {
                     if !n.contains('.') {
+                        names.push(n);
+                    }
+                }
+            }
+            // w126b：裸名访问父类型扩展属性（`v1` / `v4`）没有调用形态，需收集
+            // `Expr::Var` 引用；排除方法体内同名的局部绑定，避免把局部变量误判
+            // 为父类型扩展属性（08_extension a05_04/a05_05 负例）。
+            for m in &c.methods {
+                let (refs, locals) =
+                    crate::sema::bare_refs_and_locals_in_body(&m.func.body, &m.func.params);
+                for n in refs {
+                    if !locals.contains(&n) {
                         names.push(n);
                     }
                 }
@@ -3624,6 +4379,8 @@ pub fn compile_files_to_wasm(files: &[&str]) -> Result<Vec<u8>, String> {
             let prog = parse_source_ast(&source).map_err(|e| format!("{}: {}", file, e))?;
             programs.push(prog);
         }
+        // 6.1.2.2：静态字段初始化顺序是文件内声明顺序语义，按文件独立判定。
+        check_static_field_init_order_per_file(programs.iter())?;
     }
 
     // w100c：合并前收集跨包同名顶层名，供合并后的重复/冲突判定按包分组放行。
@@ -3788,6 +4545,31 @@ extend<T> Array<T> <: SortByExtension<T> {
         let prog2 = parse_source(source2).unwrap();
         let merged = merge_programs(vec![prog1, prog2]);
         assert_eq!(merged.functions.len(), 2);
+    }
+
+    // w130b：跨文件初始化依赖环（3.3.2.2(9)/(10)）。
+    #[test]
+    fn test_w130b_cross_file_initializer_cycle() {
+        let main_src = "var gInt1: Int32 = C1.sVar\nmain() {}";
+        let aux_cycle = "public class C1 { public static var sVar: Int32 = 0 }\n\
+                         public struct S1 { public static var sVar: Int32 = gInt1 }";
+        let units = vec![
+            ("main.cj".to_string(), parse_source_ast(main_src).expect("parse main")),
+            ("aux.cj".to_string(), parse_source_ast(aux_cycle).expect("parse aux")),
+        ];
+        let errs = check_cross_file_initializer_cycles(&units);
+        assert_eq!(errs.len(), 1, "应检测到跨文件初始化环: {:?}", errs);
+
+        // 单向依赖（aux 静态字段仅字面量）不构成环。
+        let aux_acyclic = "public class C1 { public static var sVar: Int32 = 7 }";
+        let units2 = vec![
+            ("main.cj".to_string(), parse_source_ast(main_src).expect("parse main")),
+            ("aux.cj".to_string(), parse_source_ast(aux_acyclic).expect("parse aux")),
+        ];
+        assert!(
+            check_cross_file_initializer_cycles(&units2).is_empty(),
+            "单向依赖不应报环"
+        );
     }
 
     #[test]
@@ -4135,11 +4917,12 @@ extend<T> Array<T> <: SortByExtension<T> {
 
     #[test]
     fn test_compile_tuple_and_array() {
+        // w126a：元组下标语法对齐 cjc（`t[0]`；`t.0` 被解析器/sema 拒收）。
         let source = r#"
             func main(): Int64 {
                 let t = (1, 2)
                 let arr = [10, 20, 30]
-                return t.0 + arr[0]
+                return t[0] + arr[0]
             }
         "#;
         let result = compile_source_to_wasm(source);
@@ -4304,6 +5087,51 @@ mod w86b_visibility_tests {
             ),
         ];
         assert!(errs(&units).is_empty(), "single import should be accepted");
+    }
+
+    // w129b：完全分组写法 `import {p1.E, p2.A}` 的后续项此前被 parser 丢弃，
+    // 导致这里误报“未导入的跨包名字”。修复后分组内各项都应可达。
+    #[test]
+    fn w129b_accept_leading_brace_group_import_items() {
+        let units = vec![
+            unit("p1.cj", "package p1\npublic enum E { D }\n"),
+            unit("p2.cj", "package p2\npublic struct A { }\n"),
+            unit(
+                "main.cj",
+                "package m\nimport {p1.E, p2.A}\nfunc main() { let e: E = E.D }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            !e.iter().any(|m| m.contains("未导入")),
+            "grouped import items should be reachable: {:?}",
+            e
+        );
+        assert!(
+            !e.iter().any(|m| m.contains("ambiguous use of 'E'")),
+            "single declaring package should not be ambiguous: {:?}",
+            e
+        );
+    }
+
+    // w129b：同一通配包被 `import p` 与 `import p.*` 重复登记时，不应把
+    // “同一来源”误算成两个通配来源而报裸名歧义（10_overloading a12 误报 f16）。
+    #[test]
+    fn w129b_duplicate_wildcard_import_not_ambiguous() {
+        let units = vec![
+            unit("p1.cj", "package p1\npublic var f16 = 1\n"),
+            unit("p2.cj", "package p2\npublic var f16 = 2\n"),
+            unit(
+                "main.cj",
+                "package m\nimport p1\nimport p1.*\nfunc main() { println(f16) }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            !e.iter().any(|m| m.contains("ambiguous use of 'f16'")),
+            "duplicate import of the same package must not be ambiguous: {:?}",
+            e
+        );
     }
 
     #[test]
@@ -4699,5 +5527,280 @@ mod w86b_visibility_tests {
             errs(&units).is_empty(),
             "sealed interface in same package should be accepted"
         );
+    }
+
+    #[test]
+    fn w125b_accept_same_named_sealed_iface_local_shadow() {
+        // w125b：两包各自声明同名 sealed 接口，裸名按本包优先解析，不应误报
+        // “不能实现其它包 sealed 接口”（06_02_01_02 a11_02）。
+        let units = vec![
+            unit(
+                "a.cj",
+                "package a\nsealed interface I1 {}\nextend Int64 <: I1 {}\n",
+            ),
+            unit(
+                "main.cj",
+                "sealed interface I1 {}\nextend Int64 <: I1 {}\nmain() {}\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            !e.iter().any(|m| m.contains("sealed")),
+            "本地同名接口应遮蔽其它包 sealed 接口，不应误报: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w125b_reject_struct_ctor_member_cross_package() {
+        // w125b：主构造成员变量无访问修饰符时缺省 internal，跨包不可见
+        //（02_01_10_04 a04_02）。
+        let units = vec![
+            unit(
+                "p2.cj",
+                "package p2\npublic struct AuxTestA0402 {\n    public AuxTestA0402(let v: Int64) {}\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "import p2.*\nmain() { AuxTestA0402(1).v }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("AuxTestA0402.v") && m.contains("不可见成员")),
+            "主构造成员变量跨包访问应被拒: {:?}",
+            e
+        );
+    }
+
+    // ── w126b：跨包漏检链（继承 protected / 运算符重载 / 扩展属性裸名）──
+
+    #[test]
+    fn w126b_reject_protected_field_via_subclass_object_outside_body() {
+        // 03_04_02 a02_10：另一包子类对象在 main 中访问父类 protected 字段。
+        let units = vec![
+            unit(
+                "aux.cj",
+                "package aux\npublic open class B {\n    protected var currentYear = 2023\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "package test10\nimport aux.*\nclass C2 <: B {}\nmain() { var obj = C2(); print(obj.currentYear) }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("C2.currentYear") && m.contains("不可见成员")),
+            "main 中经子类对象访问父类 protected 字段应被拒: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w126b_accept_protected_field_in_subclass_body() {
+        // cjc 1.0.5 实测：子类方法体内 `this.x` 访问父类 protected 合法。
+        let units = vec![
+            unit(
+                "aux.cj",
+                "package aux\npublic open class B {\n    protected var currentYear = 2023\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "package test10\nimport aux.*\nclass C2 <: B {\n    func g() { print(this.currentYear) }\n}\nmain() { C2().g() }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            !e.iter().any(|m| m.contains("currentYear")),
+            "子类方法体内访问 protected 字段不应报错: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w126b_reject_nonpublic_operator_cross_package() {
+        // 02_01_10_04 a08_07：跨包使用无修饰符（internal）的结构体运算符。
+        let units = vec![
+            unit(
+                "p7.cj",
+                "package p7\npublic struct S {\n    operator func +(_: S) {}\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "import p7.*\nmain() { S() + S() }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("S.op_add") && m.contains("不可见成员")),
+            "跨包非 public 运算符应被拒: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w126b_reject_ext_prop_bare_name_in_subclass_body() {
+        // 08_02_02_01 a05_05：子类方法体内裸名访问父类型 internal 扩展属性。
+        let units = vec![
+            unit(
+                "p1.cj",
+                "package p1\npublic open class B {}\nextend B {\n    prop v4: Int64 {\n        get() { 0 }\n    }\n}\n",
+            ),
+            unit(
+                "main.cj",
+                "package p2\nimport p1.*\nclass D <: B {\n    func g() { v4 }\n}\nmain() { D().g() }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("B.v4") && m.contains("扩展成员")),
+            "子类体内裸名访问跨包非 public 扩展属性应被拒: {:?}",
+            e
+        );
+    }
+
+    // ── w127b：类型别名 internal 跨包可见性（2.4.1(15)）──
+
+    #[test]
+    fn w127b_reject_internal_type_alias_cross_package() {
+        // 02_04_01 a15_02：默认（internal）类型别名跨包不可见。
+        let units = vec![
+            unit("aux.cj", "package pkga\ntype AVeryLong = Float16\n"),
+            unit(
+                "main.cj",
+                "package pkgb\nimport pkga.*\nmain(): Unit { let a1: AVeryLong = 1.0 }\n",
+            ),
+        ];
+        let e = errs(&units);
+        assert!(
+            e.iter().any(|m| m.contains("AVeryLong")),
+            "默认 internal 类型别名跨包使用应被拒: {:?}",
+            e
+        );
+    }
+
+    #[test]
+    fn w127b_accept_public_type_alias_cross_package() {
+        let units = vec![
+            unit("aux.cj", "package pkga\npublic type AVeryLong = Float16\n"),
+            unit(
+                "main.cj",
+                "package pkgb\nimport pkga.*\nmain(): Unit { let a1: AVeryLong = 1.0 }\n",
+            ),
+        ];
+        assert!(
+            errs(&units).is_empty(),
+            "public 类型别名跨包使用应被接受"
+        );
+    }
+
+    #[test]
+    fn w127b_accept_internal_type_alias_same_package() {
+        // internal 别名在本包（含同包其它文件）内可见。
+        let units = vec![
+            unit("a.cj", "package pkga\ntype AVeryLong = Float16\n"),
+            unit(
+                "c.cj",
+                "package pkga\nfunc useAlias(): Float16 { let a1: AVeryLong = 1.0\n a1 }\n",
+            ),
+            unit(
+                "main.cj",
+                "package pkgb\nmain(): Unit { println(\"ok\") }\n",
+            ),
+        ];
+        assert!(
+            errs(&units).is_empty(),
+            "internal 类型别名在同包内使用应被接受: {:?}",
+            errs(&units)
+        );
+    }
+
+    // ── w134a：包限定构造 `pkg.Type()` 归一变 ──
+    use super::{merge_programs, resolve_package_qualified_ctors};
+    use std::collections::HashSet;
+
+    fn w134a_first_ctor_name(prog: &Program) -> Option<(String, bool)> {
+        // 返回 main 首个语句中构造调用的类型名与是否为 ConstructorCall。
+        use crate::ast::Stmt;
+        let main = prog.functions.iter().find(|f| f.name == "main")?;
+        for s in &main.body {
+            if let Stmt::Let { value, .. } | Stmt::Var { value, .. } = s {
+                return match value {
+                    crate::ast::Expr::ConstructorCall { name, .. } => Some((name.clone(), true)),
+                    crate::ast::Expr::MethodCall { method, .. } => {
+                        Some((method.clone(), false))
+                    }
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn w134a_pkg_qualified_ctor_rewritten() {
+        // `import p1`（包导入）+ `p1.C()` → ConstructorCall{C}。
+        let pkg = parse_source_ast("package p1\npublic class C { public init() {} }\n").unwrap();
+        let user = parse_source_ast(
+            "package pm\nimport p1\nmain() { let c = p1.C() }\n",
+        )
+        .unwrap();
+        let mut prog = merge_programs(vec![user, pkg]);
+        let declared: HashSet<String> = ["p1".to_string()].into_iter().collect();
+        resolve_package_qualified_ctors(&mut prog, &declared);
+        assert_eq!(w134a_first_ctor_name(&prog), Some(("C".to_string(), true)));
+    }
+
+    #[test]
+    fn w134a_generic_pkg_ctor_rewritten() {
+        // `import a02` + `a02.AT<Int64>()` → ConstructorCall{AT, type_args:[Int64]}。
+        use crate::ast::Stmt;
+        let pkg = parse_source_ast("package a02\nopen public class AT<T> {}\n").unwrap();
+        let user = parse_source_ast(
+            "package pm\nimport a02\nmain() { let x = a02.AT<Int64>() }\n",
+        )
+        .unwrap();
+        let mut prog = merge_programs(vec![user, pkg]);
+        let declared: HashSet<String> = ["a02".to_string()].into_iter().collect();
+        resolve_package_qualified_ctors(&mut prog, &declared);
+        let main = prog.functions.iter().find(|f| f.name == "main").unwrap();
+        match &main.body[0] {
+            Stmt::Let { value, .. } => match value {
+                crate::ast::Expr::ConstructorCall { name, type_args, .. } => {
+                    assert_eq!(name, "AT");
+                    assert_eq!(type_args.as_ref().map(|v| v.len()), Some(1));
+                }
+                other => panic!("期望 ConstructorCall，实际 {:?}", other),
+            },
+            other => panic!("期望 Let，实际 {:?}", other),
+        }
+    }
+
+    #[test]
+    fn w134a_import_item_binds_type_not_package() {
+        // `import p1.C`（末段大写）绑定类型 C 而非包 p1；`p1.C()` 不应改写。
+        let pkg = parse_source_ast("package p1\npublic class C { public init() {} }\n").unwrap();
+        let user = parse_source_ast(
+            "package pm\nimport p1.C\nmain() { let c = p1.C() }\n",
+        )
+        .unwrap();
+        let mut prog = merge_programs(vec![user, pkg]);
+        let declared: HashSet<String> = ["p1".to_string()].into_iter().collect();
+        resolve_package_qualified_ctors(&mut prog, &declared);
+        assert_eq!(w134a_first_ctor_name(&prog), Some(("C".to_string(), false)));
+    }
+
+    #[test]
+    fn w134a_brace_import_binds_declared_package() {
+        // `import {p1, p1.C}`：无点且为已声明包末段的项绑定包标识符。
+        let pkg = parse_source_ast("package p1\npublic class C { public init() {} }\n").unwrap();
+        let user = parse_source_ast(
+            "package pm\nimport {p1, p1.C}\nmain() { let c = p1.C() }\n",
+        )
+        .unwrap();
+        let mut prog = merge_programs(vec![user, pkg]);
+        let declared: HashSet<String> = ["p1".to_string()].into_iter().collect();
+        resolve_package_qualified_ctors(&mut prog, &declared);
+        assert_eq!(w134a_first_ctor_name(&prog), Some(("C".to_string(), true)));
     }
 }

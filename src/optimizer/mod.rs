@@ -447,9 +447,10 @@ fn fold_expr_ctx(expr: Expr, f16: bool) -> Expr {
         },
         Array(elems) => Array(elems.into_iter().map(fold_expr).collect()),
         Tuple(elems) => Tuple(elems.into_iter().map(fold_expr).collect()),
-        TupleIndex { object, index } => TupleIndex {
+        TupleIndex { object, index, from_source } => TupleIndex {
             object: Box::new(fold_expr(*object)),
             index,
+            from_source,
         },
         NullCoalesce { option, default } => NullCoalesce {
             option: Box::new(fold_expr(*option)),

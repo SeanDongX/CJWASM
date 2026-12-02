@@ -125,6 +125,14 @@ impl Ty {
         matches!(self, Ty::Float16 | Ty::Float32 | Ty::Float64 | Ty::FloatLit)
     }
 
+    /// w120a：无符号整数类型（编译期常量以 i64 位模式存储时按 u64 还原）。
+    fn is_unsigned_int(&self) -> bool {
+        matches!(
+            self,
+            Ty::UInt8 | Ty::UInt16 | Ty::UInt32 | Ty::UInt64 | Ty::UIntNative
+        )
+    }
+
     fn is_numeric(&self) -> bool {
         self.is_int() || self.is_float()
     }
@@ -194,8 +202,43 @@ fn literal_int(e: &Expr) -> Option<i64> {
     }
 }
 
-/// 是否为“括号化赋值表达式”`(x = v)` / `(x += v)` 的 AST 形态。
+/// w120a：绑定初始化式能否给出编译期整数值。
 ///
+/// 在 `literal_int` 之外额外识别**无符号后缀/无后缀超 i64 字面量**（值为
+/// i64 位模式；调用方按声明类型的无符号性还原真实数值）。cjc 1.0.5 对
+/// `let u: UInt64 = 0xFFFF_FFFF_FFFF_FFFF; Int64(u)` 报编译期溢出，需要该
+/// 值参与判定。
+fn const_binding_init(value: &Expr, ty: &Ty) -> Option<i64> {
+    if let Some(v) = literal_int(value) {
+        return Some(v);
+    }
+    match value {
+        Expr::IntegerSuffixed(v, s) if s.is_unsigned() => Some(*v),
+        Expr::IntegerOverflow(v, Some(s)) if s.is_unsigned() => Some(*v as i64),
+        // 无后缀超大字面量本身类型为 Int64（转换实参位置不按上下文适配），
+        // 仅在声明为无符号类型时合法，位模式保存真实数值。
+        Expr::IntegerOverflow(v, None) if ty.is_unsigned_int() => Some(*v as i64),
+        // 词法器把 0xFFFF... 这类超 i64 的十六/八/二进制字面量按位折成负 i64。
+        Expr::Integer(v) if *v < 0 && ty.is_unsigned_int() => Some(*v),
+        // w121b：`let a: Int64 = -9223372036854775808`。词法器把十进制幅度
+        // 2^63 折成 `IntegerOverflow(2^63, None)`，外层一元负号恰为 INT64_MIN
+        // （cjc 1.0.5 实测 `a / -1` 编译期报 arithmetic overflow）。
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match &**expr {
+            Expr::IntegerOverflow(v, None)
+                if *v == (1u64 << 63) && matches!(ty, Ty::Int64 | Ty::IntNative | Ty::IntLit) =>
+            {
+                Some(i64::MIN)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 是否为“括号化赋值表达式”`(x = v)` / `(x += v)` 的 AST 形态。
 /// 解析器将其表示为 `Expr::Block([Stmt::Assign], None)`（见 parser/expr.rs 括号内
 /// 赋值分支）。4.23(20)：赋值表达式类型为 Unit，不能作为值被读取或返回，
 /// 故该形态出现在值上下文（初始化式 / 另一赋值的右值 / 运算符操作数）非法。
@@ -471,6 +514,12 @@ fn global_const_ty(c: &crate::ast::ConstDef) -> Ty {
         if matches!(init_ty, Ty::Option(_) | Ty::User(_)) {
             return init_ty;
         }
+        // w117c：无类型标注的顶层绑定若以元组/数组字面量初始化，登记为聚合类型，
+        // 而非退化为占位的 Int64。否则后续 `gTuple = (2.2, 3.3)` 这种再赋值
+        // 会被误判为「Int64 赋元组」（03_03_02_02_a01 正例）。
+        if matches!(init_ty, Ty::Tuple(_) | Ty::Array(_)) {
+            return init_ty;
+        }
     }
     declared
 }
@@ -489,6 +538,31 @@ fn is_numeric_literal_operand(e: &Expr) -> bool {
             op: UnaryOp::Neg,
             expr,
         } => is_numeric_literal_operand(expr),
+        _ => false,
+    }
+}
+
+/// w133a：判断表达式是否为「恰含 1 个字符的字符串字面量」（单引号 `'a'` 或双引号
+/// `"a"`）。cjc 1.0.5 仅在**初始化 / 赋值 / 模式**三处惰性上下文允许其隐式转成
+/// Rune；实参/返回/lambda 体/数组元素/构造器参数/元组解构等位置一律不转换。
+/// 该 helper 只做字面量形态判定，具体上下文由各调用点保证。
+fn is_single_char_string_literal(e: &Expr) -> bool {
+    match e {
+        Expr::String(s) => {
+            let mut it = s.chars();
+            it.next().is_some() && it.next().is_none()
+        }
+        _ => false,
+    }
+}
+
+/// w133a：字面量模式的「恰 1 字符字符串」判定（Rune 选择子下 `case 'a'` 隐式转换）。
+fn literal_is_single_char_string(l: &Literal) -> bool {
+    match l {
+        Literal::String(s) => {
+            let mut it = s.chars();
+            it.next().is_some() && it.next().is_none()
+        }
         _ => false,
     }
 }
@@ -630,10 +704,90 @@ fn pattern_is_enum_catch_all(p: &Pattern, variants: &HashSet<String>) -> bool {
 
 /// 整型 match 模式是否为兜底（wildcard / 变量绑定，含 `|` 连接的子模式）。
 /// 整型选择子上出现即视为穷尽（4.4(14)）。
+#[allow(dead_code)]
 fn pattern_is_int_catch_all(p: &Pattern) -> bool {
     match p {
         Pattern::Wildcard | Pattern::Binding(_) => true,
         Pattern::Or(ps) => ps.iter().any(pattern_is_int_catch_all),
+        _ => false,
+    }
+}
+
+/// w120c：整型类型名（用于 `IntLit` 选择子的类型测试兜底判定）。
+fn is_integer_type_head(name: &str) -> bool {
+    matches!(
+        name,
+        "Int8"
+            | "Int16"
+            | "Int32"
+            | "Int64"
+            | "IntNative"
+            | "UInt8"
+            | "UInt16"
+            | "UInt32"
+            | "UInt64"
+            | "UIntNative"
+    )
+}
+
+/// 浮点类型名（用于 `FloatLit` 选择子的类型测试兜底判定）。
+fn is_float_type_head(name: &str) -> bool {
+    matches!(name, "Float16" | "Float32" | "Float64")
+}
+
+/// w120c：标量选择子的兜底模式 —— wildcard / 变量绑定，或类型测试头名与
+/// 选择子静态类型一致（`case _: T` 恒真）。`IntLit`/`FloatLit`（无标注字面量
+/// 变量）选择子按任一整数/浮点类型测试兜底。
+fn pattern_is_typed_catch_all(p: &Pattern, sel_ty: &Ty) -> bool {
+    match p {
+        Pattern::Wildcard | Pattern::Binding(_) => true,
+        Pattern::TypeTest { ty, .. } => {
+            let Some(head) = type_head_name(ty) else {
+                return false;
+            };
+            match sel_ty {
+                Ty::IntLit => is_integer_type_head(&head),
+                Ty::FloatLit => is_float_type_head(&head),
+                _ => sel_ty.name() == head,
+            }
+        }
+        Pattern::Or(ps) => ps.iter().any(|q| pattern_is_typed_catch_all(q, sel_ty)),
+        _ => false,
+    }
+}
+
+/// w120c：递归收集 Bool 字面量模式（含 `|` 子模式）。
+fn collect_bool_literals(p: &Pattern, t: &mut bool, f: &mut bool) {
+    match p {
+        Pattern::Literal(Literal::Bool(true)) => *t = true,
+        Pattern::Literal(Literal::Bool(false)) => *f = true,
+        Pattern::Or(ps) => {
+            for q in ps {
+                collect_bool_literals(q, t, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// w120c：class/interface 选择子的穷尽兜底判断 —— wildcard/变量绑定，或类型测试
+/// 头名覆盖选择子类型（同名、`Any`（顶层类型）或 `n` 的祖先/实现接口）。
+fn pattern_covers_user_type(
+    p: &Pattern,
+    n: &str,
+    parents: &HashMap<String, Vec<String>>,
+) -> bool {
+    match p {
+        Pattern::Wildcard | Pattern::Binding(_) => true,
+        Pattern::TypeTest { ty, .. } => {
+            let Some(head) = type_head_name(ty) else {
+                return false;
+            };
+            head == "Any" || is_same_or_subtype_name(n, &head, parents)
+        }
+        Pattern::Or(ps) => ps
+            .iter()
+            .any(|q| pattern_covers_user_type(q, n, parents)),
         _ => false,
     }
 }
@@ -818,6 +972,96 @@ fn expr_is_option_like(e: &Expr) -> bool {
         Expr::Index { array, .. } => expr_is_option_like(array),
         Expr::Field { object, .. } => expr_is_option_like(object),
         Expr::MethodCall { object, .. } => expr_is_option_like(object),
+        _ => false,
+    }
+}
+
+/// w117a：按语法形态补出 Option 构造的静态类型——比较上下文里 `Some(x)` /
+/// `None` 的类型推断可能退化为 Unknown，导致 Option 形状判定漏判。
+fn option_syntactic_ty(e: &Expr, type_names: &HashSet<String>) -> Option<Ty> {
+    match e {
+        Expr::Some(inner) => Some(Ty::Option(Box::new(infer_default_ty(inner, type_names)))),
+        Expr::None { .. } => Some(Ty::Option(Box::new(Ty::Unknown))),
+        _ => None,
+    }
+}
+
+/// w118a（followup 2）：沿 Option 逐层解包，取最内层载荷标量类型。
+/// 非 Option 类型原样返回；`Option<Unknown>` 返回 `Unknown`。
+fn option_deep_payload(t: &Ty) -> &Ty {
+    let mut cur = t;
+    while let Ty::Option(inner) = cur {
+        cur = inner;
+    }
+    cur
+}
+
+/// w118a（followup 2）：`Option<...>` 的 cjc 风格展示名（`Enum-Option<Float64>`）。
+fn option_display(t: &Ty) -> String {
+    match t {
+        Ty::Option(inner) => format!("Enum-Option<{}>", option_display(inner)),
+        other => other.name().to_string(),
+    }
+}
+
+/// w118a（followup 2）：数值字面量操作数的 cjc 风格展示名（字面量按默认标量类型）。
+fn literal_operand_display(t: &Ty) -> String {
+    match t {
+        Ty::IntLit => "Int64".to_string(),
+        Ty::FloatLit => "Float64".to_string(),
+        other => other.name().to_string(),
+    }
+}
+
+/// w117a：`rhs` 经 n 次 `Some(..)` 包裹后能否得到 `lhs`（cjc 的
+/// `Option<T> == T` 隐式包裹语义）。返回包裹层数：`rhs` 已与 `lhs` 同型时为
+/// 0；`rhs` 为 None 字面量（`Option<Unknown>`）时按同层 None 处理为 0。
+/// 返回 `None` 表示不可包裹（cjc 拒收该形状）。注意本函数只沿 `lhs` 逐层解包，
+/// 不做反向提升——`T == Option<U>` 已由调用点单独拒收。
+fn option_wrap_layers(lhs: &Ty, rhs: &Ty) -> Option<usize> {
+    if ty_literal_eq(lhs, rhs) {
+        return Some(0);
+    }
+    // None 字面量：静态类型 `Option<Unknown>`，cjc 按接收者类型补全为同层 None。
+    if matches!(rhs, Ty::Option(inner) if **inner == Ty::Unknown) {
+        return Some(0);
+    }
+    if *rhs == Ty::Unknown {
+        // 右侧类型不可判定：保守放行（不制造误报）。
+        return Some(0);
+    }
+    let mut cur = lhs.clone();
+    let mut n = 0usize;
+    while let Ty::Option(inner) = cur {
+        n += 1;
+        cur = *inner;
+        // 左侧载荷不可判定（如另一侧为 None 字面量的 Option<Unknown>）：保守放行。
+        if cur == Ty::Unknown {
+            return Some(n);
+        }
+        if ty_literal_eq(&cur, rhs) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// w117a：类型同一性比较，整/浮点字面量可适配对应数值类别（`3` ↔ `Int64`），
+/// 并递归穿透 Option/元组/数组（`Some(3)` 的 `Option<IntLit>` 与 `Option<Int64>` 同型）。
+fn ty_literal_eq(a: &Ty, b: &Ty) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Ty::IntLit, x) | (x, Ty::IntLit) => x.is_numeric(),
+        (Ty::FloatLit, x) | (x, Ty::FloatLit) => x.is_float(),
+        // 同层位置的 Unknown（多来自 None 字面量的 Option<Unknown> 载荷）视为通配。
+        (Ty::Unknown, _) | (_, Ty::Unknown) => true,
+        (Ty::Option(x), Ty::Option(y)) => ty_literal_eq(x, y),
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| ty_literal_eq(x, y))
+        }
+        (Ty::Array(x), Ty::Array(y)) => ty_literal_eq(x, y),
         _ => false,
     }
 }
@@ -1130,6 +1374,9 @@ fn atom_operand(e: &Expr) -> bool {
             | Expr::Rune(_)
             | Expr::String(_)
             | Expr::Var(_)
+            // w113a（n05）：`E.A + E.B`——限定枚举变体构造是确定枚举值，
+            // 无运算符重载时不能参与算术/关系运算。
+            | Expr::VariantConst { .. }
     )
 }
 
@@ -1155,6 +1402,11 @@ fn definite_operand(e: &Expr) -> bool {
         }
         Expr::IsType { .. } => true,
         Expr::Tuple(elems) if elems.is_empty() => true,
+        // w113a（n04/n05）：`Some(1) + 1`（Option 值算术）与 `E.A + E.B`（枚举
+        // 变体构造算术）的操作数类型恒可静态确定（Option/Result/枚举，均非数值），
+        // 可安全纳入算术/关系运算门槛判定。
+        Expr::Some(_) | Expr::None { .. } | Expr::Ok(_) | Expr::Err(_) => true,
+        Expr::VariantConst { .. } => true,
         _ => simple_operand(e),
     }
 }
@@ -1274,6 +1526,10 @@ struct Checker<'a> {
     globals: HashMap<String, VarInfo>,
     /// 函数名 → 返回类型（含显式标注与推断结果）
     funcs: HashMap<String, Ty>,
+    /// w121c：顶层自由函数名 → 显式标注的用户类型返回值（`func f(): P`）。
+    /// `funcs` 经 `ty_of` 折叠用户类型为 Unknown，故单独登记供“非左值右值字段
+    /// 写入”判定使用（重载返回类型不一致者不登记，保守放行）。
+    user_call_ret: HashMap<String, Ty>,
     /// 泛型函数名 → 作为返回类型的类型参数下标
     /// （如 `func f<T>(x: T): T` → 0），用于 `f<Int16>(..)` 的实例化返回类型。
     generic_returns: HashMap<String, usize>,
@@ -1361,6 +1617,16 @@ struct Checker<'a> {
     /// → 容器名。用于按 cjc 1.0.5 的真实成员面拒绝不存在的成员调用
     /// （如 `HashSet.isSubsetOf`，真名为 `subsetOf`）。每个函数开始时清空。
     cur_cont_tys: HashMap<String, String>,
+    /// w115a：当前函数内绑定到泛型容器/泛型类型（`ArrayList<Getter<String>>`、
+    /// `Box<Int64>` 等）的变量名 → 其 AST 类型（保留完整类型实参）。用于
+    /// 泛型容器实参不变性判定。每个函数开始时清空。
+    cur_generic_ann: HashMap<String, Type>,
+    /// w118a（followup 3）：当前是否在 `println`/`print`/`eprintln`/`eprint` 的
+    /// 实参位置求值。cjc 1.0.5 在泛型实参上下文允许 `??` 右操作数与 Option 载荷
+    /// 类型不一致（如 `println(o ?? 0 == 3)`：按运行期分支打印载荷或右值本身），
+    /// 而声明/赋值等有期望类型的上下文仍报 mismatched types。此计数用于在该上下文
+    /// 放宽 `??` 右操作数类型检查（lowering 侧对应按分支动态打印）。
+    coalesce_print_ctx: usize,
     /// 顶层函数 / 接口函数名 → 各签名的 (参数是否命名参数, 参数是否 Array 类型) 列表。
     /// 用于 6.2.2.1(3)：命名参数必须以 `名字:` 形式传入。
     /// Array 形参可经变长实参糖吸收多余的位置实参（5.3.4），其后的命名参数
@@ -1389,6 +1655,13 @@ struct Checker<'a> {
     static_method_returns: HashMap<(String, String), Ty>,
     /// (类型名, 静态方法名) → 该方法的类型参数与约束（显式类型实参检查，6.1.2.4(24)）。
     static_method_generics: HashMap<(String, String), GenericDef>,
+    /// w115a：(类型名, 静态方法名) → 该静态方法的位置形参 AST 类型。
+    /// 用于显式类型实参调用 `S.id<Int64>("hi")` 的实参类型核验（6.1.2.4(24)）。
+    /// 仅登记可唯一确定的重载（同名重载或含命名/变长形参者保守移除）。
+    static_method_param_types: HashMap<(String, String), Vec<Type>>,
+    /// w115a：用户命名类型（class/struct/enum）→ 类型形参名列表。用于
+    /// `Type<Args>.method<MArgs>(...)` 前缀调用时把类级类型实参代入方法形参。
+    type_type_params: HashMap<String, Vec<String>>,
     /// 当前函数声明的返回类型（用于 `return expr` 类型检查）
     ret_ty: Option<Ty>,
     /// 属于多构造器枚举的变体名集合：不可反驳绑定（let/var）不可使用这些变体模式。
@@ -1423,6 +1696,14 @@ struct Checker<'a> {
     struct_with_eq: HashSet<String>,
     /// 定义了 `operator func !=` 的结构体名集合（`!=` 亦可由 `==` 定义）。
     struct_with_ne: HashSet<String>,
+    /// 定义了 `operator func ==` 的 class 名集合（w118b：cjc 1.0.5 实测 class
+    /// 默认不支持 ==，须显式定义且沿继承链可见）。
+    class_with_eq: HashSet<String>,
+    /// 定义了 `operator func !=` 的 class 名集合（`!=` 不能由 `==` 派生）。
+    class_with_ne: HashSet<String>,
+    /// w119a：用户类型名 → `==`/`!=` 运算符的逐签名（跨用户类型比较时按实参类型
+    /// 判定候选是否可用；签名不匹配的候选不可用）。
+    user_op_sigs: HashMap<String, Vec<UserOpSig>>,
     /// 用户泛型类型（class/struct/enum）名 → (类型参数个数, 是否可由构造实参推断)。
     generic_type_arity: HashMap<String, (usize, bool)>,
     /// 全部泛型命名类型（class/struct/enum/interface）与泛型类型别名的名字集合。
@@ -1433,6 +1714,9 @@ struct Checker<'a> {
     /// 用户类型名 → 字段名 → 静态类型（4.13.4 可选链推导 / 复杂左值成员检查）。
     /// 仅登记可静态确定类型的字段；无法推断的字段不出现（保守跳过）。
     field_types: HashMap<String, HashMap<String, Ty>>,
+    /// w122b：字段的**完整 AST 声明类型**（保留泛型实参），供右值静态类型判定
+    /// 解析“class 字段的容器元素类型”（如 `getC().al[0]` → `S`）。
+    field_ast_tys: HashMap<String, HashMap<String, crate::ast::Type>>,
     /// (类名, 无参成员方法名) → 推断的返回类型。用于 `obj.method().field` 这类
     /// 复杂赋值目标的成员可变性检查（4.23(15)）。
     method_returns: HashMap<(String, String), Ty>,
@@ -1473,6 +1757,21 @@ struct Checker<'a> {
     index_op_types: HashSet<String>,
     /// 定义了 set 形态 `[]`（索引参数 + 值参数）的用户类型。
     index_set_types: HashSet<String>,
+    /// w120a：本地 class 名集合（接口默认下标运算符继承仅对 class 生效；
+    /// struct 实现接口默认下标属于既有 4.13(4) 文档化分歧，保持不动）。
+    class_names: HashSet<String>,
+    /// w120a：定义了**默认** get 形态 `operator func []` 的接口名。
+    iface_index_get: HashSet<String>,
+    /// w120a：定义了**默认** set 形态 `operator func []` 的接口名。
+    iface_index_set: HashSet<String>,
+    /// w120a：文件声明了 `@OverflowWrapping` / `@OverflowSaturating` 上下文宏。
+    /// 此时 cjc 允许越界常量转换按宏策略处理（不报编译期溢出），跳过转换溢出检查。
+    /// w123a：改为**逐函数**判定——仅当前被检查函数在 `overflow_attr_funcs` 中时
+    /// 才为 true（未标注函数不再因同文件其它函数的标注而被放宽）。
+    overflow_attr_ctx: bool,
+    /// w123a：声明了 `@OverflowSaturating` / `@OverflowWrapping` 的函数名集合
+    /// （用于 check_function / 类方法体检查时逐函数设置 `overflow_attr_ctx`）。
+    overflow_attr_funcs: HashSet<String>,
     /// const 函数全名集合（顶层裸名 / `Type.method` 限定名），16.2(6)。
     const_funcs: HashSet<String>,
     /// 类型名 → 该类型的 const 成员函数名集合（用于 `obj.constMethod()` 判定）。
@@ -1501,6 +1800,11 @@ struct Checker<'a> {
     /// 当前处于第几层循环体。用于 4.2(5)：延迟 `let` 不能在循环体内赋值
     /// （循环可能执行 0 次或多次，无法保证“恰好一次初值赋值”）。
     loop_depth: usize,
+    /// w122c：正在检查含端切片（`a[..=e]`）的上界 `e+1` 合成表达式。
+    /// 解析器为不含 inclusive 字段的 SliceExpr 把上界改写为 `end+1`；该合成
+    /// 加法在 `end == Int64.Max` 时按语言语义不应报编译期溢出（cjc 接受
+    /// `a[..=maxInt]`），故在此上下文跳过常量算术溢出拒收。
+    in_slice_end_synth: bool,
     /// 延迟赋值 `let` 的初值赋值状态：0=尚未赋值，1=可能已赋值（条件分支内），
     /// 2=确定已赋值（直线代码）。再次的直线赋值视为非法重赋值。
     deferred_state: HashMap<String, u8>,
@@ -1611,13 +1915,23 @@ struct FreeFuncSig {
     positional_defaults: Vec<bool>,
     /// 每个位置形参的类型（按声明顺序）
     positional_types: Vec<Ty>,
+    /// w115a：每个位置形参的原始 AST 类型（按声明顺序）。用于泛型容器实参
+    /// 不变性判定（`ArrayList<Getter<String>>` 不能赋给
+    /// `ArrayList<Getter<Int64>>`，cjc 报 mismatched types）。
+    positional_ast_types: Vec<Type>,
     /// 是否含变长（Array 变长实参糖）形参
     variadic: bool,
     /// 类型形参个数（显式类型实参计数检查，w26c/10.1.2.1 a24_03）
     type_params: usize,
+    /// w115a：类型形参名列表（用于泛型容器实参不变性判定时识别无法静态
+    /// 判定的形参类型，从而保守跳过）。
+    type_param_names: Vec<String>,
     /// 是否含命名形参（`p.is_named`）。含命名形参时位置计数无法判定整体可接受性，
     /// 显式类型实参计数检查对此类重载保守跳过。
     has_named: bool,
+    /// w130b：显式标注的返回类型（AST 形态）。用于重载函数名作为函数类型实参时
+    /// 的返回协变匹配；未标注（推断/Unit）记 `None`，匹配时保守跳过该重载。
+    ret_ast: Option<Type>,
 }
 
 /// 用户类型类别（用于 prelude 子类型关系与成员访问规则判定）。
@@ -1627,6 +1941,14 @@ enum TypeKind {
     Struct,
     Enum,
     Interface,
+}
+
+/// w119a：用户类型 `==`/`!=` 运算符的逐签名信息（跨类型比较按实参类型决议）。
+/// 仅记录接收者（`this`/`self` 形参之后）的位置形参类型。
+#[derive(Debug, Clone)]
+struct UserOpSig {
+    is_eq: bool,
+    params: Vec<Ty>,
 }
 
 /// 类成员信息：静态性 + 可见性 + 定义该成员的类名。
@@ -1643,6 +1965,10 @@ struct IfaceStaticMethod {
     name: String,
     arity: usize,
     has_body: bool,
+    /// w121a：必需位置实参个数（无默认值），用于缺失实参判定。
+    required: usize,
+    /// w121a：形参全为普通位置形参（无命名/变长），可按个数安全核验。
+    positional_ok: bool,
 }
 
 /// prelude 常见类型的类别。`Object` 是 class 根（`Any` 是顶层类型），
@@ -1922,14 +2248,15 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
 
     let mut globals = HashMap::new();
     for c in &program.constants {
+        let gty = global_const_ty(c);
         globals.insert(
             c.name.clone(),
             VarInfo {
                 is_const: c.is_const,
-                ty: global_const_ty(c),
+                const_int: const_binding_init(&c.init, &gty),
+                ty: gty,
                 // 顶层 `let`/`const` 不可重新赋值；`var` 可以。
                 mutable: c.is_mut,
-                const_int: literal_int(&c.init),
                 explicit_bool: matches!(c.ty, Type::Bool),
                 uninit_let: false,
                 const_decl: false,
@@ -1942,6 +2269,33 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
     let mut ambiguous_funcs: HashSet<String> = HashSet::new();
     collect_explicit_returns(program, &mut funcs, &mut generic_returns, &mut ambiguous_funcs);
     collect_inferred_returns(program, &mut funcs, &mut ambiguous_funcs);
+
+    // w121c：登记顶层自由函数的用户类型返回值（`func f(): P`）。`funcs` 把
+    // 用户类型折叠为 Unknown；这里用 `ty_of_known` 保留 `Ty::User(P)`，供
+    // “非左值右值字段写入”判定区分值类型/引用类型。重载返回类型不一致者略去。
+    let mut user_call_ret: HashMap<String, Ty> = HashMap::new();
+    let mut user_call_ret_ambig: HashSet<String> = HashSet::new();
+    for f in &program.functions {
+        let Some(rt) = &f.return_type else {
+            continue;
+        };
+        let t = ty_of_known(rt, &type_names);
+        if t == Ty::Unknown {
+            continue;
+        }
+        match user_call_ret.get(&f.name) {
+            Some(prev) if *prev != t => {
+                user_call_ret_ambig.insert(f.name.clone());
+            }
+            None => {
+                user_call_ret.insert(f.name.clone(), t);
+            }
+            _ => {}
+        }
+    }
+    for n in &user_call_ret_ambig {
+        user_call_ret.remove(n);
+    }
 
     // 4.2(10)/(11)：顶层重载函数名作值（裸名）非法。仅统计顶层自由函数的
     // 同名重数；跨文件/std 同名不在此列（strict_scope 已限制单文件）。
@@ -2178,6 +2532,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         let mut required = 0usize;
         let mut positional_defaults: Vec<bool> = Vec::new();
         let mut positional_types: Vec<Ty> = Vec::new();
+        let mut positional_ast_types: Vec<Type> = Vec::new();
         let mut variadic = false;
         let mut has_named = false;
         for p in &f.params {
@@ -2198,6 +2553,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
             }
             positional_defaults.push(has_def);
             positional_types.push(ty_of_known(&p.ty, &type_names));
+            positional_ast_types.push(p.ty.clone());
         }
         free_func_sigs
             .entry(f.name.clone())
@@ -2207,9 +2563,12 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                 required,
                 positional_defaults,
                 positional_types,
+                positional_ast_types,
                 variadic,
                 type_params: f.type_params.len(),
+                type_param_names: f.type_params.clone(),
                 has_named,
+                ret_ast: f.return_type.clone(),
             });
     }
     // 唯一非泛型顶层函数的函数类型（用于 2.1.11.2(8) 与枚举构造器同名的函数作值）。
@@ -2287,6 +2646,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         .collect();
     // 2.1.10.4(6)：结构体私有成员函数（脱糖为 `StructName.method` 顶层函数）。
     let struct_names_set: HashSet<&str> = program.structs.iter().map(|s| s.name.as_str()).collect();
+    let class_names_set: HashSet<&str> = program.classes.iter().map(|c| c.name.as_str()).collect();
     let mut struct_private_methods: HashMap<String, HashSet<String>> = HashMap::new();
     for f in &program.functions {
         if !matches!(f.visibility, crate::ast::Visibility::Private) {
@@ -2354,6 +2714,100 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                     struct_with_ne.insert(ext.target_type.clone());
                 }
                 _ => {}
+            }
+        }
+    }
+    // w118b：cjc 1.0.5 实测 class 默认不支持 == / !=，且 `!=` 不能由 `==`
+    // 派生（`class C { operator func == }` 后 `a != b` 仍报 invalid binary
+    // operator）。运算符可声明在 class 体内（解析为 `C.op_eq` 顶层函数或
+    // ClassDef.methods）或经 extend 补充；子类沿继承链继承父类的运算符。
+    let mut class_with_eq: HashSet<String> = HashSet::new();
+    let mut class_with_ne: HashSet<String> = HashSet::new();
+    let mut record_class_op = |owner: &str, member: &str| {
+        if member == "op_eq" {
+            class_with_eq.insert(owner.to_string());
+        } else if member == "op_ne" {
+            class_with_ne.insert(owner.to_string());
+        }
+    };
+    for f in &program.functions {
+        if let Some((owner, member)) = f.name.rsplit_once('.') {
+            if class_names_set.contains(owner) {
+                record_class_op(owner, member);
+            }
+        }
+    }
+    for c in &program.classes {
+        for m in &c.methods {
+            record_class_op(&c.name, member_name(&m.func.name));
+        }
+    }
+    for ext in &program.extends {
+        if !class_names_set.contains(ext.target_type.as_str()) {
+            continue;
+        }
+        for m in &ext.methods {
+            record_class_op(&ext.target_type, member_name(&m.name));
+        }
+    }
+    drop(record_class_op);
+    // w119a：逐签名记录用户类型 `==`/`!=` 运算符（跨类型比较用）。
+    let all_type_names: HashSet<String> = program
+        .classes
+        .iter()
+        .map(|c| c.name.clone())
+        .chain(program.structs.iter().map(|s| s.name.clone()))
+        .chain(program.enums.iter().map(|e| e.name.clone()))
+        .chain(program.interfaces.iter().map(|i| i.name.clone()))
+        .collect();
+    let mut user_op_sigs: HashMap<String, Vec<UserOpSig>> = HashMap::new();
+    {
+        let mut record_sig = |owner: &str, member: &str, f: &Function| {
+            let is_eq = match member {
+                "op_eq" => true,
+                "op_ne" => false,
+                _ => return,
+            };
+            let ps = if f
+                .params
+                .first()
+                .map_or(false, |p| p.name == "this" || p.name == "self")
+            {
+                &f.params[1..]
+            } else {
+                &f.params[..]
+            };
+            let params: Vec<Ty> = ps
+                .iter()
+                .filter(|p| !p.is_named)
+                .map(|p| ty_of_known(&p.ty, &all_type_names))
+                .collect();
+            user_op_sigs
+                .entry(owner.to_string())
+                .or_default()
+                .push(UserOpSig { is_eq, params });
+        };
+        for f in &program.functions {
+            if let Some((owner, member)) = f.name.rsplit_once('.') {
+                if member == "op_eq" || member == "op_ne" {
+                    record_sig(owner, member, f);
+                }
+            }
+        }
+        for c in &program.classes {
+            for m in &c.methods {
+                record_sig(&c.name, member_name(&m.func.name), &m.func);
+            }
+        }
+        for ext in &program.extends {
+            let tb = ext
+                .target_type
+                .split('<')
+                .next()
+                .unwrap_or(&ext.target_type)
+                .trim();
+            for m in &ext.methods {
+                record_sig(tb, member_name(&m.name), m);
             }
         }
     }
@@ -2503,6 +2957,28 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         for d in &dup_ve {
             variant_enum.remove(d);
         }
+    }
+    // w127c：内建 `Ordering` 枚举（LT/EQ/GT）的变体在表达式中可裸名使用
+    // （cjc 1.0.5 实测 `let x: Ordering = LT`、`o == GT`、`match (o) { case LT => }`
+    // 全部接受；match 模式此前已按内建枚举解析，但表达式位置的裸名曾被判
+    // 未定义标识符/离开作用域）。把无载荷变体登记进上述各表，使 Var 定型、
+    // strict 作用域判定与穷尽性检查与用户枚举变体一致。用户自定义 `Ordering`
+    // 或同名变体时以用户声明优先（仅填空缺）。
+    if !program.enums.iter().any(|e| e.name == "Ordering") {
+        for v in ["LT", "EQ", "GT"] {
+            if enum_variants.insert(v.to_string()) {
+                // 新登记：补齐 arity/反查；与用户变体重名时不覆盖。
+                enum_variant_arity.entry(v.to_string()).or_insert(0);
+                variant_enum.entry(v.to_string()).or_insert_with(|| "Ordering".to_string());
+            }
+        }
+        enum_variant_sets.entry("Ordering".to_string()).or_insert_with(|| {
+            vec![
+                ("LT".to_string(), 0),
+                ("EQ".to_string(), 0),
+                ("GT".to_string(), 0),
+            ]
+        });
     }
     let mut qualified_methods: HashSet<String> = HashSet::new();
     for f in &program.functions {
@@ -2822,6 +3298,29 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         }
     }
     drop(record_index_op);
+    // w120a：接口默认下标运算符（`interface I { operator func [] ... { } }`）。
+    let class_names: HashSet<String> =
+        program.classes.iter().map(|c| c.name.clone()).collect();
+    let mut iface_index_get: HashSet<String> = HashSet::new();
+    let mut iface_index_set: HashSet<String> = HashSet::new();
+    // w120a：`@OverflowWrapping`/`@OverflowSaturating` 声明属性改变转换溢出策略。
+    // w123a：按声明粒度判定——收集被标注的函数名，检查每个函数体时单独启用
+    //（见 check_function / 类方法体），未标注函数保持默认（编译期溢出照常拒收）。
+    let overflow_attr_funcs: HashSet<String> =
+        program.attr_meta.overflow_funcs.keys().cloned().collect();
+    let overflow_attr_ctx = false;
+    for i in &program.interfaces {
+        for m in &i.methods {
+            if m.default_body.is_none() || member_name(&m.name) != "op_index" {
+                continue;
+            }
+            if m.params.iter().any(|p| p.is_named) {
+                iface_index_set.insert(i.name.clone());
+            } else {
+                iface_index_get.insert(i.name.clone());
+            }
+        }
+    }
 
     // 常量求值语义（16.2）：收集 const 函数、const init 类型与 const 成员函数，
     // 供 const 初始化式的“常量表达式”判定使用。
@@ -2991,6 +3490,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
 
     // 字段静态类型表与零参成员方法返回类型（4.13.4 可选链推导 / 4.23(15) 复杂左值）。
     let field_types = collect_field_types(program, &type_names);
+    let field_ast_tys = collect_field_ast_types(program);
     let method_returns = collect_method_returns(program, &type_names, &field_types);
 
     // 3.2.3.2：未定义标识符严格检查仅在**完全无 import**且未声明 package 的单文件
@@ -3013,6 +3513,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
     let mut checker = Checker {
         globals,
         funcs,
+        user_call_ret,
         generic_returns,
         ambiguous_funcs,
         overloaded_ops,
@@ -3048,6 +3549,8 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         cur_iface_static: false,
         cur_elem_tys: HashMap::new(),
         cur_cont_tys: HashMap::new(),
+        cur_generic_ann: HashMap::new(),
+        coalesce_print_ctx: 0,
         named_call_sigs: collect_named_call_sigs(program),
         user_parents,
         impl_bound_args,
@@ -3057,6 +3560,8 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         iface_default_returns,
         static_method_returns,
         static_method_generics: collect_static_method_generics(program),
+        static_method_param_types: collect_static_method_param_types(program),
+        type_type_params: collect_type_params(program),
         ret_ty: None,
         multi_variant_names,
         multi_variant_enums,
@@ -3069,6 +3574,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         struct_names,
         struct_fields,
         field_types,
+        field_ast_tys,
         method_returns,
         expected_ty: None,
         lambda_ret_ctx: None,
@@ -3078,6 +3584,9 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         struct_members,
         struct_with_eq,
         struct_with_ne,
+        class_with_eq,
+        class_with_ne,
+        user_op_sigs,
         generic_type_arity,
         generic_named_types,
         cur_struct: None,
@@ -3090,6 +3599,11 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         try_suffix_depth: 0,
         index_op_types,
         index_set_types,
+        class_names,
+        iface_index_get,
+        iface_index_set,
+        overflow_attr_ctx,
+        overflow_attr_funcs,
         const_funcs,
         const_type_methods,
         type_methods,
@@ -3100,6 +3614,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         generic_funcs,
         cond_depth: 0,
         loop_depth: 0,
+        in_slice_end_synth: false,
         deferred_state: HashMap::new(),
         deferred_var: HashSet::new(),
         deferred_owner: HashMap::new(),
@@ -3356,12 +3871,19 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
                 } else {
                     m.func.return_type.as_ref().map(|t| checker.ty_of_ann(t))
                 };
+                // w123a：逐方法设置溢出策略上下文（未标注方法不受同文件标注影响）。
+                let prev_ovf = checker.overflow_attr_ctx;
+                checker.overflow_attr_ctx = checker.overflow_attr_funcs.contains(&m.func.name)
+                    || checker.overflow_attr_funcs.contains(
+                        m.func.name.rsplit('.').next().unwrap_or(m.func.name.as_str()),
+                    );
                 checker.check_params_body_extra(
                     &m.func.params,
                     &m.func.body,
                     Some(field_scope),
                     ret,
                 );
+                checker.overflow_attr_ctx = prev_ovf;
                 checker.check_property_accessor_tail(&m.func);
                 checker.active_tp_bounds = saved_method_bounds;
                 checker.active_tp_bounds = saved_class_bounds;
@@ -3466,7 +3988,9 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         // 4.1(1)：顶层显式类型注解与字面量类别一致（`let f: Float64 = 1` 等）。
         checker.check_toplevel_literal_annotation(&c.ty, &c.init);
         if c.is_const {
-            checker.check_const_initializer(None, &c.init, &c.name);
+            // w134c：传入标注类型（含 VArray），使 16.2(4) 的 Array 字面量判定
+            // 对顶层 `const V: VArray<...> = [...]` 正确放行。
+            checker.check_const_initializer(Some(&c.ty), &c.init, &c.name);
         }
     }
     // w70b（项 5）：Array<T>.indexOf/contains 的 Equatable 约束（AST 级补充）。
@@ -3916,7 +4440,11 @@ fn check_struct_type_rules(
                 continue;
             }
             let value = static_expr_ty(d);
-            if target.is_concrete() && value.is_definite() && !compatible(&target, &value) {
+            // w133a：Rune 字段默认值允许 1 字符字符串字面量隐式转 Rune。
+            let rune_char_lit = matches!(target, Ty::Rune) && is_single_char_string_literal(d);
+            if target.is_concrete() && value.is_definite() && !compatible(&target, &value)
+                && !rune_char_lit
+            {
                 errors.push(SemanticError {
                     message: format!(
                         "结构体 '{}' 的成员变量 '{}' 初始化表达式类型与声明类型不匹配（2.1.10.1(1)）：{} 与 {}",
@@ -4142,7 +4670,10 @@ fn check_class_field_defaults(
                 continue;
             }
             let value = static_expr_ty(d);
-            if value.is_definite() && value.is_prim() && !compatible(&target, &value) {
+            let rune_char_lit = matches!(target, Ty::Rune) && is_single_char_string_literal(d);
+            if value.is_definite() && value.is_prim() && !compatible(&target, &value)
+                && !rune_char_lit
+            {
                 errors.push(SemanticError {
                     message: format!(
                         "类 '{}' 的成员变量 '{}' 初始化表达式类型与声明类型不匹配（2.1.6(1)）：{} 与 {}",
@@ -4408,7 +4939,7 @@ fn resolve_ann_ty(ty: &Type, type_names: &HashSet<String>) -> Ty {
 fn infer_default_ty(e: &Expr, type_names: &HashSet<String>) -> Ty {
     match e {
         // `None` / `None<T>`：类型为 Option<...>（类型实参在解析期丢失，内层未知）。
-        Expr::None => Ty::Option(Box::new(Ty::Unknown)),
+        Expr::None { .. } => Ty::Option(Box::new(Ty::Unknown)),
         // `None<T>`（构造名 + 类型实参、无调用括号，如 `None<Bool>`）。
         Expr::Call {
             name,
@@ -4524,6 +5055,32 @@ fn collect_field_types(
                 continue;
             }
             m.insert(f.name.clone(), field_decl_ty(f, type_names));
+        }
+        out.insert(owner.to_string(), m);
+    };
+    for c in &program.classes {
+        add(&c.name, &c.fields);
+    }
+    for s in &program.structs {
+        add(&s.name, &s.fields);
+    }
+    out
+}
+
+/// w122b：收集用户类型（class/struct）非静态字段的完整 AST 声明类型表。
+/// 与 [`collect_field_types`] 不同，这里保留 `ArrayList<S>` 等泛型的完整实参，
+/// 供 `rvalue_static_ty` 解析容器元素的值类型。
+fn collect_field_ast_types(
+    program: &Program,
+) -> HashMap<String, HashMap<String, crate::ast::Type>> {
+    let mut out: HashMap<String, HashMap<String, crate::ast::Type>> = HashMap::new();
+    let mut add = |owner: &str, fields: &[crate::ast::FieldDef]| {
+        let mut m: HashMap<String, crate::ast::Type> = HashMap::new();
+        for f in fields {
+            if f.is_static {
+                continue;
+            }
+            m.insert(f.name.clone(), f.ty.clone());
         }
         out.insert(owner.to_string(), m);
     };
@@ -4840,6 +5397,25 @@ fn ty_of_known(ty: &Type, type_names: &HashSet<String>) -> Ty {
     t
 }
 
+/// w122b：容器 AST 类型的元素（值）类型。
+/// `ArrayList<S>`/`ArrayStack<S>` 等单实参容器取第一个实参；`HashMap<K, V>`
+/// 取第二个；`Array<S>` 取元素类型。非容器形态返回 None。
+fn container_elem_of_ast_ty(ty: &Type, type_names: &HashSet<String>) -> Option<Ty> {
+    match ty {
+        Type::Array(inner) | Type::VArray(inner, _) => {
+            Some(resolve_ann_ty(inner, type_names))
+        }
+        Type::Struct(name, args) if !args.is_empty() => {
+            if name == "HashMap" && args.len() == 2 {
+                Some(ty_of_known(&args[1], type_names))
+            } else {
+                Some(ty_of_known(&args[0], type_names))
+            }
+        }
+        _ => None,
+    }
+}
+
 /// w111a：类型的简短展示（诊断信息用）。
 fn fmt_type_local(ty: &Type) -> String {
     match ty {
@@ -4907,6 +5483,92 @@ fn subst_type_params_local(ty: &Type, subst: &HashMap<String, Type>) -> Type {
             ),
         },
         _ => ty.clone(),
+    }
+}
+
+/// w115a：类型 → (头名, 类型实参表)。仅具名/容器/数组等可拆分形态返回 Some。
+fn ast_head_args(t: &Type) -> Option<(String, Vec<Type>)> {
+    match t {
+        Type::Struct(n, a) => Some((n.clone(), a.clone())),
+        Type::Array(i) => Some(("Array".to_string(), vec![(**i).clone()])),
+        Type::VArray(i, _) => Some(("Array".to_string(), vec![(**i).clone()])),
+        Type::Option(i) => Some(("Option".to_string(), vec![(**i).clone()])),
+        Type::Slice(i) => Some(("Slice".to_string(), vec![(**i).clone()])),
+        Type::Tuple(ts) => Some(("Tuple".to_string(), ts.clone())),
+        _ => None,
+    }
+}
+
+/// w127b：两个 AST 类型是否等价（结构相等，内建类型名与 `Struct` 拼写归一）。
+/// 用于显式类型实参与容器元素类型的严格比较（不同于 `compatible` 的宽松
+/// 子类型/未知放行语义）。类型形参等无法判定的形态返回 false（由调用点先行
+/// 过滤），不会造成误判。
+fn ast_type_same(a: &Type, b: &Type) -> bool {
+    // 内建/已知叶子类型（`Int64` 与 `Struct("Int64", [])` 等价）。
+    let ta = ty_of(a);
+    let tb = ty_of(b);
+    if ta != Ty::Unknown && tb != Ty::Unknown {
+        return ta == tb;
+    }
+    match (ast_head_args(a), ast_head_args(b)) {
+        (Some((ah, aa)), Some((bh, ba))) => {
+            ah == bh
+                && aa.len() == ba.len()
+                && aa.iter().zip(ba.iter()).all(|(x, y)| ast_type_same(x, y))
+        }
+        (None, None) => a == b,
+        _ => false,
+    }
+}
+
+/// w115a：两个 AST 类型的泛型实参是否满足不变性（cjc：泛型容器类型实参严格
+/// 相等，`ArrayList<B>` 不能赋给 `ArrayList<A>` 即使 `B <: A`）。
+///
+/// 返回 `Some(true)` 确定一致、`Some(false)` 确定不一致、`None` 无法判定
+/// （含类型形参）。类型实参位置要求严格同名同实参：头名不同即判不等
+/// （外层头名不同可能经接口实现合法，由调用点预先跳过）。
+fn generic_args_invariant(
+    p: &Type,
+    a: &Type,
+    is_tp: &dyn Fn(&str) -> bool,
+) -> Option<bool> {
+    let unknown_tp = |t: &Type| match t {
+        Type::TypeParam(_) => true,
+        Type::Struct(n, args) if args.is_empty() => is_tp(n),
+        _ => false,
+    };
+    if unknown_tp(p) || unknown_tp(a) {
+        return None;
+    }
+    match (ast_head_args(p), ast_head_args(a)) {
+        (Some((ph, pa)), Some((ah, aa))) => {
+            if pa.is_empty() && aa.is_empty() {
+                return Some(ph == ah);
+            }
+            // 类型实参位置要求不变性：头名不同即不同类型（`ArrayList<GBox<Int64>>`
+            // 不能赋给 `ArrayList<Getter<Int64>>`，即使 GBox<Int64> <: Getter<Int64>）。
+            if ph != ah {
+                return Some(false);
+            }
+            if pa.len() != aa.len() {
+                return Some(false);
+            }
+            let mut known = true;
+            for (x, y) in pa.iter().zip(aa.iter()) {
+                match generic_args_invariant(x, y, is_tp) {
+                    Some(false) => return Some(false),
+                    None => known = false,
+                    Some(true) => {}
+                }
+            }
+            if known {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        (None, None) => Some(p == a),
+        _ => None,
     }
 }
 
@@ -5202,6 +5864,22 @@ fn collect_static_method_generics(
             );
         }
     }
+    // w121a：接口静态方法（`interface I<T> { static func id<U>(x: U): U }`）。
+    // 此前未登记，`I.id<Int64>("x")` 的显式类型实参个数/实参类型检查整体跳过。
+    for it in &program.interfaces {
+        for m in &it.methods {
+            if !m.is_static {
+                continue;
+            }
+            insert(
+                &mut out,
+                &mut dup,
+                (it.name.clone(), m.name.clone()),
+                m.type_params.clone(),
+                m.constraints.clone(),
+            );
+        }
+    }
     for f in &program.functions {
         let Some((owner, member)) = f.name.rsplit_once('.') else {
             continue;
@@ -5224,12 +5902,117 @@ fn collect_static_method_generics(
     out
 }
 
-/// 语言内建/核心类型名（非用户声明，但可作为合法类型实参）。
+/// w115a：构建 (类型名, 静态方法名) → 位置形参 AST 类型表，用于显式类型实参
+/// 静态调用 `S.id<Int64>(...)` 的实参类型核验（6.1.2.4(24)）。
+///
+/// 只登记静态成员；含命名/变长形参者、以及同名重载无法唯一确定者保守省略。
+fn collect_static_method_param_types(
+    program: &Program,
+) -> HashMap<(String, String), Vec<Type>> {
+    fn insert(
+        out: &mut HashMap<(String, String), Vec<Type>>,
+        dup: &mut HashSet<(String, String)>,
+        key: (String, String),
+        params: &[crate::ast::Param],
+    ) {
+        if dup.contains(&key) {
+            return;
+        }
+        let mut tys: Vec<Type> = Vec::new();
+        for p in params {
+            if p.name == "this" || p.name == "self" {
+                continue;
+            }
+            // 命名/变长形参使位置一一对应不可靠，保守跳过整条签名。
+            if p.is_named || p.variadic {
+                if out.remove(&key).is_some() {
+                    dup.insert(key);
+                }
+                return;
+            }
+            tys.push(p.ty.clone());
+        }
+        if out.contains_key(&key) {
+            out.remove(&key);
+            dup.insert(key);
+            return;
+        }
+        out.insert(key, tys);
+    }
+    let mut out: HashMap<(String, String), Vec<Type>> = HashMap::new();
+    let mut dup: HashSet<(String, String)> = HashSet::new();
+    // 仅 struct / enum 的静态成员：它们被脱糖为 `Type.method` 顶层函数。
+    // class 的静态成员可能经接口静态继承形成完整重载集（`JImpl.f` 解析到
+    // 接口 J 的 `f(Rune,Rune)` 等），按单一声明核验会误伤正例，故保守不纳入。
+    for f in &program.functions {
+        let Some((owner, member)) = f.name.rsplit_once('.') else {
+            continue;
+        };
+        if f
+            .params
+            .first()
+            .map_or(false, |p| p.name == "this" || p.name == "self")
+        {
+            continue;
+        }
+        insert(
+            &mut out,
+            &mut dup,
+            (owner.to_string(), member.to_string()),
+            &f.params,
+        );
+    }
+    // w121a：接口静态方法形参登记（`I.id<Int64>("x")` 的实参类型核验、
+    // `I<Int64>.id("x")` 的 owner 实参代入后核验）。
+    for it in &program.interfaces {
+        for m in &it.methods {
+            if !m.is_static {
+                continue;
+            }
+            insert(
+                &mut out,
+                &mut dup,
+                (it.name.clone(), m.name.clone()),
+                &m.params,
+            );
+        }
+    }
+    out
+}
+
+/// w115a：用户命名类型（class/struct/enum）→ 类型形参名列表。
+fn collect_type_params(program: &Program) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for c in &program.classes {
+        if !c.type_params.is_empty() {
+            out.insert(c.name.clone(), c.type_params.clone());
+        }
+    }
+    for s in &program.structs {
+        if !s.type_params.is_empty() {
+            out.insert(s.name.clone(), s.type_params.clone());
+        }
+    }
+    for e in &program.enums {
+        if !e.type_params.is_empty() {
+            out.insert(e.name.clone(), e.type_params.clone());
+        }
+    }
+    // w121a：泛型接口（`I<Int64>.id(...)` 的 owner 类型实参代入）。
+    for i in &program.interfaces {
+        if !i.type_params.is_empty() {
+            out.insert(i.name.clone(), i.type_params.clone());
+        }
+    }
+    out
+}
+
 fn is_core_type_name(name: &str) -> bool {
     matches!(
         name,
         "Object"
             | "Any"
+            | "Box"
             | "Nothing"
             | "Unit"
             | "String"
@@ -6118,10 +6901,29 @@ fn collect_iface_static_methods(program: &Program) -> HashMap<String, Vec<IfaceS
                     .first()
                     .map_or(false, |p| p.name == "this" || p.name == "self");
                 let arity = m.params.len() - usize::from(skip_receiver);
+                // 末位 Array/Slice 形参允许变长实参语法糖（5.3.4(6)），个数不可核验。
+                let last_is_array = m
+                    .params
+                    .iter()
+                    .rev()
+                    .find(|p| !p.variadic && !p.is_named)
+                    .map_or(false, |p| matches!(p.ty, Type::Array(_) | Type::Slice(_)));
+                let positional_ok = m
+                    .params
+                    .iter()
+                    .all(|p| !p.variadic && !p.is_named)
+                    && !last_is_array;
+                let required = m
+                    .params
+                    .iter()
+                    .filter(|p| !(p.variadic || p.is_named) && p.default.is_none())
+                    .count();
                 list.push(IfaceStaticMethod {
                     name: m.name.clone(),
                     arity,
                     has_body: m.default_body.is_some(),
+                    required,
+                    positional_ok,
                 });
             }
             for p in &def.parents {
@@ -6488,6 +7290,564 @@ impl<'a> Checker<'a> {
             self.err(format!(
                 "函数 '{}' 的重载均不接受 {} 个位置实参（10.1.2.1 可见函数集/重载决议）",
                 name, npos
+            ));
+        }
+    }
+
+    /// w130b：10.1.2.1 重载决议——重载函数名作为实参、且形参为显式函数类型时，
+    /// 若**按最具体重载**选定后的形参函数类型能被多个重载满足（形参逆变、返回
+    /// 协变），cjc 报歧义（`ambiguous match for reference 'g'`，03/03/03 a02_02）。
+    ///
+    /// 仅单文件严格作用域（strict_scope，全部重载可见）判定。为不误伤正例：
+    ///   - 其余实参类型必须**确定**（Unknown 直接放弃），且可赋给该形参；
+    ///   - 适用的多个重载若无法确定唯一最具体者（或最具体比较不确定）则放弃；
+    ///   - `f(g, Sub())` 这类由更具体重载消歧的调用不报错（cjc 接受）。
+    fn check_overloaded_fn_arg_ambiguity(&mut self, callee: &str, arg_tys: &[Ty], args: &[Expr]) {
+        if !self.strict_scope {
+            return;
+        }
+        let Some(callee_sigs) = self.free_func_sigs.get(callee).cloned() else {
+            return;
+        };
+        // 与 check_free_func_arity 相同的完整性门槛：被调名只能是本地顶层函数。
+        if self.type_names.contains(callee)
+            || self.enum_names.contains(callee)
+            || self.globals.contains_key(callee)
+            || self.local_func_names.contains(callee)
+            || self.is_known_member_name(callee)
+            || self.has_any_method_named(callee)
+            || is_builtin_free_call_name(callee)
+        {
+            return;
+        }
+        // 任一候选含变长/命名/泛型形参时，可接受性与最具体性无法枚举，整体放弃。
+        if callee_sigs
+            .iter()
+            .any(|s| s.variadic || s.has_named || s.type_params > 0)
+        {
+            return;
+        }
+        for (i, arg) in args.iter().enumerate() {
+            let Expr::Var(g) = arg else {
+                continue;
+            };
+            // 实参必须是未被遮蔽的重载自由函数名（`known_funcs` 含全部顶层函数名，
+            // 不能作为“非函数”依据；变量/局部函数/类型名遮蔽由下列集合排除）。
+            if self.lookup(g).is_some()
+                || self.local_func_names.contains(g)
+                || self.type_names.contains(g)
+                || self.enum_names.contains(g)
+                || self.globals.contains_key(g)
+                || self.enum_ctor_candidates.contains_key(g)
+            {
+                continue;
+            }
+            let Some(gsigs) = self.free_func_sigs.get(g).cloned() else {
+                continue;
+            };
+            if gsigs.len() < 2 {
+                continue;
+            }
+            // 选取“适用且最具体”的 callee 重载：对其余每个位置都要求实参类型确定
+            // 且可赋给形参；随后按逐形参子类型关系筛掉被更具体者支配的候选。
+            let mut applicable: Vec<&FreeFuncSig> = Vec::new();
+            'cand: for s in &callee_sigs {
+                if s.positional != args.len() {
+                    continue;
+                }
+                for (j, at) in arg_tys.iter().enumerate() {
+                    if j == i {
+                        continue;
+                    }
+                    match s.positional_types.get(j) {
+                        Some(pt) if self.definite_ty_assignable(at, pt) => {}
+                        _ => continue 'cand,
+                    }
+                }
+                if !matches!(
+                    s.positional_ast_types.get(i),
+                    Some(Type::Function { .. })
+                ) {
+                    continue;
+                }
+                applicable.push(s);
+            }
+            if applicable.is_empty() {
+                continue;
+            }
+            let mut maximal: Vec<usize> = Vec::new();
+            for (ai, a) in applicable.iter().enumerate() {
+                let dominated = applicable
+                    .iter()
+                    .enumerate()
+                    .any(|(bi, b)| bi != ai && self.sig_more_specific(b, a));
+                if !dominated {
+                    maximal.push(ai);
+                }
+            }
+            if maximal.len() != 1 {
+                continue;
+            }
+            let s = applicable[maximal[0]];
+            let Some(Type::Function { params: rp, ret: rr }) = s.positional_ast_types.get(i)
+            else {
+                continue;
+            };
+            let Some(rr) = rr.as_ref() else {
+                continue;
+            };
+            let mut matched = 0usize;
+            for gs in &gsigs {
+                if gs.variadic || gs.has_named || gs.type_params > 0 {
+                    continue;
+                }
+                if gs.positional_ast_types.len() != rp.len() {
+                    continue;
+                }
+                let Some(gret) = gs.ret_ast.as_ref() else {
+                    continue;
+                };
+                // 形参逆变：要求的形参类型须是重载形参类型的子类型。
+                let params_ok = rp
+                    .iter()
+                    .zip(&gs.positional_ast_types)
+                    .all(|(ap, gp)| self.definite_ast_subtype(ap, gp));
+                if !params_ok {
+                    continue;
+                }
+                // 返回协变：重载返回类型须是要求返回类型的子类型。
+                if !self.definite_ast_subtype(gret, rr) {
+                    continue;
+                }
+                matched += 1;
+            }
+            if matched >= 2 {
+                self.err(format!(
+                    "重载函数 '{}' 作为函数类型实参存在歧义（10.1.2.1 重载决议）",
+                    g
+                ));
+                return;
+            }
+        }
+    }
+
+    /// w130b：`a` 是否严格比 `b` 更具体（逐位置 `a[i] <: b[i]` 且至少一位严格）。
+    /// 任一位置无法确定子类型关系时返回 false（保守）。
+    fn sig_more_specific(&self, a: &FreeFuncSig, b: &FreeFuncSig) -> bool {
+        if a.positional_ast_types.len() != b.positional_ast_types.len() {
+            return false;
+        }
+        let mut strict = false;
+        for (pa, pb) in a.positional_ast_types.iter().zip(&b.positional_ast_types) {
+            if pa == pb {
+                continue;
+            }
+            if !self.definite_ast_subtype(pa, pb) {
+                return false;
+            }
+            strict = true;
+        }
+        strict
+    }
+
+    /// w130b：实参类型确定可赋给形参类型（用于重载适用性筛选）。Unknown 一律
+    /// 视为不确定并返回 false。
+    fn definite_ty_assignable(&self, arg: &Ty, param: &Ty) -> bool {
+        match (arg, param) {
+            (Ty::Unknown, _) | (_, Ty::Unknown) => false,
+            (Ty::User(a), Ty::User(b)) => {
+                subtype_relation(a, b, &self.type_kinds, &self.user_parents) == Some(true)
+            }
+            (Ty::IntLit, p) => p.is_numeric() || p.is_float(),
+            (Ty::FloatLit, p) => p.is_float(),
+            (a, b) => a == b,
+        }
+    }
+
+    /// w130b：确定性的 AST 类型子类型判定（用于重载函数类型匹配）。仅在能够
+    /// 确定时返回 true；所有不确定情形返回 false（保守，避免误报歧义）。
+    fn definite_ast_subtype(&self, sub: &Type, sup: &Type) -> bool {
+        if sub == sup {
+            return true;
+        }
+        match (sub, sup) {
+            // Nothing 是所有类型的子类型。
+            (Type::Nothing, _) => true,
+            // 同实参个数的用户类型（无类型实参）：走继承图判定。
+            (Type::Struct(a, aa), Type::Struct(b, bb)) if aa.is_empty() && bb.is_empty() => {
+                subtype_relation(a, b, &self.type_kinds, &self.user_parents) == Some(true)
+            }
+            // 基础类型不同名（含函数类型嵌套等）一律不确定。
+            _ => false,
+        }
+    }
+
+    /// w115a：类型名是否可能作为泛型容器/用户泛型类型的头名。用于限定泛型
+    /// 实参不变性判定的适用范围（只比较确有类型实参的容器/用户泛型类型）。
+    fn is_generic_container_head(&self, name: &str) -> bool {
+        container_kind_of_name(name).is_some()
+            || matches!(
+                name,
+                "ArrayList" | "ArrayStack" | "LinkedList" | "Deque"
+                    | "ArrayDeque" | "PriorityQueue" | "TreeSet" | "TreeMap"
+                    | "LinkedHashSet" | "LinkedHashMap"
+            )
+            || self.type_names.contains(name)
+    }
+
+    /// w115a：表达式是否具有可静态确定的泛型 AST 类型（仅变量与显式类型实参
+    /// 的构造/调用），用于泛型实参不变性判定。
+    fn generic_ann_from_expr(&self, e: &Expr) -> Option<Type> {
+        match e {
+            Expr::Var(n) => self.cur_generic_ann.get(n).cloned(),
+            Expr::ConstructorCall {
+                name,
+                type_args: Some(tas),
+                ..
+            }
+            | Expr::Call {
+                name,
+                type_args: Some(tas),
+                ..
+            } if !tas.is_empty() && self.is_generic_container_head(name) => {
+                Some(Type::Struct(name.clone(), tas.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// w115a：绑定声明的泛型 AST 类型（标注优先，其次初始化式推断）。
+    fn generic_ann_from(&self, ann: Option<&Type>, value: &Expr) -> Option<Type> {
+        if let Some(Type::Struct(n, args)) = ann {
+            if !args.is_empty() && self.is_generic_container_head(n) {
+                return Some(ann.unwrap().clone());
+            }
+        }
+        self.generic_ann_from_expr(value)
+    }
+
+    /// w115a：单个实参的泛型容器实参不变性判定（cjc 口径）。
+    fn check_generic_container_arg_at(
+        &mut self,
+        ctx: &str,
+        param: &Type,
+        arg: &Expr,
+        callee_tps: &HashSet<String>,
+    ) {
+        let Some(arg_ast) = self.generic_ann_from_expr(arg) else {
+            return;
+        };
+        let param = self.resolve_alias_type(param);
+        let arg_ast = self.resolve_alias_type(&arg_ast);
+        let Some((ph, pa)) = ast_head_args(&param) else {
+            return;
+        };
+        if pa.is_empty() || !self.is_generic_container_head(&ph) {
+            return;
+        }
+        // 外层头名不同：可能经接口实现等子类型关系合法，保守跳过（不变性只在
+        // 同一类型构造器的类型实参之间比较）。
+        let Some((ah, _)) = ast_head_args(&arg_ast) else {
+            return;
+        };
+        if ah != ph {
+            return;
+        }
+        let verdict = {
+            let active = &self.active_tp_bounds;
+            generic_args_invariant(&param, &arg_ast, &|n| {
+                callee_tps.contains(n) || active.contains_key(n)
+            })
+        };
+        if verdict == Some(false) {
+            self.err(format!(
+                "{}：实参类型 {} 与形参类型 {} 的泛型实参不一致（泛型类型实参不变性）",
+                ctx,
+                fmt_type_local(&arg_ast),
+                fmt_type_local(&param)
+            ));
+        }
+    }
+
+    /// w115a：自由函数调用的泛型容器实参不变性核验（同 `check_free_func_arity`
+    /// 的完整性门槛；仅当被调签名唯一可确定时判定）。
+    fn check_free_generic_container_args(&mut self, name: &str, args: &[Expr]) {
+        if name.contains('.') {
+            return;
+        }
+        if matches!(args.last(), Some(Expr::Lambda { .. })) {
+            return;
+        }
+        if self.type_names.contains(name)
+            || self.enum_names.contains(name)
+            || self.globals.contains_key(name)
+            || self.local_func_names.contains(name)
+            || self.is_known_member_name(name)
+            || self.has_any_method_named(name)
+            || is_builtin_free_call_name(name)
+        {
+            return;
+        }
+        let Some(sigs) = self.free_func_sigs.get(name) else {
+            return;
+        };
+        let cands: Vec<FreeFuncSig> = sigs
+            .iter()
+            .filter(|s| !s.variadic && !s.has_named && s.positional == args.len())
+            .cloned()
+            .collect();
+        if cands.len() != 1 {
+            return;
+        }
+        let sig = &cands[0];
+        let tps: HashSet<String> = sig.type_param_names.iter().cloned().collect();
+        for (p_ty, arg) in sig.positional_ast_types.iter().zip(args.iter()) {
+            self.check_generic_container_arg_at(
+                &format!("函数 '{}' 调用", name),
+                p_ty,
+                arg,
+                &tps,
+            );
+        }
+    }
+
+    /// w127b：自由函数显式类型实参下的实参类型核验。当被调自由函数重载唯一
+    /// 可确定（类型形参个数 == 显式类型实参个数、位置形参个数 == 位置实参个数、
+    /// 无命名/变长/lambda）时，把显式类型实参代入形参 AST 类型，再与实参的泛型
+    /// 容器 AST 类型做不变性比较（cjc：`f<Int64>(ArrayList<String>)` 报
+    /// mismatched types）。
+    fn check_free_func_explicit_type_args(
+        &mut self,
+        name: &str,
+        type_args: Option<&[Type]>,
+        args: &[Expr],
+        has_named: bool,
+    ) {
+        let Some(tas) = type_args else { return };
+        if tas.is_empty() || has_named || args.is_empty() || name.contains('.') {
+            return;
+        }
+        if matches!(args.last(), Some(Expr::Lambda { .. })) {
+            return;
+        }
+        if !self.free_func_set_complete(name) {
+            return;
+        }
+        let Some(sigs) = self.free_func_sigs.get(name) else {
+            return;
+        };
+        let cands: Vec<FreeFuncSig> = sigs
+            .iter()
+            .filter(|s| {
+                s.type_params == tas.len()
+                    && !s.variadic
+                    && !s.has_named
+                    && s.positional == args.len()
+            })
+            .cloned()
+            .collect();
+        // 多个候选时按实参类型决议，本检查无法精确枚举，保守跳过。
+        if cands.len() != 1 {
+            return;
+        }
+        let sig = &cands[0];
+        if sig.type_param_names.len() != tas.len() {
+            return;
+        }
+        let subst: HashMap<String, Type> = sig
+            .type_param_names
+            .iter()
+            .cloned()
+            .zip(tas.iter().cloned())
+            .collect();
+        for (p_ty, arg) in sig.positional_ast_types.iter().zip(args.iter()) {
+            let sub = subst_type_params_local(p_ty, &subst);
+            self.check_explicit_type_arg_at(&format!("函数 '{}' 调用", name), &sub, arg);
+        }
+    }
+
+    /// w127b：单个实参在显式类型实参代入后的类型核验（容器元素级）。仅在实参带
+    /// 可确定的泛型容器 AST 类型、且与形参头名一致时做不变性判定；否则保守放行。
+    fn check_explicit_type_arg_at(&mut self, ctx: &str, param: &Type, arg: &Expr) {
+        let Some(arg_ast) = self.generic_ann_from_expr(arg) else {
+            return;
+        };
+        let param = self.resolve_alias_type(param);
+        let arg_ast = self.resolve_alias_type(&arg_ast);
+        let Some((ph, pa)) = ast_head_args(&param) else {
+            return;
+        };
+        if pa.is_empty() || !self.is_generic_container_head(&ph) {
+            return;
+        }
+        let Some((ah, _)) = ast_head_args(&arg_ast) else {
+            return;
+        };
+        if ah != ph {
+            return;
+        }
+        if generic_args_invariant(&param, &arg_ast, &|_| false) == Some(false) {
+            self.err(format!(
+                "{}：实参类型 {} 与形参类型 {} 不匹配（mismatched types，显式类型实参）",
+                ctx,
+                fmt_type_local(&arg_ast),
+                fmt_type_local(&param)
+            ));
+        }
+    }
+
+    /// w127b：内建 `sort` 的显式类型实参核验（无用户声明签名可查）。`sort<T>`
+    /// 的 T 即被排序容器的元素类型（`Array<T>`/`ArrayList<T>` 等）；显式 T 与
+    /// 容器元素类型不一致时拒收（cjc：`sort<Int64>(ArrayList<String>)` 报
+    /// mismatched types: expected 'Array<Int64>', found 'ArrayList<String>'）。
+    fn check_builtin_sort_type_args(
+        &mut self,
+        name: &str,
+        type_args: Option<&[Type]>,
+        args: &[Expr],
+    ) {
+        if name != "sort" {
+            return;
+        }
+        let Some(tas) = type_args else { return };
+        if tas.len() != 1 {
+            return;
+        }
+        let Some(first) = args.first() else { return };
+        let want = &tas[0];
+        // 显式类型实参含类型形参时无法静态判定，保守放行。
+        let has_tp = |t: &Type| {
+            matches!(t, Type::TypeParam(_))
+                || matches!(t, Type::Struct(n, a)
+                    if a.is_empty() && self.active_tp_bounds.contains_key(n))
+        };
+        if has_tp(want) {
+            return;
+        }
+        let want_r = self.resolve_alias_type(want);
+        let want_t = resolve_ann_ty(&want_r, &self.type_names);
+        // 1) 容器 AST 类型（构造调用或已登记的容器标注）：严格结构比较。
+        if let Some(arg_ast) = self.generic_ann_from_expr(first) {
+            let arg_ast = self.resolve_alias_type(&arg_ast);
+            let Some((head, aargs)) = ast_head_args(&arg_ast) else {
+                return;
+            };
+            if !matches!(
+                head.as_str(),
+                "ArrayList" | "Array" | "ArrayStack" | "LinkedList"
+            ) {
+                return;
+            }
+            let Some(elem) = aargs.first() else { return };
+            if has_tp(elem) {
+                return;
+            }
+            let elem_r = self.resolve_alias_type(elem);
+            if !ast_type_same(&elem_r, &want_r) {
+                self.err(format!(
+                    "函数 'sort' 调用：显式类型实参 {} 与容器元素类型 {} 不匹配（mismatched types，cjc 报 expected Array<{}>, found {}<{}>）",
+                    fmt_type_local(&want_r),
+                    fmt_type_local(&elem_r),
+                    fmt_type_local(&want_r),
+                    head,
+                    fmt_type_local(&elem_r)
+                ));
+            }
+            return;
+        }
+        // 2) 变量元素类型表回退（`Array<T>` 标注、数组字面量等未登记为泛型容器
+        // AST 的形态）。仅在元素类型可确定时比较；字面量按数值/浮点适配。
+        if let Expr::Var(n) = first {
+            let Some(elem_t) = self.cur_elem_tys.get(n).cloned() else {
+                return;
+            };
+            if !elem_t.is_definite() || want_t == Ty::Unknown {
+                return;
+            }
+            let same = if matches!(elem_t, Ty::IntLit | Ty::FloatLit)
+                || matches!(want_t, Ty::IntLit | Ty::FloatLit)
+            {
+                want_t.is_numeric() && elem_t.is_numeric()
+            } else {
+                want_t == elem_t
+            };
+            if !same {
+                self.err(format!(
+                    "函数 'sort' 调用：显式类型实参 {} 与容器元素类型 {} 不匹配（mismatched types）",
+                    fmt_type_local(&want_r),
+                    elem_t.name()
+                ));
+            }
+        }
+    }
+
+    /// w115a：类型限定静态泛型调用 `T.m<Args>(...)` 的实参类型核验：把显式
+    /// 类型实参代入方法形参后，与实参静态类型做可赋值性判定。仅当签名唯一、
+    /// 位置实参一一对应且无命名/变长/lambda 时判定（6.1.2.4(24)）。
+    fn check_static_generic_call_args(
+        &mut self,
+        type_name: &str,
+        class_args: Option<&[Type]>,
+        method: &str,
+        type_args: &[Type],
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) {
+        if !named_args.is_empty() {
+            return;
+        }
+        if matches!(args.last(), Some(Expr::Lambda { .. })) {
+            return;
+        }
+        let key = (type_name.to_string(), method.to_string());
+        let Some(def) = self.static_method_generics.get(&key).cloned() else {
+            return;
+        };
+        if def.type_params.is_empty() || def.type_params.len() != type_args.len() {
+            return;
+        }
+        let Some(params) = self.static_method_param_types.get(&key).cloned() else {
+            return;
+        };
+        if params.len() != args.len() {
+            return;
+        }
+        let mut subst: HashMap<String, Type> = HashMap::new();
+        // 类级类型实参（`Type<Args>.method<MArgs>`）：代入形参中的类类型形参。
+        if let Some(cas) = class_args {
+            let Some(tps) = self.type_type_params.get(type_name) else {
+                return;
+            };
+            if tps.len() != cas.len() {
+                return;
+            }
+            for (p, a) in tps.iter().zip(cas.iter()) {
+                subst.insert(p.clone(), a.clone());
+            }
+        }
+        // 方法级类型实参。
+        for (p, a) in def.type_params.iter().zip(type_args.iter()) {
+            subst.insert(p.clone(), a.clone());
+        }
+        let mut mismatch: Option<(String, String)> = None;
+        for (p_ty, arg) in params.iter().zip(args.iter()) {
+            let sub_p = subst_type_params_local(p_ty, &subst);
+            let p_ty_l = ty_of_known(&sub_p, &self.type_names);
+            if !p_ty_l.is_definite() {
+                continue;
+            }
+            let a_ty = self.check_expr_ty_peek(arg);
+            if !a_ty.is_definite() {
+                continue;
+            }
+            if !compatible(&a_ty, &p_ty_l) && mismatch.is_none() {
+                mismatch = Some((fmt_type_local(&sub_p), a_ty.name().to_string()));
+            }
+        }
+        if let Some((p, a)) = mismatch {
+            self.err(format!(
+                "静态泛型函数 '{}.{}' 的实参类型 {} 与形参类型 {} 不匹配（mismatched types: expected '{}', found '{}'，6.1.2.4(24)）",
+                type_name, method, a, p, p, a
             ));
         }
     }
@@ -7083,7 +8443,15 @@ impl<'a> Checker<'a> {
                 .extend(c.bounds.iter().cloned());
         }
         let ret = func.return_type.as_ref().map(|t| self.ty_of_ann(t));
+        // w123a：逐函数设置溢出策略上下文（仅被 `@OverflowSaturating`/
+        // `@OverflowWrapping` 标注的函数放宽编译期常量溢出拒收）。
+        let saved_ovf = self.overflow_attr_ctx;
+        self.overflow_attr_ctx = self.overflow_attr_funcs.contains(&func.name)
+            || self
+                .overflow_attr_funcs
+                .contains(func.name.rsplit('.').next().unwrap_or(func.name.as_str()));
         self.check_params_body_extra(&func.params, &func.body, None, ret);
+        self.overflow_attr_ctx = saved_ovf;
         self.active_tp_bounds = saved_tp_bounds;
     }
 
@@ -7165,6 +8533,8 @@ impl<'a> Checker<'a> {
         self.cur_elem_tys.clear();
         // w97c(NS11)：容器接收者种类表同样按函数作用域重置。
         self.cur_cont_tys.clear();
+        // w115a：泛型容器标注表按函数作用域重置。
+        self.cur_generic_ann.clear();
         // w98c(NS12 推广)：类型参数变量表按函数作用域重置，避免前一方法的
         // 同名形参（`x: T`）在另一方法体的同名无类型变量上误触发。
         self.tp_vars.clear();
@@ -7187,12 +8557,30 @@ impl<'a> Checker<'a> {
                         self.cur_cont_tys.insert(p.name.clone(), kind.to_string());
                     }
                 }
+                // w115a：登记形参的泛型容器 AST 类型（保留完整类型实参），
+                // 供函数体内转发调用时的泛型实参不变性判定。
+                if let Type::Struct(n, args) = &p.ty {
+                    if !args.is_empty() && self.is_generic_container_head(n) {
+                        self.cur_generic_ann.insert(p.name.clone(), p.ty.clone());
+                    }
+                }
             }
             let ty = if p.variadic {
                 Ty::Unknown
             } else {
                 self.ty_of_ann(&p.ty)
             };
+            // w120c：登记形参中 prelude 接口/class 类型头（Any/Object/Exception 等），
+            // 供 class/interface 选择子的穷尽性兜底检查使用。函数形参此前未登记
+            // （只在 `let/var x: T` 处经 record_imported_ann 登记），导致
+            // `func f(x: Any) { match (x) { case n: Int64 => .. } }` 漏判未穷尽。
+            if !p.variadic {
+                if let Type::Struct(head, _) = &p.ty {
+                    if !self.type_names.contains(head) && prelude_kind(head).is_some() {
+                        self.imported_ann_vars.insert(p.name.clone(), head.clone());
+                    }
+                }
+            }
             // 4.23(15)：函数参数不可被重新赋值；但隐式 self/this、
             // inout 参数与可变参数需要保持可赋值语义（保守放行）。
             let is_self = p.name == "this" || p.name == "self";
@@ -7254,6 +8642,36 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        // w132c：尾表达式元组返回值的维度/元素类型核对。显式 `return` 已由
+        // check_return 覆盖；cjc 1.0.5 对 `func f(): (Int64, Int64) { (1, 2, 3) }`
+        // 报 mismatched types，此前尾表达式只做字面量类别检查，元组形态漏检。
+        if let Some(rt) = self.ret_ty.clone() {
+            if let Ty::Tuple(ts) = &rt {
+                if let Some(Stmt::Expr(e)) = body.last() {
+                    let tail = match e {
+                        Expr::Tuple(es) => Ty::Tuple(
+                            es.iter().map(|x| self.check_expr_ty_peek(x)).collect(),
+                        ),
+                        other => self.check_expr_ty_peek(other),
+                    };
+                    if let Ty::Tuple(vs) = &tail {
+                        if vs.len() != ts.len() {
+                            self.err(format!(
+                                "返回类型不匹配: 函数声明返回 {}-元组，尾表达式为 {}-元组",
+                                ts.len(),
+                                vs.len()
+                            ));
+                        } else if !compatible(&rt, &tail) {
+                            self.err(format!(
+                                "返回类型不匹配: 函数声明返回 {}，尾表达式为 {}",
+                                rt.name(),
+                                tail.name()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         self.defer_fn_depth -= 1;
         self.scopes.pop();
         self.ret_ty = saved_ret;
@@ -7275,12 +8693,18 @@ impl<'a> Checker<'a> {
                     if let Some(kind) = self.container_kind_from(ty.as_ref(), value) {
                         self.cur_cont_tys.insert(bn.clone(), kind.to_string());
                     }
+                    // w115a：登记绑定的泛型容器 AST 类型（保留完整类型实参），
+                    // 供后续调用实参的泛型实参不变性判定。
+                    if let Some(gt) = self.generic_ann_from(ty.as_ref(), value) {
+                        self.cur_generic_ann.insert(bn.clone(), gt);
+                    }
                 }
                 if ann_ty.is_none() {
                     self.check_overloaded_func_value(value);
                 }
                 if let Some(t) = ty.as_ref() {
                     self.check_bad_type_spelling(t);
+                    self.check_result_type_annotation(t);
                     // w111a（n02）：泛型父接口实例化的赋值实参校验。
                     self.check_generic_impl_assign_args(t, value);
                 }
@@ -7320,7 +8744,12 @@ impl<'a> Checker<'a> {
                 // `let x: T` 无初始化式时解析器会合成类型默认值，此时属于
                 // “延迟赋值”声明，允许之后的第一次赋值。
                 let deferred = ty.as_ref().map_or(false, |t| is_default_value(t, value));
+                // w132c：元组解构声明核对元素个数与“右值是否为元组”。
+                if !deferred {
+                    self.check_tuple_pattern_init(pattern, &value_ty);
+                }
                 if ann_ty.is_none() && !deferred {
+                    self.check_bare_none_without_context(value);
                     self.check_if_supertype_in_value(value);
                     self.check_match_supertype_in_value(value);
                 }
@@ -7332,7 +8761,13 @@ impl<'a> Checker<'a> {
                         if !(matches!(ty.as_ref(), Some(Type::Array(_)))
                             && matches!(value, Expr::Array(_)))
                         {
-                            self.check_assignable(ann, &value_ty, "变量初始化");
+                            // w133a：带 Rune 标注的初始化允许 1 字符字符串字面量
+                            // 隐式转 Rune（cjc 1.0.5 三处惰性上下文之一）。
+                            let rune_char_lit =
+                                matches!(ann, Ty::Rune) && is_single_char_string_literal(value);
+                            if !rune_char_lit {
+                                self.check_assignable(ann, &value_ty, "变量初始化");
+                            }
                         }
                         self.check_array_literal_elems(ann, value);
                         self.check_literal_range(ann, value);
@@ -7348,12 +8783,21 @@ impl<'a> Checker<'a> {
                 // 但再次赋值非法（负例 a05_12/16/…）。故 mutable 取 deferred，
                 // 同时 uninit_let 记录“尚待唯一一次初值赋值”。
                 let inferred_binding = ann_ty.is_none();
-                let bind_ty = ann_ty.unwrap_or_else(|| default_binding_ty(&value_ty));
+                let bind_ty = ann_ty.unwrap_or_else(|| {
+                    // w122b：字段访问/方法调用结果拷贝出的本地 struct 绑定登记其
+                    // 静态类型（let 不可变 → 后续 `f.x = v` 按不可变值拒收）。
+                    let t = default_binding_ty(&value_ty);
+                    if t == Ty::Unknown {
+                        self.user_value_binding_ty(value).unwrap_or(t)
+                    } else {
+                        t
+                    }
+                });
                 // w108c：登记「换行合并伪 Bool 绑定」，避免据此拒收数值转换实参。
                 if inferred_binding {
                     self.mark_bool_merge_suspect(pattern, value, &bind_ty);
                 }
-                let cinit = if deferred { None } else { literal_int(value) };
+                let cinit = if deferred { None } else { const_binding_init(value, &bind_ty) };
                 self.check_irrefutable_pattern(pattern);
                 // 记录延迟赋值 `let` 的初值赋值状态（4.2(5)），并处理同名遮蔽。
                 if let Pattern::Binding(name) = pattern {
@@ -7386,12 +8830,18 @@ impl<'a> Checker<'a> {
                     if let Some(kind) = self.container_kind_from(ty.as_ref(), value) {
                         self.cur_cont_tys.insert(bn.clone(), kind.to_string());
                     }
+                    // w115a：登记绑定的泛型容器 AST 类型（保留完整类型实参），
+                    // 供后续调用实参的泛型实参不变性判定。
+                    if let Some(gt) = self.generic_ann_from(ty.as_ref(), value) {
+                        self.cur_generic_ann.insert(bn.clone(), gt);
+                    }
                 }
                 if ann_ty.is_none() {
                     self.check_overloaded_func_value(value);
                 }
                 if let Some(t) = ty.as_ref() {
                     self.check_bad_type_spelling(t);
+                    self.check_result_type_annotation(t);
                     // w111a（n02）：泛型父接口实例化的赋值实参校验。
                     self.check_generic_impl_assign_args(t, value);
                 }
@@ -7426,7 +8876,12 @@ impl<'a> Checker<'a> {
                 }
                 // `var x: T` 无初始化式时解析器同样合成类型默认值，需跳过可赋值性检查。
                 let deferred = ty.as_ref().map_or(false, |t| is_default_value(t, value));
+                // w132c：元组解构声明核对元素个数与“右值是否为元组”。
+                if !deferred {
+                    self.check_tuple_pattern_init(pattern, &value_ty);
+                }
                 if ann_ty.is_none() && !deferred {
+                    self.check_bare_none_without_context(value);
                     self.check_if_supertype_in_value(value);
                     self.check_match_supertype_in_value(value);
                 }
@@ -7438,7 +8893,13 @@ impl<'a> Checker<'a> {
                         if !(matches!(ty.as_ref(), Some(Type::Array(_)))
                             && matches!(value, Expr::Array(_)))
                         {
-                            self.check_assignable(ann, &value_ty, "变量初始化");
+                            // w133a：带 Rune 标注的初始化允许 1 字符字符串字面量
+                            // 隐式转 Rune（cjc 1.0.5 三处惰性上下文之一）。
+                            let rune_char_lit =
+                                matches!(ann, Ty::Rune) && is_single_char_string_literal(value);
+                            if !rune_char_lit {
+                                self.check_assignable(ann, &value_ty, "变量初始化");
+                            }
                         }
                         self.check_array_literal_elems(ann, value);
                         self.check_literal_range(ann, value);
@@ -7450,12 +8911,21 @@ impl<'a> Checker<'a> {
                     }
                 }
                 let inferred_binding = ann_ty.is_none();
-                let bind_ty = ann_ty.unwrap_or_else(|| default_binding_ty(&value_ty));
+                let bind_ty = ann_ty.unwrap_or_else(|| {
+                    // w122b：字段访问/方法调用结果拷贝出的本地 struct 绑定登记其
+                    // 静态类型（let 不可变 → 后续 `f.x = v` 按不可变值拒收）。
+                    let t = default_binding_ty(&value_ty);
+                    if t == Ty::Unknown {
+                        self.user_value_binding_ty(value).unwrap_or(t)
+                    } else {
+                        t
+                    }
+                });
                 // w108c：登记「换行合并伪 Bool 绑定」，避免据此拒收数值转换实参。
                 if inferred_binding {
                     self.mark_bool_merge_suspect(pattern, value, &bind_ty);
                 }
-                let cinit = if deferred { None } else { literal_int(value) };
+                let cinit = if deferred { None } else { const_binding_init(value, &bind_ty) };
                 self.check_irrefutable_pattern(pattern);
                 if let Pattern::Binding(name) = pattern {
                     if deferred {
@@ -7485,16 +8955,21 @@ impl<'a> Checker<'a> {
                 let ann_ty = ty.as_ref().map(|t| self.ty_of_ann(t));
                 if let Some(t) = ty.as_ref() {
                     self.check_bad_type_spelling(t);
+                    self.check_result_type_annotation(t);
                     // w111a（n02）：泛型父接口实例化的赋值实参校验。
                     self.check_generic_impl_assign_args(t, value);
                 }
                 if let Some(ann) = ann_ty.as_ref() {
-                    self.check_assignable(ann, &value_ty, "常量初始化");
+                    // w133a：Rune 标注的 const 初始化允许 1 字符字符串字面量隐式转 Rune。
+                    if !(matches!(ann, Ty::Rune) && is_single_char_string_literal(value)) {
+                        self.check_assignable(ann, &value_ty, "常量初始化");
+                    }
                     self.check_literal_range(ann, value);
                     self.check_literal_annotation(ann, value);
                 }
                 let bind_ty = ann_ty.unwrap_or(value_ty);
-                self.bind_name(name, bind_ty, false, literal_int(value), true, false);
+                let ci = const_binding_init(value, &bind_ty);
+                self.bind_name(name, bind_ty, false, ci, true, false);
             }
             Stmt::Assign { target, value } => {
                 // 直线代码中的常量折叠：记录赋值前的常量值，赋值后按简单形态回填
@@ -7524,7 +8999,7 @@ impl<'a> Checker<'a> {
                 // 判定复用。官方 cjc 即以此检出 `var step=5; step-=5; …:step` 的
                 // 步长为 0（见 02_08_01 a06_03 的 `step cannot be zero`）。
                 let propagated = self.compound_assign_const(target, value);
-                self.check_assign_target(target, &value_ty);
+                self.check_assign_target(target, &value_ty, Some(value));
                 self.check_compound_operator_return(target, value);
                 // 仅在直线上下文中保留折叠结果：条件/循环分支内（cond_depth>0）的
                 // 复合赋值可能不执行，分支合流后常量不可靠，故此时维持 clear_const
@@ -7688,6 +9163,34 @@ impl<'a> Checker<'a> {
         // 此时该名字不能再作为类型使用（`enum A{..}; { let A: Int64; let b: A }`）。
         // 仅严格（无 import 单文件）程序、且名字确为已声明类型时判定。
         self.check_type_name_not_shadowed(ty);
+    }
+
+    /// w118a（followup 4）：cjc 1.0.5 的 std.core 没有 `Result`；`let r: Result<..>`
+    /// 等**变量声明**处即报 `undeclared type name 'Result'`（实测局部 let/var、
+    /// 形参、字段、返回值各处均拒）。程序内若显式声明了同名 enum/struct/class/
+    /// interface，则为合法用户类型，放行。仅在无 import 的单文件程序上启用（与
+    /// `check_bad_type_spelling` 同口径），避免把导入符号误判为未声明。
+    fn check_result_type_annotation(&mut self, ty: &Type) {
+        if !self.strict_scope || self.type_names.contains("Result") {
+            return;
+        }
+        fn mentions_result(t: &Type) -> bool {
+            match t {
+                Type::Result(_, _) => true,
+                Type::Struct(n, _) if n == "Result" => true,
+                Type::Array(i) | Type::Option(i) | Type::Slice(i) => mentions_result(i),
+                Type::Map(a, b) => mentions_result(a) || mentions_result(b),
+                Type::Tuple(ts) => ts.iter().any(mentions_result),
+                Type::Function { params, ret } => {
+                    params.iter().any(mentions_result)
+                        || ret.as_ref().as_ref().map_or(false, mentions_result)
+                }
+                _ => false,
+            }
+        }
+        if mentions_result(ty) {
+            self.err("undeclared type name 'Result'".to_string());
+        }
     }
 
     /// 3.2.2(3)：类型标注中的名字若被同作用域/外层作用域的值绑定遮蔽，则不能作类型用。
@@ -8252,8 +9755,14 @@ impl<'a> Checker<'a> {
     /// 16.1(2)/16.2：检查 const 变量的初始化式是否为一个常量表达式。
     fn check_const_initializer(&mut self, ty: Option<&Type>, value: &Expr, name: &str) {
         // 16.2(4)：数组字面量（类型为 Array）不是常量表达式。VArray 字面量的
-        // 标注类型为 VArray，不受此限制。
-        if matches!(ty, Some(Type::Array(_))) && matches!(value, Expr::Array(_)) {
+        // 标注类型为 VArray，不受此限制。w134c：判定不再依赖标注类型——顶层
+        // `const A = [1,2]`、`const T = (1,[2])`、类内 `static const A = [1]`
+        // 的标注均为 None，此前漏检；cjc 1.0.5 实测一律报
+        // 「expected 'const' expression guaranteed to be evaluated at compile time」。
+        // 任意嵌套位置（元组/运算/if 分支等）的数组字面量同样非常量。
+        if !matches!(ty, Some(Type::VArray(..)))
+            && Self::const_expr_has_array_literal(value)
+        {
             self.err(format!(
                 "const 变量 '{}' 不能用 Array 数组字面量初始化（16.2(4)）",
                 name
@@ -8264,6 +9773,47 @@ impl<'a> Checker<'a> {
                 "const 变量 '{}' 的初始化式不是常量表达式（16.1(2)/16.2）",
                 name
             ));
+        }
+    }
+
+    /// 初始化式中是否在任意（可静态遍历的）子位置出现 Array 数组字面量。
+    /// 仅用于 16.2(4) 判定；无法遍历的形态保守返回 false（交 is_const_expr）。
+    fn const_expr_has_array_literal(e: &Expr) -> bool {
+        match e {
+            Expr::Array(_) => true,
+            Expr::Inout(inner) | Expr::Unary { expr: inner, .. } => {
+                Self::const_expr_has_array_literal(inner)
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::const_expr_has_array_literal(left)
+                    || Self::const_expr_has_array_literal(right)
+            }
+            Expr::Tuple(es) => es.iter().any(Self::const_expr_has_array_literal),
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                Self::const_expr_has_array_literal(cond)
+                    || Self::const_expr_has_array_literal(then_branch)
+                    || else_branch
+                        .as_ref()
+                        .map_or(false, |b| Self::const_expr_has_array_literal(b))
+            }
+            Expr::Block(stmts, tail) => {
+                stmts.iter().any(|s| match s {
+                    crate::ast::Stmt::Expr(x) => Self::const_expr_has_array_literal(x),
+                    crate::ast::Stmt::Let { value: x, .. }
+                    | crate::ast::Stmt::Var { value: x, .. }
+                    | crate::ast::Stmt::Const { value: x, .. } => {
+                        Self::const_expr_has_array_literal(x)
+                    }
+                    _ => false,
+                }) || tail
+                    .as_ref()
+                    .map_or(false, |t| Self::const_expr_has_array_literal(t))
+            }
+            _ => false,
         }
     }
 
@@ -8282,7 +9832,7 @@ impl<'a> Checker<'a> {
             | Expr::Bool(_)
             | Expr::Rune(_)
             | Expr::String(_)
-            | Expr::None => true,
+            | Expr::None { .. } => true,
             // 16.2(3)：插值字符串不是常量表达式。
             Expr::Interpolate(_) => false,
             // quote 表达式涉及宏/编译期模板，保守视为非常量。
@@ -8564,12 +10114,71 @@ impl<'a> Checker<'a> {
         } else {
             let mut tmp = HashMap::new();
             // 3.3.1(11)：`let` 解构/枚举模式的绑定变量同样不可变。
-            bind_pattern_unknown_mut(pattern, &mut tmp, mutable);
+            // w132c：元组解构按右值元组元素类型登记绑定（此前一律 Unknown，
+            // 导致 `var (a,b) = (1,2); (a,b) = ("x",2)` 漏检元素类型不符）。
+            // 仅 Binding / 嵌套 Tuple 精确登记，其余子模式维持 Unknown 保守放行。
+            if let Pattern::Tuple(ps) = pattern {
+                if let Ty::Tuple(elems) = &ty {
+                    if elems.len() == ps.len() {
+                        for (p, e) in ps.iter().zip(elems.iter()) {
+                            self.bind_tuple_elem_typed(p, e, &mut tmp, mutable);
+                        }
+                    } else {
+                        bind_pattern_unknown_mut(pattern, &mut tmp, mutable);
+                    }
+                } else {
+                    bind_pattern_unknown_mut(pattern, &mut tmp, mutable);
+                }
+            } else {
+                bind_pattern_unknown_mut(pattern, &mut tmp, mutable);
+            }
             if let Some(scope) = self.scopes.last_mut() {
                 scope.extend(tmp);
             } else {
                 self.globals.extend(tmp);
             }
+        }
+    }
+
+    /// w132c：元组解构元素按静态类型登记（Binding / 嵌套 Tuple 精确，
+    /// 其余子模式保守置 Unknown）。
+    fn bind_tuple_elem_typed(
+        &self,
+        pattern: &Pattern,
+        ty: &Ty,
+        scope: &mut HashMap<String, VarInfo>,
+        mutable: bool,
+    ) {
+        match pattern {
+            Pattern::Binding(name) => {
+                // 字面量元素落地到默认类型（Int64/Float64），与 cjc 的元组解构
+                // 推断一致；否则 IntLit 非 concrete，赋值元素类型核对会被跳过。
+                let elem_ty = default_literal(ty);
+                scope.insert(
+                    name.clone(),
+                    VarInfo {
+                        is_const: false,
+                        ty: elem_ty,
+                        mutable,
+                        const_int: None,
+                        explicit_bool: false,
+                        uninit_let: false,
+                        const_decl: false,
+                    },
+                );
+            }
+            Pattern::Tuple(ps) => {
+                if let Ty::Tuple(elems) = ty {
+                    if elems.len() == ps.len() {
+                        for (p, e) in ps.iter().zip(elems.iter()) {
+                            self.bind_tuple_elem_typed(p, e, scope, mutable);
+                        }
+                        return;
+                    }
+                }
+                bind_pattern_unknown_mut(pattern, scope, mutable);
+            }
+            _ => bind_pattern_unknown_mut(pattern, scope, mutable),
         }
     }
 
@@ -8612,6 +10221,16 @@ impl<'a> Checker<'a> {
             Ty::UInt64 | Ty::UIntNative => (0, i64::MAX),
             _ => return,
         };
+        // w120a：无符号绑定的编译期常量以 i64 位模式保存（如 UInt64 最大值为 -1），
+        // 不能按有符号值参与「负值越界」判定。
+        if let Expr::Var(n) = value {
+            if self
+                .lookup(n)
+                .map_or(false, |info| info.ty.is_unsigned_int())
+            {
+                return;
+            }
+        }
         if let Some(v) = self.const_int_of(value) {
             if v < min || v > max {
                 self.err(format!(
@@ -8673,6 +10292,9 @@ impl<'a> Checker<'a> {
         // 顶层无类型注解的 let/var 以 Int64 占位（解析器约定），此时 `ann` 并非真实
         // 标注类型，故下述非数值字面量检查一律跳过 Int64，避免误报。
         let explicit_ann = !matches!(ann, Ty::Int64 | Ty::Unknown);
+        // w133a：Rune 标注 + 1 字符字符串字面量是 cjc 1.0.5 允许的隐式转换
+        //（`let r: Rune = 'a'` / `= "a"`），不按字符串字面量类别冲突处理。
+        let rune_char_lit = matches!(ann, Ty::Rune) && is_single_char_string_literal(v);
         if ann.is_float() && is_int_lit {
             self.err(format!(
                 "变量初始化类型不匹配: 浮点类型 {} 不能用整数字面量初始化（4.1(1)）",
@@ -8685,6 +10307,7 @@ impl<'a> Checker<'a> {
             ));
         } else if explicit_ann
             && is_str_lit
+            && !rune_char_lit
             && (ann.is_int() || ann.is_float() || matches!(ann, Ty::Bool | Ty::Rune))
         {
             self.err(format!(
@@ -8717,7 +10340,7 @@ impl<'a> Checker<'a> {
         } else if explicit_ann && ann.is_prim() {
             // 兜底：其它字面量类别（如整数字面量初始化 String）与标注类型不兼容。
             let vt = static_expr_ty(v);
-            if vt.is_definite() && vt.is_prim() && !compatible(&ann, &vt) {
+            if vt.is_definite() && vt.is_prim() && !compatible(&ann, &vt) && !rune_char_lit {
                 self.err(format!(
                     "变量初始化类型不匹配: {} 不能用 {} 初始化（3.3.1(1)）",
                     ann.name(),
@@ -8785,7 +10408,91 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_assign_target(&mut self, target: &crate::ast::AssignTarget, value_ty: &Ty) {
+    /// w132c：元组解构声明（`let/var (a, b) = e`）的模式-初始化值一致性。
+    ///
+    /// 解析器把元组解构保留为 `Pattern::Tuple`。此前既不核对元素个数，也不核对
+    /// 右值是否为元组（cjc 1.0.5：`var (a, b) = (1, 2, 3)` 报
+    /// `tuple pattern with correct size expected`；`var (a, b) = 5` 报
+    /// `initializer isn't a tuple to match tuple pattern`）。
+    fn check_tuple_pattern_init(&mut self, pattern: &Pattern, ty: &Ty) {
+        let Pattern::Tuple(ps) = pattern else { return };
+        match ty {
+            // 空元组模式 `let () = ()` 对应 Unit 值。
+            Ty::Unit if ps.is_empty() => {}
+            Ty::Tuple(elems) => {
+                if elems.len() != ps.len() {
+                    self.err(format!(
+                        "元组模式元素个数（{}）与初始化值元组维度（{}）不一致（4.4.1.4(4)）",
+                        ps.len(),
+                        elems.len()
+                    ));
+                } else {
+                    for (p, e) in ps.iter().zip(elems.iter()) {
+                        self.check_tuple_pattern_init(p, e);
+                    }
+                }
+            }
+            // 维度无法静态确定的聚合元组（泛型等）保守放行。
+            Ty::Agg("tuple") => {}
+            t if t.is_definite() => {
+                self.err(
+                    "初始化值不是元组，无法匹配元组模式（4.4.1.4(2)）".to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// w132c：无类型标注初始化式中“裸 None 缺少期望类型”拒收。
+    ///
+    /// cjc 1.0.5 对 `let n = None` / `let t = (None, None)` /
+    /// `let x = if (c) { None } else { Some(1) }` 均报
+    /// `generic type should be used with type argument`（None 的 Option 类型实参
+    /// 无法推断）。仅在初始化式没有声明类型时检查，并沿不提供期望类型的位置
+    /// （元组/数组元素、if 分支、match 分支体、块尾）递归；调用实参等由签名
+    /// 提供期望类型的位置保守放行（见 batch-132 残余）。
+    fn check_bare_none_without_context(&mut self, value: &Expr) {
+        match value {
+            Expr::None { typed } => {
+                if !*typed {
+                    self.err(
+                        "generic type should be used with type argument".to_string(),
+                    );
+                }
+            }
+            Expr::Tuple(es) | Expr::Array(es) => {
+                for e in es {
+                    self.check_bare_none_without_context(e);
+                }
+            }
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.check_bare_none_without_context(then_branch);
+                if let Some(e) = else_branch {
+                    self.check_bare_none_without_context(e);
+                }
+            }
+            Expr::Match { arms, .. } => {
+                for a in arms {
+                    self.check_bare_none_without_context(&a.body);
+                }
+            }
+            Expr::Block(_, Some(tail)) => {
+                self.check_bare_none_without_context(tail);
+            }
+            _ => {}
+        }
+    }
+
+    fn check_assign_target(
+        &mut self,
+        target: &crate::ast::AssignTarget,
+        value_ty: &Ty,
+        value_expr: Option<&Expr>,
+    ) {
         use crate::ast::AssignTarget;
         match target {
             AssignTarget::Var(name) => {
@@ -8834,7 +10541,13 @@ impl<'a> Checker<'a> {
                     } else if !info.mutable {
                         self.err(format!("不可变变量 '{}' 不能被重新赋值", name));
                     }
-                    self.check_assignable(&info.ty, value_ty, "赋值");
+                    // w133a：对 Rune 左值的再赋值允许 1 字符字符串字面量隐式转 Rune
+                    // （cjc 1.0.5 三处惰性上下文之一）。其余 String 值仍按类型拒收。
+                    let rune_char_lit = matches!(info.ty, Ty::Rune)
+                        && value_expr.map_or(false, is_single_char_string_literal);
+                    if !rune_char_lit {
+                        self.check_assignable(&info.ty, value_ty, "赋值");
+                    }
                 } else if self.enum_variants.contains(name) {
                     // 4.23(15)：enum 构造值不是左值（`E1 = E1`）。
                     self.err(format!("enum 构造值 '{}' 不可被赋值", name));
@@ -8874,6 +10587,12 @@ impl<'a> Checker<'a> {
                     self.check_field_target(base, &fields[0]);
                     self.check_instance_field_target(base, &fields[0]);
                     self.mark_this_field_assigned(base, &fields[0]);
+                } else {
+                    // w134c：`o.a.b = v` 的嵌套字段链此前不做可变性/字段可写核验，
+                    // `let o = O(); o.i.x = 5` 与 `o.c.immutX = 2` 被误接受。
+                    // cjc 1.0.5：值类型 struct 链要求基础绑定可变且沿途 struct
+                    // 字段可写；遇到 class 引用后仅要求后续字段可写。
+                    self.check_field_path_target(base, &fields);
                 }
             }
             // 16.1(14)：const 实例的所有成员（含成员数组/值数组的元素）均为 const，
@@ -8908,17 +10627,45 @@ impl<'a> Checker<'a> {
                 if let crate::ast::Expr::Try(inner) = &**expr {
                     self.check_optional_index_target(inner);
                 } else {
+                    // w121c：控制流表达式（if/match/…）的结果不能作为赋值目标
+                    // 基础（cjc：invalid left-hand expression of assignment）。
+                    // 函数调用/构造等右值作为基础索引写入是合法的（如
+                    // `f().arr[0] = v`、`f()[0] = v`），不在此拦。
+                    if Self::expr_base_is_control(expr) {
+                        self.err(
+                            "控制流表达式的结果不能作为赋值目标基础（4.23(15)）"
+                                .to_string(),
+                        );
+                    }
                     // 对 Option 类型直接索引赋值而缺少 '?' 非法。
                     self.check_missing_question(expr, "[]");
                 }
             }
             // `a?.b = v`：可选链字段赋值，仅在引用类型且字段可变时合法。
             AssignTarget::OptionalField { object, field } => {
+                // w129a：写目标侧的可选链脊类型核验（w127a S1 读链规则延伸）。
+                let root = crate::ast::Expr::OptionalChain {
+                    object: object.clone(),
+                    field: field.clone(),
+                    type_args: None,
+                };
+                if self.check_write_chain_spine(&root) {
+                    return;
+                }
                 self.check_optional_field_target(object, field);
             }
             // `obj.f().x` / 复杂基础对象的字段目标：解析基础对象的静态类型后，
             // 检查目标字段可变性 / 是否为方法（4.23(15)）。
             AssignTarget::ExprField { object, field } => {
+                // w129a：`a?.b2.c = v` 这类目标的链脊核验（base 非 Option、标量
+                // 载荷取成员等）；已报错则跳过后续目标检查。
+                let root = crate::ast::Expr::Field {
+                    object: object.clone(),
+                    field: field.clone(),
+                };
+                if self.check_write_chain_spine(&root) {
+                    return;
+                }
                 if let crate::ast::Expr::Var(name) = &**object {
                     self.check_field_target(name, field);
                 } else {
@@ -8939,6 +10686,22 @@ impl<'a> Checker<'a> {
                     Ty::Tuple(ts) => Some(ts.clone()),
                     _ => None,
                 };
+                // w132c：多元赋值核对元素个数与右值元组性（cjc 1.0.5：
+                // `(a, b) = (1, 2, 3)` 报 mismatched types）。
+                if let Some(ts) = rhs_elems.as_ref() {
+                    if ts.len() != targets.len() {
+                        self.err(format!(
+                            "多元赋值元素个数（{}）与右值元组维度（{}）不一致（4.23(30)）",
+                            targets.len(),
+                            ts.len()
+                        ));
+                    }
+                } else if value_ty.is_definite() && !matches!(value_ty, Ty::Agg("tuple")) {
+                    self.err(format!(
+                        "多元赋值右值须为元组，实际为 {}（4.23(30)）",
+                        value_ty.name()
+                    ));
+                }
                 for (i, t) in targets.iter().enumerate() {
                     let elem_ty = rhs_elems
                         .as_ref()
@@ -8948,7 +10711,7 @@ impl<'a> Checker<'a> {
                     // 左值可变性等其它检查仍按 Unknown 走原路径，避免重复报错。
                     let decl_ty = self.assign_target_decl_ty(t);
                     self.check_multi_assign_elem(&decl_ty, &elem_ty);
-                    self.check_assign_target(t, &Ty::Unknown);
+                    self.check_assign_target(t, &Ty::Unknown, None);
                 }
             }
             // 2.2.1.4(8)：切片赋值时右值须为元素类型，或为数组/切片整体。
@@ -9080,6 +10843,33 @@ impl<'a> Checker<'a> {
             if let Some(m) = self.field_types.get(t) {
                 if let Some(ty) = m.get(field) {
                     return Some(ty.clone());
+                }
+            }
+            if let Some(ps) = self.user_parents.get(t) {
+                for p in ps {
+                    stack.push(p.as_str());
+                }
+            }
+        }
+        None
+    }
+
+    /// w122b：在用户类型（含父类型）中查找字段的**完整 AST 声明类型**。
+    /// 与 [`Self::user_field_ty`] 不同，保留 `ArrayList<S>` 等泛型实参，供
+    /// `rvalue_static_ty` 解析容器元素类型（`getC().al[0]` → `S`）。
+    fn user_field_ast_ty(&self, recv: &Ty, field: &str) -> Option<&crate::ast::Type> {
+        let Ty::User(name) = recv else {
+            return None;
+        };
+        let mut stack: Vec<&str> = vec![name.as_str()];
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            if let Some(m) = self.field_ast_tys.get(t) {
+                if let Some(ty) = m.get(field) {
+                    return Some(ty);
                 }
             }
             if let Some(ps) = self.user_parents.get(t) {
@@ -9234,6 +11024,100 @@ impl<'a> Checker<'a> {
             crate::ast::Expr::Try(inner) => self.deq_ty(inner),
             crate::ast::Expr::Invoke { callee, .. } => self.deq_ty(callee),
             _ => Ty::Unknown,
+        }
+    }
+
+    /// w127a：是否为「可选链脊」表达式——`OptionalChain` 本身，或以其为接收者的
+    /// 普通 `Field` / `MethodCall`（如 `w?.a.b`、`w?.a.m()` 的外层节点）。
+    fn is_chain_expr(e: &crate::ast::Expr) -> bool {
+        match e {
+            crate::ast::Expr::OptionalChain { .. } => true,
+            crate::ast::Expr::Field { object, .. }
+            | crate::ast::Expr::MethodCall { object, .. } => Self::is_chain_expr(object),
+            _ => false,
+        }
+    }
+
+    /// w127a：可选链脊「当前值」的静态类型（cjc 1.0.5 spine 语义）：
+    /// 每个 `?.` 段解一层 Option，普通 `.` 段在当前值类型上续接，
+    /// 返回值**不含**链尾整体的 Option 包装（由调用方按「有 `?.` 即包一层」处理）。
+    fn chain_cur(&self, e: &crate::ast::Expr) -> Option<Ty> {
+        match e {
+            crate::ast::Expr::OptionalChain { object, field, .. } => {
+                let base = if Self::is_chain_expr(object) {
+                    self.chain_cur(object)?
+                } else {
+                    self.deq_ty(object)
+                };
+                // `?.` 只解一层 Option；class 实例上的方言 `b?.f`（base 非
+                // Option）保持原值类型。
+                let recv = strip_option_ty(base);
+                self.user_field_ty(&recv, field)
+            }
+            crate::ast::Expr::Field { object, field } if Self::is_chain_expr(object) => {
+                let recv = self.chain_cur(object)?;
+                self.user_field_ty(&recv, field)
+            }
+            crate::ast::Expr::MethodCall { object, method, args, .. }
+                if Self::is_chain_expr(object) && args.is_empty() =>
+            {
+                let recv = self.chain_cur(object)?;
+                self.user_method_ty(&recv, method)
+            }
+            _ => None,
+        }
+    }
+
+    /// w130a：`t` 是否为 class/interface 等引用类型（排除 struct/enum 值类型）。
+    fn is_class_ref_ty(&self, t: &Ty) -> bool {
+        matches!(
+            t,
+            Ty::User(n) if !self.struct_names.contains(n) && !self.enum_names.contains(n)
+        )
+    }
+
+    /// w130a：无实例字段的确定标量载荷类型（`Option<Int64>?.v` 解出的 recv）。
+    fn is_scalar_payload_ty(t: &Ty) -> bool {
+        matches!(
+            t,
+            Ty::Int8
+                | Ty::Int16
+                | Ty::Int32
+                | Ty::Int64
+                | Ty::IntNative
+                | Ty::UInt8
+                | Ty::UInt16
+                | Ty::UInt32
+                | Ty::UInt64
+                | Ty::UIntNative
+                | Ty::Float16
+                | Ty::Float32
+                | Ty::Float64
+                | Ty::Bool
+                | Ty::Rune
+                | Ty::Unit
+                | Ty::IntLit
+                | Ty::FloatLit
+        )
+    }
+
+    /// w130a：p6 方言单段可选链 `变量?.标量成员`——返回其 base 类型名，供
+    /// 续接检查（`.x` / `.m()` / `[i]`）拒收判断。非该形态返回 None。
+    fn class_dialect_optchain_base(&self, e: &crate::ast::Expr) -> Option<String> {
+        let (object, field) = match e {
+            crate::ast::Expr::OptionalChain { object, field, .. } => (object, field),
+            _ => return None,
+        };
+        if !matches!(object.as_ref(), crate::ast::Expr::Var(_)) {
+            return None;
+        }
+        let base = self.deq_ty(object);
+        if !self.is_class_ref_ty(&base) {
+            return None;
+        }
+        match self.user_field_ty(&base, field) {
+            Some(t) if t.is_definite() && !Self::is_scalar_payload_ty(&t) => None,
+            _ => Some(base.name().to_string()),
         }
     }
 
@@ -9626,7 +11510,9 @@ impl<'a> Checker<'a> {
                 .filter(|a| a.guard.is_none())
                 .map(|a| &a.pattern)
                 .collect();
-            if !option_patterns_cover(&unguarded, sel_ty, &self.enum_variants) {
+            if !option_patterns_cover(&unguarded, sel_ty, &self.enum_variants)
+                && !self.option_some_payload_enum_covered(&unguarded, sel_ty)
+            {
                 // 缺失项提示：顶层无 None 臂 → None；否则视为 Some 覆盖不完整。
                 let has_none = unguarded.iter().any(|p| {
                     matches!(
@@ -9747,6 +11633,81 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w130c：`match (o)` 选择子为 `Option<E>`（E 为用户枚举）时，`None` 臂加
+    /// `Some(各变体)` 臂即穷尽——`some` 载荷模式集合完整覆盖 E 的全部变体。
+    /// 旧实现只对 Option 载荷（`Option<Option<T>>`）递归判定，用户枚举载荷的
+    /// `Some(A) | Some(B)` 被误报“缺少 Some”。此处保守判定：仅当载荷静态类型
+    /// 为用户枚举、且全部无守卫 Some 载荷模式的变体引用归属同一枚举并覆盖其
+    /// 全部变体时返回 true；任何不确定（引用为空/跨枚举/变体集合缺失）均 false。
+    fn option_some_payload_enum_covered(&self, pats: &[&Pattern], sel: &Ty) -> bool {
+        let payload_ty = match sel {
+            Ty::Option(u) => u.as_ref(),
+            _ => return false,
+        };
+        let mut none = false;
+        let mut somes: Vec<Option<&Pattern>> = Vec::new();
+        for p in pats {
+            collect_option_parts(p, &mut none, &mut somes);
+        }
+        // 顶层 None 必须由守卫外臂覆盖（调用方已剔除守卫臂）。
+        if !none {
+            return false;
+        }
+        let payloads: Vec<&Pattern> = somes.into_iter().filter_map(|x| x).collect();
+        if payloads.is_empty() {
+            return false;
+        }
+        // Option<Option<T>>：对 Some 载荷（模式集合）递归判定。
+        if matches!(payload_ty, Ty::Option(_)) {
+            if payloads
+                .iter()
+                .any(|p| pattern_is_enum_catch_all(p, &self.enum_variants))
+            {
+                return true;
+            }
+            return self.option_some_payload_enum_covered(&payloads, payload_ty);
+        }
+        // 仅处理明确的用户枚举载荷，且其变体集合已登记。
+        let payload_enum = match payload_ty {
+            Ty::User(n) if self.enum_variant_sets.contains_key(n) => n.clone(),
+            _ => return false,
+        };
+        let mut refs: Vec<String> = Vec::new();
+        let mut covered: HashSet<String> = HashSet::new();
+        for p in &payloads {
+            collect_pattern_variant_refs(p, &self.enum_variants, &mut refs);
+            collect_fully_covered_variants(
+                p,
+                &self.enum_variants,
+                &self.enum_variant_arity,
+                &mut covered,
+            );
+        }
+        if refs.is_empty() {
+            return false;
+        }
+        let mut enum_nm: Option<String> = None;
+        for r in &refs {
+            let Some(e) = self.variant_enum.get(r) else {
+                return false;
+            };
+            match &enum_nm {
+                None => enum_nm = Some(e.clone()),
+                Some(x) if x == e => {}
+                Some(_) => return false,
+            }
+        }
+        let Some(e) = enum_nm else { return false; };
+        // 载荷模式引用的枚举必须与选择子的载荷枚举一致，避免跨枚举误判穷尽。
+        if e != payload_enum {
+            return false;
+        }
+        let Some(vs) = self.enum_variant_sets.get(&e) else {
+            return false;
+        };
+        vs.iter().all(|(n, _)| covered.contains(n))
+    }
+
     /// 4.4(14)：带选择子的 `match` 对**整型**选择子必须穷尽。
     ///
     /// 整型值域无法由有限个字面量 case 完全覆盖，故缺少 `case _` / 变量绑定
@@ -9754,41 +11715,103 @@ impl<'a> Checker<'a> {
     /// 补充 `case _`（4.4(22)）。
     ///
     /// 保守策略：仅在单文件（strict_scope）下判定；仅当选择子静态类型确定为
-    /// 整型时判定（见 [`Self::selector_is_int`]），且仅当至少有一个字面量/
-    /// 范围模式（否则由其它规则处理）。出现 wildcard/非枚举变体绑定/`Or`
-    /// 含兜底即视为穷尽。
+    /// 整型时判定（见 [`Self::selector_is_int`]）。出现 wildcard/非枚举变体绑定/
+    /// 覆盖选择子类型的类型测试/`Or` 含兜底即视为穷尽；**带守卫的臂不算兜底**
+    /// （cjc 对 `case _ where ...` 单臂亦判未穷尽）。
     fn check_int_match_exhaustive(&mut self, selector: &Expr, sel_ty: &Ty, arms: &[MatchArm]) {
-        if !self.strict_scope {
+        if !self.strict_scope || arms.is_empty() {
             return;
         }
         if !self.selector_is_int(selector, sel_ty) {
             return;
         }
-        let mut has_int_case = false;
         for arm in arms {
             // 带守卫的兜底不保证穷尽（守卫可能失败）。
             if arm.guard.is_some() {
                 continue;
             }
-            if pattern_is_int_catch_all(&arm.pattern) {
+            if pattern_is_typed_catch_all(&arm.pattern, sel_ty) {
                 return;
             }
-            if matches!(
-                &arm.pattern,
-                Pattern::Literal(Literal::Integer(_))
-                    | Pattern::Literal(Literal::Rune(_))
-                    | Pattern::Range { .. }
-            ) {
-                has_int_case = true;
+        }
+        self.err(
+            "match 表达式未穷尽整型选择子：缺少 case _（4.4(14)/4.4(22)）".to_string(),
+        );
+    }
+
+    /// w120c：标量字面量选择子（Bool/Rune/String/浮点）的穷尽性。
+    ///
+    /// cjc 1.0.5 对非枚举标量选择子要求兜底：`Bool` 需同时覆盖 true/false 或
+    /// 兜底；`Rune`/`String`/浮点值域不可由有限字面量覆盖，只能靠 `case _`、
+    /// 变量绑定或覆盖静态类型的类型测试（`case _: String`）收尾。整型由
+    /// [`Self::check_int_match_exhaustive`] 处理（避免重复报告）。
+    fn check_scalar_literal_match_exhaustive(&mut self, sel_ty: &Ty, arms: &[MatchArm]) {
+        if !self.strict_scope || arms.is_empty() || sel_ty.is_int() {
+            return;
+        }
+        let kind_name = match sel_ty {
+            Ty::Bool => "Bool",
+            Ty::Rune => "Rune",
+            Ty::String => "String",
+            Ty::Float16 => "Float16",
+            Ty::Float32 => "Float32",
+            Ty::Float64 | Ty::FloatLit => "Float64",
+            _ => return,
+        };
+        let mut bool_true = false;
+        let mut bool_false = false;
+        for arm in arms {
+            if arm.guard.is_some() {
+                continue;
+            }
+            if pattern_is_typed_catch_all(&arm.pattern, sel_ty) {
+                return;
+            }
+            if matches!(sel_ty, Ty::Bool) {
+                collect_bool_literals(&arm.pattern, &mut bool_true, &mut bool_false);
             }
         }
-        // 仅在确实按整数字面量/范围分支时为“覆盖不足”，避免空 match 等由其它
-        // 规则报错的情况重复报告。
-        if has_int_case {
-            self.err(
-                "match 表达式未穷尽整型选择子：缺少 case _（4.4(14)/4.4(22)）".to_string(),
-            );
+        if matches!(sel_ty, Ty::Bool) && bool_true && bool_false {
+            return;
         }
+        self.err(format!(
+            "non-exhaustive patterns: match 表达式未穷尽 {} 选择子：缺少 case _（4.4(14)）",
+            kind_name
+        ));
+    }
+
+    /// w120c：class/interface 选择子的兜底要求（本地类型）。
+    ///
+    /// cjc 1.0.5：仅列子类型的类型测试不算穷尽（即使 sealed 类的全部子类型），
+    /// 需要兜底模式或**覆盖选择子静态类型/其祖先**的类型测试（如 `case _: T`）。
+    /// 枚举/结构体选择子交由既有枚举规则处理。
+    fn check_user_type_match_exhaustive(&mut self, sel_ty: &Ty, arms: &[MatchArm]) {
+        if !self.strict_scope || arms.is_empty() {
+            return;
+        }
+        let Ty::User(n) = sel_ty else { return; };
+        let is_class_or_iface = matches!(
+            self.type_kinds.get(n),
+            Some(TypeKind::Class) | Some(TypeKind::Interface)
+        ) || matches!(
+            prelude_kind(n),
+            Some(TypeKind::Class) | Some(TypeKind::Interface)
+        );
+        if !is_class_or_iface {
+            return;
+        }
+        for arm in arms {
+            if arm.guard.is_some() {
+                continue;
+            }
+            if pattern_covers_user_type(&arm.pattern, n, &self.user_parents) {
+                return;
+            }
+        }
+        self.err(format!(
+            "non-exhaustive patterns: match 表达式未穷尽：选择子类型 '{}' 需要兜底模式 `_` 或覆盖该类型的类型测试（4.4(14)）",
+            n
+        ));
     }
 
     /// w96c：`match` 选择子为 class/interface 类型时，cjc 1.0.5 要求存在兜底
@@ -9861,7 +11884,7 @@ impl<'a> Checker<'a> {
             Expr::Integer(_) | Expr::IntegerSuffixed(_, _) => true,
             Expr::Var(n) => self
                 .lookup(n)
-                .map(|v| v.const_int.is_some())
+                .map(|v| v.ty.is_int())
                 .unwrap_or(false),
             _ => false,
         }
@@ -9939,6 +11962,37 @@ impl<'a> Checker<'a> {
         false
     }
 
+    /// w120a：本地 class 经接口默认实现（沿接口父链）继承的下标运算符形态。
+    ///
+    /// 仅对 class 生效：struct 实现接口默认下标属于既有 4.13(4) 文档化分歧，
+    /// 保持不动（struct 返回 false，走原判定）。
+    fn inherited_iface_index_op(&self, name: &str, set: bool) -> bool {
+        if !self.class_names.contains(name) {
+            return false;
+        }
+        let ops = if set {
+            &self.iface_index_set
+        } else {
+            &self.iface_index_get
+        };
+        let mut stack: Vec<&str> = vec![name];
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            if ops.contains(t) {
+                return true;
+            }
+            if let Some(ps) = self.user_parents.get(t) {
+                for p in ps {
+                    stack.push(p.as_str());
+                }
+            }
+        }
+        false
+    }
+
     /// 2.2.1.4(1)：数组切片下标（Range）的边界必须是 Int64。仅对带明确整型
     /// 后缀且非 Int64 的字面量边界判定（变量/表达式类型不可靠，保守放行）。
     fn check_slice_bound_ty(&mut self, bound: &Expr) {
@@ -9985,7 +12039,13 @@ impl<'a> Checker<'a> {
                 self.err(format!("元组变量 '{}' 的元素不能被赋值", array));
             }
             Ty::User(ty) => {
-                if self.index_op_types.contains(ty) && !self.index_set_types.contains(ty) {
+                // w120a：接口默认 getter 被 class 继承时，仍缺 set 形态则拒收
+                // （cjc：cannot assign to this subscript expression）。
+                let has_get = self.index_op_types.contains(ty)
+                    || self.inherited_iface_index_op(ty, false);
+                let has_set = self.index_set_types.contains(ty)
+                    || self.inherited_iface_index_op(ty, true);
+                if has_get && !has_set {
                     self.err(format!(
                         "类型 '{}' 未定义 set 形态的 [] 运算符，其索引不能被赋值（4.23(15)）",
                         ty
@@ -10100,9 +12160,461 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w129a：写目标「可选链脊」类型核验（w127a S1 读链规则在写目标侧的同构延伸）。
+    ///
+    /// `root` 为赋值目标的整条表达式链（`a?.b2.c` / `a.b?.c?.v` 形态）。当链中
+    /// 至少含一个 `?.` 段时逐段核验：
+    /// - 每个 `?.` 段的基础值必须为 Option（写目标侧不放行 class 方言：cjc 对
+    ///   `a?.b2.c = 9`（a: class）报 cannot use optional chaining）；
+    /// - `?.` 只解一层 Option：解出后仍是 Option 报错；
+    /// - 解出的载荷为确定内建类型（如 `Option<Int64>?.v`）且无该成员时报错。
+    ///
+    /// 返回 true 表示已报告错误，调用方应跳过后续目标检查；无 `?.` 段或类型
+    /// 无法静态确定时返回 false（保守放行，保持既有路径）。
+    fn check_write_chain_spine(&mut self, root: &crate::ast::Expr) -> bool {
+        // 快速判定：链中不含 `?.` 段则与本检查无关。
+        let mut probe = root;
+        let mut has_optional = false;
+        loop {
+            match probe {
+                crate::ast::Expr::OptionalChain { .. } => {
+                    has_optional = true;
+                    break;
+                }
+                crate::ast::Expr::Field { object, .. } => probe = object,
+                crate::ast::Expr::MethodCall {
+                    object, optional, ..
+                } => {
+                    if *optional {
+                        has_optional = true;
+                        break;
+                    }
+                    probe = object;
+                }
+                _ => break,
+            }
+        }
+        if !has_optional {
+            return false;
+        }
+        // 由外向内收集脊段，再反转为 base→链尾顺序。
+        let mut segs: Vec<&crate::ast::Expr> = Vec::new();
+        let mut cur = root;
+        loop {
+            match cur {
+                crate::ast::Expr::OptionalChain { object, .. }
+                | crate::ast::Expr::Field { object, .. } => {
+                    segs.push(cur);
+                    cur = object;
+                }
+                crate::ast::Expr::MethodCall { object, .. } => {
+                    segs.push(cur);
+                    cur = object;
+                }
+                _ => break,
+            }
+        }
+        segs.reverse();
+        let mut cur_ty = self.deq_ty(cur);
+        for seg in segs {
+            match seg {
+                crate::ast::Expr::OptionalChain { field, .. } => {
+                    let recv = match &cur_ty {
+                        Ty::Option(inner) => (**inner).clone(),
+                        other if other.is_definite() => {
+                            self.err(format!(
+                                "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                                other.name()
+                            ));
+                            return true;
+                        }
+                        _ => return false,
+                    };
+                    // `?.` 只解一层 Option：解出后仍是 Option 则无此成员。
+                    if matches!(recv, Ty::Option(_)) {
+                        self.err(format!(
+                            "枚举 Option 没有实例成员 '{}'（可选链 '?.' 只解一层 Option，4.13.4(9)）",
+                            field
+                        ));
+                        return true;
+                    }
+                    // Option<struct> 的成员存在性（struct 无继承，成员表完整）。
+                    if let Ty::User(name) = &recv {
+                        if self.struct_names.contains(name)
+                            && !self.struct_has_member(name, field)
+                        {
+                            self.err(format!(
+                                "结构体 '{}' 没有实例成员 '{}'（4.13.4(9)）",
+                                name, field
+                            ));
+                            return true;
+                        }
+                    }
+                    match self.user_field_ty(&recv, field) {
+                        Some(t) => cur_ty = t,
+                        None => {
+                            // 载荷为确定内建类型（标量/聚合/元组/数组等）时无字段。
+                            if recv.is_definite() && !matches!(recv, Ty::User(_)) {
+                                self.err(format!(
+                                    "类型 '{}' 没有可写成员 '{}'（可选链 '?.' 解包后取成员，4.13.4(9)）",
+                                    recv.name(),
+                                    field
+                                ));
+                                return true;
+                            }
+                            // class/接口成员表不完整或类型未知：保守放行。
+                            return false;
+                        }
+                    }
+                }
+                crate::ast::Expr::Field { field, .. } => {
+                    match self.user_field_ty(&cur_ty, field) {
+                        Some(t) => cur_ty = t,
+                        None => return false,
+                    }
+                }
+                crate::ast::Expr::MethodCall {
+                    method, optional, ..
+                } => {
+                    let recv = if *optional {
+                        match &cur_ty {
+                            Ty::Option(inner) => (**inner).clone(),
+                            other if other.is_definite() => {
+                                self.err(format!(
+                                    "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                                    other.name()
+                                ));
+                                return true;
+                            }
+                            _ => return false,
+                        }
+                    } else {
+                        cur_ty.clone()
+                    };
+                    match self.user_method_ty(&recv, method) {
+                        Some(t) => cur_ty = t,
+                        None => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// 赋值目标接收者是否为“可写位置”。
+    ///
+    /// - 变量、或以变量为根的字段链（`x` / `x.f` / `this.f.g`）是可写位置；
+    /// - class/interface 为引用类型：其字段存放在共享对象中，可经临时引用修改，
+    ///   因此链上任一步的接收者为引用类型时，后续字段写入合法
+    ///   （`getC().field.x = v` 合法，`getO().i.x = v` 非法，因为 O 是 struct）；
+    /// - 其余右值（函数调用/下标/构造等）仅当其静态类型为引用类型时可写。
+    fn expr_is_writable_place(&self, e: &crate::ast::Expr) -> bool {
+        match e {
+            crate::ast::Expr::Var(_) => true,
+            crate::ast::Expr::Field { object, .. }
+            | crate::ast::Expr::OptionalChain { object, .. } => {
+                if self.expr_is_writable_place(object) {
+                    true
+                } else {
+                    self.expr_type_is_reference(object)
+                }
+            }
+            _ => self.expr_type_is_reference(e),
+        }
+    }
+
+    /// 表达式静态类型是否为引用类型（class/interface，而非 struct 值类型）。
+    /// 无法确定时返回 false，但调用方仅在类型**确定为 struct** 时才拒收
+    /// （见 `check_complex_field_target`），故未知类型仍保守放行。
+    fn expr_type_is_reference(&self, e: &crate::ast::Expr) -> bool {
+        match strip_option_ty(self.rvalue_static_ty(e)) {
+            Ty::User(n) => !self.struct_names.contains(&n),
+            _ => false,
+        }
+    }
+
+    /// 表达式链的根是否为控制流表达式（if / match / block / try-block / 循环）。
+    /// 这类表达式的结果不能作为赋值目标基础（cjc：invalid left-hand expression
+    /// of assignment），与返回值是否为引用类型无关。
+    fn expr_base_is_control(e: &crate::ast::Expr) -> bool {
+        match e {
+            crate::ast::Expr::Field { object, .. }
+            | crate::ast::Expr::OptionalChain { object, .. } => {
+                Self::expr_base_is_control(object)
+            }
+            crate::ast::Expr::If { .. }
+            | crate::ast::Expr::Match { .. }
+            | crate::ast::Expr::Block(_, _)
+            | crate::ast::Expr::TryBlock { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// w122b：局部绑定初始化式为“用户类型字段访问 / 零参成员方法调用结果”且其
+    /// 静态类型为本地 struct 时，返回该类型供绑定登记。
+    ///
+    /// `let f = c.field`（c 为 class 引用）拷贝出 struct 值；cjc 将 `f` 视为
+    /// 不可变 struct 变量，`f.x = v` 报 cannot assign to immutable value。
+    /// 此前该绑定类型恒为 Unknown，赋值检查放行。
+    fn user_value_binding_ty(&self, value: &crate::ast::Expr) -> Option<Ty> {
+        use crate::ast::Expr as E;
+        if !matches!(
+            value,
+            E::Field { .. } | E::OptionalChain { .. } | E::MethodCall { .. } | E::Call { .. }
+        ) {
+            return None;
+        }
+        match strip_option_ty(self.rvalue_static_ty(value)) {
+            Ty::User(n) if self.struct_names.contains(&n) => Some(Ty::User(n)),
+            _ => None,
+        }
+    }
+
+    /// 表达式作为右值时的静态类型（用于“非左值字段写入”判定）。仅覆盖能静态
+    /// 确定的形态；无法确定时返回 [`Ty::Unknown`]（保守放行）。
+    fn rvalue_static_ty(&self, e: &crate::ast::Expr) -> Ty {
+        use crate::ast::Expr as E;
+        match e {
+            E::Var(n) => self
+                .lookup(n)
+                .map(|v| v.ty.clone())
+                .unwrap_or(Ty::Unknown),
+            E::ConstructorCall { name, .. } | E::StructInit { name, .. } => {
+                Ty::User(name.clone())
+            }
+            E::Call {
+                name, type_args, ..
+            } => {
+                let t = self.call_return_ty(name, type_args.as_deref());
+                if t != Ty::Unknown {
+                    t
+                } else {
+                    // `funcs` 把用户类型折叠为 Unknown，回退到专用登记表。
+                    self.user_call_ret.get(name).cloned().unwrap_or(Ty::Unknown)
+                }
+            }
+            E::MethodCall {
+                object,
+                method,
+                args,
+                ..
+            } => {
+                // w123b：容器访问器（Array/ArrayList/HashMap 的 `get`、ArrayList 的
+                // `first`/`last`）返回 Option<T>（cjc 1.0.5：越界/缺失为 None）；
+                // Option 解包方法（`getOrThrow`/`unwrap`/`getOrDefault`）返回载荷 T。
+                if let Some(t) = self.container_accessor_static_ty(object, method, args.len()) {
+                    return t;
+                }
+                let recv = strip_option_ty(self.rvalue_static_ty(object));
+                self.user_method_ty(&recv, method).unwrap_or(Ty::Unknown)
+            }
+            E::Field { object, field } => {
+                let recv = strip_option_ty(self.rvalue_static_ty(object));
+                self.user_field_ty(&recv, field).unwrap_or(Ty::Unknown)
+            }
+            E::Index { array, .. } => {
+                if let E::Var(n) = &**array {
+                    if let Some(t) = self.cur_elem_tys.get(n) {
+                        return t.clone();
+                    }
+                    if let Some(info) = self.lookup(n) {
+                        if let Ty::Array(el) = &info.ty {
+                            return (**el).clone();
+                        }
+                        // 泛型容器（ArrayList<T> / HashMap<K, V>）：元素（值）
+                        // 类型取自登记的完整 AST 类型实参。
+                        if let Some(crate::ast::Type::Struct(h, args)) =
+                            self.cur_generic_ann.get(n)
+                        {
+                            if h == "HashMap" && args.len() == 2 {
+                                return ty_of_known(&args[1], &self.type_names);
+                            }
+                            if args.len() == 1 {
+                                return ty_of_known(&args[0], &self.type_names);
+                            }
+                        }
+                    }
+                    return Ty::Unknown;
+                }
+                // w122b：非变量数组（如 `getC().al`）的容器元素类型：按用户类型
+                // 字段的完整 AST 声明类型解析（保留 `ArrayList<S>` 实参），用于
+                // 判定 `getC().al[0].x = v` 的接收者是 struct 临时值。
+                if let E::Field { object, field }
+                | E::OptionalChain { object, field, .. } = &**array
+                {
+                    let recv = strip_option_ty(self.rvalue_static_ty(object));
+                    if let Some(at) = self.user_field_ast_ty(&recv, field) {
+                        if let Some(t) = container_elem_of_ast_ty(at, &self.type_names) {
+                            return t;
+                        }
+                    }
+                }
+                match self.rvalue_static_ty(array) {
+                    Ty::Array(el) => (*el).clone(),
+                    _ => Ty::Unknown,
+                }
+            }
+            E::Try(inner) => self.rvalue_static_ty(inner),
+            _ => self.deq_ty(e),
+        }
+    }
+
+    /// w123b：cjc 内建容器中拥有 `get` 家族（返回 Option<T>）的类型头。
+    /// 用户泛型类型（如自定义 `Box<T>.get(): T`）不在其列，避免误判。
+    fn is_get_family_container_head(name: &str) -> bool {
+        matches!(
+            name,
+            "Array" | "ArrayList" | "LinkedList" | "ArrayStack" | "HashMap" | "TreeMap"
+                | "LinkedHashMap"
+        )
+    }
+
+    /// w123b：容器访问器与 Option 解包方法的静态返回类型（仅服务可写性判定）。
+    ///
+    /// cjc 1.0.5 实测：`Array.get` / `ArrayList.get` / `HashMap.get`（以及
+    /// `ArrayList.first`/`last`）返回 `Option<T>`，越界/缺失为 `None`；
+    /// `getOrThrow`/`unwrap`/`getOrDefault` 返回载荷 `T`。此前方法调用分支只查
+    /// 用户类型方法表，容器 `get` 落为 `Unknown`，使 `a.get(0).x = v`（struct
+    /// 元素）被误放行。
+    ///
+    /// 仅当接收者静态已知为内建容器（变量经 `cur_generic_ann`/`cur_elem_tys`，
+    /// 字段经声明 AST 类型）时判定。
+    fn container_accessor_static_ty(
+        &self,
+        object: &crate::ast::Expr,
+        method: &str,
+        argc: usize,
+    ) -> Option<Ty> {
+        // Option 解包：接收者静态类型已是 Option<T>（可来自容器 get，也可能来自
+        // 显式 Option 类型变量/字段）。
+        if matches!(method, "getOrThrow" | "unwrap" | "getOrDefault") {
+            return match self.rvalue_static_ty(object) {
+                Ty::Option(inner) => Some(*inner),
+                _ => None,
+            };
+        }
+        // 容器访问器：`get(x)` 单参、`first()`/`last()` 零参。
+        match method {
+            "get" if argc == 1 => {}
+            "first" | "last" if argc == 0 => {}
+            _ => return None,
+        }
+        self.container_receiver_elem_ty(object)
+            .map(|elem| Ty::Option(Box::new(elem)))
+    }
+
+    /// w123b：表达式是否为内建容器的 Option 返回型访问器调用（`get` 家族）。
+    /// 仅此类表达式的接收者才是"Option 值"，用于字段写入拒收；`?()` 可选调用
+    /// （Invoke/Try）等形态经 `deq_ty` 可能同样呈现 Option，但 `?` 已解包，
+    /// 不能据此拒收。
+    fn is_container_option_accessor(&self, e: &crate::ast::Expr) -> bool {
+        use crate::ast::Expr as E;
+        let E::MethodCall {
+            object,
+            method,
+            args,
+            ..
+        } = e
+        else {
+            return false;
+        };
+        let is_accessor = match method.as_str() {
+            "get" => args.len() == 1,
+            "first" | "last" => args.is_empty(),
+            _ => false,
+        };
+        is_accessor && self.container_receiver_elem_ty(object).is_some()
+    }
+
+    /// w123b：内建容器接收者（变量/字段）的元素（值）类型；非已知容器返回 None。
+    fn container_receiver_elem_ty(&self, object: &crate::ast::Expr) -> Option<Ty> {
+        use crate::ast::Expr as E;
+        match object {
+            E::Var(n) => {
+                // 优先用完整泛型实参（HashMap<K, V> 取 V）；否则用登记的元素类型。
+                if let Some(at) = self.cur_generic_ann.get(n) {
+                    let is_container = match at {
+                        Type::Struct(head, _) => Self::is_get_family_container_head(head),
+                        Type::Array(_) | Type::VArray(..) => true,
+                        _ => false,
+                    };
+                    if !is_container {
+                        return None;
+                    }
+                    container_elem_of_ast_ty(at, &self.type_names)
+                } else {
+                    self.cur_elem_tys.get(n).cloned()
+                }
+            }
+            E::Field {
+                object: base,
+                field,
+            }
+            | E::OptionalChain {
+                object: base,
+                field,
+                ..
+            } => {
+                let recv = strip_option_ty(self.rvalue_static_ty(base));
+                self.user_field_ast_ty(&recv, field).and_then(|at| {
+                    let is_container = match at {
+                        Type::Struct(head, _) => Self::is_get_family_container_head(head),
+                        Type::Array(_) | Type::VArray(..) => true,
+                        _ => false,
+                    };
+                    if is_container {
+                        container_elem_of_ast_ty(at, &self.type_names)
+                    } else {
+                        None
+                    }
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// 复杂基础对象的字段赋值目标（`obj.method().x = v`）：解析基础类型后检查
     /// 末端成员是否为可写字段（4.23(15)）。
     fn check_complex_field_target(&mut self, object: &crate::ast::Expr, field: &str) {
+        // w121c：非左值接收者（函数调用 / 下标 / 构造调用 / if / match 等右值）
+        // 上的字段写入。
+        // - 值类型（struct）接收者是临时拷贝，不可写（cjc：cannot assign to
+        //   immutable value / function call returns immutable value）；
+        // - class/interface 是引用类型，可经临时引用修改成员（cjc 接受）；
+        // - 控制流表达式（if/match/…）本身不能作为赋值目标基础，与类型无关
+        //   （cjc：invalid left-hand expression of assignment）。
+        // 类型无法静态确定时保守放行。
+        if !self.expr_is_writable_place(object) {
+            if Self::expr_base_is_control(object) {
+                self.err(
+                    "控制流表达式的结果不能作为赋值目标基础（4.23(15)）".to_string(),
+                );
+                return;
+            }
+            if let Ty::User(n) = strip_option_ty(self.rvalue_static_ty(object)) {
+                if self.struct_names.contains(&n) {
+                    self.err(format!(
+                        "不可变值（{}）上的字段不能被赋值：非左值表达式返回临时值（4.23(15)）",
+                        n
+                    ));
+                    return;
+                }
+            }
+        }
+        // w123b：容器 get 家族返回 Option<T>（cjc 1.0.5 实测 Array/ArrayList/
+        // HashMap.get 越界/缺失均为 None）；Option 值上访问字段非法（cjc：
+        // 'x' is not a member of enum 'Option<...>'），故字段写入的目标基础为
+        // 容器 Option 访问器结果时一律拒收（含 class 元素：Option<C> 也不是 C）。
+        // 仅认 get 家族形态，避免把 `?()`（Invoke/Try 经 deq_ty 呈现 Option）
+        // 等已由 `?` 解包的合法写法误拒。
+        if self.is_container_option_accessor(object) {
+            self.err(format!(
+                "Option 值上没有可写字段 '{}'：接收者为容器 get 家族返回的 Option<T>（4.23(15)）",
+                field
+            ));
+            return;
+        }
         // 6.1.2(4)/6.1.2.4(14)/6.1.2.4(28)：复杂基础对象（如 `A().privateVar = 0`）
         // 的成员赋值同样要校验静态/实例方向与私有可见性（读取路径已检查，赋值
         // 目标路径此前缺失）。
@@ -10180,6 +12692,74 @@ impl<'a> Checker<'a> {
         } else if let Some(fields) = class_map {
             if fields.get(field) == Some(&false) {
                 self.err(format!("不可变字段 '{}.{}' 不能被重新赋值", ty, field));
+            }
+        }
+    }
+
+    /// w134c：`base.f1.f2... = v` 嵌套字段赋值目标的写路径核验。
+    ///
+    /// cjc 1.0.5 实测规则：
+    /// - struct 为值类型：写末层字段时，其接收者必须是“可变位置”——基础绑定为
+    ///   `var`，且沿途每个 **struct 值字段** 均可写（`var`）；在路径中遇到
+    ///   class 引用后，写的是引用对象自身的字段，绑定不可变不再受限
+    ///   （`let o = O(); o.c.x = 1`，O 为 struct、c 为 class 字段，合法）。
+    /// - 末层字段本身必须是可变字段（`var`），class/struct 同理。
+    /// - 中间字段类型未知时保守放行（仅依据可静态确定的类型判定）。
+    fn check_field_path_target(&mut self, base: &str, fields: &[String]) {
+        let Some(info) = self.lookup(base).cloned() else {
+            return;
+        };
+        let mut cur_ty = info.ty.clone();
+        let mut place_mutable = match &cur_ty {
+            Ty::User(n) if self.struct_names.contains(n) => info.mutable,
+            Ty::User(_) => true,
+            _ => return,
+        };
+        for (i, field) in fields.iter().enumerate() {
+            let last = i + 1 == fields.len();
+            let Ty::User(tn) = cur_ty.clone() else {
+                return;
+            };
+            let is_struct_recv = self.struct_names.contains(&tn);
+            let next_ty = if last {
+                None
+            } else {
+                match self.user_field_ty(&cur_ty, field) {
+                    Some(t) => Some(t),
+                    None => return,
+                }
+            };
+            let next_is_struct = matches!(&next_ty, Some(Ty::User(n)) if self.struct_names.contains(n));
+            // 写入发生在 struct 值内部（末层为 struct 字段，或中间字段本身是
+            // struct 值、后续还要继续写入其中）时，要求当前接收者是可变位置。
+            if is_struct_recv && (last || next_is_struct) && !place_mutable {
+                self.err(format!(
+                    "不可变结构体值 '{}' 的成员不能被赋值（4.23(15)）",
+                    base
+                ));
+                return;
+            }
+            // 末层：字段必须可写；中间字段仅当写会落进该字段（struct 值或
+            // 末层）时才要求可变；中间 class 引用字段只是读取，不受可变性限制。
+            if last || next_is_struct {
+                if let Some(false) = self.field_mutability(&tn, field) {
+                    self.err(format!(
+                        "不可变字段 '{}.{}' 不能被重新赋值（4.23(15)）",
+                        tn, field
+                    ));
+                    return;
+                }
+            }
+            match next_ty {
+                Some(t) => {
+                    // 路径中出现 class 引用后，后续写入作用于引用对象，基础绑定
+                    // 不再是限制条件。
+                    if !matches!(&t, Ty::User(n) if self.struct_names.contains(n)) {
+                        place_mutable = true;
+                    }
+                    cur_ty = t;
+                }
+                None => return,
             }
         }
     }
@@ -10583,7 +13163,7 @@ impl<'a> Checker<'a> {
         }
         if def.type_params.len() != type_args.len() {
             self.err(format!(
-                "类型 '{}' 的静态函数 '{}' 需要 {} 个类型实参，实际提供了 {} 个（6.1.2.4(24)）",
+                "类型 '{}' 的静态函数 '{}' 需要 {} 个类型实参，实际提供了 {} 个（type argument's number does not match type parameter's number，6.1.2.4(24)）",
                 type_name,
                 method,
                 def.type_params.len(),
@@ -10822,6 +13402,102 @@ impl<'a> Checker<'a> {
             self.err(format!(
                 "接口 '{}' 的静态函数 '{}' 没有函数体，不能通过接口类型直接调用（6.2.2.1(8)）",
                 type_name, member
+            ));
+        }
+    }
+
+    /// w121a：接口静态调用的实参个数核验（`I.id<Int64>()` 缺实参、多余实参）。
+    /// 仅当该接口上同名静态方法唯一、有函数体、且形参全为普通位置形参时判定；
+    /// 重载/变长/命名/默认值形态保守放行。
+    fn check_iface_static_call_arity(&mut self, type_name: &str, member: &str, argc: usize) {
+        if self.type_kinds.get(type_name) != Some(&TypeKind::Interface) {
+            return;
+        }
+        if self.lookup(type_name).is_some() {
+            return;
+        }
+        let Some(list) = self.iface_static_methods.get(type_name) else {
+            return;
+        };
+        let named: Vec<&IfaceStaticMethod> =
+            list.iter().filter(|m| m.name == member).collect();
+        if named.len() != 1 {
+            return;
+        }
+        let m = named[0];
+        if !m.has_body || !m.positional_ok {
+            return;
+        }
+        if argc < m.required {
+            self.err(format!(
+                "接口静态方法 '{}.{}' 实参个数不足：missing argument for parameter list '(Generics-T)' in call（expected {} argument(s), found {}）",
+                type_name, member, m.arity, argc
+            ));
+        } else if argc > m.arity {
+            self.err(format!(
+                "接口静态方法 '{}.{}' 实参个数过多：extra argument given for parameter list（expected {} argument(s), found {}）",
+                type_name, member, m.arity, argc
+            ));
+        }
+    }
+
+    /// w121a：泛型接口 owner 前缀静态调用（`I<Int64>.id("x")`，无方法级类型
+    /// 实参）的实参类型核验：把 owner 类型实参代入声明形参后与实参静态类型比对。
+    /// 仅当接收者为本地接口、签名唯一且两边类型均可判定时报错。
+    fn check_iface_static_owner_call_args(
+        &mut self,
+        type_name: &str,
+        owner_args: &[Type],
+        method: &str,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) {
+        if self.type_kinds.get(type_name) != Some(&TypeKind::Interface) {
+            return;
+        }
+        if self.lookup(type_name).is_some() || !named_args.is_empty() {
+            return;
+        }
+        if matches!(args.last(), Some(Expr::Lambda { .. })) {
+            return;
+        }
+        let Some(tps) = self.type_type_params.get(type_name).cloned() else {
+            return;
+        };
+        if tps.len() != owner_args.len() {
+            return;
+        }
+        let Some(params) = self
+            .static_method_param_types
+            .get(&(type_name.to_string(), method.to_string()))
+            .cloned()
+        else {
+            return;
+        };
+        if params.len() != args.len() {
+            return;
+        }
+        let subst: HashMap<String, Type> =
+            tps.iter().cloned().zip(owner_args.iter().cloned()).collect();
+        let mut mismatch: Option<(String, String)> = None;
+        for (p_ty, arg) in params.iter().zip(args.iter()) {
+            let sub_p = subst_type_params_local(p_ty, &subst);
+            let p_ty_l = ty_of_known(&sub_p, &self.type_names);
+            if !p_ty_l.is_definite() {
+                continue;
+            }
+            let a_ty = self.check_expr_ty_peek(arg);
+            if !a_ty.is_definite() {
+                continue;
+            }
+            if !compatible(&a_ty, &p_ty_l) && mismatch.is_none() {
+                mismatch = Some((fmt_type_local(&sub_p), a_ty.name().to_string()));
+            }
+        }
+        if let Some((p, a)) = mismatch {
+            self.err(format!(
+                "接口静态方法 '{}.{}' 实参类型不匹配（mismatched types: expected '{}', found '{}'，10.1.2.1）",
+                type_name, method, p, a
             ));
         }
     }
@@ -11420,6 +14096,27 @@ impl<'a> Checker<'a> {
             }
         }
         let Some(ret_ty) = self.operator_return_for(&target_ty, op) else {
+            // w133a：CharLit 迁移后 `var a = '1'` 的 a 是 String（基线为 Rune）。若程序
+            // 在别的类型（如 Rune）上 extend 了该运算符，`overloaded_ops` 会令二元
+            // 检查整体跳过；但该重载不适用于 String 接收者。String 原生仅支持
+            // `+=`（右值 String）与 `*=`（右值整数），其余复合赋值组合按 cjc 拒收。
+            if matches!(target_ty, Ty::String) && self.overloaded_ops.contains(overload_name(op)) {
+                let rhs_ty = self.check_expr_ty_peek(right);
+                let native_ok = match op {
+                    BinOp::Add => matches!(rhs_ty, Ty::String),
+                    BinOp::Mul => rhs_ty.is_int(),
+                    _ => false,
+                };
+                // `()` 空元组表达式在类型窥探中可能不可确定，按 Unit 实参直接拒收。
+                let rhs_is_unit = matches!(&**right, Expr::Tuple(es) if es.is_empty());
+                if rhs_is_unit || (rhs_ty.is_definite() && !native_ok) {
+                    self.err(format!(
+                        "复合赋值运算符 '{}=' 不能用于 String 与 {}（4.23(27)）",
+                        bin_symbol(op),
+                        rhs_ty.name()
+                    ));
+                }
+            }
             return;
         };
         if !ret_ty.is_definite() {
@@ -11759,10 +14456,18 @@ impl<'a> Checker<'a> {
 
     /// 1.3.6(4)：字符串插值 `${e}` 要求 e 的静态类型实现 `ToString` 接口。
     ///
-    /// 保守约束：仅对程序内**自定义 class/struct** 判定；内建类型、枚举、
-    /// Option/容器/函数类型及未知类型一律放行，避免误伤 std 与方言正例。
+    /// 保守约束：仅对程序内**自定义 class/struct/enum** 与元组/函数值判定；
+    /// 内建类型、Option/容器/未知类型一律放行，避免误伤 std 与方言正例。
+    /// w126b：cjc 1.0.5 实测 `"${(1, "a")}"` / `"${g}"`（g 为函数）均报
+    /// “should implement interface 'ToString'”，此前二者被放行（过接受）。
     fn check_interp_to_string(&mut self, t: &Ty) {
         let Ty::User(name) = t else {
+            if matches!(t, Ty::Tuple(_) | Ty::Func { .. }) {
+                self.err(format!(
+                    "字符串插值要求类型 '{}' 实现 ToString 接口（1.3.6(4)）",
+                    t.name()
+                ));
+            }
             return;
         };
         if !self.type_names.contains(name) {
@@ -11779,6 +14484,49 @@ impl<'a> Checker<'a> {
                 "字符串插值要求类型 '{}' 实现 ToString 接口（1.3.6(4)）",
                 name
             ));
+        }
+    }
+
+    /// w117a：`println`/`print` 对 Result 族实参拒收。
+    ///
+    /// cjc 1.0.5 的 std.core 没有 `Result`/`Ok`/`Err`（实测 `println(Ok(5))`
+    /// 报 `undeclared identifier 'Ok'`，位于 `Ok` token 处；`Result<T,E>` 标注报
+    /// `undeclared type name 'Result'`），而 cjwasm 把三者当作内建枚举接受并
+    /// 打印指针垃圾。打印族允许 Option/Array/String/数值/Bool/Rune（均实现
+    /// ToString），故这里只拒收实测 cjc 拒收的 Result 族构造实参。
+    ///
+    /// w120a（w119b followup 2）：用户 enum 未实现 `ToString` 时 `println(E.A)`
+    /// 亦拒收（cjc 1.0.5 实测：`Enum-E` 无法作为 `String` 实参，报 mismatched
+    /// types；`@Derive[ToString]` 或 `enum E <: ToString` + toString 则接受）。
+    fn check_print_result_args(&mut self, name: &str, args: &[Expr], arg_tys: &[Ty]) {
+        if !matches!(name, "print" | "println" | "eprint" | "eprintln") {
+            return;
+        }
+        for a in args {
+            match a {
+                Expr::Ok(_) => self.err(
+                    "undeclared identifier 'Ok'（cjc 1.0.5 无内建 Result/Ok/Err）".to_string(),
+                ),
+                Expr::Err(_) => self.err(
+                    "undeclared identifier 'Err'（cjc 1.0.5 无内建 Result/Ok/Err）".to_string(),
+                ),
+                _ => {}
+            }
+        }
+        for ty in arg_tys {
+            let Ty::User(n) = ty else { continue };
+            if !self.type_names.contains(n) {
+                continue;
+            }
+            if !matches!(self.type_kinds.get(n), Some(TypeKind::Enum)) {
+                continue;
+            }
+            if !self.implements_to_string(n) {
+                self.err(format!(
+                    "打印族实参类型必须为 String 或实现 ToString 接口：枚举 '{}' 未实现 ToString（1.3.6(4)）",
+                    n
+                ));
+            }
         }
     }
 
@@ -11942,6 +14690,14 @@ impl<'a> Checker<'a> {
                 Some(ty_of_known(&tas[0], &self.type_names))
             }
             Expr::Array(es) if !es.is_empty() => Some(static_expr_ty(&es[0])),
+            // w122b：`let/var a = obj.field` 且字段为容器类型时，按字段的完整
+            // AST 声明类型登记元素类型（`var al = getC().al; al[0].x = v` 拒收）。
+            Expr::Field { object, field }
+            | Expr::OptionalChain { object, field, .. } => {
+                let recv = strip_option_ty(self.rvalue_static_ty(object));
+                self.user_field_ast_ty(&recv, field)
+                    .and_then(|at| container_elem_of_ast_ty(at, &self.type_names))
+            }
             _ => None,
         }
     }
@@ -12056,6 +14812,19 @@ impl<'a> Checker<'a> {
                         let t = self.check_expr(e);
                         // 1.3.6(4)：插值项的静态类型须实现 ToString 接口。
                         self.check_interp_to_string(&t);
+                        // w126b：函数名作值插值（`"${f}"`）——cjc 1.0.5 报
+                        // “should implement interface 'ToString'”，此前放行。
+                        if let Expr::Var(n) = &**e {
+                            if self.lookup(n).is_none()
+                                && self.known_funcs.contains(n)
+                                && !self.type_names.contains(n)
+                            {
+                                self.err(
+                                    "字符串插值要求类型 '函数类型' 实现 ToString 接口（1.3.6(4)）"
+                                        .to_string(),
+                                );
+                            }
+                        }
                     }
                 }
                 self.interp_depth -= 1;
@@ -12158,6 +14927,18 @@ impl<'a> Checker<'a> {
                 if let Some(ft) = self.ctor_named_func_value_ty(name) {
                     return ft;
                 }
+                // w126b：无参枚举变体名作值（`RED`）→ 该枚举类型。此前返回
+                // Unknown，使插值/打印的 ToString 检查漏判（cjc 1.0.5 实测
+                // `"${RED}"` 报“should implement interface 'ToString'”）。
+                if self.lookup(name).is_none()
+                    && !self.known_funcs.contains(name)
+                    && !self.local_func_names.contains(name)
+                    && !self.type_names.contains(name)
+                {
+                    if let Some(e) = self.variant_enum.get(name) {
+                        return Ty::User(e.clone());
+                    }
+                }
                 Ty::Unknown
             }
 
@@ -12199,7 +14980,13 @@ impl<'a> Checker<'a> {
             }
 
             Expr::Binary { op, left, right } => {
-                if is_ctrl_transfer_expr(left) || is_ctrl_transfer_expr(right) {
+                // w124b：短路逻辑运算符的操作数允许控制转移表达式（cjc 1.0.5 实测：
+                // `x != 2 || break`、`result || return 3` 均编译通过；官方正例
+                // a_cangjie_grammar_summary A.2.5(3) 即 `x != 2 || break`）。
+                // 其余运算符保持既有的「操作数不能是控制转移表达式」判定。
+                if !matches!(op, BinOp::LogicalAnd | BinOp::LogicalOr)
+                    && (is_ctrl_transfer_expr(left) || is_ctrl_transfer_expr(right))
+                {
                     self.err(format!(
                         "运算符 '{}' 的操作数不能是控制转移表达式（return/break/continue）",
                         bin_symbol(op)
@@ -12207,6 +14994,10 @@ impl<'a> Checker<'a> {
                 }
                 let lt = self.check_expr(left);
                 let rt = self.check_expr(right);
+                // w117a：Option 参与 ==/!= 的合法性（cjc 1.0.5 实测语义）。
+                // `Some(..)`/`None` 实参不在 simple_operand 门槛内，故本检查独立于
+                // 后续 gate 执行，仅依赖两侧静态类型与语法形态。
+                self.check_option_eq_shape(op, left, &lt, right, &rt);
                 // 4.18：用户类型重载移位运算符时校验右操作数是否匹配其形参类型
                 // （不受下方“可静态确定操作数”门槛限制，覆盖 `c << (4 as C)`）。
                 self.check_overloaded_shift_arg(op, &lt, right);
@@ -12248,6 +15039,14 @@ impl<'a> Checker<'a> {
                     // 但 `e2` 的结果若可静态确定为非函数标量类型（如
                     // `e2 = f || true` 恒为 Bool），则该管道必然非法。
                     true
+                } else if matches!(op, BinOp::LogicalAnd | BinOp::LogicalOr)
+                    && (is_ctrl_transfer_expr(left) || is_ctrl_transfer_expr(right))
+                {
+                    // w124b：短路逻辑运算允许控制转移表达式作操作数（cjc 1.0.5
+                    // 实测：`x != 2 || break`、`r || return 3` 均接受）。另一侧
+                    // 仍须可静态确定，以继续校验 Bool 约束（官方负例
+                    // `i && return` 中 i 为 Int64 必须拒收）。
+                    definite_operand(left) || definite_operand(right)
                 } else if matches!(
                     op,
                     BinOp::Add
@@ -12330,6 +15129,15 @@ impl<'a> Checker<'a> {
                 }
                 // 3.2.3.2：无 import 单文件程序中的未声明函数调用名。
                 self.check_strict_call(name);
+                // w118a（followup 3）：打印族实参位于泛型实参上下文，cjc 允许
+                // `??` 右操作数与 Option 载荷类型不一致（按运行期分支打印）。
+                let print_ctx = matches!(
+                    name.as_str(),
+                    "print" | "println" | "eprint" | "eprintln"
+                );
+                if print_ctx {
+                    self.coalesce_print_ctx += 1;
+                }
                 let mut arg_tys: Vec<Ty> = Vec::with_capacity(args.len());
                 for a in args {
                     arg_tys.push(self.check_expr(a));
@@ -12337,10 +15145,34 @@ impl<'a> Checker<'a> {
                 for (_, a) in named_args {
                     self.check_expr(a);
                 }
+                if print_ctx {
+                    self.coalesce_print_ctx -= 1;
+                }
+                // w117a：println/print 对 Result 族实参拒收（cjc 1.0.5 无内建 Result）。
+                // w120a：用户 enum 未实现 ToString 时打印族亦拒收。
+                self.check_print_result_args(name, args, &arg_tys);
                 // 2.1.3(4)/2.3.1(1)：基础类型转换的合法性（Bool↔数值、Rune↔数值）。
                 self.check_builtin_conversion(name, args, &arg_tys);
                 // 10.1.2.1：自由函数重载集完整时，位置实参个数/类型无法匹配任一重载则报错。
                 self.check_free_func_arity(name, &arg_tys, args, named_args);
+                // w130b：重载函数名作函数类型实参时的歧义判定（10.1.2.1）。
+                if named_args.is_empty() {
+                    self.check_overloaded_fn_arg_ambiguity(name, &arg_tys, args);
+                }
+                // w115a：泛型容器类型实参不变性（ArrayList<Getter<String>> 不能
+                // 赋给 ArrayList<Getter<Int64>>，cjc 报 mismatched types）。
+                self.check_free_generic_container_args(name, args);
+                // w127b：显式类型实参代入形参后的容器元素类型核验
+                //（`f<Int64>(ArrayList<String>)` 应拒收）。
+                self.check_free_func_explicit_type_args(
+                    name,
+                    type_args.as_deref(),
+                    args,
+                    !named_args.is_empty(),
+                );
+                // w127b：内建 `sort<T>` 的 T 与容器元素类型核验
+                //（`sort<Int64>(ArrayList<String>)` 应拒收）。
+                self.check_builtin_sort_type_args(name, type_args.as_deref(), args);
                 // 2.1.11.2(7)/(8)：枚举构造器使用点消歧（候选表 + 实参元数/类型）。
                 self.check_enum_ctor_disambiguation(
                     name,
@@ -12431,6 +15263,13 @@ impl<'a> Checker<'a> {
                 self.strict_member_obj_depth += 1;
                 let obj_ty = self.check_expr(object);
                 self.strict_member_obj_depth -= 1;
+                // w130a：p6 方言单段 `b?.f` 之后不得续接方法调用（同 Field 续接）。
+                if let Some(n) = self.class_dialect_optchain_base(object) {
+                    self.err(format!(
+                        "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                        n
+                    ));
+                }
                 // w90b（D3）：可选链方法调用 `obj?.m(args)`（解析器保留 optional
                 // 标志）要求接收者为 Option 类型。对确定非 Option 的接收者（含
                 // class/struct 实例）使用 `?.` 非法（4.13.4(9)）；未知类型保守放行。
@@ -12561,12 +15400,116 @@ impl<'a> Checker<'a> {
                         method,
                         args.len() + named_args.len(),
                     );
+                    // w121a：接口静态调用的实参个数（`I.id<Int64>()` 缺实参）。
+                    self.check_iface_static_call_arity(
+                        type_name,
+                        method,
+                        args.len() + named_args.len(),
+                    );
                 }
                 // 类型限定的泛型静态调用 `T.m<...>(...)`：显式类型实参元数与
                 // 合法性检查（6.1.2.4(24)）。
                 if let (Some(tas), Expr::Var(type_name)) = (type_args.as_deref(), &**object) {
                     if self.type_names.contains(type_name) {
                         self.check_static_type_args(type_name, method, tas);
+                        // w115a：静态泛型调用实参类型核验（代入显式类型实参后
+                        // 与实参静态类型比对，`S.id<Int64>("hi")` 应拒收）。
+                        self.check_static_generic_call_args(
+                            type_name, None, method, tas, args, named_args,
+                        );
+                    }
+                }
+                // `Type<Args>.method<MArgs>(...)`：类级 + 方法级类型实参均代入。
+                if let (Some(tas), Expr::Call {
+                    name: pref,
+                    type_args: Some(cls_tas),
+                    args: cls_args,
+                    named_args: cls_named,
+                    ..
+                }) = (type_args.as_deref(), &**object)
+                {
+                    if cls_args.is_empty()
+                        && cls_named.is_empty()
+                        && self.type_names.contains(pref)
+                    {
+                        // w121a：`Type<Args>.method<MArgs>(...)` 的方法级类型实参
+                        // 个数（`I<Int64>.id<Int64, String>(7)`）。
+                        self.check_static_type_args(pref, method, tas);
+                        self.check_static_generic_call_args(
+                            pref,
+                            Some(cls_tas),
+                            method,
+                            tas,
+                            args,
+                            named_args,
+                        );
+                        // w121a：owner 类型实参个数（`I<Int64, String>.id(7)`）。
+                        if let Some(tps) = self.type_type_params.get(pref) {
+                            if tps.len() != cls_tas.len() {
+                                self.err(format!(
+                                    "泛型类型 '{}' 的实参个数 ({}) 与形参个数 ({}) 不匹配（type argument's number does not match type parameter's number）",
+                                    pref,
+                                    cls_tas.len(),
+                                    tps.len()
+                                ));
+                            }
+                        } else if self.type_kinds.get(pref) == Some(&TypeKind::Interface)
+                            && !cls_tas.is_empty()
+                        {
+                            self.err(format!(
+                                "非泛型接口 '{}' 不能带类型实参（type argument's number does not match type parameter's number）",
+                                pref
+                            ));
+                        }
+                        self.check_iface_static_call_arity(
+                            pref,
+                            method,
+                            args.len() + named_args.len(),
+                        );
+                    }
+                }
+                // w121a：owner 前缀静态调用（`I<Int64>.id(...)`，方法无显式类型
+                // 实参）的 owner 实参个数与实参类型核验。
+                if type_args.is_none() {
+                    if let Expr::Call {
+                        name: pref,
+                        type_args: Some(cls_tas),
+                        args: cls_args,
+                        named_args: cls_named,
+                        ..
+                    } = &**object
+                    {
+                        if cls_args.is_empty()
+                            && cls_named.is_empty()
+                            && self.type_names.contains(pref)
+                        {
+                            if let Some(tps) = self.type_type_params.get(pref) {
+                                if tps.len() != cls_tas.len() {
+                                    self.err(format!(
+                                        "泛型类型 '{}' 的实参个数 ({}) 与形参个数 ({}) 不匹配（type argument's number does not match type parameter's number）",
+                                        pref,
+                                        cls_tas.len(),
+                                        tps.len()
+                                    ));
+                                } else {
+                                    self.check_iface_static_owner_call_args(
+                                        pref, cls_tas, method, args, named_args,
+                                    );
+                                }
+                            } else if self.type_kinds.get(pref) == Some(&TypeKind::Interface)
+                                && !cls_tas.is_empty()
+                            {
+                                self.err(format!(
+                                    "非泛型接口 '{}' 不能带类型实参（type argument's number does not match type parameter's number）",
+                                    pref
+                                ));
+                            }
+                            self.check_iface_static_call_arity(
+                                pref,
+                                method,
+                                args.len() + named_args.len(),
+                            );
+                        }
                     }
                 }
                 // 5.3.2(5)：实例方法调用的显式类型实参 `obj.m<T>(...)` 须满足
@@ -12894,7 +15837,7 @@ impl<'a> Checker<'a> {
                 Ty::Unknown
             }
 
-            Expr::TupleIndex { object, index } => {
+            Expr::TupleIndex { object, index, .. } => {
                 // 数字字面量（含一元负号）后接 `.数字` 只能是“用点分隔元素”的
                 // 误写（如数组字面量 `[1 . 2]`），数字并非元组，索引非法。
                 if is_numeric_literal_operand(object) {
@@ -12932,17 +15875,31 @@ impl<'a> Checker<'a> {
                 }
                 // 4.13.4(9)：`a?.b` 要求 a 为某个 Option<T>；对确定非 Option 的
                 // 基础表达式使用 `?.` 非法。
-                // 兼容项目既有方言：引用类型（class/interface）实例上的 `?.`
-                // （如 p6_new_features.cj 的 `b?.value`）按直接访问放行；仅对
-                // 值类型/聚合等确定非 Option 的基础报错（与官方负例 a02_02/a09_02 一致）。
+                // w130a：兼容 p6_new_features.cj 的 class 方言收窄为「局部变量 +
+                // 标量载荷成员 + 单段」这一最小形态（`b?.value`）；其余非 Option
+                // 引用类型 base（成员链结果、引用/未知成员、后续续接）按 cjc 拒收。
                 let base = self.deq_ty(object);
-                let class_base = matches!(&base, Ty::User(n) if !self.struct_names.contains(n));
-                if base.is_definite() && !matches!(base, Ty::Option(_)) && !class_base {
-                    self.err(format!(
-                        "可选链 '?.' 要求基础表达式为 Option 类型，当前为 '{}'（4.13.4(9)）",
-                        base.name()
-                    ));
-                    return Ty::Unknown;
+                if base.is_definite() && !matches!(base, Ty::Option(_)) {
+                    if self.is_class_ref_ty(&base) {
+                        let dialect_ok = matches!(object.as_ref(), Expr::Var(_))
+                            && match self.user_field_ty(&base, field) {
+                                Some(t) if t.is_definite() => Self::is_scalar_payload_ty(&t),
+                                _ => true,
+                            };
+                        if !dialect_ok {
+                            self.err(format!(
+                                "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                                base.name()
+                            ));
+                            return Ty::Unknown;
+                        }
+                    } else {
+                        self.err(format!(
+                            "可选链 '?.' 要求基础表达式为 Option 类型，当前为 '{}'（4.13.4(9)）",
+                            base.name()
+                        ));
+                        return Ty::Unknown;
+                    }
                 }
                 // 结果类型：Option<字段类型>（字段本身已是 Option 时保持 Option）。
                 if let Ty::Option(inner) = &base {
@@ -12958,10 +15915,21 @@ impl<'a> Checker<'a> {
                         }
                     }
                     if let Some(fty) = self.user_field_ty(&recv, field) {
-                        return match fty {
-                            Ty::Option(_) => fty,
-                            other => Ty::Option(Box::new(other)),
-                        };
+                        // w127a：spine 语义——本段值类型为 fty（可能本身是 Option），
+                        // 整条链只在末尾包一层 Option（`a.b?.c` → Option<Option<C>>）。
+                        return Ty::Option(Box::new(fty));
+                    }
+                    // w127a：解一层后接收者仍是 Option ⇒ `?.` 只解一层，成员不存在
+                    // （n03：`p?.v`，p: Option<Option<C>>）。
+                    if matches!(recv, Ty::Option(_)) {
+                        self.err(format!(
+                            "枚举 Option 没有实例成员 '{}'（可选链 '?.' 只解一层 Option，4.13.4(9)）",
+                            field
+                        ));
+                    } else if !is_universal_method(field) && Self::is_scalar_payload_ty(&recv) {
+                        // w130a：`?.` 解出的载荷是确定标量（数值/Bool/Rune/Unit），其上
+                        // 不存在实例字段（`Option<Int64>?.v`），cjc 报 undeclared identifier。
+                        self.err(format!("undeclared identifier '{}'", field));
                     }
                 }
                 Ty::Unknown
@@ -12971,6 +15939,14 @@ impl<'a> Checker<'a> {
                 self.strict_member_obj_depth += 1;
                 self.check_expr(object);
                 self.strict_member_obj_depth -= 1;
+                // w130a：p6 方言单段 `b?.f` 之后不得续接普通成员——cjc 对非
+                // Option base 的整条读链报 cannot use optional chaining。
+                if let Some(n) = self.class_dialect_optchain_base(object) {
+                    self.err(format!(
+                        "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                        n
+                    ));
+                }
                 // w37a（4.13.1(2)）：数字字面量上的成员访问窄化。
                 self.check_literal_member(object, field);
                 // 2.1.11.2：枚举构造值上访问构造器（`A(0).B`）非法。
@@ -13354,6 +16330,13 @@ impl<'a> Checker<'a> {
                 if is_try_arr {
                     self.try_suffix_depth -= 1;
                 }
+                // w130a：p6 方言单段 `b?.f` 之后不得续接下标（同 Field 续接）。
+                if let Some(n) = self.class_dialect_optchain_base(array) {
+                    self.err(format!(
+                        "cannot use optional chaining on non-optional value of type '{}'（4.13.4(9)）",
+                        n
+                    ));
+                }
                 let idx_ty = {
                     // w27b：索引表达式处于开放范围合法的上下文（2.1.8.1(8)）。
                     let saved = self.in_index_ctx;
@@ -13636,6 +16619,31 @@ impl<'a> Checker<'a> {
                 type_args,
             } => {
                 let arg_ty = arg.as_ref().map(|a| self.check_expr(a));
+                // w113a（n07）：带关联值（载荷）的枚举变体必须提供实参；无关联值
+                // 变体不得带实参。cjc：`E<Int64>.A()` → missing argument for
+                // parameter list；`E.B(1)` → no matching function for call。
+                // 仅对本文件声明的枚举判定（内建 Option 的 Some/None 另路处理）。
+                let payload_presence: Option<bool> = if self.enum_names.contains(enum_name) {
+                    self.enum_ctor_candidates
+                        .get(variant_name.as_str())
+                        .and_then(|cands| cands.iter().find(|c| &c.enum_name == enum_name))
+                        .map(|sig| sig.payload_ty.is_some())
+                } else {
+                    None
+                };
+                if let Some(has_payload) = payload_presence {
+                    if has_payload && arg.is_none() {
+                        self.err(format!(
+                            "枚举构造器 '{}' 缺少关联值实参（enum constructor must be used with arguments）",
+                            variant_name
+                        ));
+                    } else if !has_payload && arg.is_some() {
+                        self.err(format!(
+                            "枚举构造器 '{}' 不接受关联值实参（no matching function for call）",
+                            variant_name
+                        ));
+                    }
+                }
                 // w93b(NS4)：显式限定枚举变体构造 `E.A(x)` 的关联值类型须与声明
                 // 匹配（cjc：`expected 'Int64', found 'Struct-String'`）。仅在
                 // 两边类型均可静态确定且不兼容时报错，泛型载荷（Unknown）放行。
@@ -13856,6 +16864,10 @@ impl<'a> Checker<'a> {
                 self.check_enum_match_exhaustive(arms, &sel_ty);
                 // 4.4(14)/4.4(22)：整型 match 穷尽性。
                 self.check_int_match_exhaustive(expr, &sel_ty, arms);
+                // w120c：Bool/Rune/String/浮点等标量字面量选择子的穷尽性。
+                self.check_scalar_literal_match_exhaustive(&sel_ty, arms);
+                // w120c：本地 class/interface 选择子的兜底要求（类型测试须覆盖静态类型）。
+                self.check_user_type_match_exhaustive(&sel_ty, arms);
                 // w96c：class/interface 选择子的兜底要求（cjc 1.0.5：sealed 枚举
                 // 子类型全列亦不算穷尽，必须有 `_`/绑定/覆盖静态类型的类型测试）。
                 self.check_imported_class_match_exhaustive(expr, arms);
@@ -13893,6 +16905,7 @@ impl<'a> Checker<'a> {
                 param_annotated,
                 return_type,
                 body,
+                ..
             } => {
                 let mut scope = HashMap::new();
                 let mut param_tys: Vec<Ty> = Vec::with_capacity(params.len());
@@ -14023,7 +17036,7 @@ impl<'a> Checker<'a> {
             }
 
             // `None` / `None<T>`：类型为 Option<...>（内层类型实参在解析期丢失）。
-            Expr::None => Ty::Option(Box::new(Ty::Unknown)),
+            Expr::None { .. } => Ty::Option(Box::new(Ty::Unknown)),
 
             Expr::NullCoalesce { option, default } => {
                 let ot = self.check_expr(option);
@@ -14095,7 +17108,15 @@ impl<'a> Checker<'a> {
                         // 导致 `Option<C> ?? Int8/String/Array<...>`（C 为用户类型）被放行。
                         // 用户类型之间保持宽松（可能为继承/接口关系），仅拒绝与内建
                         // 具体类型/聚合类型确定不兼容的组合。
-                        if inner.is_definite() && dt_eff.is_definite() && !compatible(inner, dt_eff) {
+                        // w118a（followup 3）：打印族实参为泛型实参上下文，cjc 1.0.5
+                        // 在此允许右操作数与载荷类型不一致（`println(o ?? 0 == 3)` 等，
+                        // 按运行期分支打印载荷或右值本身）。故该上下文跳过本拒收；
+                        // 有期望类型的声明/赋值上下文仍按 4.21(3) 拒收。
+                        if self.coalesce_print_ctx == 0
+                            && inner.is_definite()
+                            && dt_eff.is_definite()
+                            && !compatible(inner, dt_eff)
+                        {
                             self.err(format!(
                                 "空值合并运算符 '??' 的右侧类型不匹配: 左侧为 Option<{}>，右侧为 {}",
                                 inner.name(),
@@ -14219,7 +17240,12 @@ impl<'a> Checker<'a> {
                 self.check_slice_bound_ty(start);
                 self.check_slice_bound_ty(end);
                 self.check_expr(start);
+                // w122c：含端切片的上界被解析器改写为 `end+1`；该合成加法的
+                // 常量溢出（end == Int64.Max）按 cjc 语义接受。
+                let saved_synth = self.in_slice_end_synth;
+                self.in_slice_end_synth = true;
                 self.check_expr(end);
+                self.in_slice_end_synth = saved_synth;
                 Ty::Unknown
             }
 
@@ -14523,6 +17549,252 @@ impl<'a> Checker<'a> {
             }
             _ => {}
         }
+        // w120a：编译期常量整型转换的范围检查（2.1.3）。cjc 1.0.5 实测：
+        // `Int64(u)`（u: UInt64 = 0xFFFF_FFFF_FFFF_FFFF）报 `integer type conversion
+        // overflow`；`Int64(18446744073709551615)` 无后缀字面量报 `the number ...
+        // exceeds the value range of type 'Int64'`。
+        if target.is_int() {
+            self.check_const_conversion_overflow(&target, &args[0]);
+        }
+    }
+
+    /// w120a：编译期可确定的整型值 → (真实数值, 类型)。
+    ///
+    /// 覆盖：带/无后缀整数字面量、不可变（且未被重新赋值）的整数绑定、
+    /// 一元负号、嵌套基础类型转换。无后缀超大字面量的类型按 Int64 推断
+    /// （转换实参位置不做上下文适配，cjc 于字面量处报越界）。
+    fn const_typed_int(&self, e: &Expr) -> Option<(i128, Ty)> {
+        if let Some(v) = const_int_value(e) {
+            return Some(v);
+        }
+        match e {
+            Expr::Integer(v) if *v >= 0 => Some((*v as i128, Ty::Int64)),
+            // 十六/八/二进制超 i64 字面量按位折成负值；其真实数值为 u64 位模式。
+            Expr::Integer(v) => Some(((*v as u64) as i128, Ty::Int64)),
+            Expr::IntegerOverflow(v, None) => Some((*v as i128, Ty::Int64)),
+            Expr::Var(n) => {
+                let info = self.lookup(n)?;
+                let v = info.const_int?;
+                let t = info.ty.clone();
+                if !t.is_int() || matches!(t, Ty::IntLit) {
+                    return None;
+                }
+                let val = if t.is_unsigned_int() {
+                    (v as u64) as i128
+                } else {
+                    v as i128
+                };
+                Some((val, t))
+            }
+            Expr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => {
+                let (v, t) = self.const_typed_int(expr)?;
+                if t.is_unsigned_int() {
+                    return None;
+                }
+                Some((-v, t))
+            }
+            Expr::Call {
+                name,
+                args,
+                named_args,
+                type_args,
+                ..
+            } if args.len() == 1
+                && named_args.is_empty()
+                && type_args.as_ref().map_or(true, |v| v.is_empty()) =>
+            {
+                let (v, _) = self.const_typed_int(&args[0])?;
+                let t = primitive_ctor_ty(name)?;
+                if t.is_int() {
+                    Some((v, t))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// w120a：显式整型转换 `T(const)` 的编译期溢出检查。
+    fn check_const_conversion_overflow(&mut self, target: &Ty, arg: &Expr) {
+        // w120a：`@OverflowWrapping`/`@OverflowSaturating` 上下文按宏策略处理，
+        // 不做编译期溢出拒收（cjc 1.0.5 实测允许越界常量转换）。
+        if self.overflow_attr_ctx {
+            return;
+        }
+        if let Expr::IntegerOverflow(v, None) = arg {
+            // 无后缀整数字面量在转换实参位置按 Int64 推断。
+            self.err(format!(
+                "整数字面量 {} 超出 Int64 可表示范围（2.1.1(9)：-2^63 ~ 2^63-1）",
+                v
+            ));
+            return;
+        }
+        // 十六/八/二进制超 i64 字面量（词法按位折成负 i64）同样按 Int64 推断越界。
+        if let Expr::Integer(v) = arg {
+            if *v < 0 {
+                self.err(format!(
+                    "整数字面量 {} 超出 Int64 可表示范围（2.1.1(9)：-2^63 ~ 2^63-1）",
+                    (*v as u64)
+                ));
+                return;
+            }
+        }
+        let Some((val, src)) = self.const_typed_int(arg) else {
+            return;
+        };
+        let Some((lo, hi)) = int_ty_range(target) else {
+            return;
+        };
+        if val < lo || val > hi {
+            self.err(format!(
+                "整数类型转换溢出：type conversion from {}({}) to {} would overflow（2.1.3）",
+                src.name(),
+                val,
+                target.name()
+            ));
+        }
+    }
+
+    /// w121b：编译期整型常量求值（在 `const_typed_int` 之上补充二元子表达式）。
+    ///
+    /// 用于常量除法/取模的编译期拒收：`-9223372036854775808 / -1`、
+    /// `1 / (2 - 2)`、`let a: Int64 = ...` 之后的 `a / -1` 等。仅在编译期可精确
+    /// 判定时返回值；任何不确定/越界形态返回 None（保持既有运行期路径）。
+    fn const_eval_int(&self, e: &Expr) -> Option<(i128, Ty)> {
+        // 顶层可变变量的值不是编译期常量（cjc 1.0.5 实测：局部 var 参与折叠，
+        // 顶层 var 不参与——`var G: Int64 = INT64_MIN; G / -1` 接受）。
+        if let Expr::Var(n) = e {
+            let local = self.scopes.iter().any(|s| s.contains_key(n));
+            if !local && self.globals.get(n).map_or(false, |i| i.mutable) {
+                return None;
+            }
+            // 无标注 `let z = 0`：绑定类型仍是字面量类型 IntLit（未经
+            // `default_literal` 落地），但值确定，按 Int64 参与常量折叠
+            // （cjc 1.0.5 实测 `1 / z` 编译期报除零）。
+            if let Some(info) = self.lookup(n) {
+                if matches!(info.ty, Ty::IntLit) {
+                    return info.const_int.map(|v| (v as i128, Ty::Int64));
+                }
+            }
+        }
+        if let Some(v) = self.const_typed_int(e) {
+            return Some(v);
+        }
+        let Expr::Binary { op, left, right } = e else {
+            return None;
+        };
+        if !matches!(
+            op,
+            BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+        ) {
+            return None;
+        }
+        let (mut lv, mut lt) = self.const_eval_int(left)?;
+        let (mut rv, mut rt) = self.const_eval_int(right)?;
+        if lt != rt {
+            // 无后缀整数字面量适配另一侧的具体类型（与类型检查规则一致）；
+            // 两个不同的确定类型不折叠。
+            if is_unsuffixed_int_lit(right) {
+                let (lo, hi) = int_ty_range(&lt)?;
+                if rv < lo || rv > hi {
+                    return None;
+                }
+                rt = lt.clone();
+            } else if is_unsuffixed_int_lit(left) {
+                let (lo, hi) = int_ty_range(&rt)?;
+                if lv < lo || lv > hi {
+                    return None;
+                }
+                lt = rt.clone();
+            } else {
+                return None;
+            }
+        }
+        let (lo, hi) = int_ty_range(&lt)?;
+        let r = match op {
+            BinOp::Add => lv.checked_add(rv)?,
+            BinOp::Sub => lv.checked_sub(rv)?,
+            BinOp::Mul => lv.checked_mul(rv)?,
+            BinOp::Div => {
+                if rv == 0 {
+                    return None;
+                }
+                lv.checked_div(rv)?
+            }
+            BinOp::Mod => {
+                if rv == 0 {
+                    return None;
+                }
+                lv.checked_rem(rv)?
+            }
+            BinOp::BitAnd => lv & rv,
+            BinOp::BitOr => lv | rv,
+            BinOp::BitXor => lv ^ rv,
+            _ => return None,
+        };
+        if r < lo || r > hi {
+            return None;
+        }
+        Some((r, lt))
+    }
+
+    /// w121b：常量表达式除法/取模的编译期拒收（2.1.1(6)/2.1.1(9)）。
+    ///
+    /// cjc 1.0.5 实测：
+    /// - 除数为编译期常量 0 → `divide by zero` / `modulo by zero`（任意左操作数）；
+    /// - 两侧常量且左为类型最小值、除数为 -1 → `arithmetic operation '/' overflow`
+    ///   （`%` 同）；`@OverflowWrapping`/`@OverflowSaturating` 上下文接受。
+    /// 仅折叠形态在此处理；字面量 0 除数的既有 `check_div_mod_literal_zero`
+    /// 保持不变（重复报错无害）。非两侧常量的表达式仍走运行期异常路径。
+    fn check_const_div_mod(&mut self, op: &BinOp, left: &Expr, right: &Expr) {
+        let Some((rv, _rt)) = self.const_eval_int(right) else {
+            return;
+        };
+        if rv == 0 {
+            let kind = if matches!(op, BinOp::Div) {
+                "divide"
+            } else {
+                "modulo"
+            };
+            self.err(format!(
+                "整数除法/取模的除数为编译期常量 0：{} by zero（2.1.1(6)）",
+                kind
+            ));
+            return;
+        }
+        if rv != -1 || self.overflow_attr_ctx {
+            return;
+        }
+        let Some((lv, lt)) = self.const_eval_int(left) else {
+            return;
+        };
+        if lt.is_unsigned_int() {
+            return;
+        }
+        let Some((lo, _hi)) = int_ty_range(&lt) else {
+            return;
+        };
+        if lv == lo {
+            self.err(format!(
+                "常量算术表达式溢出：arithmetic operation '{}' overflow（{} {} {} 超出类型 {} 的取值范围，2.1.1(9)/4.15(62)）",
+                bin_symbol(op),
+                lv,
+                bin_symbol(op),
+                rv,
+                lt.name()
+            ));
+        }
     }
 
     fn check_incr_decr(&mut self, operand: &Expr, t: &Ty, prefix: bool) {
@@ -14615,30 +17887,169 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        // 2.1.10(5)：结构体类型默认不支持 == / !=，需显式定义对应运算符
-        // （`!=` 可由 `operator func ==` 或 `operator func !=` 提供）。
+        // 2.1.10(5)：结构体/类默认不支持 == / !=，需显式定义对应运算符。
+        // w118b：cjc 1.0.5 实测 `!=` 不能由 `==` 派生——只定义 `operator func ==`
+        // 时 `s != t` 仍报 invalid binary operator，故 `!=` 仅认自身运算符集合。
+        // 仅在两侧为同一用户类型时判定：跨类型比较可能由另一侧（如
+        // `extend UInt8 { operator func !=(x: S) }`）的运算符重载提供，静态不可
+        // 全判，保守放行以免误伤官方正例。
         if matches!(op, BinOp::Eq | BinOp::NotEq) {
-            for t in [lt, rt] {
-                if let Ty::User(tn) = t {
-                    if !self.struct_names.contains(tn) {
-                        continue;
-                    }
-                    let ok = if *op == BinOp::Eq {
-                        self.struct_with_eq.contains(tn)
-                    } else {
-                        self.struct_with_eq.contains(tn) || self.struct_with_ne.contains(tn)
-                    };
-                    if !ok {
+            let is_eq = *op == BinOp::Eq;
+            if let (Ty::User(a), Ty::User(b)) = (lt, rt) {
+                if a == b {
+                    if self.struct_names.contains(a) {
+                        let ok = if is_eq {
+                            self.struct_with_eq.contains(a)
+                        } else {
+                            self.struct_with_ne.contains(a)
+                        };
+                        // 实现 Equatable/Comparable 的 struct 由接口默认实现提供
+                        // ==/!=（cjc 1.0.5 实测：只写 compare/equals 也可比较）。
+                        if !ok && !self.implements_equatable_like(a) {
+                            self.err(format!(
+                                "结构体类型 '{}' 默认不支持 {} 比较，未定义对应 operator func（2.1.10(5)）",
+                                a,
+                                bin_symbol(op)
+                            ));
+                        }
+                    } else if matches!(self.type_kinds.get(a), Some(TypeKind::Class))
+                        && !self.class_operator_available(a, is_eq)
+                    {
+                        // w118b：cjc 1.0.5 实测 class 默认不支持 == / !=（即使定义了
+                        // `operator func ==`，`!=` 也须单独定义），运算符沿类继承链可见；
+                        // 实现 Equatable/Comparable 的类由接口默认实现提供两者。
                         self.err(format!(
-                            "结构体类型 '{}' 默认不支持 {} 比较，未定义对应 operator func（2.1.10(5)）",
-                            tn,
-                            bin_symbol(op)
+                            "invalid binary operator '{}' on type 'Class-{}' and 'Class-{}'（类默认不支持 ==/!=，未定义对应 operator func）",
+                            bin_symbol(op),
+                            lt.name(),
+                            rt.name()
                         ));
-                        break;
+                    }
+                } else if !self.user_type_operator_matches(a, is_eq, rt) {
+                    // w119a：跨用户类型比较按逐签名决议——只有左操作数类型（接收者
+                    // 侧）存在签名匹配的 `==`/`!=` 运算符时才可用。cjc 1.0.5 实测：
+                    //   A.==(B) 后 `a == b` 接受；
+                    //   A.==(A)/B.==(B)、A.==(A)/B.==(A) 均拒收；
+                    //   B.==(A) 后 `a == b`（左 A 无匹配）亦拒收——右操作数一侧的
+                    //   运算符不作为 `a == b` 的接收者候选。
+                    // 左类型无法静态判定（枚举/接口/未知）时保守放行。
+                    self.err(format!(
+                        "invalid binary operator '{}' on type '{}' and '{}'（左操作数类型无签名匹配的 operator func）",
+                        bin_symbol(op),
+                        lt.name(),
+                        rt.name()
+                    ));
+                }
+            }
+        }
+    }
+
+    /// w118b：类型是否（传递）实现 `Equatable` 或 `Comparable`。两者的接口默认
+    /// 实现提供 == / !=（cjc 1.0.5 实测：class/struct 只实现 compare/equals 即可比较）。
+    fn implements_equatable_like(&self, tn: &str) -> bool {
+        let mut stack: Vec<&str> = vec![tn];
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            if n == "Equatable" || n == "Comparable" {
+                return true;
+            }
+            if let Some(ps) = self.user_parents.get(n) {
+                for p in ps {
+                    stack.push(p.as_str());
+                }
+            }
+        }
+        false
+    }
+
+    /// w118b：用户类型（struct/class）是否具备 == / != 能力（自身运算符或接口默认）。
+    /// 枚举/接口/未知类型保守返回 true（避免误伤）。
+    fn user_type_operator_available(&self, tn: &str, is_eq: bool) -> bool {
+        if self.struct_names.contains(tn) {
+            let own = if is_eq {
+                self.struct_with_eq.contains(tn)
+            } else {
+                self.struct_with_ne.contains(tn)
+            };
+            return own || self.implements_equatable_like(tn);
+        }
+        if matches!(self.type_kinds.get(tn), Some(TypeKind::Class)) {
+            return self.class_operator_available(tn, is_eq);
+        }
+        true
+    }
+
+    /// w119a：左操作数类型 `tn` 是否有签名匹配 `other` 的 `==`/`!=` 运算符。
+    /// struct/class 沿继承链查找；类型类别无法判定（枚举/接口/未知）时保守返回 true。
+    fn user_type_operator_matches(&self, tn: &str, is_eq: bool, other: &Ty) -> bool {
+        let is_struct = self.struct_names.contains(tn);
+        let is_class = matches!(self.type_kinds.get(tn), Some(TypeKind::Class));
+        if !is_struct && !is_class {
+            return true;
+        }
+        if self.user_op_sig_matches(tn, is_eq, other) {
+            return true;
+        }
+        if is_class {
+            let mut stack: Vec<&str> = vec![tn];
+            let mut seen: HashSet<&str> = HashSet::new();
+            while let Some(n) = stack.pop() {
+                if !seen.insert(n) {
+                    continue;
+                }
+                if self.user_op_sig_matches(n, is_eq, other) {
+                    return true;
+                }
+                if let Some(ps) = self.user_parents.get(n) {
+                    for p in ps {
+                        stack.push(p.as_str());
                     }
                 }
             }
         }
+        false
+    }
+
+    /// 单类型自身声明的运算符中是否存在形参类型与 `other` 匹配的候选。
+    fn user_op_sig_matches(&self, tn: &str, is_eq: bool, other: &Ty) -> bool {
+        self.user_op_sigs.get(tn).map_or(false, |sigs| {
+            sigs.iter().any(|s| {
+                s.is_eq == is_eq
+                    && s.params.len() == 1
+                    && (s.params[0] == *other
+                        || matches!(s.params[0], Ty::Unknown)
+                        || matches!(other, Ty::Unknown))
+            })
+        })
+    }
+
+    /// w118b：class（含继承链）是否声明了 `operator func ==` / `!=`。
+    fn class_operator_available(&self, tn: &str, is_eq: bool) -> bool {
+        let set = if is_eq {
+            &self.class_with_eq
+        } else {
+            &self.class_with_ne
+        };
+        let mut stack: Vec<&str> = vec![tn];
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            if set.contains(n) {
+                return true;
+            }
+            if let Some(ps) = self.user_parents.get(n) {
+                for p in ps {
+                    stack.push(p.as_str());
+                }
+            }
+        }
+        // 实现 Equatable/Comparable 的类由接口默认实现获得 ==/!=。
+        self.implements_equatable_like(tn)
     }
 
     /// 类型是否为函数类型（含经类型别名解析后的函数类型）。
@@ -14650,6 +18061,134 @@ impl<'a> Checker<'a> {
                 Type::Function { .. }
             ),
             _ => false,
+        }
+    }
+
+    /// w117a：`==`/`!=` 是 `lhs.op_eq(rhs)` 的实例化（cjc 1.0.5 实测）：
+    /// - `Option<U> == T`（裸值在右）：裸值被隐式包裹成 `Some(T)` 后比较，合法；
+    /// - `T == Option<U>`（裸值在左）：裸类型没有接受 Option 的 op_eq，cjc 拒收；
+    /// - `Option<U> == Option<V>`：右侧须能逐层 Some 包裹成左侧类型，否则拒收
+    ///   （`o: Option<Int64> == oo: Option<Option<Int64>>` 非法）。
+    fn check_option_eq_shape(
+        &mut self,
+        op: &BinOp,
+        left: &Expr,
+        lt: &Ty,
+        right: &Expr,
+        rt: &Ty,
+    ) {
+        if !matches!(op, BinOp::Eq | BinOp::NotEq) {
+            return;
+        }
+        // `as T` 的静态结果按 cjc 口径是 `Option<T>`（4.28 a26 正例：
+        // `"hi" as String == s` 中左侧为 Option<String>），但本实现的 Cast 臂
+        // 返回 T。可选链形态同理。这类语法形态一律保守放行。
+        if expr_is_option_like(left) {
+            return;
+        }
+        // w118a（followup 1）：裸 `None` 作 `==`/`!=` 的**左操作数**时，cjc 无法
+        // 从左操作数推断 Option 的类型实参，报
+        // `generic type should be used with type argument`（实测 `None == o`、
+        // `None == None`、`None == 3` 均拒；右操作数位置的 `None` 可由接收者
+        // 补全，合法）。`Some(..)` 左操作数可推断，不受影响。
+        if matches!(left, Expr::None { .. }) {
+            self.err("generic type should be used with type argument".to_string());
+            return;
+        }
+        // `Some(x)`/`None` 在比较上下文中的静态类型可能推断为 Unknown，
+        // 按语法形态补出 Option<载荷>，使 `3 == Some(3)`、`o == Some("x")` 可判定。
+        let lt_eff: Ty = if *lt == Ty::Unknown {
+            option_syntactic_ty(left, &self.type_names).unwrap_or_else(|| lt.clone())
+        } else {
+            lt.clone()
+        };
+        let rt_eff: Ty = if *rt == Ty::Unknown {
+            option_syntactic_ty(right, &self.type_names).unwrap_or_else(|| rt.clone())
+        } else {
+            rt.clone()
+        };
+        // w118a（followup 2）：左为 `Option<T>`、右为数值字面量时，字面量类别须与
+        // 载荷标量类别一致（cjc 1.0.5：`Option<Float64> == 1` /
+        // `Option<Int64> == 1.0` 报 `invalid binary operator '==' ...`，而非按数值
+        // 互转；`Option<Int64> == 1`、`Option<Float64> == 1.5`、`Option<UInt8> == 200`
+        // 合法）。这里只做窄判定：不在本规则覆盖的其它不兼容仍由后续通用检查处理。
+        if matches!(lt_eff, Ty::Option(_)) && !matches!(rt_eff, Ty::Option(_)) {
+            let deep = option_deep_payload(&lt_eff);
+            let mismatch = match &rt_eff {
+                Ty::IntLit if deep.is_float() => true,
+                Ty::FloatLit if deep.is_int() => true,
+                _ => false,
+            };
+            if mismatch {
+                self.err(format!(
+                    "invalid binary operator '{}' on type '{}' and '{}'",
+                    bin_symbol(op),
+                    option_display(&lt_eff),
+                    literal_operand_display(&rt_eff)
+                ));
+                return;
+            }
+        }
+        // w118b：cjc 1.0.5 实测 Option 的 `op_eq` 仅对 `T <: Equatable<T>` 的载荷
+        // 存在：`Option<Pt>` 即便 Pt 定义了 operator func ==（未实现 Equatable）
+        // 也不能比较（`o == Some(Pt(..))` / `o == Pt(..)` 均 invalid binary
+        // operator）。该判定先于“程序定义了该运算符重载”的放行门槛——用户类型
+        // 的 == 重载不适用于 Option 接收者。
+        if let Ty::Option(inner) = &lt_eff {
+            if !self.option_payload_equatable(inner) {
+                self.err(format!(
+                    "invalid binary operator '{}' on type '{}' and '{}'（Option 载荷未实现 Equatable，2.1.9(7)）",
+                    bin_symbol(op),
+                    "Enum-Option",
+                    rt_eff.name()
+                ));
+                return;
+            }
+        }
+        // 程序内定义了该运算符重载时关闭对应规则，避免误伤合法重载。
+        if self.overloaded_ops.contains(overload_name(op)) {
+            return;
+        }
+        if !matches!(lt_eff, Ty::Option(_)) && matches!(rt_eff, Ty::Option(_)) {
+            if lt.is_definite() && !matches!(lt, Ty::User(_) | Ty::Func { .. }) {
+                self.err(format!(
+                    "invalid binary operator '{}' on type '{}' and '{}'（裸类型未定义接受 Option 的 op_eq）",
+                    bin_symbol(op),
+                    lt.name(),
+                    rt_eff.name()
+                ));
+            }
+        } else if matches!(lt_eff, Ty::Option(_))
+            && matches!(rt_eff, Ty::Option(_))
+            && option_wrap_layers(&lt_eff, &rt_eff).is_none()
+        {
+            self.err(format!(
+                "invalid binary operator '{}' on type '{}' and '{}'（右侧 Option 无法隐式包裹到左侧类型）",
+                bin_symbol(op),
+                lt_eff.name(),
+                rt_eff.name()
+            ));
+        }
+    }
+
+    /// w118b：Option 的 `op_eq` 要求载荷满足 `Equatable`（cjc 1.0.5 实测）。
+    /// - 内建标量/数值字面量/String/Bool/Rune/Unit/Array<..> 及嵌套 Option：满足；
+    /// - 本地 class/struct：仅当其（传递）实现 `Equatable` 时满足——仅定义
+    ///   `operator func ==` 不算；本地 enum 即使定义运算符也不满足；
+    /// - 元组不满足（cjc：`Option<(Int64,Int64)> == (..)` 拒收）；
+    /// - 未知/外部类型（std 容器 ArrayList/HashMap 等）保守放行，避免误拒。
+    fn option_payload_equatable(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Unit => true,
+            Ty::User(n) if self.type_names.contains(n) => {
+                if matches!(self.type_kinds.get(n), Some(TypeKind::Enum)) {
+                    false
+                } else {
+                    self.implements_equatable_like(n)
+                }
+            }
+            Ty::User(_) => true,
+            _ => ty_is_equatable(t, &self.user_parents),
         }
     }
 
@@ -14709,6 +18248,26 @@ impl<'a> Checker<'a> {
 
     /// 2.1.7(5)：元组支持 == / != 的条件是每个元素类型都支持。
     fn check_tuple_comparison(&mut self, op: &BinOp, lt: &Ty, rt: &Ty) {
+        // w123a：元组只具备内建 == / !=（按元素值比较），未实现 Comparable，
+        // 关系运算（< <= > >=）非法（cjc 1.0.5：
+        // `invalid binary operator '<' on type 'Tuple<Int64, Int64>' and ...`）。
+        // 此处位于“简单操作数”门槛之前，元组字面量操作数同样会被拒收。
+        if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq) {
+            // 程序定义了该运算符重载（如 `extend Float64 { operator func >(x: Tuple) }`）
+            // 时以重载为准，不适用元组内建运算限制。
+            if self.overloaded_ops.contains(overload_name(op)) {
+                return;
+            }
+            if matches!(lt, Ty::Tuple(_)) || matches!(rt, Ty::Tuple(_)) {
+                self.err(format!(
+                    "invalid binary operator '{}' on type '{}' and '{}'（元组未实现 Comparable，不支持关系运算）",
+                    bin_symbol(op),
+                    lt.name(),
+                    rt.name()
+                ));
+            }
+            return;
+        }
         if !matches!(op, BinOp::Eq | BinOp::NotEq) {
             return;
         }
@@ -14790,7 +18349,11 @@ impl<'a> Checker<'a> {
         match pat {
             Pattern::Literal(lit) => {
                 let lt = pattern_literal_ty(lit);
-                if !compatible(sel, &lt) {
+                // w133a：主体为 Rune 时允许 1 字符字符串字面量模式隐式转 Rune
+                // （cjc 1.0.5 三处惰性上下文之一，如 `match (r: Rune) { case 'a' }`）。
+                // 反向（String 主体 + `case r'a'`）不转换，仍按类型不一致拒收。
+                let rune_char_lit = matches!(sel, Ty::Rune) && literal_is_single_char_string(lit);
+                if !compatible(sel, &lt) && !rune_char_lit {
                     self.err(format!(
                         "常量模式的字面量类型 {} 与选择子类型 {} 不一致（4.4.1.1(2)）",
                         lt.name(),
@@ -14914,6 +18477,20 @@ impl<'a> Checker<'a> {
                 // 只要任一侧为 String 即按字符串拼接处理（仓颉允许
                 // String 与其它可显示类型的拼接），不再限制另一侧类型。
                 if *op == BinOp::Add && (*lt == Ty::String || *rt == Ty::String) {
+                    // w133a：String 与 Rune 不能相加（cjc 1.0.5：
+                    // `invalid binary operator '+' on type 'Struct-String' and 'Rune'`）。
+                    // CharLit 迁移为 String 后，此前 Rune+CharLit（基线拒收）可能经
+                    // 该分支被误放行；显式拒收以保持严格性。插值上下文另有
+                    // check_interp_string_concat 规则，不在此收紧。
+                    if self.interp_depth == 0 {
+                        let other = if *lt == Ty::String { rt } else { lt };
+                        if matches!(other, Ty::Rune) {
+                            self.err(format!(
+                                "invalid binary operator '{}' on type 'String' and 'Rune'（4.15）",
+                                bin_symbol(op)
+                            ));
+                        }
+                    }
                     // 插值上下文：`String + x` 仅接受 String / Rune，其余内建类型
                     // 拼接非法（官方 1.3.6(4) 负例：String 与 Int32/Bool/UInt64/
                     // Float 等拼接）。非内建类型（用户类型/泛型/未知）保守放行。
@@ -14939,6 +18516,19 @@ impl<'a> Checker<'a> {
                 if bad_user {
                     self.err(format!(
                         "invalid binary operator '{}' on type '{}' and '{}'（未定义对应 operator func）",
+                        bin_symbol(op),
+                        lt.name(),
+                        rt.name()
+                    ));
+                    return Ty::Unknown;
+                }
+                // w113a（n02/n04）：Option 值不能参与算术运算
+                // （cjc：`invalid binary operator '+' on type 'Enum-Option<Int64>' and 'Int64'`）。
+                // Option 恒为枚举值且 std 未为其定义算术运算符；程序内定义对应
+                // operator func 时已在 check_binary 入口整体跳过，故可直接拒绝。
+                if matches!(lt, Ty::Option(_)) || matches!(rt, Ty::Option(_)) {
+                    self.err(format!(
+                        "invalid binary operator '{}' on type '{}' and '{}'（Enum 值未定义对应 operator func）",
                         bin_symbol(op),
                         lt.name(),
                         rt.name()
@@ -14972,6 +18562,23 @@ impl<'a> Checker<'a> {
                     ));
                     return Ty::Bool;
                 }
+                // w113a（n03）：Option 值不支持关系运算（cjc：
+                // `invalid binary operator '>' on type 'Enum-Option<Int64>' and 'Int64'`）。
+                // 相等/不等（==/!=）由 Option 的 Equatable 支持，不在此列。
+                if matches!(op, BinOp::Lt | BinOp::Gt | BinOp::LtEq | BinOp::GtEq)
+                    && (matches!(lt, Ty::Option(_)) || matches!(rt, Ty::Option(_)))
+                {
+                    self.err(format!(
+                        "invalid binary operator '{}' on type '{}' and '{}'（Option 未定义关系运算）",
+                        bin_symbol(op),
+                        lt.name(),
+                        rt.name()
+                    ));
+                    return Ty::Bool;
+                }
+                // w123a：元组只具备内建 == / !=（按元素值比较），未实现 Comparable，
+                // 关系运算（< <= > >=）非法。由 `check_tuple_comparison`（位于操作数
+                // 门槛之前）负责，故此处不再重复判定。
                 if lt.is_definite() && rt.is_definite() && !compatible(lt, rt) {
                     self.err(format!(
                         "运算符 '{}' 要求两侧操作数类型相同: {} 与 {}",
@@ -15059,8 +18666,16 @@ impl<'a> Checker<'a> {
                 // 4.20(2)：逻辑运算符的操作数只能为 Bool。此前用 `is_prim()` 判定，
                 // 对用户类型放行；存在 `&&`/`||` 重载时已在函数开头整体跳过，故此处
                 // 可将确定的用户类型一并判为非法。Option 保守跳过。
-                let bad = (lt.is_definite() && !matches!(lt, Ty::Option(_)) && *lt != Ty::Bool)
-                    || (rt.is_definite() && !matches!(rt, Ty::Option(_)) && *rt != Ty::Bool);
+                // w124b：控制转移表达式（return/break/continue）的类型是 never，
+                // 可与 Bool 并列作短路操作数（cjc 1.0.5 实测），不参与该约束。
+                let bad = (!is_ctrl_transfer_expr(left)
+                    && lt.is_definite()
+                    && !matches!(lt, Ty::Option(_))
+                    && *lt != Ty::Bool)
+                    || (!is_ctrl_transfer_expr(right)
+                        && rt.is_definite()
+                        && !matches!(rt, Ty::Option(_))
+                        && *rt != Ty::Bool);
                 if bad {
                     self.err(format!(
                         "逻辑运算符 '{}' 的操作数只能为 Bool 类型: {} 与 {}",
@@ -15174,6 +18789,11 @@ impl<'a> Checker<'a> {
     /// 无符号后缀的字面量在词法阶段被按位折叠为 i64，这里通过 `as u64`
     /// 还原其真实数值。
     fn check_const_arith_overflow(&mut self, op: &BinOp, left: &Expr, right: &Expr) {
+        // w122c：含端切片上界合成的 `end+1`（end 可能为 Int64.Max）不参与
+        // 编译期溢出拒收（cjc 接受 `a[..=maxInt]`）。
+        if self.in_slice_end_synth {
+            return;
+        }
         if matches!(op, BinOp::Pow) {
             // 4.15(62)/(65)：整数幂的编译期溢出（`-2 ** 65`）。
             let Some((lv, lt)) = self.const_int_operand(left) else {
@@ -15197,7 +18817,9 @@ impl<'a> Checker<'a> {
                     None => true,
                 }
             };
-            if over {
+            // w122c：`@OverflowWrapping`/`@OverflowSaturating` 上下文按宏策略处理，
+            // 不做编译期溢出拒收（cjc 1.0.5 实测允许，运行期按环绕/饱和求值）。
+            if over && !self.overflow_attr_ctx {
                 self.err(format!(
                     "常量算术表达式溢出：{} ** {} 的结果超出类型 {} 的取值范围（4.15(62)/(65)）",
                     lv,
@@ -15205,6 +18827,11 @@ impl<'a> Checker<'a> {
                     base_ty.name()
                 ));
             }
+            return;
+        }
+        if matches!(op, BinOp::Div | BinOp::Mod) {
+            // w121b：常量除数为 0 / 两侧常量且 INT_MIN ÷ -1 的编译期拒收。
+            self.check_const_div_mod(op, left, right);
             return;
         }
         if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
@@ -15216,9 +18843,32 @@ impl<'a> Checker<'a> {
         let Some((rv, rt)) = self.const_int_operand(right) else {
             return;
         };
-        if lt != rt {
+        // w122c：无后缀整数字面量向另一侧的具体整型适配（cjc 通常算术转换）。
+        // 此前 `let a: Int32 = 2147483647; a + 1` 因字面量默认 Int64、两侧类型
+        // 不同而整体跳过，漏报 Int32/Int8/UIntN 等类型的常量溢出。仅当一侧为
+        // 无后缀字面量（值落在对侧类型范围内）时适配，两侧均为具体类型仍要求
+        // 相等（不同具体类型是类型错误，另有检查）。
+        let (lv, lt, rv, rt) = if lt == rt {
+            (lv, lt, rv, rt)
+        } else if is_unsuffixed_int_lit(right) {
+            let Some((lo, hi)) = int_ty_range(&lt) else {
+                return;
+            };
+            if rv < lo || rv > hi {
+                return;
+            }
+            (lv, lt.clone(), rv, lt)
+        } else if is_unsuffixed_int_lit(left) {
+            let Some((lo, hi)) = int_ty_range(&rt) else {
+                return;
+            };
+            if lv < lo || lv > hi {
+                return;
+            }
+            (lv, rt.clone(), rv, rt)
+        } else {
             return;
-        }
+        };
         let Some((lo, hi)) = int_ty_range(&lt) else {
             return;
         };
@@ -15244,7 +18894,8 @@ impl<'a> Checker<'a> {
             }
             _ => false,
         };
-        if over {
+        // w122c：溢出宏（环绕/饱和）上下文按 cjc 宏策略接受，不做编译期拒收。
+        if over && !self.overflow_attr_ctx {
             self.err(format!(
                 "常量算术表达式溢出：{} {} {} 的结果超出类型 {} 的取值范围（4.15(62)/(65)）",
                 lv,
@@ -15277,11 +18928,25 @@ impl<'a> Checker<'a> {
             Expr::Var(n) => {
                 let info = self.lookup(n)?;
                 if info.mutable {
-                    return None;
+                    // w122c：顶层可变变量不折叠；局部可变变量在直线/条件作用域
+                    // 内其当前值仍确定（cjc 1.0.5 实测 `var a: Int32 = MAX; a += 1`
+                    // 于直线与 if 内编译期拒收，于循环内不折叠——循环跨迭代值会变化，
+                    // 交由运行期溢出异常）。循环内一律不折叠，避免跨迭代误判。
+                    let local = self.scopes.iter().any(|s| s.contains_key(n));
+                    if !local || self.loop_depth > 0 {
+                        return None;
+                    }
                 }
                 let v = info.const_int?;
                 if int_ty_range(&info.ty).is_some() {
-                    Some((v as i128, info.ty.clone()))
+                    // w120a：无符号绑定的常量以 i64 位模式保存，按 u64 还原真实数值，
+                    // 避免 `UInt64 = 0xFFFF_FFFF_FFFF_FFFF` 被当作 -1 参与算术溢出判定。
+                    let val = if info.ty.is_unsigned_int() {
+                        (v as u64) as i128
+                    } else {
+                        v as i128
+                    };
+                    Some((val, info.ty.clone()))
                 } else {
                     None
                 }
@@ -15539,6 +19204,19 @@ fn int_ty_range(t: &Ty) -> Option<(i128, i128)> {
         Ty::UInt64 | Ty::UIntNative => (0, u64::MAX as i128),
         _ => return None,
     })
+}
+
+/// w121b：是否为无后缀整数字面量（含一元负号 / 超 i64 幅度），这类字面量在
+/// 二元运算中可按另一侧的具体类型适配。
+fn is_unsuffixed_int_lit(e: &Expr) -> bool {
+    match e {
+        Expr::Integer(_) | Expr::IntegerOverflow(_, None) => true,
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => matches!(&**expr, Expr::Integer(_) | Expr::IntegerOverflow(_, None)),
+        _ => false,
+    }
 }
 
 /// 内建类名（构造调用 `Name(...)` 结果为该类型）。用于复合赋值返回类型与 throw
@@ -16027,7 +19705,9 @@ mod tests {
             "关联值类型不匹配",
         );
         // NS4 正例：载荷类型匹配。
-        assert_ok("enum E {\n  | A(Int64)\n}\nmain() { let e = E.A(7)\n println(e) }");
+        // w120a：无 ToString 的 enum 直接 println 已按 cjc 拒收，正例改为打印 Int64
+        // 以便继续只校验载荷类型匹配。
+        assert_ok("enum E {\n  | A(Int64)\n}\nmain() { let e = E.A(7)\n println(0) }");
         // NS5：Some(双参函数) 赋给 ?(Int64) -> Int64。
         assert_err(
             "func g(x: Int64, y: Int64): Int64 { x + y }\n\
@@ -16792,7 +20472,7 @@ mod tests {
         );
         assert_err(
             "extend Rune { operator func ^(x: Unit) { 1i32 } }\n\
-             main() { var a = '1'; a ^= () }",
+             main() { var a: Rune = '1'; a ^= () }",
             "运算符返回类型",
         );
         assert_err(
@@ -16811,8 +20491,8 @@ mod tests {
              main() { var a = true; a |= () }",
         );
         assert_ok(
-            "extend Rune { operator func ^(x: Unit) { '1' } }\n\
-             main() { var a = '1'; a ^= () }",
+            "extend Rune { operator func ^(x: Unit) { r'1' } }\n\
+             main() { var a: Rune = '1'; a ^= () }",
         );
         assert_ok(
             "extend String { operator func +(x: Unit) { \"2\" } }\n\
@@ -16896,8 +20576,8 @@ mod tests {
         assert_err("main() { let b = Bool(5) }", "Bool");
         assert_ok("main() { var b: Bool = true; b = Bool(true) }");
         // 2.3.1(1)：Rune 只能转 UInt32。
-        assert_err("main() { let a = 'o'; let x = Int8(a) }", "Rune");
-        assert_ok("main() { let a = 'o'; let x = UInt32(a) }");
+        assert_err("main() { let a = 'o'; let x = Int8(a) }", "不是数值类型");
+        assert_ok("main() { let a: Rune = 'o'; let x = UInt32(a) }");
         // 2.3.1(5)：Rune(常量) 必须落在 Unicode 标量值范围。
         assert_err("main() { let r = Rune(-1) }", "Rune");
         assert_ok("main() { let r = Rune(65) }");
@@ -17138,8 +20818,90 @@ mod tests {
         assert_ok("main() { let x = 32766i16 + 1i16 }");
         assert_ok("main() { let x = 127i8 * 1i8 }");
         assert_ok("main() { let x = 255u8 * 1u8 }");
-        // 变量参与的运行时运算不能在编译期判定，应通过。
-        assert_ok("main() { var a: Int16 = 32767\n var b: Int16 = 1\n let x = a + b }");
+        // 直线代码中局部可变变量按当前常量值参与折叠（cjc 1.0.5 实测：
+        // `var a: Int16 = 32767; var b: Int16 = 1; a + b` 编译期报溢出）。
+        assert_err(
+            "main() { var a: Int16 = 32767\n var b: Int16 = 1\n let x = a + b }",
+            "溢出",
+        );
+    }
+
+
+    // w121b：常量除法的编译期拒收（INT_MIN / -1、折叠常量除数为 0）。
+    #[test]
+    fn test_w121b_const_div_mod_overflow() {
+        // 两侧常量的 INT_MIN / -1、% -1 编译期拒收（cjc: arithmetic operation overflow）。
+        assert_err("main() { let x = -9223372036854775808 / -1 }", "溢出");
+        assert_err("main() { let x = -9223372036854775808 % -1 }", "溢出");
+        assert_err("main() { let a: Int32 = -2147483648\n let x = a / -1 }", "溢出");
+        assert_err("main() { let a: Int8 = -128\n let x = a % -1 }", "溢出");
+        assert_err(
+            "main() { let a: Int64 = -9223372036854775808\n let b: Int64 = 2\n let x = a / (b - 3) }",
+            "溢出",
+        );
+        // 常量除零/模零（含常量折叠出的 0）。
+        assert_err("main() { let x = 1 / (2 - 2) }", "除数");
+        assert_err("main() { let x = 1 % (2 - 2) }", "除数");
+        assert_err("main() { let z = 0\n let x = 1 / z }", "除数");
+        // 非溢出边界与运行期路径放行。
+        assert_ok(
+            "main() { let a: Int64 = -9223372036854775808\n let b: Int64 = -2\n let x = a / b }",
+        );
+        assert_ok(
+            "main() { let a: Int64 = -9223372036854775808\n let b: Int64 = -2\n let x = a % b }",
+        );
+        assert_ok("main() { let x = 9223372036854775807 / -1 }");
+        assert_ok("main() { let x = 0 / -1 }");
+        // 顶层可变变量不是编译期常量（cjc 1.0.5 实测接受）。
+        assert_ok("var G: Int64 = -9223372036854775808\nmain() { let x = G / -1 }");
+        // 重新赋值后常量值失效。
+        assert_ok("main() { var a: Int64 = 1\n a = -9223372036854775808\n let x = a / -1 }");
+    }
+
+    #[test]
+    fn test_w122c_const_arith_overflow_narrow_types() {
+        // w122c：无后缀整数字面量向另一侧具体整型适配后，Int32/Int8/UIntN 等
+        // 类型的常量算术溢出编译期拒收（cjc 1.0.5：arithmetic operation overflow）。
+        assert_err(
+            "main() { let a: Int32 = 2147483647\n let x = a + 1 }",
+            "溢出",
+        );
+        assert_err("main() { let a: Int8 = 127\n let x = a + 1 }", "溢出");
+        assert_err("main() { let a: UInt8 = 255\n let x = a + 1 }", "溢出");
+        assert_err(
+            "main() { let a: Int16 = 32767\n let x = a * 2 }",
+            "溢出",
+        );
+        assert_err(
+            "main() { let a: UInt32 = 4294967295\n let x = a + 1 }",
+            "溢出",
+        );
+        assert_err(
+            "main() { let a: Int32 = -2147483648\n let x = a - 1 }",
+            "溢出",
+        );
+        // 复合赋值与 if 内的局部可变变量按当前常量值折叠（cjc 同）。
+        assert_err("main() { var a: Int32 = 2147483647\n a += 1 }", "溢出");
+        assert_err(
+            "main() { var a: Int32 = 2147483647\n if (true) { a += 1 } }",
+            "溢出",
+        );
+        // 非溢出/不可确定情形放行。
+        assert_ok("main() { let a: Int32 = 100\n let x = a + 1 }");
+        assert_ok("main() { let a: Int8 = 100\n let x = a + 27 }");
+        // 循环内不折叠局部可变变量（跨迭代值会变化，cjc 交运行期异常）。
+        assert_ok(
+            "main() { var a: Int32 = 2147483647\n while (false) { a += 1 } }",
+        );
+        // 顶层可变变量不折叠。
+        assert_ok("var G: Int32 = 2147483647\nmain() { let x = G + 1 }");
+        // 重新赋值后常量值失效。
+        assert_ok(
+            "main() { var a: Int32 = 2147483647\n a = 0\n let x = a + 1 }",
+        );
+        // 溢出宏上下文（环绕/饱和）不做编译期拒收（按 cjc 宏策略）。
+        assert_ok("@OverflowWrapping\nmain() { let a: Int32 = 2147483647\n let x = a + 1 }");
+        assert_ok("@OverflowSaturating\nmain() { let a: Int32 = 2147483647\n let x = a + 1 }");
     }
 
 
@@ -17223,6 +20985,25 @@ mod tests {
         );
     }
 
+
+    // ==== w124b: 短路逻辑运算符允许控制转移表达式作操作数 ====
+
+    #[test]
+    fn test_w124b_logical_jump_operands() {
+        // 正例（cjc 1.0.5 实测 + 官方 A.2.5(3)）：`x != 2 || break`。
+        assert_ok("main() { var r = false\n for (x in [1, 2]) { r = x != 2 || break } }");
+        // 正例：`r || return 3`（jump 表达式类型为 never，可与 Bool 并列）。
+        assert_ok(
+            "func f(flag: Bool): Int64 { var r = flag\n r = r || return 3\n return 7 }\nmain() { let y = f(true) }",
+        );
+        // 反例（官方 04_a01_110/112）：另一侧为 Int64 时仍拒收。
+        assert_err("main() { var i = 0\n i && return }", "逻辑运算符");
+        assert_err("main() { var i = 0\n i || return }", "逻辑运算符");
+        // 非逻辑运算符仍保持 w9b 判定。
+        assert_err("main() { var i = 0\n let x = i + return }", "控制转移");
+    }
+
+    // ==== w124b: 闭包捕获的流敏感初始化见 sema/mod.rs tests ====
 
     // ==== w9b: 控制转移表达式不能作为运算符操作数（规范 4(1)）====
 
@@ -17895,6 +21676,51 @@ mod tests {
         assert_ok("class B { var v = 1 } main() { let b = B(); let x = b?.v }");
     }
 
+    #[test]
+    fn test_w130a_read_chain_nonopt_base_and_scalar_payload() {
+        // p6 方言最小形态保留：class 局部变量 + 标量载荷成员 + 单段。
+        assert_ok("class B { var value: Int64 = 9 } main() { let b = B(); let v = b?.value }");
+        // base 非 Option 的读链续接（`.c`）：拒收（cjc cannot use optional chaining）。
+        assert_err(
+            "class C { var v = 9 }\n\
+             class B2 { var c = C() }\n\
+             class A { var b2 = B2() }\n\
+             main() { let a = A(); let z = a?.b2.c }",
+            "optional chaining on non-optional",
+        );
+        // 引用类型成员（非标量载荷）单段：拒收。
+        assert_err(
+            "class C { var v = 9 }\n\
+             class B2 { var c = C() }\n\
+             main() { let b = B2(); let z = b?.c }",
+            "optional chaining on non-optional",
+        );
+        // p6 方言单段之后续接方法调用 / 下标：拒收。
+        assert_err(
+            "class B { var value: Int64 = 9 }\n\
+             main() { let b = B(); let z = b?.value.toString() }",
+            "optional chaining on non-optional",
+        );
+        assert_err(
+            "class B { var n: Int64 = 9 }\n\
+             main() { let b = B(); let z = b?.n[0] }",
+            "optional chaining on non-optional",
+        );
+        // `?.` 解出标量载荷后取成员：拒收（cjc undeclared identifier）。
+        assert_err(
+            "class B2 { var c: ?Int64 = None }\n\
+             class A2 { var b2 = B2() }\n\
+             main() { let a = A2(); let z = a.b2.c?.v }",
+            "undeclared identifier",
+        );
+        assert_err(
+            "main() { let c: ?Int64 = Some(1); let z = c?.v }",
+            "undeclared identifier",
+        );
+        // Option<String> 的内建成员（size）不受标量载荷规则误伤。
+        assert_ok("main() { let s: ?String = Some(\"abcd\"); let z = s?.size }");
+    }
+
 
     #[test]
     fn test_w12b_optional_chain_missing_member() {
@@ -17969,6 +21795,54 @@ mod tests {
              class B { var c: ?C = C() }\n\
              class A { var b = B() }\n\
              main() { var a = Option<A>.Some(A()); a?.b.c?.d = 1 }",
+        );
+    }
+
+    #[test]
+    fn test_w129a_write_chain_base_and_payload_rules() {
+        // w129a：写目标侧可选链脊核验（w127a S1 读链规则延伸）。
+        // base 非 Option（class）的多段写链：拒收（cjc: cannot use optional chaining）。
+        assert_err(
+            "class B2 { var c: ?Int64 = None }\n\
+             class A2 { var b2 = B2() }\n\
+             main() { let a = A2(); a?.b2.c = 9 }",
+            "optional chaining on non-optional",
+        );
+        // 单段可选字段写：同样拒收。
+        assert_err(
+            "class A3 { var v = 0 }\nmain() { let a = A3(); a?.v = 9 }",
+            "optional chaining on non-optional",
+        );
+        // base 为 struct 值类型：拒收。
+        assert_err(
+            "struct S3 { var x = 0 }\nmain() { var s = S3(); s?.x = 1 }",
+            "optional chaining on non-optional",
+        );
+        // `?.` 解出标量载荷后取成员：拒收（cjc: undeclared identifier）。
+        assert_err(
+            "class B4 { var c: ?Int64 = None }\n\
+             class A4 { var b2 = B4() }\n\
+             main() { let a = A4(); a.b2.c?.v = 9 }",
+            "没有可写成员",
+        );
+        // 复合赋值同规则。
+        assert_err(
+            "class B5 { var c: ?Int64 = None }\n\
+             class A5 { var b2 = B5() }\n\
+             main() { let a = A5(); a.b2.c?.v += 1 }",
+            "没有可写成员",
+        );
+        // Option base 的合法多段/单段写链：放行。
+        assert_ok(
+            "class C { var d = 1 }\n\
+             class B { var c: ?C = None }\n\
+             class A { var b: ?B = None }\n\
+             main() { let a = A(); a.b?.c?.d = 1 }",
+        );
+        assert_ok(
+            "class B6 { var v = 0 }\n\
+             class A6 { var b: ?B6 = None }\n\
+             main() { let a = A6(); a.b?.v = 1 }",
         );
     }
 
@@ -18438,7 +22312,7 @@ mod tests {
 
     #[test]
     fn test_w14d_toplevel_literal_annotation_mismatch() {
-        assert_err("let x: Int32 = 'A'\nmain() {}", "不能用 Rune 字面量初始化");
+        assert_err("let x: Int32 = 'A'\nmain() {}", "不能用字符串字面量初始化");
         assert_err("var x: Int32 = \"12\"\nmain() {}", "不能用字符串字面量初始化");
         assert_err("let s: String = true\nmain() {}", "不能用布尔字面量初始化");
         // 一致与无注解（Int64 占位）的情形不得误报。
@@ -18764,6 +22638,89 @@ mod tests {
         assert_ok(
             "main() {\n var v1 = (1, 2)\n match (v1) { case (a, b) => true case _ => false }\n return\n}",
         );
+    }
+
+    // ─── w132c：元组解构/赋值类型一致性 + 裸 None 期望类型 ─────────────────
+
+    #[test]
+    fn test_w132c_tuple_pattern_arity_and_non_tuple_init() {
+        // 4.4.1.4(4)：解构声明元素个数须与右值元组维度一致。
+        assert_err(
+            "main() {\n var (a, b) = (1, 2, 3)\n return\n}",
+            "元组模式元素个数",
+        );
+        assert_err(
+            "func pair(): (Int64, Int64) { (7, 8) }\nmain() {\n var (a, b, c) = pair()\n return\n}",
+            "元组模式元素个数",
+        );
+        // 4.4.1.4(2)：右值须为元组。
+        assert_err("main() {\n var (a, b) = 5\n return\n}", "不是元组");
+        // 嵌套元组按内层维度逐级核对。
+        assert_err(
+            "main() {\n var (a, (b, c)) = (1, (2, 3, 4))\n return\n}",
+            "元组模式元素个数",
+        );
+        // 正例：维度一致（含嵌套/通配符）。
+        assert_ok(
+            "main() {\n var (a, b) = (1, 2)\n var ((c, d), e) = ((3, 4), 5)\n let (_, f) = (6, 7)\n return\n}",
+        );
+    }
+
+    #[test]
+    fn test_w132c_tuple_assign_arity_and_elem_type() {
+        // 4.23(30)：多元赋值元素个数须与右值元组维度一致。
+        assert_err(
+            "main() {\n var a = 1\n var b = 2\n (a, b) = (1, 2, 3)\n return\n}",
+            "多元赋值元素个数",
+        );
+        // 元素类型须可赋给左值对应位置。
+        assert_err(
+            "main() {\n var (a, b) = (1, 2)\n (a, b) = (\"x\", 2)\n return\n}",
+            "多元赋值类型不匹配",
+        );
+        // 正例：同型交换与整体赋值。
+        assert_ok(
+            "main() {\n var (a, b) = (1, 2)\n (a, b) = (b, a)\n (a, b) = (3, 4)\n return\n}",
+        );
+    }
+
+    #[test]
+    fn test_w132c_tail_tuple_return_mismatch() {
+        // 尾表达式元组维度/元素类型须与声明返回类型一致。
+        assert_err(
+            "func f(): (Int64, Int64) {\n (1, 2, 3)\n}\nmain() {\n return\n}",
+            "返回类型不匹配",
+        );
+        assert_err(
+            "func f(): (Int64, Int64) {\n (1, \"x\")\n}\nmain() {\n return\n}",
+            "返回类型不匹配",
+        );
+        // 显式 return 由既有 check_return 覆盖。
+        assert_err(
+            "func f(): (Int64, Int64) {\n return (1, 2, 3)\n}\nmain() {\n return\n}",
+            "返回类型不匹配",
+        );
+        assert_ok("func f(): (Int64, Int64) {\n (1, 2)\n}\nmain() {\n return\n}");
+    }
+
+    #[test]
+    fn test_w132c_bare_none_requires_expected_type() {
+        // 无标注初始化式中的裸 None 缺少 Option 类型实参（cjc 1.0.5 同拒）。
+        assert_err(
+            "main() {\n let n = None\n return\n}",
+            "generic type should be used with type argument",
+        );
+        assert_err(
+            "main() {\n let t = (None, None)\n return\n}",
+            "generic type should be used with type argument",
+        );
+        assert_err(
+            "main() {\n let a = [None]\n return\n}",
+            "generic type should be used with type argument",
+        );
+        // 提供期望类型的上下文合法。
+        assert_ok("main() {\n let n: Option<Int64> = None\n return\n}");
+        assert_ok("func f(): Option<Int64> { None }\nmain() {\n return\n}");
     }
 
     #[test]
@@ -19525,6 +23482,73 @@ mod tests {
         );
     }
 
+    // w120c：非枚举标量/类型测试选择子的 match 穷尽性（cjc 1.0.5 对齐）。
+    #[test]
+    fn test_w120c_match_exhaustiveness_scalar_and_type_test() {
+        // 整型选择子：带类型标注的形参字面量分支仍需 case _（此前仅按 const_int 认字面量变量）。
+        assert_err(
+            "func f(x: Int64): Int64 { match (x) { case 1 => 10; case 2 => 20 } }\nmain() { println(f(1)) }",
+            "未穷尽",
+        );
+        // 带守卫的兜底不算穷尽。
+        assert_err(
+            "func f(x: Int64): Int64 { match (x) { case n where n > 0 => n } }\nmain() { println(f(5)) }",
+            "未穷尽",
+        );
+        // 整型类型测试覆盖静态类型 → 穷尽。
+        assert_ok(
+            "func f(x: Int64): Int64 { match (x) { case _: Int64 => 1 } }\nmain() { println(f(3)) }",
+        );
+        // String/Rune/Bool/浮点字面量：缺乏兜底 → 未穷尽。
+        assert_err(
+            "func f(s: String): Int64 { match (s) { case \"a\" => 1 } }\nmain() { println(f(\"a\")) }",
+            "未穷尽",
+        );
+        assert_err(
+            "func f(r: Rune): Int64 { match (r) { case 'a' => 1 } }\nmain() { println(f('a')) }",
+            "未穷尽",
+        );
+        assert_err(
+            "func f(b: Bool): Int64 { match (b) { case true => 1 } }\nmain() { println(f(true)) }",
+            "未穷尽",
+        );
+        assert_err(
+            "func f(x: Float64): Int64 { match (x) { case 1.5 => 1 } }\nmain() { println(f(1.5)) }",
+            "未穷尽",
+        );
+        // Bool 同时覆盖 true/false → 穷尽；类型测试同名 → 穷尽。
+        assert_ok(
+            "func f(b: Bool): Int64 { match (b) { case true => 1; case false => 0 } }\nmain() { println(f(true)) }",
+        );
+        assert_ok(
+            "func f(s: String): Int64 { match (s) { case _: String => 1 } }\nmain() { println(f(\"a\")) }",
+        );
+        // Any 形参仅类型测试子类型 → 未穷尽；补 case _ → 穷尽。
+        assert_err(
+            "func f(x: Any): Int64 { match (x) { case n: Int64 => n } }\nmain() { println(f(3)) }",
+            "未穷尽",
+        );
+        assert_ok(
+            "func f(x: Any): Int64 { match (x) { case n: Int64 => n; case _ => 0 } }\nmain() { println(f(3)) }",
+        );
+        // 接口选择子须有覆盖静态类型的类型测试或兜底。
+        assert_err(
+            "interface I { public func g(): Int64 }\nclass A <: I { public func g(): Int64 { 1 } }\nfunc f(x: I): Int64 { match (x) { case a: A => 1 } }\nmain() { println(f(A())) }",
+            "未穷尽",
+        );
+        assert_ok(
+            "interface I { public func g(): Int64 }\nclass A <: I { public func g(): Int64 { 1 } }\nfunc f(x: I): Int64 { match (x) { case _: I => 1 } }\nmain() { println(f(A())) }",
+        );
+        // class 选择子 `_: Object`（祖先）恒真 → 穷尽；仅子类型测试不算。
+        assert_ok(
+            "open class B {}\nclass D <: B {}\nfunc f(x: D): Int64 { match (x) { case _: Object => 2 } }\nmain() { println(f(D())) }",
+        );
+        assert_err(
+            "open class B {}\nclass D <: B {}\nfunc f(x: B): Int64 { match (x) { case d: D => 1 } }\nmain() { println(f(D())) }",
+            "未穷尽",
+        );
+    }
+
     // w27a 4.4(17)：带选择子的 match 不能用布尔表达式作为 case 模式。
     #[test]
     fn test_w27a_match_bool_case_with_selector() {
@@ -19752,6 +23776,177 @@ mod tests {
         );
         assert_ok(
             "import std.collection.*\nmain() { let s = HashSet<Int64>([1, 2])\n println(s.size) }",
+        );
+    }
+
+    // w122b：局部 struct 绑定的静态类型登记（let 不可变 → 字段写入拒收）。
+    #[test]
+    fn test_w122b_let_struct_copy_field_write_rejected() {
+        assert_err(
+            "class C { public var field: S = S(1) }\n\
+             struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
+             main() { let c = C()\n let f = c.field\n f.x = 5 }",
+            "不可变结构体值",
+        );
+        assert_err(
+            "struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
+             func getS(): S { return S(3) }\n\
+             main() { let f = getS()\n f.x = 11 }",
+            "不可变结构体值",
+        );
+    }
+
+    #[test]
+    fn test_w122b_var_struct_copy_field_write_ok() {
+        assert_ok(
+            "class C { public var field: S = S(1) }\n\
+             struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
+             main() { var f = C().field\n f.x = 5\n println(f.x) }",
+        );
+    }
+
+    // w134c：16.2(4) Array 数组字面量不是常量表达式（任意标注/嵌套位置）；
+    // VArray 字面量仍合法。cjc 1.0.5 实测。
+    #[test]
+    fn test_w134c_const_array_literal_rejected() {
+        assert_err("const A = [1,2]\nmain() { println(A.size) }", "数组字面量");
+        assert_err(
+            "main() { const A: Array<Int64> = [1]; println(A.size) }",
+            "数组字面量",
+        );
+        assert_err(
+            "const T = (1, [2,3])\nmain() { println(\"ok\") }",
+            "数组字面量",
+        );
+        assert_ok("const V: VArray<Int64, $3> = [1,2,3]\nmain() { println(V[0]) }");
+    }
+
+    // w134c：嵌套字段写路径的 struct 可变性传播（4.23(15)）。
+    #[test]
+    fn test_w134c_nested_field_path_mutability() {
+        assert_err(
+            "struct I { var x: Int64 = 0 }\nstruct O { var i: I = I() }\n\
+             main() { let o = O(); o.i.x = 5 }",
+            "不可变结构体值",
+        );
+        assert_ok(
+            "struct I { var x: Int64 = 0 }\nstruct O { var i: I = I() }\n\
+             main() { var o = O(); o.i.x = 5 }",
+        );
+        // 路径中出现 class 引用后，绑定不可变不再限制（写的是引用对象字段）。
+        assert_ok(
+            "class C { var x: Int64 = 0 }\nstruct O { var c: C = C() }\n\
+             main() { let o = O(); o.c.x = 4 }",
+        );
+        assert_err(
+            "class C { let x: Int64 = 0 }\nstruct O { var c: C = C() }\n\
+             main() { let o = O(); o.c.x = 4 }",
+            "不可变字段",
+        );
+    }
+
+    // w122b：class 字段容器元素（ArrayList<S>/Array<S>）为 struct 临时值 → 字段写入拒收。
+    #[test]
+    fn test_w122b_classfield_container_elem_write_rejected() {
+        assert_err(
+            "import std.collection.*\n\
+             struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
+             class C { public var al: ArrayList<S> = ArrayList<S>() }\n\
+             func getC(): C { return C() }\n\
+             main() { getC().al[0].x = 5 }",
+            "不可变值",
+        );
+        assert_err(
+            "struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
+             class C { public var arr: Array<S> = Array<S>(1, repeat: S(0)) }\n\
+             func getC(): C { return C() }\n\
+             main() { getC().arr[0].x = 5 }",
+            "不可变值",
+        );
+    }
+
+    #[test]
+    fn test_w122b_ref_chain_write_ok() {
+        assert_ok(
+            "import std.collection.*\n\
+             struct S { public var x: Int64 = 0\n public init(v: Int64) { x = v } }\n\
+             class Inner { public var x: Int64 = 0 }\n\
+             class C { public var al: ArrayList<S> = ArrayList<S>()\n public var inner: Inner = Inner() }\n\
+             func getC(): C { return C() }\n\
+             main() { getC().inner.x = 5\n var v = getC().al[0]\n v.x = 7\n getC().al[0] = S(9) }",
+        );
+    }
+
+    // w122b：@OverflowSaturating / @OverflowWrapping 为内建注解（无 import 单文件合法）。
+    #[test]
+    fn test_w122b_overflow_attr_recognized() {
+        assert_ok(
+            "@OverflowSaturating\nfunc f(): Int64 { let a: Int64 = Int64.Min\n return a / -1 }\n\
+             main() { println(f()) }",
+        );
+        assert_ok(
+            "@OverflowWrapping\nfunc f(): Int64 { return Int64.Min / -1 }\n\
+             main() { println(f()) }",
+        );
+    }
+
+    // w130b：10.1.2.1——重载函数名作函数类型实参，多个重载都能满足时歧义。
+    #[test]
+    fn test_w130b_overload_fn_arg_ambiguous() {
+        assert_err(
+            "open class Base {}\nopen class Sub <: Base {}\n\
+             func f(a: (Base) -> Int64, b: Sub) {}\n\
+             func f(a: (Sub) -> Int64, b: Base) {}\n\
+             func g(a: Base): Int64 { 1 }\n\
+             func g(a: Sub): Int64 { 2 }\n\
+             main() { f(g, Base()) }",
+            "重载函数 'g' 作为函数类型实参存在歧义",
+        );
+    }
+
+    // w130b：更具体重载消歧后（`f(g, Sub())`）合法，不误报歧义。
+    #[test]
+    fn test_w130b_overload_fn_arg_specific_ok() {
+        assert_ok(
+            "open class Base {}\nopen class Sub <: Base {}\n\
+             func f(a: (Base) -> Int64, b: Sub) {}\n\
+             func f(a: (Sub) -> Int64, b: Base) {}\n\
+             func g(a: Base): Int64 { 1 }\n\
+             func g(a: Sub): Int64 { 2 }\n\
+             main() { f(g, Sub()); println(\"ok\") }",
+        );
+    }
+
+    // w133a：单引号 CharLit 是 1 字符 String；隐式转 Rune 仅限
+    // 「初始化 / 赋值 / 模式」三处惰性上下文。
+    #[test]
+    fn test_w133a_charlit_rune_conversion_ok() {
+        assert_ok("main() { let r: Rune = 'a' }");
+        assert_ok("main() { var r: Rune = 'a'; r = 'b' }");
+        assert_ok("const C: Rune = 'z'\nmain() { }");
+        assert_ok("main() { let r: Rune = \"a\" }");
+        assert_ok("struct S { let r: Rune = 'a' }\nmain() { }");
+        assert_ok("main() { let r: Rune = 'a'; match (r) { case 'a' => 1; case _ => 0 } }");
+        // 单引号字面量本身按 String 使用。
+        assert_ok("main() { let s = 'a'; let n = s.size }");
+        assert_ok("main() { let s: String = 'a' }");
+        // r 前缀字面量保持 Rune（与 String 选择子不可混用）。
+        assert_ok("main() { let r: Rune = r'a' }");
+    }
+
+    #[test]
+    fn test_w133a_charlit_no_conversion_contexts_err() {
+        // 数组元素 / 元组解构不转换（expr_check 直接报类型不匹配）。
+        assert_err("main() { let a: Array<Rune> = ['a'] }", "不匹配");
+        assert_err("main() { let (a, b): (Rune, Int64) = ('a', 1) }", "不匹配");
+        // 实参 / 返回 / 构造参数不转换由 sema 调用/返回/构造匹配 pass 拒收，
+        // 见 conformance 与 b133a 探针（n01/n02/n05），此处不重复断言。
+        // 多字符字符串不能转 Rune。
+        assert_err("main() { let r: Rune = \"ab\" }", "不匹配");
+        // String 主体下 r 前缀模式不可用。
+        assert_err(
+            "main() { let s = 'a'; match (s) { case r'a' => 1; case _ => 0 } }",
+            "不一致",
         );
     }
 }

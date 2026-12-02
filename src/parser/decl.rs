@@ -19,6 +19,53 @@ fn ut_has(attrs: &[String], name: &str) -> bool {
     attrs.iter().any(|a| a == name)
 }
 
+/// w123a：从声明属性名提取 `@OverflowSaturating` / `@OverflowWrapping`
+/// （声明级溢出策略粒度；未标注返回 None）。
+fn overflow_attr_of(attrs: &[String]) -> Option<crate::ast::OverflowAttr> {
+    let mut found = None;
+    for a in attrs {
+        match a.as_str() {
+            "OverflowSaturating" => found = Some(crate::ast::OverflowAttr::Saturating),
+            "OverflowWrapping" => found = Some(crate::ast::OverflowAttr::Wrapping),
+            _ => {}
+        }
+    }
+    found
+}
+
+impl Parser {
+    /// w123a：登记函数声明上的溢出策略属性（按函数名，供 lowering 逐函数选择）。
+    fn record_overflow_attr(&mut self, name: &str, attrs: &[String]) {
+        if let Some(m) = overflow_attr_of(attrs) {
+            self.attr_meta.overflow_funcs.insert(name.to_string(), m);
+        }
+    }
+
+    /// w124a：消费成员位（struct / enum / extend）的 `@OverflowSaturating` /
+    /// `@OverflowWrapping` 属性名。仅消费这两个名字，其它 `@Name` 保持既有路径
+    /// （如 `@Derive*` 由 `parse_member_modifiers` 处理），避免改变无关成员属性
+    /// 的解析行为。
+    fn parse_member_overflow_attrs(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while self.check(&Token::At) {
+            let is_overflow = matches!(
+                self.peek_at(1),
+                Some(Token::Ident(n))
+                    if n == "OverflowSaturating" || n == "OverflowWrapping"
+            );
+            if !is_overflow {
+                break;
+            }
+            self.advance(); // @
+            match self.advance_ident() {
+                Some(n) => out.push(n),
+                None => break,
+            }
+        }
+        out
+    }
+}
+
 /// 返回类型是否为 `Unit`（未书写返回类型视为 `Unit`）。
 fn ut_ret_is_unit(ret: &Option<Type>) -> bool {
     match ret {
@@ -242,6 +289,10 @@ pub(crate) struct MemberModifiers {
     pub derive_exclude: bool,
     /// w100a：成员声明前的 `@DeriveInclude`（属性加入派生）。
     pub derive_include: bool,
+    /// w113a：成员位 `@DeriveOrder[a, b, ...]` 的顺序列表。cjc 允许把 `@DeriveOrder`
+    /// 写在成员上（等价于声明位），此前成员位参数被整体跳过 → 合法顺序被忽略、
+    /// 非法（未列全/重复）也不拒。这里记录下来由类型声明回填并校验。
+    pub derive_order: Option<Vec<String>>,
 }
 
 /// w27c 3.2.3.1(4)：解析期顶层声明的**跨类别顺序**记录。
@@ -494,9 +545,12 @@ impl Parser {
                         "DeriveInclude" => m.derive_include = true,
                         _ => {}
                     }
-                    // 可选 `[...]` / `(...)` 参数，整体平衡跳过。
+                    // 可选 `[...]` / `(...)` 参数，整体平衡跳过；w113a：成员位
+                    // `@DeriveOrder[a, b, ...]` 的标识符列表需保留（供回填校验）。
                     if self.check(&Token::LBracket) || self.check(&Token::LParen) {
                         let mut depth = 0i32;
+                        let want_order = name == "DeriveOrder";
+                        let mut order: Vec<String> = Vec::new();
                         loop {
                             match self.advance() {
                                 Some(Token::LParen)
@@ -510,9 +564,15 @@ impl Parser {
                                         break;
                                     }
                                 }
+                                Some(Token::Ident(n)) if want_order && depth == 1 => {
+                                    order.push(n);
+                                }
                                 Some(_) => {}
                                 None => break,
                             }
+                        }
+                        if want_order {
+                            m.derive_order = Some(order);
                         }
                     }
                 }
@@ -678,6 +738,11 @@ impl Parser {
             self.advance(); // public
             self.advance(); // package
             let name = self.parse_package_dotted_name()?;
+            if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
+            }
             package_name = Some(name);
         }
         // protected package 仅在紧跟 package 时才按包声明处理；
@@ -715,6 +780,11 @@ impl Parser {
                     "根包不能被 protected 修饰（11.1.1）".to_string(),
                 ));
             }
+            if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
+            }
             package_name = Some(name);
         } else if self.check(&Token::Package) {
             self.advance();
@@ -735,6 +805,11 @@ impl Parser {
                     }
                 };
                 name = format!("{}.{}", name, part);
+            }
+            if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
             }
             package_name = Some(name);
         }
@@ -765,6 +840,11 @@ impl Parser {
                 };
                 name = format!("{}.{}", name, part);
             }
+            if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
+            }
             package_name = Some(name);
         }
         if self.check(&Token::Package) {
@@ -786,6 +866,11 @@ impl Parser {
                     }
                 };
                 name = format!("{}.{}", name, part);
+            }
+            if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
             }
             package_name = Some(name);
         }
@@ -914,7 +999,12 @@ impl Parser {
                     };
                     name = format!("{}.{}", name, part);
                 }
-                package_name = Some(name);
+                if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
+            }
+            package_name = Some(name);
                 continue;
             } else {
                 None
@@ -1210,6 +1300,8 @@ impl Parser {
                         ) {
                             return self.bail(ParseError::Message(msg));
                         }
+                        // w123a：登记声明级溢出策略（逐函数生效）。
+                        self.record_overflow_attr(&f.name, &decl_attrs);
                         functions.push(f)
                     }
                     // cjc: unsafe func — 忽略 unsafe 修饰符，当普通函数处理
@@ -1241,6 +1333,8 @@ impl Parser {
                             ) {
                                 return self.bail(ParseError::Message(msg));
                             }
+                            // w123a：声明级溢出策略（unsafe func 同样适用）。
+                            self.record_overflow_attr(&f.name, &decl_attrs);
                             functions.push(f)
                         } else {
                             let tok = self.advance().unwrap_or(Token::Semicolon);
@@ -1315,13 +1409,17 @@ impl Parser {
                                 "main 函数不能带有可见性修饰符（A.2.3.12）".to_string(),
                             ));
                         }
-                        functions.push(self.parse_main_function(visibility)?);
+                        // w123a：`@OverflowSaturating main()` 等声明级溢出策略。
+                        let mf = self.parse_main_function(visibility)?;
+                        self.record_overflow_attr(&mf.name, &decl_attrs);
+                        functions.push(mf);
                     }
                     // cjc: const func — const 作为函数前缀（常量求值语义）
                     Some(Token::Const) if matches!(self.peek_next(), Some(Token::Func)) => {
                         self.advance(); // consume const
                         let mut f = self.parse_function_with_visibility(visibility)?;
                         f.is_const = true;
+                        self.record_overflow_attr(&f.name, &decl_attrs);
                         functions.push(f)
                     }
                     // cjc: 顶层常量 let/var/const name: Type = expr
@@ -1384,11 +1482,20 @@ impl Parser {
             // w27c：登记本轮新增的顶层声明（按类别增量决定种类与起始下标）。
             // 本轮成功解析了一个顶层声明，下一轮开始前须校验 end 分隔。
             need_end = true;
+            // w119c：本位置在统一顶层声明序中的序号；用于给类/结构体打
+            // decl_order 标记（跨类别静态字段初始化序判定）。
+            let decl_seq = decl_order.len();
             if constants.len() > n_before.7 {
                 decl_order.push(TopDeclIdx::Const(n_before.7));
             } else if structs.len() > n_before.0 {
+                for sd in &mut structs[n_before.0..] {
+                    sd.decl_order = decl_seq;
+                }
                 decl_order.push(TopDeclIdx::Struct(n_before.0));
             } else if classes.len() > n_before.2 {
+                for cd in &mut classes[n_before.2..] {
+                    cd.decl_order = decl_seq;
+                }
                 decl_order.push(TopDeclIdx::Class(n_before.2));
             } else if functions.len() > n_before.4 {
                 decl_order.push(TopDeclIdx::Func(n_before.4));
@@ -1403,6 +1510,61 @@ impl Parser {
             }
         }
         functions.extend(self.pending_struct_methods.drain(..));
+        // w119c 11.1.3(15)：禁止导入当前包自身的声明（cjc 1.0.5 报
+        // "package 'P' should not import itself"）。单文件可判定：显式
+        // package 声明 + 导入包路径与当前包路径完全相同。
+        //   - `import p1.x` / `import p1.x as y`：包路径为除末段外的前缀；
+        //   - `import p1.*` / `import p1.{...}`：包路径即 module_path（分组写法
+        //     parser 仅保留首段，故按 module_path 判断）；
+        //   - 单段 `import p1`：cjc 视为导入包自身（实测拒收），按 module_path 判。
+        // SEPARATE-FILE 规格（harness 将多包片段并入一个源文件）的 package_name
+        // 只反映首段，导入的是后续片段声明的包，跳过以免误判。
+        if let Some(pkg) = package_name.as_deref() {
+            if !self.source.contains("SEPARATE-FILE") {
+                let pkg_segs: Vec<&str> = pkg.split('.').collect();
+                for imp in &imports {
+                    let imported_pkg: Vec<&str> = if imp.wildcard
+                        || imp.items.is_some()
+                        || imp.module_path.len() == 1
+                    {
+                        imp.module_path.iter().map(|s| s.as_str()).collect()
+                    } else {
+                        imp.module_path[..imp.module_path.len() - 1]
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect()
+                    };
+                    if imported_pkg == pkg_segs {
+                        return self.bail(ParseError::Message(format!(
+                            "包 '{}' 不能导入自身（11.1.3(15)）",
+                            pkg
+                        )));
+                    }
+                    // w129b：完全分组写法（`import {a.b.X, c.*}`，module_path 为空）
+                    // 按各项路径判定：项路径去掉末段（声明名 / 通配符）即导入包路径。
+                    if imp.module_path.is_empty() {
+                        if let Some(items) = &imp.items {
+                            for it in items {
+                                let segs: Vec<&str> = it.split('.').collect();
+                                let pkg_part: Vec<&str> = match segs.last() {
+                                    Some(&"*") => segs[..segs.len() - 1].to_vec(),
+                                    Some(_) if segs.len() >= 2 => {
+                                        segs[..segs.len() - 1].to_vec()
+                                    }
+                                    _ => segs.clone(),
+                                };
+                                if pkg_part == pkg_segs {
+                                    return self.bail(ParseError::Message(format!(
+                                        "包 '{}' 不能导入自身（11.1.3(15)）",
+                                        pkg
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // w27c 3.2.3.1(4)：顶层变量必须在声明之前使用（函数/结构体/类体引用其后声明的
         // 顶层变量即非法）。仅无 import / 无 package 的单文件程序判定，std 与多文件不受影响。
         if imports.is_empty() && package_name.is_none() {
@@ -1583,6 +1745,11 @@ impl Parser {
                 }
             }
         }
+        // w127b：把本文件 `public type` 别名名持久化到 AST 元数据，供跨包可见性
+        // 判定（internal 默认别名跨包不可见，2.4.1(15)）。
+        for (n, _) in &public_type_aliases {
+            self.attr_meta.public_type_aliases.insert(n.clone());
+        }
         Ok(Program {
             attr_meta: std::mem::take(&mut self.attr_meta),
             package_name,
@@ -1667,47 +1834,75 @@ impl Parser {
         self.expect(Token::Import)?;
 
         // cjc 也允许完全分组写法：import {a.b.*, c.d.E}
-        // （本编译器不做真实导入解析，保留第一条路径即可保证语法通过）
+        // w129b：此前只保留首项路径、丢弃其余项，导致跨包可见性校验把合法
+        // 分组导入误判为“未导入”（03 scopes a02/a04、10_overloading a12）。
+        // 现按点分项完整登记到 items（module_path 置空，消费方按
+        // `module_path + item` 逐项解析）；项别名（`X as Y`）照旧追加为裸项。
         if self.check(&Token::LBrace) {
             self.advance();
-            let mut first_path: Vec<String> = Vec::new();
+            let mut items: Vec<String> = Vec::new();
             loop {
                 if self.check(&Token::RBrace) {
                     break;
                 }
-                let part = match self.advance() {
-                    Some(Token::Ident(n)) => n,
-                    Some(Token::Star) => "*".to_string(),
-                    Some(tok) => {
-                        return self
-                            .bail(ParseError::UnexpectedToken(tok, "导入项名称".to_string()))
+                let mut segs: Vec<String> = Vec::new();
+                loop {
+                    match self.advance() {
+                        Some(Token::Ident(n)) => segs.push(n),
+                        Some(Token::Internal) => segs.push("internal".to_string()),
+                        Some(Token::Star) => segs.push("*".to_string()),
+                        Some(tok) => {
+                            return self.bail(ParseError::UnexpectedToken(
+                                tok,
+                                "导入项名称".to_string(),
+                            ))
+                        }
+                        None => return self.bail(ParseError::UnexpectedEof),
                     }
-                    None => return self.bail(ParseError::UnexpectedEof),
-                };
-                if first_path.is_empty() {
-                    first_path.push(part);
+                    if self.check(&Token::Dot) {
+                        self.advance();
+                        continue;
+                    }
+                    break;
                 }
-                if self.check(&Token::Dot) {
+                items.push(segs.join("."));
+                if self.check(&Token::As) {
                     self.advance();
-                    continue;
-                }
-                // 该项结束，跳过后续项
-                while !self.check(&Token::Comma) && !self.check(&Token::RBrace) {
-                    if self.advance().is_none() {
-                        break;
+                    match self.advance() {
+                        Some(Token::Ident(alias)) => items.push(alias),
+                        Some(tok) => {
+                            return self.bail(ParseError::UnexpectedToken(
+                                tok,
+                                "导入别名".to_string(),
+                            ))
+                        }
+                        None => return self.bail(ParseError::UnexpectedEof),
                     }
                 }
                 if self.check(&Token::Comma) {
                     self.advance();
+                    // 允许尾随逗号
+                    if self.check(&Token::RBrace) {
+                        break;
+                    }
+                } else {
+                    break;
                 }
             }
             self.expect(Token::RBrace)?;
+            // w129b：`import {}` 空分组非法（cjc: "expected a name after this, found '}'"）。
+            if items.is_empty() {
+                return self.bail(ParseError::Message(
+                    "分组导入项不能为空（11.1.3.4）".to_string(),
+                ));
+            }
             if self.check(&Token::Semicolon) {
                 self.advance();
             }
             return Ok(Import {
-                module_path: first_path,
-                items: None,
+                module_path: Vec::new(),
+                items: Some(items),
+                wildcard: false,
                 alias: None,
                 visibility,
             });
@@ -1739,6 +1934,7 @@ impl Parser {
                 return Ok(Import {
                     module_path,
                     items: None,
+                    wildcard: true,
                     alias: None,
                     visibility,
                 });
@@ -1805,6 +2001,7 @@ impl Parser {
                 return Ok(Import {
                     module_path,
                     items: Some(items),
+                    wildcard: false,
                     alias: None,
                     visibility,
                 });
@@ -1835,6 +2032,7 @@ impl Parser {
         Ok(Import {
             module_path,
             items: None,
+            wildcard: false,
             alias,
             visibility,
         })
@@ -1884,10 +2082,12 @@ impl Parser {
                     init: Expr::TupleIndex {
                         object: Box::new(init.clone()),
                         index: i as u32,
+                        from_source: false,
                     },
                     visibility: visibility.clone(),
                     is_mut,
                     is_const,
+                    file_id: 0,
                 })
                 .collect());
         }
@@ -1933,6 +2133,7 @@ impl Parser {
             visibility,
             is_mut,
             is_const,
+            file_id: 0,
         }])
     }
 
@@ -2077,7 +2278,8 @@ impl Parser {
         // w100a：取走本声明的 `@Derive[...]` 名单与 `@DeriveOrder[...]`，
         // 避免上一声明的派生状态泄漏到此处。
         let derive_names: Vec<String> = std::mem::take(&mut self.last_attr_derives);
-        let derive_order: Option<Vec<String>> = self.last_attr_derive_order.take();
+        // w113a：可变——成员位 `@DeriveOrder` 会在成员循环中回填。
+        let mut derive_order: Option<Vec<String>> = self.last_attr_derive_order.take();
 
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
@@ -2178,7 +2380,21 @@ impl Parser {
                 continue;
             }
             // 成员修饰符可任意顺序组合（public static var / static public var / ...）
+            // w124a：成员位口水位属性（@OverflowSaturating/@OverflowWrapping）。
+            let member_overflow_attrs = self.parse_member_overflow_attrs();
             let mods = self.parse_member_modifiers();
+            // w113a：成员位 `@DeriveOrder[...]` 等价于声明位顺序，回填到类型级；
+            // cjc：重复应用（声明位 + 成员位，或两个成员位）报
+            // 「DeriveOrder should be only applied once」。
+            if let Some(member_order) = mods.derive_order.clone() {
+                if derive_order.is_some() {
+                    return self.bail(ParseError::UnexpectedToken(
+                        Token::Ident("DeriveOrder".to_string()),
+                        "DeriveOrder should be only applied once".to_string(),
+                    ));
+                }
+                derive_order = Some(member_order);
+            }
             // cjc 兼容: struct 主构造函数 StructName(var a: T, var b: U) { } — 参数即字段
             if matches!(self.peek(), Some(Token::Ident(ref n)) if n == &name)
                 && matches!(self.peek_next(), Some(Token::LParen))
@@ -2250,7 +2466,7 @@ impl Parser {
                         || self.check(&Token::Private)
                         || self.check(&Token::Protected)
                         || self.check(&Token::Internal);
-                    let param_vis = if has_vis {
+                    let mut param_vis = if has_vis {
                         let v = match self.peek() {
                             Some(Token::Public) => crate::ast::Visibility::Public,
                             Some(Token::Private) => crate::ast::Visibility::Private,
@@ -2276,6 +2492,11 @@ impl Parser {
                         ));
                     }
                     let is_member = has_var_let;
+                    // w125b（2.1.10.4(4)）：主构造的成员变量参数无访问修饰符时缺省为
+                    // internal（包内可见），而非 public；合成的实例字段承此可见性。
+                    if !has_vis && is_member {
+                        param_vis = crate::ast::Visibility::Internal;
+                    }
                     let param_name = match self.advance_ident() {
                         Some(n) => n,
                         None => {
@@ -2559,7 +2780,10 @@ impl Parser {
                 if !func.name.contains('.') {
                     func.name = format!("{}.{}", name, func.name);
                 }
-                // 添加隐式 self 参数（静态成员函数没有接收者）
+                // w124a：struct 成员方法的声明级溢出策略。
+                if !member_overflow_attrs.is_empty() {
+                    self.record_overflow_attr(&func.name, &member_overflow_attrs);
+                }
                 let has_self = func
                     .params
                     .iter()
@@ -2934,6 +3158,7 @@ impl Parser {
         self.pending_struct_methods.extend(methods);
 
         Ok(StructDef {
+            decl_order: 0,
             visibility,
             name,
             type_params,
@@ -3097,6 +3322,12 @@ impl Parser {
                 });
             }
         }
+        // w125b（2.1.11.1(1)）：`enum E<T> <: I where T <: I { ... }` — genericConstraints
+        // 也可位于父接口列表之后。此前仅解析了 `<:` 之前的 where，此处补上 `<:` 之后的。
+        if !had_where_before_super && self.check(&Token::Where) {
+            let where_after_super = self.parse_where_clause()?;
+            constraints.extend(where_after_super);
+        }
         self.expect(Token::LBrace)?;
         let mut variants = Vec::new();
         let mut props: Vec<crate::ast::PropDef> = Vec::new();
@@ -3113,6 +3344,8 @@ impl Parser {
                 continue;
             }
             // cjc 兼容: enum 成员修饰符可任意顺序（如 public operator func）
+            // w124a：成员位溢出策略属性。
+            let member_overflow_attrs = self.parse_member_overflow_attrs();
             let mods = self.parse_member_modifiers();
             // cjc 兼容: enum 内部 prop 声明，保留声明并脱糖为 __get_/__set_ 方法，
             // 以便语义检查（接口属性规则 6.2.4.1(6)/(7)）与代码生成。
@@ -3291,6 +3524,10 @@ impl Parser {
                 self.receiver_name = prev_receiver;
                 if !func.name.contains('.') {
                     func.name = format!("{}.{}", name, func.name);
+                }
+                // w124a：enum 成员方法的声明级溢出策略。
+                if !member_overflow_attrs.is_empty() {
+                    self.record_overflow_attr(&func.name, &member_overflow_attrs);
                 }
                 let has_self = func
                     .params
@@ -3890,13 +4127,32 @@ impl Parser {
             Vec::new()
         };
         // 扩展目标可为普通类型名或类型关键字（extend Unit / Nothing / Tuple / Array<T> ...）
-        let target_type = match self.advance_type_name() {
+        // w133c：8.1(2) extendType 允许包限定的点分路径 `identifier DOT identifier`，
+        // 如 `extend a02.A { ... }`（限定符为包名最后一段）。此前只消费首段标识符，
+        // 随后在 Dot 处误报“期望 LBrace”。这里消费**至多一段**点分路径，取最后一段
+        // 作为被扩展类型名（cjwasm 的包符号模型按裸名登记类型）。
+        // cjc 1.0.5 实测：`extend b.C`（import a.b）接受；`extend a.b.C` 报
+        // “undeclared type name 'a'”；无 Dot 的 `extend a02 A` 报语法错。
+        let mut target_type = match self.advance_type_name() {
             Some(n) => n,
             None => {
                 let tok = self.advance().unwrap_or(Token::Semicolon);
                 return self.bail(ParseError::UnexpectedToken(tok, "类型名".to_string()));
             }
         };
+        if self.check(&Token::Dot) {
+            self.advance(); // Dot
+            match self.advance_type_name() {
+                Some(n) => target_type = n,
+                None => {
+                    let tok = self.advance().unwrap_or(Token::Semicolon);
+                    return self.bail(ParseError::UnexpectedToken(
+                        tok,
+                        "扩展目标路径段名".to_string(),
+                    ));
+                }
+            }
+        }
         // 目标类型的泛型实参 Array<T>（8.3：扩展泛型类型必须保留实参以便校验）
         let type_args = self.parse_opt_type_args()?.unwrap_or_default();
         // 可选: 实现的接口 (cjc: extend Type <: InterfaceName 或 <: InterfaceName<T>)
@@ -4025,6 +4281,8 @@ impl Parser {
                 continue;
             }
             // 成员修饰符可任意顺序组合（public static func / static public ...）
+            // w124a：扩展成员位溢出策略属性。
+            let member_overflow_attrs = self.parse_member_overflow_attrs();
             let mods = self.parse_member_modifiers();
             // 8.2：扩展成员不支持 open/override/redef 修饰符（无继承语义）。
             if mods.is_open || mods.is_override {
@@ -4234,6 +4492,10 @@ impl Parser {
             } else {
                 format!("{}.{}", target_type, func.name)
             };
+            // w124a：extend 成员方法的声明级溢出策略（按限定名登记）。
+            if !member_overflow_attrs.is_empty() {
+                self.record_overflow_attr(&method_name, &member_overflow_attrs);
+            }
             // 记录 static 修饰的扩展成员（10.1.1(3)/(6)）。
             if mods.is_static {
                 static_method_indices.push(methods.len());
@@ -5426,6 +5688,8 @@ impl Parser {
                 ) {
                     return self.bail(ParseError::Message(msg));
                 }
+                // w123a：类成员函数级溢出策略。
+                self.record_overflow_attr(&m_name, &member_attrs);
                 methods.push(crate::ast::ClassMethod {
                     override_,
                     has_override_kw: mods.has_override_kw,
@@ -5597,6 +5861,7 @@ impl Parser {
             supertype_args.push(("ToString".to_string(), Vec::new()));
         }
         let mut class_def = crate::ast::ClassDef {
+            decl_order: 0,
             visibility,
             name,
             type_params,
@@ -7604,5 +7869,46 @@ main() {}
         ok("public type A = Int64\npublic type B = A\nmain() {}");
         // 同为非 public 别名合法。
         ok("type A = Int64\ntype B = A\nmain() {}");
+    }
+
+    #[test]
+    fn test_w124a_member_overflow_attrs_registered() {
+        // w124a：struct / enum / extend 成员方法上的 @OverflowSaturating /
+        // @OverflowWrapping 须按限定名登记到 AttrMeta.overflow_funcs。
+        let prog = parse_source_ast(
+            "struct S {\n\
+             \x20   @OverflowSaturating\n\
+             \x20   func plus(b: Int64): Int64 { b }\n\
+             \x20   func plain(b: Int64): Int64 { b }\n\
+             }\n\
+             enum E {\n\
+             \x20   | A\n\
+             \x20   @OverflowWrapping\n\
+             \x20   func mul(x: Int64): Int64 { x }\n\
+             }\n\
+             extend Int64 {\n\
+             \x20   @OverflowSaturating\n\
+             \x20   func plusSat(b: Int64): Int64 { this + b }\n\
+             }\n\
+             main() {}\n",
+        )
+        .expect("parse ok");
+        let f = &prog.attr_meta.overflow_funcs;
+        assert_eq!(
+            f.get("S.plus"),
+            Some(&crate::ast::OverflowAttr::Saturating),
+            "struct 成员方法应登记饱和策略"
+        );
+        assert_eq!(
+            f.get("E.mul"),
+            Some(&crate::ast::OverflowAttr::Wrapping),
+            "enum 成员方法应登记回绕策略"
+        );
+        assert_eq!(
+            f.get("Int64.plusSat"),
+            Some(&crate::ast::OverflowAttr::Saturating),
+            "extend 成员方法应按限定名登记饱和策略"
+        );
+        assert!(!f.contains_key("S.plain"), "未标注成员方法不应登记");
     }
 }

@@ -607,10 +607,23 @@ impl Parser {
         }
         while self.check(&Token::At) {
             self.advance(); // @
-            let attr_name = match self.advance_ident() {
+            let mut attr_name = match self.advance_ident() {
                 Some(n) => n,
                 None => return self.bail_at(ParseError::UnexpectedEof, self.at_prev()),
             };
+            // w124b：注解名允许限定路径（A.2.3.10(1) `@pkg.Mod.Name`，官方正例
+            // `@aux_01.Aux01[...]`）。逐段拼接为点分全名；后续内建名匹配不受影响
+            // （限定名不会等于 `C`/`Annotation` 等）。
+            while self.check(&Token::Dot) {
+                self.advance();
+                match self.advance_ident() {
+                    Some(seg) => {
+                        attr_name.push('.');
+                        attr_name.push_str(&seg);
+                    }
+                    None => return self.bail_at(ParseError::UnexpectedEof, self.at_prev()),
+                }
+            }
             // w63a：登记本声明的宏属性名（含带 `[...]` 参数的宏），供声明分派处
             // 做 unittest 宏的放置/冲突校验。
             self.pending_attr_names.push(attr_name.clone());
@@ -862,6 +875,83 @@ mod tests {
         let items = program.imports[0].items.as_ref().unwrap();
         for want in ["AuxTestA0201", "C1", "f", "f1"] {
             assert!(items.iter().any(|s| s == want), "missing item {}", want);
+        }
+    }
+
+    // w124b：注解名允许限定路径（A.2.3.10(1) `@pkg.Mod.Name`，官方正例
+    // `@aux_01.Aux01[...]`）。
+    #[test]
+    fn test_w124b_qualified_annotation_name() {
+        let source = "package p\n@aux_01.Aux01[\"v\"]\nclass C {}\nmain() { }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        assert!(
+            program
+                .attr_meta
+                .used_decl_attrs
+                .iter()
+                .any(|(n, _)| n == "aux_01.Aux01"),
+            "qualified annotation name not recorded: {:?}",
+            program.attr_meta.used_decl_attrs
+        );
+    }
+
+    // w133c：8.1(2) extendType 允许包限定的点分路径
+    // `identifier DOT identifier`，如 `extend a02.A { ... }`。
+    // 被扩展类型取路径最后一段（cjwasm 的包符号模型按裸名登记类型）。
+    #[test]
+    fn test_w133c_dotted_extend_target() {
+        let source = "package p\nimport a.b\nextend b.C {\n    func f(): Int64 { 1 }\n}\nmain() { }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        assert_eq!(program.extends.len(), 1);
+        assert_eq!(program.extends[0].target_type, "C");
+    }
+
+    // w133c：无中间 Dot 的 `extend a02 A {}` 仍须拒收（官方负例 08_01_a02_05）。
+    #[test]
+    fn test_w133c_dotted_extend_requires_dot() {
+        let source = "package p\nimport a02.A\nextend a02 A {}\nmain() { }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        assert!(parser.parse_program().is_err());
+    }
+
+    // w133c：cjc 1.0.5 只接受单段包名限定（`b.C`），完整路径 `a.b.C` 报
+    // "undeclared type name 'a'"；解析器保持同样的至多一段点分形态。
+    #[test]
+    fn test_w133c_dotted_extend_single_segment_only() {
+        let source = "package p\nimport a.b\nextend a.b.C {}\nmain() { }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        assert!(parser.parse_program().is_err());
+    }
+
+    // w124b：限定类型名可带类型实参（A.2.4(8) `pkg.Type<T>`，官方正例
+    // `package11.Class2<IntNative>`）。
+    #[test]
+    fn test_w124b_qualified_type_with_type_args() {
+        let source = "package p\nimport package11\nmain() { var v2: package11.Class2<IntNative> }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        let stmt = &program.functions[0].body[0];
+        match stmt {
+            crate::ast::Stmt::Var { ty: Some(ty), .. } => match ty {
+                crate::ast::Type::Qualified(path) => assert_eq!(
+                    path,
+                    &vec!["package11".to_string(), "Class2".to_string()]
+                ),
+                other => panic!("期望限定类型，实际 {:?}", other),
+            },
+            other => panic!("期望 var 声明，实际 {:?}", other),
         }
     }
 
@@ -4581,6 +4671,34 @@ main() {
         assert_eq!(program.imports.len(), 1);
         let items = program.imports[0].items.as_ref().expect("分组导入项");
         assert_eq!(items, &vec!["macros.*".to_string(), "assert.Assert".to_string()]);
+    }
+
+    // w129b：完全分组写法 `import {a.b.*, c.d.E, p.F as G}` 须完整保留各项
+    // （此前只保留首项路径，跨包可见性校验因此误报“未导入”）。
+    #[test]
+    fn test_w129b_leading_brace_group_import_items() {
+        let program = parse_ok("package p\nimport {a.b.*, c.d.E, p2.F as G}\nmain() { }");
+        assert_eq!(program.imports.len(), 1);
+        let imp = &program.imports[0];
+        assert!(imp.module_path.is_empty(), "完全分组写法的 module_path 应为空");
+        let items = imp.items.as_ref().expect("分组导入项");
+        for want in ["a.b.*", "c.d.E", "p2.F", "G"] {
+            assert!(items.iter().any(|s| s == want), "missing item {}", want);
+        }
+    }
+
+    // w129b：`import {}` 空分组非法（cjc 实测 "expected a name after this, found '}'"）。
+    #[test]
+    fn test_w129b_empty_group_import_rejected() {
+        assert!(parse_err("package p\nimport {}\nmain() { }"));
+    }
+
+    // w129b：完全分组写法中后续项导入本包声明 → 自导入非法（11.1.3(15)）。
+    #[test]
+    fn test_w129b_leading_brace_group_self_import_rejected() {
+        assert!(parse_err("package p\nimport {a.b.X, p.Y}\nmain() { }"));
+        // 仅导入其它包时不应误报。
+        assert!(!parse_err("package p\nimport {a.b.X, c.d.Y}\nmain() { }"));
     }
 
     #[test]
