@@ -14,7 +14,7 @@ CJWasm 将仓颉源代码编译为 WASM 字节码：源码解析为 AST 后降�
 - ✅ **示例覆盖率**: 40/40 系统测试通过 (100%)，0 WASM 验证错误
 - ✅ **代码量**: ~130,900 行 Rust 代码（含测试）
 - ✅ **AST 节点**: 117 个（Expr: 58, Stmt: 17, Pattern: 11, Type: 31）
-- ✅ **CHIR 优化器**: 小函数内联 + 冗余局部变量消除，重负载基准 wasmtime 1.44x 加速（2026-11-26 实测）
+- ✅ **CHIR 优化器**: 小函数内联 + 冗余局部变量消除 pass 已实现（近期 lowering 重构后对小函数失配待复效，见「CHIR 优化效果」）
 
 ## 官方测试套件兼容性
 
@@ -538,36 +538,62 @@ CJWasm 编译速度和输出大小与仓颉原生编译器 (cjc) 的对比：
 
 | 指标 | cjwasm | cjc | 倍率 |
 |------|--------|-----|------|
-| 编译速度（小规模） | ~5.4ms | ~184ms | **~34x 快** |
-| 编译速度（中规模） | ~6.4ms | ~189ms | **~29x 快** |
-| 输出大小（小规模） | 8.2 KB | 1034 KB | **~126x 小** |
-| 输出大小（中规模） | 9.2 KB | 1036 KB | **~113x 小** |
+| 编译速度（小规模，27 行） | ~3.8ms | ~156.6ms | **~41x 快** |
+| 编译速度（中规模，109 行） | ~4.7ms | ~163.8ms | **~35x 快** |
+| 输出大小（小规模） | 44.9 KB | 1034 KB | **~23x 小** |
+| 输出大小（中规模） | 47.8 KB | 1035 KB | **~22x 小** |
+| 输出大小（大规模，6570 源码） | 58.8 KB | 1055 KB | **~18x 小** |
+| 编译吞吐（大规模） | ~10600 行/秒 | — | — |
 
 > cjwasm 是轻量级前端编译器，仅生成 WASM 字节码；cjc 是完整原生编译器，生成含标准库的可执行文件。两者定位不同。
-> 测于 2026-11-26（Apple Silicon / Darwin 27，cjc 1.0.5，macOS 14.4 SDK sysroot）；端到端进程耗时口径。
+> 测于 2026-12-03（Apple M2 Ultra / Darwin 27，cjc 1.0.5，macOS 14.4 SDK sysroot，GC 树 `gc-wasmgc` 分支）；端到端进程耗时口径。
+> 注意：相较 2026-11-26 的旧数据（输出 8.2-9.2KB），WASM 输出变大是因为 RT 助手/Unicode 表等运行时设施随兼容性冲刺大幅扩充——这是把 5132 项 conformance 全绿换来的体积，压缩比仍在 18-23x。
 
 ### CHIR 优化效果
 
-在 `bench_heavy.cj`（100,000 次密集小函数调用：identity / double / square / addOne / Counter.get 等）上对比：
+`bench_heavy.cj`（1,000,000 次密集小函数调用：identity / double / square / addOne 等）当前实测：
 
 | 版本 | wasmtime 耗时 | WASM 大小 |
 |------|---------------|-----------|
-| CHIR + 优化（默认） | 13.84 ms | 9116 B |
-| CHIR 无优化（`NO_CHIR_OPT=1`） | 19.92 ms | 9132 B |
+| CHIR + 优化（默认） | 76.1 ms | 49348 B |
+| CHIR 无优化（`NO_CHIR_OPT=1`） | 76.4 ms | 49348 B（字节相同） |
 
-- **wasmtime（JIT）加速 1.44x** — JIT 会对两个版本都做本地优化，差异被部分抹平
-- 解释器模式（wasm-interp，无 JIT）更能反映指令级差异，但当前本机 wasm-interp 构建未含 WASI 支持，未能复测
+- 当前两版输出**字节相同**：`optimize_chir` 对该 fixture 零消除。
+- **根因已定位**：lowering 每个函数体前置参数 prologue（`lower.rs` splice）且 w81b 起语句被 `if(!__exc_flag)` 守卫包裹，`is_inlinable` 的「单语句体」判定永不满足——该 pass 需要适配新函数体形态后复效（两棵树同状，非 GC 树特有）。
+- 历史对照：2026-11-26 版本曾实测 wasmtime 1.44x 加速（13.84 vs 19.92ms，当时 fixture 为 100,000 次调用）。
 
 ### 运行时性能（wasmtime vs cjc native）
 
 | 规模 | wasmtime | cjc native | 比率 |
 |------|----------|------------|------|
-| 小规模（27 行） | 8.04 ms | 22.43 ms | wasm 2.8x 快 |
-| 中规模（109 行） | 8.23 ms | 22.21 ms | wasm 2.7x 快 |
-| 大规模（124 行） | 8.37 ms | 22.46 ms | wasm 2.7x 快 |
-| 高负载（89 行） | 13.76 ms | 73.95 ms | wasm 5.4x 快 |
+| 小规模（27 行） | 6.2 ms | 20.2 ms | wasm 3.2x 快 |
+| 中规模（109 行） | 6.0 ms | 20.2 ms | wasm 3.4x 快 |
+| 大规模（336 行） | 6.3 ms | 20.5 ms | wasm 3.3x 快 |
+| 高负载（bench_heavy，100 万次调用） | 74.3 ms | 63.4 ms | native 1.17x 快 |
 
-> 测于 2026-11-26（Apple Silicon / Darwin 27，cjc 1.0.5，macOS 14.4 SDK sysroot）；端到端进程耗时（含启动）：wasmtime 时间包含 JIT 编译开销，native 包含进程启动开销。
+> 测于 2026-12-03（Apple M2 Ultra / Darwin 27，cjc 1.0.5，macOS 14.4 SDK sysroot）；端到端进程耗时（含启动）：wasmtime 时间包含 JIT 编译开销，native 包含进程启动开销。
+> 小/中/大规模下 wasmtime 启动更轻所以占优；高负载下运行时间远大于启动开销，native 不再背负启动劣势，两者实际计算速度接近（差值 ≈ wasmtime 启动 ~11ms）。
+> 语义核验：bench_heavy 两工具链输出完全一致（996949316）。
+
+### WasmGC 模式基准（`--gc`）
+
+GC 树专用基准（`.compat-run/gc-bench/`，`run_gc.py --mode both --repeats 3`）：六类负载在 WasmGC 模式（`--gc`，对象为 GC 引用类型）与线性内存模式（默认，bump 分配器）下的同二进制对比，Node WasmGC host 纯执行耗时；六负载 N 由基准自选（stress 大 / std 小两档）。测于 2026-12-03，GC 树 `64d3556`。
+
+**GC 模式（stress 档）：**
+
+| 负载 | N | guest 耗时 | ns/op | 堆增量 | vs 线性模式同负载 |
+|------|---:|-----------:|------:|-------:|------------------|
+| churn（分配+覆写） | 4,000,000 | 44.47 ms | 11.1 | −0.3 MB | 快 ~1.5x |
+| survive（存活集） | 1,000,000 | 73.31 ms | 73.3 | +66.2 MB | 慢 ~2.1x |
+| cycles（引用环） | 1,000,000 | 16.05 ms | 16.1 | +1.4 MB | 快 ~1.4x |
+| mixed（混合负载） | 4,000,000 | 86.63 ms | 21.7 | +27.4 MB | 持平 |
+| control（纯算术对照） | 25,000,000 | 155.75 ms | 6.2 | +0.03 MB | 持平 |
+| strings（字符串） | 2,000,000 | 72.52 ms | 36.3 | +1.0 MB | 快 ~1.2x |
+
+- **语义核验**：全部 12 行（GC×6 + 线性×6）运行结果 checksum 与 cjc native 一致。
+- **内存对照**：GC 模式线性内存稳定在 4 页（对象全在 WasmGC 堆）；线性模式同负载 196-369 页（对象在线性内存中只增不减）。
+- **性能解读**：GC 模式除分配密集的 survive 外全面持平或更快——线性模式 bump 分配器分配本身更快（无需 GC 头/写 barrier），但代价是堆只增不减；GC 模式用 ~2x 的分配开销换来真实回收。cycles 快 1.4x 得益于引用环由 GC 处理，线性模式需手动断环。
+- cjc native 参照（同负载）：churn 364ms / survive 365ms / mixed 374ms / strings 436ms——WasmGC guest 明显快于 cjc 自身 GC 栈。
 
 运行完整基准测试：
 
@@ -608,7 +634,7 @@ cargo bench
 # 构建
 cargo build --release
 
-# 运行全部测试（2,188 个）
+# 运行全部测试（2,149 个）
 cargo test
 
 # 交互式测试菜单
