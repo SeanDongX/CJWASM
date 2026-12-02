@@ -19313,6 +19313,91 @@ fn local_var_types_full(params: &[Param], body: &[Stmt]) -> HashMap<String, Type
     map
 }
 
+/// w141b：为重载实参判定补登记「无标注、由字面量（或已登记变量）初始化」的
+/// 局部绑定推断类型。
+///
+/// `local_var_types_full` 只登记显式标注与构造调用；无标注的 `let x = 1.5`
+/// 因此对实参判定不可见（`func take(h: Float32)` + `take(x)` 漏拒）。cjc 规则：
+/// 无标注绑定的浮点字面量落地 Float64、整数字面量落地 Int64，带后缀字面量取
+/// 后缀类型；变量作初始化式时传递其已确定类型（`let y = x`）。仅推断原始标量，
+/// 其余形态（算术/调用结果等）保持不登记，避免误伤上下文定型（cjc 对
+/// `let x = a + 1.5` 的结果类型依赖 a 的类型，本处无精确建模）。
+fn augment_literal_binding_vars(stmts: &[Stmt], vars: &mut HashMap<String, Type>) {
+    fn inferred(e: &Expr, vars: &HashMap<String, Type>) -> Option<Type> {
+        match e {
+            Expr::Integer(_) | Expr::IntegerOverflow(..) => Some(Type::Int64),
+            Expr::IntegerSuffixed(_, s) => Some(s.ty()),
+            Expr::Float(_) => Some(Type::Float64),
+            Expr::Float32(_) => Some(Type::Float32),
+            Expr::FloatSuffixed(_, s) => Some(s.ty()),
+            Expr::Bool(_) => Some(Type::Bool),
+            Expr::Rune(_) => Some(Type::Rune),
+            Expr::String(_) | Expr::Interpolate(_) => Some(Type::String),
+            Expr::Unary {
+                op: crate::ast::UnaryOp::Neg,
+                expr,
+            } => inferred(expr, vars),
+            Expr::Call { name, .. } => primitive_ty_by_name(name),
+            Expr::Var(n) => vars.get(n).cloned(),
+            _ => None,
+        }
+    }
+    fn walk(
+        stmts: &[Stmt],
+        vars: &mut HashMap<String, Type>,
+        inserted: &mut HashSet<String>,
+        conflicts: &mut HashSet<String>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Let {
+                    pattern: Pattern::Binding(n),
+                    ty: None,
+                    value,
+                    ..
+                }
+                | Stmt::Var {
+                    pattern: Pattern::Binding(n),
+                    ty: None,
+                    value,
+                    ..
+                } => {
+                    if vars.contains_key(n) && !inserted.contains(n) {
+                        // 显式标注 / 形参 / 构造调用等已登记的确定类型。
+                        continue;
+                    }
+                    let Some(t) = inferred(value, vars) else { continue };
+                    if !is_scalar_scalar_ty(&t) {
+                        continue;
+                    }
+                    if let Some(old) = vars.get(n) {
+                        if *old != t {
+                            conflicts.insert(n.clone());
+                        }
+                    } else {
+                        vars.insert(n.clone(), t);
+                        inserted.insert(n.clone());
+                    }
+                }
+                Stmt::While { body, .. }
+                | Stmt::Loop { body }
+                | Stmt::UnsafeBlock { body }
+                | Stmt::For { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::WhileLet { body, .. } => walk(body, vars, inserted, conflicts),
+                Stmt::Expr(Expr::Block(body, _)) => walk(body, vars, inserted, conflicts),
+                _ => {}
+            }
+        }
+    }
+    let mut inserted: HashSet<String> = HashSet::new();
+    let mut conflicts: HashSet<String> = HashSet::new();
+    walk(stmts, vars, &mut inserted, &mut conflicts);
+    for c in conflicts {
+        vars.remove(&c);
+    }
+}
+
 /// 表达式在本地可确定的静态类型（保守：无法确定时返回 None）。
 fn static_expr_type(e: &Expr, vars: &HashMap<String, Type>) -> Option<Type> {
     match e {
@@ -32320,6 +32405,9 @@ fn check_overload_candidate_types(program: &Program, errors: &mut Vec<SemanticEr
 
     let scan = |params: &[Param], body: &[Stmt], errors: &mut Vec<SemanticError>| {
         let mut vars = local_var_types_full(params, body);
+        // w141b：补登记无标注字面量绑定的推断类型，使 `let x = 1.5; take(x)`
+        // 参与实参类型匹配（cjc 拒收 Float64 → Float32 实参）。
+        augment_literal_binding_vars(body, &mut vars);
         // 未被局部定义遮蔽的顶层常量/变量也参与实参类型推断（如以全局 i8/f64 作实参）。
         let mut local_defs: HashSet<String> = HashSet::new();
         collect_local_def_names(body, &mut local_defs);
@@ -42275,6 +42363,22 @@ mod tests {
             Ok(()) => panic!("非法程序未被拒绝: {}", source),
             Err(errs) => errs,
         }
+    }
+
+    // w141b：无标注字面量绑定的实参类型通道（check_overload_candidate_types）。
+    #[test]
+    fn test_w141b_inferred_literal_binding_arg_channel() {
+        // 无标注 `let x = 1.5` 的类型是 Float64，传 Float32 形参应拒收。
+        assert_invalid("func take(h: Float32) { }\nmain() { let x = 1.5; take(x) }");
+        assert_valid("func take(h: Float64) { }\nmain() { let x = 1.5; take(x) }");
+        // 整数字面量绑定落地 Int64，窄化实参拒收；带后缀字面量取后缀类型。
+        assert_invalid("func take(n: Int8) { }\nmain() { let n = 1; take(n) }");
+        assert_invalid("func take(n: Int32) { }\nmain() { let n = 1; take(n) }");
+        assert_valid("func take(n: UInt8) { }\nmain() { let n = 1u8; take(n) }");
+        // `let y = x` 传递已推断类型。
+        assert_invalid(
+            "func take(h: Float32) { }\nmain() { let x = 1.5; let y = x; take(y) }",
+        );
     }
 
     // b139b：命名实参构造重载歧义（check_ctor_call_ambiguity 命名实参通道）。

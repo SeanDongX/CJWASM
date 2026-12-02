@@ -3151,6 +3151,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // 无法虚派发到最派生默认实现（静态解析到该接口自身默认体，D2）。
     // 以接口名为 key 插入其父接口，供 is_subtype/resolve_class_method 沿链上溯。
     for it in &program.interfaces {
+        // w141c：登记接口名，供运算符重载降低区分「接口静态类型」（走虚派发）
+        // 与具体类/结构体（静态解析到自身 op_*）。
+        class_dispatch.iface_names.insert(it.name.clone());
         let e = class_dispatch.supers.entry(it.name.clone()).or_insert_with(Vec::new);
         // w75b（项 4）：接口类型参数名同样登记，供方法模板签名代入。
         class_dispatch

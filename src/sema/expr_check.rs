@@ -4237,6 +4237,144 @@ fn collect_type_methods_props(
     (methods, props)
 }
 
+/// w141a：String 内建方法形参类别（cjc 1.0.5 实测）。
+#[derive(Clone, Copy, PartialEq)]
+enum StrParamKind {
+    /// 普通 `String` 形参（字符串插值亦为 String）。
+    Str,
+    /// `Int64` 形参（整数字面量可适配；本检查对整数族保守放宽）。
+    Int64,
+    /// `indexOf/lastIndexOf` 首参：`String | UInt8`（整数字面量可适配 UInt8）。
+    U8OrStr,
+    /// `trimStart/trimEnd` 的 `Array<Rune>` 集合（cjc 亦接受单个/多个 Rune 与 String）。
+    RuneSet,
+}
+
+impl StrParamKind {
+    fn accepts(self, ty: &Ty) -> bool {
+        use StrParamKind::*;
+        let is_int = matches!(
+            ty,
+            Ty::Int8
+                | Ty::Int16
+                | Ty::Int32
+                | Ty::Int64
+                | Ty::IntNative
+                | Ty::UInt8
+                | Ty::UInt16
+                | Ty::UInt32
+                | Ty::UInt64
+                | Ty::UIntNative
+        );
+        match self {
+            Str => matches!(ty, Ty::String | Ty::Unknown),
+            Int64 => is_int || matches!(ty, Ty::IntLit | Ty::Unknown),
+            U8OrStr => is_int || matches!(ty, Ty::String | Ty::IntLit | Ty::Unknown),
+            RuneSet => match ty {
+                Ty::String | Ty::Rune | Ty::Unknown => true,
+                Ty::Array(inner) => matches!(inner.as_ref(), Ty::Rune | Ty::Unknown),
+                _ => false,
+            },
+        }
+    }
+
+    fn display(self) -> &'static str {
+        match self {
+            StrParamKind::Str => "Struct-String",
+            StrParamKind::Int64 => "Int64",
+            StrParamKind::U8OrStr => "UInt8",
+            StrParamKind::RuneSet => "Struct-Array<Rune>",
+        }
+    }
+}
+
+/// w141a：String 内建方法签名（位置形参元数区间 + 逐位置类别；变长时重复末项）。
+struct StrSig {
+    min: usize,
+    max: usize,
+    params: &'static [StrParamKind],
+    display: &'static str,
+}
+
+impl StrSig {
+    fn param_at(&self, i: usize) -> Option<StrParamKind> {
+        self.params.get(i).copied().or_else(|| {
+            if self.max == usize::MAX {
+                self.params.last().copied()
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// w141a：cjc 1.0.5 的 String 成员方法签名表（实测矩阵，见 batch-141 报告）。
+/// 返回 None 表示不在本表内（含 trim/toInt64/isBlank/padStart 等本地扩展别名），
+/// 由调用方保守放行。
+fn string_builtin_signature(method: &str) -> Option<StrSig> {
+    use StrParamKind::*;
+    let sig = match method {
+        "isEmpty" | "toString" | "hashCode" | "toArray" | "toRuneArray"
+        | "toAsciiLower" | "toAsciiUpper" | "trimAscii" | "trimAsciiStart"
+        | "trimAsciiEnd" | "lines" => StrSig {
+            min: 0,
+            max: 0,
+            params: &[],
+            display: "()",
+        },
+        // `size` 是属性：`size()` 非法（cjc：no matching function for operator '()'）。
+        "size" => StrSig {
+            min: 0,
+            max: 0,
+            params: &[],
+            display: "()",
+        },
+        "get" => StrSig {
+            min: 1,
+            max: 1,
+            params: &[Int64],
+            display: "(Int64)",
+        },
+        "startsWith" | "endsWith" | "contains" | "compare" | "count" | "removePrefix"
+        | "removeSuffix" => StrSig {
+            min: 1,
+            max: 1,
+            params: &[Str],
+            display: "(Struct-String)",
+        },
+        "replace" => StrSig {
+            min: 2,
+            max: 2,
+            params: &[Str, Str],
+            display: "(Struct-String, Struct-String)",
+        },
+        "indexOf" | "lastIndexOf" => StrSig {
+            min: 1,
+            max: 2,
+            params: &[U8OrStr, Int64],
+            display: "(Struct-String, Int64)",
+        },
+        // split(sep: String, maxSplits: Int64 = -1, removeEmpty: Bool = true)：
+        // 第三参数只允许命名传入（cjc 对 3 位置实参报缺 removeEmpty: 前缀）。
+        "split" => StrSig {
+            min: 1,
+            max: 2,
+            params: &[Str, Int64],
+            display: "(Struct-String, Int64, Bool)",
+        },
+        // cjc 实测：无参 trimStart()/trimEnd() 为恒等；亦接受单个/多个 Rune、
+        // Array<Rune> 与 String 实参。
+        "trimStart" | "trimEnd" => StrSig {
+            min: 0,
+            max: usize::MAX,
+            params: &[RuneSet],
+            display: "(Struct-Array<Rune>)",
+        },
+        _ => return None,
+    };
+    Some(sig)
+}
+
 fn collect_owner_members(program: &Program) -> HashMap<String, HashSet<String>> {
     let mut own: HashMap<String, HashSet<String>> = HashMap::new();
     let mut parents: HashMap<String, Vec<String>> = HashMap::new();
@@ -9346,14 +9484,9 @@ impl<'a> Checker<'a> {
                 let bind_ty = ann_ty.unwrap_or_else(|| {
                     // w122b：字段访问/方法调用结果拷贝出的本地 struct 绑定登记其
                     // 静态类型（let 不可变 → 后续 `f.x = v` 按不可变值拒收）。
-                    // w140b：`??` 链的静态类型回传以字面量标记表示 Option 载荷
-                    // （见 `Expr::NullCoalesce`），此形态保留原类型，避免把
-                    // `let x = nopt ?? (o ?? -9.0)` 误落地为 Float64 后
-                    // `x ?? 0.0` 被误拒。
-                    let t = match value {
-                        Expr::NullCoalesce { .. } => value_ty.clone(),
-                        _ => default_binding_ty(&value_ty),
-                    };
+                    // w141b：`??` 表达式的结果类型已修正为 Option 载荷（字面量载荷
+                    // 落地为默认类型），无需再为 NullCoalesce 保留字面量标记。
+                    let t = default_binding_ty(&value_ty);
                     // w135a：`let s = a.get(0)` 现得到 Option<elem>；若载荷为 struct，
                     // 仍按 w122b 口径登记该 struct 类型，使后续 `s.x = v` 按不可变值拒收
                     // （避免 Option 包装导致字段写检查失效）。
@@ -9491,14 +9624,9 @@ impl<'a> Checker<'a> {
                 let bind_ty = ann_ty.unwrap_or_else(|| {
                     // w122b：字段访问/方法调用结果拷贝出的本地 struct 绑定登记其
                     // 静态类型（let 不可变 → 后续 `f.x = v` 按不可变值拒收）。
-                    // w140b：`??` 链的静态类型回传以字面量标记表示 Option 载荷
-                    // （见 `Expr::NullCoalesce`），此形态保留原类型，避免把
-                    // `let x = nopt ?? (o ?? -9.0)` 误落地为 Float64 后
-                    // `x ?? 0.0` 被误拒。
-                    let t = match value {
-                        Expr::NullCoalesce { .. } => value_ty.clone(),
-                        _ => default_binding_ty(&value_ty),
-                    };
+                    // w141b：`??` 表达式的结果类型已修正为 Option 载荷（字面量载荷
+                    // 落地为默认类型），无需再为 NullCoalesce 保留字面量标记。
+                    let t = default_binding_ty(&value_ty);
                     // w135a：`let s = a.get(0)` 现得到 Option<elem>；若载荷为 struct，
                     // 仍按 w122b 口径登记该 struct 类型，使后续 `s.x = v` 按不可变值拒收
                     // （避免 Option 包装导致字段写检查失效）。
@@ -15592,6 +15720,99 @@ impl<'a> Checker<'a> {
         ));
     }
 
+    /// w141a：`String` 内建方法的实参元数/类型核验（cjc 1.0.5 实测签名矩阵）。
+    ///
+    /// 覆盖 cjc 1.0.5 中确定的 String 成员方法签名：
+    /// - `isEmpty/toString/hashCode/toArray/toRuneArray/toAsciiLower/toAsciiUpper/
+    ///    trimAscii/trimAsciiStart/trimAsciiEnd/lines`：0 参；
+    /// - `get(i: Int64)`；`startsWith/endsWith/contains/compare/count/
+    ///    removePrefix/removeSuffix`：1 个 String 实参；
+    /// - `replace(old: String, new: String)`：2 个 String 实参；
+    /// - `indexOf/lastIndexOf(str: String | byte: UInt8[, fromIndex: Int64])`；
+    /// - `split(sep: String[, maxSplits: Int64])`（第三参数只允许命名传入）；
+    /// - `trimStart/trimEnd(chars: Array<Rune> 或 Rune 变长)`：0..N 个
+    ///   String/Rune/Array<Rune> 实参（cjc 实测：无参为恒等；String 实参经
+    ///   隐式转换亦可）；
+    /// - `size` 是属性，不能写成 `size()` 调用。
+    ///
+    /// 保守约束：接收者须为确定 `String`；同编译单元对 String 的 extend 新增/
+    /// 重载同名成员时放行；实参类型无法确定（Unknown）时放行；整数类型对
+    /// Int64/UInt8 形参保持宽松（cjc 的整数字面量可适配，此处不细分窄化）。
+    fn check_string_builtin_signature(
+        &mut self,
+        obj_ty: &Ty,
+        method: &str,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) {
+        if !matches!(obj_ty, Ty::String) {
+            return;
+        }
+        // 用户在同一编译单元内定义了同名类型，或通过 extend 给 String 追加了
+        // 同名成员（可能改变重载集）：保守放行。
+        if self.type_names.contains("String")
+            || self
+                .owner_members
+                .get("String")
+                .map_or(false, |s| s.contains(method))
+        {
+            return;
+        }
+        let Some(sig) = string_builtin_signature(method) else {
+            return;
+        };
+        // `size()`（属性被当方法调用）：cjc 报 no matching function。
+        if method == "size" {
+            self.err("no matching function for operator '()' function call".to_string());
+            return;
+        }
+        // 命名实参（`split(",", removeEmpty: false)` / `indexOf(s, fromIndex: 1)`）
+        // 会改变位置形参的对应关系，元数核验保守跳过。
+        if named_args.is_empty() {
+            let n = args.len();
+            if n > sig.max {
+                self.err(format!(
+                    "extra argument given for parameter list '{}' in call",
+                    sig.display
+                ));
+            } else if n < sig.min {
+                self.err(format!(
+                    "missing argument for parameter list '{}' in call",
+                    sig.display
+                ));
+            }
+        }
+        // 逐位置实参类型核验（仅在类型确定且明显不相容时拒收）。
+        for (i, a) in args.iter().enumerate() {
+            let Some(param) = sig.param_at(i) else {
+                break;
+            };
+            let at = self.check_expr_ty_peek(a);
+            if !param.accepts(&at) {
+                let lit = match at {
+                    Ty::IntLit => Some("an integer literal"),
+                    Ty::FloatLit => Some("a floating-point literal"),
+                    Ty::Rune => Some("a character literal"),
+                    Ty::Bool => Some("a boolean literal"),
+                    _ => None,
+                };
+                if let Some(kind) = lit {
+                    self.err(format!(
+                        "cannot convert {} to type '{}'",
+                        kind,
+                        param.display()
+                    ));
+                } else {
+                    self.err(format!(
+                        "mismatched types: expected '{}', found '{}'",
+                        param.display(),
+                        at.name()
+                    ));
+                }
+            }
+        }
+    }
+
     /// w93b(NS3)：接收者为容器变量时返回其元素类型（用于 removeIf 谓词检查）。
     fn receiver_elem_ty(&self, object: &Expr) -> Option<Ty> {
         match object {
@@ -16169,6 +16390,10 @@ impl<'a> Checker<'a> {
                 // w97c(NS11)：内建容器接收者的成员名按 cjc 1.0.5 真实 API 面核验
                 // （`HashSet.isSubsetOf` 等不存在的成员拒绝，真名 `subsetOf`）。
                 self.check_container_member_exists(object, method);
+                // w141a：内建 String 方法的实参元数/类型核验（cjc 1.0.5 实测
+                // 签名矩阵）。此前 `removePrefix("a","b")` / `removePrefix(1)` /
+                // `trimStart(1)` 等落入未知方法占位被接受（b140c_n03/n06/n07）。
+                self.check_string_builtin_signature(&obj_ty, method, args, named_args);
                 // w99b（NS17）：HashSet 的 add/contains/remove 实参类型须与元素类型
                 // 一致（cjc 1.0.5：`mismatched types: expected 'Int64', found
                 // 'String'`）。仅在接收者为本地登记的容器变量、元素与实参类型均
@@ -17992,10 +18217,23 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                if matches!(ot, Ty::Option(_)) {
-                    dt
-                } else {
-                    Ty::Unknown
+                // w141b：`Option<T> ?? v` 的结果类型按 cjc 规则取载荷 T，而不是
+                // RHS 默认值的字面量标记：`Some(1.5) ?? 2.5` 的类型是 Float64；
+                // `nopt ?? (nn ?? -9)`（nopt: Option<Option<Int64>>）的类型是
+                // Option<Int64>。RHS 本身为 Option 时结果保持 RHS 的 Option
+                // （w99a：Option<Int64> ?? Option<String> → Option<String>）。
+                // 字面量载荷按默认类型落地（IntLit→Int64 / FloatLit→Float64），
+                // 使无标注绑定保留与 cjc 一致的静态类型（`let x = ... ?? 2.5`
+                // 后 `m: Float32; m * x` 正确拒收）。
+                match &ot {
+                    Ty::Option(inner) => {
+                        if matches!(dt, Ty::Option(_)) {
+                            dt
+                        } else {
+                            default_literal(inner)
+                        }
+                    }
+                    _ => Ty::Unknown,
                 }
             }
 
@@ -21001,6 +21239,25 @@ mod tests {
         );
         assert_ok("main() { let x = 1.5; let d: Float64 = 1.0; let c = d * x }");
         assert_ok("main() { let x = 1; let y: Int64 = 2; let c = x + y }");
+    }
+
+    #[test]
+    fn test_w141b_coalesce_result_payload_type() {
+        // w141b：`Option<T> ?? v` 的结果类型取载荷 T（字面量载荷按默认类型落地），
+        // 不再把 RHS 默认值的字面量标记回传为绑定类型。
+        assert_err(
+            "main() { let x = Some(1.5) ?? 2.5; let m: Float32 = 1.0; let c = m * x }",
+            "操作数类型不匹配",
+        );
+        assert_err(
+            "main() { let o: Option<Float64> = Some(1.5); let x = o ?? 2.5; let m: Float32 = 1.0; let c = m * x }",
+            "操作数类型不匹配",
+        );
+        // 嵌套 Option 链结果仍是 Option<Int64>；`x ?? 0` 合法（cjc 1.0.5）。
+        assert_ok(
+            "main() { let nopt: Option<Option<Int64>> = Some(Some(7)); let nn: Option<Int64> = None; let x = nopt ?? (nn ?? -9); let c = (x ?? 0) + 1 }",
+        );
+        assert_ok("main() { let x = Some(1.5) ?? 2.5; let d: Float64 = 1.0; let c = d * x }");
     }
 
 

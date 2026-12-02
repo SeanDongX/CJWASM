@@ -1677,7 +1677,7 @@ impl TypeInferenceContext {
                 // w134b：cjc 1.0.5 的 Array.get 返回 Option<T>（动态越界 → None）。
                 "get" => return Ok(Type::Option(elem.clone())),
                 "contains" => return Ok(Type::Bool),
-                "reverse" | "fill" => return Ok(Type::Unit),
+                "reverse" | "fill" | "swap" | "copyTo" => return Ok(Type::Unit),
                 "slice" | "concat" | "clone" => return Ok(Type::Array(elem.clone())),
                 "toArray" => return Ok(Type::Array(elem.clone())),
                 "size" | "count" => return Ok(Type::Int64),
