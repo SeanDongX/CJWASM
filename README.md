@@ -81,7 +81,7 @@ std 套件的 1,441 个文件中，28 个非通过计数由两部分构成：10 
 - **方法元数与穷尽性检查族** — 调用缺参元数、无选择器枚举 match 穷尽性、match 标量/枚举公共超类型、`inout` 实参等检查
 
 ### 内存与运行时
-- **内存管理** — 堆分配器（bump + free-list）：默认 CHIR 后端为只进不出的 bump 分配，并在容量不足时用 `memory.grow` 兜底（初始 4 页 = 256KB，上限 256 页 = 16MB；仅在原本会越界的路径触发，默认路径行为不变）；RC / Mark-Sweep 为已实现但未接线的库存代码，按「每个 WASM 实例一次运行」设计；长驻/超大内存程序仍需回收方案，中期建议直接走 WasmGC（详见「已知限制」与 `.compat-run/gc-research.md`）
+- **内存管理** — 堆分配器（bump + free-list）：默认 CHIR 后端为只进不出的 bump 分配，并在容量不足时用 `memory.grow` 兜底（初始 4 页 = 256KB，上限 256 页 = 16MB；仅在原本会越界的路径触发，默认路径行为不变）；RC / Mark-Sweep 为已实现但未接线的库存代码，按「每个 WASM 实例一次运行」设计；长驻/超大内存程序仍需回收方案，中期建议直接走 WasmGC（详见「已知限制」与 `.compat-run/gc-research.md`）；WasmGC 模式已在 `gc-wasmgc` 分支落地并跑通六负载基准，数据见「性能基准 → WasmGC 模式基准」
 - **模块系统** — 多文件编译、`import` 自动依赖解析、cjpm 工程支持
 - **标准库** — 数学函数、字符串操作、格式化、排序、时间/随机数（WASI）
 - **测试断言** — `@Assert(a, b)` / `@Expect(a, b)` 编译器内建断言
@@ -568,6 +568,56 @@ CJWasm 编译速度和输出大小与仓颉原生编译器 (cjc) 的对比：
 | 高负载（89 行） | 13.76 ms | 73.95 ms | wasm 5.4x 快 |
 
 > 测于 2026-11-26（Apple Silicon / Darwin 27，cjc 1.0.5，macOS 14.4 SDK sysroot）；端到端进程耗时（含启动）：wasmtime 时间包含 JIT 编译开销，native 包含进程启动开销。
+
+### WasmGC 模式基准（`--gc`，gc-wasmgc 分支）
+
+主树默认后端使用线性内存 bump 分配器（堆只增不减，见「已知限制」）；`gc-wasmgc` 分支已落地 WasmGC 模式（`--gc` 开关）：用户对象（class/enum 实例、String、Array/ArrayList 载荷、HashMap/HashSet 等）下沉为 GC struct/array 引用类型，由宿主 VM 直接回收，线性内存仅剩栈与标量、稳定在 4 页。
+
+**测试介绍**：基准脚本 `.compat-run/gc-bench/run_gc.py`，六类负载——
+
+| 负载 | 考察点 |
+|------|--------|
+| churn | 分配+覆写（对象即刻死亡，考察回收吞吐） |
+| survive | 存活集持续增长（最坏情形：多数对象始终存活） |
+| cycles | 引用环（GC 可回收环，线性模式需手动断环） |
+| mixed | 分配/存活/死亡混合 |
+| control | 纯算术不分配（回归红线：GC 开关不得拖慢标量代码） |
+| strings | 字符串构造与拼接 |
+
+方法：Node v25.9.0 WasmGC host 纯执行耗时，3 次取中位数；`ns/op = guest_ms×1e6/N`；每负载输出 checksum 与 cjc native 全一致（12/12）；线性对照为同一二进制不带 `--gc`。六负载 N 由基准自选（stress 大 / std 小两档）。测于 2026-12-03（Apple M2 Ultra，GC 树 `gc-wasmgc`）。
+
+**同 N 对比（std 档，GC vs 线性，同一二进制）：**
+
+| 负载 | N | GC ns/op | 线性 ns/op | 对比 | cjc native |
+|------|---:|---------:|-----------:|------|-----------:|
+| churn | 650,000 | 12.7 | 19.6 | GC 快 1.5x | 308 ms |
+| survive | 450,000 | 77.5 | 39.2 | GC 慢 ~2.0x | 395 ms |
+| cycles | 140,000 | 22.6 | 48.7 | GC 快 2.2x | 307 ms |
+| mixed | 900,000 | 21.0 | 20.9 | 持平 | 356 ms |
+| control | 25,000,000 | 6.2 | 6.6 | 持平（回归红线内） | 635 ms |
+| strings | 200,000 | 42.2 | 45.8 | 持平 | 323 ms |
+
+**GC 模式 stress 档（大 N）：**
+
+| 负载 | N | guest 耗时 | ns/op | 堆增量 |
+|------|---:|-----------:|------:|-------:|
+| churn | 4,000,000 | 44.47 ms | 11.1 | −0.3 MB |
+| survive | 1,000,000 | 73.31 ms | 73.3 | +66.2 MB |
+| cycles | 1,000,000 | 16.05 ms | 16.1 | +1.4 MB |
+| mixed | 4,000,000 | 86.63 ms | 21.7 | +27.4 MB |
+| control | 25,000,000 | 155.75 ms | 6.2 | +0.03 MB |
+| strings | 2,000,000 | 72.52 ms | 36.3 | +1.0 MB |
+
+- **内存对照**：GC 模式线性内存稳定 4 页（对象全在 WasmGC 堆，宿主堆增量随存活集有界）；线性模式同负载 196-369 页（std 档）且随 N 线性增长。主树线性基线在 stress 档四分配负载全部触顶 16MB 上限 trap（churn@60 万 / survive 构造期 / cycles@10 万 / mixed@50 万），GC 模式全部完成。
+- **解读**：除 survive（存活集最坏情形）外 GC 模式持平或更快——线性 bump 分配器分配本身更便宜（无需 GC 头/写 barrier），代价是堆只增不减、最终触顶；GC 模式用 ~2x 的分配开销换真实回收与有界内存。cycles 快 2.2x 得益于引用环由 GC 直接处理。stress 档 GC guest 耗时为 cjc native 同负载（端到端）的 1/4～1/21。
+- 复现（GC 树）：
+
+```bash
+# GC 模式（--gc）
+python3 .compat-run/gc-bench/run_gc.py --mode both --repeats 3 --gc-args "--gc" --out work/results_gc.json
+# 线性对照（同一二进制，不带 --gc）
+python3 .compat-run/gc-bench/run_gc.py --mode std --repeats 3 --gc-args "" --out work/results_gc_linear.json
+```
 
 运行完整基准测试：
 
