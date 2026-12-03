@@ -10581,6 +10581,36 @@ impl<'a> LoweringContext<'a> {
                         });
                     }
                 }
+                // w154g：带具体类型实参的泛型类构造优先解析特化 init（__Cls$Args_init）。
+                // monomorph 的 struct_rewrites 只覆盖主收集期实例；worklist 后期发现的
+                // 实例（工厂 lambda 体中的 `FastLookupDirectedSpecifics<V,E>(...)` 等）
+                // ctor 名未被改写 → 此处按模板名解析 __Cls_init，分配的是模板类
+                //（RTTI=模板 id），运行期接口虚派发无候选。改为 name+tas 直接查特化
+                // init；命中后 ctor 名整体重定向（init 重载、字段布局、StructNew、RTTI
+                // 同步走特化）。
+                    let ctor_name: String = {
+                        let mut redirected = name_owned.clone();
+                        let empty_set: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
+                        if let Some(tas) = type_args.as_ref() {
+                            if !tas.is_empty()
+                                && !tas.iter().any(|t| {
+                                    crate::monomorph::contains_type_param_loose(
+                                        t, &empty_set, &empty_set,
+                                    )
+                                })
+                            {
+                                let mangled = crate::monomorph::mangle_name(name, tas);
+                                if self.func_indices.contains_key(&format!("__{}_init", mangled))
+                                    || self.class_field_offsets.contains_key(&mangled)
+                                {
+                                    redirected = mangled;
+                                }
+                            }
+                        }
+                        redirected
+                    };
+                let name: &String = &ctor_name;
                 // 查找 __ClassName_init（类构造函数）或直接同名函数（struct 等）
                 let init_name = format!("__{}_init", name);
                 // w56a：按位置参数数 + 命名参数名选择 init 重载。此前忽略

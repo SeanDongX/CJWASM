@@ -577,6 +577,15 @@ impl CHIRCodeGen {
         // 0 仍保留为「无 RTTI 头」哨兵。
         for (id, cd) in program.classes.iter().enumerate() {
             self.class_type_ids.insert(cd.name.clone(), crate::chir::lower_expr::class_type_id(id));
+            if std::env::var("CJW_CLASS_IDS").is_ok()
+                && cd.name.contains("FastLookupDirectedSpecifics")
+            {
+                eprintln!(
+                    "[CLASS-ID] id={} name={}",
+                    crate::chir::lower_expr::class_type_id(id),
+                    cd.name
+                );
+            }
         }
         // 类字段偏移（父类字段在前，含祖先的成员变量参数合成字段）
         let class_defs: HashMap<&str, &crate::ast::ClassDef> = program.classes.iter()
