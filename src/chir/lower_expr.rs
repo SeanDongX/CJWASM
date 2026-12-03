@@ -1826,7 +1826,8 @@ impl<'a> LoweringContext<'a> {
         if let crate::ast::Type::Struct(n, a) = &cur_ty {
             if n == "Map" && a.len() == 2 && !self.is_user_declared_type_name("Map") {
                 cur_ty = crate::ast::Type::Map(Box::new(a[0].clone()), Box::new(a[1].clone()));
-            } else if n == "Set" && a.len() == 1 && !self.is_user_declared_type_name("Set") {
+            } else if n == "Set" && a.len() == 1 && !self.is_user_declared_type_name("Set")
+                && !self.iface_has_user_impl("Set") {
                 cur_ty = crate::ast::Type::Struct("HashSet".to_string(), vec![a[0].clone()]);
             }
         }
@@ -2301,7 +2302,8 @@ impl<'a> LoweringContext<'a> {
         if let crate::ast::Type::Struct(n, a) = &cur_ty {
             if n == "Map" && a.len() == 2 && !self.is_user_declared_type_name("Map") {
                 cur_ty = crate::ast::Type::Map(Box::new(a[0].clone()), Box::new(a[1].clone()));
-            } else if n == "Set" && a.len() == 1 && !self.is_user_declared_type_name("Set") {
+            } else if n == "Set" && a.len() == 1 && !self.is_user_declared_type_name("Set")
+                && !self.iface_has_user_impl("Set") {
                 cur_ty = crate::ast::Type::Struct("HashSet".to_string(), vec![a[0].clone()]);
             }
         }
@@ -8343,7 +8345,15 @@ impl<'a> LoweringContext<'a> {
                     } else {
                         self.type_ctx.infer_expr(base).ok()
                     };
-                    match base_ty.and_then(|b| self.field_value_type(&b, field)) {
+                    // w154f：`obj.prop.method()` —— 接收者字段是**属性**（getter）时
+                    // `field_value_type` 只查普通字段表，解析失败退回 Int32，方法名在
+                    // Int32 上无候选 → 落到未知方法占位 0（`specifics.addVertex(v)` 恒
+                    // 返回 false、`specifics.getVertexSet()` 得 0，级联出 contains 恒
+                    // false / size 读垃圾）。属性名不是字段，改查属性 getter 返回类型。
+                    match base_ty.and_then(|b| {
+                        self.field_value_type(&b, field)
+                            .or_else(|| self.spine_prop_getter(&b, field).map(|(_, _, t)| t))
+                    }) {
                         Some(t) => t,
                         None => self.type_ctx.infer_expr(object)?,
                     }
@@ -8385,7 +8395,8 @@ impl<'a> LoweringContext<'a> {
                     }
                     crate::ast::Type::Struct(ref n, ref a)
                         if n == "Set" && a.len() == 1
-                            && !self.is_user_declared_type_name("Set") =>
+                            && !self.is_user_declared_type_name("Set")
+                            && !self.iface_has_user_impl("Set") =>
                     {
                         crate::ast::Type::Struct("HashSet".to_string(), vec![a[0].clone()])
                     }
@@ -9299,7 +9310,8 @@ impl<'a> LoweringContext<'a> {
                         }
                         crate::ast::Type::Struct(n, _)
                             if (n == "HashSet" || n == "Set")
-                                && !self.is_user_declared_type_name(n) =>
+                                && !self.is_user_declared_type_name(n)
+                                && (n != "Set" || !self.iface_has_user_impl("Set")) =>
                         {
                             Some("__hashset_size")
                         }
@@ -29400,6 +29412,23 @@ impl<'a> LoweringContext<'a> {
             || self.class_field_offsets.contains_key(name)
     }
 
+    /// w154f：接口 `iface` 是否有已实例化的用户实现类/handle。
+    ///
+    /// `Set<T>` 接收者的 w154 归一化（Struct("Set") → Struct("HashSet")）默认
+    /// 假定运行期值就是内建 HashSet，从而走 __hashset_* 运行时助手。但 cjgrapht
+    /// 等库大量用**用户类实现 Set**（KeyMapSet、UnmodifiableSet 的包装类），这些
+    /// 值的布局与 HashSet 头完全不同，按内置助手读写会得到垃圾（contains 恒 false、
+    /// size 读到对象头 type-id）。存在用户实现时不再归一化，改走接口虚派发候选。
+    fn iface_has_user_impl(&self, iface: &str) -> bool {
+        self.class_dispatch
+            .all_classes
+            .iter()
+            .any(|c| {
+                !self.class_dispatch.generic_templates.contains(c)
+                    && self.class_dispatch.is_subtype(c, iface)
+            })
+    }
+
     /// w131a：可选链内建成员字段读 `recv?.size`（recv: Option<String> /
     /// Option<Array<T>>）。装箱 `[tag@0][payload@4]`：Some → 解包 payload 交给既有
     /// Field lowering 计算 `.size/.length` 再包成 `Some(R)`；None → `None`（cjc 实测
@@ -32022,13 +32051,43 @@ impl<'a> LoweringContext<'a> {
                     if let Some((_, cand_args)) =
                         supers.iter().find(|(n, _)| n.as_str() == static_cls)
                     {
-                        if cand_args.as_slice() != static_args {
+                        // w154f：父类型实参比较由「严格相等」改为类型相容判定。
+                        // 单态化类（`KeyMapSet$String$Int64`）的 supertype_args
+                        // 常保留模板形参裸名（`Set<T>` → [Struct("T")]），严格相等
+                        // 会把唯一实现者过滤掉（接口方法派发候选为空 → size 得 0）。
+                        // 先用候选基模板的类型形参名把裸形参还原为 TypeParam，再按
+                        // types_compatible（TypeParam 作通配）比较。
+                        let base = c.split('$').next().unwrap_or(c.as_str());
+                        let tp_names = self.class_dispatch.class_type_params.get(base);
+                        let compatible = cand_args.len() == static_args.len()
+                            && cand_args.iter().zip(static_args.iter()).all(|(ca, sa)| {
+                                let ca = match tp_names {
+                                    Some(names) => Self::struct_as_typeparam(ca, names),
+                                    None => ca.clone(),
+                                };
+                                Self::types_compatible(&ca, sa)
+                                    || Self::types_compatible(sa, &ca)
+                            });
+                        if !compatible {
                             continue;
                         }
                     }
                 }
             }
-            if let Some((fi, key)) = self.resolve_class_method(c, method, arity) {
+            if let Some((fi, key)) = self
+                .resolve_class_method(c, method, arity)
+                .or_else(|| {
+                    // w154f：接口上的属性以 getter `__get_<prop>` 实现，源码却可写
+                    // `s.size()`（cjgrapht `vertexSet().size()`）。类候选没有名为
+                    // `size` 的方法时回退到同名属性 getter，避免接口派发候选为空
+                    //（size 得 0）。
+                    if !method.starts_with("__") {
+                        self.resolve_class_method(c, &format!("__get_{}", method), arity)
+                    } else {
+                        None
+                    }
+                })
+            {
                 cands.push((class_type_id(id) as i64, fi, key));
             }
         }
