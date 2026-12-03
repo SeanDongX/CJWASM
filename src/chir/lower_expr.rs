@@ -1767,6 +1767,11 @@ impl<'a> LoweringContext<'a> {
                     .get(n.as_str())
                     .and_then(|m| m.get(field))
                 {
+                    if std::env::var("CJW_SPINE_DEBUG").is_ok() && name == "HashMap" {
+                        eprintln!("[SPINE-DBG] HashMap.{field} hit key={n} off={off} ty={:?} keys_with_hm={:?}",
+                            ty,
+                            self.class_field_info.keys().filter(|k| k.contains("HashMap")).take(8).collect::<Vec<_>>());
+                    }
                     return Some((*off, ty.clone()));
                 }
             }
@@ -1816,6 +1821,15 @@ impl<'a> LoweringContext<'a> {
             Some(t) => t,
             None => return Ok(None),
         };
+        // w154：基底为接口注解形态（Struct("Map"/"Set")）时归一化为内置容器，
+        // 使后续段的方法返回推断与接收者登记走 HashMap/HashSet 路径。
+        if let crate::ast::Type::Struct(n, a) = &cur_ty {
+            if n == "Map" && a.len() == 2 && !self.is_user_declared_type_name("Map") {
+                cur_ty = crate::ast::Type::Map(Box::new(a[0].clone()), Box::new(a[1].clone()));
+            } else if n == "Set" && a.len() == 1 && !self.is_user_declared_type_name("Set") {
+                cur_ty = crate::ast::Type::Struct("HashSet".to_string(), vec![a[0].clone()]);
+            }
+        }
         // 预解析逐段字段偏移/类型与方法返回类型；任何一段无法解析则整体回退。
         let mut plans: Vec<SpinePlan> = Vec::with_capacity(segs.len());
         for seg in &segs {
@@ -2282,6 +2296,15 @@ impl<'a> LoweringContext<'a> {
             Some(t) => t,
             None => return Ok(None),
         };
+        // w154：基底为接口注解形态（Struct("Map"/"Set")）时归一化为内置容器，
+        // 使后续段的方法返回推断与接收者登记走 HashMap/HashSet 路径。
+        if let crate::ast::Type::Struct(n, a) = &cur_ty {
+            if n == "Map" && a.len() == 2 && !self.is_user_declared_type_name("Map") {
+                cur_ty = crate::ast::Type::Map(Box::new(a[0].clone()), Box::new(a[1].clone()));
+            } else if n == "Set" && a.len() == 1 && !self.is_user_declared_type_name("Set") {
+                cur_ty = crate::ast::Type::Struct("HashSet".to_string(), vec![a[0].clone()]);
+            }
+        }
         let mut plans: Vec<SpinePlan> = Vec::with_capacity(segs.len());
         // 与 plans 同索引的字段名（仅 Field 段有值；复合赋值改写需要）。
         let mut field_names: Vec<String> = Vec::with_capacity(segs.len());
@@ -7632,6 +7655,7 @@ impl<'a> LoweringContext<'a> {
                                 }
                             }
                             if let Some((mangled, func_idx)) = found {
+                                eprintln!("[DBG w62a] bare='{}' -> {}", name, mangled);
                                 let mut call_args = Vec::new();
                                 for a in args {
                                     call_args.push(self.lower_expr(a)?);
@@ -8344,6 +8368,29 @@ impl<'a> LoweringContext<'a> {
                 } else {
                     self.type_ctx.infer_expr(object)?
                 };
+                // w154：接口注解形态归一化——`Map<K,V>`（解析为 Struct("Map",[K,V])）
+                // 与 `Set<E>`（Struct("Set",[E])）注解/字段声明的接收者分别等同内置
+                // HashMap/HashSet。此前这些形态落到用户类/接口虚派发，候选为空 →
+                // add/get 等静默 no-op 或返回 0（cjgrapht vertexMap 等接口型字段）。
+                // 用户自定义同名类型不接管（is_user_declared_type_name）。
+                let obj_ty = match obj_ty {
+                    crate::ast::Type::Struct(ref n, ref a)
+                        if n == "Map" && a.len() == 2
+                            && !self.is_user_declared_type_name("Map") =>
+                    {
+                        crate::ast::Type::Map(
+                            Box::new(a[0].clone()),
+                            Box::new(a[1].clone()),
+                        )
+                    }
+                    crate::ast::Type::Struct(ref n, ref a)
+                        if n == "Set" && a.len() == 1
+                            && !self.is_user_declared_type_name("Set") =>
+                    {
+                        crate::ast::Type::Struct("HashSet".to_string(), vec![a[0].clone()])
+                    }
+                    other => other,
+                };
 
                 // ── 内置类型方法处理 ──
                 // w54b: String.padStart/padEnd 的 padding 是命名参数，需单列处理
@@ -9048,7 +9095,14 @@ impl<'a> LoweringContext<'a> {
                 // getter `<Type>.__get_<prop>`。此前枚举 static prop 落到字段读取
                 // 路径，按接收者推断为标量后读到 0（恒返回 0）。仅匹配零形参版本
                 // （静态 getter），实例 getter 含隐式 this，走下方接收者派发路径。
-                if let Expr::Var(cls) = object.as_ref() {
+                // b154：限定访问的 object 也可能是 `Type<Args>.member` 保留下来的
+                // GenericFunctionRef（parser 为保住类型实参），静态成员解析按类名处理。
+                let static_cls: Option<&str> = match object.as_ref() {
+                    Expr::Var(n) => Some(n.as_str()),
+                    Expr::GenericFunctionRef { name, .. } => Some(name.as_str()),
+                    _ => None,
+                };
+                if let Some(cls) = static_cls {
                     let getter_name = format!("{}.__get_{}", cls, field);
                     if let Some(&func_idx) =
                         self.func_indices.get(&format!("{}${}", getter_name, 0))
@@ -9084,7 +9138,7 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
                 // w56a: `Class.field` 静态字段访问 → 模块级全局槽。
-                if let Expr::Var(cls) = object.as_ref() {
+                if let Some(cls) = static_cls {
                     if let Some((gname, fty)) = self.class_static_field_global(cls, field) {
                         let w = match &fty {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
@@ -9228,6 +9282,38 @@ impl<'a> LoweringContext<'a> {
                             crate::ast::Type::Int32, ValType::I32,
                         );
                         return Ok(self.insert_cast_if_needed(cap, ValType::I64));
+                    }
+                }
+
+                // w154：容器 `size` prop 直连 RT 助手。接口型接收者（Type::Map /
+                // Struct("Map") / Struct("Set")）此前落到类 prop 虚派发或字段偏移
+                // 读取，返回 RTTI/垃圾（多包构建中 `m.size` 读到对象头 type-id）。
+                if field == "size" {
+                    let rt: Option<&str> = match &obj_ty {
+                        crate::ast::Type::Map(_, _) => Some("__hashmap_size"),
+                        crate::ast::Type::Struct(n, _)
+                            if (n == "HashMap" || n == "Map")
+                                && !self.is_user_declared_type_name(n) =>
+                        {
+                            Some("__hashmap_size")
+                        }
+                        crate::ast::Type::Struct(n, _)
+                            if (n == "HashSet" || n == "Set")
+                                && !self.is_user_declared_type_name(n) =>
+                        {
+                            Some("__hashset_size")
+                        }
+                        _ => None,
+                    };
+                    if let Some(rt_name) = rt {
+                        if let Some(&func_idx) = self.func_indices.get(rt_name) {
+                            let obj_chir = self.lower_field_base_raw_optcall(object)?;
+                            let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx, args: vec![obj_chir] },
+                                crate::ast::Type::Int64, ValType::I64,
+                            ));
+                        }
                     }
                 }
 
@@ -32030,6 +32116,26 @@ impl<'a> LoweringContext<'a> {
                 other => self.func_return_types.get(k).cloned().or(other),
             }
         };
+        // w154c：混宽候选过滤。接收者静态类型含未解析类型参数（泛型模板体内
+        // `Graph<V,E>` 上的调用）时无静态实参可过滤候选，同一接口的不同实例化
+        // 实现者（Int64 vertex 臂返回 i64、String vertex 臂返回 i32）混入同一
+        // if-链，块签名只能取一种宽度 → 非法 wasm（wasmtime 拒绝整个模块）。
+        // 具体返回类型的接口（`Shape.area(): Int64`）各实现者宽度天然一致，
+        // 不受影响；按首候选返回宽度过滤后链上臂同宽，wasm 合法。模板体内调用
+        // 本就是单态化缺失的死路径（特化体调用点静态类型具体化，候选同宽）。
+        {
+            let width_of_key = |k: &str| -> Option<ValType> {
+                ret_of_key(k).map(|t| match t {
+                    crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                    t => t.to_wasm(),
+                })
+            };
+            if cands.len() > 1 {
+                if let Some(w0) = cands.iter().find_map(|(_, _, k)| width_of_key(k)) {
+                    cands.retain(|(_, _, k)| width_of_key(k) == Some(w0));
+                }
+            }
+        }
         let real_ret = cands.iter()
             .find_map(|(_, _, k)| ret_of_key(k))
             .or_else(|| self.resolve_class_method(static_cls, method, arity)

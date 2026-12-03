@@ -1427,11 +1427,25 @@ impl CHIRCodeGen {
         types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
         // ty 4+: 用户函数
         let mut user_type_indices: Vec<u32> = Vec::new();
+        // w154c：按签名结构去重。此前每函数无条件新建 type 条目，同签名的多个
+        // 函数（如两个泛型实例的 λ 均 (i32,i64)->i64）产生结构相同、索引不同的
+        // 重复条目；call_indirect 发射按 (params,results) 查 func_type_by_sig 命中
+        // 首条目，而被调函数在函数段注册的是自己的条目——wasm 运行期按类型
+        // **身份**（非结构）校验 → indirect call type mismatch trap。去重后同签名
+        // 共享同一条目，查表与注册一致。
+        let mut sig_dedup: HashMap<(Vec<ValType>, Vec<ValType>), u32> = HashMap::new();
         for func in &program.functions {
             let param_tys: Vec<ValType> = func.params.iter().map(|p| p.wasm_ty).collect();
             let result_tys = wasm_result_tys(&func.return_ty, func.return_wasm_ty);
-            let type_idx = types.len();
-            types.ty().function(param_tys.clone(), result_tys.clone());
+            let type_idx = match sig_dedup.get(&(param_tys.clone(), result_tys.clone())) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = types.len();
+                    types.ty().function(param_tys.clone(), result_tys.clone());
+                    sig_dedup.insert((param_tys.clone(), result_tys.clone()), idx);
+                    idx
+                }
+            };
             user_type_indices.push(type_idx);
             self.func_type_by_sig.borrow_mut().entry((param_tys, result_tys)).or_insert(type_idx);
         }
@@ -1491,8 +1505,13 @@ impl CHIRCodeGen {
         };
 
         // ── 4. 内存段 ─────────────────────────────────────────────────
+        // w154：初始页数按数据段末端（heap_start）缩放——特化类很多时数据段
+        //（RTTI 名串等）可超 256KB，固定 4 页会使实例化期数据写入越界
+        //（wasm trap: out of bounds memory access）。
+        let heap_start = (self.data_offset + 7) & !7; // 对齐
+        let min_pages = (((heap_start as u64) + 65535) / 65536 + 1).max(MEMORY_PAGES_MIN);
         memories.memory(MemoryType {
-            minimum: MEMORY_PAGES_MIN,
+            minimum: min_pages,
             maximum: Some(MEMORY_PAGES_MAX),
             memory64: false,
             shared: false,
@@ -1501,7 +1520,6 @@ impl CHIRCodeGen {
 
         // ── 5. 全局段：堆指针 + free list ──────────────────────────────
         // global 0: heap_ptr (可变 i32，初始指向字符串数据之后)
-        let heap_start = (self.data_offset + 7) & !7; // 对齐
         globals.global(
             GlobalType { val_type: ValType::I32, mutable: true, shared: false },
             &ConstExpr::i32_const(heap_start as i32),
@@ -11319,6 +11337,14 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(8, 2)));
         f.instruction(&LocalSet(3));
+        // w154：cap == 0（未 put 过的空 map）时 hash % cap 除零——先返回 miss。
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+
         // h = __str_hash(key); idx = ((h ^ (h>>32)) & 0x7fffffff) % cap
         f.instruction(&LocalGet(1));
         f.instruction(&Call(str_hash_idx));
@@ -11404,6 +11430,14 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(8, 2)));
         f.instruction(&LocalSet(3));
+        // w154：cap == 0（未 put 过的空 map）时 hash % cap 除零——先返回 miss。
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+
         f.instruction(&LocalGet(1));
         f.instruction(&Call(str_hash_idx));
         f.instruction(&LocalSet(7));
@@ -11490,6 +11524,14 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(8, 2)));
         f.instruction(&LocalSet(3));
+        // w154：cap == 0（未 put 过的空 set/map）时 hash % cap 除零——先返回 miss。
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+
         f.instruction(&LocalGet(1));
         f.instruction(&Call(str_hash_idx));
         f.instruction(&LocalSet(7));
@@ -12729,6 +12771,14 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(8, 2)));
         f.instruction(&LocalSet(3));
+        // w154：cap == 0（未 put 过的空 map）时 hash % cap 除零——先返回 miss。
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        emit_zero(if is_contains { ValType::I32 } else { ValType::I64 }, &mut f);
+        f.instruction(&Return);
+        f.instruction(&End);
+
         // h = __str_hash(key)
         f.instruction(&LocalGet(1));
         f.instruction(&Call(str_hash_idx));

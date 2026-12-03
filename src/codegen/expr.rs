@@ -1914,6 +1914,18 @@ impl CodeGen {
                 name.clone(),
                 type_args.clone().unwrap_or_default(),
             )),
+            // b154：`Type<Args>.member` 保留为 GenericFunctionRef（parser 为保住
+            // 类型实参，供 6.1.2.7(4) 检查识别）。其作为限定访问的 object 时与
+            // Var(类型名) 等价：返回带实参的类类型，使静态成员解析走原路径。
+            Expr::GenericFunctionRef { name, type_args } => {
+                if self.structs.contains_key(name.as_str())
+                    || self.classes.contains_key(name.as_str())
+                {
+                    Some(Type::Struct(name.clone(), type_args.clone()))
+                } else {
+                    None
+                }
+            }
             Expr::Field { object, .. } => self.get_object_type(object, locals),
             // Bug B5 修复: 方法调用返回类型追踪（支持链式调用）
             Expr::MethodCall { object, method, .. } => {

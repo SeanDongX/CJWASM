@@ -5125,6 +5125,13 @@ impl CodeGen {
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Load(mem(4, 2)));
         f.instruction(&Instruction::LocalSet(2));
+        // w154：cap == 0（未 put 过的空 map）时 hash % cap 除零——先返回 miss。
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&Instruction::I64Const(0));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Load(mem(8, 2)));
         f.instruction(&Instruction::LocalSet(3));
@@ -5221,6 +5228,13 @@ impl CodeGen {
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Load(mem(4, 2)));
         f.instruction(&Instruction::LocalSet(2)); // cap
+        // w154：cap == 0（未 put 过的空 map）时 hash % cap 除零——先返回 miss。
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Load(mem(8, 2)));
         f.instruction(&Instruction::LocalSet(3)); // buckets
@@ -5311,6 +5325,13 @@ impl CodeGen {
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Load(mem(4, 2)));
         f.instruction(&Instruction::LocalSet(2));
+        // w154：cap == 0（未 put 过的空 map）时 hash % cap 除零——先返回 miss。
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&Instruction::I64Const(0));
+        f.instruction(&Instruction::Return);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Load(mem(8, 2)));
         f.instruction(&Instruction::LocalSet(3));

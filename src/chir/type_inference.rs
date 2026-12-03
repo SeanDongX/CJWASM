@@ -1745,6 +1745,36 @@ impl TypeInferenceContext {
                 _ => {}
             }
         }
+        // w154：接口注解形态 Struct("Map",[K,V]) / Struct("Set",[E]) 与 Type::Map /
+        // Struct("HashSet") 同义（声明/字段/形参注解走解析器 Struct 表示）。此前该
+        // 形态无方法返回匹配 → getOrThrow 等链式外层按默认标量推断 → 链断裂。
+        if let Type::Struct(n, a) = obj_ty {
+            if n == "Map" && a.len() == 2 {
+                match method {
+                    "keys" => return Ok(Type::Array(Box::new(a[0].clone()))),
+                    "values" => return Ok(Type::Array(Box::new(a[1].clone()))),
+                    "get" | "remove" | "addIfAbsent" => {
+                        return Ok(Type::Option(Box::new(a[1].clone())))
+                    }
+                    "contains" | "containsKey" | "isEmpty" => return Ok(Type::Bool),
+                    "size" => return Ok(Type::Int64),
+                    "put" | "add" | "clear" => return Ok(Type::Unit),
+                    "clone" => return Ok(obj_ty.clone()),
+                    "toArray" => return Ok(Type::Array(Box::new(a[1].clone()))),
+                    _ => {}
+                }
+            }
+            if n == "Set" && a.len() == 1 {
+                match method {
+                    "contains" | "isEmpty" => return Ok(Type::Bool),
+                    "size" => return Ok(Type::Int64),
+                    "add" | "clear" | "remove" => return Ok(Type::Unit),
+                    "clone" => return Ok(obj_ty.clone()),
+                    "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
+                    _ => {}
+                }
+            }
+        }
         // w56d: Struct("HashMap",[K,V]) 形态（type_ctx 对构造函数的默认推断）
         if let Type::Struct(n, a) = obj_ty {
             if n == "HashMap" && a.len() >= 2 {

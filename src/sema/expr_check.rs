@@ -4431,6 +4431,49 @@ fn add_member_and_prop_short(out: &mut HashSet<String>, full: &str) {
     }
 }
 
+/// b154：模式是否“兜底匹配任意值”（通配符或绑定模式；含 `|` 连接中的兜底）。
+fn pattern_is_catch_all(p: &crate::ast::Pattern) -> bool {
+    use crate::ast::Pattern;
+    match p {
+        Pattern::Wildcard | Pattern::Binding(_) => true,
+        Pattern::Or(ps) => ps.iter().any(pattern_is_catch_all),
+        _ => false,
+    }
+}
+
+/// b154：合并 match 各 case 分支后的延迟赋值状态。`afters` 为各分支结束时的
+/// 状态（均已相对同一 `before` 计算）。全部可达分支（且 match 穷尽）都确定为 2
+/// 时结果才为 2；任一路径可能已赋（含未穷尽时“无分支选中”路径）为 1。
+fn merge_match_deferred(
+    before: &HashMap<String, u8>,
+    afters: &[HashMap<String, u8>],
+    exhaustive: bool,
+) -> HashMap<String, u8> {
+    let mut keys: HashSet<&String> = before.keys().collect();
+    for a in afters {
+        keys.extend(a.keys());
+    }
+    let mut out = HashMap::new();
+    for k in keys {
+        let gb = *before.get(k).unwrap_or(&0);
+        let all_def = exhaustive
+            && afters
+                .iter()
+                .all(|m| gb >= 2 || *m.get(k).unwrap_or(&gb) >= 2);
+        let any_possible = gb >= 1
+            || afters.iter().any(|m| *m.get(k).unwrap_or(&gb) >= 1);
+        let merged = if all_def {
+            2
+        } else if any_possible {
+            1
+        } else {
+            0
+        };
+        out.insert(k.clone(), merged);
+    }
+    out
+}
+
 /// 合并 if 两分支后的“延迟赋值状态”：2=确定已赋、1=可能已赋、0=未赋。
 fn merge_deferred_state(
     before: &HashMap<String, u8>,
@@ -10859,6 +10902,33 @@ impl<'a> Checker<'a> {
         extra: Option<&HashMap<String, VarInfo>>,
         ret: Option<Ty>,
     ) {
+        // b154：延迟赋值状态按函数体隔离。此前 deferred_state 只增不清理，某个
+        // 函数/方法里的局部延迟 let（如 `let matching: Array<Int64>`）会泄漏到
+        // 后续类的方法，使同名 `this.matching = ...`（延迟字段初值赋值）被判
+        // 「不可变变量不能被重新赋值」。仅在顶层函数/方法（defer_fn_depth==0）
+        // 隔离；嵌套局部函数/Lambda 需要看到外层状态以维持 5.6(16) 捕获检查。
+        let isolate_deferred = self.defer_fn_depth == 0;
+        let saved_deferred_state = if isolate_deferred {
+            std::mem::take(&mut self.deferred_state)
+        } else {
+            HashMap::new()
+        };
+        let saved_deferred_owner = if isolate_deferred {
+            std::mem::take(&mut self.deferred_owner)
+        } else {
+            HashMap::new()
+        };
+        // 构造器延迟 let 字段的初值状态由调用方经 extra 传入（uninit_let），
+        // 在隔离后的空表上重新建立 0 状态。
+        if isolate_deferred {
+            if let Some(extra) = extra {
+                for (n, info) in extra {
+                    if info.uninit_let {
+                        self.deferred_state.insert(n.clone(), 0);
+                    }
+                }
+            }
+        }
         let mut scope = extra.cloned().unwrap_or_default();
         // w93b(NS3)：进入新函数体，容器元素类型表按函数作用域重置。
         self.cur_elem_tys.clear();
@@ -11034,6 +11104,10 @@ impl<'a> Checker<'a> {
         self.defer_fn_depth -= 1;
         self.scopes.pop();
         self.ret_ty = saved_ret;
+        if isolate_deferred {
+            self.deferred_state = saved_deferred_state;
+            self.deferred_owner = saved_deferred_owner;
+        }
     }
 
     // ─── 语句 ────────────────────────────────────────────────────────────
@@ -20425,8 +20499,17 @@ impl<'a> Checker<'a> {
                     }
                     _ => false,
                 };
+                // b154：case 分支属于“条件执行”，其内的延迟 let 赋值只记为
+                // “可能已赋值”（与 if 分支同规则）；各分支从进入 match 前的状态
+                // 独立推进，再按分支合并。此前未隔离/未设 cond_depth，多个 case
+                // 都赋同一延迟 let（`case X => s = 1`）从第二个分支起被误判二次赋值。
+                let deferred_before = self.deferred_state.clone();
+                let mut deferred_arm_afters: Vec<HashMap<String, u8>> = Vec::new();
                 let mut result = Ty::Unknown;
                 for arm in arms {
+                    self.deferred_state = deferred_before.clone();
+                    let saved_cond = self.cond_depth;
+                    self.cond_depth += 1;
                     // 4.4(6)：case 分支体不能为空（`case 0 =>` 后直接下一个 case）。
                     if matches!(
                         &*arm.body,
@@ -20515,10 +20598,18 @@ impl<'a> Checker<'a> {
                         }
                     }
                     self.scopes.pop();
+                    self.cond_depth = saved_cond;
+                    deferred_arm_afters.push(self.deferred_state.clone());
                     if result == Ty::Unknown {
                         result = t;
                     }
                 }
+                // 非穷尽 match 存在“任何分支都不选”的路径。
+                let exhaustive = arms.iter().any(|a| {
+                    a.guard.is_none() && pattern_is_catch_all(&a.pattern)
+                });
+                self.deferred_state =
+                    merge_match_deferred(&deferred_before, &deferred_arm_afters, exhaustive);
                 // 4.4(17)：带选择子时不能使用布尔表达式模式。
                 self.check_match_bool_case_with_selector(expr, arms);
                 // 4.4(21)：无选择子的 match 必须穷尽。

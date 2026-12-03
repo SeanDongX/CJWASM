@@ -5176,6 +5176,38 @@ fn collect_file_member_names(program: &Program) -> HashSet<String> {
     m
 }
 
+/// `import std.*` 通配导入时可能以裸名可见的 std 顶层自由函数（std.core /
+/// std.collection 等）。本编译器不解析 std 导入项，故按已知名字表放行
+/// 3.2.3.3(1) 的同名成员检查（cjc 1.0.5 实测 `iterable |> count` 合法）。
+fn is_std_wildcard_free_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "count"
+            | "map"
+            | "filter"
+            | "first"
+            | "last"
+            | "all"
+            | "any"
+            | "none"
+            | "forEach"
+            | "fold"
+            | "reduce"
+            | "collectArray"
+            | "collectArrayList"
+            | "collectHashMap"
+            | "collectHashSet"
+            | "collectString"
+            | "step"
+            | "skip"
+            | "take"
+            | "zip"
+            | "enumerate"
+            | "flatMap"
+            | "sorted"
+    )
+}
+
 /// 3.2.3.3(1)：顶层自由函数体中无资格引用某类型的成员名（字段/方法）即为未解析标识符。
 ///
 /// 仅检查自由函数体**最外层**语句的直接引用，且把函数内任意位置声明的局部名、
@@ -5190,6 +5222,16 @@ fn check_unqualified_member_refs_in_free_fns(
         return;
     }
     let globals = collect_global_identifiers(program);
+    // b154：`import std.*` 通配导入下，同名顶层自由函数（如 std.collection 的
+    // `count`）会被 cjc 正常解析；本编译器不解析 std 导入项，故对已知 std
+    // 顶层函数名放行，避免与同程序的类型成员同名时误判（3.2.3.3(1)）。
+    let std_wildcard_import = program.imports.iter().any(|imp| {
+        imp.items.is_none()
+            && imp
+                .module_path
+                .first()
+                .map_or(false, |seg| seg == "std")
+    });
     for f in &program.functions {
         if f.name.contains('.') || f.name.contains("::") || f.body.is_empty() {
             continue;
@@ -5208,6 +5250,9 @@ fn check_unqualified_member_refs_in_free_fns(
             collect_stmt_direct_refs(s, &mut refs);
             for r in refs {
                 if declared.contains(&r) || !members.contains(&r) {
+                    continue;
+                }
+                if std_wildcard_import && is_std_wildcard_free_fn(&r) {
                     continue;
                 }
                 if reported.insert(r.clone()) {
@@ -6312,7 +6357,11 @@ fn order_body_closed(
     globals: &HashSet<String>,
     closed_in: &HashSet<String>,
     errors: &mut Vec<SemanticError>,
-) {
+) -> (HashSet<String>, HashSet<String>) {
+    // b154：返回块结束时的（可见名, 已离开作用域名），供 Expr::Block 的尾表达式
+    // 继承本块声明的可见性——parser 把 `{ let a = ..; <if/match 表达式> }` 中
+    // 尾表达式放进了 trailing，此前它只拿到进入块时的外层作用域，导致引用块内
+    // 声明（如 for-in 体内 `let b1` 后嵌套 if 引用 b1）被误判「已离开作用域」。
     // 预扫描：本块内每个名字首次声明所在的语句下标。
     let mut first: HashMap<String, usize> = HashMap::new();
     for (i, s) in stmts.iter().enumerate() {
@@ -6366,6 +6415,7 @@ fn order_body_closed(
             visible.insert(n);
         }
     }
+    (visible, closed)
 }
 
 fn recurse_child_blocks(
@@ -6379,7 +6429,9 @@ fn recurse_child_blocks(
         Stmt::While { body, .. }
         | Stmt::DoWhile { body, .. }
         | Stmt::Loop { body }
-        | Stmt::UnsafeBlock { body } => order_body_closed(body, outer, globals, closed, errors),
+        | Stmt::UnsafeBlock { body } => {
+            order_body_closed(body, outer, globals, closed, errors);
+        }
         Stmt::For { var, body, .. } => {
             let mut child = outer.clone();
             child.insert(var.clone());
@@ -6424,9 +6476,12 @@ fn recurse_expr_blocks(
 ) {
     match expr {
         Expr::Block(stmts, trailing) => {
-            order_body_closed(stmts, outer, globals, closed, errors);
+            // b154：尾表达式与块内语句同处一个作用域，须继承块内声明（并带上
+            // 块内嵌套块已离开作用域的名字）。
+            let (block_visible, block_closed) =
+                order_body_closed(stmts, outer, globals, closed, errors);
             if let Some(t) = trailing {
-                recurse_expr_blocks(t, outer, globals, closed, errors);
+                recurse_expr_blocks(t, &block_visible, globals, &block_closed, errors);
             }
         }
         Expr::If {
@@ -6503,7 +6558,7 @@ fn recurse_expr_blocks(
             }
         }
         Expr::Spawn { body } | Expr::Synchronized { body, .. } => {
-            order_body_closed(body, outer, globals, closed, errors)
+            order_body_closed(body, outer, globals, closed, errors);
         }
         Expr::Binary { left, right, .. }
         | Expr::NullCoalesce {
@@ -36820,7 +36875,10 @@ fn check_subclass_incompatible_return(
 /// 5.4/3.2.3.3：类实例成员函数中不能无资格调用其它类的成员函数。
 ///
 /// 保守条件：调用名为方法末段名、该名字在文件中恰好只属于某一个其它类，
-/// 且不是当前类的成员、不是全局函数/局部函数、不是顶层变量。
+/// 且不是当前类（含继承链）的成员、不是全局函数/局部函数、不被形参/局部
+/// 绑定遮蔽、也不是 std.collection 导入的自由函数。后两条对齐 cjc 1.0.5
+/// 名称解析：本作用域绑定优先于类成员，std 包导入的自由函数也可无资格调用
+/// （b154_concat_std_import / b154_param_shadows_member）。
 fn check_unqualified_foreign_method_call(
     program: &Program,
     index: &ProgramIndex<'_>,
@@ -36898,6 +36956,12 @@ fn check_unqualified_foreign_method_call(
     for c in &program.constants {
         top_vars.insert(c.name.as_str());
     }
+    // w154：该程序是否导入了 std.collection。其顶层自由/扩展函数（Iterable
+    // 迭代器函数等）在类方法体内可无资格调用，由导入解析而非其它类成员。
+    let has_std_collection = program
+        .imports
+        .iter()
+        .any(|imp| imp.module_path.join(".") == "std.collection");
     for c in &program.classes {
         let own: HashSet<&str> = c
             .methods
@@ -36918,6 +36982,10 @@ fn check_unqualified_foreign_method_call(
         for m in &c.methods {
             let mut local_funcs: HashSet<String> = HashSet::new();
             collect_local_func_names(&m.func.body, &mut local_funcs);
+            // w154：形参 + 局部 let/var/for-in/lambda/模式绑定名会遮蔽类成员；
+            // 对被遮蔽名字的调用是「调用局部值」（可能是函数类型参数，如
+            // `edgeSupplier()`），不是对其它类成员的无资格调用。
+            let bound = collect_body_bound_names(&m.func.params, &m.func.body);
             walk_stmts(&m.func.body, &mut |e| {
                 let Expr::Call { name, .. } = e else {
                     return;
@@ -36927,6 +36995,8 @@ fn check_unqualified_foreign_method_call(
                     || global_funcs.contains(name.as_str())
                     || top_vars.contains(name.as_str())
                     || local_funcs.contains(name)
+                    || bound.contains(name)
+                    || (has_std_collection && is_std_collection_free_name(name))
                 {
                     return;
                 }
@@ -36943,6 +37013,36 @@ fn check_unqualified_foreign_method_call(
             });
         }
     }
+}
+
+/// w154：std.collection 1.0.5 包顶层的自由/扩展函数名（Iterable 迭代器函数等）。
+///
+/// 这些名字在类方法体内无资格调用时由 `import std.collection.*` 解析，
+/// 而不是对某个类的实例成员的无资格调用（cjc 1.0.5 实测，b154_concat_std_import）。
+/// 名单取自 `std.collection.cjo` 的顶层函数符号。
+fn is_std_collection_free_name(name: &str) -> bool {
+    matches!(
+        name,
+        "concat"
+            | "collectArray"
+            | "collectArrayList"
+            | "collectHashMap"
+            | "collectHashSet"
+            | "collectString"
+            | "count"
+            | "filter"
+            | "first"
+            | "flatMap"
+            | "fold"
+            | "forEach"
+            | "isEmpty"
+            | "last"
+            | "none"
+            | "reduce"
+            | "skip"
+            | "step"
+            | "take"
+    )
 }
 
 /// 6.1.1.2：继承/实现泛型父类型时，父类型的 `where T <: U`（U 为类型参数）约束
@@ -47464,6 +47564,48 @@ main() {}"#,
              class R <: B { public override func name(): String { \"r\" } }\n\
              main() {}\n",
         );
+    }
+
+    #[test]
+    fn test_b154_unqualified_foreign_method_call_shadow_and_std() {
+        // w154（簇 6）：函数型形参会遮蔽同名类成员，`edgeSupplier()` 是对形参
+        // 的调用而非无资格调用其它类成员（cjc 1.0.5 接受，b154_param_shadows_member）。
+        assert_valid(
+            "class GraphTypeBuilder { public func edgeSupplier(): Int64 { 1 } }\n\
+             class D { func make(edgeSupplier: () -> Int64): Int64 { edgeSupplier() } }\n\
+             main() {}\n",
+        );
+        // w154：局部 let 绑定同样遮蔽同名类成员。
+        assert_valid(
+            "class C0 { func bar0(): Int64 { 1 } }\n\
+             class C1 { func run(): Int64 { let bar0 = { => 2 }; bar0() } }\n\
+             main() {}\n",
+        );
+        // w154：导入 std.collection 后，其顶层自由函数（concat）可无资格调用，
+        // 即使程序中另有类同名成员（cjc 1.0.5 接受，b154_concat_std_import）。
+        assert_valid(
+            "import std.collection.*\n\
+             class GraphWalk { public func concat(x: Int64): Int64 { x } }\n\
+             class P { func getTour(): Array<Int64> {\n\
+                 let v = [1, 2, 3]\n\
+                 return v |> concat([0]) |> collectArray } }\n\
+             main() {}\n",
+        );
+        // 负例：未导入 std.collection，同名自由函数不存在，仍是其它类成员调用。
+        let errs = assert_invalid(
+            "class GraphWalk { public func concat(x: Int64): Int64 { x } }\n\
+             class P { func getTour() { concat(1) } }\n\
+             main() {}\n",
+        );
+        assert!(errs.iter().any(|e| e.message.contains("不能无资格调用")));
+        // 负例：导入 std.collection 也不放行普通未知成员名。
+        let errs = assert_invalid(
+            "import std.collection.*\n\
+             class C0 { func bar0() {} }\n\
+             class C1 { func bar1() { bar0() } }\n\
+             main() {}\n",
+        );
+        assert!(errs.iter().any(|e| e.message.contains("不能无资格调用")));
     }
 
     #[test]

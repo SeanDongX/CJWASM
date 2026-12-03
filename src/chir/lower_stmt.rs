@@ -849,7 +849,10 @@ impl<'a> LoweringContext<'a> {
                         }
                         // w61a：Struct("HashMap",[K,V]) 形态的 for-in（类型注解/
                         // 构造函数推断），此前落入数组迭代而扫错布局。
-                        Some(crate::ast::Type::Struct(n, a)) if n == "HashMap" && a.len() >= 2 => {
+                        // w154c："Map" 接口名同理（形参声明 Map<K,V>）。
+                        Some(crate::ast::Type::Struct(n, a))
+                            if (n == "HashMap" || n == "Map") && a.len() >= 2 =>
+                        {
                             let k_ty = a[0].clone();
                             let v_ty = a[1].clone();
                             let map_chir = self.lower_expr(iterable)?;
@@ -881,7 +884,14 @@ impl<'a> LoweringContext<'a> {
                                 return Ok(stmt);
                             }
                         }
-                        Some(crate::ast::Type::Struct(n, a)) if n == "HashSet" => {
+                        // w154c：`Set<T>` 是接口名——形参/返回值声明为 `Set<String>`
+                        // 时 iter_ty 为 Struct("Set", [...])，此前只匹配 "HashSet"
+                        // 导致落到默认数组路径（元素按 Int64 读出裸指针，哈希表
+                        // 写入垃圾键：UnionFind init 后 contains 全 false）。
+                        // 运行期 Set 表示即 HashSet 实例，按同一路径迭代。
+                        Some(crate::ast::Type::Struct(n, a))
+                            if n == "HashSet" || n == "Set" =>
+                        {
                             let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
                             let set_chir = self.lower_expr(iterable)?;
                             // w94a：用户 Hashable 元素 → 插入序快照数组，再走数组迭代。
