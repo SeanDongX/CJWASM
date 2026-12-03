@@ -578,7 +578,11 @@ impl CHIRCodeGen {
         for (id, cd) in program.classes.iter().enumerate() {
             self.class_type_ids.insert(cd.name.clone(), crate::chir::lower_expr::class_type_id(id));
             if std::env::var("CJW_CLASS_IDS").is_ok()
-                && cd.name.contains("FastLookupDirectedSpecifics")
+                && (cd.name.contains("FastLookupDirectedSpecifics")
+                    || cd.name.contains("KeyMapSet")
+                    || cd.name.contains("UnmodifiableSet")
+                    || cd.name.contains("Specifics")
+                    || cd.name.contains("HashSet"))
             {
                 eprintln!(
                     "[CLASS-ID] id={} name={}",

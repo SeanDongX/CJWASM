@@ -31583,6 +31583,18 @@ impl<'a> LoweringContext<'a> {
         false
     }
 
+    /// w154i：键对应函数的前 arity 个位置槽是否可按位置实参绑定（命名形参
+    /// `p!: T` 不可位置调用）。显式 self 接收者的旧式方法跳过首参。表缺项放行。
+    fn arity_key_positional_ok(&self, key: &str, arity: usize) -> bool {
+        match self.func_params.get(key) {
+            Some(ps) => {
+                let skip = usize::from(ps.first().map_or(false, |p| p.name == "self"));
+                ps.iter().skip(skip).take(arity).all(|p| !p.is_named)
+            }
+            None => true,
+        }
+    }
+
     pub(crate) fn resolve_class_method(&self, class: &str, method: &str, arity: usize) -> Option<(u32, String)> {
         let mut queue: Vec<String> = vec![class.to_string()];
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -31592,6 +31604,9 @@ impl<'a> LoweringContext<'a> {
             }
             let key = format!("{}.{}", cur, method);
             let keya = format!("{}${}", key, arity);
+            // w154i：$arity 精确键的持有者须可按位置绑定——命名形参版本
+            //（`all!: T`）不可被位置实参调用，注册端虽优先全位置版本，仍需在
+            // 解析端核验（防其他注册路径写入命名版本）。
             if let Some(&fi) = self.func_indices.get(&keya) {
                 return Some((fi, key));
             }
@@ -31821,6 +31836,9 @@ impl<'a> LoweringContext<'a> {
             }
             let key = format!("{}.{}", cur, method);
             let keya = format!("{}${}", key, arity);
+            // w154i：$arity 精确键的持有者须可按位置绑定——命名形参版本
+            //（`all!: T`）不可被位置实参调用，注册端虽优先全位置版本，仍需在
+            // 解析端核验（防其他注册路径写入命名版本）。
             if let Some(&fi) = self.func_indices.get(&keya) {
                 return Some((fi, key));
             }

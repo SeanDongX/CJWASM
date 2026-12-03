@@ -95,6 +95,10 @@ pub struct TypeInferenceContext {
 
     /// 类方法返回类型：class_name → method_name → return_type
     pub class_method_returns: HashMap<String, HashMap<String, Type>>,
+    // w154h：类继承父名（供重载精确签名查找沿继承链上溯）与类泛型形参声明序
+    //（供返回类型 TypeParam 代换按声明顺序对齐接收者实参）。
+    pub class_parents: HashMap<String, String>,
+    pub class_type_params: HashMap<String, Vec<String>>,
 
     /// 当前函数返回类型
     pub current_return_ty: Option<Type>,
@@ -193,6 +197,8 @@ impl TypeInferenceContext {
             static_fields: HashMap::new(),
             lambda_static_class: None,
             class_method_returns: HashMap::new(),
+            class_parents: HashMap::new(),
+            class_type_params: HashMap::new(),
             current_return_ty: None,
             globals: HashMap::new(),
             global_consts: HashMap::new(),
@@ -545,6 +551,13 @@ impl TypeInferenceContext {
                     .collect(),
                 &class_def.primary_ctor_params,
             );
+
+            // w154h：登记父类名与泛型形参声明序。
+            if let Some(pn) = class_def.extends.clone() {
+                ctx.class_parents.insert(class_def.name.clone(), pn);
+            }
+            ctx.class_type_params
+                .insert(class_def.name.clone(), class_def.type_params.clone());
 
             let mut method_returns = HashMap::new();
             for method in &class_def.methods {
@@ -1518,16 +1531,32 @@ impl TypeInferenceContext {
             _ => return ret,
         };
         let mut names: Vec<String> = Vec::new();
-        collect_tp_names_infer(&ret, &mut names);
         let key = format!("{}.{}", base, method);
         let key_arity = format!("{}.{}${}", base, method, arity);
+        let mut sig_params_tps: Vec<String> = Vec::new();
         if let Some(sig) = self
             .functions
             .get(&key)
             .or_else(|| self.functions.get(&key_arity))
         {
             for p in sig.params.iter().skip(1) {
-                collect_tp_names_infer(p, &mut names);
+                collect_tp_names_infer(p, &mut sig_params_tps);
+            }
+        }
+        collect_tp_names_infer(&ret, &mut names);
+        // w154h：多形参类的返回类型代换须按声明顺序（如 AbstractBaseGraph<V, E> 的
+        // addEdge 返回 ?E —— ret 侧先收集到 [E]、params 侧收集到 [V]，直接 zip 会
+        // 把 E↔String、V↔DefaultWeightedEdge<String> 错位）。有类声明序表时按声明
+        // 顺序重排；无表（extend 接收者等）保持旧序。
+        if let Some(decl) = self.class_type_params.get(base) {
+            if !decl.is_empty() {
+                names = decl
+                    .iter()
+                    .filter(|d| {
+                        names.iter().any(|x| x == *d) || sig_params_tps.iter().any(|x| x == *d)
+                    })
+                    .cloned()
+                    .collect();
             }
         }
         if names.len() != oargs.len() {
@@ -1952,6 +1981,23 @@ impl TypeInferenceContext {
                 _ => vec![obj_type_name.to_string()],
             };
             for n in &names {
+                // w154h：重载方法按「实参个数+1（含接收者）」沿继承链查 functions
+                // 精确签名。class_method_returns 每方法名只存一条（类方法收集中
+                // insert 后者覆盖前者），重载时 2 参版本返回类型被 3 参版本覆盖
+                //（AbstractBaseGraph.addEdge(V,V):?E 被 addEdge(V,V,E):Bool 覆盖）
+                // → `g.addEdge(s,t).getOrThrow()` 的 receiver 类型误判为 Bool，
+                // getOrThrow 的 Option 内建臂不命中 → 内层调用被静默丢弃（cjgrapht
+                // driver 六次 addEdge 全部消失）。
+                let mut ancestor: Option<&String> = Some(n);
+                while let Some(cur) = ancestor {
+                    let exact_key = format!("{}.{}${}", cur, method, _args.len() + 1);
+                    if let Some(sig) = self.functions.get(&exact_key) {
+                        return Ok(self.subst_ret_with_receiver(
+                            sig.return_ty.clone(), obj_ty, cur, method, _args.len(),
+                        ));
+                    }
+                    ancestor = self.class_parents.get(cur);
+                }
                 if let Some(methods) = self.class_method_returns.get(n) {
                     if let Some(ret_ty) = methods.get(method) {
                         return Ok(self.subst_ret_with_receiver(
