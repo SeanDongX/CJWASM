@@ -17170,6 +17170,13 @@ impl<'a> LoweringContext<'a> {
                     Ok(c.encode_container_key(v, &elem, lookup))
                 };
                 match method {
+                    // w158b：HashSet 独立 `iterator()` —— 与 for-in/Set 接口兜底臂
+                    // 同构：`__hashset_iter_array` 物化插入序快照数组，再包装成
+                    // 内建迭代器对象（此前落 Nop → 0，迭代恒空）。
+                    "iterator" if args.is_empty() => {
+                        let arr = self.lower_hashset_to_array(object, &elem)?;
+                        return Ok(Some(self.lower_iterator_new(arr, elem.clone())?));
+                    }
                     "add" if args.len() == 1 => {
                         // w67d：struct 元素按用户 hashCode/operator == 去重。
                         if let Some(e) = self.lower_hashset_struct_member(object, &args[0], &elem, 0)? {
@@ -17495,6 +17502,22 @@ impl<'a> LoweringContext<'a> {
                                 (**end).clone()
                             };
                             return Ok(Some(self.lower_arraylist_slice_range(object, &elem, start, &end_expr)?));
+                        }
+                    }
+                    // w158b：ArrayList/LinkedList/ArrayStack 的独立 `iterator()`
+                    // （此前落通用 Nop → 0，for-in 与局部 `let it = x.iterator()`
+                    // 均产出空/垃圾）。集合以 len@0/data_ptr@8 的 8 字节槽布局
+                    // 表示，与原生数组步长不一致，不能直接复用数组迭代器；
+                    // 先物化 toArray 快照（按元素宽度打包），再包装成内建迭代器
+                    // 对象 `[cursor][len][data][tag]`，与 `Array.iterator()` 同协议。
+                    "iterator" if args.is_empty()
+                        && matches!(obj_ty, Type::Struct(n, _)
+                            if n == "ArrayList" || n == "LinkedList" || n == "ArrayStack") =>
+                    {
+                        if let Type::Struct(_, a) = obj_ty {
+                            let elem = a.first().cloned().unwrap_or(Type::Int64);
+                            let arr = self.lower_arraylist_to_array(object, &elem)?;
+                            return Ok(Some(self.lower_iterator_new(arr, elem)?));
                         }
                     }
                     // w65d/w73b（项 2）：Array.iterator() → 带游标的独立迭代器值

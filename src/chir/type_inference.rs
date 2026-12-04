@@ -1844,13 +1844,23 @@ impl TypeInferenceContext {
             }
             // w65d：ArrayList / HashSet / StringBuilder 容器方法返回类型。
             match n.as_str() {
-                "ArrayList" if a.len() == 1 => match method {
+                // w158c：LinkedList/ArrayStack 与 ArrayList 同一运行时布局，迭代器
+                // 返回类型同步（此前独立 `list.iterator()` 落通用 fallback → Int64，
+                // for-in/局部 `let it = x.iterator()` 按标量读，迭代产出垃圾 0 元素）。
+                "ArrayList" | "LinkedList" | "ArrayStack" if a.len() == 1 => match method {
                     "clone" | "slice" => return Ok(obj_ty.clone()),
                     // w134b：cjc 1.0.5 的 ArrayList.get 返回 Option<T>。
                     "get" => return Ok(Type::Option(Box::new(a[0].clone()))),
                     "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
                     "contains" | "isEmpty" => return Ok(Type::Bool),
                     "removeIf" | "sort" => return Ok(Type::Unit),
+                    // w158b：独立 `x.iterator()` → 迭代器值对象 `Iterator<T>`。
+                    "iterator" => {
+                        return Ok(Type::Struct(
+                            "Iterator".to_string(),
+                            vec![a[0].clone()],
+                        ))
+                    }
                     _ => {}
                 },
                 "HashSet" if a.len() == 1 => match method {
@@ -1862,6 +1872,14 @@ impl TypeInferenceContext {
                     // w131c：HashSet.contains 返回 Bool（此前 fallback Int64）。
                     "contains" => return Ok(Type::Bool),
                     "removeIf" | "retain" => return Ok(Type::Unit),
+                    // w158b：独立 `set.iterator()` → 迭代器值对象 `Iterator<T>`
+                    // （此前 fallback Int64，局部迭代器 next() 恒空）。
+                    "iterator" => {
+                        return Ok(Type::Struct(
+                            "Iterator".to_string(),
+                            vec![a[0].clone()],
+                        ))
+                    }
                     _ => {}
                 },
                 "StringBuilder" => match method {

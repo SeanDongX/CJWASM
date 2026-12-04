@@ -951,7 +951,13 @@ pub fn validate_program_with_cross_package(
     check_mut_functions(program, &mut errors);
 
     // 表达式/赋值类型检查：运算符操作数类型、可赋值性、不可变绑定等。
-    expr_check::check_program(program, &mut errors);
+    // w158c：跨包同名且已被主包 bare/qualified/import 覆盖分析路由放行的名字
+    // （枚举类型名/构造器名）用于放行使用点跨枚举构造器歧义（cjc 实测接受）。
+    let cross_routed: HashSet<String> = cross_package_names
+        .intersection(primary_decl_names)
+        .cloned()
+        .collect();
+    expr_check::check_program_with_cross(program, &cross_routed, &mut errors);
 
     // 4.5.4(6)/4.7(6)/(7)/(10)：break/continue 必须在（同一函数的）循环体内，
     // return 必须在函数体内（不能出现在字段默认值 / 顶层初始化式 / 嵌套函数外）。
@@ -3570,6 +3576,15 @@ fn check_function_groups(
             owner.as_str()
         };
         for (name, group) in &by_name {
+            // w158c：跨包同名类型（不同包各自声明同形 enum/struct）——成员函数分组
+            // 属独立包的独立类型，扁平合并后的同名成员（如两个包的 `E.desc`）
+            // 不构成重定义。仅当名字已路由放行（cross ∩ primary）时豁免。
+            if !owner.is_empty()
+                && cross_package_names.contains(&owner)
+                && primary_decl_names.contains(&owner)
+            {
+                continue;
+            }
             // w100c：顶层同名函数若来自不同包（各自独立命名空间），不构成重定义。
             // 仅当**主包（首个输入文件上送测试包）自身也声明了同名顶层名**时放行——
             // 此时主包内的裸引用解析到自身声明，依赖包中的同名声明属独立命名空间，

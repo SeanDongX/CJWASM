@@ -1604,6 +1604,9 @@ struct Checker<'a> {
     /// 枚举构造器名 → 全部候选签名（跨枚举同名亦保留，用于使用点歧义消解，
     /// 2.1.11.2(7)/(8)/(11)）。
     enum_ctor_candidates: HashMap<String, Vec<EnumCtorSig>>,
+    /// w158c：跨包同名但属独立命名空间、且已由 bare/qualified/import 覆盖分析
+    /// 路由放行的名字（枚举类型名/构造器名）。使用点跨枚举构造器歧义对其放行。
+    cross_routed_names: HashSet<String>,
     /// 唯一非泛型顶层函数的函数类型（名字 → `Ty::Func`），仅用于“与枚举构造器
     /// 同名的函数作值”解析（2.1.11.2(8)：函数优先，含用户类型返回值的解析）。
     func_value_tys: HashMap<String, Ty>,
@@ -2361,6 +2364,18 @@ fn check_sealed_open_conflict(program: &Program, errors: &mut Vec<SemanticError>
 
 /// 对整个 Program 做表达式/赋值类型检查，错误追加到 `errors`。
 pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) {
+    check_program_with_cross(program, &HashSet::new(), errors)
+}
+
+/// w158c：带「跨包同名已路由」名字集合的表达式检查。`cross_routed` 中的名字
+/// （枚举类型名/构造器名）来自 ≥2 个包的独立命名空间，且已由 main 的
+/// bare/qualified/import 覆盖分析确认主包解析无歧义；使用点上的跨枚举构造器
+/// 歧义判定（2.1.11.2(7)）对其放行。
+pub(crate) fn check_program_with_cross(
+    program: &Program,
+    cross_routed: &HashSet<String>,
+    errors: &mut Vec<SemanticError>,
+) {
     // 收集用户定义类型名，用于把类型标注中的 `List` / `C` 等解析为 Ty::User。
     let mut type_names: HashSet<String> = HashSet::new();
     for s in &program.structs {
@@ -3905,6 +3920,7 @@ pub(crate) fn check_program(program: &Program, errors: &mut Vec<SemanticError>) 
         enum_names,
         enum_variant_arity,
         enum_ctor_candidates,
+        cross_routed_names: cross_routed.clone(),
         func_value_tys,
         enum_variant_sets,
         variant_enum,
@@ -10240,6 +10256,13 @@ impl<'a> Checker<'a> {
             })
             .collect();
         if matching.len() >= 2 {
+            // w158c：跨包同名枚举（不同包各自声明同形变体，主包经 import/包限定
+            // 使用）——cjc 实测接受，候选来自独立包的命名空间，不构成 2.1.11.2(7)
+            // 歧义。仅对已由 bare/qualified/import 覆盖分析路由放行的名字放行；
+            // 多包可见的裸引用仍按歧义拒收（w157c 负面保护）。
+            if self.cross_routed_names.contains(name) {
+                return;
+            }
             let owners: Vec<&str> = matching.iter().map(|c| c.enum_name.as_str()).collect();
             self.err(format!(
                 "枚举构造器 '{}' 同时匹配多个枚举的构造器（{}），无法解析（2.1.11.2(7)）",
@@ -18494,7 +18517,8 @@ impl<'a> Checker<'a> {
                 {
                     if let Some(cands) = self.enum_ctor_candidates.get(name) {
                         let empty_count = cands.iter().filter(|c| c.params.is_empty()).count();
-                        if empty_count >= 2 {
+                        // w158c：跨包同名枚举变体（已路由放行）不算歧义。
+                        if empty_count >= 2 && !self.cross_routed_names.contains(name) {
                             self.err(format!(
                                 "无参枚举构造器 '{}' 在多个枚举中同名，无法解析（2.1.11.2(7)）",
                                 name

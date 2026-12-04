@@ -436,6 +436,13 @@ fn cmd_compile(args: &[String]) {
         }
     }
 
+    // w158c：跨包同名且签名相同的枚举在合并前去重（扁平合并无包命名空间；
+    // cjc 实测接受两个包各自声明同形 enum 并由主包 import/限定使用）。只折叠
+    // 已被上方路由分析放行的名字，歧义裸引用（多包可见）保持拒收。
+    if multi_explicit && units.len() > 1 {
+        pipeline::dedupe_cross_package_identical_enums(&mut units, &primary_decl_names);
+    }
+
     // w134a：合并前收集各文件的包声明名（merge_programs 只保留首个 package_name，
     // 逐文件包名会丢失；包限定构造归一变需要「完整名/末段名」集合）。
     let declared_packages: HashSet<String> = if multi_explicit {

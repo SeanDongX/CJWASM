@@ -897,6 +897,12 @@ pub fn cross_package_owners<'a, I: IntoIterator<Item = &'a Program>>(
         }
         for e in &prog.enums {
             add(&mut by_name, pkg, &e.name);
+            // w158c：枚举构造器名（无前缀变体名）随枚举一并引入当前作用域
+            // （2.1.11.2(4)），跨包同名变体同样属于「不同包的独立命名空间」，
+            // 供枚举构造器歧义判定按 bare/qualified/import 覆盖分析放行。
+            for v in &e.variants {
+                add(&mut by_name, pkg, &v.name);
+            }
         }
         for i in &prog.interfaces {
             add(&mut by_name, pkg, &i.name);
@@ -959,6 +965,74 @@ pub fn imports_cover_package(prog: &Program, pkg: &str) -> bool {
 }
 
 
+/// w158c：跨包同名 **结构相同** 的枚举在合并前去重。
+///
+/// 扁平合并模型没有包命名空间：两个包各自声明 `enum E { D | G(Rune) }` 会折叠成
+/// 两个同名枚举，随后语义层把「成员函数 E.desc 重复」「无参构造器 D 在多个枚举中
+/// 同名」误判为错误（cjc 实测接受，按包独立命名空间）。当同名枚举的签名（类型
+/// 形参 + 变体名/载荷）完全一致、且来自**不同包**、名字已被 w157c 路由分析放行
+/// （`routed`）时，保留首个声明，删除后续声明及其成员函数（`E.*`），使合并程序
+/// 只剩一份类型身份，构造器/方法解析不再歧义。
+///
+/// 仅删除「结构相同」的重复：变体签名不同的同名枚举保持原状（此时构造器集合
+/// 不同，不能安全折叠），仍由既有歧义判定处理。
+pub fn dedupe_cross_package_identical_enums(
+    units: &mut [(String, Program)],
+    routed: &HashSet<String>,
+) {
+    fn enum_sig(e: &EnumDef) -> String {
+        let mut s = String::new();
+        s.push_str(&format!("tp={:?};", e.type_params));
+        for v in &e.variants {
+            s.push_str(&format!(
+                "{}:{:?};",
+                v.name,
+                v.payload.as_ref().map(|t| format!("{:?}", t))
+            ));
+        }
+        s
+    }
+    use crate::ast::EnumDef;
+    // 名字 → (首次出现单元下标, 包名, 签名)
+    let mut first: HashMap<String, (usize, String, String)> = HashMap::new();
+    let mut drops: Vec<(usize, String)> = Vec::new();
+    for (idx, (_, prog)) in units.iter().enumerate() {
+        let pkg = prog.package_name.clone().unwrap_or_default();
+        for e in &prog.enums {
+            if !routed.contains(&e.name) {
+                continue;
+            }
+            let sig = enum_sig(e);
+            match first.get(&e.name) {
+                None => {
+                    first.insert(e.name.clone(), (idx, pkg.clone(), sig));
+                }
+                Some((fidx, fpkg, fsig)) => {
+                    // w158c：仅当该枚举的全部变体名也已被路由放行（无裸引用
+                    // 歧义）时才折叠；`import p1.*` + `import p2.*` 后裸用同名
+                    // 构造器仍须由歧义判定拒收（cjc: find multiple constructor）。
+                    let variants_ok = e.variants.iter().all(|v| routed.contains(&v.name));
+                    if *fidx != idx && *fpkg != pkg && *fsig == sig && variants_ok {
+                        drops.push((idx, e.name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    for (idx, name) in drops {
+        let prog = &mut units[idx].1;
+        // 同单元同名多声明属真实重定义，不参与折叠。
+        if prog.enums.iter().filter(|e| e.name == name).count() != 1 {
+            continue;
+        }
+        prog.enums.retain(|e| e.name != name);
+        let dot = format!("{}.", name);
+        let colon = format!("{}::", name);
+        prog.functions
+            .retain(|f| !(f.name.starts_with(&dot) || f.name.starts_with(&colon)));
+    }
+}
+
 /// w100c：收集单个 `Program`（一个文件）中，**主包顶层作用域绑定**的名字。
 ///
 /// 包含：顶层声明（函数/类型/常量/type 别名）+ 本文件导入**显式绑定**的名字
@@ -983,6 +1057,10 @@ pub fn top_level_decl_names(prog: &Program) -> HashSet<String> {
     }
     for e in &prog.enums {
         names.insert(e.name.clone());
+        // w158c：枚举构造器名同属本包顶层作用域绑定（2.1.11.2(4)）。
+        for v in &e.variants {
+            names.insert(v.name.clone());
+        }
     }
     for i in &prog.interfaces {
         names.insert(i.name.clone());
