@@ -360,6 +360,21 @@ fn cmd_compile(args: &[String]) {
         units.push((path_str, prog));
     }
 
+    // w160a：严格宏定义 / 宏包规则校验（14.2.1/14.2.5）——显式多文件编译时，
+    // 宏包 aux 与被测文件同处一个编译单元：校验宏定义语法（public/宏名/参数数/
+    // 宏体）、宏包 public 规则、跨文件重复签名、同包宏调用与宏包 import 环。
+    if units.len() > 1 {
+        let macro_srcs: Vec<String> = units
+            .iter()
+            .map(|(p, _)| std::fs::read_to_string(p).unwrap_or_default())
+            .collect();
+        let macro_refs: Vec<&str> = macro_srcs.iter().map(|s| s.as_str()).collect();
+        if let Err(e) = cjwasm::parser::validate_macro_definitions(&macro_refs) {
+            eprintln!("错误: {}", e);
+            std::process::exit(1);
+        }
+    }
+
     // 6.1.2.2：静态字段初始化顺序是文件内声明顺序语义，按文件独立判定。
     // 显式多文件编译时各文件用 parse_file_ast 仅解析，此处补做逐文件校验。
     if multi_explicit {

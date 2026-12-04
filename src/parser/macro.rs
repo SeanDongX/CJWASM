@@ -2099,6 +2099,650 @@ pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
     defs
 }
 
+// ---------- 严格宏定义 / 宏包规则校验（14.2.1 / 14.2.4 / 14.2.5） ----------
+
+/// 单文件的宏包扫描结果。
+#[derive(Default)]
+struct MacroSrcScan {
+    is_macro_pkg: bool,
+    is_normal_pkg: bool,
+    pkg: String,
+    /// (宏名, 参数个数)
+    defs: Vec<(String, usize)>,
+    /// 宏名 -> 宏体外（不在 `quote(...)` 内）对 `@Name` 的调用名。
+    calls: Vec<(String, Vec<String>)>,
+    /// 导入路径首段（包名）。
+    imports: Vec<String>,
+    /// `public import` 的首段包名。
+    pub_imports: Vec<String>,
+    /// 定义语法 / 宏包规则违规文案（按出现顺序）。
+    errors: Vec<String>,
+}
+
+/// 严格跳过空白与注释（修正索引：以当前位置判断 `//` / `/*`）。
+fn macro_skip_trivia(s: &str, mut i: usize) -> usize {
+    while i < s.len() {
+        let Some((c, n)) = next_char(s, i) else { return i };
+        if c.is_whitespace() {
+            i = n;
+            continue;
+        }
+        if s[i..].starts_with("//") {
+            i = macro_skip_line(s, i);
+            continue;
+        }
+        if s[i..].starts_with("/*") {
+            let mut j = i + 2;
+            let mut depth = 1i32;
+            while j < s.len() && depth > 0 {
+                if s[j..].starts_with("*/") {
+                    depth -= 1;
+                    j += 2;
+                } else if s[j..].starts_with("/*") {
+                    depth += 1;
+                    j += 2;
+                } else {
+                    let Some((_, m)) = next_char(s, j) else { return s.len() };
+                    j = m;
+                }
+            }
+            i = j;
+            continue;
+        }
+        return i;
+    }
+    i
+}
+
+/// 跳到行尾（含换行符）。
+fn macro_skip_line(s: &str, mut i: usize) -> usize {
+    while i < s.len() {
+        if s.as_bytes()[i] == b'\n' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    s.len()
+}
+
+/// 严格括号配平：跳过字符串/注释，仅对 `open`/`close` 计数。
+fn macro_find_matching(s: &str, open_idx: usize, open: char, close: char) -> Option<usize> {
+    let mut i = open_idx;
+    let mut depth = 0i32;
+    while i < s.len() {
+        if s[i..].starts_with("//") {
+            i = macro_skip_line(s, i);
+            continue;
+        }
+        if s[i..].starts_with("/*") {
+            let mut j = i + 2;
+            let mut d = 1i32;
+            while j < s.len() && d > 0 {
+                if s[j..].starts_with("*/") {
+                    d -= 1;
+                    j += 2;
+                } else if s[j..].starts_with("/*") {
+                    d += 1;
+                    j += 2;
+                } else {
+                    let Some((_, m)) = next_char(s, j) else { return None };
+                    j = m;
+                }
+            }
+            i = j;
+            continue;
+        }
+        let (c, n) = next_char(s, i)?;
+        if c == '"' || c == '\'' {
+            i = skip_literal(s, i);
+            continue;
+        }
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i = n;
+    }
+    None
+}
+
+/// 宏体花括号配平：`quote(...)` 整组按括号跳过（其内部花括号是 token，
+/// 允许不平衡，如 `quote(func foo() {)`），避免误判宏体边界。
+fn macro_find_body(s: &str, open_idx: usize) -> Option<usize> {
+    let mut i = open_idx;
+    let mut depth = 0i32;
+    while i < s.len() {
+        if s[i..].starts_with("//") {
+            i = macro_skip_line(s, i);
+            continue;
+        }
+        if s[i..].starts_with("/*") {
+            let mut j = i + 2;
+            let mut d = 1i32;
+            while j < s.len() && d > 0 {
+                if s[j..].starts_with("*/") {
+                    d -= 1;
+                    j += 2;
+                } else if s[j..].starts_with("/*") {
+                    d += 1;
+                    j += 2;
+                } else {
+                    let Some((_, m)) = next_char(s, j) else { return None };
+                    j = m;
+                }
+            }
+            i = j;
+            continue;
+        }
+        let (c, n) = next_char(s, i)?;
+        if c == '"' || c == '\'' {
+            i = skip_literal(s, i);
+            continue;
+        }
+        if is_ident_start(c) {
+            let (w, after) = read_word(s, i)?;
+            if w == "quote" {
+                let k = macro_skip_trivia(s, after);
+                if s[k..].starts_with('(') {
+                    let pc = macro_find_matching(s, k, '(', ')')?;
+                    i = pc + 1;
+                    continue;
+                }
+            }
+            i = after;
+            continue;
+        }
+        if c == '{' {
+            depth += 1;
+        } else if c == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i = n;
+    }
+    None
+}
+
+/// 宏体文本中、`quote(...)` 之外出现的 `@Name` 调用名（`\@` 转义不计）。
+fn macro_body_outside_quote_calls(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < body.len() {
+        if body[i..].starts_with("//") {
+            i = macro_skip_line(body, i);
+            continue;
+        }
+        if body[i..].starts_with("/*") {
+            let mut j = i + 2;
+            let mut d = 1i32;
+            while j < body.len() && d > 0 {
+                if body[j..].starts_with("*/") {
+                    d -= 1;
+                    j += 2;
+                } else if body[j..].starts_with("/*") {
+                    d += 1;
+                    j += 2;
+                } else {
+                    let Some((_, m)) = next_char(body, j) else { return out };
+                    j = m;
+                }
+            }
+            i = j;
+            continue;
+        }
+        let Some((c, n)) = next_char(body, i) else { break };
+        if c == '"' || c == '\'' {
+            i = skip_literal(body, i);
+            continue;
+        }
+        if is_ident_start(c) {
+            let Some((w, after)) = read_word(body, i) else { break };
+            if w == "quote" {
+                let k = macro_skip_trivia(body, after);
+                if body[k..].starts_with('(') {
+                    if let Some(pc) = macro_find_matching(body, k, '(', ')') {
+                        i = pc + 1;
+                        continue;
+                    }
+                }
+            }
+            i = after;
+            continue;
+        }
+        if c == '@' && (i == 0 || body.as_bytes()[i - 1] != b'\\') {
+            if let Some((name, after)) = read_word(body, i + 1) {
+                out.push(name);
+                i = after;
+                continue;
+            }
+        }
+        i = n;
+    }
+    out
+}
+
+/// 严格解析首个包声明：返回 (是否宏包, 包名)。
+/// 与 [`macro_package_name`] 不同，本函数正确跳过注释，避免把注释里出现的
+/// “macro package” 误当成真实声明。
+fn strict_package_kind(src: &str) -> (bool, Option<String>) {
+    let mut i = 0usize;
+    while i < src.len() {
+        i = macro_skip_trivia(src, i);
+        if i >= src.len() {
+            return (false, None);
+        }
+        let Some((c, n)) = next_char(src, i) else { return (false, None) };
+        if c == '"' || c == '\'' {
+            i = skip_literal(src, i);
+            continue;
+        }
+        if !is_ident_start(c) {
+            i = n;
+            continue;
+        }
+        let Some((w, after)) = read_word(src, i) else { return (false, None) };
+        if w == "macro" {
+            let j = macro_skip_trivia(src, after);
+            if let Some((w2, after2)) = read_word(src, j) {
+                if w2 == "package" {
+                    let k = macro_skip_trivia(src, after2);
+                    if let Some((pkg, _)) = read_word(src, k) {
+                        return (true, Some(pkg));
+                    }
+                }
+            }
+            i = after;
+            continue;
+        }
+        if w == "package" {
+            let j = macro_skip_trivia(src, after);
+            if let Some((pkg, _)) = read_word(src, j) {
+                return (false, Some(pkg));
+            }
+            return (false, None);
+        }
+        i = after;
+    }
+    (false, None)
+}
+
+/// 扫描单个源文件的顶层宏定义与宏包声明。
+fn scan_macro_source(src: &str) -> MacroSrcScan {
+    let mut info = MacroSrcScan::default();
+    let (pkg_is_macro, pkg_name) = strict_package_kind(src);
+    if let Some(pkg) = pkg_name {
+        if pkg_is_macro {
+            info.is_macro_pkg = true;
+        } else {
+            info.is_normal_pkg = true;
+        }
+        info.pkg = pkg;
+    }
+
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut pending_public = false;
+    while i < src.len() {
+        i = macro_skip_trivia(src, i);
+        if i >= src.len() {
+            break;
+        }
+        let Some((c, n)) = next_char(src, i) else { break };
+        if c == '"' || c == '\'' {
+            i = skip_literal(src, i);
+            continue;
+        }
+        if c == '{' {
+            depth += 1;
+            i = n;
+            pending_public = false;
+            continue;
+        }
+        if c == '}' {
+            if depth > 0 {
+                depth -= 1;
+            }
+            i = n;
+            pending_public = false;
+            continue;
+        }
+        if !is_ident_start(c) {
+            i = n;
+            continue;
+        }
+        let Some((w, after)) = read_word(src, i) else { break };
+        if depth > 0 {
+            i = after;
+            continue;
+        }
+        match w.as_str() {
+            "public" => {
+                pending_public = true;
+                i = after;
+            }
+            "internal" | "private" | "protected" | "open" | "abstract" | "sealed"
+            | "unsafe" | "static" | "foreign" | "mut" => {
+                pending_public = false;
+                i = after;
+            }
+            "package" => {
+                i = macro_skip_line(src, after);
+                pending_public = false;
+            }
+            "macro" => {
+                let j = macro_skip_trivia(src, after);
+                let Some((w2, after2)) = read_word(src, j) else {
+                    if info.is_macro_pkg {
+                        info.errors
+                            .push("宏定义缺少宏名（14.2.1(1)）".to_string());
+                    }
+                    i = after;
+                    pending_public = false;
+                    continue;
+                };
+                if w2 == "package" {
+                    i = macro_skip_line(src, after2);
+                    pending_public = false;
+                    continue;
+                }
+                if info.is_normal_pkg {
+                    info.errors.push(format!(
+                        "宏声明必须定义在宏包（macro package）中（14.2.1）：'{}'",
+                        w2
+                    ));
+                } else if info.is_macro_pkg && !pending_public {
+                    info.errors.push(format!(
+                        "宏定义必须以 'public' 修饰（14.2.1(1)）：'{}'",
+                        w2
+                    ));
+                }
+                let name = w2;
+                let k = macro_skip_trivia(src, after2);
+                if !src[k..].starts_with('(') {
+                    if info.is_macro_pkg {
+                        info.errors.push(format!(
+                            "宏定义必须在宏名后提供参数列表（14.2.1(1)）：'{}'",
+                            name
+                        ));
+                    }
+                    i = after2;
+                    pending_public = false;
+                    continue;
+                }
+                let Some(pclose) = macro_find_matching(src, k, '(', ')') else {
+                    if info.is_macro_pkg {
+                        info.errors.push(format!(
+                            "宏定义参数列表括号不匹配（14.2.1(1)）：'{}'",
+                            name
+                        ));
+                    }
+                    break;
+                };
+                let params = parse_param_names(&src[k + 1..pclose]);
+                let arity = params.len();
+                if info.is_macro_pkg {
+                    if arity == 0 {
+                        info.errors.push(format!(
+                            "宏定义参数列表不能为空（14.2.1(1)）：'{}'",
+                            name
+                        ));
+                    }
+                    if arity > 2 {
+                        info.errors.push(format!(
+                            "宏定义参数不能超过 2 个（14.2.1(1)）：'{}'",
+                            name
+                        ));
+                    }
+                }
+                let mut m = macro_skip_trivia(src, pclose + 1);
+                if src[m..].starts_with(':') {
+                    while m < src.len()
+                        && !src[m..].starts_with('{')
+                        && !src[m..].starts_with('=')
+                        && !src[m..].starts_with(';')
+                        && !src[m..].starts_with('\n')
+                    {
+                        let Some((cc, mm)) = next_char(src, m) else { break };
+                        if cc == '"' || cc == '\'' {
+                            m = skip_literal(src, m);
+                            continue;
+                        }
+                        m = mm;
+                    }
+                    m = macro_skip_trivia(src, m);
+                }
+                if src[m..].starts_with('{') {
+                    match macro_find_body(src, m) {
+                        Some(bclose) => {
+                            if info.is_macro_pkg {
+                                info.defs.push((name.clone(), arity));
+                                info.calls.push((
+                                    name,
+                                    macro_body_outside_quote_calls(&src[m + 1..bclose]),
+                                ));
+                            }
+                            i = bclose + 1;
+                        }
+                        None => {
+                            if info.is_macro_pkg {
+                                info.errors.push(format!(
+                                    "宏定义体括号不匹配（14.2.1(1)）：'{}'",
+                                    name
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                } else if src[m..].starts_with('=') {
+                    if info.is_macro_pkg {
+                        info.errors.push(format!(
+                            "宏定义体必须以 {{ ... }} 给出（14.2.1(1)）：'{}'",
+                            name
+                        ));
+                    }
+                    i = macro_skip_line(src, m);
+                } else {
+                    if info.is_macro_pkg {
+                        info.errors.push(format!(
+                            "宏定义缺少函数体（14.2.1(1)）：'{}'",
+                            name
+                        ));
+                    }
+                    i = pclose + 1;
+                }
+                pending_public = false;
+            }
+            "import" => {
+                let mut k = macro_skip_trivia(src, after);
+                let mut first = String::new();
+                if let Some((w2, after2)) = read_word(src, k) {
+                    first = w2;
+                    k = after2;
+                }
+                if !first.is_empty() {
+                    info.imports.push(first.clone());
+                    if pending_public {
+                        info.pub_imports.push(first);
+                    }
+                }
+                i = macro_skip_line(src, k);
+                pending_public = false;
+            }
+            "class" | "struct" | "enum" | "interface" | "func" | "var" | "let"
+            | "const" | "type" | "extend" | "init" | "operator" => {
+                if info.is_macro_pkg && pending_public {
+                    info.errors.push(format!(
+                        "宏包内不得以 public 声明非宏（14.2.1(9)）：'{}'",
+                        w
+                    ));
+                }
+                pending_public = false;
+                i = after;
+            }
+            _ => {
+                pending_public = false;
+                i = after;
+            }
+        }
+    }
+    info
+}
+
+/// 严格宏定义 / 宏包规则校验（14.2.1/14.2.4/14.2.5）。
+///
+/// 仅对**静态可判定**的宏包 aux 违规建模（显式多文件编译单元）：
+/// - 宏定义语法：`public` 修饰、宏名、参数列表 1..=2 个、宏体须为 `{ ... }`；
+/// - 宏包规则：宏包内 `public` 只能修饰宏（`public import` 除外）；
+///   非宏包 `package` 文件不得定义宏；非宏包文件的 `public import` 不得指向本
+///   编译单元内的宏包；
+/// - 同包同名同参数个数的重复宏签名；
+/// - 同包宏调用（14.2.5(2)：宏的定义与调用不能在同一包，递归除外）；
+/// - 宏包之间 `import` 成环。
+///
+/// 运行时/展开期类违规（assertParentContext、无限递归展开等）不在此判定。
+pub fn validate_macro_definitions(sources: &[&str]) -> Result<(), String> {
+    if !sources.iter().any(|s| s.contains("macro")) {
+        return Ok(());
+    }
+    let infos: Vec<MacroSrcScan> = sources.iter().map(|s| scan_macro_source(s)).collect();
+
+    // 1. 单文件内违规（按源文件顺序）。
+    let mut errors: Vec<String> = Vec::new();
+    for info in &infos {
+        errors.extend(info.errors.iter().cloned());
+    }
+
+    let macro_pkgs: std::collections::BTreeSet<String> = infos
+        .iter()
+        .filter(|i| i.is_macro_pkg)
+        .map(|i| i.pkg.clone())
+        .collect();
+
+    // 2. 非宏包文件的 public import 指向本单元宏包。
+    for info in &infos {
+        if !info.is_macro_pkg {
+            for p in &info.pub_imports {
+                if macro_pkgs.contains(p) {
+                    errors.push(format!(
+                        "非宏包文件不得 public import 宏包（14.2.5）：'{}'",
+                        p
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. 同包同名同参数个数的重复宏签名。
+    let mut sig_count: std::collections::BTreeMap<(String, String, usize), usize> =
+        std::collections::BTreeMap::new();
+    for info in &infos {
+        if info.is_macro_pkg {
+            for (name, arity) in &info.defs {
+                *sig_count
+                    .entry((info.pkg.clone(), name.clone(), *arity))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    for ((pkg, name, arity), count) in &sig_count {
+        if *count > 1 {
+            errors.push(format!(
+                "宏 '{}' 在宏包 '{}' 中重复定义（参数数 {}）（14.2.5）",
+                name, pkg, arity
+            ));
+        }
+    }
+
+    // 4. 同包宏调用（定义与调用不能同包；递归调用亦属此列）。
+    let mut pkg_defs: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for info in &infos {
+        if info.is_macro_pkg {
+            pkg_defs
+                .entry(info.pkg.clone())
+                .or_default()
+                .extend(info.defs.iter().map(|(n, _)| n.clone()));
+        }
+    }
+    for info in &infos {
+        if !info.is_macro_pkg {
+            continue;
+        }
+        let Some(same) = pkg_defs.get(&info.pkg) else { continue };
+        for (def_name, calls) in &info.calls {
+            for call in calls {
+                if same.contains(call) {
+                    errors.push(format!(
+                        "宏的定义与调用不能位于同一包（14.2.5(2)）：'{}' -> @{}",
+                        def_name, call
+                    ));
+                }
+            }
+        }
+    }
+
+    // 5. 宏包 import 成环。
+    let mut graph: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for p in &macro_pkgs {
+        graph.insert(p.clone(), std::collections::BTreeSet::new());
+    }
+    for info in &infos {
+        if info.is_macro_pkg {
+            for im in &info.imports {
+                if macro_pkgs.contains(im) && im != &info.pkg {
+                    graph.entry(info.pkg.clone()).or_default().insert(im.clone());
+                }
+            }
+        }
+    }
+    fn has_cycle(
+        node: &str,
+        graph: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+        color: &mut std::collections::BTreeMap<String, u8>,
+    ) -> bool {
+        color.insert(node.to_string(), 1);
+        if let Some(nexts) = graph.get(node) {
+            for nxt in nexts {
+                match color.get(nxt).copied().unwrap_or(0) {
+                    1 => return true,
+                    0 => {
+                        if has_cycle(nxt, graph, color) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        color.insert(node.to_string(), 2);
+        false
+    }
+    let mut color: std::collections::BTreeMap<String, u8> = std::collections::BTreeMap::new();
+    let mut cyclic = false;
+    for p in graph.keys() {
+        if color.get(p).copied().unwrap_or(0) == 0 && has_cycle(p, &graph, &mut color) {
+            cyclic = true;
+            break;
+        }
+    }
+    if cyclic {
+        errors.push("宏包之间存在循环 import 依赖（14.2.5）".to_string());
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 // ---------- 宏名可见性校验（14.2.5） ----------
 
 /// 从单行源码抽取 `import` 的路径（已去除 `public/internal/private` 修饰与
