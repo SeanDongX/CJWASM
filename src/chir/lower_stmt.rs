@@ -3967,12 +3967,28 @@ impl<'a> LoweringContext<'a> {
             return None;
         }
         // 类走 supertype_args，接口走 iface_parent_args（接口继承关系不在前者）。
+        // w157b：单态实例名（`WSet$Int64`）在 supertype_args/iface_parent_args 中
+        // 通常没有自己的条目（表按**模板**类名登记：`WSet` → [("Set",[T])]）。
+        // 此前直查实例名得到空 edges → 具体类实现 Set/Collection/Iterable 时
+        // for-in 判不出 Iterable，落入通用数组路径按 stride 读字段（垃圾元素）。
+        // 回退到基模板名查表（subst 已由实例实参建立，父类型实参仍能正确代换）。
         let mut edges: Vec<&(String, Vec<crate::ast::Type>)> = Vec::new();
         if let Some(v) = self.class_dispatch.supertype_args.get(n) {
             edges.extend(v.iter());
         }
         if let Some(v) = self.class_dispatch.iface_parent_args.get(n) {
             edges.extend(v.iter());
+        }
+        if edges.is_empty() {
+            let base = n.split('$').next().unwrap_or(n);
+            if base != n {
+                if let Some(v) = self.class_dispatch.supertype_args.get(base) {
+                    edges.extend(v.iter());
+                }
+                if let Some(v) = self.class_dispatch.iface_parent_args.get(base) {
+                    edges.extend(v.iter());
+                }
+            }
         }
         if edges.is_empty() {
             return None;
@@ -3985,8 +4001,19 @@ impl<'a> LoweringContext<'a> {
                 .iter()
                 .map(|t| crate::monomorph::substitute_type(t, subst))
                 .collect();
-            let found = if sup == "Iterator" || sup == "Iterable" {
-                sargs.first().cloned().map(|t| (t, sup == "Iterable"))
+            // w157b：std 容器接口（Set/Collection 族）自身 <: Iterable<T>，但其
+            // 继承链不在 `iface_parent_args`（该表只登记用户接口）。此前从具体
+            // 类上溯命中 `Set` 后 edges 为空 → 判不出 Iterable。把这些 std 接口
+            // 直接视为可迭代终点（元素 = 首个实参）。
+            let std_iterable_sup = matches!(
+                sup.as_str(),
+                "Iterable" | "ReadOnlyIterable" | "Collection" | "ReadOnlyCollection"
+                    | "EquatableCollection" | "Set" | "ReadOnlySet" | "OrderedSet"
+            );
+            let found = if std_iterable_sup {
+                sargs.first().cloned().map(|t| (t, true))
+            } else if sup == "Iterator" {
+                sargs.first().cloned().map(|t| (t, false))
             } else {
                 let ptps = self.class_dispatch.class_type_params.get(sup.as_str());
                 let sub2: std::collections::HashMap<String, crate::ast::Type> = match ptps {
@@ -4052,11 +4079,54 @@ impl<'a> LoweringContext<'a> {
                 {
                     return None;
                 }
-                let cls_dispatch = if *is_iter { "Iterable" } else { "Iterator" };
+                // w157b：具体类局部绑定（`let w = WSet<Int64>(...)`）优先以类名
+                // 派发 iterator()，而不是一律用 "Iterable" 作静态类型。std 容器
+                // 接口继承链（Set <: Collection <: Iterable）不在
+                // class_dispatch.supers 中，"Iterable" 枚举候选会因 is_subtype
+                // 失败而返回空 → 无法降低（此前具体类落通用数组路径的根因之一）。
+                // 接收者静态类型为接口（`let u: Collection<T>`）时沿用该接口名，
+                // 由 build_virtual_dispatch_args 的类臂 + RT 兜底臂分派。
+                let cls_dispatch = if *is_iter {
+                    match iter_ty {
+                        Some(T::Struct(n, args)) => {
+                            if self.class_dispatch.type_ids.contains_key(n)
+                                && !self.class_dispatch.generic_templates.contains(n)
+                            {
+                                n.clone()
+                            } else if self.class_dispatch.generic_templates.contains(n)
+                                && !args.is_empty()
+                            {
+                                crate::monomorph::mangle_name(n, args)
+                            } else if self.class_dispatch.iface_names.contains(n)
+                                || matches!(
+                                    n.as_str(),
+                                    "Iterable" | "ReadOnlyIterable" | "Collection"
+                                        | "ReadOnlyCollection" | "EquatableCollection"
+                                        | "Set" | "ReadOnlySet" | "OrderedSet"
+                                )
+                            {
+                                n.clone()
+                            } else {
+                                "Iterable".to_string()
+                            }
+                        }
+                        _ => match cls.as_deref() {
+                            Some(c)
+                                if self.class_dispatch.type_ids.contains_key(c)
+                                    && !self.class_dispatch.generic_templates.contains(c) =>
+                            {
+                                c.to_string()
+                            }
+                            _ => "Iterable".to_string(),
+                        },
+                    }
+                } else {
+                    "Iterator".to_string()
+                };
                 return Some((
                     elem.clone(),
                     *is_iter,
-                    cls_dispatch.to_string(),
+                    cls_dispatch,
                     vec![elem.clone()],
                     cls.clone(),
                 ));

@@ -33945,6 +33945,19 @@ impl<'a> LoweringContext<'a> {
                 static_cls, static_args, method, &call_args, false,
             );
         }
+        // w157b：具体静态类型 `HashSet<T>` 的 iterator() 走 Set 的 RT 兜底臂。
+        // RT HashSet 无 RTTI 头（不是 class_dispatch 里的类），bvd 的类候选为空
+        // → 此前直接返回 None；`class W <: Collection<T> { func iterator() {
+        // inner.iterator() } }`（inner 字段构造实参推断为具体 HashSet）的
+        // iterator() 因此降成零值，具体类 for-in 迭代为空。Set 臂内部用
+        // `__hashset_iter_array` 物化插入序快照并包装内建迭代器，与运行期表示一致。
+        // 仅限定 iterator：size/isEmpty 在该静态类型下已有其它正确通道，扩展
+        // 路由会改变与 for-in 无关的既有代码生成（driver md5 回归）。
+        if static_cls == "HashSet" && (method == "iterator" || method == "iter") {
+            return self.builtin_iface_rt_fallback(
+                "Set", static_args, method, &call_args, false,
+            );
+        }
         let arity = call_args.len();
         // 收集 (type_id, func_idx, 修饰名) 候选
         let mut cands: Vec<(i64, u32, String)> = Vec::new();
