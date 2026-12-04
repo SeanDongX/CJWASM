@@ -177,6 +177,28 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             // 保留未被函数重写表命中的类型实参，供 CHIR lowering 解析到单态化
             // 类 `Gen$Int64.of`（否则类型实参丢失，只能落到泛型模板方法）。
             // 泛型函数调用命中 func_rewrites 时仍清空 type_args（行为不变）。
+            // w156：泛型类前缀静态方法调用 `Graphs<V,E>.getOppositeVertex(...)`
+            // —— parser 折叠为 `Call{name:"Graphs", type_args:[V,E], args:[]}`。
+            // 单态体里类型实参已代入具体类型（如 [String, DWE]），但 `Graphs` 只
+            // 作为静态方法 owner 被扫描（进 method_insts/func_insts），其类实例
+            // 名 `Graphs$String$DWE` 未必在 `class_insts` 中 → `struct_rewrites`
+            // 无该键。此前落到下方 `None => (name, None)` 把**类型实参清空** →
+            // CHIR lowering 的 `try_lower_generic_static_type_method` 因无实参而
+            // 返 None，最终整条调用被静默降为 0/零值（GraphWalk.getVertexList 的
+            // `Graphs<V,E>.getOppositeVertex` 返回空串 → dijkstra path=A,,,）。
+            // 修法：name 是泛型类（struct_rewrites 中存在其任一实例键）且实参
+            // 无未绑定 TypeParam 时，**保留具体类型实参**，交由 lowering 用
+            // `mangle_name` 拼出 `Name$Args.method` 解析到已有的方法实例。
+            let class_prefix_call = args.is_empty()
+                && named_args.is_empty()
+                && concrete_tas
+                    .as_ref()
+                    .map(|tas| !tas.iter().any(contains_type_param))
+                    .unwrap_or(false)
+                && rewrites
+                    .struct_rewrites
+                    .keys()
+                    .any(|(n, _)| n == &name);
             let (new_name, new_type_args) = match concrete_tas.as_ref() {
                 Option::Some(tas) => match rewrites
                     .func_rewrites
@@ -209,6 +231,8 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                             .get(&(name.clone(), tas.clone()))
                         {
                             Option::Some(rw) => (rw.clone(), Option::None),
+                            // w156：泛型类前缀静态调用保留具体类型实参（见上）。
+                            Option::None if class_prefix_call => (name, Option::Some(tas.clone())),
                             Option::None => (name, Option::None),
                         },
                     },
