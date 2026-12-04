@@ -15347,7 +15347,11 @@ pub(crate) fn collect_visibility_refs(program: &Program) -> (HashSet<String>, Ha
             }
             Type::Qualified(path) => {
                 if let Some(last) = path.last() {
-                    used.insert(last.clone());
+                    // w161a：包限定类型 `pkg.T` 引用末段名 T。T 的可见性仍需判定，
+                    // 但它不属于「裸名 import 可达性」——`import pkg` 即可限定访问，
+                    // 不需要 `import pkg.*`。只登记带标记的限定引用，供 pipeline 在
+                    // import 可达性判定时跳过、但保留可见性判定。
+                    used.insert(format!("{}\u{0}q", last));
                 }
             }
             Type::Array(t) | Type::Option(t) | Type::Slice(t) | Type::VArray(t, _) => {

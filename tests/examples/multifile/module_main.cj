@@ -2,7 +2,7 @@
 // 编译命令: cjwasm examples/module_main.cj examples/module_lib.cj -o module_test.wasm
 package examples.main
 
-import examples.lib
+import examples.lib.*
 
 func main() : Int64 {
     let a = add(10, 20)       // 30

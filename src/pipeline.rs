@@ -2624,6 +2624,50 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
     let mut errors: Vec<String> = Vec::new();
     let mut reported: HashSet<String> = HashSet::new();
 
+    // w161a：扩展目标类型必须可解析（8.1(2) extendType 指向已声明类型）。
+    //
+    // cjc 1.0.5 实测：`extend Foo { }` 在 Foo 未声明时直接报
+    // `error: undeclared type name 'Foo'`（单文件与多文件一致）。多文件扁平合并
+    // 下，若扩展目标既非内建类型、也未在本次编译单元的任一文件声明（含 type
+    // alias），该扩展无法成立——此前被静默登记，导致跨包扩展负例假接受。
+    // 目标名解析口径与 parser 一致（点分路径只保留末段），故 type_pkg_index
+    // 的裸名索引足够。out_of_scope 章节（宏/并发/FFI）沿用既有豁免。
+    for (path, prog) in units {
+        let pk = pkg_key(prog);
+        if out_of_scope(path) || vendor(&pk) {
+            continue;
+        }
+        for ext in &prog.extends {
+            let base = ext
+                .target_type
+                .rsplit('.')
+                .next()
+                .unwrap_or(ext.target_type.as_str())
+                .split('<')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if base.is_empty() || is_builtin(base) {
+                continue;
+            }
+            // 扩展自身声明的类型形参（`extend<T> T`）不按顶层类型名处理。
+            if ext.type_params.iter().any(|p| p == base) {
+                continue;
+            }
+            if known_type_names.contains(base) {
+                continue;
+            }
+            let key = format!("{}\u{0}ext-target\u{0}{}", path, base);
+            if !reported.insert(key) {
+                continue;
+            }
+            errors.push(format!(
+                "扩展的目标类型 '{}' 未声明（undeclared type name，8.1(2)）",
+                base
+            ));
+        }
+    }
+
     // w99c（8.1.2(15)/(18)/(19)）：孤扩禁止——接口扩展既不在被扩展类型所在包，
     // 也不在实现接口（含全部继承链接口）所在包时必须拒绝。
     {
@@ -2747,6 +2791,51 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
             }
         }
         best.map(|(j, p)| (p, segs[j..].to_vec()))
+    }
+
+    // w161a：import 路径必须能解析到本次编译单元中的包（11.1.3）。
+    //
+    // cjc 1.0.5 实测：`import pkg1.*` 在 pkg1 不存在时报
+    // `error: can not find package 'pkg1'`。此前未解析的 import 被静默忽略，
+    // 使得跨包扩展/阴影负例（08_extension 06_import_and_export a03/a04）假接受。
+    // std/vendor 前缀由 resolve_import 返回 None，这里按首段显式豁免，不参与判定；
+    // 14/15/13 章（宏/并发/FFI）沿用 out_of_scope 豁免。
+    for (path, prog) in units {
+        let pk = pkg_key(prog);
+        if out_of_scope(path) || vendor(&pk) {
+            continue;
+        }
+        for imp in &prog.imports {
+            // 完全分组写法（module_path 为空）逐项路径另行解析，保守跳过。
+            if imp.module_path.is_empty() {
+                continue;
+            }
+            if resolve_import(&imp.module_path, &known_pkgs).is_some() {
+                continue;
+            }
+            // 包路径前缀：`import default.{dir1.*}` 的 module_path 是根包前缀
+            // `default`（非包名本身），已知包 `default.dir1` 以其为前缀 → 合法。
+            let mp_probe = imp.module_path.join(".");
+            if known_pkgs
+                .iter()
+                .any(|k| k.starts_with(&format!("{}.", mp_probe)))
+            {
+                continue;
+            }
+            let first = imp.module_path.first().map(|s| s.as_str()).unwrap_or("");
+            if matches!(
+                first,
+                "std" | "utils" | "sys" | "os" | "shutil" | "random" | "unittest"
+            ) {
+                continue;
+            }
+            let mp = imp.module_path.join(".");
+            let key = format!("{}\u{0}import-pkg\u{0}{}", path, mp);
+            if !reported.insert(key) {
+                continue;
+            }
+            errors.push(format!("无法找到包 '{}'（can not find package，11.1.3）", mp));
+        }
     }
 
     // ── w101b：包 identity 模型（声明→所属包、引用→来源包、import/export 表）──
@@ -2918,7 +3007,27 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
         if out_of_scope(path) || vendor(&pk) {
             continue;
         }
-        let (used, bound) = crate::sema::collect_visibility_refs(prog);
+        let (used_raw, bound) = crate::sema::collect_visibility_refs(prog);
+        // w161a：分离「纯包限定类型引用」（`pkg.T`）——它们只需包名可达，
+        // 不要求 `import pkg.*` 把 T 带入裸名作用域；可见性仍按 decl_pkgs 判定。
+        // 同一名字若还有裸引用（不在 qualified_only 内），仍执行导入可达性判定。
+        let bare: HashSet<String> = used_raw
+            .iter()
+            .filter(|n| !n.ends_with("\u{0}q"))
+            .cloned()
+            .collect();
+        let qualified_all: HashSet<String> = used_raw
+            .iter()
+            .filter_map(|n| n.strip_suffix("\u{0}q").map(|s| s.to_string()))
+            .collect();
+        let qualified_only: HashSet<String> = qualified_all
+            .iter()
+            .filter(|n| !bare.contains(*n))
+            .cloned()
+            .collect();
+        let mut used: HashSet<String> = bare;
+        // 限定引用仍进入可见性判定（names 遍历 used），只是跳过 import 可达性。
+        used.extend(qualified_only.iter().cloned());
         let same_pkg: &HashSet<String> = names_by_pkg.get(&pk).unwrap_or(&bound);
 
         // w98b：本文件导入表——可见名（原名/别名）与通配覆盖的包。
@@ -3115,10 +3224,18 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                 } else {
                     match resolve_import(&imp.module_path, &known_pkgs) {
                         Some((q, rest)) if rest.is_empty() => {
-                            if let Some(es) = export_table.get(&Some(q.clone())) {
-                                reachable.extend(es.iter().cloned());
+                            // w161a（11.1.3(2)）：`import p.q.*`（wildcard）把包内
+                            // public 成员带入裸名作用域；而 `import p.q` 只引入包名
+                            // 本身（用于 `p.q.X` 限定访问），不把成员带入裸名作用域
+                            // ——后者必须 `import p.q.*` 或 `import p.q.X`。此前两者
+                            // 共用整包导出面并入 reachable，导致 `import package11`
+                            // 后裸调 `packageName()` 被误接受（11_packages 03_import
+                            // a03_02）。
+                            if imp.wildcard {
+                                if let Some(es) = export_table.get(&Some(q.clone())) {
+                                    reachable.extend(es.iter().cloned());
+                                }
                             }
-                            // `import p.q` 引入包名本身（用于 `p.q.X` 限定访问）。
                             if let Some(seg) = q.rsplit('.').next() {
                                 reachable.insert(seg.to_string());
                             }
@@ -3276,6 +3393,7 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
             // 可达。无任何 import 的文件沿用旧保守门限。
             let root_only = decl_pkgs.iter().all(|(p, _, _)| p.is_none());
             if !reachable.contains(name)
+                && !qualified_only.contains(name)
                 && (!prog.imports.is_empty() || (root_only && pk.is_some()))
             {
                 let key = format!("{}\u{0}import\u{0}{}", path, name);
