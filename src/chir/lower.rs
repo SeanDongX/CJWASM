@@ -4579,10 +4579,21 @@ fn rewrite_bare_bound_method_refs(f: &mut Function, cls_name: &str, program: &Pr
         f.params.iter().map(|p| p.name.as_str()).collect();
     let mut localfns: HashSet<String> = HashSet::new();
     collect_scope_localfn_names(&f.body, &mut localfns);
+    // w154t-fix：局部 let/var/const（及 λ / 局部函数形参、for/while-let/match
+    // 绑定）与实例方法同名时，方法体内的裸名引用绑定的是**局部变量**而非方法
+    // （如 b89_m02_gcsim `Sim.fragmentation` 的 `var run` 遮蔽了 `Sim.run()`）。
+    // 此前仅排除形参/局部函数名/字段名，未排除普通局部 → `run` 被改写成绑定 λ
+    // （捕获 this 的闭包指针），`run + 1` 变成指针加法，`largestFree = run`
+    // 泄出线性内存地址（126904 等）、fragBlocks 随之失真。收集全函数作用域内
+    // 的所有局部绑定名统一排除（保守：宁可漏改写也不误改写局部变量）。
+    let mut shadowed_locals: HashSet<String> = HashSet::new();
+    collect_local_binding_names(&f.body, &mut shadowed_locals);
+    collect_expr_scope_binding_names(&mut f.body, &mut shadowed_locals);
     crate::monomorph::walk_all_exprs_mut(&mut f.body, &mut |e: &mut crate::ast::Expr| {
         let crate::ast::Expr::Var(n) = e else { return };
         if fparam_names.contains(n.as_str())
             || localfns.contains(n)
+            || shadowed_locals.contains(n.as_str())
             || field_names.contains(n.as_str())
         {
             return;
@@ -4633,6 +4644,115 @@ fn collect_scope_localfn_names(stmts: &[crate::ast::Stmt], out: &mut HashSet<Str
         }
     }
 }
+
+/// w154t-fix：收集函数体（含内嵌块、局部函数体）内所有局部绑定名。用于在
+/// [`rewrite_bare_bound_method_refs`] 中避免把被局部变量遮蔽的同名裸引用误改写
+/// 成实例方法绑定 λ。保守地覆盖整个函数作用域（不区分声明点先后）。
+fn collect_local_binding_names(stmts: &[crate::ast::Stmt], out: &mut HashSet<String>) {
+    use crate::ast::Stmt;
+    for s in stmts {
+        match s {
+            Stmt::Let { pattern, .. } | Stmt::Var { pattern, .. } => {
+                collect_pattern_binding_names(pattern, out);
+            }
+            Stmt::Const { name, .. } => {
+                out.insert(name.clone());
+            }
+            Stmt::For { var, body, .. } => {
+                out.insert(var.clone());
+                collect_local_binding_names(body, out);
+            }
+            Stmt::WhileLet { pattern, body, .. } => {
+                collect_pattern_binding_names(pattern, out);
+                collect_local_binding_names(body, out);
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::UnsafeBlock { body } => collect_local_binding_names(body, out),
+            Stmt::LocalFunc(f) => {
+                out.insert(f.name.clone());
+                for p in &f.params {
+                    out.insert(p.name.clone());
+                }
+                collect_local_binding_names(&f.body, out);
+            }
+            _ => {
+                let mut blocks: Vec<&[Stmt]> = Vec::new();
+                for_each_nested_stmt_block(s, &mut |b| blocks.push(b));
+                for b in blocks {
+                    collect_local_binding_names(b, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_pattern_binding_names(p: &crate::ast::Pattern, out: &mut HashSet<String>) {
+    use crate::ast::Pattern;
+    match p {
+        Pattern::Binding(n) => {
+            out.insert(n.clone());
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, sp) in fields {
+                collect_pattern_binding_names(sp, out);
+            }
+        }
+        Pattern::Tuple(ps) | Pattern::Or(ps) => {
+            for sp in ps {
+                collect_pattern_binding_names(sp, out);
+            }
+        }
+        Pattern::Variant { payload, .. } => {
+            if let Some(pp) = payload {
+                collect_pattern_binding_names(pp, out);
+            }
+        }
+        Pattern::TypeTest { binding, .. } => {
+            out.insert(binding.clone());
+        }
+        Pattern::Wildcard
+        | Pattern::Literal(_)
+        | Pattern::Range { .. }
+        | Pattern::Field { .. }
+        | Pattern::Guard(_) => {}
+    }
+}
+
+/// w154t-fix：收集表达式作用域内的绑定名——λ 形参、if-let / match 模式绑定、
+/// try-with-resources 与 catch 变量。与 [`collect_local_binding_names`] 配合，
+/// 覆盖语句层递归到不了的表达式内嵌作用域。
+fn collect_expr_scope_binding_names(stmts: &mut [crate::ast::Stmt], out: &mut HashSet<String>) {
+    use crate::ast::Expr;
+    crate::monomorph::walk_all_exprs_mut(stmts, &mut |e: &mut Expr| match e {
+        Expr::Lambda { params, .. } => {
+            for (n, _) in params.iter() {
+                out.insert(n.clone());
+            }
+        }
+        Expr::IfLet { pattern, .. } => collect_pattern_binding_names(pattern, out),
+        Expr::Match { arms, .. } => {
+            for arm in arms.iter() {
+                collect_pattern_binding_names(&arm.pattern, out);
+            }
+        }
+        Expr::TryBlock {
+            resources,
+            catch_var,
+            ..
+        } => {
+            for (n, _) in resources.iter() {
+                out.insert(n.clone());
+            }
+            if let Some(n) = catch_var {
+                out.insert(n.clone());
+            }
+        }
+        _ => {}
+    });
+}
+
 
 fn collect_lambdas_from_stmt(
     stmt: &crate::ast::Stmt,
