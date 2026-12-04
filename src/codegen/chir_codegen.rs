@@ -576,7 +576,14 @@ impl CHIRCodeGen {
         // 使 class id 恒 >= 128，不再落进带载荷枚举盒头判别值区间 `[0, 变体数)`。
         // 0 仍保留为「无 RTTI 头」哨兵。
         for (id, cd) in program.classes.iter().enumerate() {
-            self.class_type_ids.insert(cd.name.clone(), crate::chir::lower_expr::class_type_id(id));
+            // w154m：优先采用 lowering 端权威表（CHIRProgram.class_ids，与
+            // ladder 候选 id 同源）；缺名回退枚举（旧单测路径）。
+            let fid = program
+                .class_ids
+                .get(&cd.name)
+                .copied()
+                .unwrap_or_else(|| crate::chir::lower_expr::class_type_id(id));
+            self.class_type_ids.insert(cd.name.clone(), fid);
             if std::env::var("CJW_CLASS_IDS").is_ok()
                 && (cd.name.contains("FastLookupDirectedSpecifics")
                     || cd.name.contains("KeyMapSet")
@@ -18698,6 +18705,7 @@ mod tests {
             functions,
             structs: vec![],
             classes: vec![],
+            class_ids: std::collections::HashMap::new(),
             enums: vec![],
             globals: vec![],
         }

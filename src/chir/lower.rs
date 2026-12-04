@@ -487,6 +487,8 @@ pub fn lower_function(
     class_extends: &HashMap<String, String>,
     class_init_info: &HashMap<String, (Vec<Param>, Vec<crate::ast::Stmt>)>,
     func_return_types: &HashMap<String, Type>,
+    // w154i：函数索引 → 实际发射签名的返回类型（虚派发 ladder 结果类型依据）。
+    func_ret_by_idx: &HashMap<u32, Type>,
     enum_defs: &[crate::ast::EnumDef],
     current_class_name: Option<&str>,
     static_field_types: &HashMap<String, HashMap<String, Type>>,
@@ -597,6 +599,7 @@ pub fn lower_function(
     ctx.class_extends = class_extends.clone();
     ctx.class_init_info = class_init_info.clone();
     ctx.func_return_types = func_return_types.clone();
+    ctx.func_ret_by_idx = func_ret_by_idx.clone();
     ctx.enum_defs = enum_defs.to_vec();
     ctx.lambda_counter = lambda_base;
     ctx.static_field_types = static_field_types.clone();
@@ -2442,7 +2445,16 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             func_indices.insert(init_mangled_name(&func.name, &func.params), idx);
             func_indices.entry(format!("{}${}", func.name, func.params.len())).or_insert(idx);
         } else {
-            func_indices.insert(format!("{}${}", func.name, func.params.len()), idx);
+            // w154i：同 arity 重载共享 `name$arity` 键。命名形参（`all!: T`）版本
+            // 不可被位置实参调用，若让它占据该键，位置调用（`s.contains(x)`）会被
+            // 误绑到命名版本体（字符串实参当集合 for-in → 哈希垃圾指针 → wasm 陷阱）。
+            // 全位置形参版本优先占据；无全位置版本时命名版本作回退。
+            let arity_key = format!("{}${}", func.name, func.params.len());
+            if func.params.iter().any(|p| p.is_named) {
+                func_indices.entry(arity_key).or_insert(idx);
+            } else {
+                func_indices.insert(arity_key, idx);
+            }
         }
         // w91c：三态构造模型的 full/tail 合成函数按「名字 + 形参类型」登记完整
         // 修饰名（入口/委派调用点以该精确键解析，避免同 arity 重载互相覆盖）。
@@ -2845,7 +2857,14 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             func_params.insert(init_mangled_name(&func.name, &params), params.clone());
             func_params.entry(format!("{}${}", func.name, func.params.len())).or_insert(params.clone());
         } else {
-            func_params.insert(format!("{}${}", func.name, func.params.len()), params.clone());
+            // w154i：与 func_indices 同规则——同 arity 重载共享键时全位置形参版本
+            // 优先（命名形参版本不可被位置实参调用）。
+            let arity_key = format!("{}${}", func.name, func.params.len());
+            if params.iter().any(|p| p.is_named) {
+                func_params.entry(arity_key).or_insert(params.clone());
+            } else {
+                func_params.insert(arity_key, params.clone());
+            }
         }
         // w91c：三态构造 full/tail 的完整修饰名参数表（供入口/委派调用点查签名）。
         if func.name.contains(".__ctor_full") || func.name.contains(".__ctor_tail") {
@@ -2981,6 +3000,24 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 .unwrap_or(crate::ast::Type::Unit);
             func_return_types.insert(format!("{}${}", func.name, func.params.len()), ret);
         }
+    }
+
+    // w154i：函数索引 → 实际发射签名的返回类型。虚派发 ladder 的结果块类型必须
+    // 与臂内 `call <fi>` 的实际返回宽度一致；按键名（`name$arity`）查不可靠——
+    // 同名同 arity 的重载共享键（last-wins），单态化类名在 sema 表常无条目。
+    // 取值顺序与 lower_function 的签名推导完全一致：显式标注 → `name$arity`
+    // 推断 → 裸名推断 → Unit。
+    let mut func_ret_by_idx: HashMap<u32, crate::ast::Type> = HashMap::new();
+    for (i, func) in all_funcs.iter().enumerate() {
+        let idx = import_offset + i as u32;
+        let arity_key = format!("{}${}", func.name, func.params.len());
+        let ret = func
+            .return_type
+            .clone()
+            .or_else(|| func_return_types.get(&arity_key).cloned())
+            .or_else(|| func_return_types.get(&func.name).cloned())
+            .unwrap_or(crate::ast::Type::Unit);
+        func_ret_by_idx.insert(idx, type_ctx.expand_type_alias(&ret));
     }
 
     // w82f：同名同 arity 的重载表（`name$arity` → 声明序候选）。`func_indices`
@@ -3519,6 +3556,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             &class_extends_map,
             &class_init_info,
             &func_return_types,
+            &func_ret_by_idx,
             &all_enums,
             current_class_name,
             &static_field_types,
@@ -3618,6 +3656,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         classes,
         enums,
         globals,
+        class_ids: class_dispatch.type_ids.iter()
+            .map(|(k, v)| (k.clone(), *v as u32))
+            .collect(),
     })
 }
 
@@ -6525,6 +6566,7 @@ mod tests {
             &class_extends_map,
             &class_init_info,
             &func_return_types,
+            &HashMap::new(),
             &[],
             None,
             &HashMap::new(),
@@ -6578,6 +6620,7 @@ mod tests {
             &class_extends_map,
             &class_init_info,
             &func_return_types,
+            &HashMap::new(),
             &[],
             None,
             &HashMap::new(),
@@ -6685,6 +6728,7 @@ mod tests {
             &class_extends_map,
             &class_init_info,
             &func_return_types,
+            &HashMap::new(),
             &[],
             Some("Counter"),
             &HashMap::new(),

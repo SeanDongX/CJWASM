@@ -894,6 +894,32 @@ impl<'a> LoweringContext<'a> {
                         {
                             let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
                             let set_chir = self.lower_expr(iterable)?;
+                            // w154q：接口名 `Set` 的 for-in 不能把接收者当 RT hashset
+                            // 直调（w154c 行为）——运行期对象可能是**用户类 wrapper**
+                            //（UnmodifiableSet$DWE 等，有 RTTI 头，其 [16]/[24]/[36]
+                            // 槽是类字段而非插入序表，直调读垃圾 → 元素=垃圾指针 →
+                            // getOppositeVertex 链抛 NoneValue，Dijkstra 实锤）。改走
+                            // `.iterator()` 虚派发 ladder：wrapper 命中类臂、RT 容器
+                            // 命中 w154o RT 臂（内部 iter_array），ladder 自身完成
+                            // 运行期分派；随后按迭代器协议循环（w154o 产物是内建
+                            // 迭代器对象，融合 next() 直接适用）。具体 HashSet 保持
+                            // 直调（恒为 RT 容器，零回归）。
+                            if n == "Set" {
+                                if let Some(it) = self.build_virtual_dispatch_args(
+                                    "Set", &[elem.clone()], "iterator",
+                                    vec![set_chir.clone()],
+                                    crate::ast::Type::Struct("Iterator".to_string(), vec![elem.clone()]),
+                                    wasm_encoder::ValType::I32,
+                                ) {
+                                    let iter_ty = crate::ast::Type::Struct(
+                                        "Iterator".to_string(), vec![elem.clone()],
+                                    );
+                                    let stmt = self.lower_for_iterator(
+                                        var, it, iter_ty, body, true,
+                                    )?;
+                                    return Ok(stmt);
+                                }
+                            }
                             // w94a：用户 Hashable 元素 → 插入序快照数组，再走数组迭代。
                             if let Some((_h, eq_idx)) = self.user_key_hash_eq(&elem) {
                                 if let Some(&fi) = self.func_indices.get("__hashset_iter_array") {

@@ -459,6 +459,10 @@ pub struct CHIRProgram {
     pub classes: Vec<ClassDef>,
     pub enums: Vec<EnumDef>,
     pub globals: Vec<CHIRGlobal>,
+    /// w154m：lowering 端 class_dispatch.type_ids 的权威类 id 表。codegen 的
+    /// RTTI 写必须以此为准（此前 codegen 独立枚举 chir.classes，与 ladder
+    /// 候选 id 出现错位 → 虚派发全部落兜底臂）。缺名时 codegen 回退枚举。
+    pub class_ids: std::collections::HashMap<String, u32>,
 }
 
 /// CHIR 全局变量
@@ -710,6 +714,7 @@ mod tests {
             functions: vec![],
             structs: vec![],
             classes: vec![],
+            class_ids: std::collections::HashMap::new(),
             enums: vec![],
             globals: vec![],
         };

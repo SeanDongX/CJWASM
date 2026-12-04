@@ -393,6 +393,13 @@ pub struct LoweringContext<'a> {
     /// 函数返回类型：func_name → return Type
     pub func_return_types: HashMap<String, crate::ast::Type>,
 
+    /// w154i：函数索引 → 该函数**实际发射签名**的返回类型。虚派发 ladder 的
+    /// 结果类型必须来自实际绑定函数的签名（`fi`），不能按键名猜测：同名同
+    /// arity 的重载共享 `name$arity` 键，按名查到的类型可能是另一个重载的
+    /// （`KeyMapSet.contains(element): Bool` 与 `contains(all!): Bool`，或
+    /// `remove(element): Bool` / `remove(all!): Unit`）。键名查询仅作回退。
+    pub func_ret_by_idx: HashMap<u32, crate::ast::Type>,
+
     /// 枚举定义（用于 variant 模式匹配的判别值查找）
     pub enum_defs: Vec<crate::ast::EnumDef>,
 
@@ -731,6 +738,7 @@ impl<'a> LoweringContext<'a> {
             class_extends: HashMap::new(),
             class_init_info: HashMap::new(),
             func_return_types: HashMap::new(),
+            func_ret_by_idx: HashMap::new(),
             enum_defs: Vec::new(),
             next_local: 0,
             return_wasm_ty: None,
@@ -4827,6 +4835,107 @@ impl<'a> LoweringContext<'a> {
         )))
     }
 
+    /// w154r：裸泛型类前缀静态调用 `Graphs.getOppositeVertex(g, e, v)`（object
+    /// 为 `Var(类名)`、无显式类型实参）。按模板静态方法签名（形参引用类级类型
+    /// 参数）× 实参静态类型统一推断 owner 类型实参，再把调用改投折叠形态解析
+    /// （try_lower_generic_static_type_method 解析 `Graphs$Args.method`）。
+    /// 保守：object 是局部变量 / 类非泛型模板 / 方法带显式方法级类型实参 /
+    /// 类型实参推不全 / 特化方法不存在 → 返回 None 走原路径。
+    fn try_lower_bare_generic_class_static_call(
+        &mut self,
+        object: &Expr,
+        method: &str,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) -> Result<Option<CHIRExpr>, String> {
+        let Expr::Var(n) = object else {
+            return Ok(None);
+        };
+        if self.local_ast_types.contains_key(n) || self.type_ctx.locals.contains_key(n) {
+            return Ok(None);
+        }
+        let Some(tps) = self.class_dispatch.class_type_params.get(n) else {
+            return Ok(None);
+        };
+        if tps.is_empty() {
+            return Ok(None);
+        }
+        // 模板静态方法签名（`Gs.id$arity` / `Gs.id`）。
+        let arity = args.len() + named_args.len();
+        let tpl_key = format!("{}.{}", n, method);
+        let sig = self
+            .type_ctx
+            .functions
+            .get(format!("{}${}", tpl_key, arity).as_str())
+            .or_else(|| self.type_ctx.functions.get(tpl_key.as_str()))
+            .cloned();
+        let Some(sig) = sig else {
+            return Ok(None);
+        };
+        // 形参类型 × 实参静态类型统一，绑定类级类型参数。
+        let mut bindings: HashMap<String, crate::ast::Type> = HashMap::new();
+        for (p, a) in sig.params.iter().zip(args.iter()) {
+            let pty = Self::canon_class_tp_ty(p, tps);
+            let at = self
+                .expr_static_ast_ty(a)
+                .or_else(|| self.type_ctx.infer_expr(a).ok());
+            if let Some(at) = at {
+                Self::unify_type_param(&pty, &at, &mut bindings);
+            }
+        }
+        let owner_args: Option<Vec<crate::ast::Type>> = tps
+            .iter()
+            .map(|tp| bindings.get(tp).cloned())
+            .collect();
+        let Some(owner_args) = owner_args else {
+            return Ok(None);
+        };
+        if owner_args.iter().any(Self::type_contains_type_param) {
+            return Ok(None);
+        }
+        // 改投折叠形态（`Gs<Args>.method(...)`）复用既有解析/实参降低逻辑。
+        let folded = Expr::Call {
+            name: n.clone(),
+            type_args: Some(owner_args),
+            args: Vec::new(),
+            named_args: Vec::new(),
+        };
+        self.try_lower_generic_static_type_method(&folded, method, args, named_args)
+    }
+
+    /// w154r：形参类型中裸形参名（解析器记为 `Struct("V",[])`）规范为本类
+    /// 类型参数的 TypeParam 形态（unify_type_param 只认 TypeParam 臂）。
+    fn canon_class_tp_ty(
+        ty: &crate::ast::Type,
+        tps: &[String],
+    ) -> crate::ast::Type {
+        use crate::ast::Type as T;
+        match ty {
+            T::Struct(name, a) if a.is_empty() && tps.contains(name) => {
+                T::TypeParam(name.clone())
+            }
+            T::Array(i) => T::Array(Box::new(Self::canon_class_tp_ty(i, tps))),
+            T::Option(i) => T::Option(Box::new(Self::canon_class_tp_ty(i, tps))),
+            T::Slice(i) => T::Slice(Box::new(Self::canon_class_tp_ty(i, tps))),
+            T::Map(k, v) => T::Map(
+                Box::new(Self::canon_class_tp_ty(k, tps)),
+                Box::new(Self::canon_class_tp_ty(v, tps)),
+            ),
+            T::Tuple(ts) => T::Tuple(
+                ts.iter().map(|t| Self::canon_class_tp_ty(t, tps)).collect(),
+            ),
+            T::Struct(name, a) => T::Struct(
+                name.clone(),
+                a.iter().map(|t| Self::canon_class_tp_ty(t, tps)).collect(),
+            ),
+            T::Function { params, ret } => T::Function {
+                params: params.iter().map(|t| Self::canon_class_tp_ty(t, tps)).collect(),
+                ret: Box::new(ret.as_ref().clone().map(|r| Self::canon_class_tp_ty(&r, tps))),
+            },
+            other => other.clone(),
+        }
+    }
+
     /// w120b：静态方法调用点 owner 可达的接口名（owner 自身若为接口即在前，
     /// 随后沿类 extends/implements、接口 parents、结构体/枚举 constraints 展开，
     /// 去重并保持声明序）。用于把 `Derived.id<Int64>` / 实现类 `C.id<Int64>`
@@ -7982,6 +8091,16 @@ impl<'a> LoweringContext<'a> {
                 }
                 // w72b（D4）：`Gen<Int64>.of<Int64>(7)` 泛型类前缀的泛型静态方法。
                 if let Some(e) = self.try_lower_generic_static_type_method(
+                    object.as_ref(), method, args, &named_args,
+                )? {
+                    return Ok(e);
+                }
+                // w154r：裸泛型类前缀静态调用 `Graphs.getOppositeVertex(g, e, v)`。
+                // 此前无解析路径：obj_ty 退化 Int32 → 无候选 → 静默 0（s1 Dijkstra
+                // 的 u=0）。此处按模板静态方法签名 × 实参静态类型统一推断 owner 类
+                // 型实参（机制同 w73b），改用折叠形态解析到特化方法
+                // `Graphs$Args.getOppositeVertex`。解析不到时返回 None 保持旧行为。
+                if let Some(e) = self.try_lower_bare_generic_class_static_call(
                     object.as_ref(), method, args, &named_args,
                 )? {
                     return Ok(e);
@@ -29712,8 +29831,63 @@ impl<'a> LoweringContext<'a> {
                     payload_ty.clone(), payload_wasm,
                 )))
             }
-            // getOrThrow：Some(v) → v；None → trap（cjc 抛异常；此处以 unreachable 中止）
+            // getOrThrow：Some(v) → v；None → 抛 NoneValueException（cjc 抛异常语义）
             "getOrThrow" if args.is_empty() => {
+                // w91b：Option<Function> 可空指针表示（None=0、Some(f)=闭包指针），
+                // 无 tag/payload 盒——isSome/isNone 已按指针判空分支（w91b NF1），
+                // getOrThrow 此前漏了该分支：读 [ptr+0] 当 tag（实为闭包 fn_idx≠1）
+                // → 恒判 None 抛 NoneValueException（cjgrapht driver
+                // edgeSupplier.getOrThrow()() 建边即抛）。可空指针下载荷即指针本身。
+                if matches!(payload_ty, Type::Function { .. }) {
+                    let obj = self.lower_expr(object)?;
+                    let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                    let ptr_l = self.alloc_local_typed("__opt_got_fn".into(), ValType::I32);
+                    let ptr_get = || {
+                        CHIRExpr::new(CHIRExprKind::Local(ptr_l), Type::Int32, ValType::I32)
+                    };
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::NotEq,
+                            left: Box::new(ptr_get()),
+                            right: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(0),
+                                Type::Int32,
+                                ValType::I32,
+                            )),
+                        },
+                        Type::Bool,
+                        ValType::I32,
+                    );
+                    let then_block = crate::chir::CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(ptr_get())),
+                    };
+                    let raise = self.build_raise_exc_block_ex("", "NoneValueException", false, None);
+                    let mut else_stmts = vec![crate::chir::CHIRStmt::Expr(raise)];
+                    if self.try_body_depth == 0 {
+                        else_stmts.extend(self.exc_propagate_action());
+                    }
+                    let else_block = crate::chir::CHIRBlock {
+                        stmts: else_stmts,
+                        result: Some(Box::new(self.chir_zero(ValType::I32))),
+                    };
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Let { local_idx: ptr_l, value: obj }],
+                            result: Some(Box::new(CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(cond),
+                                    then_block,
+                                    else_block: Some(else_block),
+                                },
+                                payload_ty.clone(),
+                                ValType::I32,
+                            ))),
+                        }),
+                        payload_ty.clone(),
+                        ValType::I32,
+                    )));
+                }
                 let obj = self.lower_expr(object)?;
                 let obj = self.insert_cast_if_needed(obj, ValType::I32);
                 let src_local = self.alloc_local_typed("__opt_got_src".into(), ValType::I32);
@@ -31552,6 +31726,404 @@ impl<'a> LoweringContext<'a> {
     /// 结构体实现者）。属性 setter 的虚派发需要在 lowering 实参前判断，以免对
     /// 无候选的普通字段赋值做投机 lowering（重复 lowering λ 会推进 lambda_counter，
     /// 使合成 λ 编号与预扫描错位 → call_indirect 失配 trap）。
+    /// w154l：Set 内建接口方法调用的 RT 兜底臂（虚派发 type-id 链的 else 分支）。
+    /// 返回 None 表示该 (接口, 方法) 无 RT 兜底（保持原 0 兜底行为）。
+    fn builtin_iface_rt_fallback(
+        &mut self,
+        static_cls: &str,
+        static_args: &[crate::ast::Type],
+        method: &str,
+        call_args: &[CHIRExpr],
+        _is_unit_ret: bool,
+    ) -> Option<CHIRExpr> {
+        // w154n：Map 接口 RT 兜底臂。cjgrapht 的 edgeMap（HashMap<DWE, IWE>，RT
+        // 容器无 RTTI 头）的 get/put/contains/remove 落兜底臂时此前恒 0/丢弃：
+        // getIntrusiveEdge 返回垃圾 → getEdgeWeight 读负权重 → Dijkstra ctor 抛
+        // IAE（且消息指针错位触发内存 fault）。
+        if static_cls == "Map" || static_cls == "ReadOnlyMap" || static_cls == "HashMap" {
+            if call_args.is_empty() {
+                return None;
+            }
+            let key = static_args.first();
+            let is_str_key = matches!(key, Some(crate::ast::Type::String))
+                || matches!(key, Some(crate::ast::Type::Struct(n, a)) if n == "String" && a.is_empty());
+            // 用户 struct/class 键 → _struct 变体（用户 hashCode/operator ==）。
+            let user_key = match key {
+                Some(crate::ast::Type::Struct(n, _)) => self
+                    .struct_field_offsets.contains_key(n.as_str())
+                    || self.class_field_offsets.contains_key(n.as_str()),
+                _ => false,
+            };
+            if user_key {
+                let Some(k) = key else { return None; };
+                let Some((hash_idx, eq_idx)) = self.user_key_hash_eq(k) else {
+                    return None;
+                };
+                let (base, _with_hash) = match method {
+                    "put" => ("__hashmap_put_struct", true),
+                    "get" => ("__hashmap_get_struct", false),
+                    "contains" => ("__hashmap_contains_struct", false),
+                    "remove" => ("__hashmap_remove_struct", false),
+                    _ => return None,
+                };
+                let rt_idx = *self.func_indices.get(base)?;
+                let obj = self.insert_cast_if_needed(call_args[0].clone(), ValType::I32);
+                let kval = self.insert_cast_if_needed(call_args[1].clone(), ValType::I64);
+                let obj_l = self.alloc_local_typed("__bfm_obj".into(), ValType::I32);
+                let key_l = self.alloc_local_typed("__bfm_key".into(), ValType::I64);
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), crate::ast::Type::Int32, ValType::I32);
+                let key_get = || CHIRExpr::new(CHIRExprKind::Local(key_l), crate::ast::Type::Int64, ValType::I64);
+                let ptr_get = || CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(key_get()), from_ty: ValType::I64, to_ty: ValType::I32 },
+                    crate::ast::Type::Int32, ValType::I32,
+                );
+                let mut stmts = vec![
+                    crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                    crate::chir::CHIRStmt::Let { local_idx: key_l, value: kval },
+                ];
+                let mut args = vec![obj_get(), key_get()];
+                if _with_hash {
+                    let hash_l = self.alloc_local_typed("__bfm_hash".into(), ValType::I64);
+                    let hash = CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: hash_idx, args: vec![ptr_get()] },
+                        crate::ast::Type::Int64, ValType::I64,
+                    );
+                    stmts.push(crate::chir::CHIRStmt::Let { local_idx: hash_l, value: hash });
+                    args.push(CHIRExpr::new(CHIRExprKind::Local(hash_l), crate::ast::Type::Int64, ValType::I64));
+                }
+                args.push(CHIRExpr::new(
+                    CHIRExprKind::Integer(eq_idx as i64), crate::ast::Type::Int32, ValType::I32,
+                ));
+                if _with_hash {
+                    args.push(CHIRExpr::new(
+                        CHIRExprKind::Integer(hash_idx as i64), crate::ast::Type::Int32, ValType::I32,
+                    ));
+                }
+                // put → void 助手（Unit 臂）；其余返回 i64（get/remove=值槽，contains=i32）。
+                if method == "put" {
+                    let call = CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: rt_idx, args },
+                        crate::ast::Type::Unit, ValType::I32,
+                    );
+                    return Some(CHIRExpr::new(
+                        CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Expr(call)],
+                            result: None,
+                        }),
+                        crate::ast::Type::Unit, ValType::I32,
+                    ));
+                }
+                let ret_ty = if method == "contains" {
+                    crate::ast::Type::Bool
+                } else {
+                    crate::ast::Type::Int64
+                };
+                let ret_w = ret_ty.to_wasm();
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: rt_idx, args },
+                    ret_ty, ret_w,
+                ));
+            }
+            let (base, void_ret) = match (method, is_str_key) {
+                ("put", true) => ("__hashmap_put_str", true),
+                ("put", false) => ("__hashmap_put", true),
+                ("get", true) => ("__hashmap_get_str", false),
+                ("get", false) => ("__hashmap_get", false),
+                ("contains", true) => ("__hashmap_contains_str", false),
+                ("contains", false) => ("__hashmap_contains", false),
+                ("remove", true) => ("__hashmap_remove_str", false),
+                ("remove", false) => ("__hashmap_remove", false),
+                _ => return None,
+            };
+            let rt_idx = *self.func_indices.get(base)?;
+            let key_wasm = if is_str_key { ValType::I32 } else { ValType::I64 };
+            let recv = call_args[0].clone();
+            let k = self.insert_cast_if_needed(call_args[1].clone(), key_wasm);
+            if void_ret {
+                let call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: rt_idx, args: vec![recv, k] },
+                    crate::ast::Type::Unit, ValType::I32,
+                );
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![crate::chir::CHIRStmt::Expr(call)],
+                        result: None,
+                    }),
+                    crate::ast::Type::Unit, ValType::I32,
+                ));
+            }
+            let ret_ty = if method == "contains" {
+                crate::ast::Type::Bool
+            } else {
+                crate::ast::Type::Int64
+            };
+            let rw = ret_ty.to_wasm();
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: rt_idx, args: vec![recv, k] },
+                ret_ty, rw,
+            ));
+        }
+        if static_cls != "Set" && static_cls != "ReadOnlySet" {
+            return None;
+        }
+        // w154o：iterator() RT 臂——`__hashset_iter_array(set, esize, eq_fn)` 物化
+        // 插入序元素数组（头 count@0），包装成 w150b 内建迭代器对象
+        // [cursor@0][len@4][data@8][tag@12=ITER_KIND_TAG]。融合 next() 的
+        // ArrayGet(data, cursor) 与标准数组布局天然匹配（r16 系实测）。
+        // 缺此臂时 UnmodifiableSet 包装的 for-in（Dijkstra ctor edgeSet 遍历）
+        // 经内层 `set.iterator()` ladder 落兜底 0 → 迭代产出 0 元素 → 寻路全空。
+        if (method == "iterator" || method == "iter") && call_args.len() == 1 {
+            let Some(&iter_arr_idx) = self.func_indices.get("__hashset_iter_array") else {
+                return None;
+            };
+            let Some(k) = static_args.first().cloned() else {
+                return None;
+            };
+            let esize = match k.to_wasm() {
+                ValType::I64 | ValType::F64 => 8i64,
+                _ => 4i64,
+            };
+            let is_str_key = matches!(k, crate::ast::Type::String)
+                || matches!(&k, crate::ast::Type::Struct(n, a) if n == "String" && a.is_empty());
+            let eq_fn: i64 = if is_str_key {
+                self.func_indices.get("__checked_str_eq").copied().unwrap_or(0) as i64
+            } else if let Some((_, eq_idx)) = self.user_key_hash_eq(&k) {
+                eq_idx as i64
+            } else {
+                0
+            };
+            let recv = self.insert_cast_if_needed(call_args[0].clone(), ValType::I32);
+            let arr_l = self.alloc_local_typed("__bfi_arr".into(), ValType::I32);
+            let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), crate::ast::Type::Int32, ValType::I32);
+            let arr_call = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: iter_arr_idx, args: vec![
+                    recv,
+                    CHIRExpr::new(CHIRExprKind::Integer(esize), crate::ast::Type::Int32, ValType::I32),
+                    CHIRExpr::new(CHIRExprKind::Integer(eq_fn), crate::ast::Type::Int32, ValType::I32),
+                ] },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            let len_load = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(arr_get()), offset: 0, align: 2 },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            let zero = CHIRExpr::new(
+                CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32,
+            );
+            let iter_ty = crate::ast::Type::Struct("Iterator".to_string(), vec![k.clone()]);
+            let iter = self.make_iterator_obj(zero, len_load, arr_get(), 0, iter_ty.clone());
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts: vec![
+                        crate::chir::CHIRStmt::Let { local_idx: arr_l, value: arr_call },
+                    ],
+                    result: Some(Box::new(iter)),
+                }),
+                iter_ty, ValType::I32,
+            ));
+        }
+        // w154o：Iterator.next() RT 臂——for-in 的 next() 接收者是临时值（非 Var），
+        // 不满足 iter_needs_runtime_protocol 的 Var 限制 → 走用户类 ladder →
+        // w154o 内建迭代器对象（tag@12=ITER_KIND_TAG）落兜底 0 → next 恒 None →
+        // for-in 空转（Dijkstra pop A 后 relax 零执行实测）。臂按 tag 双通道：
+        // 内建标签 → 融合 next（lower_iterator_next）；否则 → None。
+        if static_cls == "Iterator" && method == "next" && call_args.len() == 1 {
+            let Some(k) = static_args.first().cloned() else {
+                return None;
+            };
+            let it = self.insert_cast_if_needed(call_args[0].clone(), ValType::I32);
+            let it_l = self.alloc_local_typed("__bfin_it".into(), ValType::I32);
+            let it_get = || CHIRExpr::new(CHIRExprKind::Local(it_l), crate::ast::Type::Int32, ValType::I32);
+            let builtin = match self.lower_iterator_next(it_get(), &crate::ast::Type::Struct("Iterator".to_string(), vec![k.clone()])) {
+                Ok(b) => b,
+                Err(_) => return None,
+            };
+            let none = self.make_option_none(&k);
+            let p = self.alloc_local_typed("__bfin_p".into(), ValType::I32);
+            let p_get = || CHIRExpr::new(CHIRExprKind::Local(p), crate::ast::Type::Int32, ValType::I32);
+            let tag_load = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(p_get()), offset: 12, align: 2 },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            let expect = CHIRExpr::new(
+                CHIRExprKind::Integer(ITER_KIND_TAG), crate::ast::Type::Int32, ValType::I32,
+            );
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(tag_load), right: Box::new(expect) },
+                crate::ast::Type::Bool, ValType::I32,
+            );
+            let it_if = CHIRExpr::new(
+                CHIRExprKind::If { cond: Box::new(cond),
+                    then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(builtin)) },
+                    else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(none)) }) },
+                crate::ast::Type::Option(Box::new(k.clone())), ValType::I32,
+            );
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Let { local_idx: it_l, value: it }],
+                    result: Some(Box::new(CHIRExpr::new(
+                        CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Let { local_idx: p, value: it_get() }],
+                            result: Some(Box::new(it_if)),
+                        }),
+                        crate::ast::Type::Option(Box::new(k.clone())), ValType::I32,
+                    ))),
+                }),
+                crate::ast::Type::Option(Box::new(k)), ValType::I32,
+            ));
+        }
+        // size / isEmpty getter（call_args 仅接收者）：RT hashset 头
+        // [size@0](i32) 直接读——工厂创建的裸头容器（无 RTTI）落兜底臂时
+        // 否则恒 0（r9 实测：add 成功但 size 读 0）。
+        if (method == "size" || method == "__get_size"
+            || method == "isEmpty" || method == "__get_isEmpty") && call_args.len() == 1 {
+            let recv = self.insert_cast_if_needed(call_args[0].clone(), ValType::I32);
+            let load = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(recv), offset: 0, align: 2 },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            if method == "isEmpty" {
+                let z = CHIRExpr::new(
+                    CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32,
+                );
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(load), right: Box::new(z) },
+                    crate::ast::Type::Bool, ValType::I32,
+                ));
+            }
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(load), from_ty: ValType::I32, to_ty: ValType::I64 },
+                crate::ast::Type::Int64, ValType::I64,
+            ));
+        }
+        let elem = static_args.first()?;
+        let is_plain_string = matches!(elem, crate::ast::Type::String)
+            || matches!(elem, crate::ast::Type::Struct(n, a) if n == "String" && a.is_empty());
+        // 用户 struct/class 元素走 _struct 变体（w67d：用户 hashCode/operator ==
+        // 判重）。w154l：Set 接口 RT 兜底臂同样接入——cjgrapht 边容器
+        // `outgoing: Set<E>`（E=DefaultWeightedEdge 用户类）落到兜底臂时必须
+        // 真正入集，否则 addEdge 后寻路全空。
+        let is_user_elem = match elem {
+            crate::ast::Type::Struct(n, _) => self
+                .struct_field_offsets.contains_key(n.as_str())
+                || self.class_field_offsets.contains_key(n.as_str()),
+            _ => false,
+        };
+        if !is_plain_string && is_user_elem {
+            let Some((hash_idx, eq_idx)) = self.user_key_hash_eq(elem) else {
+                return None;
+            };
+            let (base, with_hash) = match method {
+                "add" => ("__hashset_add_struct", true),
+                "contains" => ("__hashset_contains_struct", false),
+                "remove" => ("__hashset_remove_struct", false),
+                _ => return None,
+            };
+            let rt_idx = *self.func_indices.get(base)?;
+            if call_args.len() < 2 {
+                return None;
+            }
+            let obj = self.insert_cast_if_needed(call_args[0].clone(), ValType::I32);
+            let val = self.insert_cast_if_needed(call_args[1].clone(), ValType::I64);
+            // w106c：add 时值语义 struct 元素按值拷贝（contains/remove 只读）。
+            let val = if method == "add" {
+                self.copy_container_payload_value(val).ok()?
+            } else {
+                val
+            };
+            let obj_l = self.alloc_local_typed("__bf_obj".into(), ValType::I32);
+            let val_l = self.alloc_local_typed("__bf_val".into(), ValType::I64);
+            let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), crate::ast::Type::Int32, ValType::I32);
+            let val_get = || CHIRExpr::new(CHIRExprKind::Local(val_l), crate::ast::Type::Int64, ValType::I64);
+            let ptr_get = || CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(val_get()), from_ty: ValType::I64, to_ty: ValType::I32 },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            let mut stmts = vec![
+                crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                crate::chir::CHIRStmt::Let { local_idx: val_l, value: val },
+            ];
+            let mut args = vec![obj_get(), val_get()];
+            if with_hash {
+                let hash_l = self.alloc_local_typed("__bf_hash".into(), ValType::I64);
+                let hash = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: hash_idx, args: vec![ptr_get()] },
+                    crate::ast::Type::Int64, ValType::I64,
+                );
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: hash_l, value: hash });
+                args.push(CHIRExpr::new(CHIRExprKind::Local(hash_l), crate::ast::Type::Int64, ValType::I64));
+            }
+            args.push(CHIRExpr::new(
+                CHIRExprKind::Integer(eq_idx as i64), crate::ast::Type::Int32, ValType::I32,
+            ));
+            if with_hash {
+                args.push(CHIRExpr::new(
+                    CHIRExprKind::Integer(hash_idx as i64), crate::ast::Type::Int32, ValType::I32,
+                ));
+            }
+            // struct 助手全部返回 i32（1=插入/找到）→ Bool 值表达式。
+            // Block 包装：stmts（obj/val/hash 的 Let）必须随臂一起进入 ladder
+            // 臂体——裸 Call 会丢弃 stmts，臂内引用未初始化局部（r6 复现实锤：
+            // cap 读到 0 → add_struct rem_u 除零 trap）。
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts,
+                    result: Some(Box::new(CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: rt_idx, args },
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    ))),
+                }),
+                crate::ast::Type::Bool,
+                ValType::I32,
+            ));
+        }
+        // RT 返回语义（register_rt_func_types）：contains → i32；
+        // add/remove → void（调用点需自产 Bool 值）。
+        let (base, rt_void) = match (method, is_plain_string) {
+            ("add", true) => ("__hashset_add_str", true),
+            ("add", false) => ("__hashset_add", true),
+            ("contains", true) => ("__hashset_contains_str", false),
+            ("contains", false) => ("__hashset_contains", false),
+            ("remove", true) => ("__hashset_remove_str", true),
+            ("remove", false) => ("__hashset_remove", true),
+            _ => return None,
+        };
+        let rt_idx = *self.func_indices.get(base)?;
+        if call_args.len() < 2 {
+            return None;
+        }
+        let key_wasm = if is_plain_string { ValType::I32 } else { ValType::I64 };
+        let recv = call_args[0].clone();
+        let key = self.insert_cast_if_needed(call_args[1].clone(), key_wasm);
+        // contains 的 RT 助手返回 i32：call 必须按 Bool 值表达式发射
+        //（ast Type::Unit 会令 value 臂 emit_block_with_ty 追加 emit_zero → 双值）。
+        let call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: rt_idx, args: vec![recv, key] },
+            if rt_void { crate::ast::Type::Unit } else { crate::ast::Type::Bool },
+            ValType::I32,
+        );
+        // void 助手：Block{call 语句} + 常量 1 作为 ladder 臂的 Bool 值
+        //（cjc Set.add/remove 的返回值在 RT 直调路径同样近似）。
+        let valued = if rt_void {
+            CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Expr(call)],
+                    result: Some(Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(1),
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    ))),
+                }),
+                crate::ast::Type::Bool,
+                ValType::I32,
+            )
+        } else {
+            call
+        };
+        Some(valued)
+    }
+
     pub(crate) fn has_dispatch_candidates(
         &self,
         static_cls: &str,
@@ -31581,18 +32153,6 @@ impl<'a> LoweringContext<'a> {
             }
         }
         false
-    }
-
-    /// w154i：键对应函数的前 arity 个位置槽是否可按位置实参绑定（命名形参
-    /// `p!: T` 不可位置调用）。显式 self 接收者的旧式方法跳过首参。表缺项放行。
-    fn arity_key_positional_ok(&self, key: &str, arity: usize) -> bool {
-        match self.func_params.get(key) {
-            Some(ps) => {
-                let skip = usize::from(ps.first().map_or(false, |p| p.name == "self"));
-                ps.iter().skip(skip).take(arity).all(|p| !p.is_named)
-            }
-            None => true,
-        }
     }
 
     pub(crate) fn resolve_class_method(&self, class: &str, method: &str, arity: usize) -> Option<(u32, String)> {
@@ -32230,23 +32790,34 @@ impl<'a> LoweringContext<'a> {
         // 具体返回类型的接口（`Shape.area(): Int64`）各实现者宽度天然一致，
         // 不受影响；按首候选返回宽度过滤后链上臂同宽，wasm 合法。模板体内调用
         // 本就是单态化缺失的死路径（特化体调用点静态类型具体化，候选同宽）。
+        // w154i：候选结果类型的权威来源是**实际绑定函数**（fi）的发射签名；
+        // 键名查询仅作回退。同名同 arity 重载共享 `name$arity` 键，按键名可能
+        // 读到另一个重载的返回类型（`contains` 两版本同 Bool 尚可，`remove`
+        // 的 `all!` 版返回 Unit 会与绑定到 Bool 版的实际 call 宽度冲突 → 非法
+        // wasm：if 臂残留 i32）。
+        let ret_of_cand = |fi: u32, k: &str| -> Option<crate::ast::Type> {
+            self.func_ret_by_idx
+                .get(&fi)
+                .cloned()
+                .or_else(|| ret_of_key(k))
+        };
         {
-            let width_of_key = |k: &str| -> Option<ValType> {
-                ret_of_key(k).map(|t| match t {
+            let width_of_cand = |fi: u32, k: &str| -> Option<ValType> {
+                ret_of_cand(fi, k).map(|t| match t {
                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
                     t => t.to_wasm(),
                 })
             };
             if cands.len() > 1 {
-                if let Some(w0) = cands.iter().find_map(|(_, _, k)| width_of_key(k)) {
-                    cands.retain(|(_, _, k)| width_of_key(k) == Some(w0));
+                if let Some(w0) = cands.iter().find_map(|&(_, fi, ref k)| width_of_cand(fi, k)) {
+                    cands.retain(|&(_, fi, ref k)| width_of_cand(fi, k) == Some(w0));
                 }
             }
         }
         let real_ret = cands.iter()
-            .find_map(|(_, _, k)| ret_of_key(k))
+            .find_map(|(_, fi, k)| ret_of_cand(*fi, k))
             .or_else(|| self.resolve_class_method(static_cls, method, arity)
-                .and_then(|(_, k)| ret_of_key(&k)));
+                .and_then(|(fi, k)| ret_of_cand(fi, &k)));
         let (ret_ty, ret_wasm) = match real_ret {
             Some(rt) => match rt {
                 // w57b：Unit 返回的虚方法同样走 if-chain 分派（cjc 实测
@@ -32351,14 +32922,22 @@ impl<'a> LoweringContext<'a> {
         let mut recv_args = call_args.clone();
         recv_args[0] = recv_local();
         // Unit 返回的兜底分支不产出值：用空 Unit Block 作 else 尾部。
-        let mut acc: CHIRExpr = if is_unit_ret {
-            CHIRExpr::new(
+        // w154l：Set 内建接口接收者的兜底臂改调 RT 助手——RT 容器对象无 RTTI
+        // 头（首字为 size），type-id 派发永不命中 → 兜底 0 使 `Set<String>.add`
+        // 等静默 no-op（cjgrapht 边容器 outgoing.add 断链 → addEdge 后寻路全空）。
+        // 用户类实现者（KeyMapSet 等）已被上方精确 type-id 臂命中，落到兜底臂
+        // 的对象必为 RT 容器。接收者含用户 struct/class 元素的 RT 路径需用户
+        // hashCode（_struct 变体），本臂暂不接（保持 0 兜底，不劣于此前）。
+        let mut acc: CHIRExpr = match self
+            .builtin_iface_rt_fallback(static_cls, static_args, method, &call_args, is_unit_ret)
+        {
+            Some(rt_expr) => rt_expr,
+            None if is_unit_ret => CHIRExpr::new(
                 CHIRExprKind::Block(crate::chir::CHIRBlock { stmts: vec![], result: None }),
                 crate::ast::Type::Unit,
                 ValType::I32,
-            )
-        } else {
-            self.chir_zero(ret_wasm)
+            ),
+            None => self.chir_zero(ret_wasm),
         };
         // w106b：带载荷枚举值（boxed）兜底——精确 type-id 分支均未命中后，再按
         // head 判别值分流（判别值恒在 [0, 变体数) < ENUM_DISC_LIMIT；class/struct
