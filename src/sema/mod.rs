@@ -15160,6 +15160,73 @@ fn walk_assign_target<'a>(target: &'a crate::ast::AssignTarget, f: &mut dyn FnMu
     }
 }
 
+/// w157c：收集程序体内对名字的**引用**形态（多包合并编译时判定顶层次重定义是否
+/// 可安全放行）。返回 `(bare, qualified)`：
+///
+/// - `bare`：以裸标识符 / 裸调用被引用的名字（`f()`、`x`、`Type()`）；
+/// - `qualified`：以「包标识符.成员」形式被限定的名字（`p1.f()`、`pkg.Type()`），
+///   其中包标识符取自 import 路径中的小写段。
+///
+/// 与 `collect_global_identifiers`（声明名）不同，这里只看使用点，用于区分「主包
+/// 经由包限定访问」与「主包裸引用（合并后产生歧义）」两种情形。
+pub fn collect_name_refs(program: &Program) -> (HashSet<String>, HashSet<String>) {
+    let mut pkg_idents: HashSet<String> = HashSet::new();
+    let pkg_like = |s: &str| !s.chars().next().map_or(true, |c| c.is_ascii_uppercase());
+    for imp in &program.imports {
+        if let Some(a) = &imp.alias {
+            if pkg_like(a) {
+                pkg_idents.insert(a.clone());
+            }
+        }
+        for seg in &imp.module_path {
+            if pkg_like(seg) {
+                pkg_idents.insert(seg.clone());
+            }
+        }
+    }
+    let mut bare: HashSet<String> = HashSet::new();
+    let mut qualified: HashSet<String> = HashSet::new();
+    let mut visit = |e: &Expr| match e {
+        Expr::Call { name, .. } => {
+            if !name.contains('.') && !name.contains("::") {
+                bare.insert(name.clone());
+            }
+        }
+        Expr::ConstructorCall { name, .. } => {
+            if !name.contains('.') && !name.contains("::") {
+                bare.insert(name.clone());
+            }
+        }
+        Expr::Var(n) => {
+            bare.insert(n.clone());
+        }
+        Expr::MethodCall { object, method, .. } => {
+            if let Expr::Var(pkg) = object.as_ref() {
+                if pkg_idents.contains(pkg.as_str()) {
+                    qualified.insert(method.clone());
+                }
+            }
+        }
+        Expr::Field { object, field } => {
+            if let Expr::Var(pkg) = object.as_ref() {
+                if pkg_idents.contains(pkg.as_str()) {
+                    qualified.insert(field.clone());
+                }
+            }
+        }
+        _ => {}
+    };
+    for f in &program.functions {
+        for p in &f.params {
+            if let Some(d) = &p.default {
+                walk_expr(d, &mut visit);
+            }
+        }
+        walk_stmts(&f.body, &mut visit);
+    }
+    (bare, qualified)
+}
+
 /// 收集模式中绑定的名字。
 fn collect_pattern_bindings(p: &crate::ast::Pattern, out: &mut HashSet<String>) {
     use crate::ast::Pattern;

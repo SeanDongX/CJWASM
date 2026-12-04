@@ -392,13 +392,17 @@ fn cmd_compile(args: &[String]) {
 
     // w100c：合并前收集「≥2 个不同包都声明」的顶层名，供合并后的重复/冲突判定
     // 按包分组放行（仅当主包自身也声明该名时放行，见 validate_program_with_cross_package）。
-    let cross_pkg_names = if multi_explicit && units.len() > 1 {
-        pipeline::cross_package_top_level_names(units.iter().map(|(_, p)| p))
+    // w157c：放行范围再细化——主包未声明该名时，若主包经由包限定访问（`p1.f()`）且
+    // 未裸引用该名、或根本未引用且 import 确实覆盖声明包，同样放行（依赖包间同名
+    // 声明属独立命名空间）；裸绑定/裸引用的名字仍保留重定义判据，避免歧义负例误放行。
+    let cross_pkg_owners = if multi_explicit && units.len() > 1 {
+        pipeline::cross_package_owners(units.iter().map(|(_, p)| p))
     } else {
-        HashSet::new()
+        std::collections::HashMap::new()
     };
+    let cross_pkg_names: HashSet<String> = cross_pkg_owners.keys().cloned().collect();
     // w100c：主包（首个输入文件 = 上送测试包）的顶层声明名。
-    let primary_decl_names = if multi_explicit && units.len() > 1 {
+    let mut primary_decl_names = if multi_explicit && units.len() > 1 {
         units
             .first()
             .map(|(_, p)| pipeline::top_level_decl_names(p))
@@ -406,6 +410,31 @@ fn cmd_compile(args: &[String]) {
     } else {
         HashSet::new()
     };
+    if multi_explicit && units.len() > 1 {
+        if let Some((_, primary)) = units.first() {
+            let (bare_refs, qualified_refs) = cjwasm::sema::collect_name_refs(primary);
+            for (name, pkgs) in &cross_pkg_owners {
+                // `main` 入口不参与折叠（多包各有入口时仍按入口唯一性处理）。
+                if name == "main" || primary_decl_names.contains(name) {
+                    continue;
+                }
+                // 主包 import 实际覆盖了哪些声明包：裸引用只有在**仅一个**声明包可见时
+                // 才无歧义（多包可见时裸调用确有歧义，保留重定义判据）。
+                let covered: Vec<&String> = pkgs
+                    .iter()
+                    .filter(|p| pipeline::imports_cover_package(primary, p))
+                    .collect();
+                let routed = if bare_refs.contains(name) {
+                    covered.len() == 1
+                } else {
+                    qualified_refs.contains(name) || !covered.is_empty()
+                };
+                if routed {
+                    primary_decl_names.insert(name.clone());
+                }
+            }
+        }
+    }
 
     // w134a：合并前收集各文件的包声明名（merge_programs 只保留首个 package_name，
     // 逐文件包名会丢失；包限定构造归一变需要「完整名/末段名」集合）。
