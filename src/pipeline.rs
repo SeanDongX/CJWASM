@@ -764,6 +764,17 @@ fn check_narrow_int_call_literals(source: &str) -> Vec<String> {
 /// 供多文件编译：逐文件弦解析后再合并、对合并结果统一校验，避免把同包其它
 /// 文件里的顶层名误判为未定义。
 pub fn parse_source_ast(source: &str) -> Result<Program, String> {
+    // 宏二期：单文件自身若含宏包定义，可直接展开同文件宏调用。
+    let defs = crate::parser::collect_macro_defs(&[source]);
+    parse_source_ast_with_macros(source, &defs, 0)
+}
+
+/// 与 [`parse_source_ast`] 相同，但使用编译单元级宏定义表（多文件共享宏包）。
+pub fn parse_source_ast_with_macros(
+    source: &str,
+    defs: &crate::parser::MacroDefs,
+    file_id: usize,
+) -> Result<Program, String> {
     let source = strip_block_comments(source);
     check_quote_dollar_prefix(&source).map_err(|e| format!("语法错误: {}", e))?;
     check_quote_paren_balance(&source).map_err(|e| format!("语法错误: {}", e))?;
@@ -779,6 +790,8 @@ pub fn parse_source_ast(source: &str) -> Result<Program, String> {
         return Err(format!("语义错误: {}", narrow_errors.join("\n")));
     }
     let source = separate_hex_range(&source);
+    // 宏二期：按宏定义表做真实 token 展开（quote/$param），再重词法解析。
+    let source = crate::parser::expand_macro_invocations(&source, defs, file_id);
     let lexer = Lexer::new(&source);
     let tokens: Result<Vec<_>, _> = lexer.collect();
     let tokens = tokens.map_err(|e| format!("词法错误: {}", e))?;
@@ -816,6 +829,19 @@ pub fn parse_file_ast(path: &str) -> Result<(Program, String), String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("无法读取文件 '{}': {}", path, e))?;
     let program = parse_source_ast(&source).map_err(|e| format!("{}: {}", path, e))?;
+    Ok((program, source))
+}
+
+/// 与 [`parse_file_ast`] 相同，但使用编译单元级宏定义表（跨文件宏包可见）。
+pub fn parse_file_ast_with_macros(
+    path: &str,
+    defs: &crate::parser::MacroDefs,
+    file_id: usize,
+) -> Result<(Program, String), String> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|e| format!("无法读取文件 '{}': {}", path, e))?;
+    let program = parse_source_ast_with_macros(&source, defs, file_id)
+        .map_err(|e| format!("{}: {}", path, e))?;
     Ok((program, source))
 }
 
@@ -1311,15 +1337,27 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
     };
 
     for (file_idx, prog) in programs.into_iter().enumerate() {
+        let mut prog = prog;
         if merged.package_name.is_none() && prog.package_name.is_some() {
             merged.package_name = prog.package_name;
         }
+        // w158b 二期：宏包（`macro package`）文件只提供宏定义（解析期已被抽取）；
+        // 其中若有 `main`（官方 aux 文件常写一个占位入口以便独立编译），合并到
+        // 同一扁平 Program 时不应与测试本体的 `main` 冲突。仅丢弃宏包文件的 main。
+        let is_macro_pkg = prog.attr_meta.is_macro_package;
+        let functions = std::mem::take(&mut prog.functions);
         merged.imports.extend(prog.imports);
         merged.structs.extend(prog.structs);
         merged.interfaces.extend(prog.interfaces);
         merged.classes.extend(prog.classes);
         merged.enums.extend(prog.enums);
-        merged.functions.extend(prog.functions);
+        if is_macro_pkg {
+            merged
+                .functions
+                .extend(functions.into_iter().filter(|f| f.name != "main"));
+        } else {
+            merged.functions.extend(functions);
+        }
         merged.extends.extend(prog.extends);
         merged.type_aliases.extend(prog.type_aliases);
         let const_start = merged.constants.len();
@@ -4520,10 +4558,19 @@ pub fn compile_files_to_wasm(files: &[&str]) -> Result<Vec<u8>, String> {
         }
     } else {
         // 多文件：先仅解析，合并后统一做语义校验（同包其它文件的顶层名可见）。
+        // 宏二期：先读入全部源码并收集宏包定义，使各文件调用点能展开兄弟文件
+        // 中的宏（14.2.4(2) 宏执行期；宏包 aux 作为同编译单元依赖）。
+        let mut sources: Vec<String> = Vec::new();
         for file in files {
             let source = std::fs::read_to_string(file)
                 .map_err(|e| format!("无法读取文件 '{}': {}", file, e))?;
-            let prog = parse_source_ast(&source).map_err(|e| format!("{}: {}", file, e))?;
+            sources.push(source);
+        }
+        let src_refs: Vec<&str> = sources.iter().map(|s| s.as_str()).collect();
+        let macro_defs = crate::parser::collect_macro_defs(&src_refs);
+        for (file_id, source) in sources.iter().enumerate() {
+            let prog = parse_source_ast_with_macros(source, &macro_defs, file_id)
+                .map_err(|e| format!("{}: {}", files[file_id], e))?;
             programs.push(prog);
         }
         // 6.1.2.2：静态字段初始化顺序是文件内声明顺序语义，按文件独立判定。

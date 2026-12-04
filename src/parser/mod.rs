@@ -10,6 +10,7 @@ mod stmt;
 mod type_;
 
 pub use error::{line_column_from_source, ParseError, ParseErrorAt};
+pub use r#macro::{collect_macro_defs, expand_macro_invocations, MacroDefs};
 
 pub struct Parser {
     tokens: Vec<(usize, Token, usize)>,

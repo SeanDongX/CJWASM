@@ -1574,6 +1574,967 @@ pub(crate) fn expand_derives_for_enum(
     out
 }
 
+// ===========================================================================
+// 宏二期：quote()/$param 真实 token 展开
+//
+// cjc 宏执行期在本机不可链接，故这里实现**静态可判定的纯 quote 宏**展开：
+//   macro M(p1: Tokens, p2: Tokens) { quote(<模板>) }      → 模板替换
+//   macro M(p: Tokens) { quote($p) } / { <语句>; p }       → 实参透传
+//   macro M(...) { Tokens() }                              → 展开为空
+// 含 `$(...)` 插值、`Token(NL)` 拼接、条件/循环过程体的宏登记为“复杂宏”，
+// 不做展开（保持第一期的语法容忍行为）。
+//
+// 展开在**去掉 quote 内容之前**的源码文本层面进行：先用原始源码收集宏定义
+// （quote 模板原文仍然完整），再对已 strip 的源码做文本替换并重词法。模板
+// 中的空白/换行原样保留，因此展开产物的语句分隔与真实源码一致。
+// ===========================================================================
+
+/// quote 模板中的一项：字面 token（含前导空白）或 `$参数` 插值。
+#[derive(Clone, Debug)]
+enum MacroTplItem {
+    Lit { gap: String, text: String },
+    Param { gap: String, index: usize },
+}
+
+/// 纯 quote 宏的展开体。
+#[derive(Clone, Debug)]
+enum MacroBody {
+    /// `quote(...)` 模板。
+    Template(Vec<MacroTplItem>),
+    /// 宏体最终返回某个参数（`quote($p)` 已归为 Template；这里是 `{ ...; p }`）。
+    PassThrough(usize),
+    /// `Tokens()`：展开为空。
+    Empty,
+}
+
+#[derive(Clone, Debug)]
+struct MacroDef {
+    params: Vec<String>,
+    body: MacroBody,
+    /// 所属宏包名（用于 import 可见性判定）。
+    package: String,
+    /// 宏定义所在源文件编号（同文件定义可直接调用）。
+    file_id: usize,
+}
+
+/// 一次编译单元内的用户宏定义表（仅来自 `macro package` 文件）。
+#[derive(Default, Clone, Debug)]
+pub struct MacroDefs {
+    by_name: std::collections::HashMap<String, Vec<MacroDef>>,
+}
+
+impl MacroDefs {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
+    fn get(&self, name: &str) -> Option<&Vec<MacroDef>> {
+        self.by_name.get(name)
+    }
+}
+
+// ---------- 原始源码文本扫描（跳过注释/字符串） ----------
+
+fn next_char(s: &str, i: usize) -> Option<(char, usize)> {
+    s.get(i..).and_then(|r| r.chars().next()).map(|c| (c, i + c.len_utf8()))
+}
+
+fn is_ident_start(c: char) -> bool {
+    c == '_' || c.is_alphabetic()
+}
+
+fn is_ident_cont(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+/// 跳过空白与注释（`//`、嵌套 `/* */`）。
+fn skip_trivia(s: &str, mut i: usize) -> usize {
+    while i < s.len() {
+        let Some((c, n)) = next_char(s, i) else { break };
+        if c.is_whitespace() {
+            i = n;
+            continue;
+        }
+        if s[n..].starts_with("//") {
+            i = n + 1;
+            while i < s.len() && s.as_bytes()[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if s[n..].starts_with("/*") {
+            i = n + 1;
+            let mut depth = 1i32;
+            while i < s.len() && depth > 0 {
+                if s[i..].starts_with("*/") {
+                    depth -= 1;
+                    i += 2;
+                } else if s[i..].starts_with("/*") {
+                    depth += 1;
+                    i += 2;
+                } else {
+                    let Some((_, m)) = next_char(s, i) else { return s.len() };
+                    i = m;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+/// 读取一个标识符/关键字；返回 (词, 结束位置)。
+fn read_word(s: &str, i: usize) -> Option<(String, usize)> {
+    let (c, mut j) = next_char(s, i)?;
+    if !is_ident_start(c) {
+        return None;
+    }
+    while let Some((c2, n)) = next_char(s, j) {
+        if !is_ident_cont(c2) {
+            break;
+        }
+        j = n;
+    }
+    Some((s[i..j].to_string(), j))
+}
+
+/// 跳过字符串/字符字面量（`"..."` / `'...'`，处理反斜杠转义与三引号原始串）。
+fn skip_literal(s: &str, i: usize) -> usize {
+    let Some((q, mut j)) = next_char(s, i) else { return s.len() };
+    // 三引号原始串
+    let triple: String = std::iter::repeat(q).take(3).collect();
+    if s[j..].starts_with(&triple) {
+        let mut k = j + triple.len();
+        while k < s.len() {
+            if s[k..].starts_with(&triple) {
+                return k + triple.len();
+            }
+            let Some((_, n)) = next_char(s, k) else { return s.len() };
+            k = n;
+        }
+        return s.len();
+    }
+    while j < s.len() {
+        let Some((c, n)) = next_char(s, j) else { return s.len() };
+        if c == '\\' {
+            let Some((_, n2)) = next_char(s, n) else { return s.len() };
+            j = n2;
+            continue;
+        }
+        if c == q {
+            return n;
+        }
+        j = n;
+    }
+    s.len()
+}
+
+/// 从 `open_idx` 处的开括号找到匹配的闭括号（处理字符串/注释/`\` 转义）。
+fn find_matching(s: &str, open_idx: usize, open: char, close: char) -> Option<usize> {
+    let mut i = open_idx;
+    let mut depth = 0i32;
+    while i < s.len() {
+        let (c, n) = next_char(s, i)?;
+        match c {
+            '"' | '\'' => {
+                i = skip_literal(s, i);
+                continue;
+            }
+            '\\' => {
+                let (_, m) = next_char(s, n)?;
+                i = m;
+                continue;
+            }
+            '/' if s[n..].starts_with('/') => {
+                i = n + 1;
+                while i < s.len() && s.as_bytes()[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            '/' if s[n..].starts_with('*') => {
+                i = n + 1;
+                let mut d = 1i32;
+                while i < s.len() && d > 0 {
+                    if s[i..].starts_with("*/") {
+                        d -= 1;
+                        i += 2;
+                    } else if s[i..].starts_with("/*") {
+                        d += 1;
+                        i += 2;
+                    } else {
+                        let (_, m) = next_char(s, i)?;
+                        i = m;
+                    }
+                }
+                continue;
+            }
+            c2 if c2 == open => depth += 1,
+            c2 if c2 == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i = n;
+    }
+    None
+}
+
+/// 在源码中定位 `macro package <name>` 声明，返回包名。
+fn macro_package_name(src: &str) -> Option<String> {
+    let mut i = 0;
+    while i < src.len() {
+        i = skip_trivia(src, i);
+        if i >= src.len() {
+            break;
+        }
+        let (c, n) = next_char(src, i)?;
+        if c == '"' || c == '\'' {
+            i = skip_literal(src, i);
+            continue;
+        }
+        if is_ident_start(c) {
+            let (w, after) = read_word(src, i)?;
+            if w == "macro" {
+                let j = skip_trivia(src, after);
+                if let Some((w2, after2)) = read_word(src, j) {
+                    if w2 == "package" {
+                        let k = skip_trivia(src, after2);
+                        if let Some((pkg, _)) = read_word(src, k) {
+                            return Some(pkg);
+                        }
+                    }
+                }
+            }
+            i = after;
+            continue;
+        }
+        i = n;
+    }
+    None
+}
+
+/// 切分参数列表文本 `name: Tokens, ...`，返回参数名。
+fn parse_param_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut pieces: Vec<&str> = Vec::new();
+    for (idx, c) in text.char_indices() {
+        match c {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                pieces.push(&text[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    pieces.push(&text[start..]);
+    for p in pieces {
+        let p = p.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let name = p.split(':').next().unwrap_or("").trim();
+        if !name.is_empty() {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+fn is_ident_text(s: &str) -> bool {
+    let mut ch = s.chars();
+    match ch.next() {
+        Some(c) if is_ident_start(c) => ch.all(is_ident_cont),
+        _ => false,
+    }
+}
+
+/// token 的源码文本若为标识符形态则返回（宏名可能与 `Nothing` 等关键字 token 重合）。
+fn ident_text<'a>(src: &'a str, tok: &(usize, Token, usize)) -> Option<&'a str> {
+    let t = src.get(tok.0..tok.2)?;
+    if is_ident_text(t) {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+/// 将 quote 内容解析为模板项（`$param` 插值；`$(...)` 视为复杂宏）。
+fn parse_template(content: &str, params: &[String]) -> Option<Vec<MacroTplItem>> {
+    let lexer = crate::lexer::Lexer::new(content);
+    let toks: Vec<(usize, Token, usize)> = lexer.collect::<Result<Vec<_>, _>>().ok()?;
+    let mut items = Vec::new();
+    let mut i = 0usize;
+    let mut cursor = 0usize;
+    while i < toks.len() {
+        let (s, tok, e) = &toks[i];
+        match tok {
+            Token::Dollar => {
+                match toks.get(i + 1) {
+                    Some(next_tok) => {
+                        if let Some(txt) = ident_text(content, next_tok) {
+                            let idx = params.iter().position(|p| p == txt)?;
+                            items.push(MacroTplItem::Param {
+                                gap: content[cursor..*s].to_string(),
+                                index: idx,
+                            });
+                            cursor = next_tok.2;
+                            i += 2;
+                            continue;
+                        }
+                        // `$(...)` 代码插值：按复杂宏处理，不做展开。
+                        return None;
+                    }
+                    None => return None,
+                }
+            }
+            // 宏 token 转义 `\X`：展开为字面量 X（丢弃反斜杠）。
+            Token::Backslash => {
+                i += 1;
+                if let Some((s2, _, _)) = toks.get(i) {
+                    cursor = *s2;
+                }
+                continue;
+            }
+            _ => {
+                items.push(MacroTplItem::Lit {
+                    gap: content[cursor..*s].to_string(),
+                    text: content[*s..*e].to_string(),
+                });
+                cursor = *e;
+                i += 1;
+            }
+        }
+    }
+    Some(items)
+}
+
+/// 分析宏体，得到可静态展开的形态。
+fn analyze_macro_body(body: &str, params: &[String]) -> Option<MacroBody> {
+    // 统计顶层/任意位置的 `quote(` 调用。
+    let mut quotes: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < body.len() {
+        i = skip_trivia(body, i);
+        if i >= body.len() {
+            break;
+        }
+        let (c, n) = next_char(body, i)?;
+        if c == '"' || c == '\'' {
+            i = skip_literal(body, i);
+            continue;
+        }
+        if is_ident_start(c) {
+            let (w, after) = read_word(body, i)?;
+            if w == "quote" {
+                let j = skip_trivia(body, after);
+                if body[j..].starts_with('(') {
+                    quotes.push(i);
+                    i = j;
+                    continue;
+                }
+            }
+            i = after;
+            continue;
+        }
+        i = n;
+    }
+
+    if quotes.len() == 1 {
+        let qpos = quotes[0];
+        let after_word = qpos + "quote".len();
+        let ppos = skip_trivia(body, after_word);
+        if !body[ppos..].starts_with('(') {
+            return None;
+        }
+        let pclose = find_matching(body, ppos, '(', ')')?;
+        let before = body[..qpos].trim();
+        let after = body[pclose + 1..].trim();
+        let before_ok = before.is_empty() || before == "return";
+        let after_ok = after.is_empty() || after == ";";
+        if before_ok && after_ok {
+            let content = &body[ppos + 1..pclose];
+            let items = parse_template(content, params)?;
+            return Some(MacroBody::Template(items));
+        }
+        return None;
+    }
+    if !quotes.is_empty() {
+        return None;
+    }
+
+    // 无 quote：`Tokens()` 为空展开；最终表达式为某参数则透传。
+    let t = body.trim().trim_end_matches(';').trim();
+    let t = t.strip_prefix("return").map(str::trim).unwrap_or(t);
+    if t == "Tokens()" || t.is_empty() {
+        return Some(MacroBody::Empty);
+    }
+    if let Some(idx) = params.iter().position(|p| p == t) {
+        return Some(MacroBody::PassThrough(idx));
+    }
+    // `Assert.pass(); x` 之类：取最后一个分号后的表达式。
+    find_last_param_expr(t, params).map(MacroBody::PassThrough)
+}
+
+/// 从宏体尾部找“最后一个语句表达式恰为某参数”的透传宏体。
+fn find_last_param_expr(t: &str, params: &[String]) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut last_sep = 0usize;
+    for (idx, c) in t.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ';' if depth == 0 => last_sep = idx + 1,
+            _ => {}
+        }
+    }
+    let tail = t[last_sep..].trim();
+    params.iter().position(|p| p == tail)
+}
+
+/// 收集一批原始源码中的纯 quote 宏定义。
+pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
+    let mut defs = MacroDefs::default();
+    for (file_id, src) in sources.iter().enumerate() {
+        let Some(pkg) = macro_package_name(src) else { continue };
+        let mut i = 0usize;
+        while i < src.len() {
+            i = skip_trivia(src, i);
+            if i >= src.len() {
+                break;
+            }
+            let Some((c, n)) = next_char(src, i) else { break };
+            if c == '"' || c == '\'' {
+                i = skip_literal(src, i);
+                continue;
+            }
+            if !is_ident_start(c) {
+                i = n;
+                continue;
+            }
+            let Some((w, after)) = read_word(src, i) else { break };
+            if w != "macro" {
+                i = after;
+                continue;
+            }
+            let j = skip_trivia(src, after);
+            let Some((w2, after2)) = read_word(src, j) else {
+                i = after;
+                continue;
+            };
+            if w2 == "package" {
+                i = after2;
+                continue;
+            }
+            let name = w2;
+            let k = skip_trivia(src, after2);
+            if !src[k..].starts_with('(') {
+                i = after2;
+                continue;
+            }
+            let Some(pclose) = find_matching(src, k, '(', ')') else {
+                i = after2;
+                continue;
+            };
+            let params = parse_param_names(&src[k + 1..pclose]);
+            let mut m = skip_trivia(src, pclose + 1);
+            // 可选返回类型 `: Tokens`
+            if src[m..].starts_with(':') {
+                while m < src.len() && !src[m..].starts_with('{') {
+                    let Some((_, mm)) = next_char(src, m) else { break };
+                    m = mm;
+                }
+                m = skip_trivia(src, m);
+            }
+            if !src[m..].starts_with('{') {
+                i = after2;
+                continue;
+            }
+            let Some(bclose) = find_matching(src, m, '{', '}') else {
+                i = after2;
+                continue;
+            };
+            if let Some(body) = analyze_macro_body(&src[m + 1..bclose], &params) {
+                defs.by_name.entry(name).or_default().push(MacroDef {
+                    params,
+                    body,
+                    package: pkg.clone(),
+                    file_id,
+                });
+            }
+            i = bclose + 1;
+        }
+    }
+    defs
+}
+
+// ---------- 调用点 token 展开 ----------
+
+fn match_close(tokens: &[(usize, Token, usize)], start: usize) -> Option<usize> {
+    // 按括号种类配平；`\X` 是宏 token 转义（`\(` / `\)` 等），按字面量处理。
+    let mut stack: Vec<u8> = Vec::new();
+    let mut i = start;
+    while i < tokens.len() {
+        match &tokens[i].1 {
+            Token::Backslash => {
+                i += 2;
+                continue;
+            }
+            Token::LParen => stack.push(b'('),
+            Token::LBracket => stack.push(b'['),
+            Token::LBrace => stack.push(b'{'),
+            Token::RParen => {
+                if stack.pop()? != b'(' {
+                    return None;
+                }
+            }
+            Token::RBracket => {
+                if stack.pop()? != b'[' {
+                    return None;
+                }
+            }
+            Token::RBrace => {
+                if stack.pop()? != b'{' {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        if stack.is_empty() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 在 [lo, hi) 范围内按顶层逗号切分实参组。
+fn split_groups(tokens: &[(usize, Token, usize)], lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = lo;
+    let mut i = lo;
+    while i < hi {
+        match &tokens[i].1 {
+            Token::Backslash => {
+                i += 2;
+                continue;
+            }
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace => depth -= 1,
+            Token::Comma if depth == 0 => {
+                if i > start {
+                    out.push((start, i));
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if hi > start {
+        out.push((start, hi));
+    }
+    out
+}
+
+fn tokens_text(src: &str, tokens: &[(usize, Token, usize)], lo: usize, hi: usize) -> String {
+    if hi <= lo || hi > tokens.len() {
+        return String::new();
+    }
+    src[tokens[lo].0..tokens[hi - 1].2].to_string()
+}
+
+fn has_newline_between(src: &str, prev_end: usize, cur_start: usize) -> bool {
+    if cur_start <= prev_end || cur_start > src.len() {
+        return false;
+    }
+    src[prev_end..cur_start].contains('\n')
+}
+
+/// 无括号宏输入是否可能是声明（14.2.2(14) 的声明集合）。
+fn is_decl_start(tok: &Token) -> bool {
+    matches!(
+        tok,
+        Token::Func
+            | Token::Class
+            | Token::Struct
+            | Token::Enum
+            | Token::Interface
+            | Token::Extend
+            | Token::Static
+            | Token::Operator
+            | Token::Prop
+            | Token::Var
+            | Token::Let
+            | Token::Const
+            | Token::Mut
+            | Token::Public
+            | Token::Private
+            | Token::Protected
+            | Token::Open
+            | Token::Abstract
+            | Token::Sealed
+            | Token::Unsafe
+            | Token::Foreign
+            | Token::Init
+    )
+}
+
+/// 求无括号宏输入的 token 结束下标（不含）与结束字节。
+fn decl_input_end(
+    tokens: &[(usize, Token, usize)],
+    j: usize,
+    src: &str,
+    _defs: &MacroDefs,
+) -> Option<(usize, usize)> {
+    if j >= tokens.len() {
+        return None;
+    }
+    // 嵌套宏输入：其完整调用范围作为输入原文（后续展开轮再处理内层）。
+    if matches!(&tokens[j].1, Token::At) {
+        return invocation_extent(tokens, j, src);
+    }
+    // 类型体内的主构造函数声明：`Ident(...) { ... }`（如 `@addModif[public]
+    // wrapped5() {}`）。要求后面必须跟 `{` 体，避免把 `@compile foo()` 这类
+    // 非法无括号输入（函数调用）误展开。
+    if matches!(&tokens[j].1, Token::Ident(_))
+        && matches!(tokens.get(j + 1).map(|t| &t.1), Some(Token::LParen))
+    {
+        let r = match_close(tokens, j + 1)?;
+        if matches!(tokens.get(r + 1).map(|t| &t.1), Some(Token::LBrace)) {
+            let b = match_close(tokens, r + 1)?;
+            return Some((b + 1, tokens[b].2));
+        }
+        return None;
+    }
+    if !is_decl_start(&tokens[j].1) {
+        return None;
+    }
+    let mut k = j;
+    let mut depth = 0i32;
+    while k < tokens.len() {
+        match &tokens[k].1 {
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket => depth -= 1,
+            Token::RBrace => {
+                depth -= 1;
+                if depth == 0 {
+                    k += 1;
+                    break;
+                }
+            }
+            Token::Semicolon if depth == 0 => {
+                k += 1;
+                break;
+            }
+            _ => {}
+        }
+        if k > j && depth == 0 && has_newline_between(src, tokens[k - 1].2, tokens[k].0) {
+            break;
+        }
+        k += 1;
+    }
+    if k <= j {
+        return None;
+    }
+    Some((k, tokens[k - 1].2))
+}
+
+/// 求一个宏调用（`@Name[attr](args)` 或无括号形态）的结束下标与字节。
+fn invocation_extent(
+    tokens: &[(usize, Token, usize)],
+    i: usize,
+    src: &str,
+) -> Option<(usize, usize)> {
+    let mut j = i + 2;
+    while matches!(tokens.get(j).map(|t| &t.1), Some(Token::LBracket)) {
+        j = match_close(tokens, j)? + 1;
+    }
+    if matches!(tokens.get(j).map(|t| &t.1), Some(Token::LParen)) {
+        let r = match_close(tokens, j)?;
+        return Some((r + 1, tokens[r].2));
+    }
+    // 无括号：输入范围为后随声明；仅用于嵌套输入，故要求后随声明。
+    let (next, end) = decl_input_end(tokens, j, src, &MacroDefs::default())?;
+    Some((next, end))
+}
+
+fn import_visible(src: &str, package: &str, name: &str) -> bool {
+    for line in src.lines() {
+        let s = line.trim();
+        let rest = if let Some(r) = s.strip_prefix("import") {
+            r
+        } else if let Some(r) = s.strip_prefix("public import") {
+            r
+        } else {
+            continue;
+        };
+        if rest.contains(&format!("{}.*", package)) {
+            return true;
+        }
+        if rest.contains(&format!("{}.{}", package, name)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 二期只做**声明位**展开：展开产物必须以声明关键字或嵌套宏 `@` 开头
+/// （允许前导空白/分号）。表达式位（如返回字面量的 `@Inner(3)`、`@check(...)`
+/// 的块表达式）保持第一期的语法容忍，避免语义层未覆盖的表达式形态被提前拒绝。
+fn is_decl_expansion(text: &str) -> bool {
+    let mut t = text.trim_start();
+    while let Some(rest) = t.strip_prefix(';') {
+        t = rest.trim_start();
+    }
+    if t.starts_with('@') {
+        return true;
+    }
+    let word: String = t
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    // 主构造函数声明（`Test() { ... }` / `wrapped5() {}`）：`Ident [<...>] (`
+    if !word.is_empty() && word.chars().next().is_some_and(|c| c == '_' || c.is_alphabetic()) {
+        let rest = t[word.len()..].trim_start();
+        let rest = if rest.starts_with('<') {
+            // 跳过类型参数
+            let mut depth = 0i32;
+            let mut idx = 0usize;
+            for (ci, c) in rest.char_indices() {
+                match c {
+                    '<' => depth += 1,
+                    '>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            idx = ci + c.len_utf8();
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            rest[idx..].trim_start()
+        } else {
+            rest
+        };
+        if rest.starts_with('(') {
+            return true;
+        }
+    }
+    matches!(
+        word.as_str(),
+        "func"
+            | "class"
+            | "struct"
+            | "enum"
+            | "interface"
+            | "extend"
+            | "static"
+            | "operator"
+            | "prop"
+            | "var"
+            | "let"
+            | "const"
+            | "mut"
+            | "public"
+            | "private"
+            | "protected"
+            | "open"
+            | "abstract"
+            | "sealed"
+            | "unsafe"
+            | "foreign"
+            | "init"
+            | "macro"
+    )
+}
+
+fn def_visible(def: &MacroDef, name: &str, file_id: usize, src: &str) -> bool {
+    def.file_id == file_id || def.package.is_empty() || import_visible(src, &def.package, name)
+}
+
+/// 尝试在 tokens[i]（必须为 `@`）处展开宏调用。
+fn try_expand_at(
+    tokens: &[(usize, Token, usize)],
+    i: usize,
+    src: &str,
+    defs: &MacroDefs,
+    file_id: usize,
+) -> Option<(String, usize)> {
+    let name = match tokens.get(i + 1) {
+        Some(tok) => ident_text(src, tok)?.to_string(),
+        None => return None,
+    };
+    let cands = defs.get(&name)?;
+    if !cands.iter().any(|d| def_visible(d, &name, file_id, src)) {
+        return None;
+    }
+
+    // 属性列表 `[...]`（可多组）与括号实参 `(...)`。
+    let mut j = i + 2;
+    let mut args: Vec<String> = Vec::new();
+    while matches!(tokens.get(j).map(|t| &t.1), Some(Token::LBracket)) {
+        let r = match_close(tokens, j)?;
+        for (a, b) in split_groups(tokens, j + 1, r) {
+            args.push(tokens_text(src, tokens, a, b));
+        }
+        j = r + 1;
+    }
+    let has_paren = matches!(tokens.get(j).map(|t| &t.1), Some(Token::LParen));
+    if has_paren {
+        let r = match_close(tokens, j)?;
+        for (a, b) in split_groups(tokens, j + 1, r) {
+            args.push(tokens_text(src, tokens, a, b));
+        }
+        j = r + 1;
+    }
+
+    // 选定重载：无括号形态的“输入声明”是宏的**最后一个**参数，因此优先选择
+    // `params = 已给实参 + 1` 的重载（如 `@funcWrap[name] var a = 1` 命中
+    // funcWrap(name, input)，而不是 funcWrap(input)）。有括号形态只能精确匹配。
+    let mut chosen: Option<&MacroDef> = None;
+    let mut expect_input = false;
+    if !has_paren {
+        for d in cands {
+            if def_visible(d, &name, file_id, src) && d.params.len() == args.len() + 1 {
+                chosen = Some(d);
+                expect_input = true;
+                break;
+            }
+        }
+    }
+    if chosen.is_none() {
+        for d in cands {
+            if def_visible(d, &name, file_id, src) && d.params.len() == args.len() {
+                chosen = Some(d);
+                break;
+            }
+        }
+    }
+    let mut next = j;
+    let def = if let Some(d) = chosen {
+        if expect_input {
+            let (next2, end_byte) = decl_input_end(tokens, j, src, defs)?;
+            args.push(src[tokens[j].0..end_byte].to_string());
+            next = next2;
+        }
+        d
+    } else {
+        return None;
+    };
+    if def.params.len() != args.len() {
+        return None;
+    }
+
+    let out = match &def.body {
+        MacroBody::Template(items) => {
+            let mut s = String::new();
+            for it in items {
+                match it {
+                    MacroTplItem::Lit { gap, text } => {
+                        s.push_str(gap);
+                        s.push_str(text);
+                    }
+                    MacroTplItem::Param { gap, index } => {
+                        s.push_str(gap);
+                        s.push_str(args.get(*index)?);
+                    }
+                }
+            }
+            s
+        }
+        MacroBody::PassThrough(idx) => args.get(*idx)?.clone(),
+        MacroBody::Empty => String::new(),
+    };
+    if !matches!(def.body, MacroBody::Empty) && !is_decl_expansion(&out) {
+        return None;
+    }
+    // 纯透传宏若输入是嵌套宏调用（`@Outer @Inner(...)`），保持第一期的嵌套
+    // 可见性路径（14.2.5(3)：内层宏名不可见时整体拒收），不做文本替换。
+    if let (MacroBody::PassThrough(_), true) = (&def.body, out.trim_start().starts_with('@')) {
+        return None;
+    }
+    // 模板把输入原样前置为嵌套宏（`quote(@Outer($x))` 之类产物的首 token 是 `@`）
+    // 时，要求该嵌套宏在本文件可见（14.2.5(3)）；否则保持第一期拒收语义。
+    if out.trim_start().starts_with('@') {
+        let nested: String = out
+            .trim_start()
+            .trim_start_matches('@')
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let visible = defs
+            .get(&nested)
+            .map(|v| v.iter().any(|d| def_visible(d, &nested, file_id, src)))
+            .unwrap_or(false);
+        if !visible {
+            return None;
+        }
+    }
+    Some((out, next))
+}
+
+/// 对已 strip 的源码做宏调用展开（文本替换 + 重词法，最多若干轮以支持嵌套宏）。
+pub fn expand_macro_invocations(source: &str, defs: &MacroDefs, file_id: usize) -> String {
+    if defs.is_empty() || !source.contains('@') {
+        return source.to_string();
+    }
+    let mut cur = source.to_string();
+    for _ in 0..8 {
+        let lexer = crate::lexer::Lexer::new(&cur);
+        let tokens: Vec<(usize, Token, usize)> =
+            match lexer.collect::<Result<Vec<_>, _>>() {
+                Ok(t) => t,
+                Err(_) => return cur,
+            };
+        let mut repls: Vec<(usize, usize, String)> = Vec::new();
+        let mut i = 0usize;
+        while i < tokens.len() {
+            // `\@Name`：转义后的 `@` 是字面量 token，不是宏调用（14.2.2(19)
+            // 生成代码不得含宏调用，由解析期同名实参检查拒收）。
+            if matches!(&tokens[i].1, Token::At)
+                && i > 0
+                && matches!(&tokens[i - 1].1, Token::Backslash)
+            {
+                i += 1;
+                continue;
+            }
+            if matches!(&tokens[i].1, Token::At) {
+                if let Some((text, next)) = try_expand_at(&tokens, i, &cur, defs, file_id) {
+                    if next > i && next <= tokens.len() {
+                        let end = tokens[next - 1].2;
+                        if tokens[i].0 < end {
+                            repls.push((tokens[i].0, end, text));
+                            i = next;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if repls.is_empty() {
+            break;
+        }
+        for (s, e, t) in repls.into_iter().rev() {
+            if s <= e && e <= cur.len() {
+                cur.replace_range(s..e, &t);
+            }
+        }
+    }
+    cur
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1585,6 +2546,46 @@ mod tests {
             .spanned()
             .filter_map(|(tok, span)| tok.ok().map(|t| (span.start, t, span.end)))
             .collect()
+    }
+
+    #[test]
+    fn test_expand_real_aux_file() {
+        let aux = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/third_party/cangjie_test/Conformance/Compiler/testsuite/src/tests/06_class_and_interface/01_class/01_class_definition/04_class_body/a11/macro_defs.cj"
+        ))
+        .unwrap();
+        let defs = collect_macro_defs(&[aux.as_str()]);
+        assert!(!defs.is_empty());
+        let src = "import ml.*\nclass Simple {\n  @MacroVar[macro_var](\"macro_var\")\n}\n";
+        let out = expand_macro_invocations(src, &defs, 1);
+        assert!(out.contains("var macro_var"), "out={}", out);
+    }
+
+    #[test]
+    fn test_expand_quote_macro_smoke() {
+        let aux = "macro package ml\n\
+                   import std.ast.*\n\
+                   public macro MacroVar(name: Tokens, val: Tokens) {\n\
+                     quote(var $name = $val)\n\
+                   }\n\
+                   public macro Echo(input: Tokens) { quote($input) }\n\
+                   public macro Nothing(name: Tokens) { Tokens() }\n";
+        let defs = collect_macro_defs(&[aux]);
+        assert!(!defs.is_empty());
+        let src = "import ml.*\nclass A {\n  @MacroVar[x](1)\n}\n";
+        let out = expand_macro_invocations(src, &defs, 1);
+        assert!(out.contains("var x = 1"), "out={}", out);
+
+        let src2 = "import ml.*\nmain() {\n  @Nothing(y)\n  @Echo(func f() {})\n}\n";
+        let out2 = expand_macro_invocations(src2, &defs, 1);
+        assert!(!out2.contains("@Nothing"), "out2={}", out2);
+        assert!(!out2.contains("@Echo"), "out2={}", out2);
+        assert!(out2.contains("func f()"), "out2={}", out2);
+
+        let src3 = "import ml.*\n@MacroVar[z](2)\n";
+        let out3 = expand_macro_invocations(src3, &defs, 1);
+        assert!(out3.contains("var z = 2"), "out3={}", out3);
     }
 
     #[test]

@@ -285,6 +285,20 @@ fn cmd_compile(args: &[String]) {
         n > 1
     };
 
+    // w158b 二期：显式多文件编译时先收集各文件的宏包定义（`macro package` +
+    // `macro M(...) { quote(...) }`），使调用点能跨文件展开兄弟文件里的宏。
+    // 必须先于任何 parse（宏模板原文在 strip_quote_contents 后不可得）。
+    let macro_defs = if multi_explicit {
+        let srcs: Vec<String> = input_files
+            .iter()
+            .map(|f| std::fs::read_to_string(f).unwrap_or_default())
+            .collect();
+        let refs: Vec<&str> = srcs.iter().map(|s| s.as_str()).collect();
+        cjwasm::parser::collect_macro_defs(&refs)
+    } else {
+        Default::default()
+    };
+
     for file in &input_files {
         let path = Path::new(file);
         let canonical = path.canonicalize().unwrap_or(path.to_path_buf());
@@ -292,8 +306,9 @@ fn cmd_compile(args: &[String]) {
             continue;
         }
         visited.insert(canonical);
+        let file_id = units.len();
         let parsed = if multi_explicit {
-            pipeline::parse_file_ast(file)
+            pipeline::parse_file_ast_with_macros(file, &macro_defs, file_id)
         } else {
             pipeline::parse_file(file)
         };
@@ -322,8 +337,9 @@ fn cmd_compile(args: &[String]) {
 
     while let Some(import_file) = import_queue.pop() {
         let path_str = import_file.to_string_lossy().to_string();
+        let file_id = units.len();
         let parsed = if multi_explicit {
-            pipeline::parse_file_ast(&path_str)
+            pipeline::parse_file_ast_with_macros(&path_str, &macro_defs, file_id)
         } else {
             pipeline::parse_file(&path_str)
         };
