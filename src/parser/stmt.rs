@@ -757,6 +757,23 @@ impl Parser {
                     // 仅做语法接纳，不展开语义。CHIR 对未知宏降级为 Nop。
                     // 继续解析后缀（如 @On(...).returns(0)、@Called(...).times(2)）。
                     _ => {
+                        // 声明型宏透明化（第一期不展开）：`@echo func tmp() {}`、
+                        // `@MacroWithoutParens var a: Int64 = 0` 等——宏名后的
+                        // 声明就是它的输入，按普通局部声明解析（宏定义体忽略）。
+                        // 仅对无圆括号实参的形态生效，避免干扰 `@On(...).x(0)`
+                        // 这类表达式宏。
+                        if args.is_empty()
+                            && !has_attr_list
+                            && matches!(
+                                self.peek(),
+                                Some(Token::Func)
+                                    | Some(Token::Var)
+                                    | Some(Token::Let)
+                                    | Some(Token::Const)
+                            )
+                        {
+                            return self.parse_stmt();
+                        }
                         let mut all_args = args;
                         // 宏的尾随块参数：@EnsurePreparedToMock { => ... }
                         if self.check(&Token::LBrace) && self.brace_starts_lambda() {

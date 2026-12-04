@@ -37,6 +37,22 @@ impl Parser {
         skip_assertion_check: bool,
     ) -> Result<Vec<Expr>, ParseErrorAt> {
         let validate = !skip_assertion_check && is_unittest_assertion_macro(macro_name);
+        // 用户宏 / unittest 属性宏的实参是**宏 token 流**（14.2.2）：可以是任意
+        // token 序列（`@stub(.)`、`@stub(\)`、`@stub(continue)`、`@stub(we have
+        // two \((and one))`），按 token 整体平衡跳过，不按表达式解析——否则
+        // `continue`/`break` 等关键字会被语义层当作语句产生虚假错误。仅保留
+        // 需要语义读参的 std.unittest 断言 / mock DSL 宏的表达式解析。
+        if !macro_args_need_expr(macro_name) {
+            // 14.2.2(19)：宏展开生成的代码中不能包含宏调用。`\@Name(...)` 在实参
+            // 中被转义为字面量 `@` token；若其名字就是当前宏本身（该宏体若返回
+            // 输入，则展开产物会出现同名宏调用），按 cjc 拒收。第一期未做真实
+            // 展开，以此同名额判定保守保留该负面语义（如 a19_02）。
+            self.reject_self_escaped_macro_in_args(macro_name)?;
+            self.skip_balanced_mixed()?;
+            return Ok(Vec::new());
+        }
+        let save_pos = self.pos;
+        let save_pushback = self.pushback.clone();
         let (lparen_start, lparen_end) = self.at();
         self.expect(Token::LParen)?;
         // unittest mock DSL 中 `_` 可作为实参通配符（如 @On(a.intOpt(_))），
@@ -56,6 +72,14 @@ impl Parser {
                         e.byte_start,
                         e.byte_end,
                     ));
+                }
+                // 非 unittest 断言宏：按宏 token 实参容忍——从 `(` 起整组
+                // 平衡跳过（`\X` 视为字面量 token），实参不参与语义。
+                if !is_unittest_assertion_macro(macro_name) {
+                    self.pos = save_pos;
+                    self.pushback = save_pushback;
+                    self.skip_balanced_mixed()?;
+                    return Ok(Vec::new());
                 }
                 return Err(e);
             }
@@ -389,13 +413,96 @@ impl Parser {
             args.push(self.parse_primary()?);
         }
 
+        // 3c. 无圆括号的嵌套宏输入：`@Outer @Inner(22+3)`——内部宏表达式是
+        //     外部宏的输入（14.2.4(2)：内层先执行，结果作为外层实参 token）。
+        //     仅在同一行内视为嵌套；跨行 `@A` 换行 `@B` 是两条独立语句。
+        //     内层宏名须在作用域内可见（通配符 / 显式导入 / 同文件宏定义）；
+        //     否则按旧的“两条语句”路径处理并交由语句分隔规则拒收
+        //     （14.2.5(3)：宏调用须能看到宏定义）。
+        if args.is_empty()
+            && self.check(&Token::At)
+            && !self.newline_before_current()
+            && self.nested_input_macro_visible()
+        {
+            args.push(self.parse_macro_call()?);
+        }
+
         Ok(Expr::Macro { name, args })
+    }
+
+    /// 嵌套宏输入 `@Outer @Inner(...)` 的内层宏名是否可见（紧邻 `@` 后的标识符）。
+    fn nested_input_macro_visible(&self) -> bool {
+        match self.tokens.get(self.pos + 1).map(|t| &t.1) {
+            Some(Token::Ident(n)) => self.macro_name_visible(n),
+            // 非标识符：交给正常解析报更具体的错误。
+            _ => true,
+        }
+    }
+
+    /// 扫描当前 `(` 起的宏 token 实参，若出现 `\@Name(...)` 且 `Name` 即外层
+    /// 宏名，则按 14.2.2(19)（生成代码不能含宏调用）拒收。不作消费。
+    fn reject_self_escaped_macro_in_args(&self, name: &str) -> Result<(), ParseErrorAt> {
+        let mut i = self.pos;
+        let mut depth = 0i32;
+        while i < self.tokens.len() {
+            match &self.tokens[i].1 {
+                Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+                Token::RParen | Token::RBracket | Token::RBrace => {
+                    depth -= 1;
+                    if depth <= 0 {
+                        return Ok(());
+                    }
+                }
+                Token::Backslash => {
+                    if matches!(self.tokens.get(i + 1).map(|t| &t.1), Some(Token::At)) {
+                        if let Some(Token::Ident(n)) = self.tokens.get(i + 2).map(|t| &t.1) {
+                            if n == name {
+                                let (s, e) = (self.tokens[i].0, self.tokens[i + 2].2);
+                                return Err(ParseErrorAt {
+                                    error: ParseError::Message(
+                                        "宏展开生成的代码中不能包含宏调用（14.2.2(19)）"
+                                            .to_string(),
+                                    ),
+                                    byte_start: s,
+                                    byte_end: e,
+                                });
+                            }
+                        }
+                    }
+                    // `\X` 视为单个字面量 token，跳过其后的 token。
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(())
     }
 }
 
 /// 是否为 unittest 断言宏（@Assert/@Expect/@PowerAssert）——需要实参文法校验。
 fn is_unittest_assertion_macro(name: &str) -> bool {
     matches!(name, "Assert" | "Expect" | "PowerAssert")
+}
+
+/// 实参是否需要按表达式解析（保留语义读参的 std.unittest 断言 / mock DSL 宏）。
+///
+/// 其余宏（用户宏、属性宏）的实参是宏 token 流，按 token 平衡跳过即可；若按
+/// 表达式解析会把 `continue`/`break`/`return` 等 token 误当语句送入语义层。
+fn macro_args_need_expr(name: &str) -> bool {
+    matches!(
+        name,
+        "Assert"
+            | "Expect"
+            | "PowerAssert"
+            | "On"
+            | "Called"
+            | "FailExpect"
+            | "Fail"
+            | "UnittestOption"
+            | "CustomAssertion"
+    )
 }
 
 /// 是否为顶层比较表达式（`<` / `>` / `<=` / `>=` / `==` / `!=`）。

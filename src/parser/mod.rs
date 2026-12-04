@@ -105,6 +105,11 @@ pub struct Parser {
     tostring_impl_types: std::collections::HashSet<String>,
     /// w143c：复合赋值脱糖生成的临时变量计数器（保证每处临时名唯一）。
     compound_tmp_counter: u32,
+    /// 第一期宏展开：本文件是否出现通配符导入（`import p.*`）。用于判断
+    /// 嵌套宏输入 `@Outer @Inner(...)` 的内层宏名是否在作用域内（宏名可见性）。
+    has_wildcard_import: bool,
+    /// 第一期宏展开：显式导入的名字（`import p.Name` / 分组项 / 别名）。
+    imported_names: std::collections::HashSet<String>,
 }
 
 impl Parser {
@@ -147,12 +152,45 @@ impl Parser {
             local_derive_types: std::collections::HashSet::new(),
             tostring_impl_types: std::collections::HashSet::new(),
             compound_tmp_counter: 0,
+            has_wildcard_import: false,
+            imported_names: std::collections::HashSet::new(),
         }
     }
 
     pub fn with_source(mut self, source: &str) -> Self {
         self.source = source.to_string();
         self
+    }
+
+    /// 第一期宏展开：登记一条 import 的通配符/显式名字，供嵌套宏输入的
+    /// 宏名可见性判定（14.2.5(3)：宏调用须能看到宏定义）。
+    pub(crate) fn note_import(&mut self, imp: &Import) {
+        if imp.wildcard {
+            self.has_wildcard_import = true;
+        }
+        if let Some(items) = &imp.items {
+            for it in items {
+                if it.ends_with(".*") {
+                    self.has_wildcard_import = true;
+                } else if let Some(last) = it.rsplit('.').next() {
+                    self.imported_names.insert(last.to_string());
+                }
+            }
+        } else if !imp.wildcard {
+            if let Some(last) = imp.module_path.last() {
+                self.imported_names.insert(last.clone());
+            }
+        }
+        if let Some(alias) = &imp.alias {
+            self.imported_names.insert(alias.clone());
+        }
+    }
+
+    /// 第一期宏展开：宏名在作用域内可见（通配符导入 / 显式导入 / 同文件宏定义）。
+    pub(crate) fn macro_name_visible(&self, name: &str) -> bool {
+        self.has_wildcard_import
+            || self.imported_names.contains(name)
+            || self.attr_meta.macro_decls.contains(name)
     }
 
     /// 检查前一个 token 的结束位置到当前 token 的开始位置之间是否有换行
@@ -537,6 +575,11 @@ impl Parser {
                     if depth <= 0 {
                         return Ok(());
                     }
+                }
+                // 宏 token 转义（`\(`、`\]`、`\@` 等）：`\` 后的 token 是字面量
+                // token，不参与括号配平（14.2.2 宏实参 token 语法）。
+                Some(Token::Backslash) => {
+                    self.advance();
                 }
                 Some(_) => {}
                 None => return self.bail_at(ParseError::UnexpectedEof, self.at_prev()),

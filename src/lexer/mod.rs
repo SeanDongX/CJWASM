@@ -1197,6 +1197,11 @@ pub enum Token {
     Caret,
     #[token("~")]
     Tilde,
+    // 宏实参 token 语法中的转义符（如 `@stub(\()`：`\(` 表示字面量 `(` token，
+    // 不参与括号配平）。仅在宏实参 / 宏属性列表中被消费；其它上下文仍按
+    // 语法错误处理（由解析器报 unexpected token）。
+    #[token("\\")]
+    Backslash,
     #[token("<<")]
     Shl,
     #[token(">>")]
