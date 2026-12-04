@@ -5192,4 +5192,30 @@ main() {
         ));
     }
 
+    // w156e：`Int`/`UInt` 是 std.core 内建类型别名（`Int == Int64`、
+    // `UInt == UInt64`，2.1.1(19)）。解析层归一化为 64 位原生类型，
+    // 避免 `Struct("Int")` 走 i32 槽导致大值静默截断。
+    #[test]
+    fn test_w156e_int_uint_builtin_alias_normalized() {
+        let source = "func f(a: Int, b: UInt): Int { return a }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        let f = &program.functions[0];
+        assert_eq!(f.params[0].ty, crate::ast::Type::Int64);
+        assert_eq!(f.params[1].ty, crate::ast::Type::UInt64);
+        assert_eq!(f.return_type, Some(crate::ast::Type::Int64));
+
+        // 用户 `type Int = Int32` 别名优先于内建归一化（cjc 1.0.5 实测）。
+        let source = "type Int = Int32\nfunc g(x: Int): Int { return x }";
+        let lexer = Lexer::new(source);
+        let tokens: Vec<_> = lexer.filter_map(|r| r.ok()).collect();
+        let mut parser = Parser::new(tokens);
+        let program = parser.parse_program().unwrap();
+        let g = program.functions.iter().find(|f| f.name == "g").unwrap();
+        assert_eq!(g.params[0].ty, crate::ast::Type::Int32);
+        assert_eq!(g.return_type, Some(crate::ast::Type::Int32));
+    }
+
 }

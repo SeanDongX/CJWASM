@@ -618,6 +618,16 @@ impl Parser {
                     Ok(Type::TypeParam(name))
                 } else if let Some(alias_ty) = self.type_aliases.get(&name).cloned() {
                     Ok(alias_ty)
+                } else if name == "Int" {
+                    // w156e：`Int` 是 std.core 的内建类型别名（`type Int = Int64`，
+                    // 2.1.1(19)），WASM 表示为 i64。此前落到 `Struct("Int", [])`
+                    // → to_wasm I32，大值静默截断（`let v: Int = 5000000000`
+                    // 打印 705032704）。在此归一化使所有经 parse_type 的类型位置
+                    // （形参/字段/局部/泛型实参/`as`/`is`）一致落到 Int64。
+                    // 用户 `type Int = ...` 别名已在上一分支优先解析。
+                    Ok(Type::Int64)
+                } else if name == "UInt" {
+                    Ok(Type::UInt64)
                 } else {
                     Ok(Type::Struct(name, vec![]))
                 }
