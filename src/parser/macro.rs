@@ -1621,11 +1621,21 @@ struct MacroDef {
 #[derive(Default, Clone, Debug)]
 pub struct MacroDefs {
     by_name: std::collections::HashMap<String, Vec<MacroDef>>,
+    /// 所有已声明的宏名（含 body 不可静态展开者），供宏名可见性校验（14.2.5）。
+    decls: std::collections::HashMap<String, Vec<MacroDecl>>,
+    /// 宏包 -> 其 `public import` 的其它包（用于宏名经再导出的可见性判定）。
+    pub_reexports: std::collections::HashMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug)]
+struct MacroDecl {
+    package: String,
+    file_id: usize,
 }
 
 impl MacroDefs {
     pub(crate) fn is_empty(&self) -> bool {
-        self.by_name.is_empty()
+        self.by_name.is_empty() && self.decls.is_empty() && self.pub_reexports.is_empty()
     }
 
     fn get(&self, name: &str) -> Option<&Vec<MacroDef>> {
@@ -2005,6 +2015,14 @@ pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
     let mut defs = MacroDefs::default();
     for (file_id, src) in sources.iter().enumerate() {
         let Some(pkg) = macro_package_name(src) else { continue };
+        // 记录本宏包的 `public import` 目标，供跨包宏名再导出的可见性判定。
+        let reexp = public_import_packages(src);
+        if !reexp.is_empty() {
+            defs.pub_reexports
+                .entry(pkg.clone())
+                .or_default()
+                .extend(reexp);
+        }
         let mut i = 0usize;
         while i < src.len() {
             i = skip_trivia(src, i);
@@ -2044,6 +2062,11 @@ pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
                 i = after2;
                 continue;
             };
+            // 登记宏名（即使 body 不可静态展开也记录），供宏名可见性校验（14.2.5）。
+            defs.decls.entry(name.clone()).or_default().push(MacroDecl {
+                package: pkg.clone(),
+                file_id,
+            });
             let params = parse_param_names(&src[k + 1..pclose]);
             let mut m = skip_trivia(src, pclose + 1);
             // 可选返回类型 `: Tokens`
@@ -2074,6 +2097,204 @@ pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
         }
     }
     defs
+}
+
+// ---------- 宏名可见性校验（14.2.5） ----------
+
+/// 从单行源码抽取 `import` 的路径（已去除 `public/internal/private` 修饰与
+/// `as 别名`）。返回如 `a.b.*` / `a.b.c` 的模块路径。
+fn import_path_of(line: &str) -> Option<String> {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    let kw = toks.iter().position(|t| *t == "import")?;
+    if kw > 1 {
+        return None;
+    }
+    let path = toks.get(kw + 1)?;
+    let path = path.trim_end_matches(';');
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
+
+/// 把模块路径加入可见包集合：去掉尾部 `.*`，并额外加入其父路径
+/// （`a.b.Name` 可能是包 `a.b` 的成员，父路径 `a.b` 一并视为可见——偏宽松，
+/// 避免漏判导致的误拒）。
+fn add_pkg_path(path: &str, set: &mut std::collections::HashSet<String>) {
+    let p = path.strip_suffix(".*").unwrap_or(path);
+    if p.is_empty() {
+        return;
+    }
+    set.insert(p.to_string());
+    if let Some((par, _)) = p.rsplit_once('.') {
+        if !par.is_empty() {
+            set.insert(par.to_string());
+        }
+    }
+}
+
+/// 收集源码中所有可见 import 的包路径。
+fn collect_import_packages(src: &str) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    for line in src.lines() {
+        if let Some(path) = import_path_of(line.trim()) {
+            add_pkg_path(&path, &mut set);
+        }
+    }
+    set
+}
+
+/// 收集源码中 `public import` 的目标包（供宏包再导出登记）。
+fn public_import_packages(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let t = line.trim();
+        let toks: Vec<&str> = t.split_whitespace().collect();
+        if toks.first() == Some(&"public") && toks.get(1) == Some(&"import") {
+            let mut set = std::collections::HashSet::new();
+            if let Some(path) = import_path_of(t) {
+                add_pkg_path(&path, &mut set);
+            }
+            out.extend(set);
+        }
+    }
+    out
+}
+
+/// 当前文件的包名：`macro package X` 或 `package X`；无则空。
+fn current_package_name(src: &str) -> Option<String> {
+    if let Some(p) = macro_package_name(src) {
+        return Some(p);
+    }
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("package ") {
+            if let Some((name, _)) = read_word(rest.trim(), 0) {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// 给定初始包集合，按宏包 `public import` 关系求传递闭包。
+fn close_public_reexports(
+    mut set: std::collections::HashSet<String>,
+    defs: &MacroDefs,
+) -> std::collections::HashSet<String> {
+    loop {
+        let mut added = false;
+        let cur: Vec<String> = set.iter().cloned().collect();
+        for p in cur {
+            if let Some(targets) = defs.pub_reexports.get(&p) {
+                for t in targets {
+                    let before = set.len();
+                    add_pkg_path(t, &mut set);
+                    if set.len() != before {
+                        added = true;
+                    }
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    set
+}
+
+/// 宏名可见性校验（14.2.5(3)、14.2.5(7)）：调用点 `@M` / `@pkg.M` 必须能看到
+/// 宏定义；`defs` 中存在同名宏但本文件不可见时按 cjc 报 `undeclared identifier`。
+///
+/// 只对**静态可判定**的情况建模：`defs` 中确实存在该用户宏（说明其曾在编译
+/// 单元某宏包中定义），但本文件既未 import 其包、也未经 public 再导出链看到，
+/// 且非同文件/同包定义。std 内建宏不在 `defs` 中，故不受影响。
+pub fn validate_macro_visibility(
+    src: &str,
+    defs: &MacroDefs,
+    file_id: usize,
+) -> Result<(), String> {
+    if defs.is_empty() || !src.contains('@') {
+        return Ok(());
+    }
+    let cur_pkg = current_package_name(src).unwrap_or_default();
+    let mut vis = collect_import_packages(src);
+    if !cur_pkg.is_empty() {
+        vis.insert(cur_pkg);
+    }
+    let vis = close_public_reexports(vis, defs);
+
+    let lexer = crate::lexer::Lexer::new(src);
+    let tokens: Vec<(usize, Token, usize)> = match lexer.collect::<Result<Vec<_>, _>>() {
+        Ok(t) => t,
+        Err(_) => return Ok(()),
+    };
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if !matches!(&tokens[i].1, Token::At)
+            || (i > 0 && matches!(&tokens[i - 1].1, Token::Backslash))
+        {
+            i += 1;
+            continue;
+        }
+        // 宏名：`Ident ('.' Ident)*`
+        let mut segs: Vec<String> = Vec::new();
+        let mut j = i + 1;
+        if let Some(n) = tokens.get(j).and_then(|t| ident_text(src, t)) {
+            segs.push(n.to_string());
+            j += 1;
+            while matches!(tokens.get(j).map(|t| &t.1), Some(Token::Dot))
+                && tokens
+                    .get(j + 1)
+                    .and_then(|t| ident_text(src, t))
+                    .is_some()
+            {
+                if let Some(n) = tokens.get(j + 1).and_then(|t| ident_text(src, t)) {
+                    segs.push(n.to_string());
+                }
+                j += 2;
+            }
+        }
+        if segs.is_empty() {
+            i += 1;
+            continue;
+        }
+        let name = segs.last().unwrap().clone();
+        let end_byte = tokens.get(j.saturating_sub(1)).map(|t| t.2).unwrap_or(tokens[i].2);
+        let start_byte = tokens[i].0;
+        if segs.len() >= 2 {
+            // 限定名 `@pkg.M`：pkg 须可见，且 M 须在 pkg（或其公开再导出闭包）中定义。
+            let pkg = segs[..segs.len() - 1].join(".");
+            if vis.contains(&pkg) {
+                let mut pkg_closure = std::collections::HashSet::new();
+                pkg_closure.insert(pkg.clone());
+                let pkg_closure = close_public_reexports(pkg_closure, defs);
+                let reachable = defs
+                    .decls
+                    .get(&name)
+                    .map(|c| c.iter().any(|d| pkg_closure.contains(&d.package)))
+                    .unwrap_or(true);
+                if !reachable {
+                    return Err(format!(
+                        "语法错误: 未声明的宏名 '{}'（@{}：宏包 {} 未导出该宏）",
+                        name, pkg, pkg
+                    ));
+                }
+            }
+        } else if let Some(cands) = defs.decls.get(&name) {
+            // 非限定 `@M`：同名用户宏至少有一个对本文件可见。
+            let visible = cands.iter().any(|d| {
+                d.file_id == file_id || d.package.is_empty() || vis.contains(&d.package)
+            });
+            if !visible {
+                let _ = (start_byte, end_byte);
+                return Err(format!("语法错误: 未声明的宏名 '{}'", name));
+            }
+        }
+        i = j.max(i + 1);
+    }
+    Ok(())
 }
 
 // ---------- 调用点 token 展开 ----------

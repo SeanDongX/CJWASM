@@ -790,6 +790,9 @@ pub fn parse_source_ast_with_macros(
         return Err(format!("语义错误: {}", narrow_errors.join("\n")));
     }
     let source = separate_hex_range(&source);
+    // 14.2.5(3)(7)：宏名可见性静态校验——调用点 `@M` / `@pkg.M` 必须能看到宏定义。
+    // 仅当 defs 中确有同名用户宏但本文件不可见时拒收（std 内建宏不在 defs）。
+    crate::parser::validate_macro_visibility(&source, defs, file_id)?;
     // 宏二期：按宏定义表做真实 token 展开（quote/$param），再重词法解析。
     let source = crate::parser::expand_macro_invocations(&source, defs, file_id);
     let lexer = Lexer::new(&source);
