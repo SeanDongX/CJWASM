@@ -3008,6 +3008,23 @@ impl<'a> LoweringContext<'a> {
         self.lower_option_some(lifted, inner)
     }
 
+    /// w155f：as-cast 静态类型分类——cjc 的 `as` 是运行期判型、恒产 Option<T>
+    /// （lower_as_cast 的 Any 臂注释同证）；仅「数值源 → 数值目标」的转换形态
+    /// 产裸值。此前 w154t 两臂只看目标类型：Any→Int64 被判成裸 Int64，`?? 0`/
+    /// `getOrThrow()` 的 Option 机制失效（环回归 b75/b78/b123b/b152b/b89 共 7 支）。
+    fn as_cast_is_type_test(src_ty: Option<&Type>, target_ty: &Type) -> bool {
+        fn numeric(t: &Type) -> bool {
+            matches!(t, Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+                | Type::IntNative | Type::UInt8 | Type::UInt16 | Type::UInt32
+                | Type::UInt64 | Type::UIntNative | Type::Float16 | Type::Float32
+                | Type::Float64 | Type::Rune | Type::Bool)
+        }
+        match src_ty {
+            Some(st) if numeric(st) && numeric(target_ty) => false,
+            _ => true,
+        }
+    }
+
     /// w128a：AST 类型的 Option 嵌套层数（`Option`/`?T` 两种拼写同义）。
     fn option_type_depth(ty: &Type) -> usize {
         let mut depth = 0usize;
@@ -4153,12 +4170,10 @@ impl<'a> LoweringContext<'a> {
             // w154t：cast 表达式静态类型——`(e as T).getOrThrow()` 链的中间 hop
             // 类型解析。与 lower_as_cast 对齐：类/接口目标产 Option<T>，其余裸值
             //（此前 MethodCall 臂的 recv 解析失败 → 下游 Field hop 退化 Int32）。
-            Expr::Cast { target_ty, .. } => Some(match target_ty {
-                crate::ast::Type::Struct(..) | crate::ast::Type::Qualified(..) => {
-                    crate::ast::Type::Option(Box::new(target_ty.clone()))
-                }
-                other => other.clone(),
-            }),
+            Expr::Cast { target_ty, .. } => {
+                // w154t/w155f 终版：cjc 的 as 恒产 Option<T>（见 obj_ty 链同名臂）。
+                Some(crate::ast::Type::Option(Box::new(target_ty.clone())))
+            }
             // w99a：可选链方法调用 `recv?.m(args)` 的静态类型为 Option<返回类型>。
             Expr::MethodCall { object, method, args, optional: true, .. } => {
                 let recv = self.expr_static_ast_ty(object)?;
@@ -8608,18 +8623,14 @@ impl<'a> LoweringContext<'a> {
                         Some(t) => t,
                         None => self.type_ctx.infer_expr(object)?,
                     }
-                } else if let Expr::Cast { target_ty, .. } = object.as_ref() {
-                    // w154t：内联链式 as-cast 接收者 `(e as T).getOrThrow()`——
-                    // 与 lower_as_cast 对齐：类/接口目标（Struct/Qualified）产
-                    // Option<T> 盒（运行期判型），其余（数值转换）产裸值。此前
-                    // 落 type_ctx 推断退化 Int32 → getOrThrow 无候选 → Nop/垃圾
-                    // → 上游字段读空（cjgrapht AbstractBaseGraph.addEdge）。
-                    match target_ty {
-                        crate::ast::Type::Struct(..) | crate::ast::Type::Qualified(..) => {
-                            crate::ast::Type::Option(Box::new(target_ty.clone()))
-                        }
-                        other => other.clone(),
-                    }
+                } else if let Expr::Cast { target_ty, expr: cast_src, .. } = object.as_ref() {
+                    // w154t/w155f：内联链式 as-cast 接收者 `(e as T).getOrThrow()`——
+                    // 与 lower_as_cast 对齐。w155f 修正分类：Any/类/接口源（运行期
+                    // 判型）恒产 Option<T> 盒，仅数值→数值转换产裸值（此前只看目标
+                    // 类型，Any→Int64 被判裸 Int64，?? / getOrThrow 机制失效）。
+                    // w155f 终版：cjc 的 as 恒产 Option<T>（(n as Int64) as Int64
+                    // 外层源 ?Int64 ≠ Int64 → None 实测），无裸值形态。
+                    crate::ast::Type::Option(Box::new(target_ty.clone()))
                 } else if let Expr::Index { .. } = object.as_ref() {
                     // w154u：内联链式下标接收者 `m[k].toString()` —— object 是
                     // Index 时 type_ctx 推断对集合下标退化 Int64 标量，浮点值被
