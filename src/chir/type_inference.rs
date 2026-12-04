@@ -1103,6 +1103,12 @@ impl TypeInferenceContext {
                     Type::Struct(n, args) if n == "HashMap" && args.len() == 2 => {
                         Ok(args[1].clone())
                     }
+                    // w154u：`Map<K,V>` 接口注解形态（Struct("Map")）下标读值类型
+                    // 同 HashMap。缺失时落 `_ => Int64`，内联算术/toString 链
+                    // （`(m[k] * 2.0).toString()`）按整型路径截断浮点值。
+                    Type::Struct(n, args) if n == "Map" && args.len() == 2 => {
+                        Ok(args[1].clone())
+                    }
                     // w67c（D8）：ArrayList/LinkedList/ArrayStack 下标返回元素类型。
                     // 此前落到 `_ => Int64`，使 `xs[j] < xs[j-1]` 的接收者被判为
                     // Int64 而走整数比较（比较对象指针），不派发 `operator <`，

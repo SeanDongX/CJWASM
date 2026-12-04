@@ -2876,8 +2876,12 @@ impl<'a> LoweringContext<'a> {
         // 仅当声明元素类型含 Float32 时启用本路径；不含 Float32 的元组保持既有
         // 通用 lower_expr 路径，避免触碰常规浮点求值（w147c 回归教训）。
         if let (Expr::Tuple(elems), Some(Type::Tuple(ts))) = (expr, expected) {
-            let needs_narrow = ts.iter().any(|t| matches!(t, Type::Float32));
-            if needs_narrow && elems.len() == ts.len() {
+            // w154u：期望元组上下文对所有元组字面量生效（原仅 Float32 收窄）。
+            // 元素按期望元素类型逐个降低——lower_expr_expected 的 w125c 隐式
+            // `T → ?T` 提升随之生效：`(newDist, e)` 落入 (Float64, ?E)（BFSShortestPath
+            // 前驱记录）时裸类实例 e 包成 Some，否则元素槽写 0，读回恒 isNone →
+            // getPath 抛 "This should not happen"。
+            if elems.len() == ts.len() {
                 let mut out: Vec<CHIRExpr> = Vec::with_capacity(elems.len());
                 for (e, et) in elems.iter().zip(ts.iter()) {
                     let elem_wasm = match et {
@@ -4146,6 +4150,15 @@ impl<'a> LoweringContext<'a> {
                 }
                 self.var_ast_type(n)
             }
+            // w154t：cast 表达式静态类型——`(e as T).getOrThrow()` 链的中间 hop
+            // 类型解析。与 lower_as_cast 对齐：类/接口目标产 Option<T>，其余裸值
+            //（此前 MethodCall 臂的 recv 解析失败 → 下游 Field hop 退化 Int32）。
+            Expr::Cast { target_ty, .. } => Some(match target_ty {
+                crate::ast::Type::Struct(..) | crate::ast::Type::Qualified(..) => {
+                    crate::ast::Type::Option(Box::new(target_ty.clone()))
+                }
+                other => other.clone(),
+            }),
             // w99a：可选链方法调用 `recv?.m(args)` 的静态类型为 Option<返回类型>。
             Expr::MethodCall { object, method, args, optional: true, .. } => {
                 let recv = self.expr_static_ast_ty(object)?;
@@ -4303,6 +4316,12 @@ impl<'a> LoweringContext<'a> {
                         a.first().cloned()
                     }
                     Type::Struct(n, a) if n == "HashMap" && a.len() >= 2 => a.get(1).cloned(),
+                    // w154u：`Map<K,V>` 接口注解形态（Struct("Map")）的下标读值
+                    // 类型与 Type::Map / Struct("HashMap") 一致取 args[1]。缺失时
+                    // 内联链（`m[k].toString()` / `(m[k] * 2.0).toString()`）的
+                    // 接收者 obj_ty 解析失败 → 按整型槽截断浮点值。
+                    Type::Struct(n, a) if n == "Map" && a.len() == 2
+                        && !self.is_user_declared_type_name("Map") => a.get(1).cloned(),
                     Type::Map(_, v) => Some(*v),
                     _ => None,
                 }
@@ -5418,6 +5437,70 @@ impl<'a> LoweringContext<'a> {
                     if let Some(&func_idx) = self.func_indices.get(&thunk_key) {
                         let fn_ty = self.funcval_ast_type(&thunk_key);
                         return Ok(self.lower_funcval_box(func_idx, fn_ty));
+                    }
+                }
+                // w154t：裸引用当前类实例方法作一等值（`Heap<T>(cmp)` 的 cmp、
+                // DijkstraShortestPath init 里的 compareTuples）——cjc 语义为
+                // 绑定方法（捕获 this 的函数值）。此前落到后续路径解析到原方法
+                // 函数引用（含 this 的 n+1 参签名）→ call_indirect 类型失配 trap。
+                // 改写为合成 λ：形参 = 方法声明形参（跳过 this），体 =
+                // this.method(p...)——复用 λ 的 this 捕获（w69a）与闭包 ABI。
+                if !self.local_map.contains_key(name.as_str()) {
+                    if let Some((cls, _)) = self.current_class.clone() {
+                        if std::env::var("CJW_W154T_DBG").is_ok() {
+                            eprintln!("[W154T] probe n={} cls={}", name, cls);
+                        }
+                        let is_field = self
+                            .class_field_info
+                            .get(&cls)
+                            .map(|fs| fs.contains_key(name.as_str()))
+                            .unwrap_or(false);
+                        if !is_field {
+                            for k in 1..=8usize {
+                                let key = format!("{}.{}${}", cls, name, k);
+                                let sig = self.type_ctx.functions.get(key.as_str());
+                                if std::env::var("CJW_W154T_DBG").is_ok() {
+                                    eprintln!("[W154T] key={} found={} plen={:?}", key, sig.is_some(), sig.as_ref().map(|s| s.params.len()));
+                                }
+                                let Some(sig) = sig else {
+                                    continue;
+                                };
+                                if sig.params.len() != k {
+                                    continue;
+                                }
+                                let n = k - 1;
+                                let pnames: Vec<String> =
+                                    (0..n).map(|i| format!("__bmp{}", i)).collect();
+                                let mut lam_params: Vec<(String, crate::ast::Type)> = Vec::new();
+                                let mut annot: Vec<bool> = Vec::new();
+                                for (i, pt) in sig.params.iter().skip(1).enumerate() {
+                                    lam_params.push((pnames[i].clone(), pt.clone()));
+                                    annot.push(true);
+                                }
+                                let call_args: Vec<Expr> = pnames
+                                    .iter()
+                                    .map(|p| Expr::Var(p.clone()))
+                                    .collect();
+                                let body = Expr::MethodCall {
+                                    object: Box::new(Expr::Var("this".to_string())),
+                                    method: name.clone(),
+                                    args: call_args,
+                                    named_args: vec![],
+                                    type_args: None,
+                                    optional: false,
+                                };
+                                let lam = Expr::Lambda {
+                                    params: lam_params,
+                                    param_annotated: annot,
+                                    return_type: Some(
+                                        sig.return_ty.clone(),
+                                    ),
+                                    body: Box::new(body),
+                                    parenthesized: false,
+                                };
+                                return self.lower_expr(&lam);
+                            }
+                        }
                     }
                 }
                 // 数学常量
@@ -8461,6 +8544,17 @@ impl<'a> LoweringContext<'a> {
                     let base_ty = if let Expr::Var(bn) = base.as_ref() {
                         self.local_ast_types.get(bn).cloned()
                             .or_else(|| self.type_ctx.locals.get(bn.as_str()).cloned())
+                    } else if matches!(base.as_ref(), Expr::MethodCall { .. }) {
+                        // w155s：链式字段基址 `ie.getOrThrow().source`。基址是方法
+                        // 调用时此前直接用 type_ctx.infer_expr：对「未注解 let =
+                        // 裸隐式 this 方法调用」得到的局部（`let ie = getIE(e)`），
+                        // type_ctx 只预收集到标量（Int32），于是 `ie.getOrThrow()`
+                        // 被推成 Int32，字段类型解析失败，外层 `x.getOrThrow()` 的
+                        // 接收者退化为 Int32 → 未知方法 Nop（返回空串）。改用
+                        // lowering 感知的 expr_static_ast_ty（Var 走 local_ast_types
+                        // → Option<C>，getOrThrow 按载荷解析）得到真实基址类型。
+                        self.expr_static_ast_ty(base)
+                            .or_else(|| self.type_ctx.infer_expr(base).ok())
                     } else {
                         self.type_ctx.infer_expr(base).ok()
                     };
@@ -8494,6 +8588,26 @@ impl<'a> LoweringContext<'a> {
                         Some(t) => t,
                         None => self.type_ctx.infer_expr(object)?,
                     }
+                } else if let Expr::Cast { target_ty, .. } = object.as_ref() {
+                    // w154t：内联链式 as-cast 接收者 `(e as T).getOrThrow()`——
+                    // 与 lower_as_cast 对齐：类/接口目标（Struct/Qualified）产
+                    // Option<T> 盒（运行期判型），其余（数值转换）产裸值。此前
+                    // 落 type_ctx 推断退化 Int32 → getOrThrow 无候选 → Nop/垃圾
+                    // → 上游字段读空（cjgrapht AbstractBaseGraph.addEdge）。
+                    match target_ty {
+                        crate::ast::Type::Struct(..) | crate::ast::Type::Qualified(..) => {
+                            crate::ast::Type::Option(Box::new(target_ty.clone()))
+                        }
+                        other => other.clone(),
+                    }
+                } else if let Expr::Index { .. } = object.as_ref() {
+                    // w154u：内联链式下标接收者 `m[k].toString()` —— object 是
+                    // Index 时 type_ctx 推断对集合下标退化 Int64 标量，浮点值被
+                    // 按整型路径截断（3.25 → "3"）。经 lowering 感知的
+                    // expr_static_ast_ty 解析（含 Struct("Map") w154u 臂 → args[1]）。
+                    self.expr_static_ast_ty(object)
+                        .or_else(|| self.type_ctx.infer_expr(object).ok())
+                        .unwrap_or(crate::ast::Type::Int32)
                 } else {
                     self.type_ctx.infer_expr(object)?
                 };
@@ -9610,7 +9724,6 @@ impl<'a> LoweringContext<'a> {
                 // 对象 4 字节头部当数组长度，元素读成零值/垃圾）。
                 let obj_ast_ty = self.expr_static_ast_ty(array)
                     .or_else(|| self.type_ctx.infer_expr(array).ok());
-
                 // w134c：`a[r]`（r 为 Range 变量/表达式）此前被当作标量下标，
                 // 把 Range 对象指针当索引 → 运行期 IndexOutOfBounds（索引为垃圾值）。
                 // cjc 1.0.5 对 `let r = 1..5; a[r]` 按区间切片处理（含端范围
@@ -9807,6 +9920,16 @@ impl<'a> LoweringContext<'a> {
                         v
                     };
                     if let Some(Some(et)) = elem_tys.get(i) {
+                        // w154u：元组字面量对 `?T` 元素的隐式 Some 提升——
+                        // `(newDist, e)` 落入 (Float64, ?E)（BFSShortestPath 前驱
+                        // 记录）时裸类实例 e 此前原样入槽，读回恒判 None，前驱
+                        // 边全部丢失 → getPath 抛 "This should not happen"。按
+                        // w117a/w128a 的深度感知提升包成 Some。
+                        if Self::is_option_ast_type(et)
+                            && Self::option_type_depth(&v.ty) < Self::option_type_depth(et)
+                        {
+                            v = self.lift_value_to_option_depth(v, et)?;
+                        }
                         v = self.copy_struct_element(v, et)?;
                     }
                     out.push(v);
@@ -28972,6 +29095,14 @@ impl<'a> LoweringContext<'a> {
             Type::Struct(name, args) if name == "HashMap" && args.len() >= 2 => {
                 self.lower_hashmap_index_get(array, index, args[0].clone(), args[1].clone())
             }
+            // w154u：Struct("Map",[K,V]) 接口注解形态（`Map<K,V>` 解析为
+            // Struct("Map")，如 BFSShortestPath 的 Map<V,(Float64,?E)> 元组值）
+            // 同样走发行期 get。此前落原生数组下标读 map 对象 → 读出垃圾 →
+            // 链式 [0] 异常。与 lower_stmt 的赋值侧 w154u 臂对齐。
+            Type::Struct(name, args) if name == "Map" && args.len() == 2
+                && !self.is_user_declared_type_name("Map") => {
+                self.lower_hashmap_index_get(array, index, args[0].clone(), args[1].clone())
+            }
             _ => Ok(None),
         }
     }
@@ -29556,7 +29687,7 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// w133b：名字是否为当前编译单元内用户声明的类型（struct/class）。
-    fn is_user_declared_type_name(&self, name: &str) -> bool {
+    pub(crate) fn is_user_declared_type_name(&self, name: &str) -> bool {
         self.struct_field_offsets.contains_key(name)
             || self.class_field_offsets.contains_key(name)
     }

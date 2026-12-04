@@ -5489,7 +5489,7 @@ fn specialize_class_generic_methods(
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// 可变遍历语句列表中所有表达式（含嵌套块、λ、局部函数体，传递式）。
-fn walk_all_exprs_mut(stmts: &mut [Stmt], f: &mut dyn FnMut(&mut Expr)) {
+pub(crate) fn walk_all_exprs_mut(stmts: &mut [Stmt], f: &mut dyn FnMut(&mut Expr)) {
     for s in stmts {
         walk_stmt_exprs_mut(s, f);
     }

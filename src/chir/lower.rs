@@ -1247,7 +1247,13 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let class_methods_owned: Vec<Function> = program.classes.iter()
         .flat_map(|c| {
             if c.type_params.is_empty() {
-                c.methods.iter().map(|m| m.func.clone()).collect::<Vec<_>>()
+                c.methods.iter().map(|m| {
+                    let mut f = m.func.clone();
+                    if !m.is_static {
+                        rewrite_bare_bound_method_refs(&mut f, &c.name, program);
+                    }
+                    f
+                }).collect::<Vec<_>>()
             } else {
                 let tp: std::collections::HashSet<String> =
                     c.type_params.iter().cloned().collect();
@@ -4535,6 +4541,78 @@ pub(crate) fn expand_lambda_localfn_caps(
 /// 但不进入嵌套局部函数 / λ 的体——它们各属独立作用域）。用于判断某个自由名
 /// 是由「本作用域的同名局部函数声明」绑定（此时仍需按跨作用域重载合并捕获
 /// 外层不同签名的实例），还是由普通 let/var/形参绑定（此时外层同名一律不可见）。
+/// w154t：实例方法体内裸引用同类实例方法作一等值（`Heap<T>(cmp)` 的 cmp、
+/// DijkstraShortestPath.dijkstra 里的 compareTuples）→ 在 λ 预扫描（w58b）前
+/// 改写为合成绑定 λ：形参 = 方法声明形参（去 this），体 = this.n(p...)。
+/// 此前该形态解析到原方法函数引用（含 this 的 n+1 参签名）直接入比较器槽 →
+/// call_indirect 类型失配 trap。复用 w69a 的 λ this 捕获与闭包 ABI。
+fn rewrite_bare_bound_method_refs(f: &mut Function, cls_name: &str, program: &Program) {
+    let Some(cdef) = program.classes.iter().find(|c| c.name == cls_name) else {
+        return;
+    };
+    let field_names: std::collections::HashSet<&str> = cdef
+        .fields
+        .iter()
+        .map(|fd| fd.name.as_str())
+        .collect();
+    let imethods: std::collections::HashMap<&str, (&[crate::ast::Param], &Option<Type>)> =
+        cdef
+            .methods
+            .iter()
+            .filter(|m| {
+                !m.is_static
+                    && m.func.type_params.is_empty()
+                    && !m.func.body.is_empty()
+            })
+            .filter_map(|m| {
+                let short = m.func.name.rsplit('.').next()?;
+                Some((short, (m.func.params.as_slice(), &m.func.return_type)))
+            })
+            .collect();
+    if imethods.is_empty() {
+        return;
+    }
+    let fparam_names: std::collections::HashSet<&str> =
+        f.params.iter().map(|p| p.name.as_str()).collect();
+    let mut localfns: HashSet<String> = HashSet::new();
+    collect_scope_localfn_names(&f.body, &mut localfns);
+    crate::monomorph::walk_all_exprs_mut(&mut f.body, &mut |e: &mut crate::ast::Expr| {
+        let crate::ast::Expr::Var(n) = e else { return };
+        if fparam_names.contains(n.as_str())
+            || localfns.contains(n)
+            || field_names.contains(n.as_str())
+        {
+            return;
+        }
+        let Some((mparams, mret)) = imethods.get(n.as_str()) else {
+            return;
+        };
+        let decl = &mparams[1..]; // 跳过 this
+        let pnames: Vec<String> =
+            (0..decl.len()).map(|i| format!("__bm{}", i)).collect();
+        let lam_params: Vec<(String, Type)> = pnames
+            .iter()
+            .zip(decl.iter())
+            .map(|(pn, p)| (pn.clone(), p.ty.clone()))
+            .collect();
+        let body = crate::ast::Expr::MethodCall {
+            object: Box::new(crate::ast::Expr::Var("this".to_string())),
+            method: (*n).clone(),
+            args: pnames.iter().map(|pn| crate::ast::Expr::Var(pn.clone())).collect(),
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        *e = crate::ast::Expr::Lambda {
+            params: lam_params,
+            param_annotated: decl.iter().map(|_| true).collect(),
+            return_type: (*mret).clone(),
+            body: Box::new(body),
+            parenthesized: false,
+        };
+    });
+}
+
 fn collect_scope_localfn_names(stmts: &[crate::ast::Stmt], out: &mut HashSet<String>) {
     use crate::ast::Stmt;
     for s in stmts {

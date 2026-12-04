@@ -724,6 +724,18 @@ impl<'a> LoweringContext<'a> {
                             ),
                         }
                     };
+                    // w154y（默认关闭，CJW_W154Y=1 启用）：循环体最后一条表达式
+                    // 语句被 lower_stmts_to_block 提升为块 result 时，追加的自增
+                    // 语句发射在 result 之前 → 体读到已自增的循环变量（for-in
+                    // `HashSet.add(i)` 落 i+1，MST addVertex("${i}") 实锤存入
+                    // "2".."7"）。摊平 result 可修复顺序，但会扰动 CHIR 形状 →
+                    // 触发函数序号/itable 数据失配（driver 启动即 indirect call
+                    // type mismatch，batch-155 待根修）。
+                    if std::env::var("CJW_W154Y").is_ok() {
+                        if let Some(res) = body_block.result.take() {
+                            body_block.stmts.push(CHIRStmt::Expr(*res));
+                        }
+                    }
                     replace_continue_in_block(&mut body_block, &make_increment);
                     // 在循环体末尾追加 var = var + step
                     body_block.stmts.push(make_increment());
@@ -1184,6 +1196,13 @@ impl<'a> LoweringContext<'a> {
                             ),
                         }
                     };
+                    // w154y：同 range for-in——result 摊平后再追加自增（默认关闭，
+                    // CJW_W154Y=1 启用；原因同上）。
+                    if std::env::var("CJW_W154Y").is_ok() {
+                        if let Some(res) = body_block.result.take() {
+                            body_block.stmts.push(CHIRStmt::Expr(*res));
+                        }
+                    }
                     replace_continue_in_block(&mut body_block, &make_increment);
                     body_block.stmts.push(make_increment());
                     let while_stmt = CHIRStmt::While { cond: cond_expr, body: body_block };
@@ -2069,6 +2088,16 @@ impl<'a> LoweringContext<'a> {
                 let v = args[1].clone();
                 self.lower_hashmap_index_assign(&base_expr, index, value, k, v)
             }
+            // w154u：Struct("Map",[K,V]) 接口注解形态（`Map<K,V>` 解析为
+            // Struct("Map")）同样走发行期 put。此前落原生数组下标写——tuple 值
+            // （BFSShortestPath 的 Map<V,(Float64,?E)>）静默丢弃 → size=0 →
+            // "This Should not happen"。
+            crate::ast::Type::Struct(name, args) if name == "Map" && args.len() == 2
+                && !self.is_user_declared_type_name("Map") => {
+                let k = args[0].clone();
+                let v = args[1].clone();
+                self.lower_hashmap_index_assign(&base_expr, index, value, k, v)
+            }
             // w88c（D1）：class/struct 的 `operator []` **set 形态**（`b[0] = 7`）。
             // 此前落原生数组下标写，把接收者对象当成数组基址写坏其头部（后续读取
             // 抛越界 / 字段被清空）。应降级为 `obj.op_index(i, value)` 调用，保持
@@ -2150,7 +2179,10 @@ impl<'a> LoweringContext<'a> {
             // w108c：浮点键按位型编码（数值截断会串键/丢键）。
             self.encode_container_key(key, &k_ty, false)
         };
-        let val = self.lower_expr(value)?;
+        // w154u：值按映射的值类型降低（lower_expr_expected）——元组值
+        // `(newDist, e)` 落入 (Float64, ?E) 时裸类实例经 w125c 隐式提升包成
+        // Some；此前 lower_expr 按推断类型 (Float64, E) 裸存，读回恒 isNone。
+        let val = self.lower_expr_expected(value, Some(&val_ty))?;
         // w106c：值语义 struct 值按值拷贝后再入表。
         let val = self.copy_container_payload_value(val)?;
         let val = if matches!(val_wasm, wasm_encoder::ValType::F32 | wasm_encoder::ValType::F64) {
