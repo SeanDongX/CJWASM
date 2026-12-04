@@ -10290,6 +10290,11 @@ impl<'a> LoweringContext<'a> {
                         Expr::Integer(_) => Some(crate::ast::Type::Int64),
                         a => self.type_ctx.infer_expr(a).ok(),
                     };
+                    // w156：`Int`/`UInt` 内建别名在解析器中保留为 `Struct("Int", [])`
+                    // / `Struct("UInt", [])`（parser/type_.rs Ident 分支）。此前只认
+                    // 原始数值类型：容量实参来自 `Int` 形参/局部/表达式时 is_int=false
+                    // → 落通用构造兜底（把整数值当集合指针），ArrayList 头垃圾
+                    // （size/cap=10 等），局部 ArrayList 构建全坏。
                     let is_int = matches!(
                         arg_ty,
                         Some(crate::ast::Type::Int8)
@@ -10302,6 +10307,10 @@ impl<'a> LoweringContext<'a> {
                             | Some(crate::ast::Type::UInt32)
                             | Some(crate::ast::Type::UInt64)
                             | Some(crate::ast::Type::UIntNative)
+                    ) || matches!(
+                        &arg_ty,
+                        Some(crate::ast::Type::Struct(n, a))
+                            if a.is_empty() && (n == "Int" || n == "UInt")
                     );
                     if is_int {
                         let n = self.lower_expr_expected(&args[0], Some(&crate::ast::Type::Int64))?;
@@ -10397,6 +10406,11 @@ impl<'a> LoweringContext<'a> {
                         Expr::Integer(_) => Some(crate::ast::Type::Int64),
                         a => self.type_ctx.infer_expr(a).ok(),
                     };
+                    // w156：`Int`/`UInt` 内建别名在解析器中保留为 `Struct("Int", [])`
+                    // / `Struct("UInt", [])`（parser/type_.rs Ident 分支）。此前只认
+                    // 原始数值类型：容量实参来自 `Int` 形参/局部/表达式时 is_int=false
+                    // → 落通用构造兜底（把整数值当集合指针），ArrayList 头垃圾
+                    // （size/cap=10 等），局部 ArrayList 构建全坏。
                     let is_int = matches!(
                         arg_ty,
                         Some(crate::ast::Type::Int8)
@@ -10409,6 +10423,10 @@ impl<'a> LoweringContext<'a> {
                             | Some(crate::ast::Type::UInt32)
                             | Some(crate::ast::Type::UInt64)
                             | Some(crate::ast::Type::UIntNative)
+                    ) || matches!(
+                        &arg_ty,
+                        Some(crate::ast::Type::Struct(n, a))
+                            if a.is_empty() && (n == "Int" || n == "UInt")
                     );
                     if is_int {
                         let n = self.lower_expr_expected(&args[0], Some(&crate::ast::Type::Int64))?;
@@ -25020,8 +25038,18 @@ impl<'a> LoweringContext<'a> {
         is_map: bool,
         is_set: bool,
     ) -> Result<CHIRExpr, String> {
-        use crate::ast::Type;
         let obj = self.lower_expr(object)?;
+        self.lower_collection_clear_chir(obj, is_map, is_set)
+    }
+
+    /// w156：`lower_collection_clear` 的 CHIR 接收者版本（供接口 RT 兜底臂复用）。
+    fn lower_collection_clear_chir(
+        &mut self,
+        obj: CHIRExpr,
+        is_map: bool,
+        is_set: bool,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
         let obj = self.insert_cast_if_needed(obj, ValType::I32);
         let obj_l = self.alloc_local_typed("__clr_src".into(), ValType::I32);
         let i_l = self.alloc_local_typed("__clr_i".into(), ValType::I64);
@@ -32330,6 +32358,58 @@ impl<'a> LoweringContext<'a> {
             ));
         }
         if static_cls != "Set" && static_cls != "ReadOnlySet" {
+            // w156：Iterable/Collection 接口静态类型的 `iterator()` —— 运行期对象
+            // 可能是内建 RT ArrayList/HashSet（无 RTTI 头，type-id ladder 永不命中）
+            // 或原生数组。用 `__iface_iter_array` 物化元素快照数组（头 count@0），
+            // 包装成 w150b 内建迭代器对象（与 Set RT 臂同构）。虚派发 ladder 会先
+            // 命中用户类实现者，仅 RT 对象落此兜底臂——基类 `for (v in
+            // getVertexOrdering())`（覆写返回 ArrayList）此前落默认数组路径读到
+            // 垃圾/空迭代，着色器 colors 全错。
+            let iterable_family = matches!(
+                static_cls,
+                "Iterable" | "ReadOnlyIterable" | "Collection" | "ReadOnlyCollection"
+            );
+            if iterable_family && (method == "iterator" || method == "iter") && call_args.len() == 1 {
+                let Some(&iface_iter_idx) = self.func_indices.get("__iface_iter_array") else {
+                    return None;
+                };
+                let Some(k) = static_args.first().cloned() else {
+                    return None;
+                };
+                let esize = match k.to_wasm() {
+                    ValType::I64 | ValType::F64 => 8i64,
+                    _ => 4i64,
+                };
+                let recv = self.insert_cast_if_needed(call_args[0].clone(), ValType::I32);
+                let arr_l = self.alloc_local_typed("__ifi_arr".into(), ValType::I32);
+                let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), crate::ast::Type::Int32, ValType::I32);
+                let arr_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: iface_iter_idx, args: vec![
+                        recv,
+                        CHIRExpr::new(CHIRExprKind::Integer(esize), crate::ast::Type::Int32, ValType::I32),
+                        CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
+                    ] },
+                    crate::ast::Type::Int32, ValType::I32,
+                );
+                let len_load = CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(arr_get()), offset: 0, align: 2 },
+                    crate::ast::Type::Int32, ValType::I32,
+                );
+                let zero = CHIRExpr::new(
+                    CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32,
+                );
+                let iter_ty = crate::ast::Type::Struct("Iterator".to_string(), vec![k.clone()]);
+                let iter = self.make_iterator_obj(zero, len_load, arr_get(), 0, iter_ty.clone());
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Let { local_idx: arr_l, value: arr_call },
+                        ],
+                        result: Some(Box::new(iter)),
+                    }),
+                    iter_ty, ValType::I32,
+                ));
+            }
             return None;
         }
         // w154o：iterator() RT 臂——`__hashset_iter_array(set, esize, eq_fn)` 物化
@@ -32460,6 +32540,26 @@ impl<'a> LoweringContext<'a> {
             return Some(CHIRExpr::new(
                 CHIRExprKind::Cast { expr: Box::new(load), from_ty: ValType::I32, to_ty: ValType::I64 },
                 crate::ast::Type::Int64, ValType::I64,
+            ));
+        }
+        // w156：Set.clear() RT 臂——RT HashSet 无 RTTI 头，ladder 兜底恒 no-op
+        // → `used.clear()` 不清空，着色器 used 跨顶点累积（colors 多算 1）。
+        // 复用 lower_collection_clear 的 CHIR 版本（清 entries 状态字节 + size/
+        // olen/空闲槽表归零）。
+        if method == "clear" && call_args.len() == 1 {
+            let obj = self.insert_cast_if_needed(call_args[0].clone(), ValType::I32);
+            let clear = self.lower_collection_clear_chir(obj, false, true).ok()?;
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Expr(clear)],
+                    result: Some(Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(1),
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    ))),
+                }),
+                crate::ast::Type::Bool,
+                ValType::I32,
             ));
         }
         let elem = static_args.first()?;
@@ -33383,7 +33483,13 @@ impl<'a> LoweringContext<'a> {
         // 不允许早退：改走下方 type-id ladder，用户 wrapper 命中精确臂、RT 容器
         // 落兜底臂。此处只探测一次并在下方复用，避免重复分配临时局部。
         let rt_fallback_probe: Option<CHIRExpr> =
-            if matches!(static_cls, "Set" | "ReadOnlySet" | "Map" | "ReadOnlyMap" | "HashMap") {
+            if matches!(
+                static_cls,
+                "Set" | "ReadOnlySet" | "Map" | "ReadOnlyMap" | "HashMap"
+                    // w156：Iterable/Collection 接口的 iterator() RT 兜底臂
+                    //（RT ArrayList/HashSet/数组接收者）
+                    | "Iterable" | "ReadOnlyIterable" | "Collection" | "ReadOnlyCollection"
+            ) {
                 self.builtin_iface_rt_fallback(static_cls, static_args, method, &call_args, is_unit_ret)
             } else {
                 None

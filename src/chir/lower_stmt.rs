@@ -837,6 +837,41 @@ impl<'a> LoweringContext<'a> {
                     }
                     // w94a：HashSet<用户 Hashable> 的 for-in 改为插入序（对齐 cjc）：
                     // 走 __hashset_iter_array 生成有序快照，再按普通数组迭代。
+                    // w156：Iterable/Collection 接口静态类型的 for-in。典型来源：
+                    // 基类方法 `for (v in getVertexOrdering())` —— 虚派发调用点静态
+                    // 类型为 `Iterable<V>`，覆写实现返回 ArrayList<V>。此前落默认
+                    // 数组路径，把 ArrayList 头当原生数组读 → 空/垃圾迭代。改为与
+                    // Set 接口同构：`iterator()` 虚派发 ladder（用户 wrapper 命中类
+                    // 臂；RT ArrayList/HashSet/数组命中 w156 RT 兜底臂快照），再按
+                    // 迭代器协议循环。
+                    if let Some(crate::ast::Type::Struct(n, a)) = &iter_ty {
+                        let iterable_iface = matches!(
+                            n.as_str(),
+                            "Iterable" | "ReadOnlyIterable" | "Collection" | "ReadOnlyCollection"
+                        ) || (self.class_dispatch.iface_names.contains(n)
+                            && (self.class_dispatch.is_subtype(n, "Iterable")
+                                || self.class_dispatch.is_subtype(n, "Collection")));
+                        if iterable_iface && !self.class_dispatch.type_ids.contains_key(n) {
+                            let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
+                            let recv = self.lower_expr(iterable)?;
+                            let it_ty = crate::ast::Type::Struct(
+                                "Iterator".to_string(), vec![elem.clone()],
+                            );
+                            if let Some(it) = self.build_virtual_dispatch_args(
+                                n,
+                                &[elem.clone()],
+                                "iterator",
+                                vec![recv],
+                                it_ty.clone(),
+                                wasm_encoder::ValType::I32,
+                            ) {
+                                let stmt = self.lower_for_iterator(
+                                    var, it, it_ty, body, true,
+                                )?;
+                                return Ok(stmt);
+                            }
+                        }
+                    }
                     let mut set_ord_arr: Option<crate::chir::CHIRExpr> = None;
                     match &iter_ty {
                         // w58c：Range 变量迭代 —— 走 Range 值的 start/end/step/inclusive。

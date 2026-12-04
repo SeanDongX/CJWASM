@@ -156,6 +156,11 @@ const RT_OPTION_EQ_F64: &str = "__option_eq_f64";
 const RT_F16_ROUND: &str = "__f16_round";
 // w94a：HashSet<用户键> 的插入序元素快照（ord 表 + contains_struct 判存活）。
 const RT_HASHSET_ITER_ARRAY: &str = "__hashset_iter_array";
+// w156：Iterable/Collection 接口静态类型 for-in 的 RT 接收者快照——运行期对象
+// 可能是 RT ArrayList（无 RTTI 头，[len@0][cap@4][data@8][mod@12]）或 HashSet/
+// 原生数组。先按 HashSet 壳启发式分流，再按 ArrayList 布局拷贝元素；其余交给
+// __hashset_iter_array（其数组通道处理原生数组/Map.keys 视图）。
+const RT_IFACE_ITER_ARRAY: &str = "__iface_iter_array";
 // w95a：HashSet<String> 按内容去重的扩容/插入/判定/删除（对照 __hashmap_*_str）。
 const RT_HASHSET_GROW_STR: &str = "__hashset_grow_str";
 const RT_HASHSET_ADD_STR: &str = "__hashset_add_str";
@@ -401,6 +406,9 @@ const RT_NAMES: &[&str] = &[
     RT_ARR_COPY_TO_RANGE, RT_ARR_RANGE_COUNT,
     // w146b：用户键 contains/get/remove 的 hashCode 预筛桶查找（追加于末尾；lower.rs 镜像须同步）
     RT_HASHMAP_STRUCT_HASHOP, RT_HASHSET_STRUCT_HASHOP,
+    // w156：Iterable/Collection 接口 for-in 的 RT 容器快照（ArrayList/HashSet/数组；
+    // 追加于末尾；lower.rs 镜像须同步）
+    RT_IFACE_ITER_ARRAY,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1420,6 +1428,8 @@ impl CHIRCodeGen {
             (RT_HASHSET_STRUCT_HASHOP, vec![
                 ValType::I32, ValType::I64, ValType::I64, ValType::I32, ValType::I32, ValType::I32,
             ]),
+            // w156：Iterable/Collection 接口 for-in 的 RT 快照 (obj, esize, eq_fn) → i32
+            (RT_IFACE_ITER_ARRAY, vec![ValType::I32, ValType::I32, ValType::I32]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -2303,6 +2313,15 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_struct_hashop);
         functions.function(ty_struct_hashop);
         rt_type_indices.push(ty_struct_hashop);
+        // w156: __iface_iter_array (obj: i32, esize: i32, eq_fn: i32) → i32
+        // （顺序须与 RT_NAMES 尾部一致）
+        let ty_iface_iter = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::I32, ValType::I32],
+            vec![ValType::I32],
+        );
+        functions.function(ty_iface_iter);
+        rt_type_indices.push(ty_iface_iter);
         rt_type_indices
     }
 
@@ -2574,6 +2593,8 @@ impl CHIRCodeGen {
         // w146b：用户键 contains/get/remove 的 hashCode 预筛桶查找（顺序须与 RT_NAMES 尾部一致）
         codes.function(&self.build_rt_hashmap_struct_hashop());
         codes.function(&self.build_rt_hashset_struct_hashop());
+        // w156：Iterable/Collection 接口 for-in 的 RT 容器快照（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&self.build_rt_iface_iter_array());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -18023,6 +18044,204 @@ impl CHIRCodeGen {
         f.instruction(&End);
         f.instruction(&LocalGet(7));
         f.instruction(&End); // If(valid)
+        f.instruction(&End); // function
+        f
+    }
+
+    /// w156：`__iface_iter_array(obj: i32, esize: i32, eq_fn: i32) -> i32`
+    /// Iterable/Collection 接口静态类型 for-in 的 RT 接收者元素快照（返回头 4
+    /// 字节为条目数的数组）。运行期对象三类：
+    ///   1. RT HashSet —— 无 RTTI 头，cap@4 为 [16,65536] 内 2 的幂且 size<=cap；
+    ///      交给 `__hashset_iter_array` 走插入序表通道。
+    ///   2. RT ArrayList —— `[len@0][cap@4][data@8][mod@12]`，元素槽 i64；按 esize
+    ///      逐元素拷贝（esize=4 时取 i64 槽低 32 位）。
+    ///   3. 原生数组 / Map.keys 视图 —— 交给 `__hashset_iter_array` 的数组通道。
+    fn build_rt_iface_iter_array(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let alloc_idx = self.func_indices[RT_ALLOC];
+        let iter_arr_idx = self.func_indices[RT_HASHSET_ITER_ARRAY];
+        // params 0=obj,1=esize,2=eq_fn
+        // locals: 3=len 4=cap 5=data 6=arr 7=i 8=dst 9=ok 10=membytes
+        //         12=slot(i64)
+        let mut f = wasm_encoder::Function::new(vec![(9, ValType::I32), (1, ValType::I64)]);
+        // membytes = memory.size * 65536
+        f.instruction(&MemorySize(0));
+        f.instruction(&I32Const(16));
+        f.instruction(&I32Shl);
+        f.instruction(&LocalSet(10));
+        // if obj == 0 → 空快照（alloc(4), store 0, return）
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        {
+            f.instruction(&I32Const(4));
+            f.instruction(&Call(alloc_idx));
+            f.instruction(&LocalSet(6));
+            f.instruction(&LocalGet(6));
+            f.instruction(&I32Const(0));
+            f.instruction(&I32Store(mem(0, 2)));
+            f.instruction(&LocalGet(6));
+            f.instruction(&Return);
+        }
+        f.instruction(&End);
+        // len = load(obj) & MAX ; cap = load(obj+4) ; data = load(obj+8)
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalSet(5));
+        // ok = cap>=16 && cap<=65536 && cap!=0 && (cap&(cap-1))==0 && len<=cap
+        //      && obj+8 <= membytes（HashSet 壳启发式，与 __hashset_iter_array 一致）
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(16));
+        f.instruction(&I32GeU);
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(65536));
+        f.instruction(&I32LeU);
+        f.instruction(&I32And);
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(0));
+        f.instruction(&I32Ne);
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&I32And);
+        f.instruction(&I32Eqz);
+        f.instruction(&I32And);
+        f.instruction(&I32And);
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32LeU);
+        f.instruction(&I32And);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(8));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(10));
+        f.instruction(&I32LeU);
+        f.instruction(&I32And);
+        f.instruction(&LocalSet(9));
+        // if ok → 委派 __hashset_iter_array
+        f.instruction(&LocalGet(9));
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        {
+            f.instruction(&LocalGet(0));
+            f.instruction(&LocalGet(1));
+            f.instruction(&LocalGet(2));
+            f.instruction(&Call(iter_arr_idx));
+            f.instruction(&Return);
+        }
+        f.instruction(&End);
+        // ArrayList 启发式：cap <= 1<<20 && len <= cap && data >= 1024
+        //    && data <= membytes && data + len*esize <= membytes
+        // （data 必须是堆区内的合法指针；原生数组的 data 槽在 +4，+8 存的是元素
+        //   数据/高半字，通常不满足「>=1024 且写入后仍在内存内」，从而回退数组通道。）
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(1 << 20));
+        f.instruction(&I32LeU);
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32LeU);
+        f.instruction(&I32And);
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Const(1024));
+        f.instruction(&I32GeU);
+        f.instruction(&I32And);
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(10));
+        f.instruction(&I32LeU);
+        f.instruction(&I32And);
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Mul);
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(10));
+        f.instruction(&I32LeU);
+        f.instruction(&I32And);
+        f.instruction(&LocalSet(9));
+        f.instruction(&LocalGet(9));
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        {
+            // arr = alloc(4 + len*esize); arr[0] = len
+            f.instruction(&I32Const(4));
+            f.instruction(&LocalGet(3));
+            f.instruction(&LocalGet(1));
+            f.instruction(&I32Mul);
+            f.instruction(&I32Add);
+            f.instruction(&Call(alloc_idx));
+            f.instruction(&LocalSet(6));
+            f.instruction(&LocalGet(6));
+            f.instruction(&LocalGet(3));
+            f.instruction(&I32Store(mem(0, 2)));
+            // i = 0
+            f.instruction(&I32Const(0));
+            f.instruction(&LocalSet(7));
+            f.instruction(&Block(wasm_encoder::BlockType::Empty));
+            f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+            {
+                f.instruction(&LocalGet(7));
+                f.instruction(&LocalGet(3));
+                f.instruction(&I32GeU);
+                f.instruction(&BrIf(1));
+                // slot = i64.load(data + i*8)
+                f.instruction(&LocalGet(5));
+                f.instruction(&LocalGet(7));
+                f.instruction(&I32Const(8));
+                f.instruction(&I32Mul);
+                f.instruction(&I32Add);
+                f.instruction(&I64Load(mem(0, 3)));
+                f.instruction(&LocalSet(12));
+                // dst = arr + 4 + i*esize
+                f.instruction(&LocalGet(6));
+                f.instruction(&I32Const(4));
+                f.instruction(&I32Add);
+                f.instruction(&LocalGet(7));
+                f.instruction(&LocalGet(1));
+                f.instruction(&I32Mul);
+                f.instruction(&I32Add);
+                f.instruction(&LocalSet(9));
+                f.instruction(&LocalGet(1));
+                f.instruction(&I32Const(4));
+                f.instruction(&I32Eq);
+                f.instruction(&If(wasm_encoder::BlockType::Empty));
+                {
+                    f.instruction(&LocalGet(9));
+                    f.instruction(&LocalGet(12));
+                    f.instruction(&I32WrapI64);
+                    f.instruction(&I32Store(mem(0, 2)));
+                }
+                f.instruction(&Else);
+                {
+                    f.instruction(&LocalGet(9));
+                    f.instruction(&LocalGet(12));
+                    f.instruction(&I64Store(mem(0, 3)));
+                }
+                f.instruction(&End);
+                f.instruction(&LocalGet(7));
+                f.instruction(&I32Const(1));
+                f.instruction(&I32Add);
+                f.instruction(&LocalSet(7));
+                f.instruction(&Br(0));
+            }
+            f.instruction(&End);
+            f.instruction(&End);
+            f.instruction(&LocalGet(6));
+            f.instruction(&Return);
+        }
+        f.instruction(&End);
+        // 兜底：原生数组 / Map.keys 视图通道
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(2));
+        f.instruction(&Call(iter_arr_idx));
         f.instruction(&End); // function
         f
     }
