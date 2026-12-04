@@ -722,7 +722,8 @@ impl Parser {
                 // 可选的实参列表
                 // w63b：@AssertThrows / @ExpectThrows 的 body 须为表达式或块，
                 // 解析失败时给出与 cjc 一致的宏语义诊断。
-                let args = if self.check(&Token::LParen) {
+                let has_paren = self.check(&Token::LParen);
+                let args = if has_paren {
                     if name == "AssertThrows" || name == "ExpectThrows" {
                         self.parse_throws_macro_args(&name)?
                     } else {
@@ -773,6 +774,52 @@ impl Parser {
                             )
                         {
                             return self.parse_stmt();
+                        }
+                        // 14.2.2(1)(3)(14)：无圆括号宏调用的输入必须是「声明」或
+                        // 「宏调用表达式」（macroInputExprWithoutParens）。宏后既无
+                        // `(...)` 实参，其后随 token 也不是声明/嵌套宏/λ 块时，按 cjc
+                        // 报「expected declaration」（a01_03/04、a14_02..07、a03_03）。
+                        if !has_paren {
+                            let ok = match self.peek() {
+                                Some(Token::At) => true, // 嵌套宏调用表达式作为输入
+                                // 限定宏名 `@pkg.macro...`：由后续后缀解析消费 `.` 段，
+                                // 不在此处按无括号输入校验（03_scope a01_08 正例）。
+                                Some(Token::Dot) => true,
+                                // 无属性列表的裸宏位于语句块末尾（后随 `}`/EOF）：一期
+                                // 容忍为“无输入宏”，由 w42a 语义校验兜底未声明宏名。
+                                Some(Token::RBrace) if !has_attr_list => true,
+                                None if !has_attr_list => true,
+                                Some(Token::LBrace) => self.brace_starts_lambda(),
+                                Some(Token::Func)
+                                | Some(Token::Var)
+                                | Some(Token::Let)
+                                | Some(Token::Const)
+                                | Some(Token::Class)
+                                | Some(Token::Struct)
+                                | Some(Token::Enum)
+                                | Some(Token::Interface)
+                                | Some(Token::Extend)
+                                | Some(Token::Operator)
+                                | Some(Token::Static)
+                                | Some(Token::Prop)
+                                | Some(Token::Macro)
+                                | Some(Token::Init)
+                                | Some(Token::Mut)
+                                | Some(Token::Unsafe) => true,
+                                Some(t) if crate::parser::is_modifier_keyword_token(Some(t)) => true,
+                                _ => false,
+                            };
+                            if !ok {
+                                let (s, e) = self.at();
+                                let found = found_token_desc(self.peek());
+                                return self.bail_at(
+                                    ParseError::Message(format!(
+                                        "expected declaration, found {}",
+                                        found
+                                    )),
+                                    (s, e),
+                                );
+                            }
                         }
                         let mut all_args = args;
                         // 宏的尾随块参数：@EnsurePreparedToMock { => ... }
@@ -1285,6 +1332,31 @@ impl Parser {
             _ => Expr::Integer(0), // 其他类型默认为0
         };
         Expr::Block(Vec::new(), Some(Box::new(raw)))
+    }
+}
+
+/// 无括号宏调用输入缺失时的 cjc 风格「found」描述（14.2.2(1)(14)）。
+fn found_token_desc(t: Option<&Token>) -> String {
+    match t {
+        Some(Token::Ident(s)) => format!("'{}'", s),
+        Some(Token::BacktickStringLit(_)) => "identifier".to_string(),
+        Some(Token::Integer(_))
+        | Some(Token::IntegerRadix(_))
+        | Some(Token::IntegerSuffixed(_))
+        | Some(Token::Float(_))
+        | Some(Token::Float32(_))
+        | Some(Token::Float64Suffix(_))
+        | Some(Token::StringLit(_))
+        | Some(Token::MultiLineStringLit(_))
+        | Some(Token::RawStringLit(_))
+        | Some(Token::SingleQuoteStringLit(_))
+        | Some(Token::HashRawStringLit(_))
+        | Some(Token::CharLit(_)) => "literal".to_string(),
+        Some(Token::RParen) => "'}'".to_string(),
+        Some(Token::RBrace) => "'}'".to_string(),
+        Some(Token::RBracket) => "']'".to_string(),
+        Some(tok) => format!("{:?}", tok),
+        None => "end of file".to_string(),
     }
 }
 
