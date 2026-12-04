@@ -1134,7 +1134,9 @@ fn collect_instantiations(
     /// 跳过模板 → for-in 的 `next()` 回退到内建数组迭代器三元组布局（越界读）。
     fn scan_body_insts(
         body: &[Stmt],
+        params: &[Param],
         subst: &HashMap<String, Type>,
+        program: &Program,
         gf: &std::collections::HashMap<String, usize>,
         gs: &std::collections::HashMap<String, usize>,
         ge: &std::collections::HashMap<String, usize>,
@@ -1144,7 +1146,83 @@ fn collect_instantiations(
         ei: &mut HashSet<(String, Vec<Type>)>,
         ci: &mut HashSet<(String, Vec<Type>)>,
     ) {
+        // w155c：本方法体可见的局部静态类型（形参 + 带注解的 let/var/const，
+        // 已代入外层类实例的类型实参）。供无显式类型实参的泛型类构造点推断
+        // 类级类型实参（`SpanningTreeImpl<E>(edges, weight)` 的 `edges` 是
+        // 形参/局部 `Set<E>`，代入后 `Set<DWE>` → 推出 E=DWE）。
+        let mut locals: HashMap<String, Type> = HashMap::new();
+        for p in params {
+            locals.insert(p.name.clone(), substitute_type(&p.ty, subst));
+        }
+        fn collect_let_tys(
+            body: &[Stmt],
+            subst: &HashMap<String, Type>,
+            out: &mut HashMap<String, Type>,
+        ) {
+            for s in body {
+                match s {
+                    Stmt::Let { pattern, ty: Option::Some(t), .. }
+                    | Stmt::Var { pattern, ty: Option::Some(t), .. } => {
+                        if let Pattern::Binding(n) = pattern {
+                            out.insert(n.clone(), substitute_type(t, subst));
+                        }
+                    }
+                    Stmt::Const { name, ty: Option::Some(t), .. } => {
+                        out.insert(name.clone(), substitute_type(t, subst));
+                    }
+                    Stmt::While { body, .. }
+                    | Stmt::DoWhile { body, .. }
+                    | Stmt::For { body, .. }
+                    | Stmt::Loop { body }
+                    | Stmt::UnsafeBlock { body }
+                    | Stmt::WhileLet { body, .. } => collect_let_tys(body, subst, out),
+                    _ => {}
+                }
+            }
+        }
+        collect_let_tys(body, subst, &mut locals);
         let mut visit = |e: &Expr| {
+            // w155c：无显式类型实参的泛型类构造（`Ctor(a, b)`，parser 给
+            // type_args=None）。此前该类实例从不进入 class_insts（模板无单态化
+            // 副本）：构造点退回 StructNew 模板布局、接口虚派发无候选（方法调用
+            // 恒零值），且字段按声明序而非 ctor 形参序写入（值互换）。此处按
+            // 构造形参 × 实参静态类型（形参/局部注解，已代入 subst）推断类级
+            // 类型实参，把具体实例并入收集集。
+            if let Expr::ConstructorCall {
+                name, type_args: Option::None, args, named_args,
+            } = e
+            {
+                if let Option::Some(def) = program
+                    .classes
+                    .iter()
+                    .find(|c| &c.name == name && !c.type_params.is_empty())
+                {
+                    let init_sets: Vec<&Vec<Param>> = def
+                        .init
+                        .iter()
+                        .map(|i| &i.params)
+                        .chain(def.inits.iter().map(|i| &i.params))
+                        .collect();
+                    if let Option::Some(ps) = init_sets
+                        .into_iter()
+                        .find(|ps| ps.len() == args.len() + named_args.len())
+                    {
+                        if let Option::Some(tas) = infer_tas_for_params_ctx(
+                            &def.type_params,
+                            ps,
+                            args,
+                            named_args,
+                            &locals,
+                            &HashMap::new(),
+                        ) {
+                            if !tas.iter().any(contains_type_param) {
+                                ci.insert((name.clone(), tas));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             let promoted: Option<Expr> = match e {
                 Expr::Call { name, type_args: Option::Some(tas), .. } => {
                     Option::Some(Expr::Call {
@@ -2078,7 +2156,9 @@ fn collect_instantiations(
                 for m in &def.methods {
                     scan_body_insts(
                         &m.func.body,
+                        &m.func.params,
                         &subst,
+                        program,
                         &generic_functions,
                         &generic_structs,
                         &generic_enums,
@@ -2092,7 +2172,9 @@ fn collect_instantiations(
                 if let Some(init) = &def.init {
                     scan_body_insts(
                         &init.body,
+                        &init.params,
                         &subst,
+                        program,
                         &generic_functions,
                         &generic_structs,
                         &generic_enums,
@@ -2106,7 +2188,9 @@ fn collect_instantiations(
                 for init in &def.inits {
                     scan_body_insts(
                         &init.body,
+                        &init.params,
                         &subst,
+                        program,
                         &generic_functions,
                         &generic_structs,
                         &generic_enums,
@@ -2123,7 +2207,9 @@ fn collect_instantiations(
                             vec![Stmt::Expr(d.clone())];
                         scan_body_insts(
                             &body,
+                            &[],
                             &subst,
+                            program,
                             &generic_functions,
                             &generic_structs,
                             &generic_enums,

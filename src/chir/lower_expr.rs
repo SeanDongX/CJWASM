@@ -10901,7 +10901,7 @@ impl<'a> LoweringContext<'a> {
                         if self.struct_field_offsets.contains_key(name.as_str())
                             || self.class_field_offsets.contains_key(name.as_str()) {
                             // 按字段定义顺序获取字段名
-                            let field_names: Vec<String> = self.struct_field_offsets.get(name.as_str())
+                            let field_names_all: Vec<String> = self.struct_field_offsets.get(name.as_str())
                                 .or_else(|| self.class_field_offsets.get(name.as_str()))
                                 .map(|m| {
                                     let mut entries: Vec<(&String, &u32)> = m.iter().collect();
@@ -10909,6 +10909,33 @@ impl<'a> LoweringContext<'a> {
                                     entries.iter().map(|(n, _)| (*n).clone()).collect()
                                 })
                                 .unwrap_or_default();
+                            // w155c：类没有可解析的 init 函数时（典型：泛型模板类
+                            // `SpanningTreeImpl<E>(edges, weight)` 的构造点未单态化），
+                            // 位置实参须按 **init 形参声明序** 绑定到同名字段。此前一律
+                            // 按字段声明序绑定：当两者不同序（字段 `weight, edges` vs
+                            // ctor `(edges, weight)`）时参数互换——边集指针写进 Float64
+                            // 槽、权重截断进 Set 槽（MST getWeight=0 / getEdges 垃圾）。
+                            // 形参名与字段名不全同名时回退字段序（保持 struct/既有行为）。
+                            let ctor_param_names: Option<Vec<String>> = if self
+                                .struct_field_offsets
+                                .contains_key(name.as_str())
+                            {
+                                None
+                            } else {
+                                let base = name.split('$').next().unwrap_or(name.as_str());
+                                self.class_init_info.get(base).map(|(ps, _)| {
+                                    ps.iter().map(|p| p.name.clone()).collect::<Vec<_>>()
+                                })
+                            };
+                            let field_names: Vec<String> = match (&ctor_param_names, self.class_field_offsets.get(name.as_str())) {
+                                (Some(ps), Some(offs))
+                                    if !ps.is_empty()
+                                        && ps.iter().all(|n| offs.contains_key(n)) =>
+                                {
+                                    ps.clone()
+                                }
+                                _ => field_names_all,
+                            };
                             let mut args_chir: Vec<(String, CHIRExpr)> = args.iter().enumerate()
                                 .map(|(i, a)| {
                                     let arg = self.lower_expr(a).unwrap_or_else(|_| CHIRExpr::new(CHIRExprKind::Nop, crate::ast::Type::Int32, ValType::I32));
