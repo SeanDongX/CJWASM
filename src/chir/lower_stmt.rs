@@ -724,17 +724,13 @@ impl<'a> LoweringContext<'a> {
                             ),
                         }
                     };
-                    // w154y（默认关闭，CJW_W154Y=1 启用）：循环体最后一条表达式
-                    // 语句被 lower_stmts_to_block 提升为块 result 时，追加的自增
-                    // 语句发射在 result 之前 → 体读到已自增的循环变量（for-in
-                    // `HashSet.add(i)` 落 i+1，MST addVertex("${i}") 实锤存入
-                    // "2".."7"）。摊平 result 可修复顺序，但会扰动 CHIR 形状 →
-                    // 触发函数序号/itable 数据失配（driver 启动即 indirect call
-                    // type mismatch，batch-155 待根修）。
-                    if std::env::var("CJW_W154Y").is_ok() {
-                        if let Some(res) = body_block.result.take() {
-                            body_block.stmts.push(CHIRStmt::Expr(*res));
-                        }
+                    // w154y：循环体最后一条表达式语句被 lower_stmts_to_block 提升
+                    // 为块 result 时，追加的自增语句会发射在 result 之前 → 体读到
+                    // 已自增的循环变量（for-in `HashSet.add(i)` 落 i+1，MST
+                    // addVertex("${i}") 实锤存入 "2".."7"）。摊平 result 为语句，
+                    // 使发射序为 [体, 自增]。
+                    if let Some(res) = body_block.result.take() {
+                        body_block.stmts.push(CHIRStmt::Expr(*res));
                     }
                     replace_continue_in_block(&mut body_block, &make_increment);
                     // 在循环体末尾追加 var = var + step
@@ -1196,12 +1192,10 @@ impl<'a> LoweringContext<'a> {
                             ),
                         }
                     };
-                    // w154y：同 range for-in——result 摊平后再追加自增（默认关闭，
-                    // CJW_W154Y=1 启用；原因同上）。
-                    if std::env::var("CJW_W154Y").is_ok() {
-                        if let Some(res) = body_block.result.take() {
-                            body_block.stmts.push(CHIRStmt::Expr(*res));
-                        }
+                    // w154y：同 range for-in——尾表达式 result 先摊平为语句，
+                    // 再追加自增，保证体读到未自增的循环变量。
+                    if let Some(res) = body_block.result.take() {
+                        body_block.stmts.push(CHIRStmt::Expr(*res));
                     }
                     replace_continue_in_block(&mut body_block, &make_increment);
                     body_block.stmts.push(make_increment());

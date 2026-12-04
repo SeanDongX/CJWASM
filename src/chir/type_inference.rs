@@ -1680,11 +1680,19 @@ impl TypeInferenceContext {
             return Ok(Type::String);
         }
         // w81c(R7)：数值接收者的 Comparable<T>.compare 返回 Ordering 枚举（i32 编码）。
+        // w154y：浮点与 Rune 接收者的 Comparable<T>.compare 同样返回 Ordering
+        // 枚举（i32 编码 0=LT/1=EQ/2=GT），与 lower_expr 的
+        // lower_float_compare / lower_numeric_compare 一致。此前浮点/Rune 不在
+        // 列表中，落到通用 fallback 推断为 Int64 —— λ 返回类型按 Int64 合成，
+        // 体内 compare 结果被 i32→i64 扩展；而 sortBy 的 call_indirect 按
+        // (T,T)->Ordering 期望 i32 → 运行期 indirect call type mismatch。
         if matches!(
             obj_ty,
             Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
                 | Type::IntNative | Type::UInt8 | Type::UInt16 | Type::UInt32
                 | Type::UInt64 | Type::UIntNative
+                | Type::Float16 | Type::Float32 | Type::Float64
+                | Type::Rune
         ) && method == "compare"
             && _args.len() == 1
         {
