@@ -7953,7 +7953,13 @@ pub fn monomorphize_program(program: &mut Program) {
             let mut s_i: HashSet<(String, Vec<Type>)> = HashSet::new();
             let mut e_i: HashSet<(String, Vec<Type>)> = HashSet::new();
             let mut c_i: HashSet<(String, Vec<Type>)> = HashSet::new();
-            let mi_v: Vec<(String, Vec<Type>)> = mi.into_iter().collect();
+            // w157a（确定性）：`mi`/`c_i` 是 HashSet，迭代序受随机哈希种子影响。
+            // 其元素经 class_work 入栈顺序决定 new_classes（特化类）的发射顺序，
+            // 进而改变函数 index / type 段 / 数据段常量，使同一源码两次编译的
+            // wasm 不同（实测 cjgrapht SetAsUnmodifiableSet$* 与
+            // EquatableCollectionAsUnmodifiableSet$* 方法组互换）。统一走
+            // sorted_insts（按单态化名排序）保证稳定。
+            let mi_v: Vec<(String, Vec<Type>)> = sorted_insts(&mi);
             expand_insts_from_method_insts(program, &mi_v, &mut s_i, &mut e_i, &mut c_i);
             expand_iface_owner_func_insts(program, &oc, &mut s_i, &mut e_i, &mut c_i);
             for k in ctors {
@@ -7965,7 +7971,7 @@ pub fn monomorphize_program(program: &mut Program) {
             for (en, ea) in e_i {
                 enum_insts.insert((en, ea));
             }
-            for (cn, ca) in c_i {
+            for (cn, ca) in sorted_insts(&c_i) {
                 if !class_done.contains(&(cn.clone(), ca.clone())) {
                     class_work.push((cn, ca));
                 }
@@ -7973,6 +7979,7 @@ pub fn monomorphize_program(program: &mut Program) {
             // w154r：循环内特化体发现的泛型类静态 owner 实例同样入 worklist
             //（如 DijkstraShortestPath$String$DWE 方法体内的
             // `Graphs.getOppositeVertex(...)` → Graphs$String$DWE 特化）。
+            cls_owners.sort_by_cached_key(|(n, a)| mangle_name(n, a));
             for (cn, ca) in cls_owners {
                 if !class_done.contains(&(cn.clone(), ca.clone())) {
                     class_work.push((cn, ca));
