@@ -898,7 +898,15 @@ impl<'a> LoweringContext<'a> {
                         // 写入垃圾键：UnionFind init 后 contains 全 false）。
                         // 运行期 Set 表示即 HashSet 实例，按同一路径迭代。
                         Some(crate::ast::Type::Struct(n, a))
-                            if n == "HashSet" || n == "Set" =>
+                            if n == "HashSet"
+                                || n == "Set"
+                                // w154z：用户接口继承 `Set`（`interface US<T> <: Set<T>`）
+                                // 的静态类型接收者同样按 Set 迭代——运行期对象可能是
+                                // 用户 wrapper（US 的实现类）或裸 RT HashSet。此前只有
+                                // 名字恰为 "Set"/"HashSet" 才进本分支，用户接口名落默认
+                                // 数组路径 → 把 wrapper 当数组按 stride 读 → 垃圾元素。
+                                || (self.class_dispatch.iface_names.contains(n)
+                                    && self.class_dispatch.is_subtype(n, "Set")) =>
                         {
                             let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
                             let set_chir = self.lower_expr(iterable)?;
@@ -912,7 +920,9 @@ impl<'a> LoweringContext<'a> {
                             // 运行期分派；随后按迭代器协议循环（w154o 产物是内建
                             // 迭代器对象，融合 next() 直接适用）。具体 HashSet 保持
                             // 直调（恒为 RT 容器，零回归）。
-                            if n == "Set" {
+                            if n != "HashSet" {
+                                // 运行期可能是用户 wrapper 或裸 RT 容器：一律走
+                                // `Set.iterator()` 虚派发 ladder（见上）。
                                 if let Some(it) = self.build_virtual_dispatch_args(
                                     "Set", &[elem.clone()], "iterator",
                                     vec![set_chir.clone()],

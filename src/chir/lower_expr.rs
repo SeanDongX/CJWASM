@@ -33036,7 +33036,24 @@ impl<'a> LoweringContext<'a> {
         }
         distinct.sort_unstable();
         distinct.dedup();
-        if distinct.len() == 1 {
+        // w154z：内建 RT 容器接口（Set/ReadOnlySet/Map/ReadOnlyMap）的静态类型
+        // 接收者，运行期对象可能是**无 RTTI 头的 RT 容器**（HashSet/HashMap 工厂
+        // 返回值），也可能是**用户类 wrapper**（UnmodifiableSet$DWE 等，带 type-id
+        // 头）。仅有一个用户实现者时，下面的 `distinct.len()==1` 早退会把接收者
+        // 无条件静态直调到该实现者——对 RT 容器则完全错误：
+        //   - `Set<T>` 字段（运行期 HashSet）读 `.size` → 直调用户 wrapper 的
+        //     `W.size` → `inner.size` 再次静态直调 `W.size` → 无限自递归；
+        //   - `.iterator()` 同理自递归。
+        // 故当该接口存在 RT 兜底臂（`builtin_iface_rt_fallback` 返回 Some）时，
+        // 不允许早退：改走下方 type-id ladder，用户 wrapper 命中精确臂、RT 容器
+        // 落兜底臂。此处只探测一次并在下方复用，避免重复分配临时局部。
+        let rt_fallback_probe: Option<CHIRExpr> =
+            if matches!(static_cls, "Set" | "ReadOnlySet" | "Map" | "ReadOnlyMap" | "HashMap") {
+                self.builtin_iface_rt_fallback(static_cls, static_args, method, &call_args, is_unit_ret)
+            } else {
+                None
+            };
+        if distinct.len() == 1 && rt_fallback_probe.is_none() {
             // 所有候选（含枚举实现）解析到同一实现：直接静态调用（无需读 tag）
             return Some(CHIRExpr::new(
                 CHIRExprKind::Call { func_idx: distinct[0], args: call_args },
@@ -33059,9 +33076,7 @@ impl<'a> LoweringContext<'a> {
         // 用户类实现者（KeyMapSet 等）已被上方精确 type-id 臂命中，落到兜底臂
         // 的对象必为 RT 容器。接收者含用户 struct/class 元素的 RT 路径需用户
         // hashCode（_struct 变体），本臂暂不接（保持 0 兜底，不劣于此前）。
-        let mut acc: CHIRExpr = match self
-            .builtin_iface_rt_fallback(static_cls, static_args, method, &call_args, is_unit_ret)
-        {
+        let mut acc: CHIRExpr = match rt_fallback_probe {
             Some(rt_expr) => rt_expr,
             None if is_unit_ret => CHIRExpr::new(
                 CHIRExprKind::Block(crate::chir::CHIRBlock { stmts: vec![], result: None }),
