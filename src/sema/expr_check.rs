@@ -20135,6 +20135,22 @@ impl<'a> Checker<'a> {
                     named_tys.push((n.clone(), t));
                 }
                 self.check_type_instantiation(name, type_args.as_deref());
+                // w157b：`Int(...)` / `UInt(...)` 不是转换函数——cjc 1.0.5 实测报
+                // "no matching function for operator '()' function call"（Int/UInt
+                // 是 std.core 的类型别名，只有 Int64/Int32/Float64/... 等内建转换
+                // 函数可调用）。此前 cjwasm 把 Int(5) 当 Int64(5) 接受。仅在内建
+                // 别名未被同名局部/函数/用户类型遮蔽时拒收，避免误伤方言扩展。
+                if matches!(name.as_str(), "Int" | "UInt")
+                    && self.lookup(name).is_none()
+                    && !self.local_func_names.contains(name)
+                    && !self.known_funcs.contains(name)
+                    && !self.type_names.contains(name)
+                    && !self.ctor_types.contains(name)
+                {
+                    self.err(
+                        "no matching function for operator '()' function call".to_string(),
+                    );
+                }
                 self.check_ctor_call(name, &pos_tys, &named_tys);
                 // w151b：构造调用实参数组字面量按构造函数形参元素类型核验
                 // （`C([1, 2i32])`，init 形参 `Array<Int64>` → cannot convert）。

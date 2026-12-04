@@ -40418,8 +40418,8 @@ fn w28_return_map(program: &Program) -> HashMap<String, W28Ty> {
 fn w29c_is_signed64_type(t: &Type) -> bool {
     match t {
         Type::Int64 | Type::IntNative => true,
-        // `Int` 别名在解析器中作为普通类型名保留（`type Int = Int64`）。
-        Type::Struct(n, args) if args.is_empty() && n == "Int" => true,
+        // w157b：`Int` 别名已在 parse_base_type 归一化为 Int64（w156e），
+        // 用户 `type Int = ...` 也解析为底层类型——不再可能以 Struct("Int") 到达。
         _ => false,
     }
 }

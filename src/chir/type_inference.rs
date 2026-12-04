@@ -808,6 +808,10 @@ impl TypeInferenceContext {
                 match name.as_str() {
                     "println" | "print" | "eprintln" | "eprint" => Ok(Type::Unit),
                     "readln" => Ok(Type::String),
+                    // w157b：`refEq(a, b)` 是 Object 引用相等内建，返回 Bool。
+                    // 此前落入未知调用兜底 Int32，使内联链 `refEq(a, b).toString()`
+                    // 的接收者被推为整型 → 打印 1/0 而非 cjc 的 true/false。
+                    "refEq" if args.len() == 2 => Ok(Type::Bool),
                     "exit" => Ok(Type::Nothing),
                     "abs" | "min" | "max" if !args.is_empty() => {
                         self.infer_expr(&args[0])

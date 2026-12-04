@@ -5255,6 +5255,87 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// 降低表达式
+    /// w157b：递归改写「被 Option 方法消费的 map 下标」`m[k]` → `m.get(k)`。
+    ///
+    /// 返回 `Some(新表达式)` 表示发生了改写（调用方重新 lower 该表达式）。
+    /// 仅沿接收者链（MethodCall/Field/OptionalChain 的 object）向下递归：
+    /// 参数/元素位置上的表达式在各自独立的 `lower_expr` 调用中会再次进入本
+    /// 拦截，无需在此遍历全部 AST 节点。cjc 的下标运算符返回裸 V，因此只有
+    /// 当节点本身是 Option 方法且接收者是 HashMap/Map 下标时才改写；外层
+    /// 非 Option 方法只做子节点重组，保持其类型推断拿到 Option<V> 接收者。
+    fn rewrite_index_map_option_chain(&self, e: &Expr) -> Option<Expr> {
+        let option_method = |m: &str| {
+            matches!(
+                m,
+                "isSome" | "isNone" | "getOrThrow" | "getOrElse" | "getOrDefault"
+                    | "map" | "flatMap" | "filter"
+            )
+        };
+        match e {
+            Expr::MethodCall { object, method, args, named_args, type_args, optional } => {
+                let (object2, child_changed) = match self.rewrite_index_map_option_chain(object) {
+                    Some(o) => (Box::new(o), true),
+                    None => (object.clone(), false),
+                };
+                if option_method(method) {
+                    if let Expr::Index { array, index } = object2.as_ref() {
+                        let map_like = match self.expr_static_ast_ty(array) {
+                            Some(crate::ast::Type::Map(..)) => true,
+                            Some(crate::ast::Type::Struct(n, a)) => {
+                                a.len() == 2
+                                    && (n == "HashMap"
+                                        || (n == "Map"
+                                            && !self.is_user_declared_type_name("Map")))
+                            }
+                            _ => false,
+                        };
+                        if map_like {
+                            let get_call = Expr::MethodCall {
+                                object: array.clone(),
+                                method: "get".to_string(),
+                                args: vec![(**index).clone()],
+                                named_args: Vec::new(),
+                                type_args: None,
+                                optional: false,
+                            };
+                            return Some(Expr::MethodCall {
+                                object: Box::new(get_call),
+                                method: method.clone(),
+                                args: args.clone(),
+                                named_args: named_args.clone(),
+                                type_args: type_args.clone(),
+                                optional: *optional,
+                            });
+                        }
+                    }
+                }
+                if child_changed {
+                    Some(Expr::MethodCall {
+                        object: object2,
+                        method: method.clone(),
+                        args: args.clone(),
+                        named_args: named_args.clone(),
+                        type_args: type_args.clone(),
+                        optional: *optional,
+                    })
+                } else {
+                    None
+                }
+            }
+            Expr::Field { object, field } => self
+                .rewrite_index_map_option_chain(object)
+                .map(|o| Expr::Field { object: Box::new(o), field: field.clone() }),
+            Expr::OptionalChain { object, field, type_args } => self
+                .rewrite_index_map_option_chain(object)
+                .map(|o| Expr::OptionalChain {
+                    object: Box::new(o),
+                    field: field.clone(),
+                    type_args: type_args.clone(),
+                }),
+            _ => None,
+        }
+    }
+
     pub fn lower_expr(&mut self, expr: &Expr) -> Result<CHIRExpr, String> {
         // C 互操作实参 `inout x`：按值传递，语义等价于内部表达式（C 侧经指针修改
         // 内存，调用方之后读回）。直接下放内部表达式，避免包装影响类型推断。
@@ -5277,6 +5358,17 @@ impl<'a> LoweringContext<'a> {
         // 表达式，旧路径落入 `_ => Nop` 静默丢弃 return。此处先于类型推断拦截。
         if let Expr::Return(Some(inner)) = expr {
             return self.lower_return_value_position(inner, None);
+        }
+        // w157b：`m[k].getOrThrow()` / `m[k].isSome()` / `m[k].map(f).getOrThrow()`
+        // 等——cjwasm 宽容语法下，下标结果被 Option 方法消费时语义等同
+        // `m.get(k)`（Option<V>）。必须在可选链脊（lower_optchain_spine）之前
+        // 改写：Index 接收者会被脊当作链段，把裸值指针当 Option 盒读
+        // [ptr+0]/[ptr+4]，用户类值读回字段全 0 / 误判 None。递归改写整条
+        // 接收者链，使外层非 Option 方法（如 `.isSome().toString()`）也拿到
+        // 正确的 Option 静态类型。cjc 的下标运算符返回裸 V，故只改「被 Option
+        // 方法消费」的节点，其它通道（算术/打印/字段）保持裸值语义。
+        if let Some(rewritten) = self.rewrite_index_map_option_chain(expr) {
+            return self.lower_expr(&rewritten);
         }
         // w127a（S2）：可选链脊读 lowering（`a.b?.c?.v` / `w?.a2.b2` /
         // `w?.a2.m()`）。先于类型推断拦截，无力解析时自动回退既有分支。
@@ -10339,11 +10431,8 @@ impl<'a> LoweringContext<'a> {
                         Expr::Integer(_) => Some(crate::ast::Type::Int64),
                         a => self.type_ctx.infer_expr(a).ok(),
                     };
-                    // w156：`Int`/`UInt` 内建别名在解析器中保留为 `Struct("Int", [])`
-                    // / `Struct("UInt", [])`（parser/type_.rs Ident 分支）。此前只认
-                    // 原始数值类型：容量实参来自 `Int` 形参/局部/表达式时 is_int=false
-                    // → 落通用构造兜底（把整数值当集合指针），ArrayList 头垃圾
-                    // （size/cap=10 等），局部 ArrayList 构建全坏。
+                    // w157b：`Int`/`UInt` 别名已在 parse_base_type 归一化为
+                    // Int64/UInt64（w156e），arg_ty 不会再以 Struct("Int") 形态出现。
                     let is_int = matches!(
                         arg_ty,
                         Some(crate::ast::Type::Int8)
@@ -10356,10 +10445,6 @@ impl<'a> LoweringContext<'a> {
                             | Some(crate::ast::Type::UInt32)
                             | Some(crate::ast::Type::UInt64)
                             | Some(crate::ast::Type::UIntNative)
-                    ) || matches!(
-                        &arg_ty,
-                        Some(crate::ast::Type::Struct(n, a))
-                            if a.is_empty() && (n == "Int" || n == "UInt")
                     );
                     if is_int {
                         let n = self.lower_expr_expected(&args[0], Some(&crate::ast::Type::Int64))?;
@@ -10455,11 +10540,8 @@ impl<'a> LoweringContext<'a> {
                         Expr::Integer(_) => Some(crate::ast::Type::Int64),
                         a => self.type_ctx.infer_expr(a).ok(),
                     };
-                    // w156：`Int`/`UInt` 内建别名在解析器中保留为 `Struct("Int", [])`
-                    // / `Struct("UInt", [])`（parser/type_.rs Ident 分支）。此前只认
-                    // 原始数值类型：容量实参来自 `Int` 形参/局部/表达式时 is_int=false
-                    // → 落通用构造兜底（把整数值当集合指针），ArrayList 头垃圾
-                    // （size/cap=10 等），局部 ArrayList 构建全坏。
+                    // w157b：`Int`/`UInt` 别名已在 parse_base_type 归一化为
+                    // Int64/UInt64（w156e），arg_ty 不会再以 Struct("Int") 形态出现。
                     let is_int = matches!(
                         arg_ty,
                         Some(crate::ast::Type::Int8)
@@ -10472,10 +10554,6 @@ impl<'a> LoweringContext<'a> {
                             | Some(crate::ast::Type::UInt32)
                             | Some(crate::ast::Type::UInt64)
                             | Some(crate::ast::Type::UIntNative)
-                    ) || matches!(
-                        &arg_ty,
-                        Some(crate::ast::Type::Struct(n, a))
-                            if a.is_empty() && (n == "Int" || n == "UInt")
                     );
                     if is_int {
                         let n = self.lower_expr_expected(&args[0], Some(&crate::ast::Type::Int64))?;
