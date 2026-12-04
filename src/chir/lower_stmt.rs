@@ -764,6 +764,14 @@ impl<'a> LoweringContext<'a> {
                             ),
                         }
                     };
+                    // w154y：循环体最后一条表达式语句被 lower_stmts_to_block 提升
+                    // 为块 result 时，追加的自增语句会发射在 result 之前 → 体读到
+                    // 已自增的循环变量（for-in `HashSet.add(i)` 落 i+1，MST
+                    // addVertex("${i}") 实锤存入 "2".."7"）。摊平 result 为语句，
+                    // 使发射序为 [体, 自增]。
+                    if let Some(res) = body_block.result.take() {
+                        body_block.stmts.push(CHIRStmt::Expr(*res));
+                    }
                     replace_continue_in_block(&mut body_block, &make_increment);
                     // 在循环体末尾追加 var = var + step
                     body_block.stmts.push(make_increment());
@@ -869,6 +877,42 @@ impl<'a> LoweringContext<'a> {
                     }
                     // w94a：HashSet<用户 Hashable> 的 for-in 改为插入序（对齐 cjc）：
                     // 走 __hashset_iter_array 生成有序快照，再按普通数组迭代。
+                    // w156：Iterable/Collection 接口静态类型的 for-in。典型来源：
+                    // 基类方法 `for (v in getVertexOrdering())` —— 虚派发调用点静态
+                    // 类型为 `Iterable<V>`，覆写实现返回 ArrayList<V>。此前落默认
+                    // 数组路径，把 ArrayList 头当原生数组读 → 空/垃圾迭代。改为与
+                    // Set 接口同构：`iterator()` 虚派发 ladder（用户 wrapper 命中类
+                    // 臂；RT ArrayList/HashSet/数组命中 w156 RT 兜底臂快照），再按
+                    // 迭代器协议循环。
+                    if let Some(crate::ast::Type::Struct(n, a)) = &iter_ty {
+                        let iterable_iface = matches!(
+                            n.as_str(),
+                            "Iterable" | "ReadOnlyIterable" | "Collection" | "ReadOnlyCollection"
+                                | "EquatableCollection"
+                        ) || (self.class_dispatch.iface_names.contains(n)
+                            && (self.class_dispatch.is_subtype(n, "Iterable")
+                                || self.class_dispatch.is_subtype(n, "Collection")));
+                        if iterable_iface && !self.class_dispatch.type_ids.contains_key(n) {
+                            let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
+                            let recv = self.lower_expr(iterable)?;
+                            let it_ty = crate::ast::Type::Struct(
+                                "Iterator".to_string(), vec![elem.clone()],
+                            );
+                            if let Some(it) = self.build_virtual_dispatch_args(
+                                n,
+                                &[elem.clone()],
+                                "iterator",
+                                vec![recv],
+                                it_ty.clone(),
+                                wasm_encoder::ValType::I32,
+                            ) {
+                                let stmt = self.lower_for_iterator(
+                                    var, it, it_ty, body, true,
+                                )?;
+                                return Ok(stmt);
+                            }
+                        }
+                    }
                     let mut set_ord_arr: Option<crate::chir::CHIRExpr> = None;
                     match &iter_ty {
                         // w58c：Range 变量迭代 —— 走 Range 值的 start/end/step/inclusive。
@@ -889,7 +933,10 @@ impl<'a> LoweringContext<'a> {
                         }
                         // w61a：Struct("HashMap",[K,V]) 形态的 for-in（类型注解/
                         // 构造函数推断），此前落入数组迭代而扫错布局。
-                        Some(crate::ast::Type::Struct(n, a)) if n == "HashMap" && a.len() >= 2 => {
+                        // w154c："Map" 接口名同理（形参声明 Map<K,V>）。
+                        Some(crate::ast::Type::Struct(n, a))
+                            if (n == "HashMap" || n == "Map") && a.len() >= 2 =>
+                        {
                             let k_ty = a[0].clone();
                             let v_ty = a[1].clone();
                             let map_chir = self.lower_expr(iterable)?;
@@ -921,9 +968,45 @@ impl<'a> LoweringContext<'a> {
                                 return Ok(stmt);
                             }
                         }
-                        Some(crate::ast::Type::Struct(n, a)) if n == "HashSet" => {
+                        // w154c：`Set<T>` 是接口名——形参/返回值声明为 `Set<String>`
+                        // 时 iter_ty 为 Struct("Set", [...])，此前只匹配 "HashSet"
+                        // 导致落到默认数组路径（元素按 Int64 读出裸指针，哈希表
+                        // 写入垃圾键：UnionFind init 后 contains 全 false）。
+                        // 运行期 Set 表示即 HashSet 实例，按同一路径迭代。
+                        Some(crate::ast::Type::Struct(n, a))
+                            if n == "HashSet"
+                                || n == "Set"
+                                // w154z：用户接口继承 `Set`（`interface US<T> <: Set<T>`）
+                                // 的静态类型接收者同样按 Set 迭代——运行期对象可能是
+                                // 用户 wrapper（US 的实现类）或裸 RT HashSet。此前只有
+                                // 名字恰为 "Set"/"HashSet" 才进本分支，用户接口名落默认
+                                // 数组路径 → 把 wrapper 当数组按 stride 读 → 垃圾元素。
+                                || (self.class_dispatch.iface_names.contains(n)
+                                    && self.class_dispatch.is_subtype(n, "Set")) =>
+                        {
                             let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
                             let set_chir = self.lower_expr(iterable)?;
+                            // w154q：接口名 `Set` 的 for-in 不能把接收者当 RT hashset
+                            // 直调——运行期可能是用户类 wrapper（UnmodifiableSet$DWE 等，
+                            // 有 RTTI 头，直调读垃圾）。改走 `.iterator()` 虚派发
+                            // ladder：wrapper 命中类臂、RT 容器命中 w154o RT 臂；
+                            // 单态化具体类接收者同走（w157b）。具体 HashSet 直调。
+                            if n != "HashSet" {
+                                if let Some(it) = self.build_virtual_dispatch_args(
+                                    "Set", &[elem.clone()], "iterator",
+                                    vec![set_chir.clone()],
+                                    crate::ast::Type::Struct("Iterator".to_string(), vec![elem.clone()]),
+                                    wasm_encoder::ValType::I32,
+                                ) {
+                                    let iter_ty = crate::ast::Type::Struct(
+                                        "Iterator".to_string(), vec![elem.clone()],
+                                    );
+                                    let stmt = self.lower_for_iterator(
+                                        var, it, iter_ty, body, true,
+                                    )?;
+                                    return Ok(stmt);
+                                }
+                            }
                             // 同步 #21：GC HashSet（String/类/接口元素）自带插入序
                             // order 表迭代（lower_for_hashset → lower_for_hashset_gc），
                             // 不走 w94a 的线性快照路径（后者把 GC ref 当 i32 头读）。
@@ -1265,6 +1348,11 @@ impl<'a> LoweringContext<'a> {
                             ),
                         }
                     };
+                    // w154y：同 range for-in——尾表达式 result 先摊平为语句，
+                    // 再追加自增，保证体读到未自增的循环变量。
+                    if let Some(res) = body_block.result.take() {
+                        body_block.stmts.push(CHIRStmt::Expr(*res));
+                    }
                     replace_continue_in_block(&mut body_block, &make_increment);
                     body_block.stmts.push(make_increment());
                     let while_stmt = CHIRStmt::While { cond: cond_expr, body: body_block };
@@ -2229,6 +2317,16 @@ impl<'a> LoweringContext<'a> {
                 let v = args[1].clone();
                 self.lower_hashmap_index_assign(&base_expr, index, value, k, v)
             }
+            // w154u：Struct("Map",[K,V]) 接口注解形态（`Map<K,V>` 解析为
+            // Struct("Map")）同样走发行期 put。此前落原生数组下标写——tuple 值
+            // （BFSShortestPath 的 Map<V,(Float64,?E)>）静默丢弃 → size=0 →
+            // "This Should not happen"。
+            crate::ast::Type::Struct(name, args) if name == "Map" && args.len() == 2
+                && !self.is_user_declared_type_name("Map") => {
+                let k = args[0].clone();
+                let v = args[1].clone();
+                self.lower_hashmap_index_assign(&base_expr, index, value, k, v)
+            }
             // w88c（D1）：class/struct 的 `operator []` **set 形态**（`b[0] = 7`）。
             // 此前落原生数组下标写，把接收者对象当成数组基址写坏其头部（后续读取
             // 抛越界 / 字段被清空）。应降级为 `obj.op_index(i, value)` 调用，保持
@@ -2339,7 +2437,10 @@ impl<'a> LoweringContext<'a> {
             // w108c：浮点键按位型编码（数值截断会串键/丢键）。
             self.encode_container_key(key, &k_ty, false)
         };
-        let val = self.lower_expr(value)?;
+        // w154u：值按映射的值类型降低（lower_expr_expected）——元组值
+        // `(newDist, e)` 落入 (Float64, ?E) 时裸类实例经 w125c 隐式提升包成
+        // Some；此前 lower_expr 按推断类型 (Float64, E) 裸存，读回恒 isNone。
+        let val = self.lower_expr_expected(value, Some(&val_ty))?;
         // w106c：值语义 struct 值按值拷贝后再入表。
         let val = self.copy_container_payload_value(val)?;
         let val = if matches!(val_wasm, wasm_encoder::ValType::F32 | wasm_encoder::ValType::F64) {
@@ -4636,12 +4737,28 @@ impl<'a> LoweringContext<'a> {
             return None;
         }
         // 类走 supertype_args，接口走 iface_parent_args（接口继承关系不在前者）。
+        // w157b：单态实例名（`WSet$Int64`）在 supertype_args/iface_parent_args 中
+        // 通常没有自己的条目（表按**模板**类名登记：`WSet` → [("Set",[T])]）。
+        // 此前直查实例名得到空 edges → 具体类实现 Set/Collection/Iterable 时
+        // for-in 判不出 Iterable，落入通用数组路径按 stride 读字段（垃圾元素）。
+        // 回退到基模板名查表（subst 已由实例实参建立，父类型实参仍能正确代换）。
         let mut edges: Vec<&(String, Vec<crate::ast::Type>)> = Vec::new();
         if let Some(v) = self.class_dispatch.supertype_args.get(n) {
             edges.extend(v.iter());
         }
         if let Some(v) = self.class_dispatch.iface_parent_args.get(n) {
             edges.extend(v.iter());
+        }
+        if edges.is_empty() {
+            let base = n.split('$').next().unwrap_or(n);
+            if base != n {
+                if let Some(v) = self.class_dispatch.supertype_args.get(base) {
+                    edges.extend(v.iter());
+                }
+                if let Some(v) = self.class_dispatch.iface_parent_args.get(base) {
+                    edges.extend(v.iter());
+                }
+            }
         }
         if edges.is_empty() {
             return None;
@@ -4654,8 +4771,19 @@ impl<'a> LoweringContext<'a> {
                 .iter()
                 .map(|t| crate::monomorph::substitute_type(t, subst))
                 .collect();
-            let found = if sup == "Iterator" || sup == "Iterable" {
-                sargs.first().cloned().map(|t| (t, sup == "Iterable"))
+            // w157b：std 容器接口（Set/Collection 族）自身 <: Iterable<T>，但其
+            // 继承链不在 `iface_parent_args`（该表只登记用户接口）。此前从具体
+            // 类上溯命中 `Set` 后 edges 为空 → 判不出 Iterable。把这些 std 接口
+            // 直接视为可迭代终点（元素 = 首个实参）。
+            let std_iterable_sup = matches!(
+                sup.as_str(),
+                "Iterable" | "ReadOnlyIterable" | "Collection" | "ReadOnlyCollection"
+                    | "EquatableCollection" | "Set" | "ReadOnlySet" | "OrderedSet"
+            );
+            let found = if std_iterable_sup {
+                sargs.first().cloned().map(|t| (t, true))
+            } else if sup == "Iterator" {
+                sargs.first().cloned().map(|t| (t, false))
             } else {
                 let ptps = self.class_dispatch.class_type_params.get(sup.as_str());
                 let sub2: std::collections::HashMap<String, crate::ast::Type> = match ptps {
@@ -4721,11 +4849,54 @@ impl<'a> LoweringContext<'a> {
                 {
                     return None;
                 }
-                let cls_dispatch = if *is_iter { "Iterable" } else { "Iterator" };
+                // w157b：具体类局部绑定（`let w = WSet<Int64>(...)`）优先以类名
+                // 派发 iterator()，而不是一律用 "Iterable" 作静态类型。std 容器
+                // 接口继承链（Set <: Collection <: Iterable）不在
+                // class_dispatch.supers 中，"Iterable" 枚举候选会因 is_subtype
+                // 失败而返回空 → 无法降低（此前具体类落通用数组路径的根因之一）。
+                // 接收者静态类型为接口（`let u: Collection<T>`）时沿用该接口名，
+                // 由 build_virtual_dispatch_args 的类臂 + RT 兜底臂分派。
+                let cls_dispatch = if *is_iter {
+                    match iter_ty {
+                        Some(T::Struct(n, args)) => {
+                            if self.class_dispatch.type_ids.contains_key(n)
+                                && !self.class_dispatch.generic_templates.contains(n)
+                            {
+                                n.clone()
+                            } else if self.class_dispatch.generic_templates.contains(n)
+                                && !args.is_empty()
+                            {
+                                crate::monomorph::mangle_name(n, args)
+                            } else if self.class_dispatch.iface_names.contains(n)
+                                || matches!(
+                                    n.as_str(),
+                                    "Iterable" | "ReadOnlyIterable" | "Collection"
+                                        | "ReadOnlyCollection" | "EquatableCollection"
+                                        | "Set" | "ReadOnlySet" | "OrderedSet"
+                                )
+                            {
+                                n.clone()
+                            } else {
+                                "Iterable".to_string()
+                            }
+                        }
+                        _ => match cls.as_deref() {
+                            Some(c)
+                                if self.class_dispatch.type_ids.contains_key(c)
+                                    && !self.class_dispatch.generic_templates.contains(c) =>
+                            {
+                                c.to_string()
+                            }
+                            _ => "Iterable".to_string(),
+                        },
+                    }
+                } else {
+                    "Iterator".to_string()
+                };
                 return Some((
                     elem.clone(),
                     *is_iter,
-                    cls_dispatch.to_string(),
+                    cls_dispatch,
                     vec![elem.clone()],
                     cls.clone(),
                 ));

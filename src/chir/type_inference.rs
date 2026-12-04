@@ -95,6 +95,10 @@ pub struct TypeInferenceContext {
 
     /// 类方法返回类型：class_name → method_name → return_type
     pub class_method_returns: HashMap<String, HashMap<String, Type>>,
+    // w154h：类继承父名（供重载精确签名查找沿继承链上溯）与类泛型形参声明序
+    //（供返回类型 TypeParam 代换按声明顺序对齐接收者实参）。
+    pub class_parents: HashMap<String, String>,
+    pub class_type_params: HashMap<String, Vec<String>>,
 
     /// 当前函数返回类型
     pub current_return_ty: Option<Type>,
@@ -198,6 +202,8 @@ impl TypeInferenceContext {
             static_fields: HashMap::new(),
             lambda_static_class: None,
             class_method_returns: HashMap::new(),
+            class_parents: HashMap::new(),
+            class_type_params: HashMap::new(),
             current_return_ty: None,
             globals: HashMap::new(),
             global_consts: HashMap::new(),
@@ -552,6 +558,13 @@ impl TypeInferenceContext {
                 &class_def.primary_ctor_params,
             );
 
+            // w154h：登记父类名与泛型形参声明序。
+            if let Some(pn) = class_def.extends.clone() {
+                ctx.class_parents.insert(class_def.name.clone(), pn);
+            }
+            ctx.class_type_params
+                .insert(class_def.name.clone(), class_def.type_params.clone());
+
             let mut method_returns = HashMap::new();
             for method in &class_def.methods {
                 let full_name = &method.func.name; // "ClassName.methodName"
@@ -801,6 +814,10 @@ impl TypeInferenceContext {
                 match name.as_str() {
                     "println" | "print" | "eprintln" | "eprint" => Ok(Type::Unit),
                     "readln" => Ok(Type::String),
+                    // w157b：`refEq(a, b)` 是 Object 引用相等内建，返回 Bool。
+                    // 此前落入未知调用兜底 Int32，使内联链 `refEq(a, b).toString()`
+                    // 的接收者被推为整型 → 打印 1/0 而非 cjc 的 true/false。
+                    "refEq" if args.len() == 2 => Ok(Type::Bool),
                     "exit" => Ok(Type::Nothing),
                     "abs" | "min" | "max" if !args.is_empty() => {
                         self.infer_expr(&args[0])
@@ -1094,6 +1111,12 @@ impl TypeInferenceContext {
                     // 内层下标才能走 __arraylist_get。
                     Type::Map(_, v) => Ok((*v).clone()),
                     Type::Struct(n, args) if n == "HashMap" && args.len() == 2 => {
+                        Ok(args[1].clone())
+                    }
+                    // w154u：`Map<K,V>` 接口注解形态（Struct("Map")）下标读值类型
+                    // 同 HashMap。缺失时落 `_ => Int64`，内联算术/toString 链
+                    // （`(m[k] * 2.0).toString()`）按整型路径截断浮点值。
+                    Type::Struct(n, args) if n == "Map" && args.len() == 2 => {
                         Ok(args[1].clone())
                     }
                     // w67c（D8）：ArrayList/LinkedList/ArrayStack 下标返回元素类型。
@@ -1524,16 +1547,32 @@ impl TypeInferenceContext {
             _ => return ret,
         };
         let mut names: Vec<String> = Vec::new();
-        collect_tp_names_infer(&ret, &mut names);
         let key = format!("{}.{}", base, method);
         let key_arity = format!("{}.{}${}", base, method, arity);
+        let mut sig_params_tps: Vec<String> = Vec::new();
         if let Some(sig) = self
             .functions
             .get(&key)
             .or_else(|| self.functions.get(&key_arity))
         {
             for p in sig.params.iter().skip(1) {
-                collect_tp_names_infer(p, &mut names);
+                collect_tp_names_infer(p, &mut sig_params_tps);
+            }
+        }
+        collect_tp_names_infer(&ret, &mut names);
+        // w154h：多形参类的返回类型代换须按声明顺序（如 AbstractBaseGraph<V, E> 的
+        // addEdge 返回 ?E —— ret 侧先收集到 [E]、params 侧收集到 [V]，直接 zip 会
+        // 把 E↔String、V↔DefaultWeightedEdge<String> 错位）。有类声明序表时按声明
+        // 顺序重排；无表（extend 接收者等）保持旧序。
+        if let Some(decl) = self.class_type_params.get(base) {
+            if !decl.is_empty() {
+                names = decl
+                    .iter()
+                    .filter(|d| {
+                        names.iter().any(|x| x == *d) || sig_params_tps.iter().any(|x| x == *d)
+                    })
+                    .cloned()
+                    .collect();
             }
         }
         if names.len() != oargs.len() {
@@ -1651,11 +1690,19 @@ impl TypeInferenceContext {
             return Ok(Type::String);
         }
         // w81c(R7)：数值接收者的 Comparable<T>.compare 返回 Ordering 枚举（i32 编码）。
+        // w154y：浮点与 Rune 接收者的 Comparable<T>.compare 同样返回 Ordering
+        // 枚举（i32 编码 0=LT/1=EQ/2=GT），与 lower_expr 的
+        // lower_float_compare / lower_numeric_compare 一致。此前浮点/Rune 不在
+        // 列表中，落到通用 fallback 推断为 Int64 —— λ 返回类型按 Int64 合成，
+        // 体内 compare 结果被 i32→i64 扩展；而 sortBy 的 call_indirect 按
+        // (T,T)->Ordering 期望 i32 → 运行期 indirect call type mismatch。
         if matches!(
             obj_ty,
             Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
                 | Type::IntNative | Type::UInt8 | Type::UInt16 | Type::UInt32
                 | Type::UInt64 | Type::UIntNative
+                | Type::Float16 | Type::Float32 | Type::Float64
+                | Type::Rune
         ) && method == "compare"
             && _args.len() == 1
         {
@@ -1751,6 +1798,36 @@ impl TypeInferenceContext {
                 _ => {}
             }
         }
+        // w154：接口注解形态 Struct("Map",[K,V]) / Struct("Set",[E]) 与 Type::Map /
+        // Struct("HashSet") 同义（声明/字段/形参注解走解析器 Struct 表示）。此前该
+        // 形态无方法返回匹配 → getOrThrow 等链式外层按默认标量推断 → 链断裂。
+        if let Type::Struct(n, a) = obj_ty {
+            if n == "Map" && a.len() == 2 {
+                match method {
+                    "keys" => return Ok(Type::Array(Box::new(a[0].clone()))),
+                    "values" => return Ok(Type::Array(Box::new(a[1].clone()))),
+                    "get" | "remove" | "addIfAbsent" => {
+                        return Ok(Type::Option(Box::new(a[1].clone())))
+                    }
+                    "contains" | "containsKey" | "isEmpty" => return Ok(Type::Bool),
+                    "size" => return Ok(Type::Int64),
+                    "put" | "add" | "clear" => return Ok(Type::Unit),
+                    "clone" => return Ok(obj_ty.clone()),
+                    "toArray" => return Ok(Type::Array(Box::new(a[1].clone()))),
+                    _ => {}
+                }
+            }
+            if n == "Set" && a.len() == 1 {
+                match method {
+                    "contains" | "isEmpty" => return Ok(Type::Bool),
+                    "size" => return Ok(Type::Int64),
+                    "add" | "clear" | "remove" => return Ok(Type::Unit),
+                    "clone" => return Ok(obj_ty.clone()),
+                    "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
+                    _ => {}
+                }
+            }
+        }
         // w56d: Struct("HashMap",[K,V]) 形态（type_ctx 对构造函数的默认推断）
         if let Type::Struct(n, a) = obj_ty {
             if n == "HashMap" && a.len() >= 2 {
@@ -1773,7 +1850,10 @@ impl TypeInferenceContext {
             }
             // w65d：ArrayList / HashSet / StringBuilder 容器方法返回类型。
             match n.as_str() {
-                "ArrayList" if a.len() == 1 => match method {
+                // w158c：LinkedList/ArrayStack 与 ArrayList 同一运行时布局，迭代器
+                // 返回类型同步（此前独立 `list.iterator()` 落通用 fallback → Int64，
+                // for-in/局部 `let it = x.iterator()` 按标量读，迭代产出垃圾 0 元素）。
+                "ArrayList" | "LinkedList" | "ArrayStack" if a.len() == 1 => match method {
                     "clone" | "slice" => return Ok(obj_ty.clone()),
                     // w134b：cjc 1.0.5 的 ArrayList.get 返回 Option<T>。
                     "get" => return Ok(Type::Option(Box::new(a[0].clone()))),
@@ -1810,6 +1890,13 @@ impl TypeInferenceContext {
                         };
                         return Ok(Type::Struct("ArrayList".to_string(), vec![u]));
                     }
+                    // w158b：独立 `x.iterator()` → 迭代器值对象 `Iterator<T>`。
+                    "iterator" => {
+                        return Ok(Type::Struct(
+                            "Iterator".to_string(),
+                            vec![a[0].clone()],
+                        ))
+                    }
                     // 任务包 #4（2.1b）：--gc 下这些方法返回真实元素类型。
                     "get" | "remove" if self.gc_mode => return Ok(a[0].clone()),
                     "first" | "last" if self.gc_mode => {
@@ -1826,6 +1913,14 @@ impl TypeInferenceContext {
                     // w131c：HashSet.contains 返回 Bool（此前 fallback Int64）。
                     "contains" => return Ok(Type::Bool),
                     "removeIf" | "retain" => return Ok(Type::Unit),
+                    // w158b：独立 `set.iterator()` → 迭代器值对象 `Iterator<T>`
+                    // （此前 fallback Int64，局部迭代器 next() 恒空）。
+                    "iterator" => {
+                        return Ok(Type::Struct(
+                            "Iterator".to_string(),
+                            vec![a[0].clone()],
+                        ))
+                    }
                     _ => {}
                 },
                 "StringBuilder" => match method {
@@ -1963,6 +2058,23 @@ impl TypeInferenceContext {
                 _ => vec![obj_type_name.to_string()],
             };
             for n in &names {
+                // w154h：重载方法按「实参个数+1（含接收者）」沿继承链查 functions
+                // 精确签名。class_method_returns 每方法名只存一条（类方法收集中
+                // insert 后者覆盖前者），重载时 2 参版本返回类型被 3 参版本覆盖
+                //（AbstractBaseGraph.addEdge(V,V):?E 被 addEdge(V,V,E):Bool 覆盖）
+                // → `g.addEdge(s,t).getOrThrow()` 的 receiver 类型误判为 Bool，
+                // getOrThrow 的 Option 内建臂不命中 → 内层调用被静默丢弃（cjgrapht
+                // driver 六次 addEdge 全部消失）。
+                let mut ancestor: Option<&String> = Some(n);
+                while let Some(cur) = ancestor {
+                    let exact_key = format!("{}.{}${}", cur, method, _args.len() + 1);
+                    if let Some(sig) = self.functions.get(&exact_key) {
+                        return Ok(self.subst_ret_with_receiver(
+                            sig.return_ty.clone(), obj_ty, cur, method, _args.len(),
+                        ));
+                    }
+                    ancestor = self.class_parents.get(cur);
+                }
                 if let Some(methods) = self.class_method_returns.get(n) {
                     if let Some(ret_ty) = methods.get(method) {
                         return Ok(self.subst_ret_with_receiver(

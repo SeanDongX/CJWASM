@@ -1532,6 +1532,7 @@ mod w56a_tests {
             functions: vec![func],
             structs: vec![],
             classes: vec![],
+            class_ids: std::collections::HashMap::new(),
             enums: vec![],
             globals: vec![],
             gc: false,

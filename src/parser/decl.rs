@@ -977,7 +977,9 @@ impl Parser {
 
         // 解析 import 语句
         while self.check(&Token::Import) {
-            imports.push(self.parse_import(Visibility::Private)?);
+            let imp = self.parse_import(Visibility::Private)?;
+            self.note_import(&imp);
+            imports.push(imp);
         }
 
         // A 章 translationUnit 文法：顶层声明之间必须有 end（换行或分号）分隔。
@@ -1549,7 +1551,9 @@ impl Parser {
                                 "import 必须位于所有顶层声明之前（preamble）".to_string(),
                             ));
                         }
-                        imports.push(self.parse_import(visibility.clone())?);
+                        let imp = self.parse_import(visibility.clone())?;
+                        self.note_import(&imp);
+                        imports.push(imp);
                     }
                     // 单文件多 package 分段规格（harness 的 SEPARATE-FILE 用例）：
                     // 忽略后续 package 声明，各段并入同一模块继续解析。

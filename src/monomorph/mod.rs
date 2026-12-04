@@ -177,6 +177,28 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
             // 保留未被函数重写表命中的类型实参，供 CHIR lowering 解析到单态化
             // 类 `Gen$Int64.of`（否则类型实参丢失，只能落到泛型模板方法）。
             // 泛型函数调用命中 func_rewrites 时仍清空 type_args（行为不变）。
+            // w156：泛型类前缀静态方法调用 `Graphs<V,E>.getOppositeVertex(...)`
+            // —— parser 折叠为 `Call{name:"Graphs", type_args:[V,E], args:[]}`。
+            // 单态体里类型实参已代入具体类型（如 [String, DWE]），但 `Graphs` 只
+            // 作为静态方法 owner 被扫描（进 method_insts/func_insts），其类实例
+            // 名 `Graphs$String$DWE` 未必在 `class_insts` 中 → `struct_rewrites`
+            // 无该键。此前落到下方 `None => (name, None)` 把**类型实参清空** →
+            // CHIR lowering 的 `try_lower_generic_static_type_method` 因无实参而
+            // 返 None，最终整条调用被静默降为 0/零值（GraphWalk.getVertexList 的
+            // `Graphs<V,E>.getOppositeVertex` 返回空串 → dijkstra path=A,,,）。
+            // 修法：name 是泛型类（struct_rewrites 中存在其任一实例键）且实参
+            // 无未绑定 TypeParam 时，**保留具体类型实参**，交由 lowering 用
+            // `mangle_name` 拼出 `Name$Args.method` 解析到已有的方法实例。
+            let class_prefix_call = args.is_empty()
+                && named_args.is_empty()
+                && concrete_tas
+                    .as_ref()
+                    .map(|tas| !tas.iter().any(contains_type_param))
+                    .unwrap_or(false)
+                && rewrites
+                    .struct_rewrites
+                    .keys()
+                    .any(|(n, _)| n == &name);
             let (new_name, new_type_args) = match concrete_tas.as_ref() {
                 Option::Some(tas) => match rewrites
                     .func_rewrites
@@ -209,6 +231,8 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                             .get(&(name.clone(), tas.clone()))
                         {
                             Option::Some(rw) => (rw.clone(), Option::None),
+                            // w156：泛型类前缀静态调用保留具体类型实参（见上）。
+                            Option::None if class_prefix_call => (name, Option::Some(tas.clone())),
                             Option::None => (name, Option::None),
                         },
                     },
@@ -253,6 +277,22 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                 },
             }
         }
+        // w154c：Invoke（`f(args)` 函数值调用，含 ctor 委派 `this(...)`）此前无
+        // 分支，落入默认 `other => other.clone()`——实参不做类型代入。AbstractBaseGraph
+        // 的次构造函数委派 `this(..., FastLookupGraphSpecificsStrategy<V, E>())` 中
+        // 的 ConstructorCall type_args 保持 TypeParam → w76a 收集守卫拒收 → 策略类
+        // 无单态化副本 → 调用点解析失败落零值（indirect call type mismatch）。
+        Invoke { callee, args, named_args } => Invoke {
+            callee: Box::new(substitute_expr(*callee, subst, rewrites)),
+            args: args
+                .into_iter()
+                .map(|a| substitute_expr(a, subst, rewrites))
+                .collect(),
+            named_args: named_args
+                .into_iter()
+                .map(|(n, e)| (n, substitute_expr(e, subst, rewrites)))
+                .collect(),
+        },
         StructInit {
             name,
             type_args: ta_opt,
@@ -1118,7 +1158,9 @@ fn collect_instantiations(
     /// 跳过模板 → for-in 的 `next()` 回退到内建数组迭代器三元组布局（越界读）。
     fn scan_body_insts(
         body: &[Stmt],
+        params: &[Param],
         subst: &HashMap<String, Type>,
+        program: &Program,
         gf: &std::collections::HashMap<String, usize>,
         gs: &std::collections::HashMap<String, usize>,
         ge: &std::collections::HashMap<String, usize>,
@@ -1128,7 +1170,83 @@ fn collect_instantiations(
         ei: &mut HashSet<(String, Vec<Type>)>,
         ci: &mut HashSet<(String, Vec<Type>)>,
     ) {
+        // w155c：本方法体可见的局部静态类型（形参 + 带注解的 let/var/const，
+        // 已代入外层类实例的类型实参）。供无显式类型实参的泛型类构造点推断
+        // 类级类型实参（`SpanningTreeImpl<E>(edges, weight)` 的 `edges` 是
+        // 形参/局部 `Set<E>`，代入后 `Set<DWE>` → 推出 E=DWE）。
+        let mut locals: HashMap<String, Type> = HashMap::new();
+        for p in params {
+            locals.insert(p.name.clone(), substitute_type(&p.ty, subst));
+        }
+        fn collect_let_tys(
+            body: &[Stmt],
+            subst: &HashMap<String, Type>,
+            out: &mut HashMap<String, Type>,
+        ) {
+            for s in body {
+                match s {
+                    Stmt::Let { pattern, ty: Option::Some(t), .. }
+                    | Stmt::Var { pattern, ty: Option::Some(t), .. } => {
+                        if let Pattern::Binding(n) = pattern {
+                            out.insert(n.clone(), substitute_type(t, subst));
+                        }
+                    }
+                    Stmt::Const { name, ty: Option::Some(t), .. } => {
+                        out.insert(name.clone(), substitute_type(t, subst));
+                    }
+                    Stmt::While { body, .. }
+                    | Stmt::DoWhile { body, .. }
+                    | Stmt::For { body, .. }
+                    | Stmt::Loop { body }
+                    | Stmt::UnsafeBlock { body }
+                    | Stmt::WhileLet { body, .. } => collect_let_tys(body, subst, out),
+                    _ => {}
+                }
+            }
+        }
+        collect_let_tys(body, subst, &mut locals);
         let mut visit = |e: &Expr| {
+            // w155c：无显式类型实参的泛型类构造（`Ctor(a, b)`，parser 给
+            // type_args=None）。此前该类实例从不进入 class_insts（模板无单态化
+            // 副本）：构造点退回 StructNew 模板布局、接口虚派发无候选（方法调用
+            // 恒零值），且字段按声明序而非 ctor 形参序写入（值互换）。此处按
+            // 构造形参 × 实参静态类型（形参/局部注解，已代入 subst）推断类级
+            // 类型实参，把具体实例并入收集集。
+            if let Expr::ConstructorCall {
+                name, type_args: Option::None, args, named_args,
+            } = e
+            {
+                if let Option::Some(def) = program
+                    .classes
+                    .iter()
+                    .find(|c| &c.name == name && !c.type_params.is_empty())
+                {
+                    let init_sets: Vec<&Vec<Param>> = def
+                        .init
+                        .iter()
+                        .map(|i| &i.params)
+                        .chain(def.inits.iter().map(|i| &i.params))
+                        .collect();
+                    if let Option::Some(ps) = init_sets
+                        .into_iter()
+                        .find(|ps| ps.len() == args.len() + named_args.len())
+                    {
+                        if let Option::Some(tas) = infer_tas_for_params_ctx(
+                            &def.type_params,
+                            ps,
+                            args,
+                            named_args,
+                            &locals,
+                            &HashMap::new(),
+                        ) {
+                            if !tas.iter().any(contains_type_param) {
+                                ci.insert((name.clone(), tas));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             let promoted: Option<Expr> = match e {
                 Expr::Call { name, type_args: Option::Some(tas), .. } => {
                     Option::Some(Expr::Call {
@@ -1671,6 +1789,18 @@ fn collect_instantiations(
         }
     }
 
+    // w154c：类 supertype_args 快照（供隐式构造推断沿实现类→父接口取实参）。
+    // 值携带本类 type_params，供 adapt_supertype 链式上溯时按形参名代换。
+    let supers_map: HashMap<String, (Vec<String>, Vec<(String, Vec<Type>)>)> = program
+        .classes
+        .iter()
+        .map(|c| {
+            (
+                c.name.clone(),
+                (c.type_params.clone(), c.supertype_args.clone()),
+            )
+        })
+        .collect();
     // P3.1: 预构建泛型函数定义缓存（克隆所需数据，避免与后续借用冲突）
     let gf_defs: Vec<GenericFnDef> = program
         .functions
@@ -1799,8 +1929,9 @@ fn collect_instantiations(
                         .iter()
                         .find(|p| p.len() == args.len() + named_args.len())
                     {
-                        if let Some(tas) = infer_tas_for_params(
-                            &c.type_params, params, args, named_args)
+                        if let Some(tas) = infer_tas_for_params_ctx(
+                            &c.type_params, params, args, named_args,
+                            &locals, &supers_map)
                         {
                             class_insts.insert((name.clone(), tas));
                         }
@@ -1828,7 +1959,7 @@ fn collect_instantiations(
                     return;
                 };
                 if let Some(tas) =
-                    infer_tas_for_params(&sd.type_params, params, args, named_args)
+                    infer_tas_for_params_ctx(&sd.type_params, params, args, named_args, &locals, &supers_map)
                 {
                     struct_insts.insert((name.clone(), tas));
                 }
@@ -2049,7 +2180,9 @@ fn collect_instantiations(
                 for m in &def.methods {
                     scan_body_insts(
                         &m.func.body,
+                        &m.func.params,
                         &subst,
+                        program,
                         &generic_functions,
                         &generic_structs,
                         &generic_enums,
@@ -2063,7 +2196,9 @@ fn collect_instantiations(
                 if let Some(init) = &def.init {
                     scan_body_insts(
                         &init.body,
+                        &init.params,
                         &subst,
+                        program,
                         &generic_functions,
                         &generic_structs,
                         &generic_enums,
@@ -2077,7 +2212,9 @@ fn collect_instantiations(
                 for init in &def.inits {
                     scan_body_insts(
                         &init.body,
+                        &init.params,
                         &subst,
+                        program,
                         &generic_functions,
                         &generic_structs,
                         &generic_enums,
@@ -2094,7 +2231,9 @@ fn collect_instantiations(
                             vec![Stmt::Expr(d.clone())];
                         scan_body_insts(
                             &body,
+                            &[],
                             &subst,
+                            program,
                             &generic_functions,
                             &generic_structs,
                             &generic_enums,
@@ -2338,6 +2477,73 @@ fn contains_type_param(ty: &Type) -> bool {
         Type::Function { params, ret } => {
             params.iter().any(contains_type_param)
                 || ret.as_ref().as_ref().map(contains_type_param).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// w154c：类型实参名表——各泛型定义的类型参数名全集 + 非泛型类型名全集。
+/// 解析器把泛型体内的裸类型形参记为 `Struct("V", [])`（w88c 口径），
+/// `contains_type_param` 只查 `Type::TypeParam` 存在盲区：模板体内的
+/// `Graphs<V,E>` 前缀调用实参为 [Struct("V",[]), Struct("E",[])]，守卫放行
+/// → 合成伪单态化 `Graphs$V$E`（方法体接收者类型未解析 → 非法 wasm）。
+/// 宽松判定把「与某泛型定义形参同名、且不是真实类型名的空实参 Struct」
+/// 视为未绑定形参。
+pub(crate) fn tp_name_tables(program: &Program) -> (HashSet<String>, HashSet<String>) {
+    let mut tps: HashSet<String> = HashSet::new();
+    for c in &program.classes {
+        if !c.type_params.is_empty() {
+            tps.extend(c.type_params.iter().cloned());
+        }
+    }
+    for s in &program.structs {
+        if !s.type_params.is_empty() {
+            tps.extend(s.type_params.iter().cloned());
+        }
+    }
+    for e in &program.enums {
+        if !e.type_params.is_empty() {
+            tps.extend(e.type_params.iter().cloned());
+        }
+    }
+    for f in &program.functions {
+        if !f.type_params.is_empty() {
+            tps.extend(f.type_params.iter().cloned());
+        }
+    }
+    let real: HashSet<String> = program
+        .classes
+        .iter()
+        .map(|c| c.name.clone())
+        .chain(program.structs.iter().map(|s| s.name.clone()))
+        .chain(program.enums.iter().map(|e| e.name.clone()))
+        .chain(program.interfaces.iter().map(|i| i.name.clone()))
+        .collect();
+    (tps, real)
+}
+
+pub(crate) fn contains_type_param_loose(
+    ty: &Type,
+    tps: &HashSet<String>,
+    real: &HashSet<String>,
+) -> bool {
+    match ty {
+        Type::TypeParam(_) => true,
+        Type::Struct(n, args) if args.is_empty() && tps.contains(n) && !real.contains(n) => true,
+        Type::Struct(_, args) => args.iter().any(|t| contains_type_param_loose(t, tps, real)),
+        Type::Array(i) | Type::VArray(i, _) | Type::Option(i) | Type::Slice(i) => {
+            contains_type_param_loose(i, tps, real)
+        }
+        Type::Map(k, v) => {
+            contains_type_param_loose(k, tps, real) || contains_type_param_loose(v, tps, real)
+        }
+        Type::Result(ok, err) => {
+            contains_type_param_loose(ok, tps, real) || contains_type_param_loose(err, tps, real)
+        }
+        Type::Tuple(ts) => ts.iter().any(|t| contains_type_param_loose(t, tps, real)),
+        Type::Function { params, ret } => {
+            params.iter().any(|t| contains_type_param_loose(t, tps, real))
+                || matches!(&**ret, Some(r) if contains_type_param_loose(r, tps, real))
         }
         _ => false,
     }
@@ -2793,22 +2999,132 @@ fn infer_tas_for_params(
     args: &[Expr],
     named_args: &[(String, Expr)],
 ) -> Option<Vec<Type>> {
+    infer_tas_for_params_ctx(tps, params, args, named_args, &HashMap::new(), &HashMap::new())
+}
+
+/// w154c：实参为局部变量（`DijkstraShortestPath(g, Float64.Inf)` 的 `g`）时，
+/// 经 P3.1 locals 表推断实参类型；实参类型是形参声明类型的**实现类/子类型**
+/// （形参 `Graph<V,E>`、实参 `DirectedWeightedPseudograph<String,..>`）时沿
+/// supertype_args 上取父接口实参再统一。此前只用字面量推断且要求类型名精确
+/// 相等 → 隐式泛型类构造的实例从不收集（类无单态化副本，调用落零值）。
+fn infer_tas_for_params_ctx(
+    tps: &[String],
+    params: &[Param],
+    args: &[Expr],
+    named_args: &[(String, Expr)],
+    locals: &HashMap<String, Type>,
+    supers: &HashMap<String, (Vec<String>, Vec<(String, Vec<Type>)>)>,
+) -> Option<Vec<Type>> {
     let mut bindings: HashMap<String, Type> = HashMap::new();
     for (param, arg) in params.iter().zip(args.iter()) {
-        if let Some(at) = infer_static_arg_ast_type(arg) {
-            unify_static_tp(&param.ty, &at, &mut bindings);
+        if let Some(mut at) = infer_static_arg_ast_type(arg).or_else(|| match arg {
+            Expr::Var(n) => locals.get(n).cloned(),
+            _ => None,
+        }) {
+            // 形参类型中裸形参名（解析器记为 Struct("V",[])）规范为 TypeParam，
+            // 使 unify_static_tp 的 TypeParam 臂能绑定（Graph<V,E> → Graph<TP>）。
+            let pty = canon_bare_tps(&param.ty, tps);
+            if let Some(adapted) = adapt_supertype(&at, &pty, supers) {
+                at = adapted;
+            }
+            unify_static_tp(&pty, &at, &mut bindings);
         }
     }
     for (n, arg) in named_args {
         if let Some(param) = params.iter().find(|p| &p.name == n) {
-            if let Some(at) = infer_static_arg_ast_type(arg) {
-                unify_static_tp(&param.ty, &at, &mut bindings);
+            if let Some(mut at) = infer_static_arg_ast_type(arg).or_else(|| match arg {
+                Expr::Var(n2) => locals.get(n2).cloned(),
+                _ => None,
+            }) {
+                let pty = canon_bare_tps(&param.ty, tps);
+                if let Some(adapted) = adapt_supertype(&at, &pty, supers) {
+                    at = adapted;
+                }
+                unify_static_tp(&pty, &at, &mut bindings);
             }
         }
     }
     let inferred: Option<Vec<Type>> =
         tps.iter().map(|tp| bindings.get(tp).cloned()).collect();
     inferred.filter(|v| !v.iter().any(contains_type_param))
+}
+
+/// 形参类型中裸形参名规范化：解析器把 `V` 记为 `Struct("V",[])`，而
+/// unify_static_tp 只认 `Type::TypeParam` 臂绑定；沿容器递归把本泛型的
+/// 形参名（无实参 Struct 形态）改写为 TypeParam。
+fn canon_bare_tps(ty: &Type, tps: &[String]) -> Type {
+    match ty {
+        Type::Struct(n, args) if args.is_empty() && tps.contains(n) => {
+            Type::TypeParam(n.clone())
+        }
+        Type::Array(t) => Type::Array(Box::new(canon_bare_tps(t, tps))),
+        Type::Option(t) => Type::Option(Box::new(canon_bare_tps(t, tps))),
+        Type::Slice(t) => Type::Slice(Box::new(canon_bare_tps(t, tps))),
+        Type::Map(k, v) => Type::Map(
+            Box::new(canon_bare_tps(k, tps)),
+            Box::new(canon_bare_tps(v, tps)),
+        ),
+        Type::Tuple(ts) => {
+            Type::Tuple(ts.iter().map(|t| canon_bare_tps(t, tps)).collect())
+        }
+        Type::Struct(n, args) => Type::Struct(
+            n.clone(),
+            args.iter().map(|t| canon_bare_tps(t, tps)).collect(),
+        ),
+        Type::Function { params, ret } => Type::Function {
+            params: params.iter().map(|t| canon_bare_tps(t, tps)).collect(),
+            ret: Box::new(match ret.as_ref() {
+                Some(r) => Some(canon_bare_tps(r, tps)),
+                None => None,
+            }),
+        },
+        _ => ty.clone(),
+    }
+}
+
+/// 实参类型与形参声明头部不同名（实现类 vs 接口）时，沿 supertype_args
+/// 链式上溯取形参头部类型的实参（如 DirectedWeightedPseudograph<String,
+/// DWE<String>> 对 Graph<V,E> 形参：DWP → DirectedPseudograph →
+/// AbstractBaseGraph → Graph，每跳将当前具体实参按本类 type_params 代换
+/// 进父条目，父条目实参以本类形参名书写）。
+fn adapt_supertype(
+    at: &Type,
+    formal: &Type,
+    supers: &HashMap<String, (Vec<String>, Vec<(String, Vec<Type>)>)>,
+) -> Option<Type> {
+    let (Type::Struct(cn, cargs), Type::Struct(pn, _)) = (at, formal) else {
+        return None;
+    };
+    if cn == pn {
+        return None;
+    }
+    // BFS 上溯：队列项 (类名, 当前具体实参)；命中目标头即返回。
+    let mut queue: Vec<(String, Vec<Type>)> = vec![(cn.clone(), cargs.clone())];
+    let mut hops = 0usize;
+    while let Some((cur_name, cur_args)) = queue.pop() {
+        hops += 1;
+        if hops > 16 || cur_name == *pn {
+            if cur_name == *pn {
+                return Some(Type::Struct(cur_name, cur_args));
+            }
+            return None;
+        }
+        let Some((tps, parents)) = supers.get(&cur_name) else {
+            continue;
+        };
+        let mut subst: HashMap<String, Type> = HashMap::new();
+        for (tp, concrete) in tps.iter().zip(cur_args.iter()) {
+            subst.insert(tp.clone(), concrete.clone());
+        }
+        for (parent_name, pargs) in parents {
+            let substituted: Vec<Type> = pargs
+                .iter()
+                .map(|t| substitute_type(t, &subst))
+                .collect();
+            queue.push((parent_name.clone(), substituted));
+        }
+    }
+    None
 }
 
 /// w138c：无显式类型实参的泛型函数调用 → 单态化名。按可直接定型的实参
@@ -3131,6 +3447,7 @@ fn scan_iface_static_owner_calls(
     program: &Program,
     method_insts: &mut HashSet<(String, Vec<Type>)>,
     owner_calls: &mut Vec<IfaceStaticOwnerCall>,
+    class_owner_insts: &mut Vec<(String, Vec<Type>)>,
 ) {
     let mut locals: HashMap<String, Type> = HashMap::new();
     for p in params {
@@ -3238,6 +3555,59 @@ fn scan_iface_static_owner_calls(
             }
             return;
         }
+        // w154r：泛型类静态方法臂。接口链未匹配（owner=类）且 owner 是泛型类
+        // 时，按同类 static 方法形参 × 实参静态类型推断 owner 类型实参，登记
+        // owner 类实例——特化后 `Graphs$Args.getOppositeVertex` 进 func_indices，
+        // lowering 的裸类静态解析臂（try_lower_bare_generic_class_static_call）
+        // 即可解析。仅登记不改写调用点（保守：AST 保持裸形态）。
+        if owner_args.iter().any(contains_type_param) {
+            return;
+        }
+        let Some(cls) = program.classes.iter().find(|c| {
+            c.name == owner && !c.type_params.is_empty()
+                // 裸 owner（owner_args 空）不约束 arity；显式 owner 须长度一致。
+                && (owner_args.is_empty() || c.type_params.len() == owner_args.len())
+        }) else {
+            return;
+        };
+        let arity = args.len() + named_args.len();
+        let Some(m) = cls.methods.iter().find(|m| {
+            m.is_static
+                && m.func.type_params.is_empty()
+                && m.func
+                    .name
+                    .rsplit('.')
+                    .next()
+                    .map_or(false, |s| s == method)
+                && (m.func.params.len() == arity
+                    || (m.func.params.len() > arity
+                        && m.func.params[arity..].iter().all(|p| p.default.is_some())))
+        }) else {
+            return;
+        };
+        let owner_args2: Vec<Type> = if owner_args.is_empty() {
+            // 裸 owner：形参（类级类型参数）× 实参静态类型统一推断。
+            let mut bindings: HashMap<String, Type> = HashMap::new();
+            for (p, a) in m.func.params.iter().zip(args.iter()) {
+                let pty = canon_bare_tps(&p.ty, &cls.type_params);
+                if let Some(at) = deep_expr_ast_ty(a, &locals, program)
+                    .or_else(|| infer_static_arg_ast_type(a))
+                {
+                    unify_static_tp(&pty, &at, &mut bindings);
+                }
+            }
+            let mut tas: Vec<Type> = Vec::new();
+            for tp in &cls.type_params {
+                match bindings.get(tp) {
+                    Some(t) if !contains_type_param(t) => tas.push(t.clone()),
+                    _ => return,
+                }
+            }
+            tas
+        } else {
+            owner_args.clone()
+        };
+        class_owner_insts.push((owner.clone(), owner_args2));
     };
     for s in body {
         s.walk(&mut visit);
@@ -3253,6 +3623,7 @@ fn expand_iface_static_owner_calls_from_func_insts(
     func_insts: &HashSet<(String, Vec<Type>)>,
     method_insts: &mut HashSet<(String, Vec<Type>)>,
     owner_calls: &mut Vec<IfaceStaticOwnerCall>,
+    class_owner_insts: &mut Vec<(String, Vec<Type>)>,
 ) {
     let empty = RewriteMap {
         func_rewrites: HashMap::new(),
@@ -3302,7 +3673,184 @@ fn expand_iface_static_owner_calls_from_func_insts(
                 is_inout: p.is_inout,
             })
             .collect();
-        scan_iface_static_owner_calls(&body, &sub_params, program, method_insts, owner_calls);
+        scan_iface_static_owner_calls(&body, &sub_params, program, method_insts, owner_calls, class_owner_insts);
+    }
+}
+
+/// w154j：泛型**类**实例的方法体/构造体/字段默认值中的泛型接口静态方法
+/// 调用补收集（镜像 `expand_iface_static_owner_calls_from_func_insts`）。
+///
+/// 此前只对泛型**函数**实例体按代入后的类型实参重扫；泛型类方法体在模板
+/// 扫描时 owner 实参仍是 `TypeParam`，被 `scan_iface_static_owner_calls` 的
+/// 守卫跳过。典型：`AbstractBaseGraph<V,E>.vertexSet` 内的
+/// `UnmodifiableSet<V>.from(specifics.getVertexSet())` —— 当 V 已单态化为
+/// String 时 `UnmodifiableSet$String.from` 从不合成，CHIR 调用点解析不到
+/// 实现后连同实参整体丢弃（内层 getVertexSet 不执行），运行期 vertexSet()
+/// 恒为空集（size=0 / containsVertex=false）。
+fn expand_iface_static_owner_calls_from_class_insts(
+    program: &Program,
+    class_insts: &HashSet<(String, Vec<Type>)>,
+    method_insts: &mut HashSet<(String, Vec<Type>)>,
+    owner_calls: &mut Vec<IfaceStaticOwnerCall>,
+    ctor_out: &mut Vec<(String, Vec<Type>)>,
+    class_owner_insts: &mut Vec<(String, Vec<Type>)>,
+) {
+    let empty = RewriteMap {
+        func_rewrites: HashMap::new(),
+        struct_rewrites: HashMap::new(),
+        struct_pattern_rewrites: HashMap::new(),
+        method_renames: HashMap::new(),
+        bare_static_renames: HashMap::new(),
+        // 保留泛型接口 owner 的类型实参（`I<T>` 代入 T 后仍为 `I<Int64>`）。
+        iface_prefix_names: program
+            .interfaces
+            .iter()
+            .filter(|i| !i.type_params.is_empty())
+            .map(|i| i.name.clone())
+            .collect(),
+        generic_fn_defs: HashMap::new(),
+    };
+    let mut insts: Vec<&(String, Vec<Type>)> = class_insts.iter().collect();
+    insts.sort_by_cached_key(|(n, a)| mangle_name(n, a));
+    for (name, args) in insts {
+        let Some(c) = program
+            .classes
+            .iter()
+            .find(|c| &c.name == name && c.type_params.len() == args.len())
+        else {
+            continue;
+        };
+        if c.type_params.is_empty() || args.iter().any(contains_type_param) {
+            continue;
+        }
+        let subst: HashMap<String, Type> = c
+            .type_params
+            .iter()
+            .cloned()
+            .zip(args.iter().cloned())
+            .collect();
+        let sub_body = |body: &[Stmt]| -> Vec<Stmt> {
+            body.iter()
+                .cloned()
+                .map(|s| substitute_stmt(s, &subst, &empty))
+                .collect()
+        };
+        let sub_params = |params: &[Param]| -> Vec<Param> {
+            params
+                .iter()
+                .map(|p| Param {
+                    name: p.name.clone(),
+                    ty: substitute_type(&p.ty, &subst),
+                    default: None,
+                    variadic: p.variadic,
+                    is_named: p.is_named,
+                    is_inout: p.is_inout,
+                })
+                .collect()
+        };
+        for m in &c.methods {
+            let body = sub_body(&m.func.body);
+            // w154r：合成 `this` 形参（代入后类类型），使扫描的实参类型推断可
+            // 解析 `this.field` 实参（`Gs.id(this.v)` → 经 deep_expr_ast_ty 的
+            // Field 臂解析字段声明类型）。deinit/static_init/字段默认值无 this。
+            let mut ps = vec![Param {
+                name: "this".to_string(),
+                ty: Type::Struct(c.name.clone(), args.clone()),
+                default: None,
+                variadic: false,
+                is_named: false,
+                is_inout: false,
+            }];
+            // 跳过解析器隐式 this（模板名+空实参的 Struct，代入后仍无实参——
+            // 会让 Field 臂的类实例查找 arity 失配）。合成 this 已带正确实参。
+            ps.extend(
+                sub_params(&m.func.params)
+                    .into_iter()
+                    .filter(|p| p.name != "this"),
+            );
+            scan_iface_static_owner_calls(&body, &ps, program, method_insts, owner_calls, class_owner_insts);
+        }
+        if let Some(i) = &c.init {
+            let body = sub_body(&i.body);
+            let ps = sub_params(&i.params);
+            scan_iface_static_owner_calls(&body, &ps, program, method_insts, owner_calls, class_owner_insts);
+        }
+        for i in &c.inits {
+            let body = sub_body(&i.body);
+            let ps = sub_params(&i.params);
+            scan_iface_static_owner_calls(&body, &ps, program, method_insts, owner_calls, class_owner_insts);
+        }
+        if let Some(d) = &c.deinit {
+            let body = sub_body(d);
+            scan_iface_static_owner_calls(&body, &[], program, method_insts, owner_calls, class_owner_insts);
+        }
+        if let Some(s) = &c.static_init {
+            let body = sub_body(s);
+            scan_iface_static_owner_calls(&body, &[], program, method_insts, owner_calls, class_owner_insts);
+        }
+        for f in &c.fields {
+            if let Some(d) = &f.default {
+                let body = sub_body(&[Stmt::Expr(d.clone())]);
+                scan_iface_static_owner_calls(&body, &[], program, method_insts, owner_calls, class_owner_insts);
+            }
+        }
+        // w154k：本实例实现的泛型接口的【默认方法体】同样按实例实参代换后扫描
+        // 泛型类构造调用——`interface GraphSpecificsStrategy<V,E> { func
+        // getEdgeSetFactory(): EdgeSetFactory<V,E> { HashSetEdgeSetFactory<V,E>() } }`
+        // 被实现类实例（`DefaultGraphSpecificsStrategy$String$DWE`）继承时，
+        // 体内的 `HashSetEdgeSetFactory<V,E>()` 需代入 V/E 合成
+        // `HashSetEdgeSetFactory$String$DWE` 类实例，否则工厂方法只做裸分配、
+        // createEdgeSet 虚派发无候选（边容器 outgoing 恒空 → addEdge/寻路全断）。
+        for (iname, iargs) in &c.supertype_args {
+            let Some(it) = program.interfaces.iter().find(|i| &i.name == iname) else {
+                continue;
+            };
+            if it.type_params.is_empty() || it.type_params.len() != iargs.len() {
+                continue;
+            }
+            let iargs_sub: Vec<Type> = iargs
+                .iter()
+                .map(|t| substitute_type(t, &subst))
+                .collect();
+            if iargs_sub.iter().any(contains_type_param) {
+                continue;
+            }
+            let isubst: HashMap<String, Type> = it
+                .type_params
+                .iter()
+                .cloned()
+                .zip(iargs_sub.iter().cloned())
+                .collect();
+            for m in &it.methods {
+                let Some(db) = &m.default_body else { continue };
+                let sbody: Vec<Stmt> = db
+                    .iter()
+                    .cloned()
+                    .map(|st| substitute_stmt(st, &isubst, &empty))
+                    .collect();
+                for st in &sbody {
+                    st.walk(&mut |e: &Expr| {
+                        let (name, tas) = match e {
+                            Expr::Call { name, type_args: Some(tas), .. }
+                            | Expr::StructInit { name, type_args: Some(tas), .. }
+                            | Expr::ConstructorCall { name, type_args: Some(tas), .. } => {
+                                (name, tas)
+                            }
+                            _ => return,
+                        };
+                        let arity = program
+                            .classes
+                            .iter()
+                            .find(|cc| cc.name == *name && !cc.type_params.is_empty())
+                            .map(|cc| cc.type_params.len());
+                        if arity != Some(tas.len()) || tas.iter().any(contains_type_param) {
+                            return;
+                        }
+                        ctor_out.push((name.clone(), tas.clone()));
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -3860,6 +4408,66 @@ fn deep_expr_ast_ty(
             }
         }
         E::Unary { expr, .. } => deep_expr_ast_ty(expr, locals, program),
+        // w154r：字段访问实参类型（`Gs.id(this.v)` 的 this.v）。接收者类型为
+        // 泛型类/结构体实例（已代入）时，按声明字段类型代入实例实参解析；
+        // 类沿 extends 链向上找（父类形参经 supertype_args 代换到子类实参，
+        // 如 DijkstraShortestPath$String$DWE 的 this.graph → 父类
+        // BaseShortestPathAlgorithm 的 graph: Graph<V,E> → Graph<String,DWE>）。
+        // 解析不到保持 None（保守）。
+        E::Field { object, field } => {
+            let ot = deep_expr_ast_ty(object, locals, program)?;
+            let mut cur = match &ot {
+                Type::Struct(n, a) => (n.clone(), a.clone()),
+                _ => return Option::None,
+            };
+            loop {
+                if let Some(c) = program
+                    .classes
+                    .iter()
+                    .find(|c| &c.name == &cur.0 && c.type_params.len() == cur.1.len())
+                {
+                    let subst: HashMap<String, Type> = c
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(cur.1.iter().cloned())
+                        .collect();
+                    if let Some(f) = c.fields.iter().find(|f| &f.name == field) {
+                        return Option::Some(substitute_type(&f.ty, &subst));
+                    }
+                    if let Some(pname) = &c.extends {
+                        if let Some((_, pargs)) =
+                            c.supertype_args.iter().find(|(n, _)| n == pname)
+                        {
+                            let concrete: Vec<Type> = pargs
+                                .iter()
+                                .map(|t| substitute_type(t, &subst))
+                                .collect();
+                            if !concrete.iter().any(contains_type_param) {
+                                cur = (pname.clone(), concrete);
+                                continue;
+                            }
+                        }
+                    }
+                    return Option::None;
+                }
+                if let Some(s) = program
+                    .structs
+                    .iter()
+                    .find(|s| &s.name == &cur.0 && s.type_params.len() == cur.1.len())
+                {
+                    let subst: HashMap<String, Type> = s
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(cur.1.iter().cloned())
+                        .collect();
+                    let f = s.fields.iter().find(|f| &f.name == field)?;
+                    return Option::Some(substitute_type(&f.ty, &subst));
+                }
+                return Option::None;
+            }
+        }
         E::ConstructorCall { name, type_args, .. } | E::StructInit { name, type_args, .. } => {
             if type_args.is_none() {
                 if let Option::Some(t) = core_scalar_ast_type(name) {
@@ -4819,6 +5427,18 @@ fn build_specialized_class_method(
     method_args: Option<&[Type]>,
     rewrites: &RewriteMap,
 ) -> ClassMethod {
+    build_specialized_class_method_named(m, subst, orig_class, mangled_class, method_args, rewrites, &HashSet::new())
+}
+
+fn build_specialized_class_method_named(
+    m: &ClassMethod,
+    subst: &HashMap<String, Type>,
+    orig_class: &str,
+    mangled_class: &str,
+    method_args: Option<&[Type]>,
+    rewrites: &RewriteMap,
+    static_short_names: &HashSet<String>,
+) -> ClassMethod {
     let mut method_name = if m.func.name.starts_with(&format!("{}.", orig_class)) {
         m.func.name.replacen(orig_class, mangled_class, 1)
     } else {
@@ -4877,13 +5497,40 @@ fn build_specialized_class_method(
                 .collect(),
             return_type: m.func.return_type.as_ref().map(|t| substitute_type(t, subst)),
             throws: m.func.throws.clone(),
-            body: m
-                .func
-                .body
-                .iter()
-                .cloned()
-                .map(|s| substitute_stmt(s, subst, rewrites))
-                .collect(),
+            body: {
+                let mut body: Vec<Stmt> = m
+                    .func
+                    .body
+                    .iter()
+                    .cloned()
+                    .map(|s| substitute_stmt(s, subst, rewrites))
+                    .collect();
+                // w154c：同类 static 方法以裸名作一等值（`MinHeap<T>(cmpT)`）
+                // 时，特化体中的 Var("cmpT") 仍指向模板 static——thunk 按模板
+                // 签名合成（形参含未代入 T 的元组），与调用点期望的特化签名
+                // 类型身份不一致 → 运行期 indirect call type mismatch
+                // （DijkstraClosestFirstIterator.compareTuples 即此形态）。
+                // 特化体内裸名引用同类 static 方法改写到特化名，thunk 随特化
+                // static 的代入签名合成。
+                if !static_short_names.is_empty() {
+                    walk_all_exprs_mut(&mut body, &mut |e: &mut Expr| {
+                        match e {
+                            Expr::Var(n) => {
+                                if static_short_names.contains(n) {
+                                    *n = format!("{}.{}", mangled_class, n);
+                                }
+                            }
+                            Expr::GenericFunctionRef { name, .. } => {
+                                if static_short_names.contains(name) {
+                                    *name = format!("{}.{}", mangled_class, name);
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+                body
+            },
             extern_import: None,
         },
     }
@@ -4952,7 +5599,7 @@ fn specialize_class_generic_methods(
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// 可变遍历语句列表中所有表达式（含嵌套块、λ、局部函数体，传递式）。
-fn walk_all_exprs_mut(stmts: &mut [Stmt], f: &mut dyn FnMut(&mut Expr)) {
+pub(crate) fn walk_all_exprs_mut(stmts: &mut [Stmt], f: &mut dyn FnMut(&mut Expr)) {
     for s in stmts {
         walk_stmt_exprs_mut(s, f);
     }
@@ -5479,8 +6126,505 @@ fn specialize_local_generics_in_stmts(stmts: &mut Vec<Stmt>, base: &RewriteMap) 
 }
 
 /// 对程序执行单态化
+/// w154c：隐式泛型类/结构构造调用预改写（详见 monomorphize_program 内注释）。
+/// 按语句序维护 locals；对 `Name(args)` / `ConstructorCall{Name(args)}` 且
+/// Name 是泛型类/结构、无显式 type_args 的调用，按 @ctor 形参 + locals +
+/// supertype_args 推断类型实参，命中则插入显式 type_args。
+fn prepass_implicit_ctor_calls(program: &mut Program) {
+    let generic_gc: HashMap<String, usize> = program
+        .classes
+        .iter()
+        .filter(|c| !c.type_params.is_empty())
+        .map(|c| (c.name.clone(), c.type_params.len()))
+        .collect();
+    let generic_gs: HashMap<String, usize> = program
+        .structs
+        .iter()
+        .filter(|st| !st.type_params.is_empty())
+        .map(|st| (st.name.clone(), st.type_params.len()))
+        .collect();
+    // 值携带本类 type_params，供 adapt_supertype 链式上溯时按形参名代换。
+    let supers: HashMap<String, (Vec<String>, Vec<(String, Vec<Type>)>)> = program
+        .classes
+        .iter()
+        .map(|c| {
+            (
+                c.name.clone(),
+                (c.type_params.clone(), c.supertype_args.clone()),
+            )
+        })
+        .collect();
+    // 泛型类/结构的构造形参表（主 init + inits 各 arity 候选）。
+    let ctor_params: HashMap<String, Vec<Vec<crate::ast::Param>>> = {
+        let mut m: HashMap<String, Vec<Vec<crate::ast::Param>>> = HashMap::new();
+        for c in program.classes.iter() {
+            if c.type_params.is_empty() {
+                continue;
+            }
+            let mut cands: Vec<Vec<crate::ast::Param>> = Vec::new();
+            if let Some(i) = &c.init {
+                cands.push(i.params.clone());
+            }
+            for i in &c.inits {
+                cands.push(i.params.clone());
+            }
+            m.insert(c.name.clone(), cands);
+        }
+        for st in program.structs.iter() {
+            if st.type_params.is_empty() {
+                continue;
+            }
+            let mut cands: Vec<Vec<crate::ast::Param>> = Vec::new();
+            for i in &st.inits {
+                cands.push(i.params.clone());
+            }
+            m.insert(st.name.clone(), cands);
+        }
+        m
+    };
+    let tps_map: HashMap<String, usize> = generic_gc
+        .iter()
+        .chain(generic_gs.iter())
+        .map(|(n, c)| (n.clone(), *c))
+        .collect();
+    // name -> type_params clone（快照避免借用冲突）。
+    let tps_names: HashMap<String, Vec<String>> = {
+        let mut m: HashMap<String, Vec<String>> = HashMap::new();
+        for c in program.classes.iter() {
+            if !c.type_params.is_empty() {
+                m.insert(c.name.clone(), c.type_params.clone());
+            }
+        }
+        for st in program.structs.iter() {
+            if !st.type_params.is_empty() {
+                m.insert(st.name.clone(), st.type_params.clone());
+            }
+        }
+        m
+    };
+
+    fn rewrite_expr_implicit_ctor(
+        e: &mut Expr,
+        locals: &HashMap<String, Type>,
+        gc: &HashMap<String, usize>,
+        gs: &HashMap<String, usize>,
+        ctor_params: &HashMap<String, Vec<Vec<crate::ast::Param>>>,
+        tps_names: &HashMap<String, Vec<String>>,
+        supers: &HashMap<String, (Vec<String>, Vec<(String, Vec<Type>)>)>,
+    ) {
+        let (name, tas_slot, args, named_args) = match e {
+            Expr::ConstructorCall { name, type_args, args, named_args }
+                if type_args.is_none() => (name, type_args, args, named_args),
+            Expr::Call { name, type_args, args, named_args }
+                if type_args.is_none() => (name, type_args, args, named_args),
+            _ => return,
+        };
+        let is_generic = gc.contains_key(name) || gs.contains_key(name);
+        if !is_generic {
+            return;
+        }
+        let Some(tps) = tps_names.get(name) else { return };
+        if tps.is_empty() {
+            return;
+        }
+        let Some(cands) = ctor_params.get(name) else { return };
+        let Some(params) = cands
+            .iter()
+            .find(|ps| ps.len() == args.len() + named_args.len())
+        else {
+            return;
+        };
+        if let Some(tas) = crate::monomorph::infer_tas_for_params_ctx(
+            tps, params, args, named_args, locals, supers,
+        ) {
+            *tas_slot = Some(tas);
+        }
+    }
+
+    fn prepass_stmts(
+        stmts: &mut [Stmt],
+        locals: &mut HashMap<String, Type>,
+        gc: &HashMap<String, usize>,
+        gs: &HashMap<String, usize>,
+        ctor_params: &HashMap<String, Vec<Vec<crate::ast::Param>>>,
+        tps_names: &HashMap<String, Vec<String>>,
+        supers: &HashMap<String, (Vec<String>, Vec<(String, Vec<Type>)>)>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { pattern, ty, value, .. } | Stmt::Var { pattern, ty, value, .. } => {
+                    // 先改写 init 内的嵌套构造调用，再推断本 let 的类型。
+                    prepass_expr_deep(value, locals, gc, gs, ctor_params, tps_names, supers);
+                    let bind_name = match pattern {
+                        crate::ast::Pattern::Binding(n) => Some(n.clone()),
+                        _ => None,
+                    };
+                    let lty = ty.clone().or_else(|| match value {
+                        Expr::ConstructorCall { name, type_args: Some(tas), .. }
+                        | Expr::Call { name, type_args: Some(tas), .. }
+                        | Expr::StructInit { name, type_args: Some(tas), .. } => {
+                            let n = gc.get(name).or_else(|| gs.get(name))?;
+                            if *n == tas.len() {
+                                Some(Type::Struct(name.clone(), tas.clone()))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    });
+                    if let (Some(bind), Some(t)) = (bind_name, lty) {
+                        if !contains_type_param(&t) {
+                            locals.insert(bind, t);
+                        }
+                    }
+                }
+                other => {
+                    // 其余语句：改写其表达体内的构造调用并递归子块（顺序作用域）。
+                    prepass_expr_deep_stmt(other, locals, gc, gs, ctor_params, tps_names, supers);
+                }
+            }
+        }
+    }
+
+    fn prepass_expr_deep(
+        e: &mut Expr,
+        locals: &mut HashMap<String, Type>,
+        gc: &HashMap<String, usize>,
+        gs: &HashMap<String, usize>,
+        ctor_params: &HashMap<String, Vec<Vec<crate::ast::Param>>>,
+        tps_names: &HashMap<String, Vec<String>>,
+        supers: &HashMap<String, (Vec<String>, Vec<(String, Vec<Type>)>)>,
+    ) {
+        // 先深后浅：子表达式改写完（可能产生新的显式 tas 供 locals 推断），
+        // 再检查本节点。
+        match e {
+            Expr::Block(stmts, trailing) => {
+                let mut inner = locals.clone();
+                prepass_stmts(stmts, &mut inner, gc, gs, ctor_params, tps_names, supers);
+                if let Some(t) = trailing {
+                    prepass_expr_deep(t, &mut inner, gc, gs, ctor_params, tps_names, supers);
+                }
+            }
+            Expr::If { cond, then_branch, else_branch, .. } => {
+                prepass_expr_deep(cond, locals, gc, gs, ctor_params, tps_names, supers);
+                prepass_expr_deep(then_branch, locals, gc, gs, ctor_params, tps_names, supers);
+                if let Some(b) = else_branch {
+                    let mut inner2 = locals.clone();
+                    prepass_expr_deep(b, &mut inner2, gc, gs, ctor_params, tps_names, supers);
+                }
+            }
+            Expr::Lambda { body, .. } => {
+                prepass_expr_deep(body, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            // w154c：链式调用的 ctor 在 MethodCall 的 object 里
+            // （`DijkstraShortestPath(g, Inf).getPath(...)`），必须下降。
+            Expr::MethodCall { object, args, named_args, .. } => {
+                prepass_expr_deep(object, locals, gc, gs, ctor_params, tps_names, supers);
+                for a in args.iter_mut() {
+                    prepass_expr_deep(a, locals, gc, gs, ctor_params, tps_names, supers);
+                }
+                for (_, a) in named_args.iter_mut() {
+                    prepass_expr_deep(a, locals, gc, gs, ctor_params, tps_names, supers);
+                }
+            }
+            Expr::Call { args, named_args, .. } => {
+                for a in args.iter_mut() {
+                    prepass_expr_deep(a, locals, gc, gs, ctor_params, tps_names, supers);
+                }
+                for (_, a) in named_args.iter_mut() {
+                    prepass_expr_deep(a, locals, gc, gs, ctor_params, tps_names, supers);
+                }
+            }
+            Expr::ConstructorCall { args, named_args, .. } => {
+                for a in args.iter_mut() {
+                    prepass_expr_deep(a, locals, gc, gs, ctor_params, tps_names, supers);
+                }
+                for (_, a) in named_args.iter_mut() {
+                    prepass_expr_deep(a, locals, gc, gs, ctor_params, tps_names, supers);
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                prepass_expr_deep(left, locals, gc, gs, ctor_params, tps_names, supers);
+                prepass_expr_deep(right, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            Expr::Unary { expr, .. } => {
+                prepass_expr_deep(expr, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            Expr::Invoke { callee, args, named_args, .. } => {
+                prepass_expr_deep(callee, locals, gc, gs, ctor_params, tps_names, supers);
+                for a in args.iter_mut() {
+                    prepass_expr_deep(a, locals, gc, gs, ctor_params, tps_names, supers);
+                }
+                for (_, a) in named_args.iter_mut() {
+                    prepass_expr_deep(a, locals, gc, gs, ctor_params, tps_names, supers);
+                }
+            }
+            Expr::Some(inner) => {
+                prepass_expr_deep(inner, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            Expr::Tuple(elems) => {
+                for x in elems.iter_mut() {
+                    prepass_expr_deep(x, locals, gc, gs, ctor_params, tps_names, supers);
+                }
+            }
+            Expr::Array(elems) => {
+                for x in elems.iter_mut() {
+                    prepass_expr_deep(x, locals, gc, gs, ctor_params, tps_names, supers);
+                }
+            }
+            Expr::Field { object, .. } => {
+                prepass_expr_deep(object, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            _ => {}
+        }
+        rewrite_expr_implicit_ctor(e, locals, gc, gs, ctor_params, tps_names, supers);
+    }
+
+    fn prepass_expr_deep_stmt(
+        stmt: &mut Stmt,
+        locals: &mut HashMap<String, Type>,
+        gc: &HashMap<String, usize>,
+        gs: &HashMap<String, usize>,
+        ctor_params: &HashMap<String, Vec<Vec<crate::ast::Param>>>,
+        tps_names: &HashMap<String, Vec<String>>,
+        supers: &HashMap<String, (Vec<String>, Vec<(String, Vec<Type>)>)>,
+    ) {
+        use crate::ast::Stmt::*;
+        match stmt {
+            Expr(e) | Return(Some(e)) => {
+                prepass_expr_deep(e, locals, gc, gs, ctor_params, tps_names, supers)
+            }
+            Assign { value, .. } => {
+                prepass_expr_deep(value, locals, gc, gs, ctor_params, tps_names, supers)
+            }
+            While { cond, body, .. } => {
+                prepass_expr_deep(cond, locals, gc, gs, ctor_params, tps_names, supers);
+                prepass_stmts(body, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            WhileLet { expr, body, .. } => {
+                prepass_expr_deep(expr, locals, gc, gs, ctor_params, tps_names, supers);
+                prepass_stmts(body, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            For { iterable, body, .. } => {
+                prepass_expr_deep(iterable, locals, gc, gs, ctor_params, tps_names, supers);
+                prepass_stmts(body, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            Loop { body } => {
+                prepass_stmts(body, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            DoWhile { body, cond, .. } => {
+                prepass_stmts(body, locals, gc, gs, ctor_params, tps_names, supers);
+                prepass_expr_deep(cond, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            UnsafeBlock { body } => {
+                prepass_stmts(body, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            Assert { left, right, .. } => {
+                prepass_expr_deep(left, locals, gc, gs, ctor_params, tps_names, supers);
+                prepass_expr_deep(right, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            Expect { left, right, .. } => {
+                prepass_expr_deep(left, locals, gc, gs, ctor_params, tps_names, supers);
+                prepass_expr_deep(right, locals, gc, gs, ctor_params, tps_names, supers);
+            }
+            LocalFunc(f) => {
+                let mut inner = locals.clone();
+                for p in &f.params {
+                    if !contains_type_param(&p.ty) {
+                        inner.insert(p.name.clone(), p.ty.clone());
+                    }
+                }
+                prepass_stmts(&mut f.body, &mut inner, gc, gs, ctor_params, tps_names, supers);
+            }
+            _ => {}
+        }
+    }
+
+    {
+        let tps_of = |name: &str| -> Option<&Vec<String>> {
+            program
+                .classes
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| &c.type_params)
+                .or_else(|| {
+                    program
+                        .structs
+                        .iter()
+                        .find(|st| st.name == name)
+                        .map(|st| &st.type_params)
+                })
+        };
+        for f in program.functions.iter_mut() {
+            let mut locals: HashMap<String, Type> = HashMap::new();
+            for p in &f.params {
+                if !contains_type_param(&p.ty) {
+                    locals.insert(p.name.clone(), p.ty.clone());
+                }
+            }
+            prepass_stmts(
+                &mut f.body,
+                &mut locals,
+                &generic_gc,
+                &generic_gs,
+                &ctor_params,
+                &tps_names,
+                &supers,
+            );
+        }
+        for c in program.classes.iter_mut() {
+            let mut cls_locals: HashMap<String, Type> = HashMap::new();
+            for field in &c.fields {
+                if let Some(d) = &field.default {
+
+                }
+                if !contains_type_param(&field.ty) {
+                    cls_locals.insert(field.name.clone(), field.ty.clone());
+                }
+            }
+            let run_init = |i: &mut crate::ast::InitDef,
+                            locals: &mut HashMap<String, Type>| {
+                let mut inner = locals.clone();
+                for p in &i.params {
+                    if !contains_type_param(&p.ty) {
+                        inner.insert(p.name.clone(), p.ty.clone());
+                    }
+                }
+                prepass_stmts(
+                    &mut i.body,
+                    &mut inner,
+                    &generic_gc,
+                    &generic_gs,
+                    &ctor_params,
+                    &tps_names,
+                    &supers,
+                );
+            };
+            if let Some(i) = &mut c.init {
+                run_init(i, &mut cls_locals);
+            }
+            for i in &mut c.inits {
+                run_init(i, &mut cls_locals);
+            }
+            if let Some(s) = &mut c.static_init {
+                let mut inner = cls_locals.clone();
+                prepass_stmts(
+                    s,
+                    &mut inner,
+                    &generic_gc,
+                    &generic_gs,
+                    &ctor_params,
+                    &tps_names,
+                    &supers,
+                );
+            }
+        }
+    }
+}
+
+/// w155b：从「collect_instantiations 结束后才由 expand_insts_from_method_insts /
+/// expand_iface_owner_func_insts 补入」的泛型类实例体收集显式泛型函数调用实例。
+///
+/// collect_instantiations 内部的 class_insts 扫描只覆盖那一阶段已发现的实例；
+/// 例如 cjgrapht 的 `WeightedIntrusiveEdgesSpecifics<V,E>` 实例是经
+/// AbstractBaseGraph 特化方法体（工厂方法内的 lambda）才引入的，late 轮次
+/// 只补 class_insts，不补 func_insts → 其方法体里的
+/// `putIfAbsent<E, IntrusiveWeightedEdge<V>>(...)` 永不单态化，调用点落到
+/// `<Map<Any,Any>,Any,Any>` 的擦除模板：helper 体内 `map.add/get` 按裸指针
+/// 键路径发射，而读取侧（特化类 `edgeMap.keys()/get`，键为用户 Hashable）
+/// 走用户哈希路径 → `keys().size=0`、`get` 恒 None。
+/// 本函数按 late class_insts 逐个代入类型实参扫描方法/构造体，把显式类型实参
+/// 已完全具体化的泛型函数调用补入 func_insts（迭代到不动点，防御伪实例）。
+fn expand_func_insts_from_late_class_insts(
+    program: &Program,
+    class_insts: &HashSet<(String, Vec<Type>)>,
+    func_insts: &mut HashSet<(String, Vec<Type>)>,
+) {
+    use crate::ast::{Expr, Stmt};
+    let generic_functions: HashMap<String, usize> = program
+        .functions
+        .iter()
+        .filter(|f| !f.type_params.is_empty() && f.extern_import.is_none())
+        .map(|f| (f.name.clone(), f.type_params.len()))
+        .collect();
+    if generic_functions.is_empty() {
+        return;
+    }
+    let (tps, real) = tp_name_tables(program);
+    for _round in 0..8 {
+        let before = func_insts.len();
+        for (cname, cargs) in class_insts.iter() {
+            let Some(def) = program
+                .classes
+                .iter()
+                .find(|c| &c.name == cname && c.type_params.len() == cargs.len())
+            else {
+                continue;
+            };
+            let subst: HashMap<String, Type> = def
+                .type_params
+                .iter()
+                .cloned()
+                .zip(cargs.iter().cloned())
+                .collect();
+            let mut scan = |body: &[Stmt]| {
+                for stmt in body {
+                    stmt.walk(&mut |e: &Expr| {
+                        let (name, tas): (&String, &Vec<Type>) = match e {
+                            Expr::Call {
+                                name,
+                                type_args: Some(tas),
+                                ..
+                            } => (name, tas),
+                            Expr::GenericFunctionRef { name, type_args } => (name, type_args),
+                            _ => return,
+                        };
+                        let concrete: Vec<Type> = tas
+                            .iter()
+                            .map(|t| substitute_type(t, &subst))
+                            .collect();
+                        if concrete
+                            .iter()
+                            .any(|t| contains_type_param_loose(t, &tps, &real))
+                        {
+                            return;
+                        }
+                        if let Some(&n) = generic_functions.get(name.as_str()) {
+                            if n == concrete.len() {
+                                func_insts.insert((name.clone(), concrete));
+                            }
+                        }
+                    });
+                }
+            };
+            for m in &def.methods {
+                scan(&m.func.body);
+            }
+            if let Some(i) = &def.init {
+                scan(&i.body);
+            }
+            for i in &def.inits {
+                scan(&i.body);
+            }
+        }
+        if func_insts.len() == before {
+            break;
+        }
+    }
+}
+
 pub fn monomorphize_program(program: &mut Program) {
-    let (func_insts, mut struct_insts, mut enum_insts, mut class_insts) =
+    // w154c：隐式泛型类/结构构造调用预改写。实参为局部变量时（`Algo(g)`、
+    // `DijkstraShortestPath(graph, radius)`），此前的隐式实例推断只在
+    // substitute 期用字面量实参（infer_static_arg_ast_type），Var 实参推断
+    // 失败 → 调用点保持模板名：collect 收集不到实例（w76a/字面量限制），
+    // substitute 改写不了名字，且模板 ctor 被 w91c 三态构造过滤跳过 → 实例
+    // 落零（p1() 常量返回都打空）。此 pass 按函数体序维护 locals 表（let 注解
+    // /显式构造 init 推断），对 `Name<无实参>(...)` 且 Name 是泛型类/结构的
+    // 调用推断类型实参并**插入显式 type_args**，下游显式路径（collect 显式
+    // 分支、struct_rewrites 改名、__Cls$Args_init 解析）全部随之工作。
+    prepass_implicit_ctor_calls(program);
+    let (mut func_insts, mut struct_insts, mut enum_insts, mut class_insts) =
         collect_instantiations(program);
 
     // w60c：补全泛型继承链的父类实例化（B<Int64> 触发 A<Int64>），使父类方法得
@@ -5496,34 +6640,41 @@ pub fn monomorphize_program(program: &mut Program) {
     // `D<Int64>.id(7)`、实现类 `C.make(4)`）。先在模板体上扫描，再对已单态化
     // 的泛型函数实例体代入后重扫（`func f<T>(x: T) { I.id(x) }`，w121a 项 3）。
     let mut iface_owner_calls: Vec<IfaceStaticOwnerCall> = Vec::new();
+    // w154r：泛型类静态方法 owner 实例（`Graphs.getOppositeVertex(...)` 的
+    // Graphs$Args）——裸/显式 owner 均可能；登记后进 class_insts/worklist 特化。
+    let mut class_owner_insts: Vec<(String, Vec<Type>)> = Vec::new();
     {
         let mut inst_set: HashSet<(String, Vec<Type>)> = method_insts.iter().cloned().collect();
         for f in &program.functions {
             scan_iface_static_owner_calls(
                 &f.body, &f.params, program, &mut inst_set, &mut iface_owner_calls,
+                &mut class_owner_insts,
             );
         }
         for c in &program.classes {
             for m in &c.methods {
                 scan_iface_static_owner_calls(
                     &m.func.body, &m.func.params, program, &mut inst_set, &mut iface_owner_calls,
+                    &mut class_owner_insts,
                 );
             }
             if let Some(i) = &c.init {
                 scan_iface_static_owner_calls(
                     &i.body, &i.params, program, &mut inst_set, &mut iface_owner_calls,
+                    &mut class_owner_insts,
                 );
             }
             for i in &c.inits {
                 scan_iface_static_owner_calls(
                     &i.body, &i.params, program, &mut inst_set, &mut iface_owner_calls,
+                    &mut class_owner_insts,
                 );
             }
             if let Some(d) = &c.deinit {
-                scan_iface_static_owner_calls(d, &[], program, &mut inst_set, &mut iface_owner_calls);
+                scan_iface_static_owner_calls(d, &[], program, &mut inst_set, &mut iface_owner_calls, &mut class_owner_insts);
             }
             if let Some(s) = &c.static_init {
-                scan_iface_static_owner_calls(s, &[], program, &mut inst_set, &mut iface_owner_calls);
+                scan_iface_static_owner_calls(s, &[], program, &mut inst_set, &mut iface_owner_calls, &mut class_owner_insts);
             }
         }
         for it in &program.interfaces {
@@ -5531,6 +6682,7 @@ pub fn monomorphize_program(program: &mut Program) {
                 if let Some(b) = &m.default_body {
                     scan_iface_static_owner_calls(
                         b, &m.params, program, &mut inst_set, &mut iface_owner_calls,
+                        &mut class_owner_insts,
                     );
                 }
             }
@@ -5539,6 +6691,7 @@ pub fn monomorphize_program(program: &mut Program) {
             for m in &ext.methods {
                 scan_iface_static_owner_calls(
                     &m.body, &m.params, program, &mut inst_set, &mut iface_owner_calls,
+                    &mut class_owner_insts,
                 );
             }
         }
@@ -5547,6 +6700,7 @@ pub fn monomorphize_program(program: &mut Program) {
             &func_insts,
             &mut inst_set,
             &mut iface_owner_calls,
+            &mut class_owner_insts,
         );
         method_insts = inst_set.into_iter().collect();
         method_insts.sort_by_cached_key(|(n, a)| method_mangled_short(n, a));
@@ -5557,6 +6711,38 @@ pub fn monomorphize_program(program: &mut Program) {
     // w120b：接口静态泛型方法体内部对其它接口静态泛型方法的调用（类型实参
     // 由外层方法类型参数代入，如 `I.id<T>`）补加入实例集合。
     expand_iface_static_body_insts(program, &mut method_insts);
+    // w154j：泛型类实例体中的泛型接口静态方法调用补收集（`AbstractBaseGraph<V,E>`
+    // 方法体内的 `UnmodifiableSet<V>.from(...)` 代入 V=String 后驱动
+    // `UnmodifiableSet$String.from` 合成，否则调用点连同实参被整体丢弃）。
+    {
+        let mut mi: HashSet<(String, Vec<Type>)> = method_insts.iter().cloned().collect();
+        let mut ctor_insts: Vec<(String, Vec<Type>)> = Vec::new();
+        expand_iface_static_owner_calls_from_class_insts(
+            program,
+            &class_insts,
+            &mut mi,
+            &mut iface_owner_calls,
+            &mut ctor_insts,
+            &mut class_owner_insts,
+        );
+        method_insts = mi.into_iter().collect();
+        method_insts.sort_by_cached_key(|(n, a)| method_mangled_short(n, a));
+        // w154k：worklist 前可见实例的接口默认体 ctor 先收一轮；worklist 内
+        // 对后续发现实例还会再收（见循环内 scan_iface_default_ctor_insts）。
+        ctor_insts.sort_by_cached_key(|(n, a)| mangle_name(n, a));
+        ctor_insts.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        for k in ctor_insts {
+            class_insts.insert(k);
+        }
+        // w154r：泛型类静态方法 owner 实例（特化后 lowering 裸类静态臂可解析）。
+        class_owner_insts.sort_by_cached_key(|(n, a)| mangle_name(n, a));
+        class_owner_insts.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        for k in class_owner_insts.iter() {
+            class_insts.insert(k.clone());
+        }
+    }
+    iface_owner_calls.sort_by_cached_key(|c| iface_owner_call_key(c));
+    iface_owner_calls.dedup_by(|a, b| iface_owner_call_key(a) == iface_owner_call_key(b));
     if !method_insts.is_empty() {
         expand_insts_from_method_insts(
             program,
@@ -5577,10 +6763,36 @@ pub fn monomorphize_program(program: &mut Program) {
         &mut class_insts,
     );
 
+    // w155b：late 轮次补入的泛型类实例体可能含显式泛型函数调用
+    //（`putIfAbsent<E, IE<V>>` 等），collect_instantiations 已结束，此处补收。
+    expand_func_insts_from_late_class_insts(program, &class_insts, &mut func_insts);
+
+    // w154c：伪单态化实例防御过滤。collect_instantiations 的 w76a 守卫只覆盖
+    // AST 收集路径，且 `contains_type_param` 对解析器记为 `Struct("V",[])` 的
+    // 裸形参存在盲区；expand_* / owner 实例链等路径仍会引入伪实例（实测
+    // `Graphs$V$E.vertexHasSuccessors`），其方法体接收者类型未解析 → 混宽虚
+    // 派发链 / 转换错位 → 非法 wasm。合成前按宽松判定统一过滤。
+    {
+        let (tps, real) = tp_name_tables(program);
+        let bad = |args: &Vec<Type>| {
+            args.iter().any(|t| contains_type_param_loose(t, &tps, &real))
+        };
+        func_insts.retain(|(_, args)| !bad(args));
+        struct_insts.retain(|(_, args)| !bad(args));
+        enum_insts.retain(|(_, args)| !bad(args));
+        class_insts.retain(|(_, args)| !bad(args));
+        method_insts.retain(|(_, args)| !bad(args));
+        iface_owner_calls.retain(|c| {
+            !bad(&c.owner_args)
+                && !bad(&c.margs)
+                && !c.subst.values().any(|t| contains_type_param_loose(t, &tps, &real))
+        });
+    }
+
     // w64c：实例集合的迭代顺序受随机哈希种子影响。所有会生成程序节点
     // （结构体/枚举/类/函数）或影响其发射顺序的遍历都改用按单态化名稳定排序的
     // 视图，保证同一源码两次编译产出逐字节相同的 wasm。
-    let func_insts_sorted = sorted_insts(&func_insts);
+    let mut func_insts_sorted = sorted_insts(&func_insts);
     let struct_insts_sorted = sorted_insts(&struct_insts);
     let enum_insts_sorted = sorted_insts(&enum_insts);
     let class_insts_sorted = sorted_insts(&class_insts);
@@ -5796,7 +7008,11 @@ pub fn monomorphize_program(program: &mut Program) {
         }
     }
 
-    let rewrites = RewriteMap {
+    // w154m-v2：可变——worklist 循环内新发现的接口静态泛型方法实例需要即时
+    // 补进 method_renames，否则循环内特化的类体（DEC$S$E 的
+    // `UnmodifiableSet<E>.from(...)`）调用点不会被改名 → lowering 整体丢弃
+    // → getUnmodifiableOutgoingEdges 返回 None → getOrThrow 抛 NoneValue。
+    let mut rewrites = RewriteMap {
         func_rewrites,
         struct_rewrites: struct_rewrites.clone(),
         struct_pattern_rewrites,
@@ -5805,6 +7021,12 @@ pub fn monomorphize_program(program: &mut Program) {
         iface_prefix_names,
         generic_fn_defs,
     };
+    // w154m-v2：worklist 循环内发现的 owner 调用记录，循环结束后统一合成
+    // owner 函数（6672 块在循环前已跑过）。delta_renames 记录循环内新增的
+    // method_renames 条目，循环后仅以该增量重写已特化类体（全量 rewrites
+    // 二次应用会把其它已特化内容改坏——实测字符串字面量指针被改写陷阱）。
+    let mut deferred_owner_calls: Vec<IfaceStaticOwnerCall> = Vec::new();
+    let mut delta_renames: Vec<((String, Vec<Type>), String)> = Vec::new();
 
     // w121a：泛型接口静态方法/实现类前缀的实例合成。按调用点 owner 命名
     // （`I$Int64.id`、`D$Int64.id$String`、实现类 `C.make`），形参/返回/体按
@@ -6552,20 +7774,247 @@ pub fn monomorphize_program(program: &mut Program) {
     }
 
 
+    // w154c：类实例化合成改为 worklist。特化体内新建的泛型类实例
+    // （AbstractBaseGraph$String$... ctor 内 `FastLookupGraphSpecificsStrategy$String$...()`）
+    // 此前无人收集：collect_instantiations 只扫模板体，模板体内的
+    // `FastLookup<V,E>()` 因实参含 TypeParam 被 w76a 拒收，代入后的特化体不再
+    // 被扫描 → 策略类无单态化副本，调用点（getIntrusiveEdgesSpecificsFactory
+    // 虚派发）解析失败落零值。合成每个特化类后重扫其方法/init 体中的泛型类
+    // 构造调用（Call/StructInit/ConstructorCall 前缀形式），具体实参者补入
+    // worklist，迭代到不动点。
+    let generic_classes_for_body_scan: HashMap<String, usize> = program
+        .classes
+        .iter()
+        .filter(|c| !c.type_params.is_empty())
+        .map(|c| (c.name.clone(), c.type_params.len()))
+        .collect();
+    let scan_class_ctor_insts = |stmts: &[Stmt],
+        def: &crate::ast::ClassDef,
+        done: &HashSet<(String, Vec<Type>)>,
+        out: &mut Vec<(String, Vec<Type>)>| {
+        let subst: HashMap<String, Type> = def
+            .type_params
+            .iter()
+            .cloned()
+            .zip(std::iter::repeat(Type::TypeParam("__scan__".to_string())))
+            .collect();
+        let _ = subst;
+        let mut visit = |e: &Expr| {
+            let (name, tas) = match e {
+                Expr::Call { name, type_args: Some(tas), .. }
+                | Expr::StructInit { name, type_args: Some(tas), .. }
+                | Expr::ConstructorCall { name, type_args: Some(tas), .. } => (name, tas),
+                _ => return,
+            };
+            let Some(&n) = generic_classes_for_body_scan.get(name) else { return };
+            if n != tas.len() || tas.iter().any(contains_type_param) {
+                return;
+            }
+            let key = (name.clone(), tas.clone());
+            if !done.contains(&key) {
+                out.push(key);
+            }
+        };
+        for st in stmts {
+            st.walk(&mut visit);
+        }
+    };
     let mut new_classes = Vec::new();
-    for (name, type_args) in &class_insts_sorted {
+    let mut class_done: HashSet<(String, Vec<Type>)> = HashSet::new();
+    let mut class_work: Vec<(String, Vec<Type>)> = class_insts_sorted.iter().cloned().collect();
+    // w154c：worklist 期间发现的类实例（lambda 体扫描等）同样要展开泛型父类。
+    // expand_class_super_insts 仅覆盖主收集期集合；此后发现的实例其父类此前
+    // 永不实例化（如 FastLookupDirectedSpecifics$S$E 的父 DirectedSpecifics$S$E
+    // 缺失 → 继承方法无候选实现，addVertex/getVertexSet 虚派发落空）。
+    let generic_arity: HashMap<&str, usize> = program
+        .classes
+        .iter()
+        .filter(|c| !c.type_params.is_empty())
+        .map(|c| (c.name.as_str(), c.type_params.len()))
+        .collect();
+    // w155b：本 worklist 期间（lambda/方法体内）才发现的泛型类实例，其方法体中的
+    // 显式泛型函数调用（`putIfAbsent<E, IE<V>>` 等）在 collect_instantiations
+    // 阶段不可见。此处按实例代入类型实参补收；改名表与 func_insts 同步登记，
+    // 保证本实例方法体特化（substitute_stmt 查 func_rewrites）能把调用点改写
+    // 为具体实例，而非落回 `Map<Any,Any>` 擦除模板。
+    let generic_fn_arity: HashMap<String, usize> = program
+        .functions
+        .iter()
+        .filter(|f| !f.type_params.is_empty() && f.extern_import.is_none())
+        .map(|f| (f.name.clone(), f.type_params.len()))
+        .collect();
+    let (loose_tps, loose_real) = tp_name_tables(program);
+    let mut late_func_insts: Vec<(String, Vec<Type>)> = Vec::new();
+    while let Some((name, type_args)) = class_work.pop() {
+        if !class_done.insert((name.clone(), type_args.clone())) {
+            continue;
+        }
         let def = program
             .classes
             .iter()
-            .find(|c| &c.name == name && c.type_params.len() == type_args.len())
-            .expect("泛型类定义未找到");
+            .find(|c| c.name == name && c.type_params.len() == type_args.len())
+            .unwrap_or_else(|| panic!("泛型类定义未找到: {}", name));
         let subst: HashMap<_, _> = def
             .type_params
             .iter()
             .cloned()
             .zip(type_args.iter().cloned())
             .collect();
-        let mangled_name = mangle_name(name, type_args);
+        if !generic_fn_arity.is_empty() {
+            use crate::ast::Expr as AstExpr;
+            let mut found: Vec<(String, Vec<Type>)> = Vec::new();
+            {
+                let mut visit = |e: &AstExpr| {
+                    let (fname, tas): (&String, &Vec<Type>) = match e {
+                        AstExpr::Call {
+                            name,
+                            type_args: Option::Some(tas),
+                            ..
+                        } => (name, tas),
+                        AstExpr::GenericFunctionRef { name, type_args } => (name, type_args),
+                        _ => return,
+                    };
+                    let concrete: Vec<Type> = tas
+                        .iter()
+                        .map(|t| substitute_type(t, &subst))
+                        .collect();
+                    if concrete
+                        .iter()
+                        .any(|t| contains_type_param_loose(t, &loose_tps, &loose_real))
+                    {
+                        return;
+                    }
+                    if let Some(&n) = generic_fn_arity.get(fname.as_str()) {
+                        if n == concrete.len() {
+                            found.push((fname.clone(), concrete));
+                        }
+                    }
+                };
+                for m in &def.methods {
+                    for st in &m.func.body {
+                        st.walk(&mut visit);
+                    }
+                }
+                if let Some(i) = &def.init {
+                    for st in &i.body {
+                        st.walk(&mut visit);
+                    }
+                }
+                for i in &def.inits {
+                    for st in &i.body {
+                        st.walk(&mut visit);
+                    }
+                }
+            }
+            for (fname, tas) in found {
+                if !func_insts.contains(&(fname.clone(), tas.clone())) {
+                    let mangled = mangle_name(&fname, &tas);
+                    rewrites
+                        .func_rewrites
+                        .insert((fname.clone(), tas.clone()), mangled);
+                    func_insts.insert((fname.clone(), tas.clone()));
+                    late_func_insts.push((fname, tas));
+                }
+            }
+        }
+        // 展开本实例的泛型父类（实参按本实例代换，含未绑定形参则跳过）。
+        for (pname, pargs) in &def.supertype_args {
+            let is_generic = generic_arity
+                .get(pname.as_str())
+                .map(|n| *n == pargs.len())
+                .unwrap_or(false);
+            if !is_generic {
+                continue;
+            }
+            let concrete: Vec<Type> =
+                pargs.iter().map(|t| substitute_type(t, &subst)).collect();
+            if concrete.iter().any(contains_type_param) {
+                continue;
+            }
+            class_work.push((pname.clone(), concrete));
+        }
+        // w154m：worklist 内发现的类实例，其方法/init/字段默认值中的泛型接口
+        // 静态方法调用（如 DEC<V,E> 方法体内的 `UnmodifiableSet<E>.from(...)`）
+        // 同样要驱动 owner 实例合成。此前只有 worklist 前的一次性扫描
+        // （expand_iface_static_owner_calls_from_class_insts），循环内才发现的
+        // 实例（DirectedEdgeContainer$String$DWE 经 Specifics 链在 worklist 中
+        // 进入）的 UnmodifiableSet<E>.from 永不入集 → SetAsUnmodifiableSet$DWE
+        // 缺失 → outgoingEdgesOf/edgeSet 虚派发无候选（Dijkstra 寻路全空）。
+        {
+            let mut mi: HashSet<(String, Vec<Type>)> = HashSet::new();
+            let mut oc: Vec<IfaceStaticOwnerCall> = Vec::new();
+            let mut ctors: Vec<(String, Vec<Type>)> = Vec::new();
+            let mut cls_owners: Vec<(String, Vec<Type>)> = Vec::new();
+            let mut one: HashSet<(String, Vec<Type>)> = HashSet::new();
+            one.insert((name.clone(), type_args.clone()));
+            expand_iface_static_owner_calls_from_class_insts(
+                program, &one, &mut mi, &mut oc, &mut ctors, &mut cls_owners,
+            );
+            let mut s_i: HashSet<(String, Vec<Type>)> = HashSet::new();
+            let mut e_i: HashSet<(String, Vec<Type>)> = HashSet::new();
+            let mut c_i: HashSet<(String, Vec<Type>)> = HashSet::new();
+            // w157a（确定性）：`mi`/`c_i` 是 HashSet，迭代序受随机哈希种子影响。
+            // 其元素经 class_work 入栈顺序决定 new_classes（特化类）的发射顺序，
+            // 进而改变函数 index / type 段 / 数据段常量，使同一源码两次编译的
+            // wasm 不同（实测 cjgrapht SetAsUnmodifiableSet$* 与
+            // EquatableCollectionAsUnmodifiableSet$* 方法组互换）。统一走
+            // sorted_insts（按单态化名排序）保证稳定。
+            let mi_v: Vec<(String, Vec<Type>)> = sorted_insts(&mi);
+            expand_insts_from_method_insts(program, &mi_v, &mut s_i, &mut e_i, &mut c_i);
+            expand_iface_owner_func_insts(program, &oc, &mut s_i, &mut e_i, &mut c_i);
+            for k in ctors {
+                c_i.insert(k);
+            }
+            for (sn, sa) in s_i {
+                struct_insts.insert((sn, sa));
+            }
+            for (en, ea) in e_i {
+                enum_insts.insert((en, ea));
+            }
+            for (cn, ca) in sorted_insts(&c_i) {
+                if !class_done.contains(&(cn.clone(), ca.clone())) {
+                    class_work.push((cn, ca));
+                }
+            }
+            // w154r：循环内特化体发现的泛型类静态 owner 实例同样入 worklist
+            //（如 DijkstraShortestPath$String$DWE 方法体内的
+            // `Graphs.getOppositeVertex(...)` → Graphs$String$DWE 特化）。
+            cls_owners.sort_by_cached_key(|(n, a)| mangle_name(n, a));
+            for (cn, ca) in cls_owners {
+                if !class_done.contains(&(cn.clone(), ca.clone())) {
+                    class_work.push((cn, ca));
+                }
+            }
+            for (mn, ma) in mi_v {
+                if !method_insts.contains(&(mn.clone(), ma.clone())) {
+                    // w154m-v2：改名表同步补条目——特化体 substitute_stmt 靠它
+                    // 把 `I.m<T>` 调用点改写成 `I$Args.m$T`。
+                    let short = method_mangled_short(&mn, &ma);
+                    rewrites.method_renames.insert(
+                        (mn.clone(), ma.clone()),
+                        short.clone(),
+                    );
+                    delta_renames.push(((mn.clone(), ma.clone()), short));
+                    method_insts.push((mn, ma));
+                }
+            }
+            deferred_owner_calls.extend(oc);
+        }
+        let mangled_name = mangle_name(&name, &type_args);
+        // w154c：同类 static 方法短名集合（供特化体裸名一等值引用改写）。
+        let static_short_names: HashSet<String> = def
+            .methods
+            .iter()
+            .filter(|m| m.is_static)
+            .map(|m| {
+                m.func
+                    .name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(m.func.name.as_str())
+                    .to_string()
+            })
+            .collect();
         let fields: Vec<FieldDef> = def
             .fields
             .iter()
@@ -6612,31 +8061,33 @@ pub fn monomorphize_program(program: &mut Program) {
                         for (tp, ta) in m.func.type_params.iter().zip(margs.iter()) {
                             msubst.insert(tp.clone(), ta.clone());
                         }
-                        out.push(build_specialized_class_method(
+                        out.push(build_specialized_class_method_named(
                             m,
                             &msubst,
-                            name,
+                            &name,
                             &mangled_name,
                             Some(margs),
                             &rewrites,
+                            &static_short_names,
                         ));
                         handled = true;
                     }
                 }
                 if !handled {
-                    out.push(build_specialized_class_method(
+                    out.push(build_specialized_class_method_named(
                         m,
                         &subst,
-                        name,
+                        &name,
                         &mangled_name,
                         None,
                         &rewrites,
+                        &static_short_names,
                     ));
                 }
             }
             out
         };
-        let init = def.init.as_ref().map(|i| InitDef {
+        let mut init = def.init.as_ref().map(|i| InitDef {
             is_const: false,
             visibility: i.visibility.clone(),
             params: i
@@ -6664,7 +8115,7 @@ pub fn monomorphize_program(program: &mut Program) {
             member_param_vis: i.member_param_vis.clone(),
             member_param_mut: i.member_param_mut.clone(),
         });
-        let deinit = def.deinit.as_ref().map(|d| {
+        let mut deinit: Option<Vec<Stmt>> = def.deinit.as_ref().map(|d| {
             d.iter()
                 .cloned()
                 .map(|s| substitute_stmt(s, &subst, &rewrites))
@@ -6708,6 +8159,211 @@ pub fn monomorphize_program(program: &mut Program) {
             None => def.extends.clone(),
         };
 
+        // w154c：同类 static 裸名一等值改写同样覆盖构造函数体（init/inits/
+        // deinit——`heap = MinHeap<...>(cmpT)` 就在 init 里，漏改则 thunk 按
+        // 模板签名合成 → call_indirect 类型失配）。
+        let rename_static_vals = |stmts: &mut [Stmt]| {
+            walk_all_exprs_mut(stmts, &mut |e: &mut Expr| {
+                match e {
+                    Expr::Var(n) => {
+                        if static_short_names.contains(n) {
+                            *n = format!("{}.{}", mangled_name, n);
+                        }
+                    }
+                    Expr::GenericFunctionRef { name, .. } => {
+                        if static_short_names.contains(name) {
+                            *name = format!("{}.{}", mangled_name, name);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        };
+        if let Some(i) = &mut init {
+            rename_static_vals(&mut i.body);
+        }
+        if let Some(d) = &mut deinit {
+            rename_static_vals(d);
+        }
+        // w154c：inits（次构造函数体）代入后供重扫与特化类共用。
+        let mut inits_sub: Vec<InitDef> = def
+            .inits
+            .iter()
+            .map(|i| InitDef {
+                is_const: i.is_const,
+                visibility: i.visibility.clone(),
+                params: i
+                    .params
+                    .iter()
+                    .map(|p| Param {
+                        name: p.name.clone(),
+                        ty: substitute_type(&p.ty, &subst),
+                        default: p
+                            .default
+                            .as_ref()
+                            .map(|d| substitute_expr(d.clone(), &subst, &rewrites)),
+                        variadic: p.variadic,
+                        is_named: p.is_named,
+                        is_inout: p.is_inout,
+                    })
+                    .collect(),
+                body: i
+                    .body
+                    .iter()
+                    .cloned()
+                    .map(|s| substitute_stmt(s, &subst, &rewrites))
+                    .collect(),
+                member_param_flags: i.member_param_flags.clone(),
+                member_param_vis: i.member_param_vis.clone(),
+                member_param_mut: i.member_param_mut.clone(),
+            })
+            .collect();
+        for i in &mut inits_sub {
+            rename_static_vals(&mut i.body);
+        }
+
+        // w154c：重扫本特化体的方法/init 体，补收特化体内新建的泛型类实例。
+        {
+            let mut newly: Vec<(String, Vec<Type>)> = Vec::new();
+            for m in &methods {
+                scan_class_ctor_insts(&m.func.body, def, &class_done, &mut newly);
+            }
+            if let Some(i) = &init {
+                scan_class_ctor_insts(&i.body, def, &class_done, &mut newly);
+            }
+            for i in inits_sub.iter() {
+                scan_class_ctor_insts(&i.body, def, &class_done, &mut newly);
+            }
+            if let Some(d) = &deinit {
+                scan_class_ctor_insts(d, def, &class_done, &mut newly);
+            }
+            for i in &inits_sub {
+                scan_class_ctor_insts(&i.body, def, &class_done, &mut newly);
+            }
+            // w154k：本实例实现的泛型接口【默认方法体】按实例实参代换后扫描
+            // 泛型类构造调用。沿 supertype 链 BFS（实现类的直接父可以是类，
+            // 接口在更上游：FastLookupGraphSpecificsStrategy$S$E →
+            // DefaultGraphSpecificsStrategy$S$E（类）→ GraphSpecificsStrategy$S$E）。
+            // 策略接口的 getEdgeSetFactory 默认体内 `HashSetEdgeSetFactory<V,E>()`
+            // 需代入 V/E 合成 `HashSetEdgeSetFactory$String$DWE`，否则工厂方法只
+            // 裸分配、createEdgeSet 虚派发无候选（边容器 outgoing 恒空）。
+            {
+                let mut chain: Vec<(String, HashMap<String, Type>)> =
+                    vec![(name.clone(), subst.clone())];
+                let mut chain_seen: HashSet<String> = HashSet::new();
+                while let Some((cur, cur_subst)) = chain.pop() {
+                    if !chain_seen.insert(cur.clone()) {
+                        continue;
+                    }
+                    let Some(cdef) = program
+                        .classes
+                        .iter()
+                        .find(|cc| cc.name == cur && cc.type_params.len() == type_args.len())
+                        .or_else(|| {
+                            program.classes.iter().find(|cc| {
+                                cc.name == cur
+                                    && cur_subst.len() == cc.type_params.len()
+                            })
+                        })
+                        .or_else(|| {
+                            // 非泛型载体（cur 即实例名去实参）也允许——查找按名。
+                            program.classes.iter().find(|cc| cc.name == cur)
+                        })
+                    else {
+                        continue;
+                    };
+                    let _ = &cdef;
+                    let cur_def = program
+                        .classes
+                        .iter()
+                        .find(|cc| cc.name == cur)
+                        .unwrap();
+                    for (sname, sargs) in &cur_def.supertype_args {
+                        let sargs_sub: Vec<Type> = sargs
+                            .iter()
+                            .map(|t| substitute_type(t, &cur_subst))
+                            .collect();
+                        if sargs_sub.iter().any(contains_type_param) {
+                            continue;
+                        }
+                        if let Some(it) =
+                            program.interfaces.iter().find(|i| &i.name == sname)
+                        {
+                            if it.type_params.is_empty()
+                                || it.type_params.len() != sargs_sub.len()
+                            {
+                                continue;
+                            }
+                            let isubst: HashMap<String, Type> = it
+                                .type_params
+                                .iter()
+                                .cloned()
+                                .zip(sargs_sub.iter().cloned())
+                                .collect();
+                            for m in &it.methods {
+                                let Some(db) = &m.default_body else { continue };
+                                for st in db {
+                                    st.walk(&mut |e: &Expr| {
+                                        let (cname, ctas) = match e {
+                                            Expr::Call { name, type_args: Some(tas), .. }
+                                            | Expr::StructInit { name, type_args: Some(tas), .. }
+                                            | Expr::ConstructorCall { name, type_args: Some(tas), .. } => {
+                                                (name, tas)
+                                            }
+                                            _ => return,
+                                        };
+                                        // 仅收程序内真实存在的泛型类（ArrayList 等
+                                        // RT 容器不在 program.classes，跳过）。
+                                        let Some(gc) = program
+                                            .classes
+                                            .iter()
+                                            .find(|cc| cc.name == *cname && !cc.type_params.is_empty())
+                                        else {
+                                            return;
+                                        };
+                                        if gc.type_params.len() != ctas.len() {
+                                            return;
+                                        }
+                                        let concrete: Vec<Type> = ctas
+                                            .iter()
+                                            .map(|t| substitute_type(t, &isubst))
+                                            .collect();
+                                        if concrete.iter().any(contains_type_param) {
+                                            return;
+                                        }
+                                        let key = (cname.clone(), concrete);
+                                        if !class_done.contains(&key) {
+                                            newly.push(key);
+                                        }
+                                    });
+                                }
+                            }
+                        } else if generic_arity.contains_key(sname.as_str()) {
+                            // 泛型类父：组合父类形参→已代换实参的映射，继续上溯。
+                            let Some(pdef) = program
+                                .classes
+                                .iter()
+                                .find(|cc| cc.name == *sname)
+                            else {
+                                continue;
+                            };
+                            let mut psubst: HashMap<String, Type> = cur_subst.clone();
+                            let mut composed: HashMap<String, Type> = HashMap::new();
+                            for (tp, sa) in pdef.type_params.iter().zip(sargs_sub.iter()) {
+                                composed.insert(tp.clone(), sa.clone());
+                            }
+                            for (k2, v2) in composed {
+                                psubst.insert(k2, v2);
+                            }
+                            chain.push((sname.clone(), psubst));
+                        }
+                    }
+                }
+            }
+            for k in newly {
+                class_work.push(k);
+            }
+        }
         new_classes.push(ClassDef {
             decl_order: 0,
             visibility: def.visibility.clone(),
@@ -6735,8 +8391,7 @@ pub fn monomorphize_program(program: &mut Program) {
             // （`N(let x: Int64)`，位于 inits 而非 init）的成员变量参数信息丢失，
             // `init() { x = 1 }` 内对 x 的写、方法内对 x 的读全部报「变量未定义」。
             // 非泛型类本就按 inits 逐一生成 `__<Cls>_init`，特化类保持一致。
-            inits: def
-                .inits
+            inits: inits_sub
                 .iter()
                 .map(|i| InitDef {
                     is_const: i.is_const,
@@ -6772,6 +8427,123 @@ pub fn monomorphize_program(program: &mut Program) {
     }
     // w72c：非泛型类上的方法级泛型方法（`class C { func f<U>() }`）就地特化。
     // 泛型类在上一循环中已随类级实例化处理，此处仅处理 type_params 为空的类。
+    // w154m-v2：worklist 循环内发现的 owner 调用 → 此刻合成 owner 函数
+    //（与 6672 块同构；循环内 record 晚于该块，故需补一轮）。
+    if !deferred_owner_calls.is_empty() {
+        let mut owner_funcs2: Vec<Function> = Vec::new();
+        for call in &deferred_owner_calls {
+            let Some(it) = program.interfaces.iter().find(|i| i.name == call.iface) else {
+                continue;
+            };
+            let Some(m) = it.methods.iter().find(|m| {
+                m.is_static
+                    && m.name == call.method
+                    && m.type_params.len() == call.margs.len()
+                    && m.default_body.is_some()
+            }) else {
+                continue;
+            };
+            let base = if call.owner_args.is_empty() {
+                call.owner.clone()
+            } else {
+                mangle_name(&call.owner, &call.owner_args)
+            };
+            let suffix = if m.type_params.is_empty() {
+                m.name.clone()
+            } else {
+                method_mangled_short(&m.name, &call.margs)
+            };
+            let fname = format!("{}.{}", base, suffix);
+            if program.functions.iter().any(|f| f.name == fname)
+                || owner_funcs2.iter().any(|f| f.name == fname)
+            {
+                continue;
+            }
+            let mut subst = call.subst.clone();
+            for (tp, ta) in m.type_params.iter().zip(call.margs.iter()) {
+                subst.insert(tp.clone(), ta.clone());
+            }
+            let params: Vec<Param> = m
+                .params
+                .iter()
+                .map(|p| Param {
+                    name: p.name.clone(),
+                    ty: substitute_type(&p.ty, &subst),
+                    default: None,
+                    variadic: p.variadic,
+                    is_named: p.is_named,
+                    is_inout: p.is_inout,
+                })
+                .collect();
+            let return_type = m.return_type.as_ref().map(|t| substitute_type(t, &subst));
+            let body: Vec<Stmt> = m
+                .default_body
+                .as_ref()
+                .unwrap()
+                .iter()
+                .cloned()
+                .map(|s2| substitute_stmt(s2, &subst, &rewrites))
+                .collect();
+            owner_funcs2.push(Function {
+                is_unsafe: false,
+                is_mut: false,
+                is_c_func: false,
+                is_const: m.is_const,
+                visibility: crate::ast::Visibility::Public,
+                name: fname,
+                type_params: vec![],
+                constraints: vec![],
+                params,
+                return_type,
+                throws: None,
+                body,
+                extern_import: None,
+            });
+        }
+        program.functions.extend(owner_funcs2);
+        // w154m-v2：worklist 期间已特化的类体仅用【增量改名表】重写一遍
+        //（全量 rewrites 二次应用会误改已特化内容，实测产生字符串指针陷阱）。
+        if !delta_renames.is_empty() {
+            let rw2 = RewriteMap {
+                func_rewrites: HashMap::new(),
+                struct_rewrites: HashMap::new(),
+                struct_pattern_rewrites: HashMap::new(),
+                method_renames: delta_renames.iter().cloned().collect(),
+                bare_static_renames: HashMap::new(),
+                iface_prefix_names: rewrites.iface_prefix_names.clone(),
+                generic_fn_defs: HashMap::new(),
+            };
+            for c in new_classes.iter_mut() {
+                for m in c.methods.iter_mut() {
+                    let body = std::mem::take(&mut m.func.body);
+                    m.func.body = body
+                        .into_iter()
+                        .map(|st| substitute_stmt(st, &HashMap::new(), &rw2))
+                        .collect();
+                }
+                if let Some(i) = c.init.as_mut() {
+                    let body = std::mem::take(&mut i.body);
+                    i.body = body
+                        .into_iter()
+                        .map(|st| substitute_stmt(st, &HashMap::new(), &rw2))
+                        .collect();
+                }
+                for i in c.inits.iter_mut() {
+                    let body = std::mem::take(&mut i.body);
+                    i.body = body
+                        .into_iter()
+                        .map(|st| substitute_stmt(st, &HashMap::new(), &rw2))
+                        .collect();
+                }
+                for f in c.fields.iter_mut() {
+                    if let Some(d) = f.default.take() {
+                        f.default = Some(substitute_expr(d, &HashMap::new(), &rw2));
+                    }
+                }
+            }
+        }
+    }
+
     if !method_insts.is_empty() {
         for c in program.classes.iter_mut() {
             if c.type_params.is_empty() {
@@ -6780,6 +8552,11 @@ pub fn monomorphize_program(program: &mut Program) {
         }
     }
     program.classes.append(&mut new_classes);
+    // w155b：worklist 内补收的泛型函数实例（late_func_insts）已并入
+    // func_insts（改名表同步登记），重建排序视图使下方函数单态化循环覆盖它们。
+    if !late_func_insts.is_empty() {
+        func_insts_sorted = sorted_insts(&func_insts);
+    }
 
     // w65b：泛型类上的 extend 方法单态化（`extend<T> Pair<T> { func swapped() }`）。
     // 此前只特化 class 定义自身的方法与 struct 方法，泛型扩展方法停留在泛型形态：
@@ -9563,4 +11340,6 @@ main() {
         assert_eq!(v.len(), 1, "未实现 MyIface 应被报告: {:?}", v);
     }
 }
+
+
 

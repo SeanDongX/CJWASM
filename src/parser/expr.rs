@@ -2784,6 +2784,29 @@ impl Parser {
                                     }
                                 }
                             }
+                            // b154：`Type<Args>.member`（非方法调用形态，如
+                            // `LinearGraphGenerator<V,E>.START_VERTEX`）此前丢弃类型实参
+                            // 退化为 Var，使 6.1.2.7(4) 的“必须提供类型实参”检查误判
+                            // 非法。含显式类型实参时保留为 GenericFunctionRef：代码生成对
+                            // 其按 Var 等价处理（不改变既有行为），而检查可据此识别
+                            // 类型实参已提供。
+                            // 仅排除枚举前缀与内建 Option/Result：本文件未知
+                            // （可能是跨文件声明的泛型类）时仍保留类型实参，flat 构建
+                            // 下类声明与本文件相分离，不能依赖 declared_type_names。
+                            if self.peek() == Some(&Token::Dot)
+                                && !self.enum_names.contains(&name)
+                                && name != "Option"
+                                && name != "Result"
+                            {
+                                if let Some(tas) = type_args.clone() {
+                                    if !tas.is_empty() {
+                                        return Ok(Expr::GenericFunctionRef {
+                                            name,
+                                            type_args: tas,
+                                        });
+                                    }
+                                }
+                            }
                             Ok(Expr::Var(name))
                         } else {
                             Ok(fold_func_value_ref(name, type_args))

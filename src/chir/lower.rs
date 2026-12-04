@@ -490,6 +490,8 @@ pub fn lower_function(
     class_extends: &HashMap<String, String>,
     class_init_info: &HashMap<String, (Vec<Param>, Vec<crate::ast::Stmt>)>,
     func_return_types: &HashMap<String, Type>,
+    // w154i：函数索引 → 实际发射签名的返回类型（虚派发 ladder 结果类型依据）。
+    func_ret_by_idx: &HashMap<u32, Type>,
     enum_defs: &[crate::ast::EnumDef],
     current_class_name: Option<&str>,
     static_field_types: &HashMap<String, HashMap<String, Type>>,
@@ -601,6 +603,7 @@ pub fn lower_function(
     ctx.class_extends = class_extends.clone();
     ctx.class_init_info = class_init_info.clone();
     ctx.func_return_types = func_return_types.clone();
+    ctx.func_ret_by_idx = func_ret_by_idx.clone();
     ctx.enum_defs = enum_defs.to_vec();
     ctx.lambda_counter = lambda_base;
     ctx.gc_types = gc_types.clone();
@@ -1713,9 +1716,63 @@ fn lower_program_with(
     let mut func_indices = HashMap::new();
     let mut all_funcs: Vec<&Function> = program.functions.iter().collect();
 
-    // 将类方法提取为顶级函数
+    // w154c：泛型模板类（type_params 非空）的实例方法不再发射。单态化实例
+    // （`UnionFind$String.find`）覆盖全部实例方法（含不引用 T 的方法，实测
+    // Gen$String.noT 亦合成），调用点永远解析到实例名；模板名无调用者（虚派发
+    // 候选枚举按 w72c 跳过模板）。模板体内接收者类型含未解析 T 的接口调用会
+    // 生成混宽虚派发链（Int64 vertex 臂返回 i64、String vertex 臂返回 i32，
+    // 同一 if-链块签名只能取一种 → 非法 wasm，wasmtime 拒绝整个模块）。静态
+    // 方法仅保留**签名不引用类类型参数**的（如 SupplierUtil.createObjectSupplier）；
+    // 签名引用 T 的模板 static（Cycles.simpleCycleToGraphPath、
+    // GraphTests.isK33Subdivision）体含未解析接收者接口调用 → 同样的混宽链，
+    // 且特化体内同类裸调用已按 w62a 解析到特化名（`Sup$String.base`），模板名
+    // 无合法调用者 → 丢弃。
+    fn static_sig_refs_class_params(f: &Function, tp: &std::collections::HashSet<String>) -> bool {
+        fn hit(t: &Type, tp: &std::collections::HashSet<String>) -> bool {
+            match t {
+                Type::TypeParam(n) => tp.contains(n),
+                // 解析器对裸类型形参可能记为 Struct("T", [])（w88c 口径）
+                Type::Struct(n, a) => a.is_empty() && tp.contains(n),
+                _ => false,
+            }
+        }
+        fn walk(t: &Type, tp: &std::collections::HashSet<String>) -> bool {
+            if hit(t, tp) {
+                return true;
+            }
+            match t {
+                Type::Struct(_, a) => a.iter().any(|x| walk(x, tp)),
+                Type::Array(i) | Type::Option(i) | Type::Slice(i) => walk(i, tp),
+                Type::Tuple(ts) => ts.iter().any(|x| walk(x, tp)),
+                Type::Function { params, ret } => {
+                    params.iter().any(|x| walk(x, tp))
+                        || matches!(&**ret, Some(r) if walk(r, tp))
+                }
+                _ => false,
+            }
+        }
+        f.params.iter().any(|p| walk(&p.ty, tp))
+            || f.return_type.as_ref().map(|t| walk(t, tp)).unwrap_or(false)
+    }
     let class_methods_owned: Vec<Function> = program.classes.iter()
-        .flat_map(|c| c.methods.iter().map(|m| m.func.clone()))
+        .flat_map(|c| {
+            if c.type_params.is_empty() {
+                c.methods.iter().map(|m| {
+                    let mut f = m.func.clone();
+                    if !m.is_static {
+                        rewrite_bare_bound_method_refs(&mut f, &c.name, program);
+                    }
+                    f
+                }).collect::<Vec<_>>()
+            } else {
+                let tp: std::collections::HashSet<String> =
+                    c.type_params.iter().cloned().collect();
+                c.methods.iter()
+                    .filter(|m| m.is_static && !static_sig_refs_class_params(&m.func, &tp))
+                    .map(|m| m.func.clone())
+                    .collect::<Vec<_>>()
+            }
+        })
         .collect();
     all_funcs.extend(class_methods_owned.iter());
 
@@ -2612,7 +2669,7 @@ fn lower_program_with(
             let parent_mut = mut_by_func.get(&func.name).cloned().unwrap_or_default();
             let before = lambda_caps_list.len();
             for stmt in &func.body {
-                collect_lambdas_from_stmt(stmt, &mut lambda_counter, &mut lambda_funcs, &mut lambda_caps_list, &fctx);
+                collect_lambdas_from_stmt(stmt, func.return_type.as_ref(), &mut lambda_counter, &mut lambda_funcs, &mut lambda_caps_list, &fctx);
             }
             // w148b：λ 按名捕获的局部函数若是重载（本例所在作用域可见多个实例），
             // 按 `name__ov{i}` 多槽展开并登记该 λ 的 cap_infos。
@@ -2762,14 +2819,29 @@ fn lower_program_with(
     let mut funcval_thunks_owned: Vec<Function> = Vec::new();
     {
         use crate::monomorph::AstWalk;
-        // 候选：无类型参数、非合成、非方法（名字无 '.'）的用户函数。
+        // w154c：类 static 方法（带 '.' 名）同样可作一等值（`MinHeap<T>(cmpT)`
+        // 比较器、`DijkstraClosestFirstIterator.compareTuples`）。此前候选过滤
+        // `!name.contains('.')` 把它们排除——特化体内的 Var("Cls$T.m") 得不到
+        // __funcval thunk，函数值落零 → call_indirect 类型失配 trap。实例方法
+        // 仍排除（其值形态需要 this 捕获，属另一机制）。
+        let static_method_names: HashSet<String> = program
+            .classes
+            .iter()
+            .flat_map(|c| {
+                c.methods
+                    .iter()
+                    .filter(|m| m.is_static)
+                    .map(|m| m.func.name.clone())
+            })
+            .collect();
+        // 候选：无类型参数、非合成、顶层函数或类 static 方法。
         let candidates: HashMap<String, &Function> = {
             let mut m: HashMap<String, &Function> = HashMap::new();
             for f in &all_funcs {
                 if f.type_params.is_empty()
                     && f.extern_import.is_none()
-                    && !f.name.contains('.')
                     && !f.name.starts_with("__")
+                    && (!f.name.contains('.') || static_method_names.contains(&f.name))
                 {
                     m.entry(f.name.clone()).or_insert(f);
                 }
@@ -2779,16 +2851,46 @@ fn lower_program_with(
         // 扫描所有函数体，收集被当作值引用的函数名（Call 的被调名不是 Var，故
         // 直接调用不会误触发；Get 的名字在 Call.name 中）。
         let mut used: HashSet<String> = HashSet::new();
-        for f in &all_funcs {
-            for stmt in &f.body {
-                let mut visit = |e: &crate::ast::Expr| {
-                    if let crate::ast::Expr::Var(n) = e {
-                        if candidates.contains_key(n.as_str()) {
-                            used.insert(n.clone());
-                        }
+        {
+            let mut visit = |e: &crate::ast::Expr| {
+                if let crate::ast::Expr::Var(n) = e {
+                    if candidates.contains_key(n.as_str()) {
+                        used.insert(n.clone());
+                    } else if std::env::var("CJW_THUNK_DEBUG").is_ok() && n.contains("cmpT") {
+                        eprintln!("[DBG var-seen] '{}' not-in-candidates", n);
                     }
-                };
-                stmt.walk(&mut visit);
+                }
+            };
+            for f in &all_funcs {
+                for stmt in &f.body {
+                    stmt.walk(&mut visit);
+                }
+            }
+            // w154c：构造函数体（InitDef）中的函数值引用同样需要 thunk——特化
+            // init 体（`heap = MinHeap<...>(cmpT)` 的裸名 static 比较器）不在
+            // all_funcs（ctor 由 InitDef 在 lowering 期合成），漏扫 → thunk 缺失
+            // → 值落零 → call_indirect 类型失配。
+            for c in &program.classes {
+                if std::env::var("CJW_THUNK_DEBUG").is_ok() && c.name.starts_with("Dijkstra") {
+                    eprintln!("[DBG initbody] {} init={:?} inits={} full-ctors-in-allfuncs={}", c.name,
+                        c.init.as_ref().map(|i| i.body.len()), c.inits.len(),
+                        all_funcs.iter().filter(|f| f.name.contains("Dijkstra")).count());
+                }
+                if let Some(i) = &c.init {
+                    for stmt in &i.body {
+                        stmt.walk(&mut visit);
+                    }
+                }
+                for i in &c.inits {
+                    for stmt in &i.body {
+                        stmt.walk(&mut visit);
+                    }
+                }
+                if let Some(si) = &c.static_init {
+                    for stmt in si {
+                        stmt.walk(&mut visit);
+                    }
+                }
             }
         }
         let mut used_sorted: Vec<String> = used.into_iter().collect();
@@ -2859,7 +2961,16 @@ fn lower_program_with(
             func_indices.insert(init_mangled_name(&func.name, &func.params), idx);
             func_indices.entry(format!("{}${}", func.name, func.params.len())).or_insert(idx);
         } else {
-            func_indices.insert(format!("{}${}", func.name, func.params.len()), idx);
+            // w154i：同 arity 重载共享 `name$arity` 键。命名形参（`all!: T`）版本
+            // 不可被位置实参调用，若让它占据该键，位置调用（`s.contains(x)`）会被
+            // 误绑到命名版本体（字符串实参当集合 for-in → 哈希垃圾指针 → wasm 陷阱）。
+            // 全位置形参版本优先占据；无全位置版本时命名版本作回退。
+            let arity_key = format!("{}${}", func.name, func.params.len());
+            if func.params.iter().any(|p| p.is_named) {
+                func_indices.entry(arity_key).or_insert(idx);
+            } else {
+                func_indices.insert(arity_key, idx);
+            }
         }
         // w91c：三态构造模型的 full/tail 合成函数按「名字 + 形参类型」登记完整
         // 修饰名（入口/委派调用点以该精确键解析，避免同 arity 重载互相覆盖）。
@@ -2988,6 +3099,12 @@ fn lower_program_with(
         // w146b：用户键 contains/get/remove 的 hashCode 预筛桶查找
         // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__hashmap_struct_hashop", "__hashset_struct_hashop",
+        // w156：Iterable/Collection 接口 for-in 的 RT 容器快照
+        // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__iface_iter_array",
+        // w158c：std 容器接口运行期判型
+        // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__iface_kind",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -3308,7 +3425,14 @@ fn lower_program_with(
             func_params.insert(init_mangled_name(&func.name, &params), params.clone());
             func_params.entry(format!("{}${}", func.name, func.params.len())).or_insert(params.clone());
         } else {
-            func_params.insert(format!("{}${}", func.name, func.params.len()), params.clone());
+            // w154i：与 func_indices 同规则——同 arity 重载共享键时全位置形参版本
+            // 优先（命名形参版本不可被位置实参调用）。
+            let arity_key = format!("{}${}", func.name, func.params.len());
+            if params.iter().any(|p| p.is_named) {
+                func_params.entry(arity_key).or_insert(params.clone());
+            } else {
+                func_params.insert(arity_key, params.clone());
+            }
         }
         // w91c：三态构造 full/tail 的完整修饰名参数表（供入口/委派调用点查签名）。
         if func.name.contains(".__ctor_full") || func.name.contains(".__ctor_tail") {
@@ -3444,6 +3568,24 @@ fn lower_program_with(
                 .unwrap_or(crate::ast::Type::Unit);
             func_return_types.insert(format!("{}${}", func.name, func.params.len()), ret);
         }
+    }
+
+    // w154i：函数索引 → 实际发射签名的返回类型。虚派发 ladder 的结果块类型必须
+    // 与臂内 `call <fi>` 的实际返回宽度一致；按键名（`name$arity`）查不可靠——
+    // 同名同 arity 的重载共享键（last-wins），单态化类名在 sema 表常无条目。
+    // 取值顺序与 lower_function 的签名推导完全一致：显式标注 → `name$arity`
+    // 推断 → 裸名推断 → Unit。
+    let mut func_ret_by_idx: HashMap<u32, crate::ast::Type> = HashMap::new();
+    for (i, func) in all_funcs.iter().enumerate() {
+        let idx = import_offset + i as u32;
+        let arity_key = format!("{}${}", func.name, func.params.len());
+        let ret = func
+            .return_type
+            .clone()
+            .or_else(|| func_return_types.get(&arity_key).cloned())
+            .or_else(|| func_return_types.get(&func.name).cloned())
+            .unwrap_or(crate::ast::Type::Unit);
+        func_ret_by_idx.insert(idx, type_ctx.expand_type_alias(&ret));
     }
 
     // w82f：同名同 arity 的重载表（`name$arity` → 声明序候选）。`func_indices`
@@ -3954,7 +4096,7 @@ fn lower_program_with(
         let mut dummy = Vec::new();
         let mut dummy_caps = Vec::new();
         for stmt in &func.body {
-            collect_lambdas_from_stmt(stmt, &mut cnt, &mut dummy, &mut dummy_caps, &type_ctx);
+            collect_lambdas_from_stmt(stmt, func.return_type.as_ref(), &mut cnt, &mut dummy, &mut dummy_caps, &type_ctx);
         }
         lambda_counts.push(cnt);
     }
@@ -4001,6 +4143,7 @@ fn lower_program_with(
             &class_extends_map,
             &class_init_info,
             &func_return_types,
+            &func_ret_by_idx,
             &all_enums,
             current_class_name,
             &static_field_types,
@@ -4107,6 +4250,9 @@ fn lower_program_with(
         globals,
         gc: gc_types.enabled,
         gc_types: gc_types.clone(),
+        class_ids: class_dispatch.type_ids.iter()
+            .map(|(k, v)| (k.clone(), *v as u32))
+            .collect(),
     })
 }
 
@@ -4983,6 +5129,89 @@ pub(crate) fn expand_lambda_localfn_caps(
 /// 但不进入嵌套局部函数 / λ 的体——它们各属独立作用域）。用于判断某个自由名
 /// 是由「本作用域的同名局部函数声明」绑定（此时仍需按跨作用域重载合并捕获
 /// 外层不同签名的实例），还是由普通 let/var/形参绑定（此时外层同名一律不可见）。
+/// w154t：实例方法体内裸引用同类实例方法作一等值（`Heap<T>(cmp)` 的 cmp、
+/// DijkstraShortestPath.dijkstra 里的 compareTuples）→ 在 λ 预扫描（w58b）前
+/// 改写为合成绑定 λ：形参 = 方法声明形参（去 this），体 = this.n(p...)。
+/// 此前该形态解析到原方法函数引用（含 this 的 n+1 参签名）直接入比较器槽 →
+/// call_indirect 类型失配 trap。复用 w69a 的 λ this 捕获与闭包 ABI。
+fn rewrite_bare_bound_method_refs(f: &mut Function, cls_name: &str, program: &Program) {
+    let Some(cdef) = program.classes.iter().find(|c| c.name == cls_name) else {
+        return;
+    };
+    let field_names: std::collections::HashSet<&str> = cdef
+        .fields
+        .iter()
+        .map(|fd| fd.name.as_str())
+        .collect();
+    let imethods: std::collections::HashMap<&str, (&[crate::ast::Param], &Option<Type>)> =
+        cdef
+            .methods
+            .iter()
+            .filter(|m| {
+                !m.is_static
+                    && m.func.type_params.is_empty()
+                    && !m.func.body.is_empty()
+            })
+            .filter_map(|m| {
+                let short = m.func.name.rsplit('.').next()?;
+                Some((short, (m.func.params.as_slice(), &m.func.return_type)))
+            })
+            .collect();
+    if imethods.is_empty() {
+        return;
+    }
+    let fparam_names: std::collections::HashSet<&str> =
+        f.params.iter().map(|p| p.name.as_str()).collect();
+    let mut localfns: HashSet<String> = HashSet::new();
+    collect_scope_localfn_names(&f.body, &mut localfns);
+    // w154t-fix：局部 let/var/const（及 λ / 局部函数形参、for/while-let/match
+    // 绑定）与实例方法同名时，方法体内的裸名引用绑定的是**局部变量**而非方法
+    // （如 b89_m02_gcsim `Sim.fragmentation` 的 `var run` 遮蔽了 `Sim.run()`）。
+    // 此前仅排除形参/局部函数名/字段名，未排除普通局部 → `run` 被改写成绑定 λ
+    // （捕获 this 的闭包指针），`run + 1` 变成指针加法，`largestFree = run`
+    // 泄出线性内存地址（126904 等）、fragBlocks 随之失真。收集全函数作用域内
+    // 的所有局部绑定名统一排除（保守：宁可漏改写也不误改写局部变量）。
+    let mut shadowed_locals: HashSet<String> = HashSet::new();
+    collect_local_binding_names(&f.body, &mut shadowed_locals);
+    collect_expr_scope_binding_names(&mut f.body, &mut shadowed_locals);
+    crate::monomorph::walk_all_exprs_mut(&mut f.body, &mut |e: &mut crate::ast::Expr| {
+        let crate::ast::Expr::Var(n) = e else { return };
+        if fparam_names.contains(n.as_str())
+            || localfns.contains(n)
+            || shadowed_locals.contains(n.as_str())
+            || field_names.contains(n.as_str())
+        {
+            return;
+        }
+        let Some((mparams, mret)) = imethods.get(n.as_str()) else {
+            return;
+        };
+        let decl = &mparams[1..]; // 跳过 this
+        let pnames: Vec<String> =
+            (0..decl.len()).map(|i| format!("__bm{}", i)).collect();
+        let lam_params: Vec<(String, Type)> = pnames
+            .iter()
+            .zip(decl.iter())
+            .map(|(pn, p)| (pn.clone(), p.ty.clone()))
+            .collect();
+        let body = crate::ast::Expr::MethodCall {
+            object: Box::new(crate::ast::Expr::Var("this".to_string())),
+            method: (*n).clone(),
+            args: pnames.iter().map(|pn| crate::ast::Expr::Var(pn.clone())).collect(),
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        *e = crate::ast::Expr::Lambda {
+            params: lam_params,
+            param_annotated: decl.iter().map(|_| true).collect(),
+            return_type: (*mret).clone(),
+            body: Box::new(body),
+            parenthesized: false,
+        };
+    });
+}
+
 fn collect_scope_localfn_names(stmts: &[crate::ast::Stmt], out: &mut HashSet<String>) {
     use crate::ast::Stmt;
     for s in stmts {
@@ -5001,8 +5230,118 @@ fn collect_scope_localfn_names(stmts: &[crate::ast::Stmt], out: &mut HashSet<Str
     }
 }
 
+/// w154t-fix：收集函数体（含内嵌块、局部函数体）内所有局部绑定名。用于在
+/// [`rewrite_bare_bound_method_refs`] 中避免把被局部变量遮蔽的同名裸引用误改写
+/// 成实例方法绑定 λ。保守地覆盖整个函数作用域（不区分声明点先后）。
+fn collect_local_binding_names(stmts: &[crate::ast::Stmt], out: &mut HashSet<String>) {
+    use crate::ast::Stmt;
+    for s in stmts {
+        match s {
+            Stmt::Let { pattern, .. } | Stmt::Var { pattern, .. } => {
+                collect_pattern_binding_names(pattern, out);
+            }
+            Stmt::Const { name, .. } => {
+                out.insert(name.clone());
+            }
+            Stmt::For { var, body, .. } => {
+                out.insert(var.clone());
+                collect_local_binding_names(body, out);
+            }
+            Stmt::WhileLet { pattern, body, .. } => {
+                collect_pattern_binding_names(pattern, out);
+                collect_local_binding_names(body, out);
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Loop { body }
+            | Stmt::UnsafeBlock { body } => collect_local_binding_names(body, out),
+            Stmt::LocalFunc(f) => {
+                out.insert(f.name.clone());
+                for p in &f.params {
+                    out.insert(p.name.clone());
+                }
+                collect_local_binding_names(&f.body, out);
+            }
+            _ => {
+                let mut blocks: Vec<&[Stmt]> = Vec::new();
+                for_each_nested_stmt_block(s, &mut |b| blocks.push(b));
+                for b in blocks {
+                    collect_local_binding_names(b, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_pattern_binding_names(p: &crate::ast::Pattern, out: &mut HashSet<String>) {
+    use crate::ast::Pattern;
+    match p {
+        Pattern::Binding(n) => {
+            out.insert(n.clone());
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, sp) in fields {
+                collect_pattern_binding_names(sp, out);
+            }
+        }
+        Pattern::Tuple(ps) | Pattern::Or(ps) => {
+            for sp in ps {
+                collect_pattern_binding_names(sp, out);
+            }
+        }
+        Pattern::Variant { payload, .. } => {
+            if let Some(pp) = payload {
+                collect_pattern_binding_names(pp, out);
+            }
+        }
+        Pattern::TypeTest { binding, .. } => {
+            out.insert(binding.clone());
+        }
+        Pattern::Wildcard
+        | Pattern::Literal(_)
+        | Pattern::Range { .. }
+        | Pattern::Field { .. }
+        | Pattern::Guard(_) => {}
+    }
+}
+
+/// w154t-fix：收集表达式作用域内的绑定名——λ 形参、if-let / match 模式绑定、
+/// try-with-resources 与 catch 变量。与 [`collect_local_binding_names`] 配合，
+/// 覆盖语句层递归到不了的表达式内嵌作用域。
+fn collect_expr_scope_binding_names(stmts: &mut [crate::ast::Stmt], out: &mut HashSet<String>) {
+    use crate::ast::Expr;
+    crate::monomorph::walk_all_exprs_mut(stmts, &mut |e: &mut Expr| match e {
+        Expr::Lambda { params, .. } => {
+            for (n, _) in params.iter() {
+                out.insert(n.clone());
+            }
+        }
+        Expr::IfLet { pattern, .. } => collect_pattern_binding_names(pattern, out),
+        Expr::Match { arms, .. } => {
+            for arm in arms.iter() {
+                collect_pattern_binding_names(&arm.pattern, out);
+            }
+        }
+        Expr::TryBlock {
+            resources,
+            catch_var,
+            ..
+        } => {
+            for (n, _) in resources.iter() {
+                out.insert(n.clone());
+            }
+            if let Some(n) = catch_var {
+                out.insert(n.clone());
+            }
+        }
+        _ => {}
+    });
+}
+
+
 fn collect_lambdas_from_stmt(
     stmt: &crate::ast::Stmt,
+    expected_ret: Option<&Type>,
     counter: &mut u32,
     out: &mut Vec<Function>,
     caps_out: &mut Vec<(String, Vec<(String, Type)>)>,
@@ -5024,43 +5363,48 @@ fn collect_lambdas_from_stmt(
             );
         }
         Stmt::Assign { value, .. } => {
-            collect_lambdas_from_expr(value, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(value, expected_ret, counter, out, caps_out, ctx);
         }
-        Stmt::Expr(e) => collect_lambdas_from_expr(e, counter, out, caps_out, ctx),
-        Stmt::Return(Some(e)) => collect_lambdas_from_expr(e, counter, out, caps_out, ctx),
+        Stmt::Expr(e) => collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx),
+        // w154c：return 位置的 λ 以所在函数返回类型为期望类型注入未注解形参
+        // （`func factory(): (T) -> T { return { x => x } }` 特化后返回类型为
+        // (String)->String，λ 形参按 String 注入）。此前 Return 不传期望类型，
+        // 未注解形参按占位 Int64 合成 → 闭包签名与调用点 call_indirect 类型
+        // 身份不一致 → 运行期 indirect call type mismatch。
+        Stmt::Return(Some(e)) => collect_lambdas_from_expr_expected(e, expected_ret, counter, out, caps_out, ctx),
         Stmt::While { cond, body, .. } => {
-            collect_lambdas_from_expr(cond, counter, out, caps_out, ctx);
-            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            collect_lambdas_from_expr(cond, expected_ret, counter, out, caps_out, ctx);
+            for s in body { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
         }
         // w95c(NF18)：while-let 体此前没有收集分支，落到 `_ => {}`，体内 λ 未
         // 预注册（lambda_counts 少计、emit 缺失 __lambda_N）→ 创建点 func_idx 回落 0
         // → call_indirect 类型失配 trap。顺序须与 lowering 一致：先条件表达式，
         // 再体语句（lower_stmt 先 lower expr 再逐条 lower body）。
         Stmt::WhileLet { expr, body, .. } => {
-            collect_lambdas_from_expr(expr, counter, out, caps_out, ctx);
-            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            collect_lambdas_from_expr(expr, expected_ret, counter, out, caps_out, ctx);
+            for s in body { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
         }
         Stmt::DoWhile { body, cond } => {
-            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
-            collect_lambdas_from_expr(cond, counter, out, caps_out, ctx);
+            for s in body { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
+            collect_lambdas_from_expr(cond, expected_ret, counter, out, caps_out, ctx);
         }
         Stmt::For { iterable, body, .. } => {
-            collect_lambdas_from_expr(iterable, counter, out, caps_out, ctx);
-            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            collect_lambdas_from_expr(iterable, expected_ret, counter, out, caps_out, ctx);
+            for s in body { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
         }
         Stmt::Loop { body, .. } => {
-            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            for s in body { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
         }
         Stmt::UnsafeBlock { body } => {
-            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            for s in body { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
         }
         Stmt::Const { value, .. } => {
-            collect_lambdas_from_expr(value, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(value, expected_ret, counter, out, caps_out, ctx);
         }
         // w69a：断言表达式中的 λ（lowering 先左后右求值）。
         Stmt::Assert { left, right, .. } | Stmt::Expect { left, right, .. } => {
-            collect_lambdas_from_expr(left, counter, out, caps_out, ctx);
-            collect_lambdas_from_expr(right, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(left, expected_ret, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(right, expected_ret, counter, out, caps_out, ctx);
         }
         _ => {}
     }
@@ -5935,7 +6279,7 @@ fn collect_lambdas_from_expr_expected(
         emit_lambda_function(&injected, body, explicit, None, counter, out, caps_out, ctx);
         return;
     }
-    collect_lambdas_from_expr(expr, counter, out, caps_out, ctx);
+    collect_lambdas_from_expr(expr, None, counter, out, caps_out, ctx);
 }
 
 /// w88d(D1)：内置高阶函数（Array/ArrayList/ArrayStack/LinkedList 与 Option 上的
@@ -6175,6 +6519,7 @@ fn resolve_method_param_ast_tys(
 
 fn collect_lambdas_from_expr(
     expr: &crate::ast::Expr,
+    expected_ret: Option<&Type>,
     counter: &mut u32,
     out: &mut Vec<Function>,
     caps_out: &mut Vec<(String, Vec<(String, Type)>)>,
@@ -6189,30 +6534,30 @@ fn collect_lambdas_from_expr(
         }
         // （插值串中的 λ 收集见本函数末尾 w81c(D15) 的 Expr::Interpolate 分支；w81d(R5/R6) 的同一修复与之合并。）
         Expr::Binary { left, right, .. } => {
-            collect_lambdas_from_expr(left, counter, out, caps_out, ctx);
-            collect_lambdas_from_expr(right, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(left, expected_ret, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(right, expected_ret, counter, out, caps_out, ctx);
         }
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Inout(expr)
         | Expr::Some(expr) | Expr::Ok(expr) | Expr::Err(expr) | Expr::Throw(expr)
         | Expr::Try(expr) | Expr::IsType { expr, .. }
         | Expr::PostfixIncr(expr) | Expr::PostfixDecr(expr)
         | Expr::PrefixIncr(expr) | Expr::PrefixDecr(expr) => {
-            collect_lambdas_from_expr(expr, counter, out, caps_out, ctx)
+            collect_lambdas_from_expr(expr, expected_ret, counter, out, caps_out, ctx)
         }
         Expr::Field { object, .. } | Expr::TupleIndex { object, .. }
         | Expr::OptionalChain { object, .. } => {
-            collect_lambdas_from_expr(object, counter, out, caps_out, ctx)
+            collect_lambdas_from_expr(object, expected_ret, counter, out, caps_out, ctx)
         }
         Expr::Call { name, args, type_args, named_args, .. } => {
             collect_call_args_with_ctor_hint(name, args, type_args, counter, out, caps_out, ctx);
             // w60b：具名实参中的 λ（如 sort(a, by: {...}) 的比较器）也须发射，
             // 发射顺序与 lowering 一致（位置实参在前，具名在后）。
             for (_, e) in named_args {
-                collect_lambdas_from_expr(e, counter, out, caps_out, ctx);
+                collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx);
             }
         }
         Expr::MethodCall { object, method, args, named_args, .. } => {
-            collect_lambdas_from_expr(object, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(object, expected_ret, counter, out, caps_out, ctx);
             // w73b（项 4）：按实例化方法签名给 λ 实参注入期望参数类型
             //（`d.map<Int64>({ s => s.size })` 中 s 应为 String）。
             let expected = resolve_method_param_ast_tys(
@@ -6260,67 +6605,67 @@ fn collect_lambdas_from_expr(
         // w69a（D7）：`f(args)` 的任意被调用者（parser 把变量调用记为 Invoke）。
         // 先扫描被调用者再扫描实参，与 lowering 的求值顺序一致。
         Expr::Invoke { callee, args, named_args } => {
-            collect_lambdas_from_expr(callee, counter, out, caps_out, ctx);
-            for a in args { collect_lambdas_from_expr(a, counter, out, caps_out, ctx); }
-            for (_, e) in named_args { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+            collect_lambdas_from_expr(callee, expected_ret, counter, out, caps_out, ctx);
+            for a in args { collect_lambdas_from_expr(a, expected_ret, counter, out, caps_out, ctx); }
+            for (_, e) in named_args { collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx); }
         }
         Expr::If { cond, then_branch, else_branch, .. } => {
-            collect_lambdas_from_expr(cond, counter, out, caps_out, ctx);
-            collect_lambdas_from_expr(then_branch, counter, out, caps_out, ctx);
-            if let Some(e) = else_branch { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+            collect_lambdas_from_expr(cond, expected_ret, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(then_branch, expected_ret, counter, out, caps_out, ctx);
+            if let Some(e) = else_branch { collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx); }
         }
         Expr::IfLet { expr, then_branch, else_branch, .. } => {
-            collect_lambdas_from_expr(expr, counter, out, caps_out, ctx);
-            collect_lambdas_from_expr(then_branch, counter, out, caps_out, ctx);
-            if let Some(e) = else_branch { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+            collect_lambdas_from_expr(expr, expected_ret, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(then_branch, expected_ret, counter, out, caps_out, ctx);
+            if let Some(e) = else_branch { collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx); }
         }
         Expr::Block(stmts, expr) => {
-            for s in stmts { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
-            if let Some(e) = expr { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+            for s in stmts { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
+            if let Some(e) = expr { collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx); }
         }
         // w54c: `(opt.map(λ)) ?? default` 的 λ 位于 ?? 左侧，需递归收集
         Expr::NullCoalesce { option, default } => {
-            collect_lambdas_from_expr(option, counter, out, caps_out, ctx);
-            collect_lambdas_from_expr(default, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(option, expected_ret, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(default, expected_ret, counter, out, caps_out, ctx);
         }
         Expr::Array(elems) | Expr::Tuple(elems) => {
-            for e in elems { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+            for e in elems { collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx); }
         }
         Expr::Index { array, index } => {
-            collect_lambdas_from_expr(array, counter, out, caps_out, ctx);
-            collect_lambdas_from_expr(index, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(array, expected_ret, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(index, expected_ret, counter, out, caps_out, ctx);
         }
         Expr::SliceExpr { array, start, end } => {
-            collect_lambdas_from_expr(array, counter, out, caps_out, ctx);
-            collect_lambdas_from_expr(start, counter, out, caps_out, ctx);
-            collect_lambdas_from_expr(end, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(array, expected_ret, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(start, expected_ret, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(end, expected_ret, counter, out, caps_out, ctx);
         }
         Expr::Range { start, end, step, .. } => {
-            collect_lambdas_from_expr(start, counter, out, caps_out, ctx);
-            collect_lambdas_from_expr(end, counter, out, caps_out, ctx);
-            if let Some(s) = step { collect_lambdas_from_expr(s, counter, out, caps_out, ctx); }
+            collect_lambdas_from_expr(start, expected_ret, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(end, expected_ret, counter, out, caps_out, ctx);
+            if let Some(s) = step { collect_lambdas_from_expr(s, expected_ret, counter, out, caps_out, ctx); }
         }
         Expr::ConstructorCall { name, args, type_args, named_args, .. } => {
             collect_call_args_with_ctor_hint(name, args, type_args, counter, out, caps_out, ctx);
-            for (_, e) in named_args { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+            for (_, e) in named_args { collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx); }
         }
         Expr::SuperCall { args, named_args, .. } => {
-            for a in args { collect_lambdas_from_expr(a, counter, out, caps_out, ctx); }
-            for (_, e) in named_args { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+            for a in args { collect_lambdas_from_expr(a, expected_ret, counter, out, caps_out, ctx); }
+            for (_, e) in named_args { collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx); }
         }
         Expr::StructInit { fields, .. } => {
-            for (_, e) in fields { collect_lambdas_from_expr(e, counter, out, caps_out, ctx); }
+            for (_, e) in fields { collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx); }
         }
         Expr::VariantConst { arg: Some(a), .. } => {
-            collect_lambdas_from_expr(a, counter, out, caps_out, ctx)
+            collect_lambdas_from_expr(a, expected_ret, counter, out, caps_out, ctx)
         }
         Expr::Match { expr, arms } => {
-            collect_lambdas_from_expr(expr, counter, out, caps_out, ctx);
+            collect_lambdas_from_expr(expr, expected_ret, counter, out, caps_out, ctx);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    collect_lambdas_from_expr(g, counter, out, caps_out, ctx);
+                    collect_lambdas_from_expr(g, expected_ret, counter, out, caps_out, ctx);
                 }
-                collect_lambdas_from_expr(&arm.body, counter, out, caps_out, ctx);
+                collect_lambdas_from_expr(&arm.body, expected_ret, counter, out, caps_out, ctx);
             }
         }
         // w69a（D7）：try 体/catch/finally 中的 λ。此前缺此分支，使
@@ -6329,38 +6674,38 @@ fn collect_lambdas_from_expr(
         // lowering：resources → try 体 → catch 体 → finally。
         Expr::TryBlock { resources, body, catch_body, catch_clauses, finally_body, .. } => {
             for (_, e) in resources {
-                collect_lambdas_from_expr(e, counter, out, caps_out, ctx);
+                collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx);
             }
-            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            for s in body { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
             // 与 lowering 一致：catch_clauses 非空时只用它，否则回退到首个子句字段。
             if !catch_clauses.is_empty() {
                 for c in catch_clauses {
-                    for s in &c.body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+                    for s in &c.body { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
                 }
             } else {
-                for s in catch_body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+                for s in catch_body { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
             }
             if let Some(fin) = finally_body {
-                for s in fin { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+                for s in fin { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
             }
         }
         Expr::TrailingClosure { args, closure, .. } => {
-            for a in args { collect_lambdas_from_expr(a, counter, out, caps_out, ctx); }
-            collect_lambdas_from_expr(closure, counter, out, caps_out, ctx);
+            for a in args { collect_lambdas_from_expr(a, expected_ret, counter, out, caps_out, ctx); }
+            collect_lambdas_from_expr(closure, expected_ret, counter, out, caps_out, ctx);
         }
-        Expr::Return(Some(e)) => collect_lambdas_from_expr(e, counter, out, caps_out, ctx),
+        Expr::Return(Some(e)) => collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx),
         Expr::MapLiteral { entries } => {
             for (k, v) in entries {
-                collect_lambdas_from_expr(k, counter, out, caps_out, ctx);
-                collect_lambdas_from_expr(v, counter, out, caps_out, ctx);
+                collect_lambdas_from_expr(k, expected_ret, counter, out, caps_out, ctx);
+                collect_lambdas_from_expr(v, expected_ret, counter, out, caps_out, ctx);
             }
         }
         Expr::Spawn { body } => {
-            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            for s in body { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
         }
         Expr::Synchronized { lock, body } => {
-            collect_lambdas_from_expr(lock, counter, out, caps_out, ctx);
-            for s in body { collect_lambdas_from_stmt(s, counter, out, caps_out, ctx); }
+            collect_lambdas_from_expr(lock, expected_ret, counter, out, caps_out, ctx);
+            for s in body { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
         }
         // w81c(D15)：字符串插值中的 λ（如 `println("${applyTwice<Int64>({ x => x*2 }, 3)}")`）
         // 此前缺此分支，插值内的 λ 从不发射，闭包对象 fn_idx 落 0 → 间接调用表首项
@@ -6368,7 +6713,7 @@ fn collect_lambdas_from_expr(
         Expr::Interpolate(parts) => {
             for p in parts {
                 if let crate::ast::InterpolatePart::Expr(e) = p {
-                    collect_lambdas_from_expr(e, counter, out, caps_out, ctx);
+                    collect_lambdas_from_expr(e, expected_ret, counter, out, caps_out, ctx);
                 }
             }
         }
@@ -7065,6 +7410,7 @@ mod tests {
             &class_extends_map,
             &class_init_info,
             &func_return_types,
+            &HashMap::new(),
             &[],
             None,
             &HashMap::new(),
@@ -7120,6 +7466,7 @@ mod tests {
             &class_extends_map,
             &class_init_info,
             &func_return_types,
+            &HashMap::new(),
             &[],
             None,
             &HashMap::new(),
@@ -7229,6 +7576,7 @@ mod tests {
             &class_extends_map,
             &class_init_info,
             &func_return_types,
+            &HashMap::new(),
             &[],
             Some("Counter"),
             &HashMap::new(),
