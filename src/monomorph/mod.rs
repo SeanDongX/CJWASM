@@ -6412,6 +6412,97 @@ fn prepass_implicit_ctor_calls(program: &mut Program) {
     }
 }
 
+/// w155b：从「collect_instantiations 结束后才由 expand_insts_from_method_insts /
+/// expand_iface_owner_func_insts 补入」的泛型类实例体收集显式泛型函数调用实例。
+///
+/// collect_instantiations 内部的 class_insts 扫描只覆盖那一阶段已发现的实例；
+/// 例如 cjgrapht 的 `WeightedIntrusiveEdgesSpecifics<V,E>` 实例是经
+/// AbstractBaseGraph 特化方法体（工厂方法内的 lambda）才引入的，late 轮次
+/// 只补 class_insts，不补 func_insts → 其方法体里的
+/// `putIfAbsent<E, IntrusiveWeightedEdge<V>>(...)` 永不单态化，调用点落到
+/// `<Map<Any,Any>,Any,Any>` 的擦除模板：helper 体内 `map.add/get` 按裸指针
+/// 键路径发射，而读取侧（特化类 `edgeMap.keys()/get`，键为用户 Hashable）
+/// 走用户哈希路径 → `keys().size=0`、`get` 恒 None。
+/// 本函数按 late class_insts 逐个代入类型实参扫描方法/构造体，把显式类型实参
+/// 已完全具体化的泛型函数调用补入 func_insts（迭代到不动点，防御伪实例）。
+fn expand_func_insts_from_late_class_insts(
+    program: &Program,
+    class_insts: &HashSet<(String, Vec<Type>)>,
+    func_insts: &mut HashSet<(String, Vec<Type>)>,
+) {
+    use crate::ast::{Expr, Stmt};
+    let generic_functions: HashMap<String, usize> = program
+        .functions
+        .iter()
+        .filter(|f| !f.type_params.is_empty() && f.extern_import.is_none())
+        .map(|f| (f.name.clone(), f.type_params.len()))
+        .collect();
+    if generic_functions.is_empty() {
+        return;
+    }
+    let (tps, real) = tp_name_tables(program);
+    for _round in 0..8 {
+        let before = func_insts.len();
+        for (cname, cargs) in class_insts.iter() {
+            let Some(def) = program
+                .classes
+                .iter()
+                .find(|c| &c.name == cname && c.type_params.len() == cargs.len())
+            else {
+                continue;
+            };
+            let subst: HashMap<String, Type> = def
+                .type_params
+                .iter()
+                .cloned()
+                .zip(cargs.iter().cloned())
+                .collect();
+            let mut scan = |body: &[Stmt]| {
+                for stmt in body {
+                    stmt.walk(&mut |e: &Expr| {
+                        let (name, tas): (&String, &Vec<Type>) = match e {
+                            Expr::Call {
+                                name,
+                                type_args: Some(tas),
+                                ..
+                            } => (name, tas),
+                            Expr::GenericFunctionRef { name, type_args } => (name, type_args),
+                            _ => return,
+                        };
+                        let concrete: Vec<Type> = tas
+                            .iter()
+                            .map(|t| substitute_type(t, &subst))
+                            .collect();
+                        if concrete
+                            .iter()
+                            .any(|t| contains_type_param_loose(t, &tps, &real))
+                        {
+                            return;
+                        }
+                        if let Some(&n) = generic_functions.get(name.as_str()) {
+                            if n == concrete.len() {
+                                func_insts.insert((name.clone(), concrete));
+                            }
+                        }
+                    });
+                }
+            };
+            for m in &def.methods {
+                scan(&m.func.body);
+            }
+            if let Some(i) = &def.init {
+                scan(&i.body);
+            }
+            for i in &def.inits {
+                scan(&i.body);
+            }
+        }
+        if func_insts.len() == before {
+            break;
+        }
+    }
+}
+
 pub fn monomorphize_program(program: &mut Program) {
     // w154c：隐式泛型类/结构构造调用预改写。实参为局部变量时（`Algo(g)`、
     // `DijkstraShortestPath(graph, radius)`），此前的隐式实例推断只在
@@ -6562,6 +6653,10 @@ pub fn monomorphize_program(program: &mut Program) {
         &mut class_insts,
     );
 
+    // w155b：late 轮次补入的泛型类实例体可能含显式泛型函数调用
+    //（`putIfAbsent<E, IE<V>>` 等），collect_instantiations 已结束，此处补收。
+    expand_func_insts_from_late_class_insts(program, &class_insts, &mut func_insts);
+
     // w154c：伪单态化实例防御过滤。collect_instantiations 的 w76a 守卫只覆盖
     // AST 收集路径，且 `contains_type_param` 对解析器记为 `Struct("V",[])` 的
     // 裸形参存在盲区；expand_* / owner 实例链等路径仍会引入伪实例（实测
@@ -6587,7 +6682,7 @@ pub fn monomorphize_program(program: &mut Program) {
     // w64c：实例集合的迭代顺序受随机哈希种子影响。所有会生成程序节点
     // （结构体/枚举/类/函数）或影响其发射顺序的遍历都改用按单态化名稳定排序的
     // 视图，保证同一源码两次编译产出逐字节相同的 wasm。
-    let func_insts_sorted = sorted_insts(&func_insts);
+    let mut func_insts_sorted = sorted_insts(&func_insts);
     let struct_insts_sorted = sorted_insts(&struct_insts);
     let enum_insts_sorted = sorted_insts(&enum_insts);
     let class_insts_sorted = sorted_insts(&class_insts);
@@ -7627,6 +7722,19 @@ pub fn monomorphize_program(program: &mut Program) {
         .filter(|c| !c.type_params.is_empty())
         .map(|c| (c.name.as_str(), c.type_params.len()))
         .collect();
+    // w155b：本 worklist 期间（lambda/方法体内）才发现的泛型类实例，其方法体中的
+    // 显式泛型函数调用（`putIfAbsent<E, IE<V>>` 等）在 collect_instantiations
+    // 阶段不可见。此处按实例代入类型实参补收；改名表与 func_insts 同步登记，
+    // 保证本实例方法体特化（substitute_stmt 查 func_rewrites）能把调用点改写
+    // 为具体实例，而非落回 `Map<Any,Any>` 擦除模板。
+    let generic_fn_arity: HashMap<String, usize> = program
+        .functions
+        .iter()
+        .filter(|f| !f.type_params.is_empty() && f.extern_import.is_none())
+        .map(|f| (f.name.clone(), f.type_params.len()))
+        .collect();
+    let (loose_tps, loose_real) = tp_name_tables(program);
+    let mut late_func_insts: Vec<(String, Vec<Type>)> = Vec::new();
     while let Some((name, type_args)) = class_work.pop() {
         if !class_done.insert((name.clone(), type_args.clone())) {
             continue;
@@ -7642,6 +7750,63 @@ pub fn monomorphize_program(program: &mut Program) {
             .cloned()
             .zip(type_args.iter().cloned())
             .collect();
+        if !generic_fn_arity.is_empty() {
+            use crate::ast::Expr as AstExpr;
+            let mut found: Vec<(String, Vec<Type>)> = Vec::new();
+            {
+                let mut visit = |e: &AstExpr| {
+                    let (fname, tas): (&String, &Vec<Type>) = match e {
+                        AstExpr::Call {
+                            name,
+                            type_args: Option::Some(tas),
+                            ..
+                        } => (name, tas),
+                        AstExpr::GenericFunctionRef { name, type_args } => (name, type_args),
+                        _ => return,
+                    };
+                    let concrete: Vec<Type> = tas
+                        .iter()
+                        .map(|t| substitute_type(t, &subst))
+                        .collect();
+                    if concrete
+                        .iter()
+                        .any(|t| contains_type_param_loose(t, &loose_tps, &loose_real))
+                    {
+                        return;
+                    }
+                    if let Some(&n) = generic_fn_arity.get(fname.as_str()) {
+                        if n == concrete.len() {
+                            found.push((fname.clone(), concrete));
+                        }
+                    }
+                };
+                for m in &def.methods {
+                    for st in &m.func.body {
+                        st.walk(&mut visit);
+                    }
+                }
+                if let Some(i) = &def.init {
+                    for st in &i.body {
+                        st.walk(&mut visit);
+                    }
+                }
+                for i in &def.inits {
+                    for st in &i.body {
+                        st.walk(&mut visit);
+                    }
+                }
+            }
+            for (fname, tas) in found {
+                if !func_insts.contains(&(fname.clone(), tas.clone())) {
+                    let mangled = mangle_name(&fname, &tas);
+                    rewrites
+                        .func_rewrites
+                        .insert((fname.clone(), tas.clone()), mangled);
+                    func_insts.insert((fname.clone(), tas.clone()));
+                    late_func_insts.push((fname, tas));
+                }
+            }
+        }
         // 展开本实例的泛型父类（实参按本实例代换，含未绑定形参则跳过）。
         for (pname, pargs) in &def.supertype_args {
             let is_generic = generic_arity
@@ -8270,6 +8435,11 @@ pub fn monomorphize_program(program: &mut Program) {
         }
     }
     program.classes.append(&mut new_classes);
+    // w155b：worklist 内补收的泛型函数实例（late_func_insts）已并入
+    // func_insts（改名表同步登记），重建排序视图使下方函数单态化循环覆盖它们。
+    if !late_func_insts.is_empty() {
+        func_insts_sorted = sorted_insts(&func_insts);
+    }
 
     // w65b：泛型类上的 extend 方法单态化（`extend<T> Pair<T> { func swapped() }`）。
     // 此前只特化 class 定义自身的方法与 struct 方法，泛型扩展方法停留在泛型形态：

@@ -7043,6 +7043,26 @@ impl<'a> LoweringContext<'a> {
                             ValType::I32,
                         ));
                     }
+                    // w155b：`refEq(a, b)` —— Object 引用相等内建。此前无 lowering
+                    // 分支，调用被降为常量 0（实测 `refEq(x, x)` == false）：
+                    // `DefaultWeightedEdge.==` 等基于 refEq 的 == 恒 false →
+                    // 用户 Hashable 键映射的 get/contains/keys() 全部失配
+                    //（edgeMap.size 正确但 keys().size=0）。按句柄比较即可。
+                    "refEq" if args.len() == 2 => {
+                        let a = self.lower_expr(&args[0])?;
+                        let b = self.lower_expr(&args[1])?;
+                        let a = self.insert_cast_if_needed(a, ValType::I32);
+                        let b = self.insert_cast_if_needed(b, ValType::I32);
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Eq,
+                                left: Box::new(a),
+                                right: Box::new(b),
+                            },
+                            crate::ast::Type::Bool,
+                            ValType::I32,
+                        ));
+                    }
                     // w126b：min/max 多值行为——cjc 1.0.5 支持 2 个及以上实参
                     //（`max(a, b, c)` → 7；`max(5, 5, 2)` → 5）。按从左到右对
                     // 每对相邻值做条件选择折叠（`min` 取 `<`、`max` 取 `>`）。
@@ -19953,14 +19973,40 @@ impl<'a> LoweringContext<'a> {
             Expr::Var(n) => self.var_ast_type(n),
             _ => self.type_ctx.infer_expr(source).ok(),
         };
-        // 支持三种源：原生 Array、ArrayList 系列、HashSet（w66b 项 4）。
-        enum SrcKind { Array(Type), ArrayList, HashSet }
+        // 支持四种源：原生 Array、ArrayList 系列、HashSet、以及
+        // Collection/Set/Iterable 接口（w155b：接口源经 iterator() 虚派发快照）。
+        enum SrcKind { Array(Type), ArrayList, HashSet, IterableIface(String) }
         let src_kind = match &src_ty {
             Some(Type::Array(e)) => SrcKind::Array((**e).clone()),
             Some(Type::Struct(n, _))
                 if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList" =>
                 SrcKind::ArrayList,
             Some(Type::Struct(n, _)) if n == "HashSet" => SrcKind::HashSet,
+            // w155b：`ArrayList<E>(collection)` 的源静态类型可以是 Collection /
+            // Set / 用户接口（`interface US<T> <: Set<T>`）。此前只识别内建具体
+            // 容器类型，接口源返回 None → 落容量分支（把对象指针当容量，size 垃圾
+            // / OOB trap）。接口源改为走 `iterator()` 虚派发（与 for-in 同一
+            // ladder），再逐元素 append 到新容器。
+            Some(Type::Struct(n, a)) => {
+                let set_family = n == "Set"
+                    || n == "ReadOnlySet"
+                    || self.class_dispatch.is_subtype(n, "Set");
+                let coll_family = n == "Collection"
+                    || n == "ReadOnlyCollection"
+                    || self.class_dispatch.is_subtype(n, "Collection")
+                    || n == "Iterable"
+                    || n == "ReadOnlyIterable"
+                    || self.user_iter_elem_of_class(n, a)
+                        .map(|(_, is_iter)| is_iter)
+                        .unwrap_or(false);
+                if set_family {
+                    SrcKind::IterableIface("Set".to_string())
+                } else if coll_family {
+                    SrcKind::IterableIface("Iterable".to_string())
+                } else {
+                    return Ok(None);
+                }
+            }
             _ => return Ok(None),
         };
         let new_idx = if target == "ArrayList" {
@@ -20330,6 +20376,146 @@ impl<'a> LoweringContext<'a> {
                     crate::chir::CHIRStmt::While {
                         cond,
                         body: crate::chir::CHIRBlock { stmts: vec![addr_stmt, crate::chir::CHIRStmt::Expr(if_occ), incr], result: None },
+                    },
+                ];
+                Ok(Some(mk_result(stmts)))
+            }
+            SrcKind::IterableIface(dispatch_cls) => {
+                // w155b：接口源快照。`let __it = <src>.iterator()`（支持 Set 族
+                // 虚派发 ladder：用户 wrapper 命中类臂、裸 RT 容器落 RT 兜底臂），
+                // 然后 `while ((o = __it.next()).isSome()) { append(o.payload) }`。
+                // 元素提取/追加口径与 Array 源一致（浮点键编码、用户 Hashable
+                // 键的 hashCode/== 去重）。
+                let it_ty = Type::Struct("Iterator".to_string(), vec![elem_ty.clone()]);
+                let it_l = self.alloc_local_typed("__colit".into(), ValType::I32);
+                let o_l = self.alloc_local_typed("__colito".into(), ValType::I32);
+                let it_get = || CHIRExpr::new(CHIRExprKind::Local(it_l), Type::Int32, ValType::I32);
+                let o_get = || CHIRExpr::new(CHIRExprKind::Local(o_l), Type::Int32, ValType::I32);
+                let it_expr = match self.build_virtual_dispatch_args(
+                    &dispatch_cls,
+                    &[elem_ty.clone()],
+                    "iterator",
+                    vec![src_get()],
+                    it_ty.clone(),
+                    ValType::I32,
+                ) {
+                    Some(e) => e,
+                    // 找不到 iterator() 实现：回退原路径（不劣于此前）。
+                    None => return Ok(None),
+                };
+                let opt_ty = Type::Option(Box::new(elem_ty.clone()));
+                let builtin_next = self.lower_iterator_next(it_get(), &it_ty)?;
+                let next_expr = match self.build_virtual_dispatch_args(
+                    "Iterator",
+                    &[elem_ty.clone()],
+                    "next",
+                    vec![it_get()],
+                    opt_ty.clone(),
+                    ValType::I32,
+                ) {
+                    // 运行期双通道：内建三元组走融合 next，用户迭代器走虚派发。
+                    Some(user) => {
+                        let cond = self.iter_tag_is_builtin(it_get());
+                        CHIRExpr::new(
+                            CHIRExprKind::If {
+                                cond: Box::new(cond),
+                                then_block: crate::chir::CHIRBlock {
+                                    stmts: vec![],
+                                    result: Some(Box::new(builtin_next)),
+                                },
+                                else_block: Some(crate::chir::CHIRBlock {
+                                    stmts: vec![],
+                                    result: Some(Box::new(user)),
+                                }),
+                            },
+                            opt_ty.clone(),
+                            ValType::I32,
+                        )
+                    }
+                    None => builtin_next,
+                };
+                let tag = CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 0, align: 2 },
+                    Type::Int32, ValType::I32,
+                );
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![crate::chir::CHIRStmt::Let { local_idx: o_l, value: next_expr }],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Eq,
+                                left: Box::new(tag),
+                                right: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Integer(1), Type::Int32, ValType::I32,
+                                )),
+                            },
+                            Type::Bool, ValType::I32,
+                        ))),
+                    }),
+                    Type::Bool, ValType::I32,
+                );
+                let elem_wasm = match &elem_ty {
+                    Type::Unit | Type::Nothing => ValType::I32,
+                    t => t.to_wasm(),
+                };
+                let payload_align: u32 =
+                    if elem_wasm == ValType::I64 || elem_wasm == ValType::F64 { 3 } else { 2 };
+                let payload = CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(o_get()), offset: 4, align: payload_align },
+                    elem_ty.clone(), elem_wasm,
+                );
+                let slot = if target == "HashSet" {
+                    if matches!(elem_wasm, ValType::F32 | ValType::F64) {
+                        self.encode_container_key(payload, &elem_ty, false)
+                    } else {
+                        self.insert_cast_if_needed(payload, ValType::I64)
+                    }
+                } else if matches!(elem_wasm, ValType::F32 | ValType::F64) {
+                    self.float_value_to_i64_slot(payload)
+                } else {
+                    self.insert_cast_if_needed(payload, ValType::I64)
+                };
+                let mut append_stmts: Vec<crate::chir::CHIRStmt> = Vec::new();
+                let struct_hooks = if target == "HashSet" {
+                    self.user_key_hash_eq(&elem_ty)
+                } else {
+                    None
+                };
+                match struct_hooks {
+                    Some((hash_idx, eq_idx))
+                        if self.func_indices.contains_key("__hashset_add_struct") =>
+                    {
+                        let adds_idx = self.func_indices["__hashset_add_struct"];
+                        let slot_l = self.alloc_local_typed("__colislot".into(), ValType::I64);
+                        let h_l = self.alloc_local_typed("__colihash".into(), ValType::I64);
+                        let slot_get = || CHIRExpr::new(CHIRExprKind::Local(slot_l), Type::Int64, ValType::I64);
+                        let ptr = CHIRExpr::new(
+                            CHIRExprKind::Cast { expr: Box::new(slot_get()), from_ty: ValType::I64, to_ty: ValType::I32 },
+                            Type::Int32, ValType::I32);
+                        let hv = CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: hash_idx, args: vec![ptr] },
+                            Type::Int64, ValType::I64);
+                        let addc = CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: adds_idx, args: vec![
+                                dst_get(), slot_get(),
+                                CHIRExpr::new(CHIRExprKind::Local(h_l), Type::Int64, ValType::I64),
+                                CHIRExpr::new(CHIRExprKind::Integer(eq_idx as i64), Type::Int32, ValType::I32),
+                                CHIRExpr::new(CHIRExprKind::Integer(hash_idx as i64), Type::Int32, ValType::I32),
+                            ] },
+                            Type::Bool, ValType::I32);
+                        append_stmts.push(crate::chir::CHIRStmt::Let { local_idx: slot_l, value: slot });
+                        append_stmts.push(crate::chir::CHIRStmt::Let { local_idx: h_l, value: hv });
+                        append_stmts.push(crate::chir::CHIRStmt::Expr(addc));
+                    }
+                    _ => append_stmts.push(call_stmt(vec![dst_get(), as_add_arg(slot)])),
+                }
+                let stmts = vec![
+                    crate::chir::CHIRStmt::Let { local_idx: src_l, value: src },
+                    crate::chir::CHIRStmt::Let { local_idx: dst_l, value: new_dst },
+                    crate::chir::CHIRStmt::Let { local_idx: it_l, value: it_expr },
+                    crate::chir::CHIRStmt::While {
+                        cond,
+                        body: crate::chir::CHIRBlock { stmts: append_stmts, result: None },
                     },
                 ];
                 Ok(Some(mk_result(stmts)))
