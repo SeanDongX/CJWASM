@@ -2592,6 +2592,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // w156：Iterable/Collection 接口 for-in 的 RT 容器快照
         // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__iface_iter_array",
+        // w158c：std 容器接口运行期判型
+        // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__iface_kind",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);

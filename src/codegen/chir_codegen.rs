@@ -161,6 +161,25 @@ const RT_HASHSET_ITER_ARRAY: &str = "__hashset_iter_array";
 // 原生数组。先按 HashSet 壳启发式分流，再按 ArrayList 布局拷贝元素；其余交给
 // __hashset_iter_array（其数组通道处理原生数组/Map.keys 视图）。
 const RT_IFACE_ITER_ARRAY: &str = "__iface_iter_array";
+// w158c：std 容器接口运行期判型 `__iface_kind(obj: i32) -> i32`。读取内建 RT
+// 容器/数组的布局特征（构造器写入的 magic + 头部形状；用户 RTTI 对象排除）
+// 返回接口能力位。位常量须与 src/chir/lower_expr.rs 的 STD_IFACE_* 一致。
+const RT_IFACE_KIND: &str = "__iface_kind";
+// 构造器 magic（HashMap @28 / HashSet @40 / ArrayList modCount@12 高字节）。
+const IFACE_MAGIC_MAP: i32 = 0x4D415021;
+const IFACE_MAGIC_SET: i32 = 0x53455421;
+const IFACE_MAGIC_LIST_MASK: i32 = 0xFF0000_00u32 as i32;
+const IFACE_MAGIC_LIST_VAL: i32 = 0x4C00_0000u32 as i32;
+const IFACE_BIT_ITER: i32 = 1;
+const IFACE_BIT_COLL: i32 = 2;
+const IFACE_BIT_SET: i32 = 4;
+const IFACE_BIT_LIST: i32 = 8;
+const IFACE_BIT_MAP: i32 = 16;
+const IFACE_BIT_EQCOLL: i32 = 32;
+// w158c：Map.keys() 快照数组的前置 4 字节标记（数组指针 -4），供
+// __iface_kind 识别 `EquatableCollection`（cjc：keys() is EquatableCollection=true，
+// 普通 Array 为 false）。values() 快照写 0。
+const IFACE_MAGIC_KEYS: i32 = 0x4B45_5953u32 as i32;
 // w95a：HashSet<String> 按内容去重的扩容/插入/判定/删除（对照 __hashmap_*_str）。
 const RT_HASHSET_GROW_STR: &str = "__hashset_grow_str";
 const RT_HASHSET_ADD_STR: &str = "__hashset_add_str";
@@ -409,6 +428,8 @@ const RT_NAMES: &[&str] = &[
     // w156：Iterable/Collection 接口 for-in 的 RT 容器快照（ArrayList/HashSet/数组；
     // 追加于末尾；lower.rs 镜像须同步）
     RT_IFACE_ITER_ARRAY,
+    // w158c：std 容器接口运行期判型（追加于末尾；lower.rs 镜像须同步）
+    RT_IFACE_KIND,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1430,6 +1451,8 @@ impl CHIRCodeGen {
             ]),
             // w156：Iterable/Collection 接口 for-in 的 RT 快照 (obj, esize, eq_fn) → i32
             (RT_IFACE_ITER_ARRAY, vec![ValType::I32, ValType::I32, ValType::I32]),
+            // w158c：std 容器接口运行期判型 (obj) → i32
+            (RT_IFACE_KIND, vec![ValType::I32]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -2322,6 +2345,9 @@ impl CHIRCodeGen {
         );
         functions.function(ty_iface_iter);
         rt_type_indices.push(ty_iface_iter);
+        // w158c: __iface_kind (obj: i32) → i32（复用 i32→i32 类型条目）
+        functions.function(ty_i32_i32);
+        rt_type_indices.push(ty_i32_i32);
         rt_type_indices
     }
 
@@ -2595,6 +2621,8 @@ impl CHIRCodeGen {
         codes.function(&self.build_rt_hashset_struct_hashop());
         // w156：Iterable/Collection 接口 for-in 的 RT 容器快照（顺序须与 RT_NAMES 尾部一致）
         codes.function(&self.build_rt_iface_iter_array());
+        // w158c：std 容器接口运行期判型（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&self.build_rt_iface_kind());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -9654,8 +9682,10 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::I32Store(mem(8, 2)));
         // w76c（D9）：modCount@12 初值 0（迭代器并发修改检测用）。
+        // w158c：高字节写入 ArrayList magic（0x4C），供 __iface_kind 识别；
+        // 迭代并发检测只比较相等，常量基址不影响语义。
         f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Const(IFACE_MAGIC_LIST_VAL));
         f.instruction(&Instruction::I32Store(mem(12, 2)));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::End);
@@ -10308,6 +10338,10 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Const(0));
         f.instruction(&Instruction::I32Store(mem(24, 2)));
+        // w158c：@28 写 HashMap magic（保留槽），供 __iface_kind 识别 Map 种类。
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(IFACE_MAGIC_MAP));
+        f.instruction(&Instruction::I32Store(mem(28, 2)));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::End);
         f
@@ -10869,7 +10903,7 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::I32Const(0));
         f.instruction(&Instruction::I32Store(mem(36, 2)));
         f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Const(IFACE_MAGIC_SET));
         f.instruction(&Instruction::I32Store(mem(40, 2)));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::End);
@@ -11679,14 +11713,29 @@ impl CHIRCodeGen {
             f.instruction(&LocalGet(0));
             f.instruction(&I32Load(mem(8, 2)));
             f.instruction(&LocalSet(5));
-            // arr = alloc(4 + cap*esize)
-            f.instruction(&I32Const(4));
+            // arr = alloc(8 + cap*esize)；前 4 字节为 keys 标记槽（w158c），
+            // 返回 arr = base+4 保持 `[len][data…]` 布局不变。
+            f.instruction(&I32Const(8));
             f.instruction(&LocalGet(4));
             f.instruction(&LocalGet(2));
             f.instruction(&I32Mul);
             f.instruction(&I32Add);
             f.instruction(&Call(alloc_idx));
+            f.instruction(&I32Const(4));
+            f.instruction(&I32Add);
             f.instruction(&LocalSet(8));
+            // marker = (mode == 0) ? MAGIC_KEYS : 0，写到 arr-4
+            f.instruction(&LocalGet(8));
+            f.instruction(&I32Const(4));
+            f.instruction(&I32Sub);
+            f.instruction(&LocalGet(1));
+            f.instruction(&I32Eqz);
+            f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+            f.instruction(&I32Const(IFACE_MAGIC_KEYS));
+            f.instruction(&Else);
+            f.instruction(&I32Const(0));
+            f.instruction(&End);
+            f.instruction(&I32Store(mem(0, 2)));
             f.instruction(&I32Const(0));
             f.instruction(&LocalSet(7));
             f.instruction(&I32Const(0));
@@ -11766,14 +11815,27 @@ impl CHIRCodeGen {
             f.instruction(&LocalGet(0));
             f.instruction(&I32Load(mem(24, 2)));
             f.instruction(&LocalSet(12));
-            // arr = alloc(4 + olen*esize)
-            f.instruction(&I32Const(4));
+            // arr = alloc(8 + olen*esize)；前 4 字节 keys 标记槽（w158c）。
+            f.instruction(&I32Const(8));
             f.instruction(&LocalGet(12));
             f.instruction(&LocalGet(2));
             f.instruction(&I32Mul);
             f.instruction(&I32Add);
             f.instruction(&Call(alloc_idx));
+            f.instruction(&I32Const(4));
+            f.instruction(&I32Add);
             f.instruction(&LocalSet(8));
+            f.instruction(&LocalGet(8));
+            f.instruction(&I32Const(4));
+            f.instruction(&I32Sub);
+            f.instruction(&LocalGet(1));
+            f.instruction(&I32Eqz);
+            f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+            f.instruction(&I32Const(IFACE_MAGIC_KEYS));
+            f.instruction(&Else);
+            f.instruction(&I32Const(0));
+            f.instruction(&End);
+            f.instruction(&I32Store(mem(0, 2)));
             f.instruction(&I32Const(0));
             f.instruction(&LocalSet(7));
             f.instruction(&I32Const(0));
@@ -14916,6 +14978,7 @@ impl CHIRCodeGen {
                         crate::chir::CHIRAnyTest::Tag(_) => true,
                         crate::chir::CHIRAnyTest::Class { subject_is_box, .. } => *subject_is_box,
                         crate::chir::CHIRAnyTest::Enum { subject_is_box, .. } => *subject_is_box,
+                        crate::chir::CHIRAnyTest::IfaceKind { subject_is_box, .. } => *subject_is_box,
                     };
                     if let Some(local_idx) = binding {
                         func.instruction(&Instruction::I32Const(MATCH_SAVE));
@@ -15035,6 +15098,80 @@ impl CHIRCodeGen {
                                 emit_base(func);
                                 func.instruction(&Instruction::I32Const(*span as i32));
                                 func.instruction(&Instruction::I32LtS);
+                            }
+                            if let Some(guard_expr) = &arm.guard {
+                                func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                                self.emit_guard_cond(guard_expr, func);
+                                func.instruction(&Instruction::Else);
+                                func.instruction(&Instruction::I32Const(0));
+                                func.instruction(&Instruction::End);
+                            }
+                        }
+                        // w158c：std 容器接口运行期判别。
+                        // kind != 0 ? (kind & mask) != 0 : (base != 0 && rtti ∈ ids)
+                        crate::chir::CHIRAnyTest::IfaceKind { mask, subject_is_box, rtti_ids } => {
+                            let kind_idx = self.func_indices.get("__iface_kind").copied();
+                            let emit_base = |f: &mut wasm_encoder::Function| {
+                                f.instruction(&Instruction::I32Const(MATCH_SAVE));
+                                f.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                if *subject_is_box {
+                                    f.instruction(&Instruction::I32Const(4));
+                                    f.instruction(&Instruction::I32Add);
+                                    f.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                }
+                            };
+                            let emit_kind = |f: &mut wasm_encoder::Function| {
+                                emit_base(f);
+                                if let Some(idx) = kind_idx {
+                                    f.instruction(&Instruction::Call(idx));
+                                } else {
+                                    f.instruction(&Instruction::I32Const(0));
+                                }
+                            };
+                            let emit_inner = |f: &mut wasm_encoder::Function| {
+                                emit_kind(f);
+                                f.instruction(&Instruction::I32Const(0));
+                                f.instruction(&Instruction::I32Ne);
+                                f.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                                emit_kind(f);
+                                f.instruction(&Instruction::I32Const(*mask));
+                                f.instruction(&Instruction::I32And);
+                                f.instruction(&Instruction::I32Const(0));
+                                f.instruction(&Instruction::I32Ne);
+                                f.instruction(&Instruction::Else);
+                                if rtti_ids.is_empty() {
+                                    f.instruction(&Instruction::I32Const(0));
+                                } else {
+                                    emit_base(f);
+                                    f.instruction(&Instruction::I32Const(0));
+                                    f.instruction(&Instruction::I32Ne);
+                                    for (k, id) in rtti_ids.iter().enumerate() {
+                                        emit_base(f);
+                                        f.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                        f.instruction(&Instruction::I32Const(*id));
+                                        f.instruction(&Instruction::I32Eq);
+                                        if k > 0 {
+                                            f.instruction(&Instruction::I32Or);
+                                        }
+                                    }
+                                    f.instruction(&Instruction::I32And);
+                                }
+                                f.instruction(&Instruction::End);
+                            };
+                            if *subject_is_box {
+                                // box tag == ANY_TAG_OBJECT ?
+                                func.instruction(&Instruction::I32Const(MATCH_SAVE));
+                                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                func.instruction(&Instruction::I32Const(crate::chir::ANY_TAG_OBJECT));
+                                func.instruction(&Instruction::I32Eq);
+                                func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                                emit_inner(func);
+                                func.instruction(&Instruction::Else);
+                                func.instruction(&Instruction::I32Const(0));
+                                func.instruction(&Instruction::End);
+                            } else {
+                                emit_inner(func);
                             }
                             if let Some(guard_expr) = &arm.guard {
                                 func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
@@ -18242,6 +18379,185 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(1));
         f.instruction(&LocalGet(2));
         f.instruction(&Call(iter_arr_idx));
+        f.instruction(&End); // function
+        f
+    }
+
+    /// w158c：`__iface_kind(obj: i32) -> i32` —— std 容器接口运行期 kind 位。
+    ///
+    /// 返回接口能力位（1=Iterable 2=Collection 4=Set 8=List 16=Map；位常量与
+    /// lower_expr::STD_IFACE_* 一致）。判别顺序：
+    ///   1. 构造器 magic：HashMap @28 / HashSet @40 / ArrayList modCount@12 高字节；
+    ///   2. 用户 RTTI 对象（`@0` ∈ class/struct type-id 区间）→ 0（交给 ladder）；
+    ///   3. 其余可读对象按原生数组 `[len][data…]` → Collection|Iterable。
+    /// 所有读取前都做内存越界守卫，避免伪造/短对象触发 trap。
+    fn build_rt_iface_kind(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // params: 0=obj；locals: 1=len 2=tmp 3=membytes
+        let mut f = wasm_encoder::Function::new(vec![(3, ValType::I32)]);
+        // membytes = memory.size << 16
+        f.instruction(&MemorySize(0));
+        f.instruction(&I32Const(16));
+        f.instruction(&I32Shl);
+        f.instruction(&LocalSet(3));
+        // if obj == 0 → 0
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // ── HashMap magic @28（需 obj+32 <= membytes）──
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(28));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32LeU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(28, 2)));
+        f.instruction(&I32Const(IFACE_MAGIC_MAP));
+        f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(IFACE_BIT_MAP | IFACE_BIT_COLL | IFACE_BIT_ITER));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        // ── HashSet magic @40（需 obj+44 <= membytes）──
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(40));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32LeU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(40, 2)));
+        f.instruction(&I32Const(IFACE_MAGIC_SET));
+        f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(IFACE_BIT_SET | IFACE_BIT_COLL | IFACE_BIT_ITER));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        // ── ArrayList magic：modCount@12 高字节（需 obj+16 <= membytes）──
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(16));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32LeU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(12, 2)));
+        f.instruction(&I32Const(IFACE_MAGIC_LIST_MASK));
+        f.instruction(&I32And);
+        f.instruction(&I32Const(IFACE_MAGIC_LIST_VAL));
+        f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(IFACE_BIT_LIST | IFACE_BIT_COLL | IFACE_BIT_ITER));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        // ── Map.keys() 快照标记：load(obj-4) == MAGIC_KEYS → EquatableCollection ──
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32GeU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Sub);
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(IFACE_MAGIC_KEYS));
+        f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(IFACE_BIT_EQCOLL | IFACE_BIT_COLL | IFACE_BIT_ITER));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        // ── 用户 RTTI 对象排除：@0 ∈ [128, cls_hi] 或 [10001, struct_hi] ──
+        let mut cls_hi: i32 = 0;
+        let mut struct_hi: i32 = 0;
+        for v in self.class_type_ids.values() {
+            if *v >= crate::chir::lower_expr::CLASS_TYPE_ID_BASE && *v < 10001 {
+                cls_hi = cls_hi.max(*v as i32);
+            } else if *v >= 10001 {
+                struct_hi = struct_hi.max(*v as i32);
+            }
+        }
+        if cls_hi > 0 || struct_hi > 0 {
+            // 需 obj+8 <= membytes 才能安全读 @0 与后续数组长度
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Const(8));
+            f.instruction(&I32Add);
+            f.instruction(&LocalGet(3));
+            f.instruction(&I32LeU);
+            f.instruction(&If(wasm_encoder::BlockType::Empty));
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Load(mem(0, 2)));
+            f.instruction(&LocalSet(2));
+            if cls_hi > 0 {
+                f.instruction(&LocalGet(2));
+                f.instruction(&I32Const(crate::chir::lower_expr::CLASS_TYPE_ID_BASE as i32));
+                f.instruction(&I32GeU);
+                f.instruction(&LocalGet(2));
+                f.instruction(&I32Const(cls_hi));
+                f.instruction(&I32LeU);
+                f.instruction(&I32And);
+                f.instruction(&If(wasm_encoder::BlockType::Empty));
+                f.instruction(&I32Const(0));
+                f.instruction(&Return);
+                f.instruction(&End);
+            }
+            if struct_hi > 0 {
+                f.instruction(&LocalGet(2));
+                f.instruction(&I32Const(10001));
+                f.instruction(&I32GeU);
+                f.instruction(&LocalGet(2));
+                f.instruction(&I32Const(struct_hi));
+                f.instruction(&I32LeU);
+                f.instruction(&I32And);
+                f.instruction(&If(wasm_encoder::BlockType::Empty));
+                f.instruction(&I32Const(0));
+                f.instruction(&Return);
+                f.instruction(&End);
+            }
+            // 原生数组：len = @0 & MAX，上限 0xFFFFFF 防御垃圾。
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Load(mem(0, 2)));
+            f.instruction(&I32Const(i32::MAX));
+            f.instruction(&I32And);
+            f.instruction(&LocalSet(1));
+            f.instruction(&LocalGet(1));
+            f.instruction(&I32Const(0x00FF_FFFF));
+            f.instruction(&I32LeU);
+            f.instruction(&If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I32Const(IFACE_BIT_COLL | IFACE_BIT_ITER));
+            f.instruction(&Return);
+            f.instruction(&End);
+            f.instruction(&End);
+        } else {
+            // 无用户 RTTI 类型：可直接按数组形状判别。
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Const(8));
+            f.instruction(&I32Add);
+            f.instruction(&LocalGet(3));
+            f.instruction(&I32LeU);
+            f.instruction(&If(wasm_encoder::BlockType::Empty));
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Load(mem(0, 2)));
+            f.instruction(&I32Const(i32::MAX));
+            f.instruction(&I32And);
+            f.instruction(&LocalSet(1));
+            f.instruction(&LocalGet(1));
+            f.instruction(&I32Const(0x00FF_FFFF));
+            f.instruction(&I32LeU);
+            f.instruction(&If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I32Const(IFACE_BIT_COLL | IFACE_BIT_ITER));
+            f.instruction(&Return);
+            f.instruction(&End);
+            f.instruction(&End);
+        }
+        f.instruction(&I32Const(0));
         f.instruction(&End); // function
         f
     }

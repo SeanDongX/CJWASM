@@ -848,6 +848,7 @@ impl<'a> LoweringContext<'a> {
                         let iterable_iface = matches!(
                             n.as_str(),
                             "Iterable" | "ReadOnlyIterable" | "Collection" | "ReadOnlyCollection"
+                                | "EquatableCollection"
                         ) || (self.class_dispatch.iface_names.contains(n)
                             && (self.class_dispatch.is_subtype(n, "Iterable")
                                 || self.class_dispatch.is_subtype(n, "Collection")));

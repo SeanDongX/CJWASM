@@ -347,6 +347,22 @@ pub enum CHIRAnyTest {
         has_payload: bool,
         subject_is_box: bool,
     },
+    /// w158c：std 容器接口（Collection/Set/Iterable/List/Map/EquatableCollection）
+    /// 的运行期判型。`mask` 为接口区分位（见 lower_expr::STD_IFACE_* 常量）。
+    ///
+    /// 运行期对象有两种可能：
+    /// - 内建 RT 容器/数组（ArrayList/HashSet/HashMap/Array），无 RTTI 头，
+    ///   经 `__iface_kind` 读取布局特征（构造器写入的 magic + 头部形状）得到
+    ///   接口能力位；
+    /// - 用户类/结构体（带 RTTI 头），按 `rtti_ids` 祖先链判别。
+    ///
+    /// 判别式：`kind != 0 ? (kind & mask) != 0 : rtti ∈ rtti_ids`。
+    /// `subject_is_box` 语义同 [`CHIRAnyTest::Class`]（Any 盒先取载荷 @4）。
+    IfaceKind {
+        mask: i32,
+        subject_is_box: bool,
+        rtti_ids: Vec<i32>,
+    },
 }
 
 /// Any 盒中类实例的 tag（其余内建 tag 见 lower_expr 的 `any_builtin_tag`）。
