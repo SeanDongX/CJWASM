@@ -178,6 +178,19 @@ const RT_RANDOM_NEXT: &str = "__random_next";
 //   无符号：v = nextBits(bits)（temper 值低位截断）；返回 v % upper（无阈值）。
 //   有符号：v 的符号位为 1 时重抽；否则 v % upper。
 const RT_RANDOM_NEXT_UPPER: &str = "__random_next_upper";
+// w175a：Random.nextBits(bits: UInt64) -> UInt64（cjc 1.0.5 逐值实测）：
+//   bits==0 → IllegalArgumentException("Bits cannot be 0.")；
+//   bits>64 → IllegalArgumentException("Bits must be less than or equal to 64.")；
+//   否则返回 next(ptr) 的**低** bits 位（bits==64 即完整 u64）。
+//   校验先于抽取（错误调用不消耗 MT 状态）。
+const RT_RANDOM_NEXT_BITS: &str = "__random_next_bits";
+// w175a：Random.nextGaussianFloat64/Float32/Float16（cjc 1.0.5 Box-Muller 逐值反解）：
+//   `__random_gauss(ptr: i32, mean: f64, sigma: f64) -> f64`。
+//   首次调用取 u1,u2 = nextBits(53)/2^53，制造 mag=sqrt(-2*ln u1)，
+//   返回 mean+sigma*mag*sin(2πu2)，并把 mag*cos(2πu2) 缓存到状态块
+//   （have@2504, cache@2512）；下次调用直接取缓存并清标志。
+//   Float32/Float16 变体在 lowering 侧把本函数结果窄化（cjc 同样以 f64 计算）。
+const RT_RANDOM_GAUSS: &str = "__random_gauss";
 // w168a：@OverflowWrapping 下的整数幂（平方-乘，i64 乘法自然模 2^64 回绕）。
 const RT_POW_I64_WRAP: &str = "__pow_i64_wrap";
 // 构造器 magic（HashMap @28 / HashSet @40 / ArrayList modCount@12 高字节）。
@@ -451,6 +464,8 @@ const RT_NAMES: &[&str] = &[
     RT_POW_I64_WRAP,
     // w169a：Random 带 upper 实参抽取（追加于末尾；lower.rs 镜像须同步）
     RT_RANDOM_NEXT_UPPER,
+    // w175a：Random.nextBits / nextGaussian*（追加于末尾；lower.rs 镜像须同步）
+    RT_RANDOM_NEXT_BITS, RT_RANDOM_GAUSS,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1189,6 +1204,10 @@ impl CHIRCodeGen {
             //（对齐 cjc 1.0.5；运行期助手 __arr_copy_to_range 使用）。
             "Negative copy length.", "Array negative index access.",
             "Copy length out of bounds.",
+            // w175a：std.random 的 IllegalArgumentException 动态消息片段
+            //（对齐 cjc 1.0.5：upper 非正 / nextBits 位宽越界）。
+            "Upper must be positive, got: ",
+            "Bits cannot be 0.", "Bits must be less than or equal to 64.",
         ] {
             self.intern_string(m);
         }
@@ -2406,6 +2425,21 @@ impl CHIRCodeGen {
         );
         functions.function(ty_rnd_upper);
         rt_type_indices.push(ty_rnd_upper);
+        // w175a: __random_next_bits (ptr: i32, bits: i64) → i64
+        // （顺序须与 RT_NAMES 尾部一致）
+        let ty_i32i64_i64 = types.len();
+        types.ty().function(vec![ValType::I32, ValType::I64], vec![ValType::I64]);
+        functions.function(ty_i32i64_i64);
+        rt_type_indices.push(ty_i32i64_i64);
+        // w175a: __random_gauss (ptr: i32, mean: f64, sigma: f64) → f64
+        // （顺序须与 RT_NAMES 尾部一致）
+        let ty_i32f64f64_f64 = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::F64, ValType::F64],
+            vec![ValType::F64],
+        );
+        functions.function(ty_i32f64f64_f64);
+        rt_type_indices.push(ty_i32f64f64_f64);
         rt_type_indices
     }
 
@@ -2687,8 +2721,18 @@ impl CHIRCodeGen {
         // w168a：@OverflowWrapping 整数幂（顺序须与 RT_NAMES 尾部一致）
         codes.function(&Self::build_rt_pow_i64_wrap());
         // w169a：Random 带 upper 实参抽取（顺序须与 RT_NAMES 尾部一致）
-        codes.function(&Self::build_rt_random_next_upper(
+        codes.function(&self.build_rt_random_next_upper(
             self.func_indices[RT_RANDOM_NEXT],
+        ));
+        // w175a：Random.nextBits / nextGaussian*（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&self.build_rt_random_next_bits(
+            self.func_indices[RT_RANDOM_NEXT],
+        ));
+        codes.function(&self.build_rt_random_gauss(
+            self.func_indices[RT_RANDOM_NEXT],
+            self.func_indices[RT_MATH_SIN],
+            self.func_indices[RT_MATH_COS],
+            self.func_indices[RT_MATH_LOG],
         ));
     }
 
@@ -6619,6 +6663,10 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::I64Const(312));
         f.instruction(&Instruction::I64Store(mem(0, 3)));
+        // w175a：gaussian 缓存标志清零（have@2504，cache@2512；块大小 2520 足够）
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I64Const(0));
+        f.instruction(&Instruction::I64Store(mem(2504, 3)));
         f.instruction(&Instruction::LocalGet(1));
         f.instruction(&Instruction::End);
         f
@@ -6806,17 +6854,55 @@ impl CHIRCodeGen {
     ///           返回 v % upper（**无** rejection 阈值——新版 stdlib 源码中的
     ///           threshold 公式在 1.0.5 并未生效）。
     ///   有符号：v 符号位（signbit）为 1 时重新抽取；否则返回 v % upper。
-    ///   upper == 0 返回 0（cjc 抛 IllegalArgumentException，登记差异）。
-    fn build_rt_random_next_upper(next_idx: u32) -> wasm_encoder::Function {
+    ///   upper == 0/非正（有符号）→ IllegalArgumentException
+    ///   "Upper must be positive, got: N."（w175a：校验先于抽取，不消耗 MT 状态）。
+    fn build_rt_random_next_upper(&self, next_idx: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
         // params: 0=ptr(i32) 1=upper(i64) 2=mask(i64) 3=signbit(i64)
-        // locals: 4=v(i64)
-        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I64)]);
-        // if upper == 0 { return 0 }
-        f.instruction(&Instruction::LocalGet(1));
-        f.instruction(&Instruction::I64Eqz);
-        f.instruction(&Instruction::If(wasm_encoder::BlockType::Result(ValType::I64)));
-        f.instruction(&Instruction::I64Const(0));
-        f.instruction(&Instruction::Else);
+        // locals: 4=v(i64) 5=msg(i32) 6=exc(i32)
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I64),
+            (2, ValType::I32),
+        ]);
+        // 合法性：signbit != 0（有符号）时拒绝 upper <= 0；无符号时拒绝 upper == 0。
+        f.instruction(&LocalGet(3));
+        f.instruction(&I64Eqz);
+        f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Const(0));
+        f.instruction(&I64LeS);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Eqz);
+        f.instruction(&End);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        {
+            let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
+            let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
+            let prefix = self
+                .string_addresses
+                .get("Upper must be positive, got: ")
+                .copied()
+                .unwrap_or(0) as i32;
+            let dot = self.string_addresses.get(".").copied().unwrap_or(0) as i32;
+            // msg = "Upper must be positive, got: " + str(upper) + "."
+            f.instruction(&I32Const(prefix));
+            f.instruction(&LocalGet(1));
+            f.instruction(&Call(i64s));
+            f.instruction(&Call(concat));
+            f.instruction(&I32Const(dot));
+            f.instruction(&Call(concat));
+            f.instruction(&LocalSet(5));
+            self.emit_raise_exc_msg_local(
+                &mut f,
+                6,
+                5,
+                "IllegalArgumentException",
+                Some(ValType::I64),
+            );
+        }
+        f.instruction(&End);
         // block (result i64) { loop { ... } }
         f.instruction(&Instruction::Block(wasm_encoder::BlockType::Result(ValType::I64)));
         f.instruction(&Instruction::Loop(wasm_encoder::BlockType::Empty));
@@ -6841,8 +6927,154 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::End); // loop
         f.instruction(&Instruction::I64Const(0)); // unreachable
         f.instruction(&Instruction::End); // block
-        f.instruction(&Instruction::End); // if
         f.instruction(&Instruction::End); // function
+        f
+    }
+
+    /// w175a: `__random_next_bits(ptr: i32, bits: i64) -> i64`
+    /// —— Random.nextBits(bits: UInt64)（cjc 1.0.5 实测）：返回 next(ptr) 的
+    /// 低 bits 位（bits==64 为完整 u64）；bits==0 / bits>64 抛
+    /// IllegalArgumentException，且校验先于抽取（不消耗 MT 状态）。
+    fn build_rt_random_next_bits(&self, next_idx: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        // params: 0=ptr(i32) 1=bits(i64)
+        // locals: 2=v(i64) 3=msg(i32) 4=exc(i32)
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I64),
+            (2, ValType::I32),
+        ]);
+        let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
+        let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
+        let msg_zero = self.string_addresses.get("Bits cannot be 0.").copied().unwrap_or(0) as i32;
+        let msg_gt = self
+            .string_addresses
+            .get("Bits must be less than or equal to 64.")
+            .copied()
+            .unwrap_or(0) as i32;
+        // bits == 0 → IAE "Bits cannot be 0."
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(msg_zero));
+        f.instruction(&LocalSet(3));
+        self.emit_raise_exc_msg_local(&mut f, 4, 3, "IllegalArgumentException", Some(ValType::I64));
+        f.instruction(&End);
+        // bits > 64（无符号比较）→ IAE "Bits must be less than or equal to 64."
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Const(64));
+        f.instruction(&I64GtU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(msg_gt));
+        f.instruction(&LocalSet(3));
+        self.emit_raise_exc_msg_local(&mut f, 4, 3, "IllegalArgumentException", Some(ValType::I64));
+        f.instruction(&End);
+        // mask = 0xFFFF... >> (64 - bits)；v = next(ptr) & mask
+        f.instruction(&LocalGet(0));
+        f.instruction(&Call(next_idx));
+        f.instruction(&I64Const(-1));
+        f.instruction(&I64Const(64));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Sub);
+        f.instruction(&I64ShrU);
+        f.instruction(&I64And);
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(2));
+        f.instruction(&End);
+        f
+    }
+
+    /// w175a: `__random_gauss(ptr: i32, mean: f64, sigma: f64) -> f64`
+    /// —— Random.nextGaussianFloat*（cjc 1.0.5 Box-Muller，逐值反解）：
+    ///   首次：u1,u2 = nextBits(53)/2^53；mag = sqrt(-2*ln u1)；
+    ///         返回 mean + sigma*mag*sin(2πu2)，缓存 mag*cos(2πu2)
+    ///         （状态块 have@2504, cache@2512）。
+    ///   之后：取缓存值（按本次 mean/sigma 变换）并清标志。
+    fn build_rt_random_gauss(
+        &self,
+        next_idx: u32,
+        sin_idx: u32,
+        cos_idx: u32,
+        log_idx: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |offset: u64, align: u32| MemArg { offset, align, memory_index: 0 };
+        // params: 0=ptr(i32) 1=mean(f64) 2=sigma(f64)
+        // locals: 3=u1 4=u2 5=mag 6=ang 7=z0 8=z1（均 f64）
+        let mut f = wasm_encoder::Function::new(vec![(6, ValType::F64)]);
+        // if have@2504 != 0 { 取缓存 }
+        f.instruction(&LocalGet(0));
+        f.instruction(&I64Load(mem(2504, 3)));
+        f.instruction(&I64Eqz);
+        f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::F64)));
+        // 清标志
+        f.instruction(&LocalGet(0));
+        f.instruction(&I64Const(0));
+        f.instruction(&I64Store(mem(2504, 3)));
+        // mean + sigma * cache
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&F64Load(mem(2512, 3)));
+        f.instruction(&F64Mul);
+        f.instruction(&F64Add);
+        f.instruction(&Else);
+        // u1 = (next & (2^53-1)) / 2^53
+        f.instruction(&LocalGet(0));
+        f.instruction(&Call(next_idx));
+        f.instruction(&I64Const(0x001F_FFFF_FFFF_FFFF));
+        f.instruction(&I64And);
+        f.instruction(&F64ConvertI64U);
+        f.instruction(&F64Const(9007199254740992.0)); // 2^53
+        f.instruction(&F64Div);
+        f.instruction(&LocalSet(3));
+        // u2 = ...
+        f.instruction(&LocalGet(0));
+        f.instruction(&Call(next_idx));
+        f.instruction(&I64Const(0x001F_FFFF_FFFF_FFFF));
+        f.instruction(&I64And);
+        f.instruction(&F64ConvertI64U);
+        f.instruction(&F64Const(9007199254740992.0));
+        f.instruction(&F64Div);
+        f.instruction(&LocalSet(4));
+        // mag = sqrt(-2 * ln u1)
+        f.instruction(&LocalGet(3));
+        f.instruction(&Call(log_idx));
+        f.instruction(&F64Const(-2.0));
+        f.instruction(&F64Mul);
+        f.instruction(&F64Sqrt);
+        f.instruction(&LocalSet(5));
+        // ang = 2π u2
+        f.instruction(&LocalGet(4));
+        f.instruction(&F64Const(std::f64::consts::TAU));
+        f.instruction(&F64Mul);
+        f.instruction(&LocalSet(6));
+        // z0 = mag*sin(ang)；z1 = mag*cos(ang)
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(6));
+        f.instruction(&Call(sin_idx));
+        f.instruction(&F64Mul);
+        f.instruction(&LocalSet(7));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(6));
+        f.instruction(&Call(cos_idx));
+        f.instruction(&F64Mul);
+        f.instruction(&LocalSet(8));
+        // cache z1，标志置 1
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(8));
+        f.instruction(&F64Store(mem(2512, 3)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I64Const(1));
+        f.instruction(&I64Store(mem(2504, 3)));
+        // mean + sigma * z0
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(7));
+        f.instruction(&F64Mul);
+        f.instruction(&F64Add);
+        f.instruction(&End);
+        f.instruction(&End);
         f
     }
 

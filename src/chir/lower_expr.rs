@@ -25644,6 +25644,28 @@ impl<'a> LoweringContext<'a> {
         named_args: &[(String, Expr)],
     ) -> Result<Option<CHIRExpr>, String> {
         use crate::ast::Type;
+        // w175a：std.random.Random.nextGaussianFloat64/Float32/Float16
+        // （cjc 1.0.5 Box-Muller；mean/sigma 可为命名或位置实参，默认 0.0/1.0）。
+        // 命名参数在 args 中不可见，故在此统一派发（本函数先于 try_lower_builtin_method
+        // 调用，位置实参形态同样会走到这里）。
+        if method.starts_with("nextGaussian")
+            && matches!(obj_ty, Type::Struct(n, _) if n == "Random")
+            && !self.is_user_declared_type_name("Random")
+        {
+            let mean = named_args
+                .iter()
+                .find(|(n, _)| n == "mean")
+                .map(|(_, e)| e.clone())
+                .or_else(|| args.first().cloned());
+            let sigma = named_args
+                .iter()
+                .find(|(n, _)| n == "sigma")
+                .map(|(_, e)| e.clone())
+                .or_else(|| args.get(1).cloned());
+            if let Some(e) = self.lower_random_gauss_call(object, method, mean, sigma)? {
+                return Ok(Some(e));
+            }
+        }
         // w84b(D2)：扩展方法形式的排序入口。
         //   `arr.sortBy(comparator: cmp)` —— 以比较器原地排序（等价 sort(by:)）；
         //   `arr.sortDescending()`       —— 按自然序降序原地排序。
@@ -36600,19 +36622,83 @@ impl<'a> LoweringContext<'a> {
             ty.clone(), ValType::I32))
     }
 
-    /// w61a：窄整数类型 →（显示名, 最小值, 最大值）。非窄类型返回 None。
-    /// w131c：把窄整数（Int8/Int16/UInt8/UInt16）的运算结果按类型宽度
-    /// 规范化——有符号算术右移补符号位，无符号按掩码清高位。其余类型原样返回。
+    /// w175a：Random.nextGaussianFloat64/Float32/Float16。
+    /// cjc 1.0.5 以 f64 全程计算（u1,u2 = nextBits(53)/2^53 的 Box-Muller），
+    /// 再按返回类型窄化；mean/sigma 缺省为 0.0/1.0。
+    fn lower_random_gauss_call(
+        &mut self,
+        object: &Expr,
+        method: &str,
+        mean: Option<Expr>,
+        sigma: Option<Expr>,
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::Type;
+        let ret_ty = match method {
+            "nextGaussianFloat64" => Type::Float64,
+            "nextGaussianFloat32" => Type::Float32,
+            "nextGaussianFloat16" => Type::Float16,
+            _ => return Ok(None),
+        };
+        let fi = match self.func_indices.get("__random_gauss").copied() {
+            Some(f) => f,
+            None => return Ok(None),
+        };
+        let mean = mean.unwrap_or(Expr::Float(0.0));
+        let sigma = sigma.unwrap_or(Expr::Float(1.0));
+        let p = self.lower_expr(object)?;
+        let p = self.insert_cast_if_needed(p, ValType::I32);
+        let m = self.lower_expr(&mean)?;
+        let m = self.insert_cast_if_needed(m, ValType::F64);
+        let s = self.lower_expr(&sigma)?;
+        let s = self.insert_cast_if_needed(s, ValType::F64);
+        let call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: fi, args: vec![p, m, s] },
+            Type::Float64, ValType::F64,
+        );
+        let out = match ret_ty {
+            Type::Float64 => call,
+            Type::Float32 => CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(call),
+                    from_ty: ValType::F64,
+                    to_ty: ValType::F32,
+                },
+                Type::Float32, ValType::F32,
+            ),
+            _ => {
+                // Float16：f64 → f32 → half 就近舍入。
+                let f32v = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(call),
+                        from_ty: ValType::F64,
+                        to_ty: ValType::F32,
+                    },
+                    Type::Float32, ValType::F32,
+                );
+                match self.func_indices.get("__f16_round").copied() {
+                    Some(round_idx) => CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: round_idx, args: vec![f32v] },
+                        Type::Float16, ValType::F32,
+                    ),
+                    None => CHIRExpr::new(f32v.kind, Type::Float16, ValType::F32),
+                }
+            }
+        };
+        Ok(Some(out))
+    }
+
     /// w168a：std.random.Random 内建方法 —— 每次调用抽一个 MT19937-64 值
     /// （__random_next 返回 u64 位型），再按方法名窄化：
     ///   nextInt8/16/32/64、nextUInt8/16/32/64：低位截断并规范化（符号扩展/掩码）
     ///   nextBool：最低位 != 0
     ///   w169a nextFloat64/32/16：`nextBits(bits) / 2^bits`——cjc 1.0.5 取
     ///   temper 值**低** bits 位（非高 53 位），逐值实测对齐。
+    ///   w175a nextBits(bits)：返回 next 的低 bits 位；bits==0 / bits>64 抛 IAE。
     ///   w169a 带 1 个 upper 实参（cjc 1.0.5 逐值实测，见 __random_next_upper）：
     ///     无符号：`nextBits(bits) % upper`（低位截断后取模，无 rejection 阈值）
     ///     有符号：`nextBits(bits)` 为负时重抽，非负则 `% upper`
-    ///     upper == 0 返回 0（cjc 抛 IllegalArgumentException，登记差异）。
+    ///     upper 非正（有符号）/ 为零（无符号）→ IAE "Upper must be positive, got: N."
+    ///     （w175a：校验先于抽取，不消耗 MT 状态）。
     fn lower_random_call(
         &mut self,
         object: &Expr,
@@ -36620,6 +36706,30 @@ impl<'a> LoweringContext<'a> {
         args: &[Expr],
     ) -> Result<Option<CHIRExpr>, String> {
         use crate::ast::Type;
+        // w175a：nextBits(bits: UInt64) -> UInt64（cjc 1.0.5 逐值实测）。
+        // 校验（bits==0 / bits>64 → IAE）在 RT 助手内完成，且先于抽取。
+        if method == "nextBits" {
+            if args.len() != 1 {
+                return Ok(None);
+            }
+            let fi = match self.func_indices.get("__random_next_bits").copied() {
+                Some(f) => f,
+                None => return Ok(None),
+            };
+            let p = self.lower_expr(object)?;
+            let p = self.insert_cast_if_needed(p, ValType::I32);
+            let bits = self.lower_expr(&args[0])?;
+            let bits = self.insert_cast_if_needed(bits, ValType::I64);
+            return Ok(Some(CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: fi, args: vec![p, bits] },
+                Type::UInt64, ValType::I64,
+            )));
+        }
+        // w175a：nextGaussianFloat* 由命名/位置实参统一在
+        // try_lower_builtin_named_method 中派发（需处理 mean/sigma 默认值）。
+        if method.starts_with("nextGaussian") {
+            return Ok(None);
+        }
         let ret_ty = match method {
             "nextInt8" => Type::Int8,
             "nextInt16" => Type::Int16,

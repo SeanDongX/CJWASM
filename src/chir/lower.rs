@@ -2608,6 +2608,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // w169a：Random 带 upper 实参抽取
         // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__random_next_upper",
+        // w175a：Random.nextBits / nextGaussian*
+        // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__random_next_bits", "__random_gauss",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
