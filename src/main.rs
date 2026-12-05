@@ -441,9 +441,26 @@ fn cmd_compile(args: &[String]) {
     } else {
         HashSet::new()
     };
+    // w162b：主包本地声明 ∩ 跨包同名——这些名字在主包内遮蔽依赖包同名绑定
+    // （3.2.4(1)）。
+    let primary_shadowed: HashSet<String> = cross_pkg_names
+        .intersection(&primary_decl_names)
+        .cloned()
+        .collect();
+    // w162b：3.1(3) 顶层重名冲突的豁免集。主包声明并遮蔽的名字，以及主包从未
+    // 裸/限定引用的跨包同名（独立命名空间、无歧义使用）不构成合并冲突；主包裸
+    // 引用且来源歧义的跨包同名（如 a12 的 `Pkga()`）仍保留冲突判据。
+    let mut collision_skip: HashSet<String> = HashSet::new();
     if multi_explicit && units.len() > 1 {
         if let Some((_, primary)) = units.first() {
             let (bare_refs, qualified_refs) = cjwasm::sema::collect_name_refs(primary);
+            for name in &cross_pkg_names {
+                if primary_shadowed.contains(name)
+                    || (!bare_refs.contains(name) && !qualified_refs.contains(name))
+                {
+                    collision_skip.insert(name.clone());
+                }
+            }
             for (name, pkgs) in &cross_pkg_owners {
                 // `main` 入口不参与折叠（多包各有入口时仍按入口唯一性处理）。
                 if name == "main" || primary_decl_names.contains(name) {
@@ -498,12 +515,18 @@ fn cmd_compile(args: &[String]) {
         pipeline::resolve_package_qualified_ctors(&mut program, &declared_packages);
     }
 
+    // w162b：`import p.f as g` 的重命名函数并入顶层重载集（11.1.3.2(6)）。
+    if multi_explicit {
+        pipeline::materialize_import_function_aliases(&mut program);
+    }
+
     // w82c(a)：仅在显式多文件编译时对合并后的程序统一做语义校验。
     if multi_explicit {
         if let Err(e) = pipeline::finalize_program_with_cross_package(
             &mut program,
             &cross_pkg_names,
             &primary_decl_names,
+            &collision_skip,
         ) {
             eprintln!("错误 ({}): {}", input_files[0], e);
             std::process::exit(1);

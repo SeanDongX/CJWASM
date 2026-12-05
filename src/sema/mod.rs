@@ -554,8 +554,34 @@ pub fn validate_program_with_cross_package(
     cross_package_names: &HashSet<String>,
     primary_decl_names: &HashSet<String>,
 ) -> Result<(), Vec<SemanticError>> {
+    validate_program_with_cross_package_ex(
+        program,
+        cross_package_names,
+        primary_decl_names,
+        &HashSet::new(),
+    )
+}
+
+/// w162b：带「顶层冲突豁免集」的语义校验入口。
+///
+/// `collision_skip` 为合并后**不参与 3.1(3) 顶层重名冲突判定**的名字：主包自身声明
+/// 并遮蔽依赖包同名声明（3.2.4(1)），或跨包同名但主包从未裸/限定引用（独立命名
+/// 空间，无歧义）。其余跨包同名（主包裸引用且来源歧义）仍保留冲突判据。
+pub fn validate_program_with_cross_package_ex(
+    program: &Program,
+    cross_package_names: &HashSet<String>,
+    primary_decl_names: &HashSet<String>,
+    collision_skip: &HashSet<String>,
+) -> Result<(), Vec<SemanticError>> {
     let mut errors = Vec::new();
-    let index = ProgramIndex::new(program);
+    // w162b：已被主包 bare/qualified/import 覆盖分析路由放行的跨包同名集合。
+    // 顶层声明遮蔽包级导入（3.2.4(1)），依赖包中的同名声明属独立命名空间。
+    let cross_routed: HashSet<String> = cross_package_names
+        .intersection(primary_decl_names)
+        .cloned()
+        .collect();
+    // 跨包同名类型：主包声明优先（首见即主包版本），避免依赖包声明覆盖主包版本。
+    let index = ProgramIndex::new(program, &cross_routed);
 
     // w29b：VArray<T, $N> 长度/元素类型/下标（2.1.12 系列，单文件可判定部分）。
     check_varray_rules(program, &mut errors);
@@ -574,7 +600,7 @@ pub fn validate_program_with_cross_package(
     // 11.1.5(1)：根包（package default）空模块缺少程序入口（w41c，单文件可判子集）。
     check_root_package_requires_entry(program, &mut errors);
     // 3.1(3)：顶层名称共享命名空间，禁止重复/跨类别冲突。
-    check_top_level_name_collisions(program, &mut errors);
+    check_top_level_name_collisions(program, collision_skip, &mut errors);
     // 3.1(2)：关键字不能用作声明名；预声明类型名不能被重新声明。
     check_reserved_identifier_usage(program, &mut errors);
     // 11.2(7)-(12)：public 声明不得引用 internal 类型（无 import 的单文件程序）。
@@ -953,10 +979,6 @@ pub fn validate_program_with_cross_package(
     // 表达式/赋值类型检查：运算符操作数类型、可赋值性、不可变绑定等。
     // w158c：跨包同名且已被主包 bare/qualified/import 覆盖分析路由放行的名字
     // （枚举类型名/构造器名）用于放行使用点跨枚举构造器歧义（cjc 实测接受）。
-    let cross_routed: HashSet<String> = cross_package_names
-        .intersection(primary_decl_names)
-        .cloned()
-        .collect();
     expr_check::check_program_with_cross(program, &cross_routed, &mut errors);
 
     // 4.5.4(6)/4.7(6)/(7)/(10)：break/continue 必须在（同一函数的）循环体内，
@@ -4056,7 +4078,11 @@ fn canonical_inheritance_cycle(cycle: &[String]) -> String {
 /// 只判定**不同类别**之间的冲突：同类别重复（如同名顶层函数的重载、宏展开或
 /// 平台条件编译生成的多份同名声明）不在此处判定，避免误伤；顶层函数同签名重复
 /// 由 `check_function_groups` 处理。
-fn check_top_level_name_collisions(program: &Program, errors: &mut Vec<SemanticError>) {
+fn check_top_level_name_collisions(
+    program: &Program,
+    skip_names: &HashSet<String>,
+    errors: &mut Vec<SemanticError>,
+) {
     // 同类别重复声明在含 import 的程序中可能来自 @When[backend=...] 平台条件
     // 编译（AST 会同时保留各分支），仅对无 import 的单文件程序直接判定重复。
     let report_same_kind = program.imports.is_empty();
@@ -4066,9 +4092,16 @@ fn check_top_level_name_collisions(program: &Program, errors: &mut Vec<SemanticE
         kind: &'static str,
         desc: &str,
         report_same_kind: bool,
+        skip_names: &HashSet<String>,
         errors: &mut Vec<SemanticError>,
     ) {
         if name.is_empty() || name.starts_with("__") {
+            return;
+        }
+        // 跨包同名且经路由放行的名字（主包裸引用/限定引用/import 覆盖）：主包内
+        // 该名解析到自身声明，依赖包中的同名声明属独立命名空间（3.2.4(1) 顶层
+        // 遮蔽包级导入），合并后的跨类别同名不构成 3.1(3) 冲突。
+        if skip_names.contains(name) {
             return;
         }
         match seen.get(name) {
@@ -4108,7 +4141,7 @@ fn check_top_level_name_collisions(program: &Program, errors: &mut Vec<SemanticE
     // 顶层同名 let/var 可能来自 @When[os/backend] 平台条件编译（官方 std 大量使用），
     // 预处理前的 AST 会同时保留各平台分支，故同类别重复必须保守跳过。
     for c in &program.constants {
-        record(&mut seen, &c.name, "变量", "变量", report_same_kind, errors);
+        record(&mut seen, &c.name, "变量", "变量", report_same_kind, skip_names, errors);
     }
     for f in &program.functions {
         // 仅顶层函数（成员方法以 `Type.method` 形式存储在同一列表中）。
@@ -4116,24 +4149,24 @@ fn check_top_level_name_collisions(program: &Program, errors: &mut Vec<SemanticE
             continue;
         }
         // 同名顶层函数可能是重载，由 check_function_groups 判定，不在此处按类别重复处理。
-        record(&mut seen, &f.name, "函数", "函数", report_same_kind, errors);
+        record(&mut seen, &f.name, "函数", "函数", report_same_kind, skip_names, errors);
     }
     // 用户定义类型：跨类别冲突由 record 判定；同类别重复可能来自 @When
     // 平台条件编译，按上面同样的理由保守跳过。
     for c in &program.classes {
-        record(&mut seen, &c.name, "class", "class", report_same_kind, errors);
+        record(&mut seen, &c.name, "class", "class", report_same_kind, skip_names, errors);
     }
     for s in &program.structs {
-        record(&mut seen, &s.name, "struct", "struct", report_same_kind, errors);
+        record(&mut seen, &s.name, "struct", "struct", report_same_kind, skip_names, errors);
     }
     for e in &program.enums {
-        record(&mut seen, &e.name, "enum", "enum", report_same_kind, errors);
+        record(&mut seen, &e.name, "enum", "enum", report_same_kind, skip_names, errors);
     }
     for i in &program.interfaces {
-        record(&mut seen, &i.name, "interface", "interface", report_same_kind, errors);
+        record(&mut seen, &i.name, "interface", "interface", report_same_kind, skip_names, errors);
     }
     for (name, _) in &program.type_aliases {
-        record(&mut seen, name, "type", "type 别名", report_same_kind, errors);
+        record(&mut seen, name, "type", "type 别名", report_same_kind, skip_names, errors);
     }
 }
 
@@ -12175,7 +12208,7 @@ struct ProgramIndex<'a> {
 }
 
 impl<'a> ProgramIndex<'a> {
-    fn new(program: &'a Program) -> Self {
+    fn new(program: &'a Program, prefer_first: &HashSet<String>) -> Self {
         let mut classes = HashMap::new();
         let mut interfaces = HashMap::new();
         let mut type_params = HashMap::new();
@@ -12184,12 +12217,24 @@ impl<'a> ProgramIndex<'a> {
         let mut c_structs = HashSet::new();
         let mut enums = HashSet::new();
 
+        // w162b：合并程序按「主包在前的单元顺序」拼接。跨包同名且主包路由放行的
+        // 类型名，主包内该名解析到自身声明（顶层遮蔽包级导入，3.2.4(1)）；此类型
+        // 查找取首个声明（主包版本），而不是后写覆盖。仅对 prefer_first 集合生效，
+        // 其余名字保持既有 last-wins 语义。
         for c in &program.classes {
+            if prefer_first.contains(c.name.as_str()) && classes.contains_key(c.name.as_str()) {
+                continue;
+            }
             classes.insert(c.name.as_str(), c);
             type_params.insert(c.name.as_str(), c.type_params.clone());
             known_types.insert(c.name.as_str());
         }
         for i in &program.interfaces {
+            if prefer_first.contains(i.name.as_str())
+                && interfaces.contains_key(i.name.as_str())
+            {
+                continue;
+            }
             interfaces.insert(i.name.as_str(), i);
             known_types.insert(i.name.as_str());
         }
@@ -12208,6 +12253,9 @@ impl<'a> ProgramIndex<'a> {
         }
         let mut aliases = HashMap::new();
         for (name, ty) in &program.type_aliases {
+            if prefer_first.contains(name.as_str()) && aliases.contains_key(name.as_str()) {
+                continue;
+            }
             aliases.insert(name.as_str(), ty);
             known_types.insert(name.as_str());
         }
@@ -20221,8 +20269,17 @@ fn check_local_class_member_existence(
                     out.insert(seg.clone());
                     out.insert(member_base_name(&seg).to_string());
                 }
-                // `extend T <: I {}`：接口默认成员同样成为 T 的成员。
-                if let Some(iface_name) = &ext.interface {
+                // `extend T <: I1 & I2 & ... {}`：全部接口的默认成员同样成为 T
+                // 的成员（8.6.2(1)：扩展导出的成员涵盖其实现的每个接口）。此前只
+                // 展开首个 `interface`，`&` 后续接口的默认方法（test2..）被漏掉。
+                let mut all_ifaces: Vec<&String> = Vec::new();
+                if let Some(iface) = &ext.interface {
+                    all_ifaces.push(iface);
+                }
+                all_ifaces.extend(ext.interfaces.iter().filter(|i| {
+                    ext.interface.as_ref().map_or(true, |f| *i != f)
+                }));
+                for iface_name in all_ifaces {
                     let ib = iface_name.split('<').next().unwrap_or(iface_name).trim();
                     let mut iface_visited: HashSet<String> = HashSet::new();
                     iface_members(ib, index, &mut out, &mut iface_visited)?;
