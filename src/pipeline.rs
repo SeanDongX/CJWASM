@@ -1903,8 +1903,175 @@ pub fn check_cross_file_initializer_cycles(units: &[(String, Program)]) -> Vec<S
     )]
 }
 
+/// w170a：跨包同名同元数顶层函数的包限定别名名。
+///
+/// 扁平合并把各包折叠进单一命名空间，`func_indices` / `functions` 对同名同
+/// 元数只能保留一个（last-wins），使 `p1.f()`/`p2.f()`/`p3.f()` 全部派发到同一
+/// 符号。为在不改 AST 结构与既有裸名解析的前提下按声明包区分，合并时为参与
+/// 跨包同名的顶层函数追加一个原名克隆，命名为 `__pkg$<pkg>$<name>`（`.` 以
+/// `_` 替换，避免被误识别为成员）。包限定调用 `pkg.f(...)` 在 CHIR 中改写为
+/// 该别名（w165a 改写点升级）。
+pub fn pkg_alias_fn_name(pkg: &str, name: &str) -> String {
+    format!("__pkg${}${}", pkg.replace('.', "_"), name)
+}
+
+/// w170a：Program 内导入绑定的「包标识符 → 声明包全名」映射。
+///
+/// 仅收录 `import pkg` / `import pkg as q` / `import {pkg, ...}` 形式（不含通配
+/// `import pkg.*`）。用于判定 `pkg.f(...)` 是否为包限定调用。
+fn program_pkg_ident_canon(prog: &Program) -> HashMap<String, String> {
+    fn pkg_like(s: &str) -> bool {
+        !s.chars().next().map_or(true, |c| c.is_ascii_uppercase())
+    }
+    let mut map: HashMap<String, String> = HashMap::new();
+    for imp in &prog.imports {
+        if imp.wildcard {
+            continue;
+        }
+        if !imp.module_path.is_empty() {
+            let canon = imp.module_path.join(".");
+            let ident = imp
+                .alias
+                .clone()
+                .or_else(|| imp.module_path.last().cloned());
+            if let Some(ident) = ident {
+                if pkg_like(&ident) {
+                    map.insert(ident, canon);
+                }
+            }
+        }
+        if imp.module_path.is_empty() {
+            if let Some(items) = &imp.items {
+                for it in items {
+                    if !it.contains('.') && pkg_like(it) {
+                        map.entry(it.clone()).or_insert_with(|| it.clone());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+/// w170a：Program 中所有 `pkg.f(args)` 形态的 (声明包全名, 函数名, 实参数) 集合。
+/// 仅当 receiver 是导入绑定的包标识符时计入（局部变量/成员访问不计）。
+fn collect_pkg_qualified_calls(prog: &Program) -> HashSet<(String, String, usize)> {
+    let map = program_pkg_ident_canon(prog);
+    let mut out: HashSet<(String, String, usize)> = HashSet::new();
+    if map.is_empty() {
+        return out;
+    }
+    {
+        let mut scan = |body: &[crate::ast::Stmt]| {
+            crate::sema::walk_stmts(body, &mut |e: &crate::ast::Expr| {
+                if let crate::ast::Expr::MethodCall {
+                    object,
+                    method,
+                    args,
+                    ..
+                } = e
+                {
+                    if let crate::ast::Expr::Var(n) = object.as_ref() {
+                        if let Some(canon) = map.get(n.as_str()) {
+                            out.insert((canon.clone(), method.clone(), args.len()));
+                        }
+                    }
+                }
+            });
+        };
+        for f in &prog.functions {
+            scan(&f.body);
+        }
+        for c in &prog.classes {
+            for m in &c.methods {
+                scan(&m.func.body);
+            }
+            if let Some(i) = &c.init {
+                scan(&i.body);
+            }
+            for i in &c.inits {
+                scan(&i.body);
+            }
+            if let Some(d) = &c.deinit {
+                scan(d);
+            }
+            if let Some(s) = &c.static_init {
+                scan(s);
+            }
+        }
+        for s in &prog.structs {
+            for i in &s.inits {
+                scan(&i.body);
+            }
+        }
+        for it in &prog.interfaces {
+            for m in &it.methods {
+                if let Some(b) = &m.default_body {
+                    scan(b);
+                }
+            }
+        }
+        for e in &prog.extends {
+            for m in &e.methods {
+                scan(&m.body);
+            }
+        }
+    }
+    out
+}
+
 /// 合并多个 Program AST 为一个
 pub fn merge_programs(programs: Vec<Program>) -> Program {
+    // w170a：合并前统计每个 (顶层函数名, 元数) 的声明包集合；仅对出现在 ≥2 个
+    // 非根包中的签名生成包限定别名克隆（单包/单文件/同包多文件路径不生成，
+    // 所有既有 func_indices 键保持不变）。
+    let mut alias_funcs: Vec<crate::ast::Function> = Vec::new();
+    {
+        use std::collections::{HashMap as HMap, HashSet as HSet};
+        // 仅当某 unit 确实以 `pkg.f(...)` 形态访问时，才为该 (包,名,元数)
+        // 生成别名——避免对未被包限定调用的跨包同名函数产生多余克隆
+        // （保持既有单文件/包内调用路径与产物字节零变化）。
+        let mut wanted: HSet<(String, String, usize)> = HSet::new();
+        for prog in &programs {
+            wanted.extend(collect_pkg_qualified_calls(prog));
+        }
+        let mut decl: HMap<(String, usize), HSet<String>> = HMap::new();
+        for prog in &programs {
+            let pkg = prog.package_name.clone().unwrap_or_default();
+            if pkg.is_empty() {
+                continue;
+            }
+            for f in &prog.functions {
+                if f.name.contains('.') || f.name.contains("::") || f.extern_import.is_some() {
+                    continue;
+                }
+                decl.entry((f.name.clone(), f.params.len()))
+                    .or_default()
+                    .insert(pkg.clone());
+            }
+        }
+        for prog in &programs {
+            let pkg = prog.package_name.clone().unwrap_or_default();
+            if pkg.is_empty() {
+                continue;
+            }
+            for f in &prog.functions {
+                if f.name.contains('.') || f.name.contains("::") || f.extern_import.is_some() {
+                    continue;
+                }
+                if decl
+                    .get(&(f.name.clone(), f.params.len()))
+                    .map_or(false, |pkgs| pkgs.len() >= 2)
+                    && wanted.contains(&(pkg.clone(), f.name.clone(), f.params.len()))
+                {
+                    let mut alias = f.clone();
+                    alias.name = pkg_alias_fn_name(&pkg, &f.name);
+                    alias_funcs.push(alias);
+                }
+            }
+        }
+    }
+
     let mut merged = Program {
         attr_meta: Default::default(),
         package_name: None,
@@ -1952,6 +2119,9 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
         }
         merged.attr_meta.merge(prog.attr_meta);
     }
+
+    // w170a：追加包限定别名克隆（在原名函数之后，保持原名首见/末见语义不变）。
+    merged.functions.extend(alias_funcs);
 
     merged
 }
