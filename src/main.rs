@@ -409,6 +409,22 @@ fn cmd_compile(args: &[String]) {
         }
     }
 
+    // w164a：import 符号表门禁（多文件显式编译，合并前）。
+    // 包 → public 导出声明集（含 public import 别名）与每包独立重载集：
+    // - 通配 import 指向已声明包时，未定义标识符逐标识符判定（a11_02）；
+    // - 显式导入项须在目标包真实存在（大小写/拼写不符可判定面，a10_03）；
+    // - 限定包名 p.f(...) 的每包重载决议（a10_02）。
+    // 未知包（std/utils/...）的通配 import 仍整体跳过，保证正例零回退。
+    if multi_explicit && units.len() > 1 {
+        let import_errs = pipeline::check_import_symbol_table(&units);
+        if !import_errs.is_empty() {
+            for e in &import_errs {
+                eprintln!("语义错误: {}", e);
+            }
+            std::process::exit(1);
+        }
+    }
+
     // w45a：多文件包结构校验（仅多文件 + --check-packages 时启用）。
     // 覆盖 11 章多文件负例的包规则，单文件/默认调用零影响。
     if check_packages && units.len() > 1 {

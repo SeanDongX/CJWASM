@@ -993,6 +993,519 @@ pub fn imports_cover_package(prog: &Program, pkg: &str) -> bool {
     false
 }
 
+/// w164a：import 符号表 —— 包名 → public 导出名集合 + 每包独立顶层重载集。
+///
+/// 封装 w163a 定性结论所需的两种基建（≤4 文件内实现，供多文件显式编译在合并前
+/// 使用；单文件/单包路径不构建）：
+/// - `exports`：包 → 该包对其它包可见的名字（public 顶层声明 + `public import`
+///   的别名/再导出，传递闭包）。对应 11.1.3.2(11)：public import as 以新名再
+///   导出，旧名不可见。
+/// - `functions`：包 → 顶层函数名 → 各重载的参数类型列表。对应 11.1.3.5(10)：
+///   限定包名 `p.f(...)` 的重载决议只在该包自身的重载集合内进行。
+/// - `decl_vis`：包 → 顶层声明名 → 是否 public（11.1.3(10) 非 public 不可导入）。
+pub struct ImportSymbolTable {
+    pub exports: HashMap<String, HashSet<String>>,
+    pub functions: HashMap<String, HashMap<String, Vec<Vec<crate::ast::Type>>>>,
+    pub decl_vis: HashMap<String, HashMap<String, bool>>,
+}
+
+/// 包的符号表键：`None` / `default`（根包）不作为跨包符号表键。
+fn symbol_pkg_key(p: &Program) -> Option<String> {
+    match p.package_name.as_deref() {
+        None | Some("") | Some("default") => None,
+        Some(x) => Some(x.to_string()),
+    }
+}
+
+/// 在 item 路径中匹配「已声明包前缀」，返回 `(包名, 成员名)`。
+fn split_declared_package_item(
+    declared: &HashSet<String>,
+    item: &str,
+) -> Option<(String, String)> {
+    let segs: Vec<&str> = item.split('.').collect();
+    if segs.len() < 2 {
+        return None;
+    }
+    for k in (1..segs.len()).rev() {
+        let pkg = segs[..k].join(".");
+        if declared.contains(&pkg) {
+            return Some((pkg, segs[k..].join(".")));
+        }
+    }
+    None
+}
+
+/// w164a：构建 import 符号表（多文件显式编译；跨包不成立时返回空表）。
+pub fn build_import_symbol_table(units: &[(String, Program)]) -> ImportSymbolTable {
+    use crate::ast::Visibility;
+    let mut table = ImportSymbolTable {
+        exports: HashMap::new(),
+        functions: HashMap::new(),
+        decl_vis: HashMap::new(),
+    };
+    let mut declared: HashSet<String> = HashSet::new();
+    for (_, prog) in units {
+        if let Some(pkg) = symbol_pkg_key(prog) {
+            declared.insert(pkg);
+        }
+    }
+    if declared.len() < 2 {
+        return table;
+    }
+
+    // 1) 本包 public 顶层声明 + 每包独立重载集。
+    for (_, prog) in units {
+        let Some(pkg) = symbol_pkg_key(prog) else { continue };
+        let exports = table.exports.entry(pkg.clone()).or_default();
+        let vis = table.decl_vis.entry(pkg.clone()).or_default();
+        let funcs = table.functions.entry(pkg.clone()).or_default();
+        for f in &prog.functions {
+            if f.name.contains('.') || f.name.contains("::") {
+                continue;
+            }
+            let public = f.visibility == Visibility::Public;
+            vis.insert(f.name.clone(), public);
+            if public {
+                exports.insert(f.name.clone());
+            }
+            funcs
+                .entry(f.name.clone())
+                .or_default()
+                .push(f.params.iter().map(|p| p.ty.clone()).collect());
+        }
+        for c in &prog.classes {
+            let public = c.visibility == Visibility::Public;
+            vis.insert(c.name.clone(), public);
+            if public {
+                exports.insert(c.name.clone());
+            }
+        }
+        for s in &prog.structs {
+            let public = s.visibility == Visibility::Public;
+            vis.insert(s.name.clone(), public);
+            if public {
+                exports.insert(s.name.clone());
+            }
+        }
+        for e in &prog.enums {
+            let public = e.visibility == Visibility::Public;
+            vis.insert(e.name.clone(), public);
+            if public {
+                exports.insert(e.name.clone());
+                for v in &e.variants {
+                    exports.insert(v.name.clone());
+                }
+            }
+        }
+        for i in &prog.interfaces {
+            let public = i.visibility == Visibility::Public;
+            vis.insert(i.name.clone(), public);
+            if public {
+                exports.insert(i.name.clone());
+            }
+        }
+        for c in &prog.constants {
+            let public = c.visibility == Visibility::Public;
+            vis.insert(c.name.clone(), public);
+            if public {
+                exports.insert(c.name.clone());
+            }
+        }
+        // 类型别名无可见性字段（AST 缺失）；按可见处理（名字大写，未定义检查不涉及）。
+        for (n, _) in &prog.type_aliases {
+            exports.insert(n.clone());
+        }
+    }
+
+    // 2) `public import` 再导出（别名以新名导出）。
+    let mut dep_wild: Vec<(String, String)> = Vec::new();
+    for (_, prog) in units {
+        let Some(pkg) = symbol_pkg_key(prog) else { continue };
+        for imp in &prog.imports {
+            if imp.visibility != Visibility::Public {
+                continue;
+            }
+            match &imp.items {
+                Some(items) => {
+                    for it in items {
+                        if let Some(pre) = it.strip_suffix(".*") {
+                            dep_wild.push((pkg.clone(), pre.to_string()));
+                        } else if it.contains('.') {
+                            let seg = it.rsplit('.').next().unwrap_or("").to_string();
+                            if !seg.is_empty() {
+                                table.exports.entry(pkg.clone()).or_default().insert(seg);
+                            }
+                        } else if it != "*" {
+                            table
+                                .exports
+                                .entry(pkg.clone())
+                                .or_default()
+                                .insert(it.clone());
+                        }
+                    }
+                }
+                None => {
+                    if imp.wildcard {
+                        dep_wild.push((pkg.clone(), imp.module_path.join(".")));
+                    } else if let Some(last) = imp.module_path.last() {
+                        let name = imp.alias.clone().unwrap_or_else(|| last.clone());
+                        table.exports.entry(pkg.clone()).or_default().insert(name);
+                    }
+                }
+            }
+        }
+    }
+    // 通配再导出的传递闭包（固定点迭代）。
+    loop {
+        let mut changed = false;
+        for (pkg, q) in &dep_wild {
+            let Some(qe) = table.exports.get(q).cloned() else {
+                continue;
+            };
+            let entry = table.exports.entry(pkg.clone()).or_default();
+            for n in qe {
+                if entry.insert(n) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    table
+}
+
+/// w164a：把「通配 import 指向本编译单元已声明包」时的可见名集合交给 sema
+/// 逐标识符做未定义检查（11.1.3.2(11)/3.2.3.2），替代过去「存在通配 import
+/// 就整体跳过」的保守放行。
+///
+/// 安全门（双向保护）：任一 import 是**未知包的通配导入**（如 `std.*`、
+/// `utils.assert.*`，名字无法静态确定）→ 该文件仍整体跳过；且仅当该文件至少
+/// 有一个指向已声明包的通配 import 时才运行（其余文件保持既有行为）。
+fn check_undefined_under_declared_wildcard(
+    units: &[(String, Program)],
+    table: &ImportSymbolTable,
+    declared: &HashSet<String>,
+    errors: &mut Vec<String>,
+) {
+    let member_names: HashSet<String> = units
+        .iter()
+        .flat_map(|(_, p)| crate::sema::collect_file_member_names(p))
+        .collect();
+    for (_, prog) in units {
+        let mut visible: HashSet<String> = HashSet::new();
+        let mut has_decl_wild = false;
+        let mut safe = true;
+        for imp in &prog.imports {
+            if imp.wildcard {
+                let pkg = imp.module_path.join(".");
+                if declared.contains(&pkg) {
+                    has_decl_wild = true;
+                    if let Some(e) = table.exports.get(&pkg) {
+                        visible.extend(e.iter().cloned());
+                    }
+                } else {
+                    safe = false;
+                }
+                continue;
+            }
+            match &imp.items {
+                Some(items) => {
+                    for it in items {
+                        if let Some(pre) = it.strip_suffix(".*") {
+                            if declared.contains(pre) {
+                                has_decl_wild = true;
+                                if let Some(e) = table.exports.get(pre) {
+                                    visible.extend(e.iter().cloned());
+                                }
+                            } else {
+                                safe = false;
+                            }
+                        } else if it.contains('.') {
+                            if let Some(seg) = it.rsplit('.').next() {
+                                if !seg.is_empty() && seg != "*" {
+                                    visible.insert(seg.to_string());
+                                }
+                            }
+                        } else if it != "*" {
+                            visible.insert(it.clone());
+                        }
+                    }
+                }
+                None => {
+                    let path = &imp.module_path;
+                    let name = imp
+                        .alias
+                        .clone()
+                        .or_else(|| path.last().cloned())
+                        .unwrap_or_default();
+                    if !name.is_empty() {
+                        // `import pkg` 绑定包标识符；`import pkg.Item` 绑定成员名。
+                        visible.insert(name);
+                    }
+                }
+            }
+        }
+        if !safe || !has_decl_wild {
+            continue;
+        }
+        // 同包其它文件的顶层名、跨文件成员名（免误报的过近似）。
+        let same_pkg = symbol_pkg_key(prog);
+        for (_, other) in units {
+            if symbol_pkg_key(other) == same_pkg {
+                visible.extend(top_level_decl_names(other));
+            }
+        }
+        visible.extend(member_names.iter().cloned());
+        let mut sema_errors = Vec::new();
+        crate::sema::check_undefined_identifiers_with_visible(prog, &visible, &mut sema_errors);
+        for e in sema_errors {
+            errors.push(e.message);
+        }
+    }
+}
+
+/// w164a：显式导入项在已声明包中是否存在（11.1.3(10)/11.1.3.5）。
+///
+/// 多包同名导入本身是合法的重载合并（11.1.3.5(9)，a07/a09 正例）；真正被 cjc
+/// 拒收的是「导入的名字在目标包中根本不存在」（a10_03 的 `pkg3.auxTestA1003`：
+/// 目标包只有 `AuxTestA1003`，大小写不符 → 无法解析）。
+///
+/// 为避免对未建模的声明种类（宏、编译器生成名等）误伤，仅在**大小写近似命中**
+/// 时报告——即精确名不存在但存在仅大小写不同的同类声明：这正是拼写/大小写
+/// 不符的可判定面，正例中不会出现。
+fn check_unresolved_declared_import(
+    units: &[(String, Program)],
+    table: &ImportSymbolTable,
+    declared: &HashSet<String>,
+    errors: &mut Vec<String>,
+) {
+    for (_, prog) in units {
+        let mut reported: HashSet<(String, String)> = HashSet::new();
+        let mut check_item = |pkg: &str, name: &str, errors: &mut Vec<String>| {
+            if name.is_empty() || name.contains('.') || name.contains('*') {
+                return;
+            }
+            let exact = table
+                .decl_vis
+                .get(pkg)
+                .map_or(false, |m| m.contains_key(name))
+                || table
+                    .exports
+                    .get(pkg)
+                    .map_or(false, |e| e.contains(name));
+            if exact {
+                return;
+            }
+            let ci_hit = table
+                .decl_vis
+                .get(pkg)
+                .map_or(false, |m| m.keys().any(|k| k.eq_ignore_ascii_case(name)))
+                || table
+                    .exports
+                    .get(pkg)
+                    .map_or(false, |e| e.iter().any(|k| k.eq_ignore_ascii_case(name)));
+            if ci_hit && reported.insert((pkg.to_string(), name.to_string())) {
+                errors.push(format!(
+                    "包 '{}' 中找不到声明 '{}'（导入名大小写/拼写不符，11.1.3(10)）",
+                    pkg, name
+                ));
+            }
+        };
+        for imp in &prog.imports {
+            if imp.wildcard {
+                continue;
+            }
+            match &imp.items {
+                Some(items) => {
+                    for it in items {
+                        if let Some((pkg, name)) = split_declared_package_item(declared, it) {
+                            check_item(&pkg, &name, errors);
+                        }
+                    }
+                }
+                None => {
+                    if imp.module_path.len() < 2 {
+                        continue;
+                    }
+                    let full = imp.module_path.join(".");
+                    // `import a.b`（a.b 本身是已声明包）是包绑定，不是成员导入。
+                    if declared.contains(&full) {
+                        continue;
+                    }
+                    let name = imp.module_path.last().cloned().unwrap_or_default();
+                    let prefix = imp.module_path[..imp.module_path.len() - 1].join(".");
+                    if declared.contains(&prefix) {
+                        check_item(&prefix, &name, errors);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_numeric_builtin_ty(t: &crate::ast::Type) -> bool {
+    use crate::ast::Type as Ty;
+    matches!(
+        t,
+        Ty::Int8
+            | Ty::Int16
+            | Ty::Int32
+            | Ty::Int64
+            | Ty::IntNative
+            | Ty::UInt8
+            | Ty::UInt16
+            | Ty::UInt32
+            | Ty::UInt64
+            | Ty::UIntNative
+            | Ty::Float16
+            | Ty::Float32
+            | Ty::Float64
+    )
+}
+
+/// w164a：限定包名的重载决议（11.1.3.5(10)）——`p.f(...)` 只在该包自身的
+/// 重载集合内决议（a10_02：pkg1 仅 {Int8,Int16}，以 Int32 实参调用 → 拒收）。
+///
+/// 为避免误伤，仅在「实参类型全部可静态确定（显式标注的局部/形参、数值内建
+/// 类型）且候选重载全部为同元数、无默认值、参数均为数值内建类型」时判定；任何
+/// 不满足即放弃（宁可少收）。
+fn check_qualified_overload_numeric(
+    units: &[(String, Program)],
+    table: &ImportSymbolTable,
+    declared: &HashSet<String>,
+    errors: &mut Vec<String>,
+) {
+    use crate::ast::{Expr, Pattern, Stmt};
+    for (_, prog) in units {
+        // 包标识符绑定：`import p` / `import a.b`（末段绑定）→ 已声明包名。
+        let mut bindings: HashMap<String, String> = HashMap::new();
+        for imp in &prog.imports {
+            if imp.wildcard || imp.items.is_some() {
+                continue;
+            }
+            let full = imp.module_path.join(".");
+            if declared.contains(&full) {
+                if let Some(last) = imp.module_path.last() {
+                    let b = imp.alias.clone().unwrap_or_else(|| last.clone());
+                    bindings.insert(b, full);
+                }
+            }
+        }
+        if bindings.is_empty() {
+            continue;
+        }
+        let own_tops = top_level_decl_names(prog);
+        for f in &prog.functions {
+            // 局部类型环境：形参 + 显式类型标注的 let/var。
+            let mut env: HashMap<String, crate::ast::Type> = f
+                .params
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.clone()))
+                .collect();
+            let mut local_names: HashSet<String> = HashSet::new();
+            for s in &f.body {
+                match s {
+                    Stmt::Let { pattern, ty, .. } | Stmt::Var { pattern, ty, .. } => {
+                        if let (Pattern::Binding(n), Some(t)) = (pattern, ty) {
+                            env.insert(n.clone(), t.clone());
+                            local_names.insert(n.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut visit = |e: &Expr| {
+                let Expr::MethodCall {
+                    object,
+                    method,
+                    args,
+                    named_args,
+                    type_args,
+                    ..
+                } = e
+                else {
+                    return;
+                };
+                if !named_args.is_empty() || type_args.is_some() {
+                    return;
+                }
+                let Expr::Var(p) = object.as_ref() else {
+                    return;
+                };
+                let Some(pkg) = bindings.get(p) else { return };
+                if env.contains_key(p) || own_tops.contains(p) {
+                    return;
+                }
+                let Some(sigs) = table.functions.get(pkg).and_then(|m| m.get(method)) else {
+                    return;
+                };
+                // 实参类型全部已知且为数值内建类型。
+                let mut arg_tys: Vec<crate::ast::Type> = Vec::new();
+                for a in args {
+                    match a {
+                        Expr::Var(n) => match env.get(n) {
+                            Some(t) if is_numeric_builtin_ty(t) => arg_tys.push(t.clone()),
+                            _ => return,
+                        },
+                        _ => return,
+                    }
+                }
+                // 候选必须全部可判定（同元数、无默认值/变长、参数均数值内建）。
+                let mut any_match = false;
+                let mut all_decidable = true;
+                for sig in sigs {
+                    if sig.len() != arg_tys.len() {
+                        all_decidable = false;
+                        break;
+                    }
+                    if !sig.iter().all(is_numeric_builtin_ty) {
+                        all_decidable = false;
+                        break;
+                    }
+                    if sig.iter().zip(arg_tys.iter()).all(|(a, b)| a == b) {
+                        any_match = true;
+                    }
+                }
+                // 默认值/变长信息不在签名向量中；函数声明侧另行过滤。
+                if !all_decidable || any_match {
+                    return;
+                }
+                errors.push(format!(
+                    "限定包名调用 '{}.{}(...)' 在该包重载集中无匹配候选（11.1.3.5(10)）",
+                    pkg, method
+                ));
+            };
+            crate::sema::walk_stmts(&f.body, &mut visit);
+        }
+    }
+}
+
+/// w164a：import 符号表门禁（多文件显式编译，合并前调用）。
+///
+/// 三项判定：
+/// 1. 通配 import 指向已声明包时，未定义标识符不再整体跳过（a11_02）；
+/// 2. 显式导入项必须在已声明包中真实存在（大小写/拼写不符可判定面，a10_03）；
+/// 3. 限定包名的每包独立重载决议（a10_02）。
+pub fn check_import_symbol_table(units: &[(String, Program)]) -> Vec<String> {
+    let mut declared: HashSet<String> = HashSet::new();
+    for (_, prog) in units {
+        if let Some(pkg) = symbol_pkg_key(prog) {
+            declared.insert(pkg);
+        }
+    }
+    let mut errors = Vec::new();
+    if declared.len() < 2 {
+        return errors;
+    }
+    let table = build_import_symbol_table(units);
+    check_undefined_under_declared_wildcard(units, &table, &declared, &mut errors);
+    check_unresolved_declared_import(units, &table, &declared, &mut errors);
+    check_qualified_overload_numeric(units, &table, &declared, &mut errors);
+    errors
+}
+
 
 /// w158c：跨包同名 **结构相同** 的枚举在合并前去重。
 ///

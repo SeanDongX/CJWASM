@@ -5203,7 +5203,7 @@ fn last_name_segment(name: &str) -> String {
 }
 
 /// 所有类型成员（字段/方法）的名字集合，用于判定“无资格引用不在作用域内的成员名”。
-fn collect_file_member_names(program: &Program) -> HashSet<String> {
+pub(crate) fn collect_file_member_names(program: &Program) -> HashSet<String> {
     let mut m: HashSet<String> = HashSet::new();
     for c in &program.classes {
         m.extend(c.fields.iter().map(|f| f.name.clone()));
@@ -5331,6 +5331,30 @@ fn check_undefined_identifiers(program: &Program, errors: &mut Vec<SemanticError
     if !imports_allow_undefined_check(program) {
         return;
     }
+    check_undefined_identifiers_impl(program, None, errors);
+}
+
+/// w164a：带「import 符号表可见名集合」的未定义标识符检查。
+///
+/// 多文件编译时，若某文件的通配 import 指向**本编译单元内已声明的包**，其可见
+/// 名字可由 import 符号表（包 → public 导出声明集，含 public import 别名）精确
+/// 给出；此时不再像 [`imports_allow_undefined_check`] 那样整体跳过未定义检查，
+/// 而是把符号表可见名并入声明集合后逐标识符判定（11.1.3.2(11) 再导出、
+/// 3.2.3.2 未定义标识符）。`visible` 由 `pipeline::import_symbol_visible_names`
+/// 计算（已含同包顶层名、跨文件成员名与导入名，均为免误报的过近似）。
+pub fn check_undefined_identifiers_with_visible(
+    program: &Program,
+    visible: &HashSet<String>,
+    errors: &mut Vec<SemanticError>,
+) {
+    check_undefined_identifiers_impl(program, Some(visible), errors);
+}
+
+fn check_undefined_identifiers_impl(
+    program: &Program,
+    extra_visible: Option<&HashSet<String>>,
+    errors: &mut Vec<SemanticError>,
+) {
     let globals = collect_global_identifiers(program);
     let members = collect_file_member_names(program);
     for f in &program.functions {
@@ -5340,6 +5364,9 @@ fn check_undefined_identifiers(program: &Program, errors: &mut Vec<SemanticError
         let mut declared: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
         declared.extend(globals.iter().cloned());
         collect_block_local_names_no_func_body(&f.body, &mut declared);
+        if let Some(extra) = extra_visible {
+            declared.extend(extra.iter().cloned());
+        }
         let mut reported: HashSet<String> = HashSet::new();
         for s in &f.body {
             let mut refs = Vec::new();
@@ -14902,7 +14929,7 @@ fn check_enum_member_shadowing<'a>(
 // ─── AST 通用遍历辅助 ───────────────────────────────────────────────────────
 
 /// 递归访问表达式及其所有子表达式。
-fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+pub(crate) fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     f(e);
     match e {
         Expr::Interpolate(parts) => {
@@ -15138,7 +15165,7 @@ fn walk_pattern_exprs<'a>(p: &'a crate::ast::Pattern, f: &mut dyn FnMut(&'a Expr
     }
 }
 
-fn walk_stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
+pub(crate) fn walk_stmts<'a>(stmts: &'a [Stmt], f: &mut dyn FnMut(&'a Expr)) {
     for s in stmts {
         walk_stmt(s, f);
     }
