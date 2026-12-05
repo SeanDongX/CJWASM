@@ -593,6 +593,7 @@ pub fn validate_program_with_cross_package_ex(
         &index,
         cross_package_names,
         primary_decl_names,
+        collision_skip,
         &mut errors,
     );
     // 11.1.5.1(8)：程序入口点 main 的签名。
@@ -3568,6 +3569,7 @@ fn check_function_groups(
     index: &ProgramIndex<'_>,
     cross_package_names: &HashSet<String>,
     primary_decl_names: &HashSet<String>,
+    collision_skip: &HashSet<String>,
     errors: &mut Vec<SemanticError>,
 ) {
     let mut groups: HashMap<String, Vec<Sig>> = HashMap::new();
@@ -3615,8 +3617,11 @@ fn check_function_groups(
             if owner.is_empty()
                 && name != "main"
                 && cross_package_names.contains(name)
-                && primary_decl_names.contains(name)
+                && (primary_decl_names.contains(name) || collision_skip.contains(name))
             {
+                // w171a：主包从未裸/限定引用、也未导入该名（collision_skip）时，
+                // 依赖包间的同名顶层函数属独立命名空间，扁平合并后的签名重复
+                // 不构成重定义（cjc 对未引用名字不报错）。
                 continue;
             }
             check_signature_group(owner_desc, group, check_static, errors);

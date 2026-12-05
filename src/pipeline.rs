@@ -2020,11 +2020,298 @@ fn collect_pkg_qualified_calls(prog: &Program) -> HashSet<(String, String, usize
     out
 }
 
+/// w171a：解码 parser 写入分组导入 `Import.alias` 的 `(原名, 别名)` 关联。
+///
+/// 编码格式见 `parser::decl::encode_grouped_aliases`：`原名\u{1}别名`，
+/// 多项以 `\u{2}` 分隔。仅分组导入（`items: Some` 且 alias 含分隔符）适用；
+/// 非分组 `import p.X as y` 返回空（其别名由 w162b 既有通道处理）。
+fn grouped_item_aliases(imp: &crate::ast::Import) -> Vec<(String, String)> {
+    if imp.items.is_none() {
+        return Vec::new();
+    }
+    let Some(enc) = &imp.alias else {
+        return Vec::new();
+    };
+    if !enc.contains('\u{1}') {
+        return Vec::new();
+    }
+    enc.split('\u{2}')
+        .filter_map(|p| {
+            let mut it = p.splitn(2, '\u{1}');
+            let orig = it.next()?;
+            let alias = it.next()?;
+            if orig.is_empty() || alias.is_empty() {
+                return None;
+            }
+            Some((orig.to_string(), alias.to_string()))
+        })
+        .collect()
+}
+
+/// w171a：收集模式中的绑定名（用于判定 import 别名是否被局部/成员声明遮蔽）。
+fn collect_pattern_bindings(p: &crate::ast::Pattern, out: &mut HashSet<String>) {
+    use crate::ast::Pattern::*;
+    match p {
+        Binding(n) => {
+            out.insert(n.clone());
+        }
+        Or(ps) | Tuple(ps) => {
+            for p in ps {
+                collect_pattern_bindings(p, out);
+            }
+        }
+        Struct { fields, .. } => {
+            for (_, p) in fields {
+                collect_pattern_bindings(p, out);
+            }
+        }
+        Variant { payload, .. } => {
+            if let Some(p) = payload {
+                collect_pattern_bindings(p, out);
+            }
+        }
+        TypeTest { binding, .. } => {
+            out.insert(binding.clone());
+        }
+        _ => {}
+    }
+}
+
+fn collect_bound_names_stmts(stmts: &[crate::ast::Stmt], out: &mut HashSet<String>) {
+    use crate::ast::Stmt::*;
+    for s in stmts {
+        match s {
+            Let { pattern, .. } | Var { pattern, .. } => {
+                collect_pattern_bindings(pattern, out)
+            }
+            Const { name, .. } => {
+                out.insert(name.clone());
+            }
+            WhileLet { pattern, body, .. } => {
+                collect_pattern_bindings(pattern, out);
+                collect_bound_names_stmts(body, out);
+            }
+            While { body, .. }
+            | DoWhile { body, .. }
+            | Loop { body }
+            | UnsafeBlock { body } => collect_bound_names_stmts(body, out),
+            For { var, body, .. } => {
+                out.insert(var.clone());
+                collect_bound_names_stmts(body, out);
+            }
+            LocalFunc(f) => {
+                out.insert(f.name.clone());
+                for p in &f.params {
+                    out.insert(p.name.clone());
+                }
+                collect_bound_names_stmts(&f.body, out);
+            }
+            _ => {}
+        }
+    }
+    // 表达式内的 λ 形参 / match 臂 / if-let 模式也构成绑定（保守并入同一集合）。
+    crate::sema::walk_stmts(stmts, &mut |e| match e {
+        crate::ast::Expr::Lambda { params, .. } => {
+            for (n, _) in params {
+                out.insert(n.clone());
+            }
+        }
+        crate::ast::Expr::Match { arms, .. } => {
+            for arm in arms {
+                collect_pattern_bindings(&arm.pattern, out);
+            }
+        }
+        crate::ast::Expr::IfLet { pattern, .. } => {
+            collect_pattern_bindings(pattern, out);
+        }
+        _ => {}
+    });
+}
+
+/// w171a：合并期把分组导入的函数别名落到实际函数符号。
+///
+/// 分组导入 `import {p3.f as g}` 在 parser 中保留 `(原名, 别名)` 关联
+/// （`Import::item_aliases`）。扁平合并前按「声明该 import 的文件所属包」建立
+/// 别名表，把该包文件内的裸调用 `g(args)` 改写为 w170a 的包限定别名
+/// `__pkg$<pkg>$<member>`（由合并期按需克隆目标包函数），从而保住声明包上下文。
+/// 局部变量 / 形参 / 成员方法 / 包顶层声明同名时按作用域层级遮蔽 import，不改写。
+fn materialize_grouped_import_aliases(
+    programs: &mut [Program],
+    decl: &HashMap<(String, usize), HashSet<String>>,
+    alias_wanted: &mut HashSet<(String, String, usize)>,
+) {
+    use std::collections::{HashMap as HMap, HashSet as HSet};
+    // 已声明包集合。
+    let declared: HSet<String> = programs
+        .iter()
+        .filter_map(|p| p.package_name.clone())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if declared.is_empty() {
+        return;
+    }
+    // 包 → 顶层声明名（包声明遮蔽 import，3.2.1(3)）。
+    let mut pkg_top_names: HMap<String, HSet<String>> = HMap::new();
+    for prog in programs.iter() {
+        let pkg = prog.package_name.clone().unwrap_or_default();
+        let e = pkg_top_names.entry(pkg).or_default();
+        for f in &prog.functions {
+            if !f.name.contains('.') && !f.name.contains("::") {
+                e.insert(f.name.clone());
+            }
+        }
+        for c in &prog.classes {
+            e.insert(c.name.clone());
+        }
+        for s in &prog.structs {
+            e.insert(s.name.clone());
+        }
+        for en in &prog.enums {
+            e.insert(en.name.clone());
+        }
+        for i in &prog.interfaces {
+            e.insert(i.name.clone());
+        }
+        for c in &prog.constants {
+            e.insert(c.name.clone());
+        }
+        for (n, _) in &prog.type_aliases {
+            e.insert(n.clone());
+        }
+    }
+    // 包 → 别名 → (声明包全名, 成员名)。
+    let mut pkg_alias: HMap<String, HMap<String, (String, String)>> = HMap::new();
+    for prog in programs.iter() {
+        let pkg = prog.package_name.clone().unwrap_or_default();
+        for imp in &prog.imports {
+            let pairs = grouped_item_aliases(imp);
+            for (orig, alias) in &pairs {
+                if orig == "*" || alias == "*" || orig == alias {
+                    continue;
+                }
+                let mut segs = imp.module_path.clone();
+                segs.extend(orig.split('.').map(|s| s.to_string()));
+                // 最长已声明包前缀。
+                let mut best: Option<(usize, String)> = None;
+                for j in 1..=segs.len() {
+                    let cand = segs[..j].join(".");
+                    if declared.contains(&cand) {
+                        best = Some((j, cand));
+                    }
+                }
+                let Some((j, q)) = best else { continue };
+                let member = segs[j..].join(".");
+                // 仅顶层函数别名（成员本身不再含包层级）。
+                if member.is_empty() || member.contains('.') {
+                    continue;
+                }
+                pkg_alias
+                    .entry(pkg.clone())
+                    .or_default()
+                    .insert(alias.clone(), (q, member));
+            }
+        }
+    }
+    if pkg_alias.is_empty() {
+        return;
+    }
+    for prog in programs.iter_mut() {
+        let pkg = prog.package_name.clone().unwrap_or_default();
+        let Some(amap) = pkg_alias.get(&pkg) else {
+            continue;
+        };
+        if amap.is_empty() {
+            continue;
+        }
+        let top_shadow: HSet<String> = pkg_top_names.get(&pkg).cloned().unwrap_or_default();
+        let mut rewrite_body = |body: &mut Vec<crate::ast::Stmt>, owner_methods: &HSet<String>| {
+            let mut bound: HSet<String> = HSet::new();
+            collect_bound_names_stmts(body, &mut bound);
+            crate::monomorph::walk_all_exprs_mut(body, &mut |e| {
+                if let crate::ast::Expr::Call {
+                    name,
+                    args,
+                    named_args,
+                    ..
+                } = e
+                {
+                    let Some((q, member)) = amap.get(name.as_str()) else {
+                        return;
+                    };
+                    // 作用域遮蔽：局部绑定 / 成员方法 / 包顶层声明优先于 import。
+                    if bound.contains(name.as_str())
+                        || owner_methods.contains(name.as_str())
+                        || top_shadow.contains(name.as_str())
+                    {
+                        return;
+                    }
+                    let arity = args.len() + named_args.len();
+                    if decl
+                        .get(&(member.clone(), arity))
+                        .map_or(false, |s| s.contains(q))
+                    {
+                        *name = pkg_alias_fn_name(q, member);
+                        alias_wanted.insert((q.clone(), member.clone(), arity));
+                    }
+                }
+            });
+        };
+        let no_methods: HSet<String> = HSet::new();
+        for f in &mut prog.functions {
+            rewrite_body(&mut f.body, &no_methods);
+        }
+        for c in &mut prog.classes {
+            let methods: HSet<String> = c
+                .methods
+                .iter()
+                .map(|m| m.func.name.clone())
+                .chain(c.fields.iter().map(|f| f.name.clone()))
+                .collect();
+            for m in &mut c.methods {
+                rewrite_body(&mut m.func.body, &methods);
+            }
+            if let Some(i) = &mut c.init {
+                rewrite_body(&mut i.body, &methods);
+            }
+            for i in &mut c.inits {
+                rewrite_body(&mut i.body, &methods);
+            }
+            if let Some(d) = &mut c.deinit {
+                rewrite_body(d, &methods);
+            }
+            if let Some(s) = &mut c.static_init {
+                rewrite_body(s, &methods);
+            }
+        }
+        for s in &mut prog.structs {
+            let methods: HSet<String> = s.fields.iter().map(|f| f.name.clone()).collect();
+            for i in &mut s.inits {
+                rewrite_body(&mut i.body, &methods);
+            }
+        }
+        for it in &mut prog.interfaces {
+            let methods: HSet<String> = it.methods.iter().map(|m| m.name.clone()).collect();
+            for m in &mut it.methods {
+                if let Some(b) = &mut m.default_body {
+                    rewrite_body(b, &methods);
+                }
+            }
+        }
+        for ex in &mut prog.extends {
+            let methods: HSet<String> = ex.methods.iter().map(|m| m.name.clone()).collect();
+            for m in &mut ex.methods {
+                rewrite_body(&mut m.body, &methods);
+            }
+        }
+    }
+}
+
 /// 合并多个 Program AST 为一个
 pub fn merge_programs(programs: Vec<Program>) -> Program {
     // w170a：合并前统计每个 (顶层函数名, 元数) 的声明包集合；仅对出现在 ≥2 个
     // 非根包中的签名生成包限定别名克隆（单包/单文件/同包多文件路径不生成，
     // 所有既有 func_indices 键保持不变）。
+    let mut programs = programs;
     let mut alias_funcs: Vec<crate::ast::Function> = Vec::new();
     {
         use std::collections::{HashMap as HMap, HashSet as HSet};
@@ -2050,6 +2337,9 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
                     .insert(pkg.clone());
             }
         }
+        // w171a：分组导入函数别名（`import {p3.f as g}`）materialize。
+        let mut alias_wanted: HSet<(String, String, usize)> = HSet::new();
+        materialize_grouped_import_aliases(&mut programs, &decl, &mut alias_wanted);
         for prog in &programs {
             let pkg = prog.package_name.clone().unwrap_or_default();
             if pkg.is_empty() {
@@ -2059,11 +2349,15 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
                 if f.name.contains('.') || f.name.contains("::") || f.extern_import.is_some() {
                     continue;
                 }
-                if decl
+                let dup = decl
                     .get(&(f.name.clone(), f.params.len()))
                     .map_or(false, |pkgs| pkgs.len() >= 2)
-                    && wanted.contains(&(pkg.clone(), f.name.clone(), f.params.len()))
-                {
+                    && wanted.contains(&(pkg.clone(), f.name.clone(), f.params.len()));
+                // w171a：别名调用按需克隆（目标包确实声明该 (名,元数) 即可；
+                // 不要求跨包同名——保证别名始终落到声明包上下文）。
+                let aliased =
+                    alias_wanted.contains(&(pkg.clone(), f.name.clone(), f.params.len()));
+                if dup || aliased {
                     let mut alias = f.clone();
                     alias.name = pkg_alias_fn_name(&pkg, &f.name);
                     alias_funcs.push(alias);
@@ -3929,13 +4223,34 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
             let is_self = *upath == path;
             for imp in &uprog.imports {
                 if let Some(items) = &imp.items {
-                    let mut group: Vec<(String, Option<(String, String)>)> = Vec::new();
-                    for it in items {
-                        let last = it.rsplit('.').next().unwrap_or(it.as_str()).to_string();
+                    // w171a：按 item_aliases 恢复 `X as Y` 关联：
+                    // - 别名项：本地绑定名是 Y，原名 X 不再进入裸名作用域（11.1.3.3）；
+                    // - 裸包项（`import {p1, p2}`）：绑定包标识符 p1/p2（11.1.3.4），
+                    //   不把包成员带入裸名作用域（cjc m04）。
+                    let mut group: Vec<(String, Option<(String, String)>, bool)> = Vec::new();
+                    let item_aliases = grouped_item_aliases(imp);
+                    let mut pair_idx = 0usize;
+                    let mut k = 0usize;
+                    while k < items.len() {
+                        let it = &items[k];
+                        let mut alias: Option<&String> = None;
+                        if pair_idx < item_aliases.len()
+                            && item_aliases[pair_idx].0 == *it
+                        {
+                            alias = Some(&item_aliases[pair_idx].1);
+                            pair_idx += 1;
+                        }
+                        // 扁平 items 中别名的下一项是别名本身，已随原名处理。
+                        let skip = if alias.is_some() { 2 } else { 1 };
+                        let local = alias
+                            .cloned()
+                            .unwrap_or_else(|| it.rsplit('.').next().unwrap_or(it.as_str()).to_string());
                         let mut segs = imp.module_path.clone();
                         segs.extend(it.split('.').map(|s| s.to_string()));
                         let res = resolve_import(&segs, &known_pkgs);
-                        if last == "*" {
+                        let is_pkg_item =
+                            matches!(&res, Some((_, rest)) if rest.is_empty());
+                        if local == "*" {
                             if let Some((q, _)) = res {
                                 if let Some(es) = export_table.get(&Some(q.clone())) {
                                     reachable.extend(es.iter().cloned());
@@ -3944,30 +4259,38 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                                     wild_qs.push(Some(q));
                                 }
                             }
+                            k += skip;
                             continue;
                         }
                         if is_self {
                             if let Some((q, _)) = &res {
                                 let extra = import_extra(q, &segs, false);
                                 amb_keys
-                                    .entry(last.clone())
+                                    .entry(local.clone())
                                     .or_default()
                                     .insert((Some(q.clone()), extra));
                             }
                         }
                         let pair =
                             res.map(|(q, rest)| (q, rest.last().cloned().unwrap_or_default()));
-                        group.push((last, pair));
+                        group.push((local, pair, is_pkg_item));
+                        k += skip;
                     }
-                    let any_ok = group.iter().any(|(_, r)| match r {
-                        Some((q, orig)) => export_table
-                            .get(&Some(q.clone()))
-                            .map(|s| s.contains(orig))
-                            .unwrap_or(false),
-                        None => true,
+                    let any_ok = group.iter().any(|(_, r, is_pkg)| {
+                        if *is_pkg {
+                            // 包绑定本身总是合法（`import {p1, p2}`）。
+                            return true;
+                        }
+                        match r {
+                            Some((q, orig)) => export_table
+                                .get(&Some(q.clone()))
+                                .map(|s| s.contains(orig))
+                                .unwrap_or(false),
+                            None => true,
+                        }
                     });
                     if any_ok {
-                        for (l, _) in &group {
+                        for (l, _, _) in &group {
                             reachable.insert(l.clone());
                         }
                     }
