@@ -8286,7 +8286,7 @@ impl<'a> LoweringContext<'a> {
             }
 
             // 方法调用：解析为 ClassName.methodName 的直接调用
-            Expr::MethodCall { object, method, args, named_args, optional, .. } => {
+            Expr::MethodCall { object, method, type_args, args, named_args, optional, .. } => {
                 // w123c：`String.join(arr[, delimiter: sep])` 静态拼接。
                 // parser 记为 MethodCall{object: Var("String"), method:"join"}；
                 // 此前落入未知方法占位返回空串。cjc 的 delimiter 为命名参数
@@ -8439,6 +8439,30 @@ impl<'a> LoweringContext<'a> {
                                 crate::ast::Type::Unit,
                                 ValType::I32,
                             ));
+                        }
+                    }
+                }
+                // w165b：包限定顶层函数调用 `pkg.f(args)`。扁平合并无包命名空间，
+                // 此前按未知方法占位返回默认值（a04：`p1.f()` 恒为 0）。pkg 是导入
+                // 绑定的包标识符且不是局部变量时，改写为等价裸函数调用，复用既有
+                // 重载/泛型解析（11.1.3.2 包限定访问）。
+                if let Expr::Var(n) = object.as_ref() {
+                    if self.type_ctx.pkg_idents.contains(n.as_str())
+                        && !self.local_map.contains_key(n.as_str())
+                    {
+                        let has_fn = self.type_ctx.functions.contains_key(method.as_str())
+                            || self
+                                .type_ctx
+                                .functions
+                                .contains_key(&format!("{}${}", method, args.len()));
+                        if has_fn {
+                            let call = Expr::Call {
+                                name: method.clone(),
+                                type_args: type_args.clone(),
+                                args: args.clone(),
+                                named_args: named_args.clone(),
+                            };
+                            return self.lower_expr(&call);
                         }
                     }
                 }
@@ -9505,6 +9529,18 @@ impl<'a> LoweringContext<'a> {
                 CHIRExprKind::Nop
             }
             Expr::Field { object, field } => {
+                // w165b：包限定顶层常量/变量 `pkg.name`。扁平合并无包命名空间，
+                // 此前按「字段访问未知接收者」降级为默认值（a01_01：`package1.aux`
+                // 读成空串）。pkg 为导入绑定的包标识符且不是局部变量时，直接按
+                // 顶层名字求值（11.1.3.2 包限定访问）。
+                if let Expr::Var(n) = object.as_ref() {
+                    if self.type_ctx.pkg_idents.contains(n.as_str())
+                        && !self.local_map.contains_key(n.as_str())
+                        && self.type_ctx.globals.contains_key(field.as_str())
+                    {
+                        return self.lower_expr(&Expr::Var(field.clone()));
+                    }
+                }
                 // w65c：core `Option<T>.None` 静态访问。此前落到普通字段/内建
                 // 枚举变体构造，把结果当裸整数打印（0）。parser/sema 会丢弃类型
                 // 实参，故载荷类型按内建 Option 约定取 Int64（打印与 `??` 均正确）。
@@ -34511,6 +34547,21 @@ impl<'a> LoweringContext<'a> {
             if !name.contains('.') && args.len() == 1 && named_args.is_empty() {
                 if let Some(t) = Self::primitive_type_from_name(name) {
                     return Some(t);
+                }
+            }
+            // w165a：用户函数调用的静态返回类型——先查返回值推断表
+            //（无返回标注的函数经 `func_return_types` 推断），再退回 `functions`
+            // 签名表。此前 `toUInt64(x)` 这类调用推断为 Unit，使同 arity 重载
+            //（如 aux 中 8 个 getBit 变体）按「Unit 通配」打成平手后落到首个
+            // 候选，跨宽度重载派发错误（a11 位运算簇断言失败 trap）。
+            if !name.contains('.') {
+                let key = format!("{}${}", name, args.len());
+                if let Some(t) = self
+                    .func_return_types
+                    .get(&key)
+                    .or_else(|| self.func_return_types.get(name))
+                {
+                    return Some(t.clone());
                 }
             }
         }

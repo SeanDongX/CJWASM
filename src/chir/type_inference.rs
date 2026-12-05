@@ -106,6 +106,12 @@ pub struct TypeInferenceContext {
     /// 全局变量类型
     pub globals: HashMap<String, Type>,
 
+    /// w165b：多文件显式编译时导入绑定的包标识符（`import p1` 绑定 `p1`，
+    /// `import p1 as package1` 绑定 `package1`）。扁平合并无包命名空间，
+    /// `pkg.member` 在 CHIR 中按普通字段/方法访问解析会退化为默认值；lowering
+    /// 据此把限定访问归一为裸顶层名字引用。
+    pub pkg_idents: std::collections::HashSet<String>,
+
     /// w31a：顶层变量的字面量初值（checked 模式下用于求值全局引用）。
     pub global_consts: HashMap<String, i64>,
 
@@ -201,6 +207,7 @@ impl TypeInferenceContext {
             class_type_params: HashMap::new(),
             current_return_ty: None,
             globals: HashMap::new(),
+            pkg_idents: std::collections::HashSet::new(),
             global_consts: HashMap::new(),
             enum_variants: HashMap::new(),
             enum_payloads: HashMap::new(),
@@ -348,7 +355,37 @@ impl TypeInferenceContext {
     }
 
     pub fn from_program(program: &Program) -> Self {
+        // w165b：收集导入绑定的包标识符（小写开头；大写末段模块绑定的是类型）。
+        fn pkg_like(s: &str) -> bool {
+            !s.chars().next().map_or(true, |c| c.is_ascii_uppercase())
+        }
+        let mut pkg_idents: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for imp in &program.imports {
+            if imp.wildcard {
+                continue;
+            }
+            if let Some(a) = &imp.alias {
+                if pkg_like(a) {
+                    pkg_idents.insert(a.clone());
+                }
+            } else if let Some(last) = imp.module_path.last() {
+                if pkg_like(last) {
+                    pkg_idents.insert(last.clone());
+                }
+            }
+            // 分组导入 `import {p1, p2, p3.f as g}`：无点且小写开头的项为包绑定。
+            if imp.module_path.is_empty() {
+                if let Some(items) = &imp.items {
+                    for it in items {
+                        if !it.contains('.') && pkg_like(it) {
+                            pkg_idents.insert(it.clone());
+                        }
+                    }
+                }
+            }
+        }
         let mut ctx = Self::new();
+        ctx.pkg_idents = pkg_idents;
 
         // w67a：收集导入别名映射（`import a.b.Item as X` → X → Item）。
         for imp in &program.imports {
@@ -676,8 +713,11 @@ impl TypeInferenceContext {
             // w126b：无符号 64 位后缀按 UInt64 定型（词法对 `18446744073709551615u64`
             // 保留 i64 回绕位模式，此前一律推断 Int64 使插值/toString 打成负数）。
             // 其余后缀保持 Int64（值域内符号性不影响 wasm 表示，历史口径不变）。
-            Expr::IntegerSuffixed(_, crate::ast::IntSuffix::U64) => Ok(Type::UInt64),
-            Expr::IntegerSuffixed(_, _) => Ok(Type::Int64),
+            // w165a：带整型后缀的字面量按后缀定型（`3u8` 是 UInt8 而非 Int64）。
+            // 此前仅 `u64` 特判、其余一律 Int64，使同 arity 数值重载（`getBit`
+            // 的 8 个宽度变体等）按 Int64 实参错配/平手，派发到错误宽度（a11
+            // 位运算簇运行期断言失败）。
+            Expr::IntegerSuffixed(_, s) => Ok(s.ty()),
             // w81a(D9)：超 i64 范围、以回绕位模式存放的十进制字面量
             //（如 `9223372036854775808` / `-9223372036854775808` 的量值）。
             // 此前未处理落到 `_` 兜底推断为 Int32，导致 lowering 时按 i32 常量
