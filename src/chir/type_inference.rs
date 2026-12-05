@@ -873,6 +873,12 @@ impl TypeInferenceContext {
                     };
                     match right.as_ref() {
                         Expr::Var(n) if n == "count" => return Ok(Type::Int64),
+                        // w182a：`x |> first/min/max` → Option<elem>。
+                        Expr::Var(n) if matches!(n.as_str(), "first" | "min" | "max") => {
+                            if let Some(e) = &iter_elem {
+                                return Ok(Type::Option(Box::new(e.clone())));
+                            }
+                        }
                         Expr::Var(n) if n == "collectHashSet" => {
                             if let Some(e) = &iter_elem {
                                 return Ok(Type::Struct("HashSet".to_string(), vec![e.clone()]));
@@ -883,9 +889,30 @@ impl TypeInferenceContext {
                                 return Ok(Type::Struct("ArrayList".to_string(), vec![e.clone()]));
                             }
                         }
-                        Expr::Call { name, args, named_args, .. } if named_args.is_empty() => {
+                        Expr::Call { name, args, named_args, type_args } if named_args.is_empty() => {
                             match name.as_str() {
                                 "count" if args.is_empty() => return Ok(Type::Int64),
+                                // w182a：`x |> fold<T,R>(init, op)` → R。
+                                "fold" if args.len() == 2 => {
+                                    if let Some(r) = type_args
+                                        .as_ref()
+                                        .and_then(|ta| ta.last().cloned())
+                                        .or_else(|| lam_ret(self, &args[1]))
+                                    {
+                                        return Ok(r);
+                                    }
+                                }
+                                // w182a：`x |> zip(that)` → Array<(elem, that_elem)>。
+                                "zip" if args.len() == 1 => {
+                                    if let Some(e) = &iter_elem {
+                                        if let Ok(Type::Array(be)) = self.infer_expr(&args[0]) {
+                                            return Ok(Type::Array(Box::new(Type::Tuple(vec![
+                                                e.clone(),
+                                                (*be).clone(),
+                                            ]))));
+                                        }
+                                    }
+                                }
                                 "map" if args.len() == 1 && iter_elem.is_some() => {
                                     let r = lam_ret(self, &args[0]).unwrap_or(Type::Int64);
                                     return Ok(Type::Array(Box::new(r)));
@@ -1014,6 +1041,35 @@ impl TypeInferenceContext {
                     // 的接收者被推为整型 → 打印 1/0 而非 cjc 的 true/false。
                     "refEq" if args.len() == 2 => Ok(Type::Bool),
                     "exit" => Ok(Type::Nothing),
+                    // w182a：std.collection 端操作直接形态 `first(coll)` /
+                    // `min(coll)` / `max(coll)`（单参、容器实参）→ Option<elem>。
+                    "first" | "min" | "max" if args.len() == 1 => {
+                        let elem = match self.infer_expr(&args[0]) {
+                            Ok(Type::Array(e)) => Some(*e),
+                            Ok(Type::Struct(n, a))
+                                if matches!(
+                                    n.as_str(),
+                                    "ArrayList"
+                                        | "ArrayStack"
+                                        | "LinkedList"
+                                        | "HashSet"
+                                        | "Set"
+                                        | "Collection"
+                                        | "ReadOnlySet"
+                                        | "ReadOnlyCollection"
+                                        | "Iterable"
+                                        | "ReadOnlyIterable"
+                                ) =>
+                            {
+                                a.first().cloned()
+                            }
+                            _ => None,
+                        };
+                        match elem {
+                            Some(e) => Ok(Type::Option(Box::new(e))),
+                            None => Ok(Type::Int32),
+                        }
+                    }
                     "abs" | "min" | "max" if !args.is_empty() => {
                         self.infer_expr(&args[0])
                     }
