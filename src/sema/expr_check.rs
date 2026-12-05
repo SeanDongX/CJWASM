@@ -18942,6 +18942,21 @@ impl<'a> Checker<'a> {
                 self.strict_member_obj_depth += 1;
                 let obj_ty = self.check_expr(object);
                 self.strict_member_obj_depth -= 1;
+                // w176a：std.random.Random.nextGaussianFloat*（cjc 1.0.5）仅接受
+                // 命名实参 mean:/sigma:；位置实参在编译期拒收
+                // "missing argument prefix 'mean:' or 'sigma:' for named parameter"。
+                // 仅约束 std 内建 Random（本地未声明同名类型时），避免误伤用户方法。
+                if matches!(
+                    method.as_str(),
+                    "nextGaussianFloat64" | "nextGaussianFloat32" | "nextGaussianFloat16"
+                ) && !args.is_empty()
+                    && !self.type_names.contains("Random")
+                {
+                    self.err(
+                        "missing argument prefix 'mean:' or 'sigma:' for named parameter"
+                            .to_string(),
+                    );
+                }
                 // w130a：p6 方言单段 `b?.f` 之后不得续接方法调用（同 Field 续接）。
                 if let Some(n) = self.class_dialect_optchain_base(object) {
                     self.err(format!(
