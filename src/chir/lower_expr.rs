@@ -9274,7 +9274,10 @@ impl<'a> LoweringContext<'a> {
                     //（receiver 作为前导 `this` 实参）。
                     let mut resolved_ext_param_ast_tys: Option<Vec<crate::ast::Type>> = None;
                     let mut resolved_ext_ret: Option<crate::ast::Type> = None;
-                    let func_idx = match self.resolve_overload_with_lead(
+                    // w163a：解析到的登记名。直接扩展方法为 `Type.method`；回退到
+                    // `extend T <: I1 & I2` 的接口默认实现时为 `I.method`。
+                    let mut resolved_key = mangled.clone();
+                    let mut func_idx = match self.resolve_overload_with_lead(
                         &arity_mangled, &[Some(obj_ty.clone())], args, named_args,
                     ) {
                         Some((idx, params, ret)) => {
@@ -9285,11 +9288,26 @@ impl<'a> LoweringContext<'a> {
                         None => self.func_indices.get(&arity_mangled)
                             .or_else(|| self.func_indices.get(&mangled)).copied(),
                     };
+                    // w163a：内建值型目标经 `extend T <: I1 & I2 & ... {}` 仅由
+                    // 接口默认方法提供成员时，直接名 `T.method` 不存在——沿扩展补入
+                    // supers 的**全部**接口解析默认实现（`I1.m1`/`I2.m2`）。此前
+                    // 落到下方 Nop，`1.m1()` 恒得 0（cjc 1 2 3 vs cjwasm 0）。
+                    if func_idx.is_none() {
+                        if let Some((fi, key)) = self.resolve_class_method(tn, method, arity) {
+                            func_idx = Some(fi);
+                            resolved_key = key;
+                        }
+                    }
                     if let Some(func_idx) = func_idx {
                         let mut param_tys: Vec<ValType> = {
                             self.type_ctx.functions
                                 .get(arity_mangled.as_str())
                                 .or_else(|| self.type_ctx.functions.get(mangled.as_str()))
+                                .or_else(|| {
+                                    self.type_ctx.functions
+                                        .get(format!("{}${}", resolved_key, arity).as_str())
+                                })
+                                .or_else(|| self.type_ctx.functions.get(resolved_key.as_str()))
                                 .map(|sig| sig.params.iter().map(|p| match p {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
                                     t => t.to_wasm(),
@@ -9330,7 +9348,10 @@ impl<'a> LoweringContext<'a> {
                                 };
                                 (rt.clone(), wt)
                             }
-                            None => self.func_return_types.get(&mangled)
+                            None => self.func_return_types
+                                .get(format!("{}${}", resolved_key, arity).as_str())
+                                .or_else(|| self.func_return_types.get(&resolved_key))
+                                .or_else(|| self.func_return_types.get(&mangled))
                                 .map(|rt| {
                                     let wt = match rt {
                                         crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,

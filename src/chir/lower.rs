@@ -3344,11 +3344,46 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // w65b：`extend Foo <: I { ... }` 为目标类型实现的接口补入其 supers，
     // 使 is_subtype(Foo, I) 成立，接口类型上的方法调用能解析到 Foo 的实现
     // （e02 `nm.name()`，nm: Named，实现经 extend 提供）。
+    // w163a：`extend T <: I1 & I2 & ...` 须补入**全部**接口（此前仅首个
+    // `ext.interface`，后续接口默认方法经 `t.m2()` 解析不到 → 零值）；目标
+    // 类型即使不是已登记类（内建标量/未被其它机制登记的结构体）也建立
+    // supers 条目，否则 `extend Int64 <: I` 的默认方法完全无法解析（0）。
     for ext in &program.extends {
+        let base = ext.target_type.trim().split('<').next().unwrap_or("").trim();
+        if base.is_empty() {
+            continue;
+        }
+        let mut all: Vec<&String> = Vec::new();
         if let Some(iface) = &ext.interface {
-            if let Some(ss) = class_dispatch.supers.get_mut(&ext.target_type) {
-                if !ss.iter().any(|s| s == iface) {
-                    ss.push(iface.clone());
+            all.push(iface);
+        }
+        all.extend(ext.interfaces.iter().filter(|i| {
+            ext.interface.as_ref().map_or(true, |f| *i != f)
+        }));
+        let ss = class_dispatch.supers.entry(base.to_string()).or_default();
+        for iface in all.iter() {
+            if !ss.iter().any(|s| s == *iface) {
+                ss.push((*iface).clone());
+            }
+        }
+        // w163a：泛型目标的单态化实例（`extend<T> Box<T> <: I1 & I2` →
+        // `Box$Int64`）同样实现这些接口。`struct_rtti_names` 说明 program 中
+        // 保留了 `Base$Args` 实例；为每个实例补入同一接口集，否则
+        // `Box<Int64>` 接收者的默认方法解析（resolve_class_method 从
+        // `Box$Int64` 出发）查不到接口默认体 → 返回 0/空。
+        let prefix = format!("{}$", base);
+        let inst_names: Vec<String> = program
+            .structs
+            .iter()
+            .map(|s| s.name.clone())
+            .chain(program.classes.iter().map(|c| c.name.clone()))
+            .filter(|n| n.starts_with(&prefix))
+            .collect();
+        for n in inst_names {
+            let es = class_dispatch.supers.entry(n).or_default();
+            for iface in all.iter() {
+                if !es.iter().any(|s| s == *iface) {
+                    es.push((*iface).clone());
                 }
             }
         }
