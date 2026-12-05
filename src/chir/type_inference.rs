@@ -112,6 +112,11 @@ pub struct TypeInferenceContext {
     /// 据此把限定访问归一为裸顶层名字引用。
     pub pkg_idents: std::collections::HashSet<String>,
 
+    /// w170a：包标识符 → 声明包全名（`import a.b` 绑定 `b` → `a.b`；
+    /// `import p1 as q` 绑定 `q` → `p1`）。供包限定调用 `pkg.f()` 解析到
+    /// 合并期生成的包限定别名 `__pkg$<pkg>$f`（跨包同名同元数顶层函数）。
+    pub pkg_alias_canon: HashMap<String, String>,
+
     /// w31a：顶层变量的字面量初值（checked 模式下用于求值全局引用）。
     pub global_consts: HashMap<String, i64>,
 
@@ -208,6 +213,7 @@ impl TypeInferenceContext {
             current_return_ty: None,
             globals: HashMap::new(),
             pkg_idents: std::collections::HashSet::new(),
+            pkg_alias_canon: HashMap::new(),
             global_consts: HashMap::new(),
             enum_variants: HashMap::new(),
             enum_payloads: HashMap::new(),
@@ -360,12 +366,28 @@ impl TypeInferenceContext {
             !s.chars().next().map_or(true, |c| c.is_ascii_uppercase())
         }
         let mut pkg_idents: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // w170a：包标识符 → 声明包全名（供包限定调用解析到 `__pkg$<pkg>$f` 别名）。
+        let mut pkg_alias_canon: HashMap<String, String> = HashMap::new();
         for imp in &program.imports {
             if imp.wildcard {
                 continue;
             }
+            // `import a.b` / `import a.b as q`：绑定末段或别名 → 声明包 `a.b`。
+            if !imp.module_path.is_empty() {
+                let canon = imp.module_path.join(".");
+                let ident = imp
+                    .alias
+                    .clone()
+                    .or_else(|| imp.module_path.last().cloned());
+                if let Some(ident) = ident {
+                    if pkg_like(&ident) {
+                        pkg_idents.insert(ident.clone());
+                        pkg_alias_canon.insert(ident, canon);
+                    }
+                }
+            }
             if let Some(a) = &imp.alias {
-                if pkg_like(a) {
+                if pkg_like(a) && !pkg_alias_canon.contains_key(a) {
                     pkg_idents.insert(a.clone());
                 }
             } else if let Some(last) = imp.module_path.last() {
@@ -379,6 +401,9 @@ impl TypeInferenceContext {
                     for it in items {
                         if !it.contains('.') && pkg_like(it) {
                             pkg_idents.insert(it.clone());
+                            pkg_alias_canon
+                                .entry(it.clone())
+                                .or_insert_with(|| it.clone());
                         }
                     }
                 }
@@ -386,6 +411,7 @@ impl TypeInferenceContext {
         }
         let mut ctx = Self::new();
         ctx.pkg_idents = pkg_idents;
+        ctx.pkg_alias_canon = pkg_alias_canon;
 
         // w67a：收集导入别名映射（`import a.b.Item as X` → X → Item）。
         for imp in &program.imports {

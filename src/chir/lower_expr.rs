@@ -8477,6 +8477,29 @@ impl<'a> LoweringContext<'a> {
                     if self.type_ctx.pkg_idents.contains(n.as_str())
                         && !self.local_map.contains_key(n.as_str())
                     {
+                        // w170a：跨包同名同元数顶层函数——包限定调用优先解析到合并期
+                        // 生成的包限定别名 `__pkg$<pkg>$<method>`（声明包上下文），
+                        // 避免扁平命名空间下 last-wins 误派发（p1.f()/p2.f() 同符号）。
+                        let canon = self
+                            .type_ctx
+                            .pkg_alias_canon
+                            .get(n.as_str())
+                            .map(|s| s.as_str())
+                            .unwrap_or(n.as_str());
+                        let alias_name = crate::pipeline::pkg_alias_fn_name(canon, method);
+                        let alias_arity_key = format!("{}${}", alias_name, args.len());
+                        if self.type_ctx.functions.contains_key(&alias_name)
+                            || self.type_ctx.functions.contains_key(&alias_arity_key)
+                        {
+                            let call = Expr::Call {
+                                name: alias_name,
+                                type_args: type_args.clone(),
+                                args: args.clone(),
+                                named_args: named_args.clone(),
+                            };
+                            return self.lower_expr(&call);
+                        }
+                        // 回退：未参与跨包同名的函数按既有裸名解析（零行为变化）。
                         let has_fn = self.type_ctx.functions.contains_key(method.as_str())
                             || self
                                 .type_ctx
