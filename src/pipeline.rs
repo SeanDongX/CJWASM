@@ -1122,6 +1122,71 @@ pub fn top_level_decl_names(prog: &Program) -> HashSet<String> {
     names
 }
 
+/// w162b：`import p.f as g` 的重命名函数参与顶层重载（11.1.3.2(6)）。
+///
+/// 扁平合并后，依赖包的 `f` 仍以原名 `f` 存储；主包裸调用 `g(..)` 只看名为 `g`
+/// 的函数，导入的重命名函数不进入重载集，导致 `g()`（零实参）被误报“重载均不接受”。
+/// 本遍为每个 `as` 重命名导入克隆唯一同名顶层函数并改写为别名，使其与主包本地
+/// 同名函数共同构成重载组（同签名重复仍由 `check_function_groups` 拒收）。
+pub fn materialize_import_function_aliases(program: &mut Program) {
+    use crate::ast::Function;
+    if program.imports.is_empty() {
+        return;
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for imp in &program.imports {
+        if imp.items.is_some() || imp.wildcard {
+            continue;
+        }
+        let Some(alias) = &imp.alias else { continue };
+        let Some(orig) = imp.module_path.last() else {
+            continue;
+        };
+        if orig == alias {
+            continue;
+        }
+        pairs.push((alias.clone(), orig.clone()));
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    let top_level = |f: &Function| !f.name.contains('.') && !f.name.contains("::");
+    let sig_key = |f: &Function| -> String {
+        let ps: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| format!("{:?}:{}:{}:{}", p.ty, p.variadic, p.is_named, p.is_inout))
+            .collect();
+        format!("tp={:?};{}", f.type_params, ps.join(","))
+    };
+    let mut additions: Vec<Function> = Vec::new();
+    for (alias, orig) in pairs {
+        let have: HashSet<String> = program
+            .functions
+            .iter()
+            .chain(additions.iter())
+            .filter(|f| f.name == alias && top_level(f))
+            .map(sig_key)
+            .collect();
+        let cands: Vec<&Function> = program
+            .functions
+            .iter()
+            .filter(|f| f.name == orig && top_level(f) && f.extern_import.is_none())
+            .collect();
+        // 仅当原名单一可定位时复制（多包同名函数存在歧义，保持原状由既有判定处理）。
+        if cands.len() != 1 {
+            continue;
+        }
+        let mut f = cands[0].clone();
+        if have.contains(&sig_key(&f)) {
+            continue;
+        }
+        f.name = alias;
+        additions.push(f);
+    }
+    program.functions.extend(additions);
+}
+
 /// w100c：带跨包同名信息的 `finalize_program`（多文件合并后统一语义校验）。
 ///
 /// 与 `finalize_program` 唯一区别是语义校验时传入跨包同名与主包声明信息；两者为空
@@ -1130,11 +1195,13 @@ pub fn finalize_program_with_cross_package(
     program: &mut Program,
     cross_package_names: &HashSet<String>,
     primary_decl_names: &HashSet<String>,
+    collision_skip: &HashSet<String>,
 ) -> Result<(), String> {
-    crate::sema::validate_program_with_cross_package(
+    crate::sema::validate_program_with_cross_package_ex(
         program,
         cross_package_names,
         primary_decl_names,
+        collision_skip,
     )
     .map_err(|errs| {
             let msgs: Vec<String> = errs.iter().map(|e| e.message.clone()).collect();
