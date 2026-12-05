@@ -1930,6 +1930,27 @@ impl Parser {
         Ok(name)
     }
 
+/// w171a：把分组导入的 `(原名, 别名)` 关联编码进 `Import.alias`。
+///
+/// 分组导入（`import {p3.f as g, ...}`）本身没有独立的 alias 语法位置，而
+/// 本编译器此前把原名与别名扁平登记为两个 items，丢失了「g 是 p3.f 的本地
+/// 绑定名」这一关联。为在不扩 AST 的前提下恢复关联，分组导入用此编码存入
+/// `Import.alias`：每项 `原名\u{1}别名`，多项以 `\u{2}` 分隔。只有 pipeline
+/// 的导入可达性判定与合并期别名 materialize 会解码它；其余消费方仍按 items
+/// 扁平名字集合工作（编码串不会与真实标识符冲突）。
+fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
+    if pairs.is_empty() {
+        return None;
+    }
+    Some(
+        pairs
+            .iter()
+            .map(|(o, a)| format!("{}\u{1}{}", o, a))
+            .collect::<Vec<_>>()
+            .join("\u{2}"),
+    )
+}
+
     /// 解析 import 语句 (cjc: import path.to.Item 或 import path.to.*)
     pub(crate) fn parse_import(
         &mut self,
@@ -1945,6 +1966,10 @@ impl Parser {
         if self.check(&Token::LBrace) {
             self.advance();
             let mut items: Vec<String> = Vec::new();
+            // w171a：保留 (原名, 别名) 关联。分组导入无独立 alias 语法，这里把
+            // 关联编码进 Import.alias（原名\u{1}别名，多项以 \u{2} 分隔），items
+            // 仍扁平登记 原名+别名 两串以兼容既有消费方。
+            let mut item_aliases: Vec<(String, String)> = Vec::new();
             loop {
                 if self.check(&Token::RBrace) {
                     break;
@@ -1969,11 +1994,15 @@ impl Parser {
                     }
                     break;
                 }
-                items.push(segs.join("."));
+                let orig = segs.join(".");
+                items.push(orig.clone());
                 if self.check(&Token::As) {
                     self.advance();
                     match self.advance() {
-                        Some(Token::Ident(alias)) => items.push(alias),
+                        Some(Token::Ident(alias)) => {
+                            item_aliases.push((orig, alias.clone()));
+                            items.push(alias);
+                        }
                         Some(tok) => {
                             return self.bail(ParseError::UnexpectedToken(
                                 tok,
@@ -2003,11 +2032,12 @@ impl Parser {
             if self.check(&Token::Semicolon) {
                 self.advance();
             }
+            let grouped_alias = Self::encode_grouped_aliases(&item_aliases);
             return Ok(Import {
                 module_path: Vec::new(),
                 items: Some(items),
                 wildcard: false,
-                alias: None,
+                alias: grouped_alias,
                 visibility,
             });
         }
@@ -2047,6 +2077,8 @@ impl Parser {
             if self.check(&Token::LBrace) {
                 self.advance();
                 let mut items = Vec::new();
+                // w171a：保留 (原名, 别名) 关联（items 仍扁平登记原+别名两串）。
+                let mut item_aliases: Vec<(String, String)> = Vec::new();
                 loop {
                     // 分组项可为点分路径：`macros.*`、`assert.Assert`
                     let mut segs: Vec<String> = Vec::new();
@@ -2072,11 +2104,15 @@ impl Parser {
                     // 11.1.3.4(2)：分组导入项可带别名，如
                     // `import p1.{AuxTestA0201 as C1, f as f1}`。本编译器不做
                     // 真实导入解析，故把原项名与别名一并登记为可引用名。
-                    items.push(segs.join("."));
+                    let orig = segs.join(".");
+                    items.push(orig.clone());
                     if self.check(&Token::As) {
                         self.advance();
                         match self.advance() {
-                            Some(Token::Ident(alias)) => items.push(alias),
+                            Some(Token::Ident(alias)) => {
+                                item_aliases.push((orig, alias.clone()));
+                                items.push(alias);
+                            }
                             Some(tok) => {
                                 return self.bail(ParseError::UnexpectedToken(
                                     tok,
@@ -2102,11 +2138,12 @@ impl Parser {
                 if self.check(&Token::Semicolon) {
                     self.advance();
                 }
+                let grouped_alias = Self::encode_grouped_aliases(&item_aliases);
                 return Ok(Import {
                     module_path,
                     items: Some(items),
                     wildcard: false,
-                    alias: None,
+                    alias: grouped_alias,
                     visibility,
                 });
             }
