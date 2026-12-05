@@ -834,6 +834,72 @@ impl TypeInferenceContext {
                         }
                     }
                 }
+                // w179a：其余 std.collection 柯里化自由函数 pipe 形态的结果类型，
+                // 与 lowering（try_lower_pipeline_std_free）的分派保持一致：
+                //   x |> map(λ)            → Array<λ.ret>
+                //   x |> filter(λ)         → Array<x.elem>
+                //   x |> forEach(λ)        → Unit
+                //   x |> flatMap(λ)        → Array<λ.ret.elem>
+                //   x |> count / count()   → Int64
+                //   x |> collectHashSet    → HashSet<x.elem>
+                //   x |> collectArrayList  → ArrayList<x.elem>
+                if let Ok(left_ty) = self.infer_expr(left) {
+                    let iter_elem: Option<Type> = match &left_ty {
+                        Type::Array(e) => Some((**e).clone()),
+                        Type::Struct(n, a)
+                            if matches!(
+                                n.as_str(),
+                                "ArrayList" | "ArrayStack" | "LinkedList" | "HashSet"
+                            ) =>
+                        {
+                            a.first().cloned()
+                        }
+                        _ => None,
+                    };
+                    let lam_ret = |this: &Self, lam: &Expr| -> Option<Type> {
+                        match this.infer_expr(lam) {
+                            Ok(Type::Function { ret, .. }) => ret.as_ref().as_ref().cloned(),
+                            _ => None,
+                        }
+                    };
+                    match right.as_ref() {
+                        Expr::Var(n) if n == "count" => return Ok(Type::Int64),
+                        Expr::Var(n) if n == "collectHashSet" => {
+                            if let Some(e) = &iter_elem {
+                                return Ok(Type::Struct("HashSet".to_string(), vec![e.clone()]));
+                            }
+                        }
+                        Expr::Var(n) if n == "collectArrayList" => {
+                            if let Some(e) = &iter_elem {
+                                return Ok(Type::Struct("ArrayList".to_string(), vec![e.clone()]));
+                            }
+                        }
+                        Expr::Call { name, args, named_args, .. } if named_args.is_empty() => {
+                            match name.as_str() {
+                                "count" if args.is_empty() => return Ok(Type::Int64),
+                                "map" if args.len() == 1 && iter_elem.is_some() => {
+                                    let r = lam_ret(self, &args[0]).unwrap_or(Type::Int64);
+                                    return Ok(Type::Array(Box::new(r)));
+                                }
+                                "filter" if args.len() == 1 => {
+                                    if let Some(e) = &iter_elem {
+                                        return Ok(Type::Array(Box::new(e.clone())));
+                                    }
+                                }
+                                "forEach" if args.len() == 1 && iter_elem.is_some() => {
+                                    return Ok(Type::Unit);
+                                }
+                                "flatMap" if args.len() == 1 && iter_elem.is_some() => {
+                                    if let Some(Type::Array(inner)) = lam_ret(self, &args[0]) {
+                                        return Ok(Type::Array(inner));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 let equiv = match right.as_ref() {
                     Expr::Var(name) => Some(Expr::Call {
                         name: name.clone(),
