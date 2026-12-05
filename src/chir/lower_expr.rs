@@ -11363,6 +11363,9 @@ impl<'a> LoweringContext<'a> {
                     _ => None,
                 };
                 let mut arms_chir = Vec::new();
+                // w167a：无选择子 match（parser 以空 Unit 块作选择子占位）。其 case 是
+                // Bool 表达式（守卫语义），lower_match_arm 需据此把布尔 case 转成 guard。
+                let subjectless = matches!(subject.as_ref(), Expr::Block(stmts, None) if stmts.is_empty());
                 for arm in arms {
                     // 展开 Or 模式为多个独立 arms
                     if let crate::ast::Pattern::Or(sub_patterns) = &arm.pattern {
@@ -11392,7 +11395,7 @@ impl<'a> LoweringContext<'a> {
                             arms_chir.push(CHIRMatchArm { pattern, guard: guard.clone(), body });
                         }
                     } else {
-                        arms_chir.push(self.lower_match_arm(arm, subject_ty.as_ref(), enum_hint.as_deref())?);
+                        arms_chir.push(self.lower_match_arm(arm, subject_ty.as_ref(), enum_hint.as_deref(), subjectless)?);
                     }
                 }
                 self.match_payload_hint = saved_hint;
@@ -31209,7 +31212,51 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// 降低 Match 分支
-    fn lower_match_arm(&mut self, arm: &crate::ast::MatchArm, subject_ty: Option<&Type>, enum_hint: Option<&str>) -> Result<CHIRMatchArm, String> {
+    fn lower_match_arm(&mut self, arm: &crate::ast::MatchArm, subject_ty: Option<&Type>, enum_hint: Option<&str>, subjectless: bool) -> Result<CHIRMatchArm, String> {
+        // w167a：无选择子 match（`match { case cond => ... }`）的每个 case 在 cjc 里
+        // 是 Bool 表达式而非模式——`case upTo < -1`、`case expr == foo(1)` 解析层落为
+        // Pattern::Guard(cond)，`case flag`/`case true` 落为 Binding / Literal(Bool)。
+        // CHIRPattern 没有 Guard 变体，旧路径把 Guard 降成 Wildcard 且 guard=None，
+        // 该臂恒真、后续臂永不执行（orderCheck 只剩首臂）。这里把无选择子 match 的
+        // 布尔 case 统一还原成「Wildcard 模式 + guard 条件」，交给发射层既有的守卫
+        // 分派（与 `where` 同路径）：守卫为真才进本臂，否则落下一臂。
+        if subjectless {
+            let cond_chir = match &arm.pattern {
+                crate::ast::Pattern::Guard(cond) => Some(self.lower_expr(cond)?),
+                crate::ast::Pattern::Literal(crate::ast::Literal::Bool(b)) => Some(CHIRExpr::new(
+                    CHIRExprKind::Bool(*b),
+                    Type::Bool,
+                    wasm_encoder::ValType::I32,
+                )),
+                crate::ast::Pattern::Binding(name) => {
+                    Some(self.lower_expr(&Expr::Var(name.clone()))?)
+                }
+                _ => None,
+            };
+            if let Some(cond_chir) = cond_chir {
+                // `case expr` 后再跟 `where`/`if` 守卫（解析器允许）：两者按逻辑与合并。
+                let guard = if let Some(extra) = &arm.guard {
+                    let extra_chir = self.lower_expr(extra)?;
+                    CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::LogicalAnd,
+                            left: Box::new(cond_chir),
+                            right: Box::new(extra_chir),
+                        },
+                        Type::Bool,
+                        wasm_encoder::ValType::I32,
+                    )
+                } else {
+                    cond_chir
+                };
+                let body = self.lower_expr_to_block(&arm.body)?;
+                return Ok(CHIRMatchArm {
+                    pattern: CHIRPattern::Wildcard,
+                    guard: Some(guard),
+                    body,
+                });
+            }
+        }
         // w91a（NF7）：match 臂的绑定变量处于独立作用域——臂内绑定写新槽并遮蔽
         // 外层同名局部；臂结束后恢复外层名字映射。此前 alloc_local_typed 直接把
         // 同名绑定覆盖进 local_map，臂结束后外层 `let n` 仍指向臂绑定槽
