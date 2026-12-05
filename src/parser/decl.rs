@@ -1340,6 +1340,9 @@ impl Parser {
                         // 类型别名可带泛型参数（如 type Arr<T> = Array<Int8>），
                         // 目标类型中的 T 按类型参数解析。
                         let (type_params, _) = self.parse_type_params_with_constraints()?;
+                        // w174a：保留形参名序：泛型别名在实参化处（parse_type 的
+                        // `Alias<...>` 分支）按位置替换目标类型中的 TypeParam。
+                        let alias_param_names = type_params.clone();
                         let prev_params =
                             std::mem::replace(&mut self.current_type_params, type_params);
                         self.expect(Token::Assign)?;
@@ -1358,6 +1361,17 @@ impl Parser {
                         }
                         self.type_aliases
                             .insert(alias_name.clone(), target_ty.clone());
+                        // w174a：泛型别名形参表以保留键 `name\u{1}P1\u{2}P2...`
+                        // 同表登记，供实参化展开时按位置替换（键含 \u{1}，不会与
+                        // 任何合法标识符别名冲突）。
+                        if !alias_param_names.is_empty() {
+                            let key = format!(
+                                "{}\u{1}{}",
+                                alias_name,
+                                alias_param_names.join("\u{2}")
+                            );
+                            self.type_aliases.insert(key, target_ty.clone());
+                        }
                         // 11.2(7)-(12)：记录 public 别名，收尾时校验其是否引用 internal 类型。
                         if matches!(visibility, Visibility::Public) {
                             if let Some(n) = &raw_target_ident {

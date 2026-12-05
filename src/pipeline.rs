@@ -3089,6 +3089,26 @@ fn rename_cross_package_types(programs: &mut [Program]) {
     }
 }
 
+/// w174a：解码分组导入项的 `(原名, 别名)` 关联。
+///
+/// parser 的 `encode_grouped_aliases` 把 `import {p1 as q, p3.f as g}` 的别名
+/// 关联编码进 `Import.alias`（`原名\u{1}别名`，多项以 `\u{2}` 分隔）。此前
+/// 包标识符映射把编码串当作普通项/单个别名处理，导致分组形态的包别名
+/// `import {p1 as q}` 中 `q` 被映射到自身（`q → q`）而非声明包 `p1`，
+/// 于是 `q.f()` / `q.C` 的包限定解析与类面命名空间均落空。
+pub(crate) fn grouped_item_alias_pairs(encoded: Option<&str>) -> Vec<(String, String)> {
+    let Some(s) = encoded else {
+        return Vec::new();
+    };
+    if !s.contains('\u{1}') {
+        return Vec::new();
+    }
+    s.split('\u{2}')
+        .filter_map(|pair| pair.split_once('\u{1}'))
+        .map(|(o, a)| (o.to_string(), a.to_string()))
+        .collect()
+}
+
 /// w170a：Program 内导入绑定的「包标识符 → 声明包全名」映射。
 ///
 /// 仅收录 `import pkg` / `import pkg as q` / `import {pkg, ...}` 形式（不含通配
@@ -3104,10 +3124,14 @@ fn program_pkg_ident_canon(prog: &Program) -> HashMap<String, String> {
         }
         if !imp.module_path.is_empty() {
             let canon = imp.module_path.join(".");
-            let ident = imp
+            // w174a：`Import.alias` 仅在独立 `import a.b as q` 时是包别名；
+            // `import a.b.{X as Y}` 的 alias 是分组项编码（含 \u{1}），不能当包名。
+            let plain_alias = imp
                 .alias
-                .clone()
-                .or_else(|| imp.module_path.last().cloned());
+                .as_deref()
+                .filter(|a| !a.contains('\u{1}'))
+                .map(|s| s.to_string());
+            let ident = plain_alias.or_else(|| imp.module_path.last().cloned());
             if let Some(ident) = ident {
                 if pkg_like(&ident) {
                     map.insert(ident, canon);
@@ -3116,9 +3140,22 @@ fn program_pkg_ident_canon(prog: &Program) -> HashMap<String, String> {
         }
         if imp.module_path.is_empty() {
             if let Some(items) = &imp.items {
+                let pairs = grouped_item_alias_pairs(imp.alias.as_deref());
+                // 参与别名的原名/别名两侧都不再是「裸包项」：
+                //   裸包别名 p1 as q → 只绑定 q（=p1）；函数别名 p3.f as g → 非包。
+                let aliased: std::collections::HashSet<&str> = pairs
+                    .iter()
+                    .flat_map(|(o, a)| [o.as_str(), a.as_str()])
+                    .collect();
                 for it in items {
-                    if !it.contains('.') && pkg_like(it) {
+                    if !it.contains('.') && pkg_like(it) && !aliased.contains(it.as_str()) {
                         map.entry(it.clone()).or_insert_with(|| it.clone());
+                    }
+                }
+                for (orig, alias) in &pairs {
+                    // 裸包名（无点、小写开头）的别名 → 声明包全名。
+                    if !orig.contains('.') && pkg_like(orig) {
+                        map.insert(alias.clone(), orig.clone());
                     }
                 }
             }
@@ -3661,9 +3698,28 @@ pub fn resolve_package_qualified_ctors(
                 if !imp.module_path.is_empty() {
                     continue;
                 }
+                // w174a：分组包别名 `import {p1 as q}` 只绑定别名 q（→ 声明包 p1），
+                // 原名 p1 不再作为包标识符直接可用。
+                let pairs = grouped_item_alias_pairs(imp.alias.as_deref());
+                let aliased: HashSet<&str> = pairs
+                    .iter()
+                    .flat_map(|(o, a)| [o.as_str(), a.as_str()])
+                    .collect();
                 for it in items {
-                    if !it.contains('.') && pkg_like(it) && pkg_suffixes.contains(it) {
+                    if !it.contains('.')
+                        && pkg_like(it)
+                        && pkg_suffixes.contains(it)
+                        && !aliased.contains(it.as_str())
+                    {
                         pkg_names.insert(it.clone());
+                    }
+                }
+                for (orig, alias) in &pairs {
+                    if !orig.contains('.')
+                        && pkg_like(orig)
+                        && pkg_suffixes.contains(orig)
+                    {
+                        pkg_names.insert(alias.clone());
                     }
                 }
             }

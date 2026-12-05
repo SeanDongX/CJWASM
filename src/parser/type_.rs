@@ -613,6 +613,13 @@ impl Parser {
                         }
                     }
                     self.in_cfunc_sig = saved_cfunc;
+                    // w174a：泛型类型别名实参化——`type Alias<T> = (T,T)` 之后的
+                    // `Alias<Int64>` 按位置替换目标中的 TypeParam 并内联展开为具体
+                    // 类型（cjc 1.0.5 实测支持泛型别名；此前一律落为
+                    // `Struct("Alias", [Int64])`，实参化与目标展开均丢失）。
+                    if let Some(expanded) = self.expand_generic_alias(&name, &type_args) {
+                        return Ok(expanded);
+                    }
                     Ok(Type::Struct(name, type_args))
                 } else if self.current_type_params.contains(&name) {
                     Ok(Type::TypeParam(name))
@@ -637,6 +644,74 @@ impl Parser {
                 self.at_prev(),
             ),
             None => self.bail_at(ParseError::UnexpectedEof, self.at_prev()),
+        }
+    }
+
+    /// w174a：泛型别名实参化展开。
+    ///
+    /// 声明处把形参表以保留键 `name\u{1}P1\u{2}P2...` 登记进 `type_aliases`
+    /// （值仍为目标类型，其中形参以 `Type::TypeParam` 表示）。使用处
+    /// `Alias<A1, A2>` 命中该键且实参数与形参数一致时，按位置替换目标中的
+    /// TypeParam 并内联返回具体类型；未命中/元数不符则返回 None（调用方维持
+    /// 既有 `Type::Struct(name, args)` 路径，零行为变化）。
+    fn expand_generic_alias(&self, name: &str, args: &[Type]) -> Option<Type> {
+        let prefix = format!("{}\u{1}", name);
+        for (key, target) in self.type_aliases.iter() {
+            let Some(rest) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let params: Vec<&str> = rest.split('\u{2}').collect();
+            if params.is_empty() || params.len() != args.len() {
+                continue;
+            }
+            let subst: std::collections::HashMap<String, Type> = params
+                .iter()
+                .map(|p| p.to_string())
+                .zip(args.iter().cloned())
+                .collect();
+            return Some(Self::subst_type_params(target, &subst));
+        }
+        None
+    }
+
+    /// w174a：按 `TypeParam(name) → 实参` 映射递归替换类型变量。
+    fn subst_type_params(t: &Type, subst: &std::collections::HashMap<String, Type>) -> Type {
+        use Type::*;
+        match t {
+            TypeParam(n) => subst.get(n).cloned().unwrap_or_else(|| t.clone()),
+            Array(x) => Array(Box::new(Self::subst_type_params(x, subst))),
+            VArray(x, n) => VArray(Box::new(Self::subst_type_params(x, subst)), *n),
+            Struct(n, xs) => Struct(
+                n.clone(),
+                xs.iter().map(|x| Self::subst_type_params(x, subst)).collect(),
+            ),
+            Tuple(xs) => Tuple(
+                xs.iter()
+                    .map(|x| Self::subst_type_params(x, subst))
+                    .collect(),
+            ),
+            Function { params, ret } => Function {
+                params: params
+                    .iter()
+                    .map(|x| Self::subst_type_params(x, subst))
+                    .collect(),
+                ret: Box::new(
+                    ret.as_ref()
+                        .as_ref()
+                        .map(|r| Self::subst_type_params(r, subst)),
+                ),
+            },
+            Option(x) => Option(Box::new(Self::subst_type_params(x, subst))),
+            Result(a, b) => Result(
+                Box::new(Self::subst_type_params(a, subst)),
+                Box::new(Self::subst_type_params(b, subst)),
+            ),
+            Slice(x) => Slice(Box::new(Self::subst_type_params(x, subst))),
+            Map(a, b) => Map(
+                Box::new(Self::subst_type_params(a, subst)),
+                Box::new(Self::subst_type_params(b, subst)),
+            ),
+            _ => t.clone(),
         }
     }
 }
