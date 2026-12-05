@@ -161,7 +161,15 @@ pub fn stdlib_method_return_type(type_name: &str, type_args: &[Type], method: &s
         ("File", "openWrite" | "openAppend") => Some(Type::Struct("FileWriter".to_string(), vec![])),
 
         // ── Random ───────────────────────────────────────────────────────────
-        ("Random", "nextInt64" | "nextInt32" | "nextInt" | "nextLong") => Some(Type::Int64),
+        // w168a：定宽返回类型（此前一律 Int64，窄方法丢失符号/宽度）。
+        ("Random", "nextInt8") => Some(Type::Int8),
+        ("Random", "nextInt16") => Some(Type::Int16),
+        ("Random", "nextInt32") => Some(Type::Int32),
+        ("Random", "nextInt64" | "nextInt" | "nextLong") => Some(Type::Int64),
+        ("Random", "nextUInt8") => Some(Type::UInt8),
+        ("Random", "nextUInt16") => Some(Type::UInt16),
+        ("Random", "nextUInt32") => Some(Type::UInt32),
+        ("Random", "nextUInt64" | "nextBits" | "next") => Some(Type::UInt64),
         ("Random", "nextFloat64" | "nextDouble" | "nextFloat") => Some(Type::Float64),
         ("Random", "nextBool") => Some(Type::Bool),
         ("Random", "nextBytes") => Some(Type::Array(Box::new(Type::UInt8))),
