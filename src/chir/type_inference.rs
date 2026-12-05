@@ -849,7 +849,16 @@ impl TypeInferenceContext {
                         Type::Struct(n, a)
                             if matches!(
                                 n.as_str(),
-                                "ArrayList" | "ArrayStack" | "LinkedList" | "HashSet"
+                                "ArrayList"
+                                    | "ArrayStack"
+                                    | "LinkedList"
+                                    | "HashSet"
+                                    | "Set"
+                                    | "Collection"
+                                    | "ReadOnlySet"
+                                    | "ReadOnlyCollection"
+                                    | "Iterable"
+                                    | "ReadOnlyIterable"
                             ) =>
                         {
                             a.first().cloned()

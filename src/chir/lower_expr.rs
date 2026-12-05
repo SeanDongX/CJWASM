@@ -6992,6 +6992,18 @@ impl<'a> LoweringContext<'a> {
 
             // 函数调用
             Expr::Call { name, args, named_args, .. } => {
+                // w180a：std.collection 自由函数 `count(coll)`（元素个数；链式
+                // `count(filter({λ})(vs))` 的外层）。Array → 长度；容器/接口经
+                // toArray 桥接后取长度。仅无同名用户顶层函数时接管。
+                if name == "count"
+                    && args.len() == 1
+                    && named_args.is_empty()
+                    && !self.has_user_top_fn(name)
+                {
+                    if let Some(e) = self.try_lower_free_count(&args[0])? {
+                        return Ok(e);
+                    }
+                }
                 // w67d：`Rune(Int64)` 构造 —— 校验 Unicode 标量值后取码点。
                 if let Some(e) = self.try_lower_rune_ctor(name, args, &ty)? {
                     return Ok(e);
@@ -12362,6 +12374,24 @@ impl<'a> LoweringContext<'a> {
 
             // 函数值调用：callee(args) → call_indirect（w55c：闭包对象 ABI）
             Expr::Invoke { callee, args, named_args } => {
+                // w180a：直接柯里化应用 `f({λ})(coll)`（如 `filter({v => …})(vertexSet)`、
+                // 链式 `count(filter({λ})(vs))` 的内层）。语义等价 pipe
+                // `coll |> f({λ})`：把 callee 作为 RHS、唯一实参作为 LHS 复用
+                // try_lower_pipeline_std_free（含容器/接口 LHS 的 toArray 桥接）。
+                if named_args.is_empty() && args.len() == 1 {
+                    if let Expr::Call { name, args: cargs, named_args: cn, .. } = callee.as_ref() {
+                        if cn.is_empty()
+                            && cargs.len() == 1
+                            && matches!(name.as_str(), "map" | "filter" | "forEach" | "flatMap")
+                        {
+                            if let Some(e) =
+                                self.try_lower_pipeline_std_free(&args[0], callee)?
+                            {
+                                return Ok(e);
+                            }
+                        }
+                    }
+                }
                 // w91b(NF1)：可选调用 `f?(args)`（callee 为 `Try(inner)`，inner 静态
                 // 类型 Option<函数类型>）→ 可空闭包指针。调用点须先判空：None 时抛
                 // NoneValueException（与 cjc `f?()` 空调用的语义一致），避免把空指针
@@ -29969,128 +29999,160 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
-    /// w178a/w179a：pipe RHS 为 std.collection 柯里化自由函数时的直接降级
-    /// （见 Pipeline 分支注释）。覆盖两类：
-    ///  - w178a：`x |> concat(that)`、`x |> collectArray`（原生 Array）；
-    ///  - w179a：`x |> collectHashSet` / `x |> collectArrayList`（由 Array/容器
-    ///    构造）、`x |> count` / `x |> count()`（Array 长度）、以及原生 Array 上的
-    ///    `x |> map(λ)` / `filter(λ)` / `forEach(λ)` / `flatMap(λ)`（尾随 Lambda 或
-    ///    显式括号实参，均按元素类型注入 λ 形参）。
-    /// 仅当不存在同名用户顶层函数时接管（避免遮蔽用户柯里化函数）；未命中的形态
-    /// 返回 None 走通用分派。
+    /// 是否存在同名用户顶层函数（含泛型单态化 `name$...` 变体）。
+    fn has_user_top_fn(&self, name: &str) -> bool {
+        self.func_indices.contains_key(name)
+            || self.func_indices.keys().any(|k| {
+                k.strip_prefix(name)
+                    .map_or(false, |rest| rest.starts_with('$'))
+            })
+    }
+
+    /// w180a：std.collection 可迭代接口/容器类型名（interface-LHS 桥接条件）。
+    /// 排除用户自定义同名类（`is_user_declared_type_name`）以免误派发。
+    fn is_pipeline_iterable_container(&self, n: &str) -> bool {
+        matches!(
+            n,
+            "ArrayList"
+                | "ArrayStack"
+                | "LinkedList"
+                | "HashSet"
+                | "Set"
+                | "Collection"
+                | "ReadOnlySet"
+                | "ReadOnlyCollection"
+                | "Iterable"
+                | "ReadOnlyIterable"
+        ) && !self.is_user_declared_type_name(n)
+    }
+
+    /// w180a：把 pipe LHS 归一为原生 Array 视图 + 元素类型。
+    ///  - 原生 `Array<T>`：恒等；
+    ///  - 容器/接口（HashSet/ArrayList/ArrayStack/LinkedList/Set/Collection/
+    ///    Iterable）：等价改写为 `left.toArray()`（经既有 toArray 降级/接口虚派发
+    ///    物化为原生数组），元素类型取容器首类型实参。
+    /// 返回 None 表示无法桥接（回落既有通用分派）。
+    fn pipeline_array_view(&self, left: &Expr, left_ty: &Option<Type>) -> Option<(Expr, Type)> {
+        match left_ty {
+            Some(Type::Array(e)) => Some((left.clone(), (**e).clone())),
+            Some(Type::Struct(n, a)) if !a.is_empty() && self.is_pipeline_iterable_container(n) => {
+                Some((
+                    Expr::MethodCall {
+                        object: Box::new(left.clone()),
+                        method: "toArray".to_string(),
+                        args: vec![],
+                        named_args: vec![],
+                        type_args: None,
+                        optional: false,
+                    },
+                    a[0].clone(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// w178a/w179a/w180a：pipe RHS 为 std.collection 柯里化自由函数时的直接降级
+    /// （见 Pipeline 分支注释）。w180a 起 LHS 可为原生 Array 或可迭代容器/接口
+    /// （经 `toArray()` 桥接为原生数组视图后再套 w179a Array 形态）：
+    ///  - `x |> collectArray` → 元素序列（Array 恒等；容器转数组）；
+    ///  - `x |> collectHashSet` / `collectArrayList` → 由数组构造目标容器；
+    ///  - `x |> count` / `x |> count()` → 长度（i32→i64）；
+    ///  - `x |> map(λ)` / `filter(λ)` / `forEach(λ)` / `flatMap(λ)` → Array 形态。
+    /// 仅当不存在同名用户顶层函数时接管；未命中/无法桥接返回 None 走通用分派。
     fn try_lower_pipeline_std_free(
         &mut self,
         left: &Expr,
         right: &Expr,
     ) -> Result<Option<CHIRExpr>, String> {
-        // 用户定义了同名顶层函数时不接管（理应走用户函数值）。
-        let has_user_fn = |this: &Self, name: &str| {
-            this.func_indices.contains_key(name)
-                || this.func_indices.keys().any(|k| {
-                    k.strip_prefix(name)
-                        .map_or(false, |rest| rest.starts_with('$'))
-                })
-        };
         let left_ty = self
             .expr_static_ast_ty(left)
             .or_else(|| self.type_ctx.infer_expr(left).ok());
-        // 原生 Array 元素类型（map/filter/forEach/flatMap/count 的派发条件）。
-        let left_elem: Option<Type> = match &left_ty {
-            Some(Type::Array(e)) => Some((**e).clone()),
-            _ => None,
-        };
-        // 可迭代容器的元素类型（collectHashSet/collectArrayList 的构造源）。
-        let iterable_elem: Option<Type> = match &left_ty {
-            Some(Type::Array(e)) => Some((**e).clone()),
-            Some(Type::Struct(n, a))
-                if matches!(
-                    n.as_str(),
-                    "ArrayList" | "ArrayStack" | "LinkedList" | "HashSet"
-                ) =>
-            {
-                a.first().cloned()
-            }
-            _ => None,
-        };
+        let view = self.pipeline_array_view(left, &left_ty);
         match right {
-            // `x |> collectArray`：x 已是 Array，收集结果即其元素序列。
-            Expr::Var(n) if n == "collectArray" && !has_user_fn(self, n) => {
-                if matches!(left_ty, Some(Type::Array(_))) {
-                    return Ok(Some(self.lower_expr(left)?));
+            // `x |> collectArray`：收集结果即元素序列。
+            Expr::Var(n) if n == "collectArray" && !self.has_user_top_fn(n) => {
+                if let Some((av, _)) = view.clone() {
+                    return Ok(Some(self.lower_expr(&av)?));
                 }
             }
-            // `x |> collectHashSet` / `x |> collectArrayList`：由可迭代源构造目标容器。
+            // `x |> collectHashSet` / `x |> collectArrayList`：由数组视图构造目标容器。
             Expr::Var(n)
                 if (n == "collectHashSet" || n == "collectArrayList")
-                    && !has_user_fn(self, n) =>
+                    && !self.has_user_top_fn(n) =>
             {
                 let target = if n == "collectHashSet" { "HashSet" } else { "ArrayList" };
-                if let Some(elem) = iterable_elem.clone() {
-                    if let Some(e) = self.lower_collection_from_array(target, &elem, left)? {
+                if let Some((av, elem)) = view.clone() {
+                    if let Some(e) = self.lower_collection_from_array(target, &elem, &av)? {
                         return Ok(Some(e));
                     }
                 }
             }
             // `x |> count`（裸名，零参柯里化）或 `x |> count()`：Array 长度。
-            Expr::Var(n) if n == "count" && !has_user_fn(self, n) => {
-                if let Some(e) = self.try_lower_pipeline_count(left, left_elem.as_ref())? {
-                    return Ok(Some(e));
+            Expr::Var(n) if n == "count" && !self.has_user_top_fn(n) => {
+                if let Some((av, elem)) = view.clone() {
+                    if let Some(e) = self.try_lower_pipeline_count(&av, &elem)? {
+                        return Ok(Some(e));
+                    }
                 }
             }
             Expr::Call { name, args, named_args, .. } if named_args.is_empty() => {
                 match name.as_str() {
                     // `x |> concat(that)`：等价 `that ++ x`（concat(that)(x)）。
-                    "concat" if args.len() == 1 && !has_user_fn(self, name) => {
+                    // 仅原生 Array 两条都成立时接管（容器先归一为 Array）。
+                    "concat" if args.len() == 1 && !self.has_user_top_fn(name) => {
                         let that_ty = self
                             .expr_static_ast_ty(&args[0])
                             .or_else(|| self.type_ctx.infer_expr(&args[0]).ok());
-                        if let (Some(Type::Array(_)), Some(Type::Array(_))) = (&left_ty, &that_ty) {
-                            let that = that_ty.unwrap();
-                            return Ok(Some(self.lower_array_concat(&args[0], &that, left)?));
+                        if let (Some((lview, lelem)), Some(Type::Array(_))) = (view.clone(), &that_ty) {
+                            let arr_ty = Type::Array(Box::new(lelem));
+                            return Ok(Some(self.lower_array_concat(&args[0], &arr_ty, &lview)?));
                         }
                     }
                     // `x |> count()`：Array 长度。
                     "count"
                         if args.is_empty()
-                            && !has_user_fn(self, name) =>
+                            && !self.has_user_top_fn(name) =>
                     {
-                        if let Some(e) = self.try_lower_pipeline_count(left, left_elem.as_ref())? {
-                            return Ok(Some(e));
+                        if let Some((av, elem)) = view.clone() {
+                            if let Some(e) = self.try_lower_pipeline_count(&av, &elem)? {
+                                return Ok(Some(e));
+                            }
                         }
                     }
-                    // `x |> map(λ)`：原生 Array → 同长结果数组（逐元素 λ 调用）。
+                    // `x |> map(λ)`：同长结果数组（逐元素 λ 调用）。
                     "map"
-                        if args.len() == 1 && !has_user_fn(self, name) =>
+                        if args.len() == 1 && !self.has_user_top_fn(name) =>
                     {
-                        if let Some(elem) = left_elem.clone() {
-                            return Ok(Some(self.lower_array_map(left, &elem, &args[0])?));
+                        if let Some((av, elem)) = view.clone() {
+                            return Ok(Some(self.lower_array_map(&av, &elem, &args[0])?));
                         }
                     }
-                    // `x |> filter(λ)`：原生 Array → 仅保留 λ(v) 为真的元素。
+                    // `x |> filter(λ)`：仅保留 λ(v) 为真的元素。
                     "filter"
-                        if args.len() == 1 && !has_user_fn(self, name) =>
+                        if args.len() == 1 && !self.has_user_top_fn(name) =>
                     {
-                        if let Some(elem) = left_elem.clone() {
-                            return Ok(Some(self.lower_array_filter(left, &elem, &args[0])?));
+                        if let Some((av, elem)) = view.clone() {
+                            return Ok(Some(self.lower_array_filter(&av, &elem, &args[0])?));
                         }
                     }
-                    // `x |> forEach(λ)`：原生 Array → 逐元素调用 λ（结果 Unit）。
+                    // `x |> forEach(λ)`：逐元素调用 λ（结果 Unit）。
                     "forEach"
-                        if args.len() == 1 && !has_user_fn(self, name) =>
+                        if args.len() == 1 && !self.has_user_top_fn(name) =>
                     {
-                        if let Some(elem) = left_elem.clone() {
-                            return Ok(Some(self.lower_array_foreach(left, &elem, &args[0])?));
+                        if let Some((av, elem)) = view.clone() {
+                            return Ok(Some(self.lower_array_foreach(&av, &elem, &args[0])?));
                         }
                     }
-                    // `x |> flatMap(λ)`：原生 Array → map 后拼接内层数组。
+                    // `x |> flatMap(λ)`：map 后拼接内层数组。
                     // λ 为内联闭包（返回 Array<U>）时成立；函数值形态保守回落。
                     "flatMap"
                         if args.len() == 1
                             && matches!(&args[0], Expr::Lambda { .. })
-                            && !has_user_fn(self, name) =>
+                            && !self.has_user_top_fn(name) =>
                     {
-                        if let Some(elem) = left_elem.clone() {
-                            let mapped = self.lower_array_map(left, &elem, &args[0])?;
+                        if let Some((av, elem)) = view.clone() {
+                            let mapped = self.lower_array_map(&av, &elem, &args[0])?;
                             if let Type::Array(rt) = mapped.ty.clone() {
                                 if let Type::Array(inner) = rt.as_ref() {
                                     let inner = (**inner).clone();
@@ -30107,26 +30169,58 @@ impl<'a> LoweringContext<'a> {
         Ok(None)
     }
 
-    /// w179a：`x |> count` / `x |> count()` 在原生 Array 上的降级 = 长度（i32 → i64）。
+    /// w179a/w180a：`x |> count` / `x |> count()` 在原生 Array 视图上的降级 =
+    /// 长度（i32 → i64）。w180a 起 `left` 已由 `pipeline_array_view` 归一为原生
+    /// Array（容器/接口先 `toArray()`），元素类型仅用于确认视图有效。
     fn try_lower_pipeline_count(
         &mut self,
         left: &Expr,
-        left_elem: Option<&Type>,
+        _elem: &Type,
     ) -> Result<Option<CHIRExpr>, String> {
-        if left_elem.is_none() {
-            return Ok(None);
-        }
         let arr = self.lower_expr(left)?;
+        Ok(Some(self.pipeline_count_of_array_chir(arr)))
+    }
+
+    /// 原生 Array（i32 指针，长度在 offset 0）→ Int64 元素个数。
+    fn pipeline_count_of_array_chir(&mut self, arr: CHIRExpr) -> CHIRExpr {
         let arr = self.insert_cast_if_needed(arr, ValType::I32);
         let len = CHIRExpr::new(
             CHIRExprKind::Load { ptr: Box::new(arr), offset: 0, align: 2 },
             Type::Int32, ValType::I32,
         );
-        let wide = CHIRExpr::new(
+        CHIRExpr::new(
             CHIRExprKind::Cast { expr: Box::new(len), from_ty: ValType::I32, to_ty: ValType::I64 },
             Type::Int64, ValType::I64,
-        );
-        Ok(Some(wide))
+        )
+    }
+
+    /// w180a：自由函数 `count(coll)`（std.collection）在 Array 视图上的降级 =
+    /// 长度（i32 → i64）。`arg` 经 `pipeline_array_view` 归一（Array 恒等；
+    /// 容器/接口先 `toArray()`）；`arg` 为直接柯里化应用 `f({λ})(coll)` 时，
+    /// 先降级该应用（结果即原生 Array）再取长度。
+    fn try_lower_free_count(&mut self, arg: &Expr) -> Result<Option<CHIRExpr>, String> {
+        let ty = self
+            .expr_static_ast_ty(arg)
+            .or_else(|| self.type_ctx.infer_expr(arg).ok());
+        if let Some((av, elem)) = self.pipeline_array_view(arg, &ty) {
+            return self.try_lower_pipeline_count(&av, &elem);
+        }
+        if let Expr::Invoke { callee, args, named_args } = arg {
+            if named_args.is_empty() && args.len() == 1 {
+                if let Expr::Call { name, args: cargs, named_args: cn, .. } = callee.as_ref() {
+                    if cn.is_empty()
+                        && cargs.len() == 1
+                        && matches!(name.as_str(), "map" | "filter" | "forEach" | "flatMap")
+                    {
+                        let chir = self.lower_expr(arg)?;
+                        if matches!(chir.ty, Type::Array(_)) {
+                            return Ok(Some(self.pipeline_count_of_array_chir(chir)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn lower_array_concat(

@@ -22637,6 +22637,22 @@ impl<'a> Checker<'a> {
                 // 4.22.1(3)：管道右操作数不支持 init / 主构造函数及 this/super。
                 // `this` 在 AST 中落为 `Expr::Var("this")`；类名 `C` 作为值出现时
                 // 也落为 `Expr::Var("C")`（绑定为空且是已知类型名）。
+                // w180a：`x |> count()` —— cjc 1.0.5 拒收空参数柯里化调用
+                // （count 的唯一形参为 Iterable，`count()` 缺实参 →
+                // "missing argument for parameter list ... in call"）。此前 cjwasm
+                // 为超集接受之；此处对齐拒收，文案与 4.22.1 缺参一致。仅当无
+                // 同名用户函数（可能返回函数值）时判定，避免误伤。
+                if let Expr::Call { name, args, named_args, .. } = right {
+                    if name == "count"
+                        && args.is_empty()
+                        && named_args.is_empty()
+                        && !self.funcs.contains_key(name.as_str())
+                    {
+                        self.err(
+                            "管道运算符 '|>' 的右操作数 'count()' 调用缺少参数：count 需 Iterable 实参（cjc 拒收空参数柯里化；应写 x |> count）".to_string(),
+                        );
+                    }
+                }
                 match right {
                     Expr::Var(n) if n == "this" || n == "self" => {
                         self.err(
