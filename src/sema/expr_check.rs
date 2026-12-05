@@ -7435,12 +7435,26 @@ fn collect_user_graph(program: &Program) -> (HashMap<String, Vec<String>>, HashS
     for iface in &program.interfaces {
         parents.insert(iface.name.clone(), iface.parents.clone());
     }
-    // `extend T <: I { ... }`：T 通过扩展实现接口 I。
+    // `extend T <: I1 & I2 & ... { ... }`：T 通过扩展实现**全部**接口。
+    // w163a：此前仅登记首个 `interface`，`let i2: I2 = t`/接口静态类型接收者
+    // 被误判为「声明类型 I2 与值类型 T」；cjc 1.0.5 实测接受（7 9）。
+    let mut ext_ifaces: Vec<&String> = Vec::new();
     for ext in &program.extends {
+        let base = ext.target_type.trim().split('<').next().unwrap_or("").trim().to_string();
+        if base.is_empty() {
+            continue;
+        }
+        ext_ifaces.clear();
         if let Some(i) = &ext.interface {
-            let base = ext.target_type.trim().split('<').next().unwrap_or("").trim().to_string();
-            if !base.is_empty() {
-                parents.entry(base).or_default().push(i.clone());
+            ext_ifaces.push(i);
+        }
+        ext_ifaces.extend(ext.interfaces.iter().filter(|i| {
+            ext.interface.as_ref().map_or(true, |f| *i != f)
+        }));
+        let entry = parents.entry(base).or_default();
+        for i in ext_ifaces.drain(..) {
+            if !entry.iter().any(|p| p == i) {
+                entry.push(i.clone());
             }
         }
     }
