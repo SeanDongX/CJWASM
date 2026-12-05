@@ -171,6 +171,9 @@ pub fn stdlib_method_return_type(type_name: &str, type_args: &[Type], method: &s
         ("Random", "nextUInt32") => Some(Type::UInt32),
         ("Random", "nextUInt64" | "nextBits" | "next") => Some(Type::UInt64),
         ("Random", "nextFloat64" | "nextDouble" | "nextFloat") => Some(Type::Float64),
+        // w169a：Float32/Float16 抽取返回定宽类型
+        ("Random", "nextFloat32") => Some(Type::Float32),
+        ("Random", "nextFloat16") => Some(Type::Float16),
         ("Random", "nextBool") => Some(Type::Bool),
         ("Random", "nextBytes") => Some(Type::Array(Box::new(Type::UInt8))),
 

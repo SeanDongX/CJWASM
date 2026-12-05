@@ -36584,8 +36584,12 @@ impl<'a> LoweringContext<'a> {
     /// （__random_next 返回 u64 位型），再按方法名窄化：
     ///   nextInt8/16/32/64、nextUInt8/16/32/64：低位截断并规范化（符号扩展/掩码）
     ///   nextBool：最低位 != 0
-    ///   带 1 个 upper 实参时：对 upper 取模（cjc 语义为 [0, upper) 内取值；
-    ///   rejection-sampling 细节未对齐，登记 blockers）。
+    ///   w169a nextFloat64/32/16：`nextBits(bits) / 2^bits`——cjc 1.0.5 取
+    ///   temper 值**低** bits 位（非高 53 位），逐值实测对齐。
+    ///   w169a 带 1 个 upper 实参（cjc 1.0.5 逐值实测，见 __random_next_upper）：
+    ///     无符号：`nextBits(bits) % upper`（低位截断后取模，无 rejection 阈值）
+    ///     有符号：`nextBits(bits)` 为负时重抽，非负则 `% upper`
+    ///     upper == 0 返回 0（cjc 抛 IllegalArgumentException，登记差异）。
     fn lower_random_call(
         &mut self,
         object: &Expr,
@@ -36603,6 +36607,10 @@ impl<'a> LoweringContext<'a> {
             "nextUInt32" => Type::UInt32,
             "nextUInt64" => Type::UInt64,
             "nextBool" => Type::Bool,
+            // w169a：浮点抽取（cjc 1.0.5 `nextBits(bits) / 2^bits`）。
+            "nextFloat64" => Type::Float64,
+            "nextFloat32" => Type::Float32,
+            "nextFloat16" => Type::Float16,
             _ => return Ok(None),
         };
         let fi = match self.func_indices.get("__random_next").copied() {
@@ -36612,54 +36620,167 @@ impl<'a> LoweringContext<'a> {
         let p = self.lower_expr(object)?;
         let p = self.insert_cast_if_needed(p, ValType::I32);
         let mut raw = CHIRExpr::new(
-            CHIRExprKind::Call { func_idx: fi, args: vec![p] },
+            CHIRExprKind::Call { func_idx: fi, args: vec![p.clone()] },
             Type::UInt64, ValType::I64,
         );
-        // 带 upper 实参：raw % upper（upper==0 时返回 0，避免除零 trap）。
+        // w169a：浮点方法——raw 掩到低 bits 位，转 f64 后除以 2^bits。
+        if matches!(ret_ty, Type::Float64 | Type::Float32 | Type::Float16) {
+            let (bits, scale) = match ret_ty {
+                Type::Float64 => (53u32, 9007199254740992.0f64), // 2^53
+                Type::Float32 => (24u32, 16777216.0f64),          // 2^24
+                _ => (11u32, 2048.0f64),                          // 2^11
+            };
+            let mask = if bits >= 64 { -1i64 } else { ((1i64 << bits) - 1) as i64 };
+            let k = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::BitAnd,
+                    left: Box::new(raw),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(mask), Type::UInt64, ValType::I64)),
+                },
+                Type::UInt64, ValType::I64,
+            );
+            let kf = CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(k),
+                    from_ty: ValType::I64,
+                    to_ty: ValType::F64,
+                },
+                Type::Float64, ValType::F64,
+            );
+            let div = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Div,
+                    left: Box::new(kf),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Float(scale), Type::Float64, ValType::F64)),
+                },
+                Type::Float64, ValType::F64,
+            );
+            let out = match ret_ty {
+                Type::Float64 => div,
+                Type::Float32 => CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(div),
+                        from_ty: ValType::F64,
+                        to_ty: ValType::F32,
+                    },
+                    Type::Float32, ValType::F32,
+                ),
+                _ => {
+                    // Float16：f64 → f32 → half 就近舍入（k/2^11 本身可精确表示）。
+                    let f32v = CHIRExpr::new(
+                        CHIRExprKind::Cast {
+                            expr: Box::new(div),
+                            from_ty: ValType::F64,
+                            to_ty: ValType::F32,
+                        },
+                        Type::Float32, ValType::F32,
+                    );
+                    match self.func_indices.get("__f16_round").copied() {
+                        Some(round_idx) => CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: round_idx, args: vec![f32v] },
+                            Type::Float16, ValType::F32,
+                        ),
+                        None => CHIRExpr::new(f32v.kind, Type::Float16, ValType::F32),
+                    }
+                }
+            };
+            return Ok(Some(out));
+        }
+        // 带 upper 实参：__random_next_upper（cjc 1.0.5 口径，见 RT 助手）。
         if args.len() == 1 {
-            let u = self.lower_expr(&args[0])?;
-            let u = self.insert_cast_if_needed(u, ValType::I64);
-            let u_l = self.alloc_local_typed("__rnd_u".into(), ValType::I64);
-            let r_l = self.alloc_local_typed("__rnd_r".into(), ValType::I64);
-            let u_get = || CHIRExpr::new(CHIRExprKind::Local(u_l), Type::UInt64, ValType::I64);
-            let r_get = || CHIRExpr::new(CHIRExprKind::Local(r_l), Type::UInt64, ValType::I64);
-            let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), Type::UInt64, ValType::I64);
-            let is_zero = CHIRExpr::new(
-                CHIRExprKind::Binary {
-                    op: crate::ast::BinOp::Eq,
-                    left: Box::new(u_get()),
-                    right: Box::new(zero()),
-                },
-                Type::Bool, ValType::I32,
-            );
-            let rem = CHIRExpr::new(
-                CHIRExprKind::Binary {
-                    op: crate::ast::BinOp::Mod,
-                    left: Box::new(r_get()),
-                    right: Box::new(u_get()),
-                },
-                Type::UInt64, ValType::I64,
-            );
-            let sel = CHIRExpr::new(
-                CHIRExprKind::If {
-                    cond: Box::new(is_zero),
-                    then_block: crate::chir::CHIRBlock {
-                        stmts: vec![], result: Some(Box::new(zero())) },
-                    else_block: Some(crate::chir::CHIRBlock {
-                        stmts: vec![], result: Some(Box::new(rem)) }),
-                },
-                Type::UInt64, ValType::I64,
-            );
-            raw = CHIRExpr::new(
-                CHIRExprKind::Block(crate::chir::CHIRBlock {
-                    stmts: vec![
-                        crate::chir::CHIRStmt::Let { local_idx: u_l, value: u },
-                        crate::chir::CHIRStmt::Let { local_idx: r_l, value: raw },
-                    ],
-                    result: Some(Box::new(sel)),
-                }),
-                Type::UInt64, ValType::I64,
-            );
+            if let Some(fi_up) = self.func_indices.get("__random_next_upper").copied() {
+                let u = self.lower_expr(&args[0])?;
+                // upper 转为 64 位无符号值：无符号窄类型须零扩展（UInt32 高位），
+                // 有符号类型按符号扩展（调用点已保证 upper > 0）。
+                let u_ty = u.ty.clone();
+                let mut u = self.insert_cast_if_needed(u, ValType::I64);
+                if matches!(u_ty, Type::UInt8 | Type::UInt16 | Type::UInt32) {
+                    let m = match u_ty {
+                        Type::UInt8 => 0xFFi64,
+                        Type::UInt16 => 0xFFFFi64,
+                        _ => 0xFFFF_FFFFi64,
+                    };
+                    u = CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::BitAnd,
+                            left: Box::new(u),
+                            right: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(m), Type::UInt64, ValType::I64)),
+                        },
+                        Type::UInt64, ValType::I64,
+                    );
+                }
+                let (mask, signbit): (i64, i64) = match ret_ty {
+                    Type::Int8 => (0xFF, 0x80),
+                    Type::Int16 => (0xFFFF, 0x8000),
+                    Type::Int32 => (0xFFFF_FFFF, 0x8000_0000),
+                    Type::Int64 => (-1, i64::MIN),
+                    Type::UInt8 => (0xFF, 0),
+                    Type::UInt16 => (0xFFFF, 0),
+                    Type::UInt32 => (0xFFFF_FFFF, 0),
+                    Type::UInt64 => (-1, 0),
+                    _ => (0xFF, 0),
+                };
+                raw = CHIRExpr::new(
+                    CHIRExprKind::Call {
+                        func_idx: fi_up,
+                        args: vec![
+                            p,
+                            u,
+                            CHIRExpr::new(CHIRExprKind::Integer(mask), Type::UInt64, ValType::I64),
+                            CHIRExpr::new(CHIRExprKind::Integer(signbit), Type::UInt64, ValType::I64),
+                        ],
+                    },
+                    Type::UInt64, ValType::I64,
+                );
+            } else {
+                // 助手缺失时退化为 raw % upper（旧口径，防除零）。
+                let u = self.lower_expr(&args[0])?;
+                let u = self.insert_cast_if_needed(u, ValType::I64);
+                let u_l = self.alloc_local_typed("__rnd_u".into(), ValType::I64);
+                let r_l = self.alloc_local_typed("__rnd_r".into(), ValType::I64);
+                let u_get = || CHIRExpr::new(CHIRExprKind::Local(u_l), Type::UInt64, ValType::I64);
+                let r_get = || CHIRExpr::new(CHIRExprKind::Local(r_l), Type::UInt64, ValType::I64);
+                let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), Type::UInt64, ValType::I64);
+                let is_zero = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(u_get()),
+                        right: Box::new(zero()),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                let rem = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Mod,
+                        left: Box::new(r_get()),
+                        right: Box::new(u_get()),
+                    },
+                    Type::UInt64, ValType::I64,
+                );
+                let sel = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(is_zero),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![], result: Some(Box::new(zero())) },
+                        else_block: Some(crate::chir::CHIRBlock {
+                            stmts: vec![], result: Some(Box::new(rem)) }),
+                    },
+                    Type::UInt64, ValType::I64,
+                );
+                raw = CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Let { local_idx: u_l, value: u },
+                            crate::chir::CHIRStmt::Let { local_idx: r_l, value: raw },
+                        ],
+                        result: Some(Box::new(sel)),
+                    }),
+                    Type::UInt64, ValType::I64,
+                );
+            }
         }
         let out = match ret_ty {
             // Int64 需显式标注有符号类型：raw 以 UInt64 构造（供 upper 取模），

@@ -173,6 +173,11 @@ const RT_IFACE_KIND: &str = "__iface_kind";
 //   mt[mti++] 做标准 64 位 temper 输出。
 const RT_RANDOM_NEW: &str = "__random_new";
 const RT_RANDOM_NEXT: &str = "__random_next";
+// w169a：带 upper 实参的 Random 抽取（cjc 1.0.5 逐值实测口径）：
+//   __random_next_upper(ptr: i32, upper: i64, mask: i64, signbit: i64) -> i64
+//   无符号：v = nextBits(bits)（temper 值低位截断）；返回 v % upper（无阈值）。
+//   有符号：v 的符号位为 1 时重抽；否则 v % upper。
+const RT_RANDOM_NEXT_UPPER: &str = "__random_next_upper";
 // w168a：@OverflowWrapping 下的整数幂（平方-乘，i64 乘法自然模 2^64 回绕）。
 const RT_POW_I64_WRAP: &str = "__pow_i64_wrap";
 // 构造器 magic（HashMap @28 / HashSet @40 / ArrayList modCount@12 高字节）。
@@ -444,6 +449,8 @@ const RT_NAMES: &[&str] = &[
     RT_RANDOM_NEW, RT_RANDOM_NEXT,
     // w168a：@OverflowWrapping 整数幂（追加于末尾；lower.rs 镜像须同步）
     RT_POW_I64_WRAP,
+    // w169a：Random 带 upper 实参抽取（追加于末尾；lower.rs 镜像须同步）
+    RT_RANDOM_NEXT_UPPER,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1483,6 +1490,8 @@ impl CHIRCodeGen {
             (RT_RANDOM_NEXT, vec![ValType::I32]),
             // w168a：@OverflowWrapping 整数幂 (base: i64, exp: i64) → i64
             (RT_POW_I64_WRAP, vec![ValType::I64, ValType::I64]),
+            // w169a：Random 带 upper 抽取 (ptr: i32, upper/mask/signbit: i64) → i64
+            (RT_RANDOM_NEXT_UPPER, vec![ValType::I32, ValType::I64, ValType::I64, ValType::I64]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -2389,6 +2398,14 @@ impl CHIRCodeGen {
         // w168a: __pow_i64_wrap (base: i64, exp: i64) → i64（复用 i64×i64→i64）
         functions.function(ty_i64i64_i64);
         rt_type_indices.push(ty_i64i64_i64);
+        // w169a: __random_next_upper (ptr: i32, upper/mask/signbit: i64) → i64
+        let ty_rnd_upper = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::I64, ValType::I64, ValType::I64],
+            vec![ValType::I64],
+        );
+        functions.function(ty_rnd_upper);
+        rt_type_indices.push(ty_rnd_upper);
         rt_type_indices
     }
 
@@ -2669,6 +2686,10 @@ impl CHIRCodeGen {
         codes.function(&Self::build_rt_random_next());
         // w168a：@OverflowWrapping 整数幂（顺序须与 RT_NAMES 尾部一致）
         codes.function(&Self::build_rt_pow_i64_wrap());
+        // w169a：Random 带 upper 实参抽取（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&Self::build_rt_random_next_upper(
+            self.func_indices[RT_RANDOM_NEXT],
+        ));
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -6776,6 +6797,52 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalSet(2));
         f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::End);
+        f
+    }
+
+    /// w169a: `__random_next_upper(ptr: i32, upper: i64, mask: i64, signbit: i64) -> i64`
+    /// —— cjc 1.0.5 带 upper 实参的 Random 方法逐值口径（1200+ 行实测拟合）：
+    ///   无符号：v = nextBits(bits)（temper 值低位截断，mask 见调用点）；
+    ///           返回 v % upper（**无** rejection 阈值——新版 stdlib 源码中的
+    ///           threshold 公式在 1.0.5 并未生效）。
+    ///   有符号：v 符号位（signbit）为 1 时重新抽取；否则返回 v % upper。
+    ///   upper == 0 返回 0（cjc 抛 IllegalArgumentException，登记差异）。
+    fn build_rt_random_next_upper(next_idx: u32) -> wasm_encoder::Function {
+        // params: 0=ptr(i32) 1=upper(i64) 2=mask(i64) 3=signbit(i64)
+        // locals: 4=v(i64)
+        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I64)]);
+        // if upper == 0 { return 0 }
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I64Eqz);
+        f.instruction(&Instruction::If(wasm_encoder::BlockType::Result(ValType::I64)));
+        f.instruction(&Instruction::I64Const(0));
+        f.instruction(&Instruction::Else);
+        // block (result i64) { loop { ... } }
+        f.instruction(&Instruction::Block(wasm_encoder::BlockType::Result(ValType::I64)));
+        f.instruction(&Instruction::Loop(wasm_encoder::BlockType::Empty));
+        // v = next(ptr) & mask
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Call(next_idx));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I64And);
+        f.instruction(&Instruction::LocalSet(4));
+        // if (v & signbit) != 0 { continue }
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I64And);
+        f.instruction(&Instruction::I64Eqz);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::BrIf(0));
+        // return v % upper（无符号取模）
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I64RemU);
+        f.instruction(&Instruction::Br(1));
+        f.instruction(&Instruction::End); // loop
+        f.instruction(&Instruction::I64Const(0)); // unreachable
+        f.instruction(&Instruction::End); // block
+        f.instruction(&Instruction::End); // if
+        f.instruction(&Instruction::End); // function
         f
     }
 

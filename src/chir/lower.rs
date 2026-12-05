@@ -2605,6 +2605,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // w168a：@OverflowWrapping 整数幂
         // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__pow_i64_wrap",
+        // w169a：Random 带 upper 实参抽取
+        // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__random_next_upper",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
