@@ -372,13 +372,17 @@ impl TypeInferenceContext {
             if imp.wildcard {
                 continue;
             }
+            // w174a：`Import.alias` 仅在独立 `import a.b as q` 时是包别名；
+            // 分组项别名编码（含 \u{1}）不能当作包标识符。
+            let plain_alias = imp
+                .alias
+                .as_deref()
+                .filter(|a| !a.contains('\u{1}'))
+                .map(|s| s.to_string());
             // `import a.b` / `import a.b as q`：绑定末段或别名 → 声明包 `a.b`。
             if !imp.module_path.is_empty() {
                 let canon = imp.module_path.join(".");
-                let ident = imp
-                    .alias
-                    .clone()
-                    .or_else(|| imp.module_path.last().cloned());
+                let ident = plain_alias.or_else(|| imp.module_path.last().cloned());
                 if let Some(ident) = ident {
                     if pkg_like(&ident) {
                         pkg_idents.insert(ident.clone());
@@ -386,24 +390,27 @@ impl TypeInferenceContext {
                     }
                 }
             }
-            if let Some(a) = &imp.alias {
-                if pkg_like(a) && !pkg_alias_canon.contains_key(a) {
-                    pkg_idents.insert(a.clone());
-                }
-            } else if let Some(last) = imp.module_path.last() {
-                if pkg_like(last) {
-                    pkg_idents.insert(last.clone());
-                }
-            }
-            // 分组导入 `import {p1, p2, p3.f as g}`：无点且小写开头的项为包绑定。
+            // 分组导入 `import {p1, p2 as q, p3.f as g}`：无点且小写开头的裸项
+            // 为包绑定；`p1 as q` 只绑定别名 q（→ 声明包 p1）。
             if imp.module_path.is_empty() {
                 if let Some(items) = &imp.items {
+                    let pairs = crate::pipeline::grouped_item_alias_pairs(imp.alias.as_deref());
+                    let aliased: std::collections::HashSet<&str> = pairs
+                        .iter()
+                        .flat_map(|(o, a)| [o.as_str(), a.as_str()])
+                        .collect();
                     for it in items {
-                        if !it.contains('.') && pkg_like(it) {
+                        if !it.contains('.') && pkg_like(it) && !aliased.contains(it.as_str()) {
                             pkg_idents.insert(it.clone());
                             pkg_alias_canon
                                 .entry(it.clone())
                                 .or_insert_with(|| it.clone());
+                        }
+                    }
+                    for (orig, alias) in &pairs {
+                        if !orig.contains('.') && pkg_like(orig) {
+                            pkg_idents.insert(alias.clone());
+                            pkg_alias_canon.insert(alias.clone(), orig.clone());
                         }
                     }
                 }
