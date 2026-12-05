@@ -18250,6 +18250,25 @@ impl<'a> LoweringContext<'a> {
                             )));
                         }
                     }
+                    // w181a：接口静态类型（Iterable/Collection 族）接收者的
+                    // `toArray()`。内建 RT 容器（ArrayList/HashSet/原生数组）经
+                    // `__iface_iter_array` 物化元素快照 `[len][elems…]` 原生数组
+                    // （与 ArrayList.toArray 同布局）。供 Collection.toArray() 与
+                    // pipeline_array_view 的 LHS 桥接（Iterable 的 `|> map/count`
+                    // 先合成 `toArray()` 视图）使用；此前无此臂 → 落通用零值，
+                    // 产出空数组。
+                    "toArray" if args.is_empty()
+                        && matches!(obj_ty, Type::Struct(n, _)
+                            if matches!(n.as_str(),
+                                "Iterable" | "ReadOnlyIterable" | "Collection"
+                                    | "ReadOnlyCollection" | "EquatableCollection")
+                                && !self.is_user_declared_type_name(n)) =>
+                    {
+                        if let Type::Struct(_, a) = obj_ty {
+                            let elem = a.first().cloned().unwrap_or(Type::Int64);
+                            return Ok(Some(self.lower_iface_to_array(object, &elem)?));
+                        }
+                    }
                     // w65d: ArrayList.toArray() → 新原生数组。
                     "toArray" if args.is_empty()
                         && matches!(obj_ty, Type::Struct(n, _) if n == "ArrayList") =>
@@ -21333,6 +21352,37 @@ impl<'a> LoweringContext<'a> {
         Ok(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(new_get())) }),
             Type::Struct("ArrayList".to_string(), vec![elem_ty.clone()]), ValType::I32,
+        ))
+    }
+
+    /// w181a：接口静态类型（Iterable/Collection 族）接收者的 `toArray()`。
+    /// 内建 RT 容器（ArrayList/HashSet/原生数组）经 `__iface_iter_array` 物化
+    /// 元素快照数组 `[len][elems…]`（与 ArrayList.toArray 及 pipeline_array_view
+    /// 期望的原生数组布局一致）。用户类实现者的虚派发由调用点 ladder 负责，
+    /// 本臂仅覆盖无用户实现者的 RT 容器接口值。
+    fn lower_iface_to_array(
+        &mut self,
+        object: &Expr,
+        elem_ty: &crate::ast::Type,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let arr_ty = Type::Array(Box::new(elem_ty.clone()));
+        let Some(&fi) = self.func_indices.get("__iface_iter_array") else {
+            return Ok(CHIRExpr::new(CHIRExprKind::Nop, arr_ty, ValType::I32));
+        };
+        let esize = match elem_ty.to_wasm() {
+            ValType::I64 | ValType::F64 => 8i64,
+            _ => 4i64,
+        };
+        let recv = self.lower_expr(object)?;
+        let recv = self.insert_cast_if_needed(recv, ValType::I32);
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: fi, args: vec![
+                recv,
+                CHIRExpr::new(CHIRExprKind::Integer(esize), Type::Int32, ValType::I32),
+                CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+            ] },
+            arr_ty, ValType::I32,
         ))
     }
 
@@ -35017,6 +35067,29 @@ impl<'a> LoweringContext<'a> {
         }
         // w74d：结构体实现者候选已在上面合并进 cands；若仍为空，走下方静态回退。
         if cands.is_empty() {
+            // w181a：内置迭代接口（Iterable/Collection 族）的静态类型接收者，
+            // 运行期对象是**无 RTTI 头的内建 RT 容器**（ArrayList/HashSet/原生
+            // 数组），程序内不存在任何用户类/结构体实现者，故上面无法收集到
+            // 候选。此前直接落下方 `resolve_class_method(static_cls, …)?` 返回
+            // None —— for-in / `.iterator()` 降级为默认数组路径读容器头，
+            // 产出垃圾/空迭代（`let it: Iterable<Int64> = ArrayList(…)` 实测）。
+            // 这些接口的 iterator() 已有 RT 兜底臂（`__iface_iter_array` 物化
+            // 元素快照 + 包装内建迭代器对象），在无候选分支先行取用，与
+            // getVertexOrdering（存在用户 wrapper 候选、走 type-id ladder 兜底）
+            // 保持同一运行期协议。仅限定 iterator/iter，避免改变 size/isEmpty 等
+            // 既有通道的代码发射。
+            let iterable_family = matches!(
+                static_cls,
+                "Iterable" | "ReadOnlyIterable" | "Collection" | "ReadOnlyCollection"
+                    | "EquatableCollection"
+            );
+            if iterable_family && (method == "iterator" || method == "iter") && arity == 1 {
+                if let Some(rt) = self.builtin_iface_rt_fallback(
+                    static_cls, static_args, method, &call_args, is_unit_ret,
+                ) {
+                    return Some(rt);
+                }
+            }
             // 非层次类型（如 struct）或静态类型自身有实现：回退静态调用
             let (fi, _) = self.resolve_class_method(static_cls, method, arity)?;
             return Some(CHIRExpr::new(

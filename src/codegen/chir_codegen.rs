@@ -18926,8 +18926,28 @@ impl CHIRCodeGen {
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(8, 2)));
         f.instruction(&LocalSet(5));
+        // w181a：ArrayList 构造器 magic（modCount@12 高字节 = 0x4C，见
+        // emit_arraylist_new / __iface_kind）。ArrayList 初始容量为 16（2 的幂），
+        // 恰好满足下方 HashSet 壳启发式（cap∈[16,65536] 且为 2 的幂）→ 此前被
+        // 误判为 HashSet 交给 __hashset_iter_array 扫桶，产出空/异常迭代。
+        // is_list = (load(obj+12) & 0xFF000000) == 0x4C000000 && obj+16<=membytes，
+        // 命中时跳过 HashSet 臂，落到 ArrayList 快照臂。
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(12, 2)));
+        f.instruction(&I32Const(IFACE_MAGIC_LIST_MASK));
+        f.instruction(&I32And);
+        f.instruction(&I32Const(IFACE_MAGIC_LIST_VAL));
+        f.instruction(&I32Eq);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(16));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(10));
+        f.instruction(&I32LeU);
+        f.instruction(&I32And);
+        f.instruction(&LocalSet(11));
         // ok = cap>=16 && cap<=65536 && cap!=0 && (cap&(cap-1))==0 && len<=cap
         //      && obj+8 <= membytes（HashSet 壳启发式，与 __hashset_iter_array 一致）
+        //      && !is_list（w181a：排除 ArrayList 构造器 magic 的 2 的幂容量误判）
         f.instruction(&LocalGet(4));
         f.instruction(&I32Const(16));
         f.instruction(&I32GeU);
@@ -18955,6 +18975,10 @@ impl CHIRCodeGen {
         f.instruction(&I32Add);
         f.instruction(&LocalGet(10));
         f.instruction(&I32LeU);
+        f.instruction(&I32And);
+        // w181a：排除 ArrayList 构造器 magic 的 2 的幂容量误判（见上）。
+        f.instruction(&LocalGet(11));
+        f.instruction(&I32Eqz);
         f.instruction(&I32And);
         f.instruction(&LocalSet(9));
         // if ok → 委派 __hashset_iter_array
