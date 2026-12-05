@@ -1692,6 +1692,12 @@ struct Checker<'a> {
     /// 形态拒收——这类变量在既有推断中退化为 Unknown，但 cjc 1.0.5 明确拒绝
     /// `s.size()`（size 是属性）。每个函数开始时清空。
     cur_array_vars: HashSet<String>,
+    /// w182a：当前函数内静态标注为 `Iterable<T>` 的变量名 → 元素类型（Ty）。
+    /// cjc 1.0.5 中 `Iterable<T>` 接口**没有** `toArray()` / `size` 成员
+    /// （`'toArray' is not a member of interface 'Iterable<Int64>'`）。此前
+    /// cjwasm 对接口接收者成员保守放行（false-accept）。本表用于在零套件触发
+    /// 的前提下收紧该形态，文案对齐 cjc。每个函数开始时清空。
+    cur_iterable_ann: HashMap<String, Ty>,
     /// b139b：当前正在检查的类的字段名 → 声明类型参数名（`var v: T`）。
     /// 方法/构造器体内字段读取（不带 `this.`）同样按类型参数 T 参与
     /// 无上界泛型运算符核验。进入类检查时设置，退出恢复。
@@ -3950,6 +3956,7 @@ pub(crate) fn check_program_with_cross(
         cur_user_ty_args: HashMap::new(),
         cur_iter_result_vars: HashMap::new(),
         cur_array_vars: HashSet::new(),
+        cur_iterable_ann: HashMap::new(),
         cur_class_field_tps: HashMap::new(),
         cur_array_elem_tps: HashMap::new(),
         coalesce_print_ctx: 0,
@@ -10979,6 +10986,8 @@ impl<'a> Checker<'a> {
         self.cur_iter_result_vars.clear();
         // w144a：数组/切片视图绑定表同样按函数作用域重置。
         self.cur_array_vars.clear();
+        // w182a：Iterable<T> 标注表按函数作用域重置。
+        self.cur_iterable_ann.clear();
         // w98c(NS12 推广)：类型参数变量表按函数作用域重置，避免前一方法的
         // 同名形参（`x: T`）在另一方法体的同名无类型变量上误触发。
         self.tp_vars.clear();
@@ -11021,6 +11030,13 @@ impl<'a> Checker<'a> {
                 if let Type::Struct(name, _) = &p.ty {
                     if let Some(kind) = container_kind_of_name(name) {
                         self.cur_cont_tys.insert(p.name.clone(), kind.to_string());
+                    }
+                }
+                // w182a：登记 `it: Iterable<T>` 形参的元素类型（成员存在性核验）。
+                if let Type::Struct(name, args) = &p.ty {
+                    if name == "Iterable" && args.len() == 1 {
+                        let et = self.ty_of_ann(&args[0]);
+                        self.cur_iterable_ann.insert(p.name.clone(), et);
                     }
                 }
                 // w115a：登记形参的泛型容器 AST 类型（保留完整类型实参），
@@ -11263,6 +11279,18 @@ impl<'a> Checker<'a> {
                     if let Some(kind) = self.container_kind_from(ty.as_ref(), value) {
                         self.cur_cont_tys.insert(bn.clone(), kind.to_string());
                     }
+                    // w182a：登记 `let/var it: Iterable<T>` 的元素类型（成员存在性核验）。
+                    match ty.as_ref() {
+                        Some(Type::Struct(name, args))
+                            if name == "Iterable" && args.len() == 1 =>
+                        {
+                            let et = self.ty_of_ann(&args[0]);
+                            self.cur_iterable_ann.insert(bn.clone(), et);
+                        }
+                        _ => {
+                            self.cur_iterable_ann.remove(bn);
+                        }
+                    }
                     // w115a：登记绑定的泛型容器 AST 类型（保留完整类型实参），
                     // 供后续调用实参的泛型实参不变性判定。
                     if let Some(gt) = self.generic_ann_from(ty.as_ref(), value) {
@@ -11430,6 +11458,18 @@ impl<'a> Checker<'a> {
                     // w97c(NS11)：登记容器种类，供成员名核验。
                     if let Some(kind) = self.container_kind_from(ty.as_ref(), value) {
                         self.cur_cont_tys.insert(bn.clone(), kind.to_string());
+                    }
+                    // w182a：登记 `let/var it: Iterable<T>` 的元素类型（成员存在性核验）。
+                    match ty.as_ref() {
+                        Some(Type::Struct(name, args))
+                            if name == "Iterable" && args.len() == 1 =>
+                        {
+                            let et = self.ty_of_ann(&args[0]);
+                            self.cur_iterable_ann.insert(bn.clone(), et);
+                        }
+                        _ => {
+                            self.cur_iterable_ann.remove(bn);
+                        }
                     }
                     // w115a：登记绑定的泛型容器 AST 类型（保留完整类型实参），
                     // 供后续调用实参的泛型实参不变性判定。
@@ -17895,6 +17935,31 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// w182a：`Iterable<T>` 接口接收者上的不存在成员核验。cjc 1.0.5 中
+    /// `Iterable<T>` 仅有 `iterator()`；`toArray()`（Collection 才有）与 `size`
+    /// 均报 `'X' is not a member of interface 'Iterable<T>'`。此前 cjwasm 对
+    /// 接口接收者成员保守放行（false-accept）。仅对显式 `Iterable<T>` 标注的
+    /// 局部/形参生效；用户同单元定义同名 `Iterable` 类型时放行（保守）。
+    fn check_iterable_absent_member(&mut self, object: &Expr, method: &str) {
+        if !matches!(method, "toArray" | "size") {
+            return;
+        }
+        let Expr::Var(n) = object else {
+            return;
+        };
+        let Some(elem) = self.cur_iterable_ann.get(n).cloned() else {
+            return;
+        };
+        if self.type_names.contains("Iterable") {
+            return;
+        }
+        self.err(format!(
+            "'{}' is not a member of interface 'Iterable<{}>'",
+            method,
+            elem.name()
+        ));
+    }
+
     fn check_container_member_exists(&mut self, object: &Expr, method: &str) {
         let Some(kind) = self.receiver_container_kind(object) else {
             return;
@@ -19031,6 +19096,8 @@ impl<'a> Checker<'a> {
                 self.check_container_member_exists(object, method);
                 // w143b：String 迭代器结果（lines/runes/iterator）无 size 成员。
                 self.check_iterator_absent_member(object, method);
+                // w182a：`Iterable<T>` 接收者无 toArray()/size 成员（cjc 拒收）。
+                self.check_iterable_absent_member(object, method);
                 // w141a：内建 String 方法的实参元数/类型核验（cjc 1.0.5 实测
                 // 签名矩阵）。此前 `removePrefix("a","b")` / `removePrefix(1)` /
                 // `trimStart(1)` 等落入未知方法占位被接受（b140c_n03/n06/n07）。
@@ -19704,6 +19771,8 @@ impl<'a> Checker<'a> {
                 // w143b：String 迭代器结果（lines/runes/iterator）无 size 属性
                 // （b142b_p22：`let v = "a\nb".lines(); v.size`）。
                 self.check_iterator_absent_member(object, field);
+                // w182a：`Iterable<T>` 接收者无 size 成员（cjc 拒收）。
+                self.check_iterable_absent_member(object, field);
                 // 2.1.11.2：枚举构造值上访问构造器（`A(0).B`）非法。
                 self.check_enum_ctor_member(object, field);
                 // 2.1.4(2)：Unit 类型未定义成员访问运算符 '.'。
@@ -22651,6 +22720,19 @@ impl<'a> Checker<'a> {
                         self.err(
                             "管道运算符 '|>' 的右操作数 'count()' 调用缺少参数：count 需 Iterable 实参（cjc 拒收空参数柯里化；应写 x |> count）".to_string(),
                         );
+                    }
+                }
+                // w182a：std.collection 1.0.5 **未声明** `sum`；cjc 对 `x |> sum`
+                // 报 `undeclared identifier 'sum'`（w179a cjc 实测）。此前 cjwasm
+                // 对未知名保守接受（false-accept）。仅当无同名用户函数/局部/全局
+                // 绑定时拒收，文案对齐 cjc。
+                if let Expr::Var(n) = right {
+                    if n == "sum"
+                        && !self.funcs.contains_key(n.as_str())
+                        && !self.scopes.iter().any(|s| s.contains_key(n.as_str()))
+                        && !self.globals.contains_key(n.as_str())
+                    {
+                        self.err(format!("undeclared identifier '{}'", n));
                     }
                 }
                 match right {
