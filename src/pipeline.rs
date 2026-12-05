@@ -1934,9 +1934,31 @@ struct TypeRenamer<'a> {
     imports: &'a HashMap<String, String>,
     /// 全局「(声明包全名, 原名) → 别名」（`pkg.Type` 限定引用）。
     global: &'a HashMap<(String, String), String>,
+    /// 本包内「碰撞类型别名原名 → 目标类型」（w173a：类型位置直接内联目标，
+    /// 避免带 `$` 的别名名在 let 声明的直译类型未展开）。
+    alias_local: &'a HashMap<String, crate::ast::Type>,
+    /// 全局「(声明包全名, 别名原名) → 目标类型」。
+    alias_global: &'a HashMap<(String, String), crate::ast::Type>,
 }
 
 impl<'a> TypeRenamer<'a> {
+    /// w173a：类型别名目标是否含泛型参数（含则无法在无实参处直接内联）。
+    fn ty_has_type_param(t: &crate::ast::Type) -> bool {
+        use crate::ast::Type::*;
+        match t {
+            TypeParam(_) => true,
+            Array(x) | VArray(x, _) | Option(x) | Slice(x) => Self::ty_has_type_param(x),
+            Result(a, b) | Map(a, b) => Self::ty_has_type_param(a) || Self::ty_has_type_param(b),
+            Tuple(xs) => xs.iter().any(Self::ty_has_type_param),
+            Function { params, ret } => {
+                params.iter().any(Self::ty_has_type_param)
+                    || ret.as_ref().as_ref().map_or(false, Self::ty_has_type_param)
+            }
+            Struct(_, args) => args.iter().any(Self::ty_has_type_param),
+            _ => false,
+        }
+    }
+
     /// 限定路径 → 别名：`["p1","C"]` / `["a","b","C"]` 形式。
     fn qualified_target(&self, path: &[String]) -> Option<String> {
         if path.len() < 2 {
@@ -1946,6 +1968,25 @@ impl<'a> TypeRenamer<'a> {
         let prefix = path[..path.len() - 1].join(".");
         let canon = self.imports.get(&prefix).cloned().unwrap_or(prefix);
         self.global.get(&(canon, last)).cloned()
+    }
+
+    /// 本包内碰撞别名的目标（`Alias` 裸引用）。
+    fn alias_local_target(&self, n: &str) -> Option<crate::ast::Type> {
+        self.alias_local.get(n).filter(|t| !Self::ty_has_type_param(t)).cloned()
+    }
+
+    /// 限定别名引用的目标（`pkg.Alias`）。
+    fn alias_global_target(&self, path: &[String]) -> Option<crate::ast::Type> {
+        if path.len() < 2 {
+            return None;
+        }
+        let last = path.last()?.clone();
+        let prefix = path[..path.len() - 1].join(".");
+        let canon = self.imports.get(&prefix).cloned().unwrap_or(prefix);
+        self.alias_global
+            .get(&(canon, last))
+            .filter(|t| !Self::ty_has_type_param(t))
+            .cloned()
     }
 
     /// 类型名（extends / implements / parents / extend.target_type 等字符串）。
@@ -1968,12 +2009,25 @@ impl<'a> TypeRenamer<'a> {
         use crate::ast::Type::*;
         match t {
             Struct(n, args) => {
+                // w173a：本包碰撞类型别名的裸引用直接内联目标类型（宽度/字面量
+                // 类型推断依赖真实类型，带 `$` 的别名名在 let 直译槽展不开）。
+                if args.is_empty() {
+                    if let Some(target) = self.alias_local_target(n) {
+                        *t = target;
+                        return;
+                    }
+                }
                 self.name(n);
                 for a in args {
                     self.ty(a);
                 }
             }
             Qualified(path) => {
+                // w173a：限定别名引用直接内联目标类型。
+                if let Some(target) = self.alias_global_target(path) {
+                    *t = target;
+                    return;
+                }
                 if let Some(nn) = self.qualified_target(path) {
                     *t = Struct(nn, Vec::new());
                 }
@@ -2023,6 +2077,16 @@ impl<'a> TypeRenamer<'a> {
     }
 
     fn func(&self, f: &mut crate::ast::Function) {
+        // w173a：结构体/枚举成员函数在解析期为顶层 `Type.method` 函数（含 static
+        // 与实例方法，见 parser `pending_struct_methods`）。类型按包改名后同步改
+        // 函数名前缀，否则 `alias.method` 派发落空。类方法前缀已由 class() 改写，
+        // 此处对已改写的 `new.method` 前缀不再命中 local（键为旧名），保持幂等。
+        if let Some(dot) = f.name.find('.') {
+            let owner = &f.name[..dot];
+            if let Some(nn) = self.local.get(owner) {
+                f.name = format!("{}.{}", nn, &f.name[dot + 1..]);
+            }
+        }
         self.constraints(&mut f.constraints);
         for p in &mut f.params {
             self.param(p);
@@ -2110,6 +2174,11 @@ impl<'a> TypeRenamer<'a> {
     }
 
     fn struct_(&self, s: &mut crate::ast::StructDef) {
+        // w173a：跨包同名结构体声明按包改名为别名（成员函数以 `S.` 前缀登记在
+        // extend 块中，由 extend_ 同步改前缀）。
+        if let Some(nn) = self.local.get(s.name.as_str()) {
+            s.name = nn.clone();
+        }
         self.constraints(&mut s.constraints);
         for f in &mut s.fields {
             self.ty(&mut f.ty);
@@ -2126,6 +2195,11 @@ impl<'a> TypeRenamer<'a> {
     }
 
     fn enum_(&self, e: &mut crate::ast::EnumDef) {
+        // w173a：跨包同名枚举声明按包改名；变体名保持不变（变体隶属枚举，
+        // CHIR `try_lower_enum_variant_member` 以别名枚举名 + 变体名派发）。
+        if let Some(nn) = self.local.get(e.name.as_str()) {
+            e.name = nn.clone();
+        }
         self.constraints(&mut e.constraints);
         for v in &mut e.variants {
             if let Some(t) = v.payload.as_mut() {
@@ -2185,7 +2259,12 @@ impl<'a> TypeRenamer<'a> {
         for x in &mut p.extends {
             self.extend_(x);
         }
-        for (_, t) in &mut p.type_aliases {
+        for (n, t) in &mut p.type_aliases {
+            // w173a：跨包同名类型别名声明按包改名（引用侧 `pkg.Alias` / 裸
+            // `Alias` 由 name()/qualified_target 同步改写）。
+            if let Some(nn) = self.local.get(n.as_str()) {
+                *n = nn.clone();
+            }
             self.ty(t);
         }
         for c in &mut p.constants {
@@ -2679,8 +2758,18 @@ fn collect_qualified_type_uses(prog: &Program, out: &mut HashSet<(String, String
     }
     fn scan_pat(p: &crate::ast::Pattern, map: &HashMap<String, String>, out: &mut HashSet<(String, String)>) {
         use crate::ast::Pattern::*;
+        // 记录 `pkg.Type` / `pkg.Enum` 限定名（结构体模式 / 枚举变体模式的属主）。
+        let mut note_qualified = |n: &str| {
+            if let Some(dot) = n.rfind('.') {
+                let prefix = n[..dot].to_string();
+                let last = n[dot + 1..].to_string();
+                let canon = map.get(&prefix).cloned().unwrap_or(prefix);
+                out.insert((canon, last));
+            }
+        };
         match p {
-            Struct { fields, .. } => {
+            Struct { name, fields } => {
+                note_qualified(name);
                 for (_, s) in fields {
                     scan_pat(s, map, out);
                 }
@@ -2690,7 +2779,8 @@ fn collect_qualified_type_uses(prog: &Program, out: &mut HashSet<(String, String
                     scan_pat(s, map, out);
                 }
             }
-            Variant { payload, .. } => {
+            Variant { enum_name, payload, .. } => {
+                note_qualified(enum_name);
                 if let Some(s) = payload {
                     scan_pat(s, map, out);
                 }
@@ -2764,6 +2854,20 @@ fn collect_qualified_type_uses(prog: &Program, out: &mut HashSet<(String, String
         });
     }
     for f in &prog.functions {
+        // w173a：顶层函数（含解析期为 `Type.method` 的 struct/enum 成员函数）的
+        // 签名类型也可能携带 `pkg.Type` 限定引用（如 `func f(a: p1.S)`），此前只扫
+        // 扫函数体使「仅签名处出现限定类型」的碰撞漏检。
+        for p in &f.params {
+            scan_ty(&p.ty, &map, out);
+        }
+        if let Some(r) = &f.return_type {
+            scan_ty(r, &map, out);
+        }
+        for c in &f.constraints {
+            for a in c.bound_args.iter().flatten() {
+                scan_ty(a, &map, out);
+            }
+        }
         scan_body(&f.body, &map, out);
     }
     for c in &prog.classes {
@@ -2823,7 +2927,20 @@ fn collect_qualified_type_uses(prog: &Program, out: &mut HashSet<(String, String
         }
     }
     for x in &prog.extends {
+        // w173a：extend 目标与成员签名中的限定类型引用。
+        if let Some(dot) = x.target_type.rfind('.') {
+            let prefix = x.target_type[..dot].to_string();
+            let last = x.target_type[dot + 1..].to_string();
+            let canon = map.get(&prefix).cloned().unwrap_or(prefix);
+            out.insert((canon, last));
+        }
         for m in &x.methods {
+            for p in &m.params {
+                scan_ty(&p.ty, &map, out);
+            }
+            if let Some(r) = &m.return_type {
+                scan_ty(r, &map, out);
+            }
             scan_body(&m.body, &map, out);
         }
     }
@@ -2836,7 +2953,7 @@ fn collect_qualified_type_uses(prog: &Program, out: &mut HashSet<(String, String
 /// class_ids、itable 键）按声明包天然区分。
 fn rename_cross_package_types(programs: &mut [Program]) {
     use std::collections::{HashMap as HMap, HashSet as HSet};
-    // 1) 每个类型名的声明包集合（类 + 接口共享类型命名空间）。
+    // 1) 每个类型名的声明包集合（类/接口/结构体/枚举/类型别名共享类型命名空间）。
     let mut owners: HMap<String, HSet<String>> = HMap::new();
     for prog in programs.iter() {
         let pkg = prog.package_name.clone().unwrap_or_default();
@@ -2848,12 +2965,51 @@ fn rename_cross_package_types(programs: &mut [Program]) {
         for it in &prog.interfaces {
             owners.entry(it.name.clone()).or_default().insert(pkg.clone());
         }
+        // w173a：结构体 / 枚举 / 类型别名与类/接口同处类型命名空间，扁平合并下
+        // 同样 last-wins（codegen `structs`/`enums` 以名为键覆盖）。
+        for s in &prog.structs {
+            if !s.name.contains('.') {
+                owners.entry(s.name.clone()).or_default().insert(pkg.clone());
+            }
+        }
+        for e in &prog.enums {
+            if !e.name.contains('.') {
+                owners.entry(e.name.clone()).or_default().insert(pkg.clone());
+            }
+        }
+        for (n, _) in &prog.type_aliases {
+            if !n.contains('.') {
+                owners.entry(n.clone()).or_default().insert(pkg.clone());
+            }
+        }
     }
-    let collisions: HSet<String> = owners
+    let mut collisions: HSet<String> = owners
         .iter()
         .filter(|(_, s)| s.len() >= 2)
         .map(|(n, _)| n.clone())
         .collect();
+    // w173a：跨类别命名冲突——同一名字在某包是类型、在另一包是顶层函数时，
+    // 扁平合并会触发「顶层名称重复或冲突（函数 与 struct，3.1(3)）」误报
+    //（各包本各自独立合法）。把该类型名纳入碰撞集，改类型名而不动函数名。
+    {
+        let mut func_owners: HMap<String, HSet<String>> = HMap::new();
+        for prog in programs.iter() {
+            let pkg = prog.package_name.clone().unwrap_or_default();
+            for f in &prog.functions {
+                if f.name.contains('.') || f.name.contains("::") || f.extern_import.is_some() {
+                    continue;
+                }
+                func_owners.entry(f.name.clone()).or_default().insert(pkg.clone());
+            }
+        }
+        for (n, tpkgs) in &owners {
+            if let Some(fpkgs) = func_owners.get(n) {
+                if fpkgs.iter().any(|fp| !tpkgs.contains(fp)) {
+                    collisions.insert(n.clone());
+                }
+            }
+        }
+    }
     if collisions.is_empty() {
         return;
     }
@@ -2882,6 +3038,8 @@ fn rename_cross_package_types(programs: &mut [Program]) {
     // 编译单元，单包/无冲突路径完全不变。
     let mut pkg_local: HMap<String, HMap<String, String>> = HMap::new();
     let mut global: HMap<(String, String), String> = HMap::new();
+    let mut alias_pkg_local: HMap<String, HMap<String, crate::ast::Type>> = HMap::new();
+    let mut alias_global: HMap<(String, String), crate::ast::Type> = HMap::new();
     for (n, pkgs) in &owners {
         if !collisions.contains(n) {
             continue;
@@ -2892,11 +3050,27 @@ fn rename_cross_package_types(programs: &mut [Program]) {
             global.insert((p.clone(), n.clone()), new);
         }
     }
+    // w173a：类型别名目标表（仅碰撞别名）。类型位置直接内联目标，规避带 `$`
+    // 的别名名在 let 声明直译槽未展开导致的宽度/字面量类型错误。
+    for prog in programs.iter() {
+        let pkg = prog.package_name.clone().unwrap_or_default();
+        for (n, t) in &prog.type_aliases {
+            if collisions.contains(n) {
+                alias_pkg_local
+                    .entry(pkg.clone())
+                    .or_default()
+                    .insert(n.clone(), t.clone());
+                alias_global.insert((pkg.clone(), n.clone()), t.clone());
+            }
+        }
+    }
     // 4) 逐文件改写声明与引用。
     for prog in programs.iter_mut() {
         let pkg = prog.package_name.clone().unwrap_or_default();
         let empty: HMap<String, String> = HMap::new();
         let local = pkg_local.get(&pkg).unwrap_or(&empty);
+        let empty_alias: HMap<String, crate::ast::Type> = HMap::new();
+        let alias_local = alias_pkg_local.get(&pkg).unwrap_or(&empty_alias);
         let mut imports = program_pkg_ident_canon(prog);
         if !pkg.is_empty() {
             imports.entry(pkg.clone()).or_insert_with(|| pkg.clone());
@@ -2908,6 +3082,8 @@ fn rename_cross_package_types(programs: &mut [Program]) {
             local,
             imports: &imports,
             global: &global,
+            alias_local,
+            alias_global: &alias_global,
         };
         r.program(prog);
     }

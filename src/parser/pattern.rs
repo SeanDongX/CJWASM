@@ -353,6 +353,74 @@ impl Parser {
                     let ty = self.parse_type()?;
                     Ok(Pattern::TypeTest { binding: name, ty })
                 } else if self.check(&Token::Dot) {
+                    // w173a：跨包限定模式 `pkg.Type.Variant[(payload)]` /
+                    // `pkg.Type { field, ... }`（首段小写包标识符，次段大写类型名）。
+                    // 此前这类模式整体退化为 `Pattern::Guard(MethodCall/Field)`，
+                    // 使跨包同名枚举/结构体的模式匹配永不命中。仅在形态确为
+                    // `.Type.Variant` / `.Type {` 时接管，其余 `.` 形态保持原 Guard。
+                    let second_ty = match self.peek_next() {
+                        Some(Token::Ident(s))
+                            if s.chars().next().map_or(false, |c| c.is_ascii_uppercase()) =>
+                        {
+                            Some(s.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(second) = second_ty {
+                        let qual = format!("{}.{}", name, second);
+                        if matches!(self.peek_at(2), Some(Token::Dot)) {
+                            let variant_kw = match self.peek_at(3) {
+                                Some(Token::Ident(v)) => Some(v.clone()),
+                                Some(Token::None) => Some("None".to_string()),
+                                Some(Token::Some) => Some("Some".to_string()),
+                                Some(Token::Ok) => Some("Ok".to_string()),
+                                Some(Token::Err) => Some("Err".to_string()),
+                                _ => None,
+                            };
+                            if let Some(variant) = variant_kw {
+                                self.advance(); // .
+                                self.advance(); // Type
+                                self.advance(); // .
+                                self.advance(); // Variant
+                                let payload = if self.check(&Token::LParen) {
+                                    self.advance();
+                                    if self.check(&Token::RParen) {
+                                        self.advance();
+                                        None
+                                    } else {
+                                        let first = self.parse_nested_pattern()?;
+                                        let pat = if self.check(&Token::Comma) {
+                                            let mut ps = vec![first];
+                                            while self.check(&Token::Comma) {
+                                                self.advance();
+                                                ps.push(self.parse_nested_pattern()?);
+                                            }
+                                            Pattern::Tuple(ps)
+                                        } else {
+                                            first
+                                        };
+                                        self.expect(Token::RParen)?;
+                                        Some(Box::new(pat))
+                                    }
+                                } else {
+                                    None
+                                };
+                                return Ok(Pattern::Variant {
+                                    enum_name: qual,
+                                    variant_name: variant,
+                                    payload,
+                                });
+                            }
+                        }
+                        if matches!(self.peek_at(2), Some(Token::LBrace)) {
+                            self.advance(); // .
+                            self.advance(); // Type
+                            self.expect(Token::LBrace)?;
+                            let fields = self.parse_pattern_fields()?;
+                            self.expect(Token::RBrace)?;
+                            return Ok(Pattern::Struct { name: qual, fields });
+                        }
+                    }
                     let base = Expr::Var(name.clone());
                     let postfix_expr = self.parse_postfix_from_expr(base)?;
                     let full_expr = self.parse_guard_binary_rest(postfix_expr)?;
