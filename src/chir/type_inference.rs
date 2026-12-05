@@ -812,6 +812,59 @@ impl TypeInferenceContext {
                 Ok(Type::Int32)
             }
 
+            // w178a：管道操作符 `e1 |> e2` ≡ `e2(e1)`，结果类型为 RHS 函数值的
+            // 返回类型。按等价调用形态复用既有推断（与 lowering 的分派一致）：
+            // 裸名 → Call；方法引用 → MethodCall；其余取 RHS 函数类型 ret。
+            Expr::Binary { op: BinOp::Pipeline, left, right } => {
+                // p12：std.collection 柯里化自由函数的结果类型与 lowering 对齐。
+                // `x |> concat(y)` → Array（元素取 x 的元素类型）；`x |> collectArray`
+                // 且 x 为 Array 时为 x 自身类型。
+                if let Expr::Call { name, args, named_args, .. } = right.as_ref() {
+                    if name == "concat" && args.len() == 1 && named_args.is_empty() {
+                        if let Ok(Type::Array(e)) = self.infer_expr(left) {
+                            return Ok(Type::Array(e));
+                        }
+                    }
+                }
+                if let Expr::Var(n) = right.as_ref() {
+                    if n == "collectArray" {
+                        let lt = self.infer_expr(left)?;
+                        if matches!(lt, Type::Array(_)) {
+                            return Ok(lt);
+                        }
+                    }
+                }
+                let equiv = match right.as_ref() {
+                    Expr::Var(name) => Some(Expr::Call {
+                        name: name.clone(),
+                        type_args: None,
+                        args: vec![left.as_ref().clone()],
+                        named_args: vec![],
+                    }),
+                    Expr::Field { object, field } => Some(Expr::MethodCall {
+                        object: object.clone(),
+                        method: field.clone(),
+                        args: vec![left.as_ref().clone()],
+                        named_args: vec![],
+                        type_args: None,
+                        optional: false,
+                    }),
+                    _ => None,
+                };
+                match equiv {
+                    Some(e) => self.infer_expr(&e),
+                    None => {
+                        let rt = self.infer_expr(right)?;
+                        Ok(match rt {
+                            Type::Function { ret, .. } => {
+                                ret.as_ref().as_ref().cloned().unwrap_or(Type::Unit)
+                            }
+                            _ => Type::Int64,
+                        })
+                    }
+                }
+            }
+
             // 二元运算
             Expr::Binary { op, left, right } => {
                 let left_ty = self.infer_expr(left)?;
@@ -2675,12 +2728,17 @@ impl TypeInferenceContext {
                 continue;
             }
             all.push(sig.return_ty.clone());
-            let ok = sig.params.iter().zip(arg_tys.iter()).all(|(p, a)| match (p, a) {
-                (Type::Struct(pn, _), Type::Struct(an, _)) => pn == an,
-                (Type::Struct(_, _), _) | (_, Type::Struct(_, _)) => false,
-                (Type::TypeParam(_), _) => false,
-                _ => p == a,
-            });
+            // w178a：形参/实参匹配必须递归比较结构体类型实参。此前 `Struct(pn,_)`
+            // 只看外层名（`Option` 对 `Option`），使 `unwrap1$Int64`（形参
+            // Option<Int64>）与 `unwrap1$Option_Int64`（形参 Option<Option<Int64>>）
+            // 对实参 Option<Option<Int64>> 同时“匹配”，strict 候选数 2 → 返回
+            // None → 嵌套泛型调用结果被推断为 Int32，外层 `unwrap1(unwrap1(o))`
+            // 无法解析实例（opt06）。
+            let ok = sig
+                .params
+                .iter()
+                .zip(arg_tys.iter())
+                .all(|(p, a)| Self::specialized_sig_compatible(p, a));
             if ok {
                 strict.push(sig.return_ty.clone());
             }
@@ -2695,6 +2753,36 @@ impl TypeInferenceContext {
             return all.pop();
         }
         None
+    }
+
+    /// w178a：单态化签名形参与实参静态类型的递归兼容判定（用于
+    /// `infer_specialized_call_return` 的 strict 候选筛选）。结构体按名字 +
+    /// 逐类型实参递归比较；`Option<T>` 糖形态与 `Struct("Option",[T])` 同义；
+    /// TypeParam 不视为匹配（未知不参与判定）。
+    fn specialized_sig_compatible(p: &Type, a: &Type) -> bool {
+        match (p, a) {
+            (Type::TypeParam(_), _) => false,
+            (Type::Struct(pn, pa), Type::Struct(an, aa)) => {
+                pn == an
+                    && pa.len() == aa.len()
+                    && pa.iter().zip(aa.iter())
+                        .all(|(x, y)| Self::specialized_sig_compatible(x, y))
+            }
+            (Type::Option(x), Type::Struct(an, aa)) if an == "Option" && aa.len() == 1 => {
+                Self::specialized_sig_compatible(x, &aa[0])
+            }
+            (Type::Struct(pn, pa), Type::Option(y)) if pn == "Option" && pa.len() == 1 => {
+                Self::specialized_sig_compatible(&pa[0], y)
+            }
+            (Type::Option(x), Type::Option(y)) => Self::specialized_sig_compatible(x, y),
+            (Type::Array(x), Type::Array(y)) => Self::specialized_sig_compatible(x, y),
+            (Type::Tuple(xs), Type::Tuple(ys)) => {
+                xs.len() == ys.len()
+                    && xs.iter().zip(ys.iter())
+                        .all(|(x, y)| Self::specialized_sig_compatible(x, y))
+            }
+            _ => p == a,
+        }
     }
 
     fn resolve_type_names(name: &str, type_args: &[Type]) -> Vec<String> {

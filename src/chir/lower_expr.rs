@@ -5885,9 +5885,80 @@ impl<'a> LoweringContext<'a> {
                 }
             }
 
-            // 管道操作符 a |> f：语义等同 f(a)，但涉及 iterator/closure 等尚不支持的特性
-            Expr::Binary { op: crate::ast::BinOp::Pipeline, .. } => {
-                CHIRExprKind::Nop
+            // w178a：管道操作符 `e1 |> e2` ≡ 应用求值后的 RHS 函数值：`e2(e1)`。
+            // cjc 1.0.5 语义（4.22.2）：先求值 e2 得到函数类型值，再以 e1 为唯一
+            // 实参调用；**不是**把 e1 注入 e2 的实参列表（`x |> f(args)` 只有当
+            // `f(args)` 自身求出函数值时合法）。此前整条表达式降为 Nop（丢弃
+            // LHS 求值、无输出/零值）。
+            // 分派：
+            //  - RHS 裸名（顶层函数/重载裸名/局部函数值）→ 等价 `Expr::Call`，
+            //    复用既有直调/重载决议/泛型特化/闭包 call_indirect 全部分派；
+            //  - RHS 方法引用 `p.m` → 等价 `Expr::MethodCall`（bound method 直调，
+            //    复用接收者类型解析与虚派发）；若该名字实为函数类型字段则走间接调用；
+            //  - 其余（lambda / 返回函数的调用 / 函数值字段/下标等）→ 等价
+            //    `Expr::Invoke`，复用闭包/函数值 call_indirect 降级。
+            // 说明：改写后的节点严格小于原节点（去掉 Pipeline 层），递归终止；
+            // 且 lambda/funcval thunk 的收集（lower.rs 的 AST 遍历）在 lowering 前
+            // 已完成，RHS 子树本就包含在原 AST 中，扫描不受影响。
+            Expr::Binary { op: crate::ast::BinOp::Pipeline, left, right } => {
+                // p12：std.collection 的柯里化自由函数 `concat(that)` 与收集器
+                // `collectArray`。二者是语料最常见的 pipe 形态（`v |> concat([0])
+                // |> collectArray`）。对原生 Array 形态直接降级：`x |> concat(y)`
+                // 等价 `concat(y)(x)` = `y` 在前、`x` 在后拼接（见 std API
+                // concatLogic：concat(itT1)(itT2) 与 itT1 ++ itT2 等值）；
+                // `x |> collectArray` 且 x 已是 Array 时等价恒等。
+                // 仅当不存在同名用户顶层函数时接管，避免遮蔽用户柯里化函数。
+                if let Some(e) = self.try_lower_pipeline_std_free(left, right)? {
+                    return Ok(e);
+                }
+                match right.as_ref() {
+                    Expr::Var(name) => {
+                        let call = Expr::Call {
+                            name: name.clone(),
+                            type_args: None,
+                            args: vec![left.as_ref().clone()],
+                            named_args: vec![],
+                        };
+                        return self.lower_expr(&call);
+                    }
+                    Expr::Field { object, field } => {
+                        let recv_ty = self
+                            .expr_static_ast_ty(object)
+                            .or_else(|| self.type_ctx.infer_expr(object).ok());
+                        let is_method = match &recv_ty {
+                            Some(t @ crate::ast::Type::Struct(cls, _)) => {
+                                let dispatch = self.dispatch_class_name(t, cls);
+                                self.resolve_class_method(&dispatch, field, 2).is_some()
+                            }
+                            _ => false,
+                        };
+                        if is_method {
+                            let mc = Expr::MethodCall {
+                                object: object.clone(),
+                                method: field.clone(),
+                                args: vec![left.as_ref().clone()],
+                                named_args: vec![],
+                                type_args: None,
+                                optional: false,
+                            };
+                            return self.lower_expr(&mc);
+                        }
+                        let inv = Expr::Invoke {
+                            callee: Box::new(right.as_ref().clone()),
+                            args: vec![left.as_ref().clone()],
+                            named_args: vec![],
+                        };
+                        return self.lower_expr(&inv);
+                    }
+                    _ => {
+                        let inv = Expr::Invoke {
+                            callee: Box::new(right.as_ref().clone()),
+                            args: vec![left.as_ref().clone()],
+                            named_args: vec![],
+                        };
+                        return self.lower_expr(&inv);
+                    }
+                }
             }
 
             // !in 运算符：a !in b → !(b.contains(a))
@@ -29636,6 +29707,53 @@ impl<'a> LoweringContext<'a> {
             Type::Array(Box::new(elem)), ValType::I32,
         ))
     }
+
+    /// w178a：pipe RHS 为 std.collection 柯里化自由函数 `concat(that)` /
+    /// 收集器 `collectArray` 时的直接降级（见 Pipeline 分支注释）。
+    /// 仅处理原生 Array 形态；其余返回 None 走通用分派。
+    fn try_lower_pipeline_std_free(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<Option<CHIRExpr>, String> {
+        // 用户定义了同名顶层函数时不接管（理应走用户函数值）。
+        let has_user_fn = |this: &Self, name: &str| {
+            this.func_indices.contains_key(name)
+                || this.func_indices.keys().any(|k| {
+                    k.strip_prefix(name)
+                        .map_or(false, |rest| rest.starts_with('$'))
+                })
+        };
+        let left_ty = self
+            .expr_static_ast_ty(left)
+            .or_else(|| self.type_ctx.infer_expr(left).ok());
+        match right {
+            // `x |> collectArray`：x 已是 Array，收集结果即其元素序列。
+            Expr::Var(n) if n == "collectArray" && !has_user_fn(self, n) => {
+                if matches!(left_ty, Some(Type::Array(_))) {
+                    return Ok(Some(self.lower_expr(left)?));
+                }
+            }
+            // `x |> concat(that)`：等价 `that ++ x`（concat(that)(x)）。
+            Expr::Call { name, args, named_args, .. }
+                if name == "concat"
+                    && args.len() == 1
+                    && named_args.is_empty()
+                    && !has_user_fn(self, name) =>
+            {
+                let that_ty = self
+                    .expr_static_ast_ty(&args[0])
+                    .or_else(|| self.type_ctx.infer_expr(&args[0]).ok());
+                if let (Some(Type::Array(_)), Some(Type::Array(_))) = (&left_ty, &that_ty) {
+                    let that = that_ty.unwrap();
+                    return Ok(Some(self.lower_array_concat(&args[0], &that, left)?));
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
     fn lower_array_concat(
         &mut self,
         object: &Expr,
@@ -40904,19 +41022,38 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_pipeline_nop() {
-        let type_ctx = TypeInferenceContext::new();
-        let fi = HashMap::new(); let fp = HashMap::new();
+    fn test_lower_pipeline_call() {
+        // w178a：`1 |> f` 语义 = `f(1)`。RHS 裸名解析到 arity-1 顶层函数时
+        // 降级为直接调用（不再是 Nop）。
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.functions.insert(
+            "inc$1".into(),
+            crate::chir::type_inference::FunctionSignature {
+                name: "inc".into(),
+                params: vec![Type::Int64],
+                return_ty: Type::Int64,
+            },
+        );
+        let mut fi = HashMap::new();
+        fi.insert("inc$1".to_string(), 7u32);
+        let fp = HashMap::new();
         let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
         let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
 
         let expr = Expr::Binary {
             op: crate::ast::BinOp::Pipeline,
             left: Box::new(Expr::Integer(1)),
-            right: Box::new(Expr::Var("f".into())),
+            right: Box::new(Expr::Var("inc".into())),
         };
         let chir = ctx.lower_expr(&expr).unwrap();
-        assert!(matches!(chir.kind, CHIRExprKind::Nop));
+        match &chir.kind {
+            CHIRExprKind::Call { func_idx, args } => {
+                assert_eq!(*func_idx, 7);
+                assert_eq!(args.len(), 1);
+            }
+            _ => panic!("pipeline RHS bare function should lower to a direct Call"),
+        }
+        assert_eq!(chir.ty, Type::Int64);
     }
 
     #[test]
