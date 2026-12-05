@@ -165,6 +165,16 @@ const RT_IFACE_ITER_ARRAY: &str = "__iface_iter_array";
 // 容器/数组的布局特征（构造器写入的 magic + 头部形状；用户 RTTI 对象排除）
 // 返回接口能力位。位常量须与 src/chir/lower_expr.rs 的 STD_IFACE_* 一致。
 const RT_IFACE_KIND: &str = "__iface_kind";
+// w168a：std.random.Random(seed) —— MT19937-64 逐值对齐 cjc。
+//   __random_new(seed: i64) -> i32：分配 2520B 状态块（mti@0，mt[312]@8..），
+//   按标准 init_genrand64 初始化（mt[0]=seed，
+//   mt[i]=6364136223846793005*(mt[i-1]^(mt[i-1]>>62))+i），mti=312。
+//   __random_next(ptr: i32) -> i64：mti>=312 时先 twist（312 轮），再取
+//   mt[mti++] 做标准 64 位 temper 输出。
+const RT_RANDOM_NEW: &str = "__random_new";
+const RT_RANDOM_NEXT: &str = "__random_next";
+// w168a：@OverflowWrapping 下的整数幂（平方-乘，i64 乘法自然模 2^64 回绕）。
+const RT_POW_I64_WRAP: &str = "__pow_i64_wrap";
 // 构造器 magic（HashMap @28 / HashSet @40 / ArrayList modCount@12 高字节）。
 const IFACE_MAGIC_MAP: i32 = 0x4D415021;
 const IFACE_MAGIC_SET: i32 = 0x53455421;
@@ -430,6 +440,10 @@ const RT_NAMES: &[&str] = &[
     RT_IFACE_ITER_ARRAY,
     // w158c：std 容器接口运行期判型（追加于末尾；lower.rs 镜像须同步）
     RT_IFACE_KIND,
+    // w168a：std.random.Random(seed) 构造与 MT19937-64 抽取（追加于末尾；lower.rs 镜像须同步）
+    RT_RANDOM_NEW, RT_RANDOM_NEXT,
+    // w168a：@OverflowWrapping 整数幂（追加于末尾；lower.rs 镜像须同步）
+    RT_POW_I64_WRAP,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1464,6 +1478,11 @@ impl CHIRCodeGen {
             (RT_IFACE_ITER_ARRAY, vec![ValType::I32, ValType::I32, ValType::I32]),
             // w158c：std 容器接口运行期判型 (obj) → i32
             (RT_IFACE_KIND, vec![ValType::I32]),
+            // w168a：Random 构造 (seed: i64) → i32 / MT 抽取 (ptr: i32) → i64
+            (RT_RANDOM_NEW, vec![ValType::I64]),
+            (RT_RANDOM_NEXT, vec![ValType::I32]),
+            // w168a：@OverflowWrapping 整数幂 (base: i64, exp: i64) → i64
+            (RT_POW_I64_WRAP, vec![ValType::I64, ValType::I64]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -2359,6 +2378,17 @@ impl CHIRCodeGen {
         // w158c: __iface_kind (obj: i32) → i32（复用 i32→i32 类型条目）
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32);
+        // w168a: __random_new (seed: i64) → i32（状态块指针）
+        let ty_i64_i32 = types.len();
+        types.ty().function(vec![ValType::I64], vec![ValType::I32]);
+        functions.function(ty_i64_i32);
+        rt_type_indices.push(ty_i64_i32);
+        // w168a: __random_next (ptr: i32) → i64（复用 i32→i64 类型条目）
+        functions.function(ty_i32_i64);
+        rt_type_indices.push(ty_i32_i64);
+        // w168a: __pow_i64_wrap (base: i64, exp: i64) → i64（复用 i64×i64→i64）
+        functions.function(ty_i64i64_i64);
+        rt_type_indices.push(ty_i64i64_i64);
         rt_type_indices
     }
 
@@ -2634,6 +2664,11 @@ impl CHIRCodeGen {
         codes.function(&self.build_rt_iface_iter_array());
         // w158c：std 容器接口运行期判型（顺序须与 RT_NAMES 尾部一致）
         codes.function(&self.build_rt_iface_kind());
+        // w168a：std.random.Random(seed) MT19937-64 构造/抽取（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&Self::build_rt_random_new(alloc_idx));
+        codes.function(&Self::build_rt_random_next());
+        // w168a：@OverflowWrapping 整数幂（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&Self::build_rt_pow_i64_wrap());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -6479,8 +6514,7 @@ impl CHIRCodeGen {
     }
 
     /// randomFloat64() -> f64: randomInt64 as u64 / MAX_U64 (simplified)
-    fn build_rt_random_float64() -> wasm_encoder::Function {
-        let mem = |offset: u64, align: u32| MemArg { offset, align, memory_index: 0 };
+    fn build_rt_random_float64() -> wasm_encoder::Function {        let mem = |offset: u64, align: u32| MemArg { offset, align, memory_index: 0 };
         let mut f = wasm_encoder::Function::new(vec![]);
         f.instruction(&Instruction::I32Const(WASI_SCRATCH));
         f.instruction(&Instruction::I32Const(8));
@@ -6494,6 +6528,302 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::F64ConvertI64U);
         f.instruction(&Instruction::F64Const(9223372036854775807.0)); // MAX_I63
         f.instruction(&Instruction::F64Div);
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// w168a: `__random_new(seed: i64) -> i32` —— std.random.Random(seed) 的
+    /// MT19937-64 状态块。布局：[mti: i64 @0][mt[0..312): i64 @8..2504]，
+    /// 共 2504B（分配 2520B 对齐余量）。初始化对齐 cjc（标准 init_genrand64）：
+    ///   mt[0] = seed
+    ///   mt[i] = 6364136223846793005 * (mt[i-1] ^ (mt[i-1] >> 62)) + i  (1<=i<312)
+    ///   mti = 312（首次 next 触发 twist）
+    fn build_rt_random_new(alloc_idx: u32) -> wasm_encoder::Function {
+        let mem = |offset: u64, align: u32| MemArg { offset, align, memory_index: 0 };
+        // locals: 1=p(i32) 2=i(i32) 3=prev(i64)
+        let mut f = wasm_encoder::Function::new(vec![
+            (2, ValType::I32),
+            (1, ValType::I64),
+        ]);
+        // p = __alloc(2520)
+        f.instruction(&Instruction::I32Const(2520));
+        f.instruction(&Instruction::Call(alloc_idx));
+        f.instruction(&Instruction::LocalSet(1));
+        // mt[0] = seed
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I64Store(mem(8, 3)));
+        // prev = seed; i = 1
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::LocalSet(2));
+        // block { loop { if i>=312 break; prev=MULT*(prev^(prev>>62))+i;
+        //               mt[i]=prev; i++; } }
+        f.instruction(&Instruction::Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&Instruction::Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(312));
+        f.instruction(&Instruction::I32GeU);
+        f.instruction(&Instruction::BrIf(1));
+        // prev = 6364136223846793005 * (prev ^ (prev >> 62)) + i
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I64Const(62));
+        f.instruction(&Instruction::I64ShrU);
+        f.instruction(&Instruction::I64Xor);
+        f.instruction(&Instruction::I64Const(6364136223846793005));
+        f.instruction(&Instruction::I64Mul);
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I64ExtendI32U);
+        f.instruction(&Instruction::I64Add);
+        f.instruction(&Instruction::LocalSet(3));
+        // mt[i] = prev  (p + 8 + i*8)
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(3));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I64Store(mem(8, 3)));
+        // i++
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End); // loop
+        f.instruction(&Instruction::End); // block
+        // mti = 312
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I64Const(312));
+        f.instruction(&Instruction::I64Store(mem(0, 3)));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// w168a: `__random_next(ptr: i32) -> i64` —— 标准 MT19937-64 genrand64_int64：
+    ///   mti>=312 时 twist（312 轮，MF/MT），随后取 mt[mti++] 并做 temper。
+    fn build_rt_random_next() -> wasm_encoder::Function {
+        let mem = |offset: u64, align: u32| MemArg { offset, align, memory_index: 0 };
+        // locals: 1=mti(i64) 2=y(i64) 3=x(i64) 4=xa(i64)
+        //         5=i(i32) 6=j(i32) 7=k(i32) 8=tmp(i32)
+        let mut f = wasm_encoder::Function::new(vec![
+            (4, ValType::I64),
+            (4, ValType::I32),
+        ]);
+        // mti = load(p)
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I64Load(mem(0, 3)));
+        f.instruction(&Instruction::LocalSet(1));
+        // if mti >= 312 { twist; mti = 0 }
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I64Const(312));
+        f.instruction(&Instruction::I64GeU);
+        f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+        // i = 0
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&Instruction::Loop(wasm_encoder::BlockType::Empty));
+        // if i >= 312 break
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Const(312));
+        f.instruction(&Instruction::I32GeU);
+        f.instruction(&Instruction::BrIf(1));
+        // j = i + 1; if j == 312 { j = 0 }
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(6));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::I32Const(312));
+        f.instruction(&Instruction::I32Eq);
+        f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalSet(6));
+        f.instruction(&Instruction::End);
+        // x = (mt[i] & UPPER) | (mt[j] & LOWER)
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Const(3));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I64Load(mem(8, 3)));
+        f.instruction(&Instruction::I64Const(0xFFFFFFFF80000000u64 as i64));
+        f.instruction(&Instruction::I64And);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::I32Const(3));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I64Load(mem(8, 3)));
+        f.instruction(&Instruction::I64Const(0x7FFFFFFFu64 as i64));
+        f.instruction(&Instruction::I64And);
+        f.instruction(&Instruction::I64Or);
+        f.instruction(&Instruction::LocalSet(3));
+        // xa = x >> 1
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I64Const(1));
+        f.instruction(&Instruction::I64ShrU);
+        f.instruction(&Instruction::LocalSet(4));
+        // if (x & 1) != 0 { xa ^= MATRIX }
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I64Const(1));
+        f.instruction(&Instruction::I64And);
+        f.instruction(&Instruction::I64Const(0));
+        f.instruction(&Instruction::I64Ne);
+        f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I64Const(0xB5026F5AA96619E9u64 as i64));
+        f.instruction(&Instruction::I64Xor);
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::End);
+        // k = i + 156; if k >= 312 { k -= 312 }
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Const(156));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(7));
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::I32Const(312));
+        f.instruction(&Instruction::I32GeU);
+        f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::I32Const(312));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(7));
+        f.instruction(&Instruction::End);
+        // mt[i] = mt[k] ^ xa
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Const(3));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(7));
+        f.instruction(&Instruction::I32Const(3));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I64Load(mem(8, 3)));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I64Xor);
+        f.instruction(&Instruction::I64Store(mem(8, 3)));
+        // i++
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalSet(5));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End); // loop
+        f.instruction(&Instruction::End); // block
+        // mti = 0（同时写回内存与局部）
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I64Const(0));
+        f.instruction(&Instruction::I64Store(mem(0, 3)));
+        f.instruction(&Instruction::I64Const(0));
+        f.instruction(&Instruction::LocalSet(1));
+        f.instruction(&Instruction::End); // if mti>=312
+        // y = mt[mti]  (p + 8 + mti*8)
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I32WrapI64);
+        f.instruction(&Instruction::I32Const(3));
+        f.instruction(&Instruction::I32Shl);
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I64Load(mem(8, 3)));
+        f.instruction(&Instruction::LocalSet(2));
+        // mti++; store back
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I64Const(1));
+        f.instruction(&Instruction::I64Add);
+        f.instruction(&Instruction::LocalTee(1));
+        f.instruction(&Instruction::I64Store(mem(0, 3)));
+        // y ^= (y >> 29) & 0x5555555555555555
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I64Const(29));
+        f.instruction(&Instruction::I64ShrU);
+        f.instruction(&Instruction::I64Const(0x5555555555555555u64 as i64));
+        f.instruction(&Instruction::I64And);
+        f.instruction(&Instruction::I64Xor);
+        f.instruction(&Instruction::LocalSet(2));
+        // y ^= (y << 17) & 0x71D67FFFEDA60000
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I64Const(17));
+        f.instruction(&Instruction::I64Shl);
+        f.instruction(&Instruction::I64Const(0x71D67FFFEDA60000u64 as i64));
+        f.instruction(&Instruction::I64And);
+        f.instruction(&Instruction::I64Xor);
+        f.instruction(&Instruction::LocalSet(2));
+        // y ^= (y << 37) & 0xFFF7EEE000000000
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I64Const(37));
+        f.instruction(&Instruction::I64Shl);
+        f.instruction(&Instruction::I64Const(0xFFF7EEE000000000u64 as i64));
+        f.instruction(&Instruction::I64And);
+        f.instruction(&Instruction::I64Xor);
+        f.instruction(&Instruction::LocalSet(2));
+        // y ^= y >> 43
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I64Const(43));
+        f.instruction(&Instruction::I64ShrU);
+        f.instruction(&Instruction::I64Xor);
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// w168a: `__pow_i64_wrap(base: i64, exp: i64) -> i64` —— @OverflowWrapping
+    /// 下的整数幂：平方-乘循环，i64 乘法天然按模 2^64 回绕。exp 按无符号处理
+    /// （cjc `Int64 ** UInt64` 的指数位型）。
+    fn build_rt_pow_i64_wrap() -> wasm_encoder::Function {
+        // locals: 2=res 3=base 4=exp
+        let mut f = wasm_encoder::Function::new(vec![(3, ValType::I64)]);
+        // res = 1; base = a; exp = b
+        f.instruction(&Instruction::I64Const(1));
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&Instruction::Loop(wasm_encoder::BlockType::Empty));
+        // if exp == 0 break
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I64Eqz);
+        f.instruction(&Instruction::BrIf(1));
+        // if (exp & 1) != 0 { res = res * base }
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I64Const(1));
+        f.instruction(&Instruction::I64And);
+        f.instruction(&Instruction::I64Eqz);
+        f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&Instruction::Else);
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I64Mul);
+        f.instruction(&Instruction::LocalSet(2));
+        f.instruction(&Instruction::End);
+        // base = base * base
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I64Mul);
+        f.instruction(&Instruction::LocalSet(3));
+        // exp >>= 1（逻辑右移，按无符号指数位型）
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I64Const(1));
+        f.instruction(&Instruction::I64ShrU);
+        f.instruction(&Instruction::LocalSet(4));
+        f.instruction(&Instruction::Br(0));
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::End);
+        f.instruction(&Instruction::LocalGet(2));
         f.instruction(&Instruction::End);
         f
     }

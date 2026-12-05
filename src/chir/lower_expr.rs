@@ -5495,6 +5495,30 @@ impl<'a> LoweringContext<'a> {
                 }
             }
         }
+        // w168a：移位结果类型 = 左操作数的整型（cjc 4.18）。类型推断对
+        // `UInt32 >> Int8` 可能退化为 Int32，使无符号值按有符号打印/比较
+        // （a10 位运算套件在 nextUInt32 返回真实值后被触发）。
+        if let Expr::Binary {
+            op: crate::ast::BinOp::Shl | crate::ast::BinOp::Shr, left, ..
+        } = expr
+        {
+            if let Some(lt) = self
+                .expr_static_ast_ty(left)
+                .or_else(|| self.type_ctx.infer_expr(left).ok())
+            {
+                if matches!(
+                    lt,
+                    crate::ast::Type::Int8 | crate::ast::Type::Int16
+                        | crate::ast::Type::Int32 | crate::ast::Type::Int64
+                        | crate::ast::Type::IntNative | crate::ast::Type::UInt8
+                        | crate::ast::Type::UInt16 | crate::ast::Type::UInt32
+                        | crate::ast::Type::UInt64 | crate::ast::Type::UIntNative
+                        | crate::ast::Type::Rune
+                ) {
+                    ty = lt;
+                }
+            }
+        }
         let mut wasm_ty = match &ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
             t => {
@@ -5911,6 +5935,9 @@ impl<'a> LoweringContext<'a> {
                 // 根据操作数类型选择 __pow_i64 或 __pow_f64
                 let func_name = if left_chir.wasm_ty == ValType::F64 || right_chir.wasm_ty == ValType::F64 {
                     "__pow_f64"
+                } else if self.overflow_mode == OverflowMode::Wrapping {
+                    // w168a：@OverflowWrapping 下整数幂按模 2^64 回绕（a67_25）。
+                    "__pow_i64_wrap"
                 } else {
                     "__pow_i64"
                 };
@@ -10582,6 +10609,36 @@ impl<'a> LoweringContext<'a> {
                         self.lower_arraylist_from_size_init(&elem, &args[0], &args[1])?
                     {
                         return Ok(e);
+                    }
+                }
+                // w168a：std.random.Random(seed) 构造 —— MT19937-64 状态块。
+                //   `Random(seed)` 以 i64 种子调用 __random_new → 状态块指针；
+                //   `Random()` 用 now() 纳秒作为种子（与 cjc 的时间种子同语义，
+                //   非确定值不在对齐范围）。
+                if name == "Random" && args.len() <= 1 && named_args.is_empty()
+                    && !self.is_user_declared_type_name("Random")
+                    && !self.func_indices.contains_key("Random")
+                {
+                    if let Some(&fi) = self.func_indices.get("__random_new") {
+                        let seed = if args.is_empty() {
+                            match self.func_indices.get("now").copied() {
+                                Some(now_i) => CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx: now_i, args: vec![] },
+                                    crate::ast::Type::Int64, ValType::I64,
+                                ),
+                                None => CHIRExpr::new(
+                                    CHIRExprKind::Integer(0), crate::ast::Type::Int64, ValType::I64,
+                                ),
+                            }
+                        } else {
+                            let a = self.lower_expr(&args[0])?;
+                            self.insert_cast_if_needed(a, ValType::I64)
+                        };
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: fi, args: vec![seed] },
+                            crate::ast::Type::Struct("Random".to_string(), vec![]),
+                            ValType::I32,
+                        ));
                     }
                 }
                 // w65d: StringBuilder / StringBuilder(String|Rune|Int64 capacity) 构造。
@@ -17415,6 +17472,14 @@ impl<'a> LoweringContext<'a> {
                         return Ok(Some(self.lower_hashset_to_string_ordered(obj, &elem)));
                     }
                     _ => {}
+                }
+            }
+            // w168a：std.random.Random 抽取方法（MT19937-64，逐值对齐 cjc）。
+            Type::Struct(name, _) if name == "Random"
+                && !self.is_user_declared_type_name("Random") =>
+            {
+                if let Some(e) = self.lower_random_call(object, method, args)? {
+                    return Ok(Some(e));
                 }
             }
             // w65d: StringBuilder.append / toString（内部以 [str_ptr] 表示）。
@@ -36515,6 +36580,138 @@ impl<'a> LoweringContext<'a> {
     /// w61a：窄整数类型 →（显示名, 最小值, 最大值）。非窄类型返回 None。
     /// w131c：把窄整数（Int8/Int16/UInt8/UInt16）的运算结果按类型宽度
     /// 规范化——有符号算术右移补符号位，无符号按掩码清高位。其余类型原样返回。
+    /// w168a：std.random.Random 内建方法 —— 每次调用抽一个 MT19937-64 值
+    /// （__random_next 返回 u64 位型），再按方法名窄化：
+    ///   nextInt8/16/32/64、nextUInt8/16/32/64：低位截断并规范化（符号扩展/掩码）
+    ///   nextBool：最低位 != 0
+    ///   带 1 个 upper 实参时：对 upper 取模（cjc 语义为 [0, upper) 内取值；
+    ///   rejection-sampling 细节未对齐，登记 blockers）。
+    fn lower_random_call(
+        &mut self,
+        object: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::Type;
+        let ret_ty = match method {
+            "nextInt8" => Type::Int8,
+            "nextInt16" => Type::Int16,
+            "nextInt32" => Type::Int32,
+            "nextInt64" => Type::Int64,
+            "nextUInt8" => Type::UInt8,
+            "nextUInt16" => Type::UInt16,
+            "nextUInt32" => Type::UInt32,
+            "nextUInt64" => Type::UInt64,
+            "nextBool" => Type::Bool,
+            _ => return Ok(None),
+        };
+        let fi = match self.func_indices.get("__random_next").copied() {
+            Some(f) => f,
+            None => return Ok(None),
+        };
+        let p = self.lower_expr(object)?;
+        let p = self.insert_cast_if_needed(p, ValType::I32);
+        let mut raw = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: fi, args: vec![p] },
+            Type::UInt64, ValType::I64,
+        );
+        // 带 upper 实参：raw % upper（upper==0 时返回 0，避免除零 trap）。
+        if args.len() == 1 {
+            let u = self.lower_expr(&args[0])?;
+            let u = self.insert_cast_if_needed(u, ValType::I64);
+            let u_l = self.alloc_local_typed("__rnd_u".into(), ValType::I64);
+            let r_l = self.alloc_local_typed("__rnd_r".into(), ValType::I64);
+            let u_get = || CHIRExpr::new(CHIRExprKind::Local(u_l), Type::UInt64, ValType::I64);
+            let r_get = || CHIRExpr::new(CHIRExprKind::Local(r_l), Type::UInt64, ValType::I64);
+            let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), Type::UInt64, ValType::I64);
+            let is_zero = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(u_get()),
+                    right: Box::new(zero()),
+                },
+                Type::Bool, ValType::I32,
+            );
+            let rem = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Mod,
+                    left: Box::new(r_get()),
+                    right: Box::new(u_get()),
+                },
+                Type::UInt64, ValType::I64,
+            );
+            let sel = CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(is_zero),
+                    then_block: crate::chir::CHIRBlock {
+                        stmts: vec![], result: Some(Box::new(zero())) },
+                    else_block: Some(crate::chir::CHIRBlock {
+                        stmts: vec![], result: Some(Box::new(rem)) }),
+                },
+                Type::UInt64, ValType::I64,
+            );
+            raw = CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts: vec![
+                        crate::chir::CHIRStmt::Let { local_idx: u_l, value: u },
+                        crate::chir::CHIRStmt::Let { local_idx: r_l, value: raw },
+                    ],
+                    result: Some(Box::new(sel)),
+                }),
+                Type::UInt64, ValType::I64,
+            );
+        }
+        let out = match ret_ty {
+            // Int64 需显式标注有符号类型：raw 以 UInt64 构造（供 upper 取模），
+            // 直接返回会让打印/比较按无符号处理（高位为 1 时输出错值）。
+            Type::Int64 => CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(raw),
+                    from_ty: ValType::I64,
+                    to_ty: ValType::I64,
+                },
+                Type::Int64, ValType::I64,
+            ),
+            Type::UInt64 => raw,
+            Type::Int32 | Type::UInt32 => {
+                let t = ret_ty.clone();
+                CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(raw),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    t, ValType::I32,
+                )
+            }
+            Type::Int8 | Type::Int16 | Type::UInt8 | Type::UInt16 => {
+                self.canonicalize_narrow_int(raw, &ret_ty)
+            }
+            Type::Bool => {
+                let low = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::BitAnd,
+                        left: Box::new(raw),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(1), Type::UInt64, ValType::I64)),
+                    },
+                    Type::UInt64, ValType::I64,
+                );
+                CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::NotEq,
+                        left: Box::new(low),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(0), Type::UInt64, ValType::I64)),
+                    },
+                    Type::Bool, ValType::I32,
+                )
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(out))
+    }
+
     fn canonicalize_narrow_int(&self, e: CHIRExpr, ty: &crate::ast::Type) -> CHIRExpr {
         use crate::ast::BinOp;
         let i32c = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), crate::ast::Type::Int32, ValType::I32);

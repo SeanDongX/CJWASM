@@ -2599,6 +2599,12 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // w158c：std 容器接口运行期判型
         // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__iface_kind",
+        // w168a：std.random.Random(seed) MT19937-64 构造/抽取
+        // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__random_new", "__random_next",
+        // w168a：@OverflowWrapping 整数幂
+        // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__pow_i64_wrap",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
