@@ -4750,7 +4750,7 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
         self.expect(Token::Class)?;
         // w100a：取走本声明的 `@Derive[...]` 名单与 `@DeriveOrder[...]`。
         let derive_names: Vec<String> = std::mem::take(&mut self.last_attr_derives);
-        let _derive_order: Option<Vec<String>> = self.last_attr_derive_order.take();
+        let mut derive_order: Option<Vec<String>> = self.last_attr_derive_order.take();
         let name = match self.advance_decl_name() {
             Some(n) => n,
             None => {
@@ -4904,6 +4904,17 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
             }
             // 成员修饰符可任意顺序组合（public static var / static public var / ...）
             let mods = self.parse_member_modifiers();
+            // w176a：成员位 `@DeriveOrder[...]` 等价于声明位顺序，回填到类型级
+            // （与 struct 一致；此前 class 丢弃该属性导致顺序被忽略）。
+            if let Some(member_order) = mods.derive_order.clone() {
+                if derive_order.is_some() {
+                    return self.bail(ParseError::UnexpectedToken(
+                        Token::Ident("DeriveOrder".to_string()),
+                        "DeriveOrder should be only applied once".to_string(),
+                    ));
+                }
+                derive_order = Some(member_order);
+            }
             // 6.1.2.4(44)：redef 与 override 是互斥的两种语义，不能同时书写。
             if mods.has_redef_kw && mods.has_override_kw {
                 return self.bail(ParseError::UnexpectedToken(
@@ -6099,7 +6110,8 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
         // lower/类型推断侧按 member_param_flags 合成实例字段，解析期 `class_def.fields`
         // 不含它们；故这里从主构造 `init` 的 member_param_flags 补出字段，再追加
         // 显式字段（按名去重，保持主构造参数在前的声明序）。
-        // class 暂不支持 @DeriveInclude/@DeriveExclude/@DeriveOrder（窄口径：仅逐字段）。
+        // class 暂不支持 @DeriveInclude/@DeriveExclude（窄口径：仅逐字段）；
+        // w176a：@DeriveOrder 已支持（成员位/声明位顺序均回填，与 struct 同口径）。
         if !derive_names.is_empty() {
             let mut class_fields: Vec<crate::ast::FieldDef> = Vec::new();
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -6141,6 +6153,20 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
             let class_method_fns: Vec<crate::ast::Function> =
                 class_def.methods.iter().map(|m| m.func.clone()).collect();
             let empty_excluded = std::collections::HashSet::new();
+            // w176a：@DeriveOrder 校验（对齐 struct 路径；此前 class 直接忽略顺序）。
+            if let Some(order) = derive_order.as_deref() {
+                if let Err(msg) = crate::parser::r#macro::validate_derive_order(
+                    order,
+                    &class_fields,
+                    &empty_excluded,
+                    &[],
+                ) {
+                    return self.bail(ParseError::UnexpectedToken(
+                        Token::Ident(class_def.name.clone()),
+                        msg,
+                    ));
+                }
+            }
             // w104c：泛型 class 的派生展开同样经 monomorph 特化。合成方法以
             // `Class(Name, [TypeParam(T)..])` 为首形参类型放入类方法表，随后
             // monomorph 的泛型类方法特化（build_specialized_class_method）按
@@ -6151,7 +6177,7 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
                 &class_fields,
                 &empty_excluded,
                 &[],
-                None,
+                derive_order.as_deref(),
                 &class_method_fns,
                 &[],
                 &derive_names,
