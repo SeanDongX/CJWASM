@@ -1967,7 +1967,11 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let globals_init_func: Option<Function> = if program.constants.is_empty() {
         None
     } else {
+        // w166a：与 CHIR globals 同口径——跨包同名顶层绑定只初始化首个
+        // （主包优先），避免后声明的同名项把槽值覆盖成另一包的值。
+        let mut seen_init_names = std::collections::HashSet::new();
         let body: Vec<crate::ast::Stmt> = program.constants.iter()
+            .filter(|cd| seen_init_names.insert(cd.name.clone()))
             .map(|cd| crate::ast::Stmt::Assign {
                 target: crate::ast::AssignTarget::Var(cd.name.clone()),
                 value: cd.init.clone(),
@@ -3677,9 +3681,15 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     let classes = program.classes.clone();
     let enums = program.enums.clone();
 
-    // w62a：顶层绑定 → 模块级 wasm 全局槽（codegen 分配 `__global_<name>`；
-    // 初值由 `__init_globals` 在程序启动时写入）。
+    // w166a：跨包同名顶层绑定（多文件扁平合并后 program.constants 会同时含
+    // `p.i8` 与 `q.i8` 这类仅包不同的同名项）。codegen 以 `__global_<name>`
+    // 作为模块级槽键，同名项若各自登记会相互覆盖并造成索引空洞 → wasm
+    // 「unknown global」。与 3.2.4 遮蔽语义及主包优先原则一致，同名只保留
+    // 首个源文件（命令行首个即测试本体/主包）的声明：其余同名初始化不再
+    // 重复求值写槽，引用统一落到该槽。
+    let mut seen_global_names = std::collections::HashSet::new();
     let globals: Vec<crate::chir::CHIRGlobal> = program.constants.iter()
+        .filter(|cd| seen_global_names.insert(cd.name.clone()))
         .map(|cd| {
             // 类型以 type_ctx 为准（无注解时已按初始化表达式推断）。
             let gty = type_ctx.globals.get(&cd.name).cloned().unwrap_or_else(|| cd.ty.clone());

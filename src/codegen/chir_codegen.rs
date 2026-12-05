@@ -495,6 +495,10 @@ pub struct CHIRCodeGen {
     out_buf_addr: u32,
     /// 当前正在发射的函数是否为 main（决定返回前 flush stdout）。
     current_is_main: std::cell::Cell<bool>,
+    /// w166a：当前发射函数的返回值 wasm 类型（None=Unit/无返回值）。
+    /// 裸 `return` 在非 void 函数中须补一个零值，否则生成
+    /// 「expected iN but nothing on stack」的非法 wasm（spawn 体 `return` 簇）。
+    current_return_ty: std::cell::Cell<Option<ValType>>,
     /// w124a：当前发射函数的运行期整数溢出策略（`@OverflowSaturating`/
     /// `@OverflowWrapping`）。`Checked` 时整数加/减/乘按此选择饱和助手或
     /// 原生回绕指令，而非抛 OverflowException。
@@ -538,6 +542,7 @@ impl CHIRCodeGen {
             global_init_values: HashMap::new(),
             out_buf_addr: 0,
             current_is_main: std::cell::Cell::new(false),
+            current_return_ty: std::cell::Cell::new(None),
             current_overflow_mode: std::cell::Cell::new(
                 crate::chir::lower_expr::OverflowMode::Normal,
             ),
@@ -771,8 +776,14 @@ impl CHIRCodeGen {
         // w62a：顶层 let/const/var 绑定 → 模块级全局槽。分配在既有槽之后，
         // 不改动任何既有索引；初值由 `__init_globals` 在启动时写入。
         for g in &program.globals {
+            let key = format!("__global_{}", g.name);
+            // w166a：防御性去重——同名（跨包扁平合并）仅首个登记，避免
+            // 索引空洞（全局段按登记项顺序发射，而引用使用登记索引）。
+            if self.static_global_indices.contains_key(&key) {
+                continue;
+            }
             self.static_global_indices
-                .insert(format!("__global_{}", g.name), (idx, g.wasm_ty));
+                .insert(key, (idx, g.wasm_ty));
             idx += 1;
         }
     }
@@ -13018,6 +13029,10 @@ impl CHIRCodeGen {
         // w61a：函数序言压入调用栈帧（[name_ptr][caller_line]），用于未捕获
         // 异常的多帧栈。__exc_line 此刻仍是调用方写入的调用点行号。
         self.current_is_main.set(func.name == "main");
+        self.current_return_ty.set(match func.return_ty {
+            Type::Unit | Type::Nothing => None,
+            _ => Some(func.return_wasm_ty),
+        });
         // w124a：按函数声明级溢出策略设置当前上下文（Add/Sub/Mul 的 checked
         // 路径据此选择抛异常 / 饱和 / 回绕）。
         self.current_overflow_mode.set(func.overflow_mode);
@@ -13206,6 +13221,36 @@ impl CHIRCodeGen {
         // 「values remaining on stack at end of block」。
         if matches!(&expr.kind, CHIRExprKind::Match { arms, .. } if !arms.is_empty()) {
             return true;
+        }
+        // w166a：纯计算类表达式（Binary/Cast/FieldGet/Load/Local/Global 等）
+        // 的 emit_expr 无论静态类型标注如何都会在栈上留一个值——典型如无显式
+        // 返回标注的函数调用参与运算时 ty 被推断为 Unit，但 wasm_ty 仍为具体
+        // 值类型并在 emit_expr 中产值。此前这里先按 ty=Unit 返回 false，调用方
+        // 在 emit_expr 之后再补零，形成「values remaining on stack at end of
+        // block / function」的非法 wasm。判定须与 emit_expr 实际行为一致，
+        // 故先于 Unit 早退处理这些「恒定产出」的表达式种类（Match 已单独处理）。
+        if Self::expr_kind_always_produces_value(&expr.kind)
+            && !matches!(expr.kind, CHIRExprKind::Match { .. })
+        {
+            return true;
+        }
+        // w166a：调用是否在栈上产值，以被调函数的实际 CHIR 签名
+        // （func_void_map ← CHIRFunction.return_ty）为准。CHIR 调用表达式自身
+        // 的 ty 可能因类型推断表未收录「无显式返回标注」的函数而降为 Unit，
+        // 而函数实际返回 Float64 等值类型。若沿用 ty=Unit 早退为 false，
+        // emit_expr 已发出的调用结果会残留在栈上（macro/a07 簇）。
+        match &expr.kind {
+            CHIRExprKind::Call { func_idx, .. } => {
+                if let Some(&is_void) = self.func_void_map.get(func_idx) {
+                    return !is_void;
+                }
+            }
+            CHIRExprKind::MethodCall { func_idx: Some(idx), .. } => {
+                if let Some(&is_void) = self.func_void_map.get(idx) {
+                    return !is_void;
+                }
+            }
+            _ => {}
         }
         if matches!(expr.ty, Type::Unit | Type::Nothing) {
             return false;
@@ -13725,7 +13770,7 @@ impl CHIRCodeGen {
                 });
             }
 
-            CHIRExprKind::Cast { expr: inner, from_ty, to_ty } => {
+            CHIRExprKind::Cast { expr: inner, from_ty: _, to_ty } => {
                 if matches!(inner.ty, Type::Unit | Type::Nothing) {
                     emit_zero(*to_ty, func);
                 } else if !self.expr_produces_wasm_value_ctx(inner) {
@@ -13734,8 +13779,15 @@ impl CHIRCodeGen {
                     emit_zero(*to_ty, func);
                 } else {
                     self.emit_expr(inner, func);
-                    if from_ty != to_ty {
-                        self.emit_cast(*from_ty, *to_ty, func);
+                    // w166a：转换源宽度以内部表达式「实际发射」的 wasm 类型为准。
+                    // CHIR 优化（内联/常量折叠）可能把 inner 换成另一种栈类型
+                    // （如 i32 call 被内联为 i64 字面量），而 Cast.from_ty 仍是
+                    // 优化前的静态类型；沿用 from_ty 会生成 i64.extend_i32_s
+                    // 作用于 i64 的非法序列（「type mismatch: expected i32,
+                    // found i64」）。
+                    let actual_from = inner.wasm_ty;
+                    if actual_from != *to_ty {
+                        self.emit_cast(actual_from, *to_ty, func);
                     }
                 }
             }
@@ -14531,6 +14583,10 @@ impl CHIRCodeGen {
             CHIRStmt::Return(expr_opt) => {
                 if let Some(expr) = expr_opt {
                     self.emit_expr(expr, func);
+                } else if let Some(ret_ty) = self.current_return_ty.get() {
+                    // w166a：非 void 函数中的裸 `return`（如 spawn 体内 `return`）
+                    // 须补零值，否则 Return 指令栈类型不匹配（非法 wasm）。
+                    emit_zero(ret_ty, func);
                 }
                 if self.current_is_main.get() {
                     self.emit_out_flush_call(func);
@@ -14790,6 +14846,13 @@ impl CHIRCodeGen {
         const MATCH_SAVE: i32 = 60;
         func.instruction(&Instruction::I32Const(MATCH_SAVE));
         self.emit_expr(subject, func);
+        // w166a：无主体 match（`match { case ... }`）的 subject 是空 Unit 块，
+        // emit_expr 不产值；此处若不补零，随后的 i32.store 只有地址一个操作数，
+        // 生成「expected i32 but nothing on stack」的非法 wasm（happens_before
+        // 测试簇全部踩中）。按 subject 的 wasm 宽度补零，保持栈平衡。
+        if !self.expr_produces_wasm_value_ctx(subject) {
+            emit_zero(subject.wasm_ty, func);
+        }
         match subject.wasm_ty {
             ValType::I64 => func.instruction(&Instruction::I64Store(MemArg { offset: 0, align: 3, memory_index: 0 })),
             // w148a：浮点选择子按各自宽度存槽（此前 F32/F64 落 I32Store，
