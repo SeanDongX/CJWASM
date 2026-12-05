@@ -1915,6 +1915,1004 @@ pub fn pkg_alias_fn_name(pkg: &str, name: &str) -> String {
     format!("__pkg${}${}", pkg.replace('.', "_"), name)
 }
 
+/// w172a：跨包同名类型（类/接口）的包限定别名名。
+///
+/// 与 w170a 顶层函数别名同构：扁平合并把各包折叠进单一命名空间，`p1.C` 与
+/// `p2.C` 只能有一个 ClassDef（last-wins），其静态方法符号 `C.f`、静态字段槽
+/// `__static_C_k`、RTTI/class_ids 键也会互相覆盖。仅对「被 ≥2 个包声明且确有
+/// `pkg.C` 限定使用」的类型，在合并前把声明与引用按包重命名为该别名，使后续
+/// 全部类面机制（class_ids/itables/静态槽/方法符号）天然按包区分。
+fn pkg_type_alias_name(pkg: &str, name: &str) -> String {
+    format!("__pkg${}${}", pkg.replace('.', "_"), name)
+}
+
+/// w172a：跨包同名类型别名化器（按文件所属包上下文改写声明与全部引用）。
+struct TypeRenamer<'a> {
+    /// 本包内「原名 → 别名」（类/接口声明与裸引用）。
+    local: &'a HashMap<String, String>,
+    /// 本文件导入绑定的「包标识符 → 声明包全名」。
+    imports: &'a HashMap<String, String>,
+    /// 全局「(声明包全名, 原名) → 别名」（`pkg.Type` 限定引用）。
+    global: &'a HashMap<(String, String), String>,
+}
+
+impl<'a> TypeRenamer<'a> {
+    /// 限定路径 → 别名：`["p1","C"]` / `["a","b","C"]` 形式。
+    fn qualified_target(&self, path: &[String]) -> Option<String> {
+        if path.len() < 2 {
+            return None;
+        }
+        let last = path.last()?.clone();
+        let prefix = path[..path.len() - 1].join(".");
+        let canon = self.imports.get(&prefix).cloned().unwrap_or(prefix);
+        self.global.get(&(canon, last)).cloned()
+    }
+
+    /// 类型名（extends / implements / parents / extend.target_type 等字符串）。
+    fn name(&self, n: &mut String) {
+        if let Some(nn) = self.local.get(n.as_str()) {
+            *n = nn.clone();
+            return;
+        }
+        if let Some(dot) = n.rfind('.') {
+            let prefix = n[..dot].to_string();
+            let last = n[dot + 1..].to_string();
+            let canon = self.imports.get(&prefix).cloned().unwrap_or(prefix);
+            if let Some(nn) = self.global.get(&(canon, last)) {
+                *n = nn.clone();
+            }
+        }
+    }
+
+    fn ty(&self, t: &mut crate::ast::Type) {
+        use crate::ast::Type::*;
+        match t {
+            Struct(n, args) => {
+                self.name(n);
+                for a in args {
+                    self.ty(a);
+                }
+            }
+            Qualified(path) => {
+                if let Some(nn) = self.qualified_target(path) {
+                    *t = Struct(nn, Vec::new());
+                }
+            }
+            Array(x) | VArray(x, _) | Option(x) | Slice(x) => self.ty(x),
+            Result(a, b) | Map(a, b) => {
+                self.ty(a);
+                self.ty(b);
+            }
+            Tuple(xs) => {
+                for x in xs {
+                    self.ty(x);
+                }
+            }
+            Function { params, ret } => {
+                for p in params {
+                    self.ty(p);
+                }
+                if let Some(r) = ret.as_mut() {
+                    self.ty(r);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn constraints(&self, cs: &mut [crate::ast::TypeConstraint]) {
+        for c in cs {
+            for a in c.bound_args.iter_mut().flatten() {
+                self.ty(a);
+            }
+        }
+    }
+
+    fn param(&self, p: &mut crate::ast::Param) {
+        self.ty(&mut p.ty);
+        if let Some(d) = p.default.as_mut() {
+            self.expr(d);
+        }
+    }
+
+    fn init_def(&self, i: &mut crate::ast::InitDef) {
+        for p in &mut i.params {
+            self.param(p);
+        }
+        self.stmts(&mut i.body);
+    }
+
+    fn func(&self, f: &mut crate::ast::Function) {
+        self.constraints(&mut f.constraints);
+        for p in &mut f.params {
+            self.param(p);
+        }
+        if let Some(r) = f.return_type.as_mut() {
+            self.ty(r);
+        }
+        self.stmts(&mut f.body);
+    }
+
+    fn class(&self, c: &mut crate::ast::ClassDef) {
+        let old = c.name.clone();
+        if let Some(nn) = self.local.get(old.as_str()) {
+            c.name = nn.clone();
+            // 类方法在解析期已带 `Old.` 前缀（含属性访问器），同步改前缀。
+            let prefix = format!("{}.", old);
+            for m in &mut c.methods {
+                if m.func.name.starts_with(&prefix) {
+                    m.func.name = format!("{}.{}", nn, &m.func.name[prefix.len()..]);
+                }
+            }
+        }
+        if let Some(e) = c.extends.as_mut() {
+            self.name(e);
+        }
+        for i in &mut c.implements {
+            self.name(i);
+        }
+        for (n, args) in &mut c.supertype_args {
+            self.name(n);
+            for a in args {
+                self.ty(a);
+            }
+        }
+        self.constraints(&mut c.constraints);
+        for f in &mut c.fields {
+            self.ty(&mut f.ty);
+            if let Some(d) = f.default.as_mut() {
+                self.expr(d);
+            }
+        }
+        for p in &mut c.primary_ctor_params {
+            self.param(p);
+        }
+        if let Some(i) = c.init.as_mut() {
+            self.init_def(i);
+        }
+        for i in &mut c.inits {
+            self.init_def(i);
+        }
+        if let Some(b) = c.deinit.as_mut() {
+            self.stmts(b);
+        }
+        if let Some(b) = c.static_init.as_mut() {
+            self.stmts(b);
+        }
+        for m in &mut c.methods {
+            self.func(&mut m.func);
+        }
+    }
+
+    fn interface(&self, it: &mut crate::ast::InterfaceDef) {
+        if let Some(nn) = self.local.get(it.name.as_str()) {
+            it.name = nn.clone();
+        }
+        for p in &mut it.parents {
+            self.name(p);
+        }
+        for t in &mut it.parent_types {
+            self.ty(t);
+        }
+        self.constraints(&mut it.constraints);
+        for m in &mut it.methods {
+            for p in &mut m.params {
+                self.param(p);
+            }
+            if let Some(r) = m.return_type.as_mut() {
+                self.ty(r);
+            }
+            self.constraints(&mut m.constraints);
+            if let Some(b) = m.default_body.as_mut() {
+                self.stmts(b);
+            }
+        }
+    }
+
+    fn struct_(&self, s: &mut crate::ast::StructDef) {
+        self.constraints(&mut s.constraints);
+        for f in &mut s.fields {
+            self.ty(&mut f.ty);
+            if let Some(d) = f.default.as_mut() {
+                self.expr(d);
+            }
+        }
+        for p in &mut s.primary_ctor_params {
+            self.param(p);
+        }
+        for i in &mut s.inits {
+            self.init_def(i);
+        }
+    }
+
+    fn enum_(&self, e: &mut crate::ast::EnumDef) {
+        self.constraints(&mut e.constraints);
+        for v in &mut e.variants {
+            if let Some(t) = v.payload.as_mut() {
+                self.ty(t);
+            }
+        }
+    }
+
+    fn extend_(&self, x: &mut crate::ast::ExtendDef) {
+        let old = x.target_type.clone();
+        self.name(&mut x.target_type);
+        if x.target_type != old {
+            let prefix = format!("{}.", old);
+            for m in &mut x.methods {
+                if m.name.starts_with(&prefix) {
+                    m.name = format!("{}.{}", x.target_type, &m.name[prefix.len()..]);
+                }
+            }
+        }
+        if let Some(i) = x.interface.as_mut() {
+            self.name(i);
+        }
+        for i in &mut x.interfaces {
+            self.name(i);
+        }
+        for t in &mut x.type_args {
+            self.ty(t);
+        }
+        for t in &mut x.interface_args {
+            self.ty(t);
+        }
+        for (_, t) in &mut x.assoc_type_bindings {
+            self.ty(t);
+        }
+        self.constraints(&mut x.constraints);
+        for m in &mut x.methods {
+            self.func(m);
+        }
+    }
+
+    fn program(&self, p: &mut Program) {
+        for f in &mut p.functions {
+            self.func(f);
+        }
+        for c in &mut p.classes {
+            self.class(c);
+        }
+        for s in &mut p.structs {
+            self.struct_(s);
+        }
+        for it in &mut p.interfaces {
+            self.interface(it);
+        }
+        for e in &mut p.enums {
+            self.enum_(e);
+        }
+        for x in &mut p.extends {
+            self.extend_(x);
+        }
+        for (_, t) in &mut p.type_aliases {
+            self.ty(t);
+        }
+        for c in &mut p.constants {
+            self.ty(&mut c.ty);
+            self.expr(&mut c.init);
+        }
+    }
+
+    fn at(&self, t: &mut crate::ast::AssignTarget) {
+        use crate::ast::AssignTarget;
+        match t {
+            AssignTarget::Index { index, .. } | AssignTarget::IndexPath { index, .. } => {
+                self.expr(index)
+            }
+            AssignTarget::ExprIndex { expr, index } => {
+                self.expr(expr);
+                self.expr(index);
+            }
+            AssignTarget::ExprField { object, .. } | AssignTarget::OptionalField { object, .. } => {
+                self.expr(object)
+            }
+            AssignTarget::Slice { array, start, end } => {
+                self.expr(array);
+                self.expr(start);
+                self.expr(end);
+            }
+            AssignTarget::Tuple(items) => {
+                for s in items {
+                    self.at(s);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn pat(&self, p: &mut crate::ast::Pattern) {
+        use crate::ast::Pattern::*;
+        match p {
+            Struct { name, fields } => {
+                self.name(name);
+                for (_, sub) in fields {
+                    self.pat(sub);
+                }
+            }
+            Tuple(items) | Or(items) => {
+                for s in items {
+                    self.pat(s);
+                }
+            }
+            Variant { enum_name, payload, .. } => {
+                self.name(enum_name);
+                if let Some(s) = payload {
+                    self.pat(s);
+                }
+            }
+            TypeTest { ty, .. } => self.ty(ty),
+            Guard(e) => self.expr(e),
+            _ => {}
+        }
+    }
+
+    fn stmts(&self, ss: &mut [crate::ast::Stmt]) {
+        for s in ss {
+            self.stmt(s);
+        }
+    }
+
+    fn stmt(&self, s: &mut crate::ast::Stmt) {
+        use crate::ast::Stmt::*;
+        match s {
+            Let { pattern, ty, value } | Var { pattern, ty, value } => {
+                self.pat(pattern);
+                if let Some(t) = ty.as_mut() {
+                    self.ty(t);
+                }
+                self.expr(value);
+            }
+            Const { ty, value, .. } => {
+                if let Some(t) = ty.as_mut() {
+                    self.ty(t);
+                }
+                self.expr(value);
+            }
+            Assign { target, value } => {
+                self.at(target);
+                self.expr(value);
+            }
+            Expr(e) => self.expr(e),
+            Return(Some(e)) => self.expr(e),
+            Return(None) | Break | Continue => {}
+            While { cond, body } => {
+                self.expr(cond);
+                self.stmts(body);
+            }
+            WhileLet { pattern, expr, body } => {
+                self.pat(pattern);
+                self.expr(expr);
+                self.stmts(body);
+            }
+            DoWhile { body, cond } => {
+                self.stmts(body);
+                self.expr(cond);
+            }
+            For { iterable, body, .. } => {
+                self.expr(iterable);
+                self.stmts(body);
+            }
+            Loop { body } | UnsafeBlock { body } => self.stmts(body),
+            Assert { left, right, .. } | Expect { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            LocalFunc(f) => self.func(f),
+        }
+    }
+
+    fn expr(&self, e: &mut crate::ast::Expr) {
+        use crate::ast::Expr as X;
+        use crate::ast::Expr::{
+            Array, Binary, Block, Call, Cast, ConstructorCall, Field, GenericFunctionRef, If,
+            IfLet, Index, Interpolate, Inout, Invoke, IsType, Lambda, MapLiteral, Macro, Match,
+            MethodCall, NullCoalesce, OptionalChain, PostfixDecr, PostfixIncr, PrefixDecr,
+            PrefixIncr, Quote, Range, Return, SliceExpr, Spawn, StructInit, SuperCall,
+            Synchronized, TrailingClosure, TryBlock, Tuple, TupleIndex, Unary, Var, VariantConst,
+        };
+        // 节点级：`pkg.Type(...)` → `ConstructorCall{pkg 别名}`。
+        let mut repl: Option<(
+            String,
+            Option<Vec<crate::ast::Type>>,
+            Vec<crate::ast::Expr>,
+            Vec<(String, crate::ast::Expr)>,
+        )> = None;
+        if let MethodCall { object, method, args, named_args, type_args, optional } = e {
+            if !*optional {
+                if let Var(p) = &**object {
+                    if let Some(canon) = self.imports.get(p) {
+                        if let Some(nn) = self.global.get(&(canon.clone(), method.clone())) {
+                            repl = Some((
+                                nn.clone(),
+                                type_args.take(),
+                                std::mem::take(args),
+                                std::mem::take(named_args),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((name, type_args, args, named_args)) = repl {
+            *e = ConstructorCall {
+                name,
+                type_args,
+                args,
+                named_args,
+            };
+        }
+        match e {
+            ConstructorCall { name, type_args, args, named_args } => {
+                self.name(name);
+                if let Some(ta) = type_args {
+                    for t in ta {
+                        self.ty(t);
+                    }
+                }
+                for a in args {
+                    self.expr(a);
+                }
+                for (_, a) in named_args {
+                    self.expr(a);
+                }
+            }
+            StructInit { name, type_args, fields } => {
+                self.name(name);
+                if let Some(ta) = type_args {
+                    for t in ta {
+                        self.ty(t);
+                    }
+                }
+                for (_, a) in fields {
+                    self.expr(a);
+                }
+            }
+            MethodCall { object, args, named_args, type_args, .. } => {
+                if let Var(n) = &**object {
+                    if let Some(nn) = self.local.get(n.as_str()) {
+                        **object = Var(nn.clone());
+                    }
+                }
+                if let Some(ta) = type_args {
+                    for t in ta {
+                        self.ty(t);
+                    }
+                }
+                self.expr(object);
+                for a in args {
+                    self.expr(a);
+                }
+                for (_, a) in named_args {
+                    self.expr(a);
+                }
+            }
+            Field { object, field } => {
+                if let Var(p) = &**object {
+                    if let Some(canon) = self.imports.get(p) {
+                        if let Some(nn) = self.global.get(&(canon.clone(), field.clone())) {
+                            *e = Var(nn.clone());
+                            return;
+                        }
+                    }
+                    if let Some(nn) = self.local.get(p.as_str()) {
+                        **object = Var(nn.clone());
+                    }
+                }
+                self.expr(object);
+            }
+            OptionalChain { object, field, type_args } => {
+                if let Var(p) = &**object {
+                    if let Some(canon) = self.imports.get(p) {
+                        if let Some(nn) = self.global.get(&(canon.clone(), field.clone())) {
+                            *e = Var(nn.clone());
+                            return;
+                        }
+                    }
+                    if let Some(nn) = self.local.get(p.as_str()) {
+                        **object = Var(nn.clone());
+                    }
+                }
+                if let Some(ta) = type_args {
+                    for t in ta {
+                        self.ty(t);
+                    }
+                }
+                self.expr(object);
+            }
+            Call { type_args, args, named_args, .. } => {
+                if let Some(ta) = type_args {
+                    for t in ta {
+                        self.ty(t);
+                    }
+                }
+                for a in args {
+                    self.expr(a);
+                }
+                for (_, a) in named_args {
+                    self.expr(a);
+                }
+            }
+            GenericFunctionRef { name, type_args } => {
+                if let Some(nn) = self.local.get(name.as_str()) {
+                    *name = nn.clone();
+                }
+                for t in type_args {
+                    self.ty(t);
+                }
+            }
+            VariantConst { arg, type_args, .. } => {
+                if let Some(ta) = type_args {
+                    for t in ta {
+                        self.ty(t);
+                    }
+                }
+                if let Some(a) = arg {
+                    self.expr(a);
+                }
+            }
+            Cast { expr, target_ty } => {
+                self.ty(target_ty);
+                self.expr(expr);
+            }
+            IsType { expr, target_ty } => {
+                self.ty(target_ty);
+                self.expr(expr);
+            }
+            Lambda { params, return_type, body, .. } => {
+                for (_, t) in params {
+                    self.ty(t);
+                }
+                if let Some(r) = return_type.as_mut() {
+                    self.ty(r);
+                }
+                self.expr(body);
+            }
+            TryBlock {
+                resources,
+                body,
+                catch_type,
+                catch_types,
+                catch_body,
+                catch_clauses,
+                finally_body,
+                ..
+            } => {
+                for (_, x) in resources {
+                    self.expr(x);
+                }
+                self.stmts(body);
+                if let Some(t) = catch_type.as_mut() {
+                    self.ty(t);
+                }
+                for t in catch_types {
+                    self.ty(t);
+                }
+                for c in catch_clauses {
+                    for t in &mut c.types {
+                        self.ty(t);
+                    }
+                    self.stmts(&mut c.body);
+                }
+                self.stmts(catch_body);
+                if let Some(b) = finally_body.as_mut() {
+                    self.stmts(b);
+                }
+            }
+            Interpolate(parts) => {
+                for p in parts {
+                    if let crate::ast::InterpolatePart::Expr(x) = p {
+                        self.expr(x);
+                    }
+                }
+            }
+            Unary { expr, .. }
+            | X::Some(expr)
+            | X::Ok(expr)
+            | X::Err(expr)
+            | X::Try(expr)
+            | X::Throw(expr)
+            | PostfixIncr(expr)
+            | PostfixDecr(expr)
+            | PrefixIncr(expr)
+            | PrefixDecr(expr)
+            | Inout(expr) => self.expr(expr),
+            Binary { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            NullCoalesce { option, default } => {
+                self.expr(option);
+                self.expr(default);
+            }
+            If { cond, then_branch, else_branch } => {
+                self.expr(cond);
+                self.expr(then_branch);
+                if let Some(x) = else_branch.as_deref_mut() {
+                    self.expr(x);
+                }
+            }
+            IfLet { pattern, expr, then_branch, else_branch } => {
+                self.pat(pattern);
+                self.expr(expr);
+                self.expr(then_branch);
+                if let Some(x) = else_branch.as_deref_mut() {
+                    self.expr(x);
+                }
+            }
+            Block(stmts, tail) => {
+                self.stmts(stmts);
+                if let Some(x) = tail.as_deref_mut() {
+                    self.expr(x);
+                }
+            }
+            Tuple(xs) | Array(xs) | Quote { interpolations: xs } => {
+                for x in xs {
+                    self.expr(x);
+                }
+            }
+            TupleIndex { object, .. } => self.expr(object),
+            Index { array, index } => {
+                self.expr(array);
+                self.expr(index);
+            }
+            Range { start, end, step, .. } => {
+                self.expr(start);
+                self.expr(end);
+                if let Some(s) = step.as_deref_mut() {
+                    self.expr(s);
+                }
+            }
+            Match { expr, arms } => {
+                self.expr(expr);
+                for arm in arms {
+                    self.pat(&mut arm.pattern);
+                    if let Some(g) = arm.guard.as_deref_mut() {
+                        self.expr(g);
+                    }
+                    self.expr(&mut arm.body);
+                }
+            }
+            SuperCall { args, named_args, .. } => {
+                for a in args {
+                    self.expr(a);
+                }
+                for (_, a) in named_args {
+                    self.expr(a);
+                }
+            }
+            SliceExpr { array, start, end } => {
+                self.expr(array);
+                self.expr(start);
+                self.expr(end);
+            }
+            MapLiteral { entries } => {
+                for (k, v) in entries {
+                    self.expr(k);
+                    self.expr(v);
+                }
+            }
+            Spawn { body } => self.stmts(body),
+            Synchronized { lock, body } => {
+                self.expr(lock);
+                self.stmts(body);
+            }
+            TrailingClosure { callee, args, closure } => {
+                self.expr(callee);
+                for a in args {
+                    self.expr(a);
+                }
+                self.expr(closure);
+            }
+            Invoke { callee, args, named_args } => {
+                self.expr(callee);
+                for a in args {
+                    self.expr(a);
+                }
+                for (_, a) in named_args {
+                    self.expr(a);
+                }
+            }
+            Macro { args, .. } => {
+                for a in args {
+                    self.expr(a);
+                }
+            }
+            Return(Some(x)) => self.expr(x),
+            _ => {}
+        }
+    }
+}
+
+/// w172a：收集 Program 中「包限定类型引用」的 (声明包全名, 类型名) 集合。
+///
+/// 只在确有 `pkg.C` / `pkg.C.member` / 类型位置 `pkg.C` 出现时触发类的包命名
+/// 空间，避免影响「仅重复声明、无限定使用」的既有单包/负例路径。
+fn collect_qualified_type_uses(prog: &Program, out: &mut HashSet<(String, String)>) {
+    let map = program_pkg_ident_canon(prog);
+    if map.is_empty() {
+        return;
+    }
+    // 类型节点扫描（限定类型）。
+    fn scan_ty(t: &crate::ast::Type, map: &HashMap<String, String>, out: &mut HashSet<(String, String)>) {
+        use crate::ast::Type::*;
+        match t {
+            Qualified(path) => {
+                if path.len() >= 2 {
+                    let last = path.last().unwrap().clone();
+                    let prefix = path[..path.len() - 1].join(".");
+                    let canon = map.get(&prefix).cloned().unwrap_or(prefix);
+                    out.insert((canon, last));
+                }
+            }
+            Struct(n, args) => {
+                if let Some(dot) = n.rfind('.') {
+                    let prefix = n[..dot].to_string();
+                    let last = n[dot + 1..].to_string();
+                    let canon = map.get(&prefix).cloned().unwrap_or(prefix);
+                    out.insert((canon, last));
+                }
+                for a in args {
+                    scan_ty(a, map, out);
+                }
+            }
+            Array(x) | VArray(x, _) | Option(x) | Slice(x) => scan_ty(x, map, out),
+            Result(a, b) | Map(a, b) => {
+                scan_ty(a, map, out);
+                scan_ty(b, map, out);
+            }
+            Tuple(xs) => {
+                for x in xs {
+                    scan_ty(x, map, out);
+                }
+            }
+            Function { params, ret } => {
+                for p in params {
+                    scan_ty(p, map, out);
+                }
+                if let Some(r) = ret.as_ref() {
+                    scan_ty(r, map, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn scan_pat(p: &crate::ast::Pattern, map: &HashMap<String, String>, out: &mut HashSet<(String, String)>) {
+        use crate::ast::Pattern::*;
+        match p {
+            Struct { fields, .. } => {
+                for (_, s) in fields {
+                    scan_pat(s, map, out);
+                }
+            }
+            Tuple(xs) | Or(xs) => {
+                for s in xs {
+                    scan_pat(s, map, out);
+                }
+            }
+            Variant { payload, .. } => {
+                if let Some(s) = payload {
+                    scan_pat(s, map, out);
+                }
+            }
+            TypeTest { ty, .. } => scan_ty(ty, map, out),
+            _ => {}
+        }
+    }
+    fn scan_stmts(ss: &[crate::ast::Stmt], map: &HashMap<String, String>, out: &mut HashSet<(String, String)>) {
+        use crate::ast::Stmt::*;
+        for s in ss {
+            match s {
+                Let { pattern, ty, value } | Var { pattern, ty, value } => {
+                    scan_pat(pattern, map, out);
+                    if let Some(t) = ty {
+                        scan_ty(t, map, out);
+                    }
+                    let _ = value;
+                }
+                Const { ty, .. } => {
+                    if let Some(t) = ty {
+                        scan_ty(t, map, out);
+                    }
+                }
+                While { body, .. }
+                | DoWhile { body, .. }
+                | Loop { body }
+                | UnsafeBlock { body } => scan_stmts(body, map, out),
+                WhileLet { pattern, body, .. } => {
+                    scan_pat(pattern, map, out);
+                    scan_stmts(body, map, out);
+                }
+                For { body, .. } => scan_stmts(body, map, out),
+                LocalFunc(f) => {
+                    for p in &f.params {
+                        scan_ty(&p.ty, map, out);
+                    }
+                    if let Some(t) = &f.return_type {
+                        scan_ty(t, map, out);
+                    }
+                    scan_stmts(&f.body, map, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn scan_body(
+        body: &[crate::ast::Stmt],
+        map: &HashMap<String, String>,
+        out: &mut HashSet<(String, String)>,
+    ) {
+        scan_stmts(body, map, out);
+        crate::sema::walk_stmts(body, &mut |e| match e {
+            crate::ast::Expr::MethodCall { object, method, .. } => {
+                if let crate::ast::Expr::Var(p) = object.as_ref() {
+                    if let Some(canon) = map.get(p) {
+                        out.insert((canon.clone(), method.clone()));
+                    }
+                }
+            }
+            crate::ast::Expr::Field { object, field } => {
+                if let crate::ast::Expr::Var(p) = object.as_ref() {
+                    if let Some(canon) = map.get(p) {
+                        out.insert((canon.clone(), field.clone()));
+                    }
+                }
+            }
+            crate::ast::Expr::Cast { target_ty, .. }
+            | crate::ast::Expr::IsType { target_ty, .. } => scan_ty(target_ty, map, out),
+            _ => {}
+        });
+    }
+    for f in &prog.functions {
+        scan_body(&f.body, &map, out);
+    }
+    for c in &prog.classes {
+        for f in &c.fields {
+            scan_ty(&f.ty, &map, out);
+        }
+        for p in &c.primary_ctor_params {
+            scan_ty(&p.ty, &map, out);
+        }
+        for i in &c.inits {
+            for p in &i.params {
+                scan_ty(&p.ty, &map, out);
+            }
+            scan_body(&i.body, &map, out);
+        }
+        if let Some(i) = &c.init {
+            scan_body(&i.body, &map, out);
+        }
+        if let Some(d) = &c.deinit {
+            scan_body(d, &map, out);
+        }
+        if let Some(s) = &c.static_init {
+            scan_body(s, &map, out);
+        }
+        for m in &c.methods {
+            for p in &m.func.params {
+                scan_ty(&p.ty, &map, out);
+            }
+            if let Some(r) = &m.func.return_type {
+                scan_ty(r, &map, out);
+            }
+            scan_body(&m.func.body, &map, out);
+        }
+    }
+    for s in &prog.structs {
+        for f in &s.fields {
+            scan_ty(&f.ty, &map, out);
+        }
+        for i in &s.inits {
+            for p in &i.params {
+                scan_ty(&p.ty, &map, out);
+            }
+            scan_body(&i.body, &map, out);
+        }
+    }
+    for it in &prog.interfaces {
+        for m in &it.methods {
+            for p in &m.params {
+                scan_ty(&p.ty, &map, out);
+            }
+            if let Some(r) = &m.return_type {
+                scan_ty(r, &map, out);
+            }
+            if let Some(b) = &m.default_body {
+                scan_body(b, &map, out);
+            }
+        }
+    }
+    for x in &prog.extends {
+        for m in &x.methods {
+            scan_body(&m.body, &map, out);
+        }
+    }
+}
+
+/// w172a：合并前按包重命名「跨包同名且确有 `pkg.Type` 限定使用」的类/接口。
+///
+/// 单包 / 无冲突 / 无限定使用的路径完全不改 AST（零行为变化；cjgrapht driver
+/// 无跨包同名类，产物字节不变）。改名后类面各机制（方法符号、静态槽、RTTI、
+/// class_ids、itable 键）按声明包天然区分。
+fn rename_cross_package_types(programs: &mut [Program]) {
+    use std::collections::{HashMap as HMap, HashSet as HSet};
+    // 1) 每个类型名的声明包集合（类 + 接口共享类型命名空间）。
+    let mut owners: HMap<String, HSet<String>> = HMap::new();
+    for prog in programs.iter() {
+        let pkg = prog.package_name.clone().unwrap_or_default();
+        for c in &prog.classes {
+            if !c.name.contains('.') {
+                owners.entry(c.name.clone()).or_default().insert(pkg.clone());
+            }
+        }
+        for it in &prog.interfaces {
+            owners.entry(it.name.clone()).or_default().insert(pkg.clone());
+        }
+    }
+    let collisions: HSet<String> = owners
+        .iter()
+        .filter(|(_, s)| s.len() >= 2)
+        .map(|(n, _)| n.clone())
+        .collect();
+    if collisions.is_empty() {
+        return;
+    }
+    // 2) 确有包限定类型使用（且限定包确实声明该名）的碰撞名才参与改名。
+    let mut used: HSet<(String, String)> = HSet::new();
+    for prog in programs.iter() {
+        collect_qualified_type_uses(prog, &mut used);
+    }
+    let hit: HSet<String> = used
+        .iter()
+        .filter(|(q, n)| {
+            collisions.contains(n)
+                && owners.get(n).map_or(false, |s| s.contains(q))
+        })
+        .map(|(_, n)| n.clone())
+        .collect();
+    if hit.is_empty() {
+        return;
+    }
+    // 3) 构造包内/全局改名表。
+    //
+    // 一旦本编译单元存在「跨包同名类型的限定使用」，就把**所有**碰撞类型名一并
+    // 按包改名（而非仅被直接限定引用的名字）：同名基类/接口即使未被限定引用，
+    // 也会经由 `class C <: Base` 与继承链查找参与 last-wins 冲突（m17 实测：
+    // 仅改 C 不改 Base 时 p1.C 继承到 p2.Base）。改名只影响已有跨包同名布局的
+    // 编译单元，单包/无冲突路径完全不变。
+    let mut pkg_local: HMap<String, HMap<String, String>> = HMap::new();
+    let mut global: HMap<(String, String), String> = HMap::new();
+    for (n, pkgs) in &owners {
+        if !collisions.contains(n) {
+            continue;
+        }
+        for p in pkgs {
+            let new = pkg_type_alias_name(p, n);
+            pkg_local.entry(p.clone()).or_default().insert(n.clone(), new.clone());
+            global.insert((p.clone(), n.clone()), new);
+        }
+    }
+    // 4) 逐文件改写声明与引用。
+    for prog in programs.iter_mut() {
+        let pkg = prog.package_name.clone().unwrap_or_default();
+        let empty: HMap<String, String> = HMap::new();
+        let local = pkg_local.get(&pkg).unwrap_or(&empty);
+        let mut imports = program_pkg_ident_canon(prog);
+        if !pkg.is_empty() {
+            imports.entry(pkg.clone()).or_insert_with(|| pkg.clone());
+            if let Some(last) = pkg.rsplit('.').next() {
+                imports.entry(last.to_string()).or_insert_with(|| pkg.clone());
+            }
+        }
+        let r = TypeRenamer {
+            local,
+            imports: &imports,
+            global: &global,
+        };
+        r.program(prog);
+    }
+}
+
 /// w170a：Program 内导入绑定的「包标识符 → 声明包全名」映射。
 ///
 /// 仅收录 `import pkg` / `import pkg as q` / `import {pkg, ...}` 形式（不含通配
@@ -2312,6 +3310,8 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
     // 非根包中的签名生成包限定别名克隆（单包/单文件/同包多文件路径不生成，
     // 所有既有 func_indices 键保持不变）。
     let mut programs = programs;
+    // w172a：跨包同名类/接口的类面命名空间（仅冲突且有限定使用时改名）。
+    rename_cross_package_types(&mut programs);
     let mut alias_funcs: Vec<crate::ast::Function> = Vec::new();
     {
         use std::collections::{HashMap as HMap, HashSet as HSet};
@@ -4450,7 +5450,11 @@ pub fn check_cross_package_visibility(units: &[(String, Program)]) -> Vec<String
                             .unwrap_or(false)
                     })
                     .count();
-                if ambiguous.contains(name) || (decl_pkg_set.len() >= 2 && wild_hits >= 2) {
+                // w172a：仅以包限定形式出现的类型引用（`p1.I`）不构成裸名歧义
+                // ——限定前缀已唯一确定来源包（与 w161a 的 import 可达性豁免同口径）。
+                if !qualified_only.contains(name)
+                    && (ambiguous.contains(name) || (decl_pkg_set.len() >= 2 && wild_hits >= 2))
+                {
                     let key = format!("{}\u{0}amb\u{0}{}", path, name);
                     if reported.insert(key) {
                         errors.push(format!(
