@@ -1639,11 +1639,6 @@ fn collect_instantiations(
     ///
     /// （定义在模块作用域，供改写期与推断期共用，见 `GenericFnDef`。）
 
-    /// 简单表达式类型推断（仅处理字面量/变量/构造器等常见情况）
-    fn infer_expr_type(expr: &Expr, locals: &HashMap<String, Type>) -> Option<Type> {
-        infer_expr_type_ext(expr, locals, &[], 0)
-    }
-
     /// w138c：带泛型函数定义表与递归深度上限的推断。
     ///
     /// 新增 `Expr::Call` 分支：此前泛型调用的返回类型无法在 monomorph 阶段
@@ -1748,7 +1743,11 @@ fn collect_instantiations(
     }
 
     /// 从语句列表中提取变量类型注解，用于后续的类型推断
-    fn collect_p3_locals(stmts: &[Stmt], locals: &mut HashMap<String, Type>) {
+    fn collect_p3_locals(
+        stmts: &[Stmt],
+        locals: &mut HashMap<String, Type>,
+        gf: &[GenericFnDef],
+    ) {
         for stmt in stmts {
             match stmt {
                 Stmt::Let { pattern, ty: Some(ty), .. }
@@ -1761,9 +1760,16 @@ fn collect_instantiations(
                 }
                 // w131c：无类型标注的 `let p = (1, "one")` 也登记可推断的初值类型，
                 // 使随后 `f(p)` 的泛型类型实参推断可用（此前 locals 缺 p）。
+                // w177a：初值推断接入泛型函数定义表（`infer_expr_type_ext`），使
+                // `let a = first(Some(Some(5)))` 这类「泛型调用结果」也带上具体返回
+                // 类型（Option<Int64>）。此前传给 `infer_expr_type` 的定义表为空，
+                // `Expr::Call` 分支直接返回 None → a 不在 locals → 随后的
+                // `unwrap1(a)` 无法按实参推断类型实参，`unwrap1$Int64`/`unwrap1$String`
+                // 实例从不生成，调用落到泛型模板（TypeParam 返回 i32），String 载荷
+                // 被当成指针整数打印（b153c_s06：nested → 152）。
                 Stmt::Let { pattern: Pattern::Binding(name), ty: None, value }
                 | Stmt::Var { pattern: Pattern::Binding(name), ty: None, value } => {
-                    if let Some(ty) = infer_expr_type(value, locals) {
+                    if let Some(ty) = infer_expr_type_ext(value, locals, gf, 0) {
                         if !contains_type_param(&ty) {
                             locals.insert(name.clone(), ty);
                         }
@@ -1779,10 +1785,10 @@ fn collect_instantiations(
                 | Stmt::Loop { body }
                 | Stmt::DoWhile { body, .. }
                 | Stmt::UnsafeBlock { body } => {
-                    collect_p3_locals(body, locals);
+                    collect_p3_locals(body, locals, gf);
                 }
                 Stmt::WhileLet { body, .. } => {
-                    collect_p3_locals(body, locals);
+                    collect_p3_locals(body, locals, gf);
                 }
                 _ => {}
             }
@@ -1822,7 +1828,7 @@ fn collect_instantiations(
                 locals.insert(param.name.clone(), param.ty.clone());
             }
         }
-        collect_p3_locals(&func.body, &mut locals);
+        collect_p3_locals(&func.body, &mut locals, &gf_defs);
 
         // 扫描所有调用点，推断无显式 type_args 的泛型调用
         for stmt in &func.body {
