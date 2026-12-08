@@ -759,6 +759,117 @@ impl Parser {
         }
     }
 
+    /// w195a：表达式内（不跨越嵌套 lambda/局部函数）是否出现 `return`。
+    /// 用于决定 `{ => body }()` 是否可安全内联：`return` 在 λ 内返回 λ 调用结果，
+    /// 内联到外层函数会改变语义并生成非法 wasm。
+    fn expr_has_return(e: &Expr) -> bool {
+        match e {
+            Expr::Return(_) => true,
+            Expr::Lambda { .. } => false,
+            Expr::Block(stmts, tail) => {
+                Self::stmts_have_return(stmts)
+                    || tail.as_deref().map_or(false, |t| Self::expr_has_return(t))
+            }
+            Expr::If { cond, then_branch, else_branch } => {
+                Self::expr_has_return(cond)
+                    || Self::expr_has_return(then_branch)
+                    || else_branch.as_deref().map_or(false, |e| Self::expr_has_return(e))
+            }
+            Expr::IfLet { expr, then_branch, else_branch, .. } => {
+                Self::expr_has_return(expr)
+                    || Self::expr_has_return(then_branch)
+                    || else_branch.as_deref().map_or(false, |e| Self::expr_has_return(e))
+            }
+            Expr::Match { expr, arms } => {
+                Self::expr_has_return(expr)
+                    || arms.iter().any(|a| {
+                        a.guard.as_ref().map_or(false, |g| Self::expr_has_return(g))
+                            || Self::expr_has_return(&a.body)
+                    })
+            }
+            Expr::TryBlock { body, catch_body, catch_clauses, finally_body, .. } => {
+                Self::stmts_have_return(body)
+                    || (!catch_clauses.is_empty()
+                        && catch_clauses.iter().any(|c| Self::stmts_have_return(&c.body)))
+                    || Self::stmts_have_return(catch_body)
+                    || finally_body.as_ref().map_or(false, |f| Self::stmts_have_return(f))
+            }
+            Expr::Call { args, named_args, .. }
+            | Expr::ConstructorCall { args, named_args, .. }
+            | Expr::SuperCall { args, named_args, .. } => {
+                args.iter().any(Self::expr_has_return)
+                    || named_args.iter().any(|(_, e)| Self::expr_has_return(e))
+            }
+            Expr::MethodCall { object, args, named_args, .. } => {
+                Self::expr_has_return(object)
+                    || args.iter().any(Self::expr_has_return)
+                    || named_args.iter().any(|(_, e)| Self::expr_has_return(e))
+            }
+            Expr::Invoke { callee, args, named_args } => {
+                Self::expr_has_return(callee)
+                    || args.iter().any(Self::expr_has_return)
+                    || named_args.iter().any(|(_, e)| Self::expr_has_return(e))
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::expr_has_return(left) || Self::expr_has_return(right)
+            }
+            Expr::Unary { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Inout(expr)
+            | Expr::Some(expr)
+            | Expr::Ok(expr)
+            | Expr::Err(expr)
+            | Expr::Throw(expr)
+            | Expr::Try(expr)
+            | Expr::PostfixIncr(expr)
+            | Expr::PostfixDecr(expr)
+            | Expr::PrefixIncr(expr)
+            | Expr::PrefixDecr(expr) => Self::expr_has_return(expr),
+            Expr::Field { object, .. }
+            | Expr::TupleIndex { object, .. }
+            | Expr::OptionalChain { object, .. } => Self::expr_has_return(object),
+            Expr::Array(elems) | Expr::Tuple(elems) => elems.iter().any(Self::expr_has_return),
+            Expr::Index { array, index } => {
+                Self::expr_has_return(array) || Self::expr_has_return(index)
+            }
+            Expr::NullCoalesce { option, default } => {
+                Self::expr_has_return(option) || Self::expr_has_return(default)
+            }
+            _ => false,
+        }
+    }
+
+    /// w195a：语句块内（不跨越嵌套 lambda/局部函数）是否出现 `return`。
+    fn stmts_have_return(stmts: &[Stmt]) -> bool {
+        for s in stmts {
+            let hit = match s {
+                Stmt::Return(_) => true,
+                Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Const { value, .. } => {
+                    Self::expr_has_return(value)
+                }
+                Stmt::Assign { value, .. } => Self::expr_has_return(value),
+                Stmt::Expr(e) => Self::expr_has_return(e),
+                Stmt::While { cond, body } => {
+                    Self::expr_has_return(cond) || Self::stmts_have_return(body)
+                }
+                Stmt::DoWhile { body, cond } => {
+                    Self::stmts_have_return(body) || Self::expr_has_return(cond)
+                }
+                Stmt::For { iterable, body, .. } => {
+                    Self::expr_has_return(iterable) || Self::stmts_have_return(body)
+                }
+                Stmt::Loop { body } => Self::stmts_have_return(body),
+                Stmt::UnsafeBlock { body } => Self::stmts_have_return(body),
+                Stmt::LocalFunc(_) => false,
+                _ => false,
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 语句块内（不跨越嵌套 lambda/局部函数）是否出现 break/continue。
     fn stmts_have_break_continue(stmts: &[Stmt]) -> bool {
         for s in stmts {
@@ -837,8 +948,13 @@ impl Parser {
                                 // w120a：括号化的 λ（`({ λ })()`）cjc 视为非直接调用，
                                 // 捕获可变变量须拒收，故保留 Invoke 结构交给 sema；
                                 // 仅裸 λ 直接调用才内联主体。
+                                // w195a：λ 体内含 `return` 时不得内联——`return` 在
+                                // λ 语义下返回 λ 调用结果，内联后会变成从外层函数返回
+                                // （`{=> return 7}() / 2` 会被解析成外层 return，生成
+                                // 非法 wasm）。保留 λ 调用结构由调用点求值。
                                 if !*parenthesized
                                     && !Self::expr_has_break_continue(body)
+                                    && !Self::expr_has_return(body)
                                 {
                                     expr = (**body).clone();
                                 } else {

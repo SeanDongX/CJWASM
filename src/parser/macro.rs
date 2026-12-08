@@ -2063,7 +2063,14 @@ fn analyze_macro_body(body: &str, params: &[String]) -> Option<MacroBody> {
         // 展开结果无副作用，可安全忽略。此前仅接受空/`return` 前缀，导致
         // 大量官方宏（PlusOne/Concat/GenerateClass/ToCpp 等）不可静态展开，
         // 表达式位调用退化为 0。
-        let before_ok = before.is_empty() || before == "return" || is_logging_prefix(before);
+        // w195a：允许 quote 之前的「形参别名绑定」语句（`let r = token`）——
+        // 宏常先给输入绑定局部名再在模板中经 `$形参` 使用（如
+        // `macro quoteWrap(token: Tokens) { let r = token; quote(quote($token)) }`）。
+        // 这些绑定不改变模板替换结果，可安全忽略。
+        let before_ok = before.is_empty()
+            || before == "return"
+            || is_logging_prefix(before)
+            || is_param_alias_bindings(before, params);
         let after_ok = after.is_empty() || after == ";";
         if before_ok && after_ok {
             let content = &body[ppos + 1..pclose];
@@ -2301,6 +2308,44 @@ fn split_top_level_args(text: &str) -> Vec<String> {
         out.push(tail.to_string());
     }
     out
+}
+
+/// w195a：`before` 是否只由「形参别名绑定」与日志语句组成，例如
+/// `let r = token` / `var t: Tokens = input; print(...)`。绑定右侧须是宏形参名。
+fn is_param_alias_bindings(before: &str, params: &[String]) -> bool {
+    let mut any = false;
+    for raw in before.split([';', '\n']) {
+        let stmt = raw.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        if is_logging_prefix(stmt) {
+            continue;
+        }
+        let rest = if let Some(r) = stmt.strip_prefix("let ") {
+            r
+        } else if let Some(r) = stmt.strip_prefix("var ") {
+            r
+        } else {
+            return false;
+        };
+        // `<name> [: Tokens] = <param>`
+        let (lhs, rhs) = match rest.split_once('=') {
+            Some(v) => v,
+            None => return false,
+        };
+        let rhs = rhs.trim();
+        if !params.iter().any(|p| p == rhs) {
+            return false;
+        }
+        let name_ty = lhs.trim();
+        let name = name_ty.split(':').next().unwrap_or("").trim();
+        if name.is_empty() {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 /// w184a：宏体中唯一 `quote` 之前的编译期日志语句（`print(...)` /
