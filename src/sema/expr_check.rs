@@ -6273,6 +6273,13 @@ fn is_builtin_numeric_member(name: &str) -> bool {
 /// 与 `ty_of` 的区别：后者对非基础 `Struct` 名一律返回 `Unknown`。
 fn ty_of_known(ty: &Type, type_names: &HashSet<String>) -> Ty {
     let t = ty_of(ty);
+    // w198a：程序自定义了名为 Tokens 的类型时（宏编译期执行前置 EVAL_PRELUDE
+    // 的普通 `class Tokens`），`ty_of` 对 Struct("Tokens") 的内建映射
+    // Ty::Tokens 会与该用户类型产生两个不同表示，导致运算符返回类型/返回语句
+    // 等处的误报（如 `cpp_code += ...`）。声明了同名用户类型时按用户类型处理。
+    if t == Ty::Tokens && type_names.contains("Tokens") {
+        return Ty::User("Tokens".to_string());
+    }
     if t == Ty::Unknown {
         if let Type::Struct(name, args) = ty {
             if args.is_empty() && type_names.contains(name) {
