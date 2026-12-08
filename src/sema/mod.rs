@@ -125,6 +125,20 @@ pub fn analyze(program: &Program) -> SemanticContext {
         }
     }
 
+    // w187a：struct/class 字段类型以 `Type.field` 键入 known，供无标注函数体
+    // 的返回类型推断解析字段访问（`match (i) { case 0 => gStruct.f1 ... }`）。
+    // 此前 free `infer_expr` 无 Field 分支，这类函数被推断为 Unit。
+    for st in &program.structs {
+        for f in &st.fields {
+            known.insert(format!("{}.{}", st.name, f.name), f.ty.clone());
+        }
+    }
+    for cls in &program.classes {
+        for f in &cls.fields {
+            known.insert(format!("{}.{}", cls.name, f.name), f.ty.clone());
+        }
+    }
+
     // 第二轮（多次迭代，传播类型信息）：推断无标注顶层函数的返回类型
     for _pass in 0..3 {
         let mut changed = false;
@@ -513,6 +527,19 @@ pub fn infer_expr(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
                 params: param_types,
                 ret: Box::new(ret),
             })
+        }
+
+        // w187a：字段访问 `x.f`——接收者为 struct/class 时按字段类型表
+        // （`Type.field` 键）解析；此前缺此分支使字段表达式推断为 None，
+        // 进而把返回结构体字段的无标注函数推断为 Unit。
+        Expr::Field { object, field } => {
+            let recv = infer_expr(object, known)?;
+            match recv {
+                Type::Struct(name, _) => {
+                    known.get(&format!("{}.{}", name, field)).cloned()
+                }
+                _ => None,
+            }
         }
 
         // ── Try / NullCoalesce ───────────────────────────────────────────────
