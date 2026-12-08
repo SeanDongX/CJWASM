@@ -376,6 +376,27 @@ fn cmd_compile(args: &[String]) {
         units.push((path_str, prog));
     }
 
+    // w196a：编译期成功中止（14.2.2(21)）。编译单元调用了「宏体执行到
+    // `Assert.pass()`/`.pass()`」的宏时，官方语义为：宏展开阶段执行到该处时
+    // 编译成功结束，其后的语义检查（含常量除零、类型错误等）不再进行，也不产生
+    // 可执行文件。但**语法分析先于宏展开**（cjc 实测：宏调用之前/之后的语法错误
+    // 仍使 rc=1，而语义错误被抑制、rc=0）。因此校验点放在全部源文件解析成功之后、
+    // 语义校验之前。
+    if multi_explicit {
+        let invoked = input_files.iter().any(|f| {
+            let s = std::fs::read_to_string(f).unwrap_or_default();
+            macro_defs.invokes_abort_macro(&s)
+        });
+        if invoked {
+            println!(
+                "编译成功 [CHIR]: {} 个文件 -> {}",
+                input_files.len(),
+                output
+            );
+            return;
+        }
+    }
+
     // w160a：严格宏定义 / 宏包规则校验（14.2.1/14.2.5）——显式多文件编译时，
     // 宏包 aux 与被测文件同处一个编译单元：校验宏定义语法（public/宏名/参数数/
     // 宏体）、宏包 public 规则、跨文件重复签名、同包宏调用与宏包 import 环。

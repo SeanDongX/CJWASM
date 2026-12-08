@@ -1635,6 +1635,22 @@ struct MacroDef {
     imports: Vec<String>,
 }
 
+/// w196a：编译单元内普通包（非宏包）的顶层函数定义，供宏体编译期执行时
+/// 调用所导入的普通函数（宏体被翻译成一段仓颉程序，该程序需能看到被调用函数的
+/// 源码）。
+#[derive(Clone, Debug)]
+pub struct PlainFunc {
+    pub package: String,
+    pub name: String,
+    /// 括号内的形参原文（`input: Int64`）。
+    pub params: String,
+    /// 返回类型原文（可空）。
+    pub ret: String,
+    /// 函数体原文（花括号之间）。
+    pub body: String,
+    pub is_public: bool,
+}
+
 /// 一次编译单元内的用户宏定义表（仅来自 `macro package` 文件）。
 #[derive(Default, Clone, Debug)]
 pub struct MacroDefs {
@@ -1643,6 +1659,11 @@ pub struct MacroDefs {
     decls: std::collections::HashMap<String, Vec<MacroDecl>>,
     /// 宏包 -> 其 `public import` 的其它包（用于宏名经再导出的可见性判定）。
     pub_reexports: std::collections::HashMap<String, Vec<String>>,
+    /// w196a：宏体调用 `Assert.pass()`/`.pass()` 的宏名——此类调用在官方语义下
+    /// 使编译**成功中止**（编译期宏执行到 pass 时结束，后续代码不再检查）。
+    pub abort_macros: std::collections::HashSet<String>,
+    /// w196a：编译单元内普通包的顶层函数，供宏体编译期执行时内联调用。
+    pub plain_funcs: Vec<PlainFunc>,
 }
 
 #[derive(Clone, Debug)]
@@ -1658,6 +1679,33 @@ impl MacroDefs {
 
     fn get(&self, name: &str) -> Option<&Vec<MacroDef>> {
         self.by_name.get(name)
+    }
+
+    /// w196a：编译单元中是否出现了某「编译期成功中止」宏的调用（`@Name`）。
+    /// 仅当调用点文本形式可见时判定；用于 main 在解析/校验前提前成功结束。
+    pub fn invokes_abort_macro(&self, source: &str) -> bool {
+        if self.abort_macros.is_empty() {
+            return false;
+        }
+        let Ok(toks) = crate::lexer::Lexer::new(source).collect::<Result<Vec<_>, _>>() else {
+            // 词法失败：退化为文本扫描（仅在确实存在 abort 宏时才会走到）。
+            return self.abort_macros.iter().any(|n| {
+                source
+                    .find(&format!("@{}", n))
+                    .map(|p| !source[..p].ends_with('\\'))
+                    .unwrap_or(false)
+            });
+        };
+        for w in toks.windows(2) {
+            if matches!(w[0].1, crate::lexer::Token::At) {
+                if let Some(name) = ident_text(source, &w[1]) {
+                    if self.abort_macros.contains(name) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -1683,14 +1731,14 @@ fn skip_trivia(s: &str, mut i: usize) -> usize {
             i = n;
             continue;
         }
-        if s[n..].starts_with("//") {
+        if s[i..].starts_with("//") {
             i = n + 1;
             while i < s.len() && s.as_bytes()[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
-        if s[n..].starts_with("/*") {
+        if s[i..].starts_with("/*") {
             i = n + 1;
             let mut depth = 1i32;
             while i < s.len() && depth > 0 {
@@ -2415,6 +2463,11 @@ fn find_last_param_expr(t: &str, params: &[String]) -> Option<usize> {
 pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
     let mut defs = MacroDefs::default();
     for (file_id, src) in sources.iter().enumerate() {
+        // w196a：普通包（非宏包）的顶层函数供宏体编译期执行时内联调用；宏包
+        // 自身定义在宏体中的普通函数同样收集（按包名 + 可见性取用）。
+        if let Some(pkg0) = current_package_name(src) {
+            collect_plain_funcs(src, &pkg0, &mut defs.plain_funcs);
+        }
         let Some(pkg) = macro_package_name(src) else { continue };
         // w192a：记录本文件的 import 包路径（宏体内嵌套宏调用的可见性按定义点判定）。
         let mut file_imports: Vec<String> = collect_import_packages(src).into_iter().collect();
@@ -2490,17 +2543,20 @@ pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
                 continue;
             };
             let raw_body = &src[m + 1..bclose];
+            // w196a：记录「编译期成功中止」宏（宏体调用 `.pass()`）。调用此类宏
+            // 时整次编译在解析/校验前成功结束（官方 14.2.2(21)），因此不登记
+            // 可展开宏体。
+            let abort = body_contains_pass_abort(&strip_comments_to_spaces(raw_body));
+            if abort {
+                defs.abort_macros.insert(name.clone());
+            }
             // w194a（阶段 B2a）：静态可规约的宏体沿用原形态；无法静态规约、但
             // 不是「编译期中止」的宏体登记为 `Eval`，在默认路径（wasmtime 可用）
             // 或 `--macro-eval` 下把宏体编译执行。执行不成功则回退到原行为
             //（不展开，留给语义层容忍），因此不会改变不支持形态的既有结果。
             let body = match analyze_macro_body(raw_body, &params) {
                 Some(b) => Some(b),
-                None if !body_contains_pass_abort(&strip_comments_to_spaces(raw_body))
-                    && !raw_body.trim().is_empty() =>
-                {
-                    Some(MacroBody::Eval)
-                }
+                None if !abort && !raw_body.trim().is_empty() => Some(MacroBody::Eval),
                 None => None,
             };
             if let Some(body) = body {
@@ -2520,7 +2576,96 @@ pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
     defs
 }
 
-// ---------- 严格宏定义 / 宏包规则校验（14.2.1 / 14.2.4 / 14.2.5） ----------
+/// w196a：收集一个文件内**顶层**（花括号深度 0）的普通 `func` 定义原文。
+/// 供宏体编译期执行时，把宏体调用到的普通包函数一并编入生成的程序。
+fn collect_plain_funcs(src: &str, pkg: &str, out: &mut Vec<PlainFunc>) {
+    let Ok(toks) = crate::lexer::Lexer::new(src).collect::<Result<Vec<_>, _>>() else {
+        return;
+    };
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < toks.len() {
+        match &toks[i].1 {
+            Token::LBrace => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            Token::RBrace => {
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth != 0 {
+            i += 1;
+            continue;
+        }
+        let is_func_word = matches!(&toks[i].1, Token::Func);
+        if !is_func_word {
+            i += 1;
+            continue;
+        }
+        let is_public = i > 0 && matches!(&toks[i - 1].1, Token::Public);
+        let Some(name) = toks.get(i + 1).and_then(|t| ident_text(src, t)) else {
+            i += 1;
+            continue;
+        };
+        let lp = i + 2;
+        if !matches!(toks.get(lp).map(|t| &t.1), Some(Token::LParen)) {
+            i += 1;
+            continue;
+        }
+        let Some(close) = match_close(&toks, lp) else {
+            i += 1;
+            continue;
+        };
+        let params = src
+            .get(toks[lp].2..toks[close].0)
+            .unwrap_or("")
+            .to_string();
+        // 返回类型 `: T` 直到函数体 `{`。
+        let mut j = close + 1;
+        while j < toks.len() && !matches!(toks[j].1, Token::LBrace) {
+            j += 1;
+        }
+        if j >= toks.len() {
+            i += 1;
+            continue;
+        }
+        let ret = src
+            .get(toks[close].2..toks[j].0)
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches(':')
+            .trim()
+            .to_string();
+        let Some(bclose) = match_close(&toks, j) else {
+            i += 1;
+            continue;
+        };
+        let body = src
+            .get(toks[j].2..toks[bclose].0)
+            .unwrap_or("")
+            .to_string();
+        // 同名同签名的重复定义（多文件）只保留第一份。
+        if !out
+            .iter()
+            .any(|f| f.package == pkg && f.name == name && f.params == params)
+        {
+            out.push(PlainFunc {
+                package: pkg.to_string(),
+                name: name.to_string(),
+                params,
+                ret,
+                body,
+                is_public,
+            });
+        }
+        i = bclose + 1;
+    }
+}
 
 /// 单文件的宏包扫描结果。
 #[derive(Default)]
@@ -3818,22 +3963,45 @@ fn eval_template_via_wasm(items: &[MacroTplItem], args: &[String]) -> Option<Str
 
 /// w194a（阶段 B2a）：把「含逻辑的宏体」翻译成可执行仓颉程序所需的类型前置。
 ///
-/// `Tokens` 以源码文本 + token 数表示；`+` 以单个空格分隔拼接（空格不会合并
-/// 或拆分已有 token，因此重新词法后得到同样的词法单元序列）。`size` 为 token 数，
-/// `toString()` 返回源码文本。`Token(kind)` / `Token(kind, text)` /
-/// `Tokens()` 与 `quote(...)` 由翻译器静态改写，因此这里只需最小运行时表示。
-const EVAL_PRELUDE: &str = r#"class Tokens {
+/// `Tokens` 以源码文本 + token 数 + **逐 token 文本数组**表示；`+` 以单个空格
+/// 分隔拼接文本并合并 token 数组（空格不会合并或拆分已有 token，因此重新词法
+/// 后得到同样的词法单元序列）。`size` 为 token 数，`toString()` 返回源码文本；
+/// `tokenAt(i)` 取第 i 个词法单元（w196a：宏体 `x[i]` / `x[i].toTokens()`）。
+/// `Token(kind)` / `Token(kind, text)` / `Tokens()` 与 `quote(...)` 由翻译器静态
+/// 改写，因此这里只需最小运行时表示。
+const EVAL_PRELUDE: &str = r#"func __cjwasm_concat(a: Array<String>, b: Array<String>): Array<String> {
+    var r = Array<String>(a.size + b.size, repeat: "")
+    for (i in 0..a.size) { r[i] = a[i] }
+    for (i in 0..b.size) { r[a.size + i] = b[i] }
+    return r
+}
+
+class Tokens {
     public var text: String
     public var size: Int64
-    public init(t: String, n: Int64) { this.text = t; this.size = n }
-    public init() { this.text = ""; this.size = 0 }
+    public var toks: Array<String>
+    public init(t: String, n: Int64, ts: Array<String>) { this.text = t; this.size = n; this.toks = ts }
+    public init() { this.text = ""; this.size = 0; this.toks = Array<String>(0, repeat: "") }
     public func toString(): String { return this.text }
-    operator func +(rhs: Tokens): Tokens {
-        if (this.text.size == 0) { return rhs }
-        if (rhs.text.size == 0) { return this }
-        return Tokens(this.text + " " + rhs.text, this.size + rhs.size)
+    public func toTokens(): Tokens { return this }
+    public func tokenAt(i: Int64): Tokens {
+        let s = this.toks[i]
+        return Tokens(s, 1, [s])
     }
-}"#;
+    operator func +(rhs: Tokens): Tokens {
+        if (this.size == 0) { return rhs }
+        if (rhs.size == 0) { return this }
+        return Tokens(this.text + " " + rhs.text, this.size + rhs.size, __cjwasm_concat(this.toks, rhs.toks))
+    }
+}
+
+func __cjwasm_token_of(s: String): Tokens { return Tokens(s, 1, [s]) }
+func __cjwasm_to_tokens(v: Tokens): Tokens { return v }
+func __cjwasm_to_tokens(v: Int64): Tokens { let s = v.toString(); return Tokens(s, 1, [s]) }
+func __cjwasm_to_tokens(v: Bool): Tokens { let s = v.toString(); return Tokens(s, 1, [s]) }
+func __cjwasm_to_tokens(v: Float64): Tokens { let s = v.toString(); return Tokens(s, 1, [s]) }
+func __cjwasm_to_tokens(v: String): Tokens { let s = "\"" + v + "\""; return Tokens(s, 1, [s]) }
+"#;
 
 /// w194a：一次宏体执行翻译的上下文（生成被调宏函数、去重、防递归）。
 struct EvalTranslator<'a> {
@@ -3843,6 +4011,8 @@ struct EvalTranslator<'a> {
     emitted: Vec<(usize, String, usize, String)>,
     /// 正在翻译的宏（自递归/互递归检测）。
     stack: Vec<(usize, String, usize)>,
+    /// w196a：已内联的普通包函数（按 `包名|函数名|形参原文` 去重）。
+    user_fns: Vec<String>,
     /// 生成函数名的单调计数（避免父子函数重名）。
     next_id: usize,
 }
@@ -3854,6 +4024,7 @@ impl<'a> EvalTranslator<'a> {
             fns: Vec::new(),
             emitted: Vec::new(),
             stack: Vec::new(),
+            user_fns: Vec::new(),
             next_id: 0,
         }
     }
@@ -3901,7 +4072,7 @@ impl<'a> EvalTranslator<'a> {
         let rewritten = self.rewrite(def, &def.raw_body)?;
         let trimmed = rewritten.trim();
         if trimmed.is_empty() {
-            return Some("    return Tokens(\"\", 0);".to_string());
+            return Some(format!("    return {};", tokens_literal("")));
         }
         // 单个尾随分号不改变表达式性质。
         let expr = trimmed.strip_suffix(';').map(str::trim_end).unwrap_or(trimmed);
@@ -3970,6 +4141,49 @@ impl<'a> EvalTranslator<'a> {
                             continue;
                         }
                     }
+                    // w196a：宏形参（`Tokens` 值）按下标取词法单元：
+                    // `x[i]` → `x.tokenAt(i)`；可带 `.toTokens()` 后缀。
+                    if let Some(w) = word {
+                        if def.params.iter().any(|p| p == w)
+                            && matches!(toks.get(i + 1).map(|t| &t.1), Some(Token::LBracket))
+                        {
+                            let close = match_close(&toks, i + 1)?;
+                            let inner = text.get(toks[i + 1].2..toks[close].0)?;
+                            let idx = self.rewrite(def, inner)?;
+                            let mut next = close + 1;
+                            // 可选 `.toTokens()`（其值就是该 token 的 Tokens）。
+                            if matches!(toks.get(next).map(|t| &t.1), Some(Token::Dot))
+                                && toks
+                                    .get(next + 1)
+                                    .and_then(|t| ident_text(text, t))
+                                    .is_some_and(|n| n == "toTokens")
+                                && matches!(
+                                    toks.get(next + 2).map(|t| &t.1),
+                                    Some(Token::LParen)
+                                )
+                                && matches!(
+                                    toks.get(next + 3).map(|t| &t.1),
+                                    Some(Token::RParen)
+                                )
+                            {
+                                next += 4;
+                            }
+                            out.push_str(&format!("{}.tokenAt({})", w, idx));
+                            cursor = toks[next - 1].2;
+                            i = next;
+                            continue;
+                        }
+                        // w196a：宏体内调用所导入普通包的普通函数——把该函数
+                        // 一并编入生成程序（仅当定义点可见）。
+                        let is_call = matches!(toks.get(i + 1).map(|t| &t.1), Some(Token::LParen))
+                            && !(i > 0 && matches!(&toks[i - 1].1, Token::Dot));
+                        if is_call {
+                            if let Some(f) = self.find_plain_fn(w, def) {
+                                let f = f.clone();
+                                self.ensure_user_fn(&f)?;
+                            }
+                        }
+                    }
                     out.push_str(text.get(*s..*e)?);
                     cursor = *e;
                     i += 1;
@@ -3993,56 +4207,161 @@ impl<'a> EvalTranslator<'a> {
             1 => {
                 let kind = args[0].trim().trim_start_matches("TokenKind.").trim();
                 let text = crate::macro_runtime::token_kind_default_text(kind)?;
-                Some(format!("Tokens({}, 1)", crate::macro_runtime::cj_string_literal(text)))
+                Some(tokens_literal(text))
             }
             2 => {
-                // 第二实参是词法单元文本表达式（字面量或运行期字符串）。
+                // 第二实参是词法单元文本表达式（字面量或运行期字符串）——单个
+                // token，运行时构造以避免重复求值。
                 let text_expr = self.rewrite(def, &args[1])?;
-                Some(format!("Tokens({}, 1)", text_expr))
+                Some(format!("__cjwasm_token_of({})", text_expr))
             }
             _ => None,
         }
     }
 
-    /// `quote(内容)` → 由常量片段与形参拼接成的 Tokens 表达式。
+    /// w196a：宏定义点可见的普通包函数（按包名 + `public` 可见性）。
+    fn find_plain_fn(&self, name: &str, def: &MacroDef) -> Option<&'a PlainFunc> {
+        self.defs.plain_funcs.iter().find(|f| {
+            f.name == name
+                && (f.package == def.package
+                    || (f.is_public && def.imports.iter().any(|p| p == &f.package)))
+        })
+    }
+
+    /// w196a：把普通包函数原文并入生成程序（同签名只并入一次）。
+    fn ensure_user_fn(&mut self, f: &PlainFunc) -> Option<String> {
+        let key = format!("{}|{}|{}", f.package, f.name, f.params);
+        if self.user_fns.contains(&key) {
+            return Some(f.name.clone());
+        }
+        self.user_fns.push(key);
+        let ret = if f.ret.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", f.ret)
+        };
+        self.fns
+            .push(format!("func {}({}){} {{\n{}\n}}", f.name, f.params, ret, f.body));
+        Some(f.name.clone())
+    }
+
+    /// `quote(内容)` → 由常量片段、形参与复杂 `$(expr)` 插值拼接成的 Tokens 表达式。
+    /// w196a：支持 `$(expr)`（含 `x[i].toTokens()`、普通函数调用等编译期表达式）。
     fn quote_expr(&mut self, def: &MacroDef, content: &str) -> Option<String> {
-        let items = parse_template(content, &def.params)?;
+        let toks: Vec<(usize, Token, usize)> = crate::lexer::Lexer::new(content)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
         let mut parts: Vec<String> = Vec::new();
         let mut pending = String::new();
-        let mut flush = |pending: &mut String, parts: &mut Vec<String>| -> Option<()> {
-            if !pending.trim().is_empty() {
-                let n = crate::macro_runtime::Tokens::parse(pending)
-                    .map(|t| t.tokens.len())
-                    .unwrap_or(0);
-                parts.push(format!(
-                    "Tokens({}, {})",
-                    crate::macro_runtime::cj_string_literal(pending),
-                    n
-                ));
-            }
-            pending.clear();
-            Some(())
-        };
-        for it in items {
-            match it {
-                MacroTplItem::Lit { gap, text } => {
-                    pending.push_str(&gap);
-                    pending.push_str(&text);
+        let mut cursor = 0usize;
+        let mut i = 0usize;
+        while i < toks.len() {
+            let (s, tok, e) = &toks[i];
+            match tok {
+                Token::Dollar => {
+                    let next = toks.get(i + 1)?;
+                    // `$param`
+                    if let Some(txt) = ident_text(content, next) {
+                        if let Some(idx) = def.params.iter().position(|p| p == txt) {
+                            pending.push_str(content.get(cursor..*s)?);
+                            self.flush_literal(&mut pending, &mut parts);
+                            parts.push(def.params.get(idx)?.clone());
+                            cursor = next.2;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    // `$(param)` / `$(expr)`
+                    if matches!(next.1, Token::LParen) {
+                        let close = match_close(&toks, i + 1)?;
+                        let inner = content.get(toks[i + 1].2..toks[close].0)?.trim();
+                        pending.push_str(content.get(cursor..*s)?);
+                        self.flush_literal(&mut pending, &mut parts);
+                        if is_ident_text(inner) {
+                            if let Some(idx) = def.params.iter().position(|p| p == inner) {
+                                parts.push(def.params.get(idx)?.clone());
+                                cursor = toks[close].2;
+                                i = close + 1;
+                                continue;
+                            }
+                        }
+                        let rewritten = self.rewrite(def, inner)?;
+                        parts.push(format!("__cjwasm_to_tokens({})", rewritten));
+                        cursor = toks[close].2;
+                        i = close + 1;
+                        continue;
+                    }
+                    return None;
                 }
-                MacroTplItem::Param { gap, index } => {
-                    pending.push_str(&gap);
-                    flush(&mut pending, &mut parts)?;
-                    parts.push(def.params.get(index)?.clone());
+                Token::Backslash => {
+                    let (s2, _, e2) = toks.get(i + 1)?;
+                    pending.push_str(content.get(cursor..*s)?);
+                    pending.push_str(content.get(*s2..*e2)?);
+                    cursor = *e2;
+                    i += 2;
+                }
+                _ => {
+                    pending.push_str(content.get(cursor..*s)?);
+                    pending.push_str(content.get(*s..*e)?);
+                    cursor = *e;
+                    i += 1;
                 }
             }
         }
-        flush(&mut pending, &mut parts)?;
+        pending.push_str(content.get(cursor..)?);
+        self.flush_literal(&mut pending, &mut parts);
         if parts.is_empty() {
-            Some("Tokens(\"\", 0)".to_string())
+            Some(tokens_literal(""))
+        } else if parts.len() == 1 && parts[0].starts_with("__cjwasm_to_tokens(") {
+            // 单个非 Tokens 值插值（如 `quote($(2 + 3))`）若作为宏函数返回值，
+            // 展开成「裸的重载函数调用」会让返回值判型落到用户类 `Tokens` 与
+            // w195a 伪 Tokens 的不同 Ty 表示上，触发「函数声明返回 Tokens，实际
+            // 返回 Tokens」的误报（生成程序编译失败）。补一项空 Tokens 使其成为
+            // `+` 运算（语义不变：`x + 空` 仍为 x）。
+            Some(format!(
+                "({} + {})",
+                parts[0],
+                tokens_literal("")
+            ))
         } else {
             Some(format!("({})", parts.join(" + ")))
         }
     }
+
+    /// 把累积的字面片段转成常量 `Tokens(...)` 项。
+    fn flush_literal(&self, pending: &mut String, parts: &mut Vec<String>) {
+        if !pending.trim().is_empty() {
+            parts.push(tokens_literal(pending));
+        }
+        pending.clear();
+    }
+}
+
+/// w196a：把一段词法单元文本渲染成生成程序中的 `Tokens(text, n, [tok...])` 常量。
+fn tokens_literal(text: &str) -> String {
+    let toks = crate::macro_runtime::Tokens::parse(text);
+    let n = toks.as_ref().map(|t| t.tokens.len()).unwrap_or(0);
+    let texts: Vec<String> = toks
+        .map(|t| t.tokens.into_iter().map(|tk| tk.text).collect())
+        .unwrap_or_default();
+    let arr = if texts.is_empty() {
+        "Array<String>(0, repeat: \"\")".to_string()
+    } else {
+        format!(
+            "[{}]",
+            texts
+                .iter()
+                .map(|t| crate::macro_runtime::cj_string_literal(t))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    format!(
+        "Tokens({}, {}, {})",
+        crate::macro_runtime::cj_string_literal(text),
+        n,
+        arr
+    )
 }
 
 /// 宏体（去掉单个尾随分号后）是否以语句关键字开头。
@@ -4086,14 +4405,7 @@ fn build_macro_eval_program(
     let target = tr.ensure_fn(def)?;
     let mut call_args = Vec::with_capacity(args.len());
     for a in args {
-        let n = crate::macro_runtime::Tokens::parse(a)
-            .map(|t| t.tokens.len())
-            .unwrap_or(0);
-        call_args.push(format!(
-            "Tokens({}, {})",
-            crate::macro_runtime::cj_string_literal(a),
-            n
-        ));
+        call_args.push(tokens_literal(a));
     }
     Some(format!(
         "{}\n\n{}\n\nmain() {{\n    let r = {}({})\n    let s = r.text\n    println(s.size.toString())\n    print(s)\n}}\n",
@@ -4260,6 +4572,19 @@ fn try_expand_at(
                 args.push(String::new());
                 break;
             }
+        }
+    }
+    // w196a：宏只有一个 `Tokens` 形参、调用点给出多个实参时，全部实参按逗号
+    // 合并成一个词法单元序列（cjc 实测：`@m(1, 2, 3, 4)` 的形参
+    // `x.size == 7`、`x.toString() == "1, 2, 3, 4"`；14.2.5 a01）。
+    if chosen.is_none() && has_paren && args.len() > 1 {
+        if let Some(d) = cands
+            .iter()
+            .find(|d| def_visible(d, &name, file_id, src) && d.params.len() == 1)
+        {
+            let merged = args.join(", ");
+            args = vec![merged];
+            chosen = Some(d);
         }
     }
     let mut next = j;
@@ -4554,11 +4879,11 @@ mod tests {
             .expect("Outer 应登记为 Eval");
         let prog = build_macro_eval_program(&defs, def, &[String::from("66")]).expect("应可翻译");
         assert!(prog.contains("class Tokens"), "prog={}", prog);
-        assert!(prog.contains("Tokens(\"4\", 1)"), "prog={}", prog);
-        assert!(prog.contains("Tokens(\"+\", 1)"), "prog={}", prog);
+        assert!(prog.contains("__cjwasm_token_of(\"4\")"), "prog={}", prog);
+        assert!(prog.contains("Tokens(\"+\", 1, [\"+\"])"), "prog={}", prog);
         // 宏体内 `@Inner(x)` → 生成的被调函数调用。
         assert!(prog.contains("__cjwasm_macro_"), "prog={}", prog);
-        assert!(prog.contains("Tokens(\"66\", 1)"), "prog={}", prog);
+        assert!(prog.contains("Tokens(\"66\", 1, [\"66\"])"), "prog={}", prog);
 
         // quote 分支 + if/return：翻译为常量 Tokens。
         let aux2 = "macro package m2\nimport std.ast.*\n\
@@ -4572,7 +4897,7 @@ mod tests {
             .expect("IsT 应登记为 Eval");
         let prog2 = build_macro_eval_program(&defs2, d2, &[String::from("0")]).expect("应可翻译");
         assert!(prog2.contains("if (x is Tokens)"), "prog2={}", prog2);
-        assert!(prog2.contains("Tokens(\"true\", 1)"), "prog2={}", prog2);
+        assert!(prog2.contains("Tokens(\"true\", 1, [\"true\"])"), "prog2={}", prog2);
 
         // 未知种类不猜测：翻译失败（展开时保持原行为）。
         let aux3 = "macro package m3\nimport std.ast.*\n\
