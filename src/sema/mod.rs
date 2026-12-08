@@ -140,6 +140,14 @@ pub fn analyze(program: &Program) -> SemanticContext {
     }
 
     // 第二轮（多次迭代，传播类型信息）：推断无标注顶层函数的返回类型
+    //
+    // w190a：enum/struct 成员方法由 parser 转为 `Type.method` 顶层函数（首参
+    // `this`），与 class 方法不同（后者在第三轮处理）。第二轮的推断作用域须
+    // 补齐实例上下文，否则方法体内 `return helper(x)`（无前缀同类调用）或
+    // `this.size` 无法解析 → 函数被判 Unit、运行期丢弃返回值（06_01_02_04
+    // a26/a30 扩展方法体内无前缀调用、08_01 extension a02_01 返回 0）。
+    let struct_field_short: HashMap<&str, &Vec<crate::ast::FieldDef>> =
+        program.structs.iter().map(|s| (s.name.as_str(), &s.fields)).collect();
     for _pass in 0..3 {
         let mut changed = false;
 
@@ -162,6 +170,35 @@ pub fn analyze(program: &Program) -> SemanticContext {
                 let mut k = known.clone();
                 for p in &func.params {
                     k.insert(p.name.clone(), p.ty.clone());
+                }
+                // w190a：`Type.method` 形式成员方法补充实例作用域（this/self、
+                // 实例字段短名、同类兄弟方法短名——多趟迭代下按声明序逐步补齐）。
+                let has_this = func
+                    .params
+                    .first()
+                    .map(|p| p.name == "this" || p.name == "self")
+                    .unwrap_or(false);
+                if has_this {
+                    if let Some((owner, _)) = func.name.rsplit_once('.') {
+                        let ty = Type::Struct(owner.to_string(), vec![]);
+                        k.entry("this".to_string()).or_insert(ty.clone());
+                        k.entry("self".to_string()).or_insert(ty);
+                        if let Some(fields) = struct_field_short.get(owner) {
+                            for f in fields.iter() {
+                                k.entry(f.name.clone()).or_insert(f.ty.clone());
+                            }
+                        }
+                        let prefix = format!("{}.", owner);
+                        for f2 in &program.functions {
+                            if let Some(short) = f2.name.strip_prefix(&prefix) {
+                                if !short.contains('.') {
+                                    if let Some(t) = known.get(&f2.name) {
+                                        k.entry(short.to_string()).or_insert(t.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 collect_body_locals(&func.body, &mut k);
                 k
@@ -500,12 +537,25 @@ pub fn infer_expr(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
                 }
             }
             let recv_ty = infer_expr(object, known);
-            if let Some(Type::Struct(cls, _)) = recv_ty {
-                if let Some(t) = known.get(&format!("{}.{}", cls, field)) {
-                    return Some(t.clone());
+            match recv_ty {
+                Some(Type::Struct(cls, _)) => {
+                    if let Some(t) = known.get(&format!("{}.{}", cls, field)) {
+                        return Some(t.clone());
+                    }
+                    None
                 }
+                // w190a：内建 String/数组/切片的 `size` 属性恒为 Int64。此前仅
+                // Struct 类型分支，`extend String { func e1GetSize() { this.size } }`
+                // 的末尾字段表达式推断为 None → 函数被判 Unit，运行期丢弃返回值
+                // （返回 0，08_01 extension a02_01）。值类型接收者的字段访问不
+                // 经过 Type.field 键表，故在此按内建属性类型补全。
+                Some(Type::String) | Some(Type::Array(_)) | Some(Type::Slice(_))
+                    if field == "size" =>
+                {
+                    Some(Type::Int64)
+                }
+                _ => None,
             }
-            None
         }
 
         // ── 二元运算 ──────────────────────────────────────────────────────────

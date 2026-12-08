@@ -1087,14 +1087,22 @@ impl<'a> LoweringContext<'a> {
 
     /// w56a：显式 `Class.field` 形式的 static 字段引用 → (wasm 全局槽名, 字段类型)。
     /// w107c：泛型单态化实例的槽名同样归一到基类型（见 `static_field_global`）。
+    /// w190a：静态字段经子类名访问时沿父类链回退（继承的 static 成员在子类名
+    /// 限定下可见，如 `C2.E` 中 E 定义于父类 AuxTestA0205）。此前仅直接查 cls，
+    /// 未命中即落到默认值 0；继承的静态函数已在 batch-186 支持，字段补齐同口径。
     pub fn class_static_field_global(
         &self,
         cls: &str,
         field: &str,
     ) -> Option<(String, crate::ast::Type)> {
-        let fty = self.static_field_types.get(cls)?.get(field)?.clone();
-        let owner = self.canonical_static_slot_owner(cls);
-        Some((format!("__static_{}_{}", owner, field), fty))
+        for c in self.chain_from(Some(cls)) {
+            if let Some(fty) = self.static_field_types.get(&c).and_then(|m| m.get(field)).cloned()
+            {
+                let owner = self.canonical_static_slot_owner(&c);
+                return Some((format!("__static_{}_{}", owner, field), fty));
+            }
+        }
+        None
     }
 
     /// w56a：`name` 是否为值语义 struct（非 class）。
@@ -6538,6 +6546,28 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
 
+                // w190a：内建值型左操作数（String/数值等）上的运算符重载扩展
+                // （`extend String { operator func+(arg: N1) }` → `"hello" + N1(5)`）。
+                // 此前只处理左操作数为用户 struct/class 的重载；内建 LHS + 用户
+                // struct RHS 落到内建 String 拼接路径，把 struct 指针当字符串拼接，
+                // 结果为空串（08_01 a02_01 的 `"hello" + N1(value: 5)`）。仅当确
+                // 存在 `String.op_add` 等扩展方法时接管，内建 `+` 行为不变。
+                if let Some(lname) = Self::builtin_receiver_type_name(&left_chir.ty) {
+                    // 仅接管「内建 LHS + 用户类/struct RHS」形态：两个内建操作数
+                    // 必须走内建 +（String+String 拼接、数值相加），否则扩展体
+                    // `this + arg.toString()` 会递归调用自身（无限递归 trap）。
+                    if matches!(right_chir.ty, crate::ast::Type::Struct(..)) {
+                        if let Some(opname) = Self::binop_operator_name(op) {
+                            if let Some(expr) = self.lower_operator_method(
+                                lname, opname, left_chir.clone(), right_chir.clone(),
+                                ty.clone(), wasm_ty,
+                            ) {
+                                return Ok(expr);
+                            }
+                        }
+                    }
+                }
+
                 // String == / !=：cjc 语义为按内容（字节）比较，而非比较堆指针。
                 // 字面量 vs 字面量因 interning 同指针而碰巧正确，但插值/concat/replace
                 // 等堆上构造的串与字面量比较会落到指针比较而错误。仅当两侧静态类型均为
@@ -8152,11 +8182,16 @@ impl<'a> LoweringContext<'a> {
                         // w62a：静态上下文中的无前缀静态方法调用（如
                         // `static var x = initX()` 位于 A.__static_fields_init 中）。
                         // 方法 lift 后命名为 `Class.name`，此处按当前静态类补全前缀。
-                        if !self.static_ctx_chain().is_empty() {
+                        // w190a：实例方法体内同样可无前缀引用同类/父类 static 成员
+                        // （`extend Remote { func check_extend() { f11() } }`）。实例
+                        // 方法解析（上方 current_class 块）未命中时，这里按当前类链
+                        // （static_scope_chain = 静态类链或实例类链）查 static 方法，
+                        // 避免降为未知调用返回 Unit。实例方法命中时已提前 return。
+                        if !self.static_scope_chain().is_empty() {
                             // w71c（D11）：沿类链（当前类 → 父类）解析，父类 protected
                             // static 方法在子类静态上下文可见。
                             let mut found: Option<(String, u32)> = None;
-                            for cls in self.static_ctx_chain() {
+                            for cls in self.static_scope_chain() {
                                 let mangled = format!("{}.{}", cls, name);
                                 let arity_mangled = format!("{}${}", mangled, args.len());
                                 if let Some(func_idx) = self
@@ -8175,7 +8210,7 @@ impl<'a> LoweringContext<'a> {
                             // 静态类型唯一匹配特化签名。
                             let mut resolved_ret: Option<crate::ast::Type> = None;
                             if found.is_none() {
-                                for cls in self.static_ctx_chain() {
+                                for cls in self.static_scope_chain() {
                                     let om = format!("{}.{}", cls, name);
                                     if let Some((full, sig)) =
                                         self.resolve_specialized_call(&om, args)
@@ -9565,6 +9600,89 @@ impl<'a> LoweringContext<'a> {
                             .map(|rt| {
                                 let wt = match rt {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                    t => t.to_wasm(),
+                                };
+                                (rt.clone(), wt)
+                            })
+                            .unwrap_or_else(|| (ty.clone(), wasm_ty));
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx, args: call_args },
+                            ret_ty, ret_wasm,
+                        ));
+                    }
+                }
+
+                // w190a：内建 Option<T>/Result<T,E> 上的泛型 extend 方法调用。
+                // monomorph 已按具体载荷类型生成 `Option$T.method` /
+                // `Result$T$E.method`，此处优先解析单态化名（receiver 作为 this
+                // 传入），否则回退到 `Option.method` 泛型模板。此前 Type::Option
+                // 接收者无对应臂，扩展方法（e3/e6/e7/e8）解析不到 → 返回 0。
+                if let Type::Option(inner) = &obj_ty {
+                    let arity = 1 + args.len() + named_args.len();
+                    let mangled_cls = crate::monomorph::mangle_name(
+                        "Option",
+                        std::slice::from_ref(inner.as_ref()),
+                    );
+                    let cands = [
+                        format!("{}.{}", mangled_cls, method),
+                        format!("Option.{}", method),
+                    ];
+                    let resolved = cands.iter().find_map(|k| {
+                        let keya = format!("{}${}", k, arity);
+                        self.func_indices
+                            .get(&keya)
+                            .or_else(|| self.func_indices.get(k))
+                            .map(|&fi| (fi, k.clone()))
+                    });
+                    if let Some((func_idx, key)) = resolved {
+                        let param_tys: Vec<ValType> = {
+                            let keya = format!("{}${}", key, arity);
+                            self.type_ctx
+                                .functions
+                                .get(keya.as_str())
+                                .or_else(|| self.type_ctx.functions.get(key.as_str()))
+                                .map(|sig| {
+                                    sig.params
+                                        .iter()
+                                        .map(|p| match p {
+                                            crate::ast::Type::Unit | crate::ast::Type::Nothing => {
+                                                ValType::I32
+                                            }
+                                            t => t.to_wasm(),
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        let mut call_args = Vec::new();
+                        let mut recv = self.lower_expr(object)?;
+                        if let Some(&tw) = param_tys.first() {
+                            recv = self.insert_cast_if_needed(recv, tw);
+                        }
+                        call_args.push(recv);
+                        for (i, arg) in args.iter().enumerate() {
+                            let mut a = self.lower_expr(arg)?;
+                            if let Some(&tw) = param_tys.get(i + 1) {
+                                a = self.insert_cast_if_needed(a, tw);
+                            }
+                            call_args.push(a);
+                        }
+                        for (j, (_, val)) in named_args.iter().enumerate() {
+                            let mut v = self.lower_expr(val)?;
+                            let pi = 1 + args.len() + j;
+                            if let Some(&tw) = param_tys.get(pi) {
+                                v = self.insert_cast_if_needed(v, tw);
+                            }
+                            call_args.push(v);
+                        }
+                        let (ret_ty, ret_wasm) = self
+                            .func_return_types
+                            .get(&key)
+                            .map(|rt| {
+                                let wt = match rt {
+                                    crate::ast::Type::Unit | crate::ast::Type::Nothing => {
+                                        ValType::I32
+                                    }
                                     t => t.to_wasm(),
                                 };
                                 (rt.clone(), wt)

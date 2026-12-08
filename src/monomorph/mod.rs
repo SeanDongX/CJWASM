@@ -2393,6 +2393,197 @@ fn collect_array_elem_types(program: &Program) -> HashSet<Type> {
     out
 }
 
+/// w190a：收集程序中出现的 `Option<T>` / `Result<T,E>` 具体实例化（载荷类型）。
+///
+/// 内建泛型枚举 Option/Result 不是 `EnumDef`（内建于 lowering），其泛型 extend
+/// 方法（`extend<T> Option<T> { … }`）不会被 enum_insts 驱动特化。与
+/// `collect_array_elem_types` 同理，需要以出现过的具体载荷类型为实例化集合，
+/// 生成 `Option$<T>.method` 供调用点解析。此前这类扩展方法只有泛型模板，
+/// 模板内 `this?.size` 的载荷类型未知 → 落裸 Field 读成 0（08_01 a02_01 的
+/// e3/e6/e7/e8）。除类型注解外还扫描表达式显式类型实参
+/// （`Option<String>.Some(...)` 的 GenericFunctionRef/构造调用）。
+fn collect_option_result_insts(
+    program: &Program,
+) -> (HashSet<Type>, HashSet<(Type, Type)>) {
+    let mut opts: HashSet<Type> = HashSet::new();
+    let mut ress: HashSet<(Type, Type)> = HashSet::new();
+    fn from_type(ty: &Type, opts: &mut HashSet<Type>, ress: &mut HashSet<(Type, Type)>) {
+        match ty {
+            Type::Option(i) => {
+                if !contains_type_param(i) {
+                    opts.insert((**i).clone());
+                }
+                from_type(i, opts, ress);
+            }
+            Type::Result(a, b) => {
+                if !contains_type_param(a) && !contains_type_param(b) {
+                    ress.insert(((**a).clone(), (**b).clone()));
+                }
+                from_type(a, opts, ress);
+                from_type(b, opts, ress);
+            }
+            Type::Array(i) | Type::Slice(i) | Type::VArray(i, _) => from_type(i, opts, ress),
+            Type::Map(k, v) => {
+                from_type(k, opts, ress);
+                from_type(v, opts, ress);
+            }
+            Type::Tuple(ts) => {
+                for t in ts {
+                    from_type(t, opts, ress);
+                }
+            }
+            Type::Function { params, ret } => {
+                for p in params {
+                    from_type(p, opts, ress);
+                }
+                if let Some(r) = ret.as_ref() {
+                    from_type(r, opts, ress);
+                }
+            }
+            Type::Struct(_, args) => {
+                for a in args {
+                    from_type(a, opts, ress);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn from_targs(
+        name: &str,
+        tas: &[Type],
+        opts: &mut HashSet<Type>,
+        ress: &mut HashSet<(Type, Type)>,
+    ) {
+        if name == "Option"
+            && tas.len() == 1
+            && !contains_type_param(&tas[0])
+        {
+            opts.insert(tas[0].clone());
+        } else if name == "Result"
+            && tas.len() == 2
+            && !tas.iter().any(contains_type_param)
+        {
+            ress.insert((tas[0].clone(), tas[1].clone()));
+        }
+    }
+    fn from_expr(e: &Expr, opts: &mut HashSet<Type>, ress: &mut HashSet<(Type, Type)>) {
+        // 字面量静态类型（仅用于 `Option<T>.Some(字面量)` 的载荷类型收集）。
+        fn lit_ty(e: &Expr) -> Option<Type> {
+            match e {
+                Expr::String(_) | Expr::Interpolate(_) => Some(Type::String),
+                Expr::Integer(_) | Expr::IntegerSuffixed(..) | Expr::IntegerOverflow(..) => {
+                    Some(Type::Int64)
+                }
+                Expr::Float(_) | Expr::FloatSuffixed(..) => Some(Type::Float64),
+                Expr::Float32(_) => Some(Type::Float32),
+                Expr::Bool(_) => Some(Type::Bool),
+                Expr::Rune(_) => Some(Type::Rune),
+                _ => None,
+            }
+        }
+        match e {
+            Expr::GenericFunctionRef { name, type_args } => {
+                from_targs(name, type_args, opts, ress)
+            }
+            Expr::Call { name, type_args: Some(tas), .. }
+            | Expr::ConstructorCall { name, type_args: Some(tas), .. }
+            | Expr::StructInit { name, type_args: Some(tas), .. } => {
+                from_targs(name, tas, opts, ress)
+            }
+            Expr::VariantConst { enum_name, type_args: Some(tas), .. } => {
+                from_targs(enum_name, tas, opts, ress)
+            }
+            // `Option<T>.Some(arg)` 在无显式 AST 类型实参时（parser 折叠为
+            // MethodCall{object:Var("Option"),method:"Some"}）按字面量实参推断
+            // 载荷类型；`Some(arg)` 简写同理。非字面量实参不收集（保守）。
+            Expr::MethodCall { object, method, args, .. } if method == "Some" => {
+                if matches!(object.as_ref(), Expr::Var(n) if n == "Option")
+                    && args.len() == 1
+                {
+                    if let Some(t) = lit_ty(&args[0]) {
+                        if !contains_type_param(&t) {
+                            opts.insert(t);
+                        }
+                    }
+                }
+            }
+            Expr::Some(inner) => {
+                if let Some(t) = lit_ty(inner) {
+                    if !contains_type_param(&t) {
+                        opts.insert(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn from_stmts(
+        ss: &[crate::ast::Stmt],
+        opts: &mut HashSet<Type>,
+        ress: &mut HashSet<(Type, Type)>,
+    ) {
+        use crate::ast::Stmt;
+        for st in ss {
+            match st {
+                Stmt::Let { ty, .. } | Stmt::Var { ty, .. } | Stmt::Const { ty, .. } => {
+                    if let Some(t) = ty {
+                        from_type(t, opts, ress);
+                    }
+                }
+                _ => {}
+            }
+            st.walk(&mut |e: &Expr| from_expr(e, opts, ress));
+        }
+    }
+    for f in &program.functions {
+        for p in &f.params {
+            from_type(&p.ty, &mut opts, &mut ress);
+        }
+        if let Some(r) = &f.return_type {
+            from_type(r, &mut opts, &mut ress);
+        }
+        from_stmts(&f.body, &mut opts, &mut ress);
+    }
+    for c in &program.classes {
+        for f in &c.fields {
+            from_type(&f.ty, &mut opts, &mut ress);
+        }
+        for m in &c.methods {
+            for p in &m.func.params {
+                from_type(&p.ty, &mut opts, &mut ress);
+            }
+            if let Some(r) = &m.func.return_type {
+                from_type(r, &mut opts, &mut ress);
+            }
+            from_stmts(&m.func.body, &mut opts, &mut ress);
+        }
+    }
+    for s in &program.structs {
+        for f in &s.fields {
+            from_type(&f.ty, &mut opts, &mut ress);
+        }
+    }
+    for e in &program.extends {
+        for m in &e.methods {
+            for p in &m.params {
+                from_type(&p.ty, &mut opts, &mut ress);
+            }
+            if let Some(r) = &m.return_type {
+                from_type(r, &mut opts, &mut ress);
+            }
+            from_stmts(&m.body, &mut opts, &mut ress);
+        }
+    }
+    for it in &program.interfaces {
+        for m in &it.methods {
+            if let Some(b) = &m.default_body {
+                from_stmts(b, &mut opts, &mut ress);
+            }
+        }
+    }
+    (opts, ress)
+}
+
 /// w60c：泛型继承链实例化补全。
 ///
 /// `collect_instantiations` 只收集显式出现的类型实参（构造、注解等）。当
@@ -8765,6 +8956,128 @@ pub fn monomorphize_program(program: &mut Program) {
                     .map(|p| {
                         let ty = if p.name == "this" {
                             Type::Array(Box::new(elem.clone()))
+                        } else {
+                            substitute_type(&p.ty, &subst)
+                        };
+                        Param {
+                            name: p.name.clone(),
+                            ty,
+                            default: p
+                                .default
+                                .as_ref()
+                                .map(|d| substitute_expr(d.clone(), &subst, &rewrites)),
+                            variadic: p.variadic,
+                            is_named: p.is_named,
+                            is_inout: p.is_inout,
+                        }
+                    })
+                    .collect();
+                specialized_builtin.push(Function {
+                    is_unsafe: f.is_unsafe,
+                    is_mut: f.is_mut,
+                    is_c_func: f.is_c_func,
+                    is_const: f.is_const,
+                    visibility: f.visibility.clone(),
+                    name: new_name,
+                    type_params: vec![],
+                    constraints: vec![],
+                    params,
+                    return_type: f.return_type.as_ref().map(|t| substitute_type(t, &subst)),
+                    throws: f.throws.clone(),
+                    body: f
+                        .body
+                        .iter()
+                        .cloned()
+                        .map(|s| substitute_stmt(s, &subst, &rewrites))
+                        .collect(),
+                    extern_import: None,
+                });
+            }
+        }
+        program.functions.extend(specialized_builtin);
+    }
+
+    // w190a：内建泛型枚举 `Option<T>` / `Result<T,E>` 上的 extend 方法特化。
+    // 与 w67c 的 Array<T> 同理：泛型模板的 `this` 无载荷类型，体内 `this?.size`
+    // 等可选链成员无法按载荷派发（落裸 Field 读 0）。按出现过的具体载荷类型
+    // 复制为 `Option$<T>.method` / `Result$<T>$<E>.method`，`this` 具体化为
+    // `Type::Option(..)` / `Type::Result(..)`，供调用点优先解析。
+    {
+        let (opt_payloads, res_payloads) = collect_option_result_insts(program);
+        let mut opts: Vec<Type> = opt_payloads.into_iter().collect();
+        opts.sort_by_cached_key(type_mangle_suffix);
+        let mut ress: Vec<(Type, Type)> = res_payloads.into_iter().collect();
+        ress.sort_by_cached_key(|(a, b)| {
+            format!("{}_{}", type_mangle_suffix(a), type_mangle_suffix(b))
+        });
+        let ext_snapshot: Vec<(String, Vec<Type>, Function)> = program
+            .extends
+            .iter()
+            .filter(|e| {
+                (e.target_type == "Option" || e.target_type == "Result")
+                    && !e.type_args.is_empty()
+            })
+            .flat_map(|e| {
+                e.methods
+                    .iter()
+                    .cloned()
+                    .map(|f| (e.target_type.clone(), e.type_args.clone(), f))
+            })
+            .collect();
+        let mut specialized_builtin: Vec<Function> = Vec::new();
+        for (target, targs, f) in &ext_snapshot {
+            // 方法级泛型（`func m<U>`）不在本臂特化范围内（保持泛型模板）。
+            if !f.type_params.is_empty() {
+                continue;
+            }
+            let tps: Vec<String> = targs
+                .iter()
+                .filter_map(|t| match t {
+                    Type::Struct(n, a) if a.is_empty() => Some(n.clone()),
+                    Type::TypeParam(n) => Some(n.clone()),
+                    _ => None,
+                })
+                .collect();
+            let dot_prefix = format!("{}.", target);
+            if !f.name.starts_with(&dot_prefix) || tps.len() != targs.len() {
+                continue;
+            }
+            let short = &f.name[dot_prefix.len()..];
+            let insts: Vec<Vec<Type>> = if target == "Option" {
+                if tps.len() != 1 {
+                    continue;
+                }
+                opts.iter().map(|t| vec![t.clone()]).collect()
+            } else {
+                if tps.len() != 2 {
+                    continue;
+                }
+                ress.iter().map(|(a, b)| vec![a.clone(), b.clone()]).collect()
+            };
+            for inst in insts {
+                let mangled_name = mangle_name(target, &inst);
+                let new_name = format!("{}.{}", mangled_name, short);
+                if program.functions.iter().any(|g| g.name == new_name)
+                    || specialized_builtin.iter().any(|g| g.name == new_name)
+                {
+                    continue;
+                }
+                let subst: HashMap<String, Type> =
+                    tps.iter().cloned().zip(inst.iter().cloned()).collect();
+                let this_ty = if target == "Option" {
+                    Type::Option(Box::new(inst[0].clone()))
+                } else {
+                    Type::Result(
+                        Box::new(inst[0].clone()),
+                        Box::new(inst[1].clone()),
+                    )
+                };
+                let params: Vec<Param> = f
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let ty = if p.name == "this" {
+                            this_ty.clone()
                         } else {
                             substitute_type(&p.ty, &subst)
                         };
