@@ -1664,6 +1664,10 @@ pub struct MacroDefs {
     pub abort_macros: std::collections::HashSet<String>,
     /// w196a：编译单元内普通包的顶层函数，供宏体编译期执行时内联调用。
     pub plain_funcs: Vec<PlainFunc>,
+    /// w198a：宏包文件中的顶层类定义原文 `(类名, 源码)`，供宏体编译期执行
+    /// 的生成程序按需并入（如 `Visitor` 的访问者子类、语法树辅助类）。
+    /// 只在生成程序确实引用该类名时并入，且跳过与前置部分同名的内建节点类。
+    pub classes: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -2459,6 +2463,65 @@ fn find_last_param_expr(t: &str, params: &[String]) -> Option<usize> {
     params.iter().position(|p| p == tail)
 }
 
+/// w198a：从顶层 `class` 关键字位置收集一个类声明的原文。
+///
+/// `class_pos` 为关键字起点，`after_kw` 紧邻关键字之后。返回
+/// `(类名, 含修饰符的原文, 声明结束后的字节位置)`。找不到类名或花括号时返回
+/// `None`（调用方按普通 token 跳过）。
+fn collect_class_decl(src: &str, class_pos: usize, after_kw: usize) -> Option<(String, String, usize)> {
+    let (name, after_name) = read_word(src, skip_trivia(src, after_kw))?;
+    // 找声明体开括号（中间可能有 `<: Visitor` 与泛型参数）。
+    let mut k = after_name;
+    while k < src.len() {
+        k = skip_trivia(src, k);
+        if k >= src.len() {
+            return None;
+        }
+        let b = src.as_bytes()[k];
+        if b == b'{' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            k = skip_literal(src, k);
+            continue;
+        }
+        if b == b';' || b == b'}' {
+            return None;
+        }
+        let (_, n) = next_char(src, k)?;
+        k = n;
+    }
+    let close = find_matching(src, k, '{', '}')?;
+    let start = class_decl_start(src, class_pos);
+    Some((name, src[start..close + 1].to_string(), close + 1))
+}
+
+/// w198a：向前跳过紧邻类声明的修饰符（`public`/`open`/`sealed`/…），返回
+/// 声明原文起点（用于保留修饰符）。
+fn class_decl_start(src: &str, pos: usize) -> usize {
+    let mut start = pos;
+    loop {
+        let mut s = start;
+        while s > 0 && src.as_bytes()[s - 1].is_ascii_whitespace() {
+            s -= 1;
+        }
+        let mut w = s;
+        while w > 0 && (src.as_bytes()[w - 1].is_ascii_alphanumeric() || src.as_bytes()[w - 1] == b'_') {
+            w -= 1;
+        }
+        let word = &src[w..s];
+        if matches!(
+            word,
+            "public" | "open" | "sealed" | "abstract" | "private" | "internal" | "protected"
+        ) {
+            start = w;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
 /// 收集一批原始源码中的纯 quote 宏定义。
 pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
     let mut defs = MacroDefs::default();
@@ -2496,6 +2559,18 @@ pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
                 continue;
             }
             let Some((w, after)) = read_word(src, i) else { break };
+            if w == "class" {
+                // w198a：收集顶层类定义原文（宏体执行程序按需并入）。
+                if let Some((cname, csrc, cend)) = collect_class_decl(src, i, after) {
+                    if !defs.classes.iter().any(|(n, _)| *n == cname) {
+                        defs.classes.push((cname, csrc));
+                    }
+                    i = cend;
+                    continue;
+                }
+                i = after;
+                continue;
+            }
             if w != "macro" {
                 i = after;
                 continue;
@@ -4058,7 +4133,95 @@ const EVAL_PRELUDE: &str = r#"func __cjwasm_concat(a: Array<String>, b: Array<St
     return r
 }
 
-class Tokens {
+enum TokenKind {
+    DOT | COMMA | COLON | SEMI | LPAREN | RPAREN | LSQUARE | RSQUARE | AT | DOLLAR | QUEST
+    | ASSIGN | VAR | LET | ADD | SUB | MUL | DIV | MOD
+    | INT64 | INT32 | INT16 | INT8 | FLOAT64
+    | IDENTIFIER | INTEGER_LITERAL | FLOAT_LITERAL
+    | OTHER
+}
+
+func __cjwasm_is_letter(s: String): Bool {
+    let c = s[0..1]
+    return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_"
+}
+func __cjwasm_is_digit(s: String): Bool {
+    let c = s[0..1]
+    return c == "0" || c == "1" || c == "2" || c == "3" || c == "4" || c == "5" || c == "6" || c == "7" || c == "8" || c == "9"
+}
+func __cjwasm_is_number(s: String): Bool {
+    if (s.size == 0) { return false }
+    if (s[0..1] == "-") {
+        if (s.size < 2) { return false }
+        return __cjwasm_is_digit(s[1..s.size])
+    }
+    return __cjwasm_is_digit(s)
+}
+func __cjwasm_kind_of(s: String): TokenKind {
+    if (s == "var") { return VAR }
+    if (s == "let") { return LET }
+    if (s == ":") { return COLON }
+    if (s == "=") { return ASSIGN }
+    if (s == "+") { return ADD }
+    if (s == "-") { return SUB }
+    if (s == "*") { return MUL }
+    if (s == "/") { return DIV }
+    if (s == "%") { return MOD }
+    if (s == ".") { return DOT }
+    if (s == ",") { return COMMA }
+    if (s == ";") { return SEMI }
+    if (s == "(") { return LPAREN }
+    if (s == ")") { return RPAREN }
+    if (s == "[") { return LSQUARE }
+    if (s == "]") { return RSQUARE }
+    if (s == "@") { return AT }
+    if (s == "$") { return DOLLAR }
+    if (s == "?") { return QUEST }
+    if (s == "Int64") { return INT64 }
+    if (s == "Int32") { return INT32 }
+    if (s == "Int16") { return INT16 }
+    if (s == "Int8") { return INT8 }
+    if (s == "Float64") { return FLOAT64 }
+    if (s.size == 0) { return OTHER }
+    if (__cjwasm_is_number(s)) { return INTEGER_LITERAL }
+    if (__cjwasm_is_letter(s)) { return IDENTIFIER }
+    return OTHER
+}
+func __cjwasm_kind_text(k: TokenKind): String {
+    if (k == VAR) { return "var" }
+    if (k == LET) { return "let" }
+    if (k == COLON) { return ":" }
+    if (k == ASSIGN) { return "=" }
+    if (k == ADD) { return "+" }
+    if (k == SUB) { return "-" }
+    if (k == MUL) { return "*" }
+    if (k == DIV) { return "/" }
+    if (k == MOD) { return "%" }
+    if (k == DOT) { return "." }
+    if (k == COMMA) { return "," }
+    if (k == SEMI) { return ";" }
+    if (k == LPAREN) { return "(" }
+    if (k == RPAREN) { return ")" }
+    if (k == LSQUARE) { return "[" }
+    if (k == RSQUARE) { return "]" }
+    if (k == AT) { return "@" }
+    if (k == DOLLAR) { return "$" }
+    if (k == QUEST) { return "?" }
+    if (k == INT64) { return "Int64" }
+    if (k == INT32) { return "Int32" }
+    if (k == INT16) { return "Int16" }
+    if (k == INT8) { return "Int8" }
+    if (k == FLOAT64) { return "Float64" }
+    return ""
+}
+func __cjwasm_l_tight(k: TokenKind): Bool {
+    return k == DOT || k == LPAREN || k == LSQUARE || k == AT || k == DOLLAR || k == QUEST
+}
+func __cjwasm_r_tight(k: TokenKind): Bool {
+    return k == DOT || k == COMMA || k == COLON || k == SEMI || k == LPAREN || k == RPAREN || k == LSQUARE || k == RSQUARE || k == QUEST
+}
+
+open class Tokens {
     public var text: String
     public var size: Int64
     public var toks: Array<String>
@@ -4073,11 +4236,142 @@ class Tokens {
     operator func +(rhs: Tokens): Tokens {
         if (this.size == 0) { return rhs }
         if (rhs.size == 0) { return this }
-        return Tokens(this.text + " " + rhs.text, this.size + rhs.size, __cjwasm_concat(this.toks, rhs.toks))
+        let lk = __cjwasm_kind_of(this.toks[this.size - 1])
+        let rk = __cjwasm_kind_of(rhs.toks[0])
+        var sep = " "
+        if (__cjwasm_l_tight(lk) || __cjwasm_r_tight(rk)) { sep = "" }
+        return Tokens(this.text + sep + rhs.text, this.size + rhs.size, __cjwasm_concat(this.toks, rhs.toks))
     }
 }
 
+class Token <: Tokens {
+    public var kind: TokenKind
+    public init(k: TokenKind, t: String) { super(t, 1, [t]); this.kind = k }
+    public init(k: TokenKind) { super(__cjwasm_kind_text(k), 1, [__cjwasm_kind_text(k)]); this.kind = k }
+}
+
+open class Node {
+    public var toks: Tokens
+    public init() { this.toks = Tokens() }
+    public init(t: Tokens) { this.toks = t }
+    public open func toTokens(): Tokens { return this.toks }
+}
+
+open class Type <: Node {
+    public init() { super() }
+    public init(t: Tokens) { super(t) }
+}
+class PrimitiveType <: Type {
+    public var keyword: Token
+    public init(k: Token) { super(k.toTokens()); this.keyword = k }
+}
+open class Expr <: Node {
+    public init() { super() }
+    public init(t: Tokens) { super(t) }
+}
+class LitConstExpr <: Expr {
+    public var literal: Token
+    public init(k: Token, t: Tokens) { super(t); this.literal = k }
+}
+class BinaryExpr <: Expr {
+    public var leftExpr: Expr
+    public var op: Token
+    public var rightExpr: Expr
+    public init(l: Expr, o: Token, r: Expr, t: Tokens) { super(t); this.leftExpr = l; this.op = o; this.rightExpr = r }
+}
+class VarDecl <: Node {
+    public var identifier: Token
+    public var declType: Type
+    public var expr: Expr
+    public init(id: Token, dt: Type, e: Expr) { super(); this.identifier = id; this.declType = dt; this.expr = e }
+    public func traverse(v: Visitor): Unit { v.visit(this) }
+}
+open class Visitor {
+    public open func visit(v: VarDecl): Unit { }
+}
+
+func __cjwasm_join_span(a: Array<String>, lo: Int64, hi: Int64): String {
+    var r = ""
+    var k = lo
+    while (k < hi) {
+        if (k > lo) { r = r + " " }
+        r = r + a[k]
+        k = k + 1
+    }
+    return r
+}
+func __cjwasm_span_arr(a: Array<String>, lo: Int64, hi: Int64): Array<String> {
+    var r = Array<String>(hi - lo, repeat: "")
+    var k = lo
+    while (k < hi) { r[k - lo] = a[k]; k = k + 1 }
+    return r
+}
+func __cjwasm_parse_expr_from(a: Array<String>, lo: Int64, hi: Int64): Expr {
+    var depth = 0
+    var split = -1
+    var k = lo
+    while (k < hi) {
+        let s = a[k]
+        if (s == "(" || s == "[" || s == "{") { depth = depth + 1 }
+        else if (s == ")" || s == "]" || s == "}") { depth = depth - 1 }
+        else if (depth == 0 && (s == "+" || s == "-")) { split = k }
+        k = k + 1
+    }
+    if (split < 0) {
+        depth = 0
+        k = lo
+        while (k < hi) {
+            let s = a[k]
+            if (s == "(" || s == "[" || s == "{") { depth = depth + 1 }
+            else if (s == ")" || s == "]" || s == "}") { depth = depth - 1 }
+            else if (depth == 0 && (s == "*" || s == "/" || s == "%")) { split = k }
+            k = k + 1
+        }
+    }
+    let txt = __cjwasm_join_span(a, lo, hi)
+    if (split >= 0) {
+        let l = __cjwasm_parse_expr_from(a, lo, split)
+        let r = __cjwasm_parse_expr_from(a, split + 1, hi)
+        let opText = a[split]
+        return BinaryExpr(l, Token(__cjwasm_kind_of(opText), opText), r, Tokens(txt, hi - lo, __cjwasm_span_arr(a, lo, hi)))
+    }
+    var kind = OTHER
+    if (hi - lo == 1) { kind = __cjwasm_kind_of(a[lo]) }
+    return LitConstExpr(Token(kind, txt), Tokens(txt, hi - lo, __cjwasm_span_arr(a, lo, hi)))
+}
+func parseExpr(code: Tokens): Expr {
+    let n = code.size
+    if (n == 0) { return Expr() }
+    return __cjwasm_parse_expr_from(code.toks, 0, n)
+}
+func parseDecl(code: Tokens): VarDecl {
+    let n = code.size
+    let a = code.toks
+    var i = 0
+    if (i < n && (a[i] == "var" || a[i] == "let")) { i = i + 1 }
+    var idText = ""
+    if (i < n) { idText = a[i]; i = i + 1 }
+    let idTok = Token(IDENTIFIER, idText)
+    var dt: Type = Type()
+    if (i < n && a[i] == ":") {
+        i = i + 1
+        if (i < n) {
+            let tyText = a[i]
+            dt = PrimitiveType(Token(__cjwasm_kind_of(tyText), tyText))
+            i = i + 1
+        }
+    }
+    var ex: Expr = Expr()
+    if (i < n && a[i] == "=") {
+        i = i + 1
+        ex = __cjwasm_parse_expr_from(a, i, n)
+    }
+    return VarDecl(idTok, dt, ex)
+}
+
 func __cjwasm_token_of(s: String): Tokens { return Tokens(s, 1, [s]) }
+func __cjwasm_tok_ident(v: Tokens): Tokens { return v }
+func __cjwasm_str_to_tokens(v: String): Tokens { let s = "\"" + v + "\""; return Tokens(s, 1, [s]) }
 func __cjwasm_to_tokens(v: Tokens): Tokens { return v }
 func __cjwasm_to_tokens(v: Int64): Tokens { let s = v.toString(); return Tokens(s, 1, [s]) }
 func __cjwasm_to_tokens(v: Bool): Tokens { let s = v.toString(); return Tokens(s, 1, [s]) }
@@ -4165,10 +4459,14 @@ impl<'a> EvalTranslator<'a> {
         }
         // 单个尾随分号不改变表达式性质。
         let expr = trimmed.strip_suffix(';').map(str::trim_end).unwrap_or(trimmed);
-        if starts_statement(expr) || has_top_level_semicolon(expr) {
-            Some(format!("    {}", trimmed))
-        } else {
+        // w198a：用编译器自身的表达式解析器判定「整段是否恰为一个表达式」。
+        // 此前仅看首个关键字/顶层分号，`print(...)\nlet x = ...` 这类以调用
+        // 开头、随后是多条语句的宏体会被误当作表达式包进 `return (...)` 而
+        // 生成非法程序（语法树接口的宏体即此形态）。
+        if is_single_expression(expr) {
             Some(format!("    return ({});", expr))
+        } else {
+            Some(format!("    {}", trimmed))
         }
     }
 
@@ -4325,7 +4623,7 @@ impl<'a> EvalTranslator<'a> {
         let args = split_top_level_args(inner);
         if word == "Tokens" {
             if args.is_empty() {
-                return Some("Tokens(\"\", 0)".to_string());
+                return Some(tokens_literal(""));
             }
             return None;
         }
@@ -4396,6 +4694,15 @@ impl<'a> EvalTranslator<'a> {
                             i += 2;
                             continue;
                         }
+                        // w198a：`$局部变量`（非形参）——官方语义允许插值宏体内
+                        // 任何 Tokens 值（如 `let lhs = p.leftExpr.toTokens();
+                        // quote(@rec($lhs) + ...)`）。裸 `$ident` 按 Tokens 处理。
+                        pending.push_str(content.get(cursor..*s)?);
+                        self.flush_literal(&mut pending, &mut parts);
+                        parts.push(format!("__cjwasm_tok_ident({})", txt));
+                        cursor = next.2;
+                        i += 2;
+                        continue;
                     }
                     // `$(param)` / `$(expr)`
                     if matches!(next.1, Token::LParen) {
@@ -4412,7 +4719,24 @@ impl<'a> EvalTranslator<'a> {
                             }
                         }
                         let rewritten = self.rewrite(def, inner)?;
-                        parts.push(format!("__cjwasm_to_tokens({})", rewritten));
+                        // w198a：语法上已确定产生 Tokens 的插值（`.toTokens()` /
+                        // `Tokens(...)` / 嵌套 `quote(...)`）直接用非重载的恒等
+                        // 转换——链式方法调用的静态类型在重载消解处可能退化为
+                        // Unknown，从而误选 String 重载（实测会把结果当指针打印）。
+                        let t = inner.trim();
+                        let known_tokens = t.ends_with(".toTokens()")
+                            || t.starts_with("Tokens(")
+                            || t.starts_with("quote(");
+                        if known_tokens {
+                            parts.push(format!("__cjwasm_tok_ident({})", rewritten));
+                        } else if t.ends_with(".toString()") {
+                            // 字符串值插值（`$(x.toString())`）：单一签名的
+                            // String 转换，不经过重载消解（链式调用的静态类型
+                            // 在重载处可能 Unknown，误选其它重载）。
+                            parts.push(format!("__cjwasm_str_to_tokens({})", rewritten));
+                        } else {
+                            parts.push(format!("__cjwasm_to_tokens({})", rewritten));
+                        }
                         cursor = toks[close].2;
                         i = close + 1;
                         continue;
@@ -4490,35 +4814,21 @@ fn tokens_literal(text: &str) -> String {
     )
 }
 
-/// 宏体（去掉单个尾随分号后）是否以语句关键字开头。
-fn starts_statement(t: &str) -> bool {
-    let word: String = t
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_')
-        .collect();
-    matches!(
-        word.as_str(),
-        "if" | "match" | "for" | "while" | "let" | "var" | "return" | "try" | "do" | "break"
-            | "continue" | "throw"
-    )
-}
-
-/// （字符串/注释感知的）顶层 `;` 检测。
-fn has_top_level_semicolon(t: &str) -> bool {
-    let toks: Vec<(usize, Token, usize)> = match crate::lexer::Lexer::new(t).collect() {
-        Ok(v) => v,
-        Err(_) => return true,
+/// w198a：`t` 是否恰为一个完整的表达式（用编译器自身的表达式解析器判定，
+/// 且必须消费全部词法单元）。用于区分「表达式体」与「语句序列体」。
+fn is_single_expression(t: &str) -> bool {
+    let Ok(toks) = crate::lexer::Lexer::new(t).collect::<Result<Vec<_>, _>>() else {
+        return false;
     };
-    let mut depth = 0i32;
-    for (_, tok, _) in &toks {
-        match tok {
-            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
-            Token::RParen | Token::RBracket | Token::RBrace => depth -= 1,
-            Token::Semicolon if depth == 0 => return true,
-            _ => {}
-        }
+    let n = toks.len();
+    if n == 0 {
+        return false;
     }
-    false
+    let mut p = crate::parser::Parser::new(toks);
+    if p.parse_expr().is_err() {
+        return false;
+    }
+    p.pos >= n && p.pushback.is_none()
 }
 
 /// w194a：把 `def` 的宏体与实参翻译成可执行程序，返回宿主可运行的程序源码。
@@ -4542,13 +4852,72 @@ fn build_macro_eval_program(
     for a in args {
         call_args.push(tokens_literal(a));
     }
+    // w198a：把生成程序引用到的宏包顶层类定义并入（如访问者子类）。
+    let fns_joined = tr.fns.join("\n\n");
+    let class_srcs = select_eval_classes(&defs.classes, &fns_joined);
+    let classes_joined = class_srcs.join("\n\n");
     Ok(Some(format!(
-        "{}\n\n{}\n\nmain() {{\n    let r = {}({})\n    let s = r.text\n    println(s.size.toString())\n    print(s)\n}}\n",
+        "{}\n\n{}\n\n{}\n\nmain() {{\n    let r = {}({})\n    let s = r.text\n    println(s.size.toString())\n    print(s)\n}}\n",
         EVAL_PRELUDE,
-        tr.fns.join("\n\n"),
+        classes_joined,
+        fns_joined,
         target,
         call_args.join(", ")
     )))
+}
+
+/// w198a：从宏包顶层类中选出生成程序实际引用到的类（含传递引用）。
+///
+/// 与前置部分同名的节点类（`Tokens`/`Visitor`/…）一律跳过，保证使用前置部分
+/// 的统一定义；只并入宏体翻译结果中出现过类名的声明，避免无关类（可能含
+/// 不支持的语法）拖垮整个生成程序。
+fn select_eval_classes(classes: &[(String, String)], fns: &str) -> Vec<String> {
+    const RESERVED: &[&str] = &[
+        "Tokens", "Token", "Node", "Type", "PrimitiveType", "Expr", "LitConstExpr",
+        "BinaryExpr", "VarDecl", "Visitor",
+    ];
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut text = fns.to_string();
+    loop {
+        let mut progress = false;
+        for (i, (name, src)) in classes.iter().enumerate() {
+            if chosen.contains(&i) || RESERVED.contains(&name.as_str()) {
+                continue;
+            }
+            if ident_mentioned(&text, name) {
+                chosen.push(i);
+                text.push('\n');
+                text.push_str(src);
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    chosen.sort_unstable();
+    chosen.into_iter().map(|i| classes[i].1.clone()).collect()
+}
+
+/// `text` 中是否以完整标识符形式出现 `name`（避免子串误命中）。
+fn ident_mentioned(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0usize;
+    while let Some(p) = text[i..].find(name) {
+        let a = i + p;
+        let e = a + name.len();
+        let left_ok = a == 0 || !is_ident(bytes[a - 1]);
+        let right_ok = e >= bytes.len() || !is_ident(bytes[e]);
+        if left_ok && right_ok {
+            return true;
+        }
+        i = e;
+    }
+    false
 }
 
 /// w194a（阶段 B2a）：经「编译为 wasm + 宿主执行」求值一个含逻辑的宏体。

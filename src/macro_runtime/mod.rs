@@ -482,14 +482,36 @@ pub fn run_program(src: &str) -> Option<String> {
 }
 
 /// 解析 `<十进制字节长度>\n<恰好该长度的 UTF-8 字节>` 协议。
+///
+/// w198a：宏体自身可能在结果之前 `print(...)`（官方语义为编译期日志），这些
+/// 输出与协议共用 stdout。严格的前缀解析失败时，从**最后一个**满足「纯十进制
+/// 行 + 其后恰好该长度字节」的位置取结果（生成程序的 `main` 最后才打印结果，
+/// 因此这样能跳过任意前置日志）。
 pub fn parse_len_prefixed(stdout: &[u8]) -> Option<String> {
-    let nl = stdout.iter().position(|b| *b == b'\n')?;
-    let len: usize = std::str::from_utf8(&stdout[..nl]).ok()?.trim().parse().ok()?;
+    if let Some(Some(v)) = parse_len_prefixed_at(stdout, 0) {
+        return Some(v);
+    }
+    let mut last: Option<String> = None;
+    for (i, b) in stdout.iter().enumerate() {
+        if *b == b'\n' {
+            if let Some(Some(v)) = parse_len_prefixed_at(stdout, i + 1) {
+                last = Some(v);
+            }
+        }
+    }
+    last
+}
+
+/// 从 `start` 位置按协议解析（`start` 为长度行的起点）。
+fn parse_len_prefixed_at(stdout: &[u8], start: usize) -> Option<Option<String>> {
+    let nl_rel = stdout.get(start..)?.iter().position(|b| *b == b'\n')?;
+    let nl = start + nl_rel;
+    let len: usize = std::str::from_utf8(&stdout[start..nl]).ok()?.trim().parse().ok()?;
     let body = stdout.get(nl + 1..nl + 1 + len)?;
     if body.len() != len {
-        return None;
+        return Some(None);
     }
-    String::from_utf8(body.to_vec()).ok()
+    Some(String::from_utf8(body.to_vec()).ok())
 }
 
 #[cfg(test)]
