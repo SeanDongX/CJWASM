@@ -1605,6 +1605,11 @@ enum MacroBody {
     PassThrough(usize),
     /// `Tokens()`：展开为空。
     Empty,
+    /// w192a（阶段 A2）：宏体恰为一条顶层 `@Other(args)` 调用。展开该宏时先按参
+    /// 数替换得到内层展开文本，再把该文本重新当作**本宏体**（当前宏的形参作用域）
+    /// 求值——对应官方语义「内层宏展开结果并入外层宏体后再执行」
+    ///（14.2.4(2)(16)、14.2.5(6)）。`args` 为各实参在宏体中的原文。
+    NestedCall { name: String, args: Vec<String> },
 }
 
 #[derive(Clone, Debug)]
@@ -1615,6 +1620,10 @@ struct MacroDef {
     package: String,
     /// 宏定义所在源文件编号（同文件定义可直接调用）。
     file_id: usize,
+    /// w192a：宏定义所在文件 import 的包路径。宏体内 `@Other(...)` 的可见性应
+    /// 按**定义点**的 import 上下文判定（官方：宏体在宏包内编译执行），而非调用
+    /// 点文件（14.2.5(2)(6)）。
+    imports: Vec<String>,
 }
 
 /// 一次编译单元内的用户宏定义表（仅来自 `macro package` 文件）。
@@ -1946,12 +1955,18 @@ fn parse_template(content: &str, params: &[String]) -> Option<Vec<MacroTplItem>>
                     None => return None,
                 }
             }
-            // 宏 token 转义 `\X`：展开为字面量 X（丢弃反斜杠）。
+            // 宏 token 转义 `\X`：展开为字面量 X（丢弃反斜杠）。w192a：此前只把
+            // 游标推进到下一个 token 起点，后续 `\$x` 中的 `$` 仍会被当作插值
+            // 起始（x 恰为宏参数时误替换、否则整段模板被拒）。这里直接把被转义
+            // 的 token 作为普通字面项输出。
             Token::Backslash => {
-                i += 1;
-                if let Some((s2, _, _)) = toks.get(i) {
-                    cursor = *s2;
-                }
+                let (s2, _, e2) = toks.get(i + 1)?;
+                items.push(MacroTplItem::Lit {
+                    gap: content[cursor..*s].to_string(),
+                    text: content[*s2..*e2].to_string(),
+                });
+                cursor = *e2;
+                i += 2;
                 continue;
             }
             _ => {
@@ -1969,6 +1984,11 @@ fn parse_template(content: &str, params: &[String]) -> Option<Vec<MacroTplItem>>
 
 /// 分析宏体，得到可静态展开的形态。
 fn analyze_macro_body(body: &str, params: &[String]) -> Option<MacroBody> {
+    // w192a：注释不是 quote 内容的一部分（14.1(7)：Lexer 不解析的注释/终止符被
+    // 跳过）。先把注释原地替换为空格（保留换行与字节偏移），避免注释文本落入
+    // 模板 gap 污染展开产物（`//` 行注释混入会把展开后的同行代码吞掉）。
+    let stripped = strip_comments_to_spaces(body);
+    let body: &str = &stripped;
     // w184a：宏体内调用 `Assert.pass()`/`.pass()` 表示「编译期直接判定通过」
     //（14.2.2 a21：@pass 宏吞掉后续 `1/0` 编译错误，compileonly 正例）。此类
     // 宏不做文本展开——展开会遗留后续非法代码使正例反被拒收（先前保留
@@ -1995,7 +2015,14 @@ fn analyze_macro_body(body: &str, params: &[String]) -> Option<MacroBody> {
                 let j = skip_trivia(body, after);
                 if body[j..].starts_with('(') {
                     quotes.push(i);
-                    i = j;
+                    // w192a：quote 内容中的 `quote` 只是模板里的普通 token，不是
+                    // 又一个 quote 表达式——整组跳过，避免把 `quote(quote($x))`
+                    //（内层先作为 token 返回、并入外层宏体后才求值）误判为「多
+                    // quote 宏体」而拒绝展开（14.2.4(16)/14.2.5(6)）。
+                    i = match find_matching(body, j, '(', ')') {
+                        Some(pc) => pc + 1,
+                        None => j,
+                    };
                     continue;
                 }
             }
@@ -2003,6 +2030,13 @@ fn analyze_macro_body(body: &str, params: &[String]) -> Option<MacroBody> {
             continue;
         }
         i = n;
+    }
+
+    // w192a（阶段 A1）：`var mc = quote(内容); ... quote($mc)` 绑定后使用。
+    // 两个 quote 且首句为 Tokens 绑定、末条为 `quote($绑定名)` 时，展开结果
+    // 即首句 quote 的内容（中间仅允许编译期 print/println 日志）。
+    if quotes.len() == 2 {
+        return analyze_quote_binding(body, params).map(MacroBody::Template);
     }
 
     if quotes.len() == 1 {
@@ -2042,39 +2076,228 @@ fn analyze_macro_body(body: &str, params: &[String]) -> Option<MacroBody> {
     if let Some(idx) = params.iter().position(|p| p == t) {
         return Some(MacroBody::PassThrough(idx));
     }
+    // w192a（阶段 A2）：宏体恰为一条顶层 `@Other(args)` 调用。
+    if let Some((name, args)) = parse_top_level_macro_call(t) {
+        return Some(MacroBody::NestedCall { name, args });
+    }
     // `Assert.pass(); x` 之类：取最后一个分号后的表达式。
     find_last_param_expr(t, params).map(MacroBody::PassThrough)
+}
+
+/// w192a：把注释（`//` 行注释、嵌套 `/* */` 块注释）原地替换为空格，保留换行与
+/// 全部字节偏移；字符串/字符字面量原样保留。用于剔除 quote 内容里的注释。
+fn strip_comments_to_spaces(s: &str) -> String {
+    let mut out: Vec<u8> = s.as_bytes().to_vec();
+    let mut i = 0usize;
+    while i < s.len() {
+        let b = s.as_bytes()[i];
+        if b == b'"' || b == b'\'' {
+            // 字面量（含三引号/转义）整体跳过。
+            i = skip_literal(s, i);
+            continue;
+        }
+        if b == b'/' && i + 1 < s.len() && s.as_bytes()[i + 1] == b'/' {
+            let mut j = i;
+            while j < s.len() && s.as_bytes()[j] != b'\n' {
+                out[j] = b' ';
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        if b == b'/' && i + 1 < s.len() && s.as_bytes()[i + 1] == b'*' {
+            let mut j = i;
+            let mut depth = 0i32;
+            while j < s.len() {
+                if s.as_bytes()[j] == b'*' && j + 1 < s.len() && s.as_bytes()[j + 1] == b'/' {
+                    out[j] = b' ';
+                    out[j + 1] = b' ';
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                if s.as_bytes()[j] == b'/' && j + 1 < s.len() && s.as_bytes()[j + 1] == b'*' {
+                    out[j] = b' ';
+                    out[j + 1] = b' ';
+                    depth += 1;
+                    j += 2;
+                    continue;
+                }
+                if s.as_bytes()[j] != b'\n' {
+                    out[j] = b' ';
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// w192a：跳过一串编译期日志语句（`print(...)` / `println(...)`，可带分号）及
+/// 其后空白；返回停止处的字节位置（无日志语句时即 skip_trivia 的结果）。
+fn skip_logging_stmts(s: &str, mut i: usize) -> usize {
+    loop {
+        let j = skip_trivia(s, i);
+        if j >= s.len() {
+            return j;
+        }
+        let Some((c, _)) = next_char(s, j) else { return j };
+        if !is_ident_start(c) {
+            return j;
+        }
+        let Some((w, after)) = read_word(s, j) else { return j };
+        if w != "print" && w != "println" {
+            return j;
+        }
+        let k = skip_trivia(s, after);
+        if !s[k..].starts_with('(') {
+            return j;
+        }
+        let Some(pclose) = find_matching(s, k, '(', ')') else { return j };
+        let mut m = skip_trivia(s, pclose + 1);
+        if m < s.len() && s[m..].starts_with(';') {
+            m = skip_trivia(s, m + 1);
+        }
+        i = m;
+    }
+}
+
+/// w192a（阶段 A1）：识别受限的 quote 绑定求值宏体：
+/// `[print/println ...] [var|let] N (: Tokens)? = quote(C0) [;] [print/println ...] quote($N) [;]`
+/// 命中时返回 C0 的模板项（即该宏的展开结果）。多 quote/控制流一律拒绝。
+fn analyze_quote_binding(body: &str, params: &[String]) -> Option<Vec<MacroTplItem>> {
+    let i = skip_logging_stmts(body, 0);
+    if i >= body.len() {
+        return None;
+    }
+    let (kw, after_kw) = read_word(body, i)?;
+    if kw != "var" && kw != "let" {
+        return None;
+    }
+    let j = skip_trivia(body, after_kw);
+    let (name, after_name) = read_word(body, j)?;
+    // 绑定名不得与宏形参同名：局部绑定会遮蔽形参，后续 `quote($N)` 的取值依赖
+    // 局部变量而非形参 token，纯文本替换无法正确建模，保守不展开。
+    if params.iter().any(|p| p == &name) {
+        return None;
+    }
+    let mut j = skip_trivia(body, after_name);
+    // 可选类型标注 `: Tokens`
+    if body[j..].starts_with(':') {
+        let k = skip_trivia(body, j + 1);
+        let (ty, after_ty) = read_word(body, k)?;
+        if ty != "Tokens" {
+            return None;
+        }
+        j = skip_trivia(body, after_ty);
+    }
+    if !body[j..].starts_with('=') {
+        return None;
+    }
+    let k = skip_trivia(body, j + 1);
+    let (w, after_w) = read_word(body, k)?;
+    if w != "quote" {
+        return None;
+    }
+    let p = skip_trivia(body, after_w);
+    if !body[p..].starts_with('(') {
+        return None;
+    }
+    let qclose = find_matching(body, p, '(', ')')?;
+    let content = &body[p + 1..qclose];
+    if content.trim().is_empty() {
+        return None;
+    }
+    // 绑定语句之后：可选分号 + 若干编译期日志，最后一条语句必须是 quote($N)。
+    let mut m = skip_trivia(body, qclose + 1);
+    if m < body.len() && body[m..].starts_with(';') {
+        m = skip_trivia(body, m + 1);
+    }
+    m = skip_logging_stmts(body, m);
+    if m >= body.len() {
+        return None;
+    }
+    let (w2, after_w2) = read_word(body, m)?;
+    if w2 != "quote" {
+        return None;
+    }
+    let q2 = skip_trivia(body, after_w2);
+    if !body[q2..].starts_with('(') {
+        return None;
+    }
+    let q2close = find_matching(body, q2, '(', ')')?;
+    let tail = skip_trivia(body, q2close + 1);
+    let tail = body[tail..].trim();
+    if !tail.is_empty() && tail != ";" {
+        return None;
+    }
+    if body[q2 + 1..q2close].trim() != format!("${}", name) {
+        return None;
+    }
+    parse_template(content.trim_start(), params)
+}
+
+/// w192a：宏体恰为一条顶层 `@Other(args)` 调用时取出宏名与各实参原文。
+fn parse_top_level_macro_call(t: &str) -> Option<(String, Vec<String>)> {
+    let rest = t.strip_prefix('@')?;
+    let (name, after) = read_word(rest, 0)?;
+    let k = skip_trivia(rest, after);
+    if !rest[k..].starts_with('(') {
+        return None;
+    }
+    let close = find_matching(rest, k, '(', ')')?;
+    let tail = rest[close + 1..].trim();
+    if !tail.is_empty() && tail != ";" {
+        return None;
+    }
+    Some((name, split_top_level_args(&rest[k + 1..close])))
+}
+
+/// 按顶层逗号切分宏实参（跟踪括号/字面量/转义）。
+fn split_top_level_args(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < text.len() {
+        let Some((c, n)) = next_char(text, i) else { break };
+        match c {
+            '"' | '\'' => {
+                i = skip_literal(text, i);
+                continue;
+            }
+            '\\' => {
+                let Some((_, n2)) = next_char(text, n) else { break };
+                i = n2;
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(text[start..i].trim().to_string());
+                start = n;
+            }
+            _ => {}
+        }
+        i = n;
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
 }
 
 /// w184a：宏体中唯一 `quote` 之前的编译期日志语句（`print(...)` /
 /// `println(...)`，可带分号）——可忽略，不影响展开产物。
 fn is_logging_prefix(s: &str) -> bool {
-    let mut i = 0usize;
-    loop {
-        i = skip_trivia(s, i);
-        if i >= s.len() {
-            return true;
-        }
-        let Some((c, _)) = next_char(s, i) else { return false };
-        if !is_ident_start(c) {
-            return false;
-        }
-        let Some((w, after)) = read_word(s, i) else { return false };
-        if w != "print" && w != "println" {
-            return false;
-        }
-        let j = skip_trivia(s, after);
-        if !s[j..].starts_with('(') {
-            return false;
-        }
-        let Some(pclose) = find_matching(s, j, '(', ')') else { return false };
-        let k = skip_trivia(s, pclose + 1);
-        if k < s.len() && s[k..].starts_with(';') {
-            i = k + 1;
-        } else {
-            i = k;
-        }
-    }
+    skip_logging_stmts(s, 0) >= s.len()
 }
 
 /// w184a：宏体是否调用 `X.pass()`（编译期判定通过的中止信号）。
@@ -2139,6 +2362,9 @@ pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
     let mut defs = MacroDefs::default();
     for (file_id, src) in sources.iter().enumerate() {
         let Some(pkg) = macro_package_name(src) else { continue };
+        // w192a：记录本文件的 import 包路径（宏体内嵌套宏调用的可见性按定义点判定）。
+        let mut file_imports: Vec<String> = collect_import_packages(src).into_iter().collect();
+        file_imports.sort();
         // 记录本宏包的 `public import` 目标，供跨包宏名再导出的可见性判定。
         let reexp = public_import_packages(src);
         if !reexp.is_empty() {
@@ -2215,6 +2441,7 @@ pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
                     body,
                     package: pkg.clone(),
                     file_id,
+                    imports: file_imports.clone(),
                 });
             }
             i = bclose + 1;
@@ -3404,6 +3631,113 @@ fn def_visible(def: &MacroDef, name: &str, file_id: usize, src: &str) -> bool {
     def.file_id == file_id || def.package.is_empty() || import_visible(src, &def.package, name)
 }
 
+/// w192a：嵌套宏（宏体内直接调用的宏）在**定义点**的可见性：同文件、或定义宏
+/// 所在文件的 import 能到达其宏包（14.2.5(2)(6)：宏体在宏包内编译执行）。
+fn nested_def_visible(cand: &MacroDef, def: &MacroDef) -> bool {
+    cand.file_id == def.file_id
+        || cand.package.is_empty()
+        || cand.package == def.package
+        || def.imports.iter().any(|p| p == &cand.package)
+}
+
+/// w192a：受限递归深度，防止宏体顶层 `@Other` 链自递归无限展开（14.2.4(11)）。
+const MAX_NESTED_MACRO_DEPTH: usize = 8;
+
+/// 把宏体中的实参原文按**当前宏**的形参替换为实参 token 文本：
+/// 仅接受「整个实参就是某个形参」或「不含 `$`/不引用任何形参的纯字面 token 序列」；
+/// 其余（如 `x + 1`、`$(...)`）需要 Tokens 运算，返回 None（不展开）。
+fn render_body_arg(text: &str, params: &[String], args: &[String]) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(idx) = params.iter().position(|p| p == t) {
+        return args.get(idx).cloned();
+    }
+    if t.contains('$') || contains_param_ident(t, params) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// 文本中是否出现任一形参标识符（跳过字面量/注释）。
+fn contains_param_ident(text: &str, params: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < text.len() {
+        i = skip_trivia(text, i);
+        if i >= text.len() {
+            break;
+        }
+        let Some((c, n)) = next_char(text, i) else { break };
+        if c == '"' || c == '\'' {
+            i = skip_literal(text, i);
+            continue;
+        }
+        if is_ident_start(c) {
+            let Some((w, after)) = read_word(text, i) else { break };
+            if params.iter().any(|p| p == &w) {
+                return true;
+            }
+            i = after;
+            continue;
+        }
+        i = n;
+    }
+    false
+}
+
+/// w192a：对一份宏体（在 `def` 的形参作用域内、以 `args` 为形参取值）求展开文本。
+/// `NestedCall` 先递归展开内层宏，再把其展开文本重新当作 `def` 的宏体求值——
+/// 对应官方「内层宏展开 tokens 并入外层宏体后执行」的语义。
+fn resolve_macro_body(
+    body: &MacroBody,
+    def: &MacroDef,
+    args: &[String],
+    defs: &MacroDefs,
+    depth: usize,
+) -> Option<String> {
+    match body {
+        MacroBody::Template(items) => {
+            let mut s = String::new();
+            for it in items {
+                match it {
+                    MacroTplItem::Lit { gap, text } => {
+                        s.push_str(gap);
+                        s.push_str(text);
+                    }
+                    MacroTplItem::Param { gap, index } => {
+                        s.push_str(gap);
+                        s.push_str(args.get(*index)?);
+                    }
+                }
+            }
+            Some(s)
+        }
+        MacroBody::PassThrough(idx) => args.get(*idx).cloned(),
+        MacroBody::Empty => Some(String::new()),
+        MacroBody::NestedCall { name, args: arg_tmpls } => {
+            if depth >= MAX_NESTED_MACRO_DEPTH {
+                return None;
+            }
+            let mut nargs = Vec::with_capacity(arg_tmpls.len());
+            for tmpl in arg_tmpls {
+                nargs.push(render_body_arg(tmpl, &def.params, args)?);
+            }
+            let cand = defs
+                .get(name)?
+                .iter()
+                .find(|d| nested_def_visible(d, def) && d.params.len() == nargs.len())?;
+            let nested_out = resolve_macro_body(&cand.body, cand, &nargs, defs, depth + 1)?;
+            // 内层展开文本并入本宏体后继续求值；若无法规约为宏体形态，则它就是
+            // 本宏体的取值（无显式返回类型的宏直接透传其 token 序列，如 05 a02）。
+            match analyze_macro_body(&nested_out, &def.params) {
+                Some(next) => resolve_macro_body(&next, def, args, defs, depth + 1),
+                None => Some(nested_out),
+            }
+        }
+    }
+}
+
 /// 尝试在 tokens[i]（必须为 `@`）处展开宏调用。
 fn try_expand_at(
     tokens: &[(usize, Token, usize)],
@@ -3489,26 +3823,7 @@ fn try_expand_at(
         return None;
     }
 
-    let out = match &def.body {
-        MacroBody::Template(items) => {
-            let mut s = String::new();
-            for it in items {
-                match it {
-                    MacroTplItem::Lit { gap, text } => {
-                        s.push_str(gap);
-                        s.push_str(text);
-                    }
-                    MacroTplItem::Param { gap, index } => {
-                        s.push_str(gap);
-                        s.push_str(args.get(*index)?);
-                    }
-                }
-            }
-            s
-        }
-        MacroBody::PassThrough(idx) => args.get(*idx)?.clone(),
-        MacroBody::Empty => String::new(),
-    };
+    let out = resolve_macro_body(&def.body, def, &args, defs, 0)?;
     if !matches!(def.body, MacroBody::Empty) && !is_decl_expansion(&out) {
         // w184a：表达式位宏调用展开。此前仅声明位展开，`var r = @M(1)` /
         // `if (@compile(true))` 等表达式位调用保留为 Expr::Macro，语义层按
@@ -3520,11 +3835,10 @@ fn try_expand_at(
             return None;
         }
     }
-    // 纯透传宏若输入是嵌套宏调用（`@Outer @Inner(...)`），保持第一期的嵌套
-    // 可见性路径（14.2.5(3)：内层宏名不可见时整体拒收），不做文本替换。
-    if let (MacroBody::PassThrough(_), true) = (&def.body, out.trim_start().starts_with('@')) {
-        return None;
-    }
+    // w192a（阶段 A2）：纯透传宏的输入是嵌套宏调用（`@Outer @Inner(...)`）时，
+    // 展开产物即内层调用原文（`@Inner(...)`），下一轮先展开内层、其结果再作为
+    // 外层输入——即官方「先内后外」（14.2.4(2)）。此前此处直接放弃展开。产物
+    // 首 token 为 `@` 时仍需通过下文的嵌套宏可见性校验（14.2.5(3)）。
     // 模板把输入原样前置为嵌套宏（`quote(@Outer($x))` 之类产物的首 token 是 `@`）
     // 时，要求该嵌套宏在本文件可见（14.2.5(3)）；否则保持第一期拒收语义。
     if out.trim_start().starts_with('@') {
@@ -3666,6 +3980,83 @@ mod tests {
         let defs3 = collect_macro_defs(&[aux3]);
         let out4 = expand_macro_invocations("import ml3.*\nmain() { let s = @Q() }\n", &defs3, 1);
         assert!(out4.contains("\"a;b\";"), "out4={}", out4);
+    }
+
+    #[test]
+    fn test_expand_quote_binding_real_aux() {
+        // w192a（阶段 A1）：`var mc = quote(...); quote($mc)` 绑定后使用，注释被跳过。
+        let aux = "macro package ml\n\
+                   import std.ast.*\n\
+                   public macro CompileTest1(input: Tokens): Tokens {\n\
+                     var mc = quote(/*multi-line\n            comment*/ 88)\n\
+                     quote($mc)\n\
+                   }\n\
+                   public macro CompileTest2(input: Tokens): Tokens {\n\
+                     var sc = quote(//single-line comment\n                  77)\n\
+                     quote($sc)\n\
+                   }\n";
+        let defs = collect_macro_defs(&[aux]);
+        assert!(!defs.is_empty(), "quote 绑定宏应可静态分析");
+        let src = "import ml.*\nmain() {\n  var r1 = @CompileTest1()\n  var r2 = @CompileTest2()\n}\n";
+        let out = expand_macro_invocations(src, &defs, 1);
+        assert!(out.contains("var r1 = 88"), "out={}", out);
+        assert!(out.contains("var r2 = 77"), "out={}", out);
+        assert!(!out.contains("@CompileTest"), "out={}", out);
+        // 多 quote / 控制流仍不展开。
+        let aux2 = "macro package ml2\nimport std.ast.*\n\
+                    public macro Bad(x: Tokens): Tokens {\n\
+                      var a = quote(1)\n\
+                      if (a.size > 0) { var b = quote(2) }\n\
+                      quote($a)\n\
+                    }\n";
+        let defs2 = collect_macro_defs(&[aux2]);
+        let out2 = expand_macro_invocations("import ml2.*\nmain() { let v = @Bad(0) }\n", &defs2, 1);
+        assert!(out2.contains("@Bad(0)"), "含控制流不应展开: out2={}", out2);
+    }
+
+    #[test]
+    fn test_expand_nested_call_body() {
+        // w192a（阶段 A2②）：宏体恰为顶层 @Other(args) 时，内层先展开，结果并入
+        // 外层宏体后按外层形参求值；跨包可见性按定义点 import 判定。
+        let dep = "macro package dep\nimport std.ast.*\n\
+                   public macro M1(x: Tokens) { x }\n";
+        let main = "macro package outer\nimport std.ast.*\nimport dep.*\n\
+                    public macro M(x: Tokens) { @M1(x) }\n";
+        let defs = collect_macro_defs(&[dep, main]);
+        assert!(!defs.is_empty(), "顶层 @Other 宏体应可静态分析");
+        let src = "import outer.*\nmain() { let r = @M(176) }\n";
+        let out = expand_macro_invocations(src, &defs, 2);
+        assert!(out.contains("let r = 176"), "out={}", out);
+        // 内层 quote 结果并入外层宏体后再求值（quote 套 quote，14.2.4(16)）。
+        let dep2 = "macro package dep2\nimport std.ast.*\n\
+                    public macro M2(x: Tokens): Tokens { quote(quote(\\$x + $x)) }\n";
+        let main2 = "macro package outer2\nimport std.ast.*\nimport dep2.*\n\
+                     public macro M1(x: Tokens): Tokens { @M2(6) }\n";
+        let defs2 = collect_macro_defs(&[dep2, main2]);
+        let src2 = "import outer2.*\nmain() { let r = @M1(6) }\n";
+        let out2 = expand_macro_invocations(src2, &defs2, 2);
+        assert!(out2.contains("let r = 6 + 6"), "out2={}", out2);
+        // 内层不可见（定义点未 import 其宏包）时不应展开。
+        let main3 = "macro package outer3\nimport std.ast.*\n\
+                     public macro M(x: Tokens) { @M1(x) }\n";
+        let defs3 = collect_macro_defs(&[dep, main3]);
+        let src3 = "import outer3.*\nimport dep.*\nmain() { let r = @M(176) }\n";
+        let out3 = expand_macro_invocations(src3, &defs3, 2);
+        assert!(out3.contains("@M(176)"), "内层不可见不应展开: out3={}", out3);
+    }
+
+    #[test]
+    fn test_expand_nested_invocation_passthrough() {
+        // w192a（阶段 A2①）：`@Outer @Inner(...)` 纯透传外层先携带内层调用，
+        // 随后内层展开，其 token 序列即外层输入（先内后外）。
+        let aux = "macro package ml\nimport std.ast.*\n\
+                   public macro Outer(x: Tokens): Tokens { x }\n\
+                   public macro Inner(x: Tokens): Tokens { x }\n";
+        let defs = collect_macro_defs(&[aux]);
+        let src = "import ml.*\nmain() { let r = @Outer @Inner(22+3) }\n";
+        let out = expand_macro_invocations(src, &defs, 1);
+        assert!(out.contains("let r = 22+3"), "out={}", out);
+        assert!(!out.contains('@'), "out={}", out);
     }
 
     #[test]
