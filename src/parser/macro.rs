@@ -3686,6 +3686,64 @@ fn contains_param_ident(text: &str, params: &[String]) -> bool {
     false
 }
 
+/// w193a（阶段 B1）：把纯 quote 模板下沉为可执行的仓颉程序源码。
+///
+/// `Tokens` 用自身 token 文本表示；模板中的字面项变成字符串字面量，`$param`
+/// 变成对应形参的 `.text`。程序 `main()` 以 `<字节长度>\n<原文>` 协议打印结果，
+/// 供宿主 `macro_runtime::run_program` 取回。
+fn build_eval_program(items: &[MacroTplItem], args: &[String]) -> Option<String> {
+    fn append(expr: &mut String, part: &str) {
+        if !expr.is_empty() {
+            expr.push_str(" + ");
+        }
+        expr.push_str(part);
+    }
+    let mut expr = String::new();
+    for it in items {
+        match it {
+            MacroTplItem::Lit { gap, text } => {
+                append(&mut expr, &crate::macro_runtime::cj_string_literal(gap));
+                append(&mut expr, &crate::macro_runtime::cj_string_literal(text));
+            }
+            MacroTplItem::Param { gap, index } => {
+                args.get(*index)?;
+                append(&mut expr, &crate::macro_runtime::cj_string_literal(gap));
+                append(&mut expr, &format!("p{}.text", index));
+            }
+        }
+    }
+    if expr.is_empty() {
+        expr.push_str("\"\"");
+    }
+    let params = (0..args.len())
+        .map(|i| format!("p{}: Tokens", i))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let call_args = args
+        .iter()
+        .map(|a| format!("Tokens({})", crate::macro_runtime::cj_string_literal(a)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "public class Tokens {{\n    public var text: String\n    public init(t: String) {{ this.text = t }}\n}}\n\nfunc __cjwasm_macro_eval({params}): Tokens {{\n    return Tokens({expr})\n}}\n\nmain() {{\n    let r = __cjwasm_macro_eval({call_args})\n    let s = r.text\n    println(s.size.toString())\n    print(s)\n}}\n"
+    ))
+}
+
+/// w193a（阶段 B1，`--macro-eval`）：经「编译为 wasm + 宿主执行」得到模板展开文本。
+///
+/// 仅当实验开关打开时执行；任何失败都返回 `None`，由调用方回退到既有文本展开，
+/// 因此默认路径与实验路径的输出保持一致。
+fn eval_template_via_wasm(items: &[MacroTplItem], args: &[String]) -> Option<String> {
+    if !crate::macro_runtime::enabled() {
+        return None;
+    }
+    let program = build_eval_program(items, args)?;
+    let out = crate::macro_runtime::run_program(&program)?;
+    // 返回的词法单元重新接入展开流程前先做词法校验（与文本展开同样的 token 序列）。
+    crate::macro_runtime::Tokens::parse(&out)?;
+    Some(out)
+}
+
 /// w192a：对一份宏体（在 `def` 的形参作用域内、以 `args` 为形参取值）求展开文本。
 /// `NestedCall` 先递归展开内层宏，再把其展开文本重新当作 `def` 的宏体求值——
 /// 对应官方「内层宏展开 tokens 并入外层宏体后执行」的语义。
@@ -3698,6 +3756,9 @@ fn resolve_macro_body(
 ) -> Option<String> {
     match body {
         MacroBody::Template(items) => {
+            if let Some(out) = eval_template_via_wasm(items, args) {
+                return Some(out);
+            }
             let mut s = String::new();
             for it in items {
                 match it {
