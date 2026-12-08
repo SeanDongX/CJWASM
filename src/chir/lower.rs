@@ -1961,45 +1961,55 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         .collect();
     all_funcs.extend(static_field_init_funcs.iter());
 
-    // w62a：顶层 let/const/var 初始化器按声明序求值，写入模块级全局槽。
-    // cjc 实测执行顺序：类 static 字段初始化器 → 类 static init 块 →
-    // 顶层绑定初始化 → main 体，故 codegen 在 main 序言中最后调用本函数。
-    let globals_init_func: Option<Function> = if program.constants.is_empty() {
-        None
-    } else {
+    // w62a/w201a：顶层 let/const/var 初始化器按声明序求值，写入模块级全局槽。
+    // w201a 起不再聚合成单个 `__init_globals`：官方编译器按源码声明顺序把
+    // 顶层绑定初始化与类型静态初始化（static 字段 → static init 块）**交错**
+    // 求值（3.3.2.2/6.1.2.2，w201a cjc 实测）。故每个顶层声明（同一元组绑定
+    // 共享一个序号）生成独立单元 `__init_global_{序号}`，由 codegen 的 main
+    // 序言按声明序号与类型的静态初始化单元归并调用。
+    let globals_init_funcs: Vec<Function> = {
         // w166a：与 CHIR globals 同口径——跨包同名顶层绑定只初始化首个
         // （主包优先），避免后声明的同名项把槽值覆盖成另一包的值。
         let mut seen_init_names = std::collections::HashSet::new();
         let mut selected: Vec<&crate::ast::ConstDef> = program.constants.iter()
             .filter(|cd| seen_init_names.insert(cd.name.clone()))
             .collect();
-        // w185a：按文件级顶层初始化顺序（3.3.2.2(7)）重排求值。merge_programs
-        // 已把 `ConstDef::file_id` 重映射为该文件的初始化名次，故按 file_id
-        // 升序稳定排序即可；同一文件内保持声明序。单文件全为 0，产物不变。
-        selected.sort_by_key(|cd| cd.file_id);
-        let body: Vec<crate::ast::Stmt> = selected.into_iter()
-            .map(|cd| crate::ast::Stmt::Assign {
-                target: crate::ast::AssignTarget::Var(cd.name.clone()),
-                value: cd.init.clone(),
-            })
-            .collect();
-        Some(Function {
-            is_unsafe: false,
-            is_mut: false,
-            is_c_func: false,
-            is_const: false,
-            visibility: crate::ast::Visibility::Public,
-            name: "__init_globals".to_string(),
-            type_params: vec![],
-            constraints: vec![],
-            params: vec![],
-            return_type: Some(Type::Unit),
-            throws: None,
-            body,
-            extern_import: None,
-        })
+        // w185a/w201a：按全局声明序号排序（`merge_programs` 已把文件内序号
+        // 重映射为「文件初始化名次 * stride + 文件内声明序」），跨文件亦为
+        // 文件初始化顺序；同一序号（元组绑定）内保持原声明序。
+        selected.sort_by_key(|cd| cd.decl_order);
+        let mut out: Vec<Function> = Vec::new();
+        let mut i = 0;
+        while i < selected.len() {
+            let ord = selected[i].decl_order;
+            let mut body: Vec<crate::ast::Stmt> = Vec::new();
+            while i < selected.len() && selected[i].decl_order == ord {
+                let cd = selected[i];
+                body.push(crate::ast::Stmt::Assign {
+                    target: crate::ast::AssignTarget::Var(cd.name.clone()),
+                    value: cd.init.clone(),
+                });
+                i += 1;
+            }
+            out.push(Function {
+                is_unsafe: false,
+                is_mut: false,
+                is_c_func: false,
+                is_const: false,
+                visibility: crate::ast::Visibility::Public,
+                name: format!("__init_global_{}", ord),
+                type_params: vec![],
+                constraints: vec![],
+                params: vec![],
+                return_type: Some(Type::Unit),
+                throws: None,
+                body,
+                extern_import: None,
+            });
+        }
+        out
     };
-    all_funcs.extend(globals_init_func.iter());
+    all_funcs.extend(globals_init_funcs.iter());
 
     // extend 方法提取为顶级函数（parser 已完成 TypeName.method 命名 + this 首参插入）
     let extend_methods_owned: Vec<Function> = program.extends.iter()
@@ -7526,8 +7536,9 @@ mod tests {
 
     #[test]
     fn test_w62a_top_level_globals_init() {
-        // w62a/D6：顶层 let/const 非字面量初始化器 → 全局槽 + __init_globals
-        // 按声明序求值。
+        // w62a/D6：顶层 let/const 非字面量初始化器 → 全局槽；w201a 起每个
+        // 顶层声明生成独立初始化单元 `__init_global_{声明序号}`，由 codegen
+        // 按声明序与类型静态初始化交错调用。
         let p = parse_and_lower(
             "const A = 7\nconst B = A + 1\nlet g4 = 5 * 2\nlet gs = \"hi\"\nmain(): Int64 {\n return B + g4\n}",
         );
@@ -7535,13 +7546,23 @@ mod tests {
         assert_eq!(names, vec!["A", "B", "g4", "gs"], "顶层绑定按声明序生成全局槽");
         // 无注解顶层绑定按初始化表达式推断槽类型（String 不再占位为 Int64）。
         assert_eq!(p.globals[3].ty, Type::String);
-        let init = p.functions.iter()
-            .find(|f| f.name == "__init_globals")
-            .expect("应生成 __init_globals");
-        assert_eq!(init.body.stmts.len(), 4);
+        // 逐声明初始化单元按声明序号命名并各含一条赋值。
+        let mut units: Vec<(&str, &crate::chir::CHIRFunction)> = p
+            .functions
+            .iter()
+            .filter(|f| f.name.starts_with("__init_global_"))
+            .map(|f| (f.name.as_str(), f))
+            .collect();
+        units.sort_by_key(|(n, _)| {
+            n.strip_prefix("__init_global_")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(usize::MAX)
+        });
+        assert_eq!(units.len(), 4, "四条顶层声明各生成一个初始化单元");
         let mut seen = Vec::new();
-        for s in &init.body.stmts {
-            match unwrap_exc_guard(s) {
+        for (_, u) in &units {
+            assert_eq!(u.body.stmts.len(), 1, "单声明单元含一条赋值");
+            match unwrap_exc_guard(&u.body.stmts[0]) {
                 crate::chir::CHIRStmt::Assign {
                     target: crate::chir::CHIRLValue::Global(n), value,
                 } => {
@@ -7555,6 +7576,31 @@ mod tests {
             }
         }
         assert_eq!(seen, vec!["__global_A", "__global_B", "__global_g4", "__global_gs"]);
+    }
+
+    #[test]
+    fn test_w201a_global_init_unit_orders_by_decl_order() {
+        // w201a：顶层绑定初始化单元按 parser 记录的声明序号命名/排序（供 main
+        // 序言与类型静态初始化交错）。`let a, b = ...` 元组绑定共享同一单元。
+        let p = parse_and_lower(
+            "let (a, b) = (1, 2)\nvar x = a + b\nmain(): Int64 {\n return x\n}",
+        );
+        let mut units: Vec<(usize, usize)> = p
+            .functions
+            .iter()
+            .filter_map(|f| {
+                f.name.strip_prefix("__init_global_").and_then(|s| {
+                    s.parse::<usize>().ok().map(|o| (o, f.body.stmts.len()))
+                })
+            })
+            .collect();
+        units.sort();
+        // 第一个单元对应 `let a, b = (1, 2)`（两条赋值，同一序号）；第二个
+        // 对应 `var x = a + b`（一条赋值），序号更大。
+        assert_eq!(units.len(), 2, "元组绑定合并为一个单元、var 单独一个单元");
+        assert_eq!(units[0].1, 2, "元组绑定在同一单元内产生两条全局赋值");
+        assert_eq!(units[1].1, 1);
+        assert!(units[0].0 < units[1].0, "单元序号按声明序递增");
     }
 
     #[test]

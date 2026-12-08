@@ -493,9 +493,10 @@ pub struct CHIRCodeGen {
     class_field_offsets: HashMap<String, HashMap<String, (u32, Type)>>,
     /// 类对象大小（user data，不含 alloc header）
     class_object_sizes: HashMap<String, u32>,
-    /// w62a：类/结构体声明顺序（main 序言按此顺序交错执行 static 字段初始化器
-    /// 与 static init 块，与 cjc 实测一致）。
-    class_order: Vec<String>,
+    /// w62a/w201a：类/结构体声明顺序（`decl_order`，多文件已由 merge_programs
+    /// 重映射为「文件初始化名次 * stride + 文件内声明序」）。main 序言据此与
+    /// 顶层绑定初始化单元（`__init_global_{序号}`）按声明序号归并，交错执行。
+    class_order: Vec<(usize, String)>,
     /// 类是否需要 vtable
     class_has_vtable: HashMap<String, bool>,
     /// w56a：static 字段 → (wasm 全局索引, 值类型)。索引从 2 开始（0=heap_ptr，
@@ -798,11 +799,11 @@ impl CHIRCodeGen {
         idx += 1;
         self.static_global_indices.insert("__out_direct".to_string(), (idx, ValType::I32));
         idx += 1;
-        // w62a：类/结构体声明顺序（main 序言按此顺序逐类执行 static 字段初始化器
-        // 与 static init 块，与 cjc 实测的跨类顺序一致）。
-        // w119c：类与结构体统一按 parser 记录的 `decl_order`（源文件文本序）
-        // 交错排列。此前固定「先全部类、再全部结构体」，使类的静态初始化器读取
-        // 文本上更早声明的结构体静态字段时读到 0（cjc 实测按声明序为 40）。
+        // w62a/w201a：类/结构体声明顺序（main 序言据此与顶层绑定初始化单元
+        // 按声明序号归并）。
+        // w119c：类与结构体统一按 `decl_order`（源文件文本序；多文件已重映射
+        // 为全局序号）交错排列。此前固定「先全部类、再全部结构体」，使类的
+        // 静态初始化器读取文本上更早声明的结构体静态字段时读到 0。
         let mut static_init_order: Vec<(usize, String)> = program
             .classes
             .iter()
@@ -810,7 +811,7 @@ impl CHIRCodeGen {
             .chain(program.structs.iter().map(|s| (s.decl_order, s.name.clone())))
             .collect();
         static_init_order.sort_by_key(|(ord, _)| *ord);
-        self.class_order = static_init_order.into_iter().map(|(_, name)| name).collect();
+        self.class_order = static_init_order;
         // w62a：顶层 let/const/var 绑定 → 模块级全局槽。分配在既有槽之后，
         // 不改动任何既有索引；初值由 `__init_globals` 在启动时写入。
         for g in &program.globals {
@@ -13687,45 +13688,69 @@ impl CHIRCodeGen {
             }
         }
 
-        // 全模块静态初始化：程序入口（main）启动时依次调用所有类的
-        // `__static_fields_init`（static 字段初始化器，w56a）与 `__static_init`
-        // 块（6.1.2.2(24)：static init 在程序启动时执行，其中抛出的异常将终止
-        // 程序）。cjc 实测按类声明序逐类执行（字段初始化器先于该类的 static
-        // init 块），见下方 w62a 顺序说明。
+        // 全模块静态初始化：程序入口（main）启动时按**源码声明顺序**交错执行
+        // 顶层绑定初始化（`__init_global_{声明序号}`）与类型的静态初始化单元
+        // （`Type.__static_fields_init` 静态字段初始化器、w56a，随后
+        // `Type.__static_init` 静态初始化块；6.1.2.2(24)）。w201a 前分两轮
+        // （先全部类型静态初始化、再全部顶层绑定），使文本上先声明的顶层绑定
+        // 被后声明类型的静态初始化覆盖（cjc 实测按声明序交错，如 a14_08 的
+        // `var indicator` 与 `class Test` 的 static init）。
         if func.name == "main" {
-            // w62a：按声明顺序逐类执行 static 初始化（cjc 实测：同一类的 static
-            // 字段初始化器先于其 static init 块；不同类按声明顺序）。此前分两轮
-            // （先全部字段初始化器、再全部 static init）使跨类依赖
-            // `B.y = A.x + 1` 读到 A.static_init 执行前的值。
-            let mut called: std::collections::HashSet<u32> = std::collections::HashSet::new();
-            for name in self.class_order.clone() {
-                for suffix in [".__static_fields_init", ".__static_init"] {
-                    if let Some(&idx) = self.func_indices.get(&format!("{}{}", name, suffix)) {
-                        wasm_func.instruction(&Instruction::Call(idx));
-                        called.insert(idx);
+            // 初始化单元 = (声明序号, 同类内子序, 名字, 函数索引)。类型内部
+            // 静态字段初始化器（子序 0）先于 static init 块（子序 1），与书写
+            // 顺序无关（cjc 实测）。顶层绑定与类型占不同的声明序号，可统一归并。
+            let mut units: Vec<(usize, u8, String, u32)> = Vec::new();
+            let mut covered: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            for (ord, name) in self.class_order.clone() {
+                for (sub, suffix) in [
+                    ".__static_fields_init",
+                    ".__static_init",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let key = format!("{}{}", name, suffix);
+                    if let Some(&idx) = self.func_indices.get(&key) {
+                        units.push((ord, sub as u8, key, idx));
+                        covered.insert(idx);
                     }
                 }
             }
-            // 声明顺序表未覆盖的（如 extend 合成/合成类）仍按名排序执行。
-            for suffix in [".__static_fields_init", ".__static_init"] {
+            // 顶层绑定初始化单元：函数名 `__init_global_{全局声明序号}`。
+            for (n, &i) in self.func_indices.iter() {
+                if let Some(rest) = n.strip_prefix("__init_global_") {
+                    if let Ok(ord) = rest.parse::<usize>() {
+                        units.push((ord, 0, n.clone(), i));
+                        covered.insert(i);
+                    }
+                }
+            }
+            // 声明序号表未覆盖的合成单元（如 `GlobalInitThrow{N}` 的顶层 throw、
+            // extend 合成类）排在所有有序单元之后，按名稳定排序。
+            for (sub, suffix) in [
+                ".__static_fields_init",
+                ".__static_init",
+            ]
+            .iter()
+            .enumerate()
+            {
                 let mut si: Vec<(String, u32)> = self
                     .func_indices
                     .iter()
                     .filter(|(n, _)| n.ends_with(suffix))
                     .map(|(n, &i)| (n.clone(), i))
-                    .filter(|(_, i)| !called.contains(i))
+                    .filter(|(_, i)| !covered.contains(i))
                     .collect();
                 si.sort();
                 si.dedup_by_key(|(_, i)| *i);
-                for (_, idx) in si {
-                    if called.insert(idx) {
-                        wasm_func.instruction(&Instruction::Call(idx));
+                for (n, idx) in si {
+                    if covered.insert(idx) {
+                        units.push((usize::MAX, sub as u8, n, idx));
                     }
                 }
             }
-            // w62a：顶层 let/const/var 初始化最后执行（cjc 实测：晚于全部 static
-            // 初始化、早于 main 体）。
-            if let Some(&idx) = self.func_indices.get("__init_globals") {
+            units.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+            for (_, _, _, idx) in units {
                 wasm_func.instruction(&Instruction::Call(idx));
             }
             // w58a：静态初始化（含 static init 块/静态字段初始化器）中抛出的

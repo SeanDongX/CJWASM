@@ -1604,6 +1604,13 @@ impl Parser {
             // decl_order 标记（跨类别静态字段初始化序判定）。
             let decl_seq = decl_order.len();
             if constants.len() > n_before.7 {
+                // w201a：顶层绑定同样记录统一声明序号（与类/结构体的 decl_order
+                // 同源），供 main 启动序按源码声明顺序交错求值顶层初始化与类型
+                // 静态初始化。一次顶层声明（含 `let a, b = ...` 元组绑定）共享
+                // 同一序号。
+                for cd in &mut constants[n_before.7..] {
+                    cd.decl_order = decl_seq;
+                }
                 decl_order.push(TopDeclIdx::Const(n_before.7));
             } else if structs.len() > n_before.0 {
                 for sd in &mut structs[n_before.0..] {
@@ -2243,6 +2250,7 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
                     is_mut,
                     is_const,
                     file_id: 0,
+                    decl_order: 0,
                 })
                 .collect());
         }
@@ -2289,6 +2297,7 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
             is_mut,
             is_const,
             file_id: 0,
+            decl_order: 0,
         }])
     }
 
@@ -7149,6 +7158,26 @@ mod decl_tests {
         if let Err(e) = parse_source(src) {
             panic!("parse failed: {}\nsource:\n{}", e, src);
         }
+    }
+
+    #[test]
+    fn test_w201a_top_level_decl_order_interleaves_bindings_and_types() {
+        // w201a：顶层绑定与类/结构体共享统一的声明序号（文本序），供 main
+        // 启动序把顶层初始化与类型静态初始化交错求值。
+        let prog = parse_source_ast(
+            "var a = 0\nclass C {}\nlet b = 1\nstruct S {}\nvar c = 2\nmain() {}\n",
+        )
+        .expect("parse ok");
+        let ord = |name: &str| {
+            prog.constants
+                .iter()
+                .find(|x| x.name == name)
+                .map(|x| x.decl_order)
+                .expect("const")
+        };
+        let ord_c = prog.classes.iter().find(|x| x.name == "C").unwrap().decl_order;
+        let ord_s = prog.structs.iter().find(|x| x.name == "S").unwrap().decl_order;
+        assert_eq!((ord("a"), ord_c, ord("b"), ord_s, ord("c")), (0, 1, 2, 3, 4));
     }
 
     #[test]
