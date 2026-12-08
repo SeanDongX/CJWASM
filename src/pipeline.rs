@@ -1032,7 +1032,9 @@ pub fn parse_source_ast_with_macros(
     // 仅当 defs 中确有同名用户宏但本文件不可见时拒收（std 内建宏不在 defs）。
     crate::parser::validate_macro_visibility(&source, defs, file_id)?;
     // 宏二期：按宏定义表做真实 token 展开（quote/$param），再重词法解析。
-    let source = crate::parser::expand_macro_invocations(&source, defs, file_id);
+    // w197a：展开期硬违规（assertParentContext 不成立、无终止条件的宏递归）→ 编译错误。
+    let source = crate::parser::expand_macro_invocations(&source, defs, file_id)
+        .map_err(|e| format!("语义错误: {}", e))?;
     // w195a：宏展开可能引入新的 `quote(...)`（如宏体 `quote(quote($token))`
     // 展开后留下的普通 quote 表达式）。首轮已编码的形态会原样保留，这里只对
     // 展开产物中新出现的 quote 建立字面 token 分段表。
