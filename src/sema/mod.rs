@@ -93,6 +93,38 @@ pub fn analyze(program: &Program) -> SemanticContext {
         }
     }
 
+    // w186a：顶层 let/var/const 绑定入已知类型表（3.2.3.1）。此前 `known` 只含
+    // 显式返回标注，使无标注函数体内 `return <顶层变量>` 推断失败（被记为 Unit）
+    // ——如 `let str1 = "abcdf"; func getStr1() { return str1 }`。初始化式可推断
+    // 出非整型片占位类型时以其为准（与 CHIR from_program 同口径）；多轮传播，
+    // 使跨文件/后声明的 `let y = x` 链也能解析。
+    for _pass in 0..4 {
+        let mut changed = false;
+        for c in &program.constants {
+            let mut ty = c.ty.clone();
+            if ty == Type::Int64 {
+                if let Some(inferred) = infer_expr(&c.init, &known) {
+                    if !matches!(
+                        inferred,
+                        Type::Int64 | Type::Int32 | Type::Unit | Type::Nothing
+                    ) {
+                        ty = inferred;
+                    }
+                }
+            }
+            match known.get(&c.name) {
+                Some(prev) if *prev == ty => {}
+                _ => {
+                    known.insert(c.name.clone(), ty);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     // 第二轮（多次迭代，传播类型信息）：推断无标注顶层函数的返回类型
     for _pass in 0..3 {
         let mut changed = false;
@@ -455,6 +487,9 @@ pub fn infer_expr(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
                 .collect();
             Some(Type::Tuple(types))
         }
+
+        // w186a：Range 字面量 → Range 类型（顶层 `let r = 0..11:3` 的类型推断）。
+        Expr::Range { .. } => Some(Type::Range),
 
         // ── Lambda ────────────────────────────────────────────────────────────
         Expr::Lambda {

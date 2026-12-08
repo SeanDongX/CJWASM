@@ -7009,7 +7009,7 @@ impl<'a> LoweringContext<'a> {
             }
 
             // 函数调用
-            Expr::Call { name, args, named_args, .. } => {
+            Expr::Call { name, type_args, args, named_args } => {
                 // w180a：std.collection 自由函数 `count(coll)`（元素个数；链式
                 // `count(filter({λ})(vs))` 的外层）。Array → 长度；容器/接口经
                 // toArray 桥接后取长度。仅无同名用户顶层函数时接管。
@@ -7855,7 +7855,20 @@ impl<'a> LoweringContext<'a> {
                 // 符号名（canon_name 对非别名原样返回）。此前别名调用按原名查不到函数，
                 // 落到「未知函数」返回 unit（静默空输出）。
                 let canon_name: String = self.type_ctx.canon_name(name);
-                let name: &String = if canon_name.as_str() != name.as_str() { &canon_name } else { name };
+                // w186a：`import p.f as f1` 的别名参与同级重载（11.1.3.2(6)）。
+                // 若本包/本地存在与别名同元数的函数（如 alias 名与本包同名函数
+                // 并存），该调用应派发到同名函数而非被别名改写成导入目标；
+                // 仅当别名同名重载缺席时才按导入目标（canon）解析。
+                let alias_local_overload = !name.contains('.')
+                    && (self
+                        .func_indices
+                        .contains_key(&format!("{}${}", name, args.len()))
+                        || self.local_fn_bindings.contains_key(name.as_str()));
+                let name: &String = if canon_name.as_str() != name.as_str() && !alias_local_overload {
+                    &canon_name
+                } else {
+                    name
+                };
                 // w145c：别名解析后的名字再判一次局部遮蔽（局部变量名不会被
                 // canon_name 改写，但防患于未然）。
                 let local_fn_shadow = local_fn_shadow
@@ -7925,6 +7938,26 @@ impl<'a> LoweringContext<'a> {
                 let func_idx = match func_idx_opt {
                     Some(idx) => idx,
                     None => {
+                        // w186a：跨文件小写类型名的构造调用。parser 仅按「本文件已
+                        // 声明类型集合」把 `Name(...)` 分类为 ConstructorCall；类型在
+                        // 另一文件声明时（尤其小写类名 `tempTest()`）落为普通 Call，
+                        // lowering 查不到同名函数 → 之前按未知调用降为 0（11.1.2
+                        // a01_13/14/15：`var a = tempTest()` 全局恒为空对象）。这里
+                        // 按合并后的类/结构体集合回退为构造调用（无同名函数/局部绑定）。
+                        if !self.local_map.contains_key(name.as_str())
+                            && !self.local_fn_bindings.contains_key(name.as_str())
+                            && !self.type_ctx.functions.contains_key(name.as_str())
+                            && (self.class_names.contains(name.as_str())
+                                || self.struct_field_offsets.contains_key(name.as_str()))
+                        {
+                            let ctor = Expr::ConstructorCall {
+                                name: name.clone(),
+                                type_args: type_args.clone(),
+                                args: args.clone(),
+                                named_args: named_args.clone(),
+                            };
+                            return self.lower_expr(&ctor);
+                        }
                         // w146a：局部函数闭包调用（含重载决议 + 命名实参 /
                         // 默认实参补全）。仅在当前作用域存在声明点绑定表或
                         // 捕获到的局部函数信息时接管；其余（λ 变量 / 函数类型
@@ -8742,6 +8775,31 @@ impl<'a> LoweringContext<'a> {
                                         }
                                     }
                                 }
+                            }
+                        }
+                        // w186a：继承的静态方法（`class C2 <: C1 {}; C2.foo()`）——
+                        // 静态方法 lift 名为 `C1.foo`，子类名直接查不到。沿
+                        // `class_extends` 父类链查找（含祖先），与实例方法继承同口径。
+                        if func_idx.is_none() {
+                            let mut cur = self.class_extends.get(cls_name).cloned();
+                            let mut depth = 0;
+                            while let Some(p) = cur {
+                                if depth > 16 {
+                                    break;
+                                }
+                                depth += 1;
+                                let pm = format!("{}.{}", p, method);
+                                let pa = format!("{}${}", pm, arity);
+                                if let Some(&i) = self
+                                    .func_indices
+                                    .get(&pa)
+                                    .or_else(|| self.func_indices.get(&pm))
+                                {
+                                    func_idx = Some(i);
+                                    resolved_static_key = pm;
+                                    break;
+                                }
+                                cur = self.class_extends.get(&p).cloned();
                             }
                         }
                         if let Some(func_idx) = func_idx {
@@ -9787,20 +9845,30 @@ impl<'a> LoweringContext<'a> {
                     None => self.type_ctx.infer_expr(object)?,
                 };
 
-                // w81d（D3）：Range 值的 `.step` 访问器。Range 布局为
-                // [start@0][end@8][step@16][inclusive@24]；此前 `.step` 落到
-                // 未知字段偏移 0，读到 start（如 `(1..10:3).step` 得 1）。
-                if field == "step"
-                    && (matches!(&obj_ty, crate::ast::Type::Range)
+                // w81d（D3）：Range 值的字段访问器（`.start/.end/.step/.inclusive`）。
+                // Range 布局为 [start@0][end@8][step@16][inclusive@24]（均为 i64 槽）；
+                // 此前仅 `.step` 特判，`.start/.end` 落到未知字段偏移 0（全读到 start），
+                // 顶层 `let r = 0..11:3` 的 `r.end` 得 0（w186a）。Range 不是真实
+                // struct，struct_field_offsets 无条目，故统一在此按内建布局取值。
+                let range_field_offset = match field.as_str() {
+                    "start" => Some(0u32),
+                    "end" => Some(8u32),
+                    "step" => Some(16u32),
+                    "inclusive" => Some(24u32),
+                    _ => None,
+                };
+                if let Some(offset) = range_field_offset {
+                    let is_range = matches!(&obj_ty, crate::ast::Type::Range)
                         || matches!(&obj_ty, crate::ast::Type::Struct(n, _) if n == "Range")
-                        || matches!(object.as_ref(), Expr::Range { .. }))
-                {
-                    let obj_chir = self.lower_field_base_raw_optcall(object)?;
-                    let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
-                    return Ok(CHIRExpr::new(
-                        CHIRExprKind::Load { ptr: Box::new(obj_chir), offset: 16, align: 3 },
-                        crate::ast::Type::Int64, ValType::I64,
-                    ));
+                        || matches!(object.as_ref(), Expr::Range { .. });
+                    if is_range {
+                        let obj_chir = self.lower_field_base_raw_optcall(object)?;
+                        let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Load { ptr: Box::new(obj_chir), offset, align: 3 },
+                            crate::ast::Type::Int64, ValType::I64,
+                        ));
+                    }
                 }
 
                 // w81d（D1）：ArrayList/ArrayStack/LinkedList 的 first/last 同样返回

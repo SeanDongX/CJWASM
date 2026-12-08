@@ -444,6 +444,27 @@ impl TypeInferenceContext {
             ctx.type_aliases.insert(name.clone(), target.clone());
         }
 
+        // w186a：顶层函数签名先行登记。此前常量初始化式在函数签名之前推断，
+        // `let foo = someFunc`（函数值）/`var r = f()`（调用返回类型）因查不到
+        // 函数签名而被保守推断为整型占位。仅登记无类型参数的顶层函数（与下方
+        // 「收集函数签名」同口径），后续同名插入为幂等。
+        for func in &program.functions {
+            if !func.type_params.is_empty() || func.extern_import.is_some() {
+                continue;
+            }
+            let ret_ty = func.return_type.clone()
+                .or_else(|| inferred_rets.get(&func.name).cloned())
+                .unwrap_or(Type::Unit);
+            let sig = FunctionSignature {
+                name: func.name.clone(),
+                params: func.params.iter().map(|p| p.ty.clone()).collect(),
+                return_ty: ret_ty,
+            };
+            let mangled = format!("{}${}", func.name, func.params.len());
+            ctx.functions.entry(mangled).or_insert_with(|| sig.clone());
+            ctx.functions.entry(func.name.clone()).or_insert(sig);
+        }
+
         // w31a：顶层变量（program.constants）——记录类型，字面量初值记入
         // global_consts，供 checked 模式求值全局引用。
         // w62a：仅对不可变绑定（`const`/`let`）记录字面量初值；`var` 顶层
@@ -451,18 +472,35 @@ impl TypeInferenceContext {
         // w62a：无类型注解时 parser 以 Int64 占位（"codegen 可依 init 推断"），
         // 此处按初始化表达式的可推断类型修正，使 String/Float/Bool/Array 等
         // 顶层绑定的全局槽获得正确 wasm 类型（按声明序，可引用先前绑定）。
-        for c in &program.constants {
-            let mut ty = c.ty.clone();
-            if ty == Type::Int64 {
-                if let Ok(inferred) = ctx.infer_expr(&c.init) {
-                    if !matches!(
-                        inferred,
-                        Type::Int64 | Type::Int32 | Type::Unit | Type::Nothing
-                    ) {
-                        ty = inferred;
+        // w186a：多轮传播——`let copy = other` 的 other 若在合并序中靠后
+        // （或位于另一文件），首轮查不到类型；迭代到不动点使拷贝链/元组/
+        // 函数调用初始化式都得到真实类型（此前一律 Int64 占位，跨文件
+        // `let t2 = t1` 的下标读取按 i64 解释得垃圾值）。
+        let mut resolved: Vec<Type> = program.constants.iter().map(|c| c.ty.clone()).collect();
+        let passes = program.constants.len().min(64) + 2;
+        for _pass in 0..passes {
+            let mut changed = false;
+            for (i, c) in program.constants.iter().enumerate() {
+                if resolved[i] == Type::Int64 {
+                    if let Ok(inferred) = ctx.infer_expr(&c.init) {
+                        if !matches!(
+                            inferred,
+                            Type::Int64 | Type::Int32 | Type::Unit | Type::Nothing
+                        ) && resolved[i] != inferred
+                        {
+                            resolved[i] = inferred;
+                            changed = true;
+                        }
                     }
                 }
+                // 立即发布，使同轮后续常量与下一轮都能解析引用。
+                ctx.globals.insert(c.name.clone(), resolved[i].clone());
             }
+            if !changed {
+                break;
+            }
+        }
+        for (c, ty) in program.constants.iter().zip(resolved.iter()) {
             ctx.globals.insert(c.name.clone(), ty.clone());
             if !c.is_mut {
                 let int_like = matches!(
@@ -796,6 +834,15 @@ impl TypeInferenceContext {
                 // 再查全局变量
                 if let Some(ty) = self.globals.get(name) {
                     return Ok(ty.clone());
+                }
+                // w186a：裸名指向顶层函数（作值引用，`let f = someFunc`）→ 函数
+                // 类型。此前落到底部兜底 Int32，使函数值全局绑定/参数的类型与
+                // wasm 表示（i32 闭包指针）不一致。
+                if let Some(sig) = self.functions.get(name) {
+                    return Ok(Type::Function {
+                        params: sig.params.clone(),
+                        ret: Box::new(Some(sig.return_ty.clone())),
+                    });
                 }
                 // w107c：静态作用域（静态方法/静态初始化块及其 λ）内裸引用
                 // static 字段/属性 → 真实声明类型。此前未知名保守推断为 Int32，
@@ -1418,6 +1465,11 @@ impl TypeInferenceContext {
                 let types: Result<Vec<_>, _> = elems.iter().map(|e| self.infer_expr(e)).collect();
                 Ok(Type::Tuple(types?))
             }
+
+            // w186a：Range 字面量 `a..b` / `a..=b:step`。此前无 arm 落到兜底 Int32，
+            // 顶层 `let r = 0..11:3` 的全局槽按 Int64 占位，读取 `.start/.end/.step`
+            // 字段偏移全按 0（全打印 start 值）。
+            Expr::Range { .. } => Ok(Type::Range),
 
             // Option：Some(v) → Option<Tv>；None 无载荷类型信息（Option<Nothing>）
             Expr::Some(inner) => Ok(Type::Option(Box::new(self.infer_expr(inner)?))),
