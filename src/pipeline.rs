@@ -649,6 +649,97 @@ fn strip_block_comments(source: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+/// w196a：把内建宏 `@sourceLine()` 按**所在源码行号**（1 起）展开为整数字面量。
+///
+/// 必须在宏展开之前、基于原始源码调用：宏展开会插入/删除行，改变后续行号；
+/// 官方语义（cjc 实测）取宏调用 `@` 所在的原源码行（1 起）。两处调用之间隔一条
+/// 展开为两行声明的宏语句时，行号差即原源码行差（2）。
+fn expand_source_line_calls(source: &str) -> String {
+    let Ok(toks) = Lexer::new(source).collect::<Result<Vec<_>, _>>() else {
+        return source.to_string();
+    };
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < toks.len() {
+        let (s, tok, _) = &toks[i];
+        // `quote(...)` 内容为字面 token，其中的 `@sourceLine()` 不展开；整段跳过。
+        if matches!(tok, crate::lexer::Token::Quote)
+            && matches!(
+                toks.get(i + 1).map(|t| &t.1),
+                Some(crate::lexer::Token::LParen)
+            )
+        {
+            let mut depth = 0i32;
+            let mut k = i + 1;
+            while k < toks.len() {
+                match &toks[k].1 {
+                    crate::lexer::Token::LParen => depth += 1,
+                    crate::lexer::Token::RParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+            if k < toks.len() {
+                i = k + 1;
+                continue;
+            }
+        }
+        if matches!(tok, crate::lexer::Token::At) {
+            let name = match toks.get(i + 1).map(|t| &t.1) {
+                Some(crate::lexer::Token::Ident(n)) => Some(n.as_str()),
+                _ => None,
+            };
+            if name == Some("sourceLine")
+                && matches!(
+                    toks.get(i + 2).map(|t| &t.1),
+                    Some(crate::lexer::Token::LParen)
+                )
+            {
+                // 匹配右括号（仅括号，无嵌套结构需求）。
+                let mut depth = 0i32;
+                let mut close: Option<usize> = None;
+                let mut k = i + 2;
+                while k < toks.len() {
+                    match &toks[k].1 {
+                        crate::lexer::Token::LParen => depth += 1,
+                        crate::lexer::Token::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(k);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if let Some(close) = close {
+                    let inner = source.get(toks[i + 2].2..toks[close].0).unwrap_or("");
+                    let escaped =
+                        i > 0 && matches!(&toks[i - 1].1, crate::lexer::Token::Backslash);
+                    if inner.trim().is_empty() && !escaped {
+                        let line = 1 + source[..*s].bytes().filter(|b| *b == b'\n').count();
+                        out.push_str(&source[cursor..*s]);
+                        out.push_str(&line.to_string());
+                        cursor = toks[close].2;
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&source[cursor..]);
+    out
+}
+
 /// 十六进制字面量紧邻范围运算符（如 `0x1..5`）时，logos 的十六进制浮点模式会误吞 `.`。
 /// 在十六进制整数与 `..` 之间插入一个空格（不改变语义），避免词法错误。
 fn separate_hex_range(source: &str) -> String {
@@ -917,7 +1008,12 @@ pub fn parse_source_ast_with_macros(
     defs: &crate::parser::MacroDefs,
     file_id: usize,
 ) -> Result<Program, String> {
-    let source = strip_block_comments(source);
+    // w196a：`@sourceLine()` 按**原始源码**行号（1 起）展开为整数字面量。必须在
+    // 块注释剥离与宏展开之前完成：块注释剥离会压缩多行注释（改变行号），宏展开
+    // 也会插入/删除行。词法器会跳过注释、把字符串整体作为 token，因此注释/字符串
+    // 内的 `@sourceLine()` 不会被误展开；`quote(...)` 内容为字面 token，同样跳过。
+    let source = expand_source_line_calls(source);
+    let source = strip_block_comments(&source);
     check_quote_dollar_prefix(&source).map_err(|e| format!("语法错误: {}", e))?;
     check_quote_paren_balance(&source).map_err(|e| format!("语法错误: {}", e))?;
     let source = strip_quote_contents(&source);
