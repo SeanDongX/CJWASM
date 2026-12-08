@@ -1970,8 +1970,14 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // w166a：与 CHIR globals 同口径——跨包同名顶层绑定只初始化首个
         // （主包优先），避免后声明的同名项把槽值覆盖成另一包的值。
         let mut seen_init_names = std::collections::HashSet::new();
-        let body: Vec<crate::ast::Stmt> = program.constants.iter()
+        let mut selected: Vec<&crate::ast::ConstDef> = program.constants.iter()
             .filter(|cd| seen_init_names.insert(cd.name.clone()))
+            .collect();
+        // w185a：按文件级顶层初始化顺序（3.3.2.2(7)）重排求值。merge_programs
+        // 已把 `ConstDef::file_id` 重映射为该文件的初始化名次，故按 file_id
+        // 升序稳定排序即可；同一文件内保持声明序。单文件全为 0，产物不变。
+        selected.sort_by_key(|cd| cd.file_id);
+        let body: Vec<crate::ast::Stmt> = selected.into_iter()
             .map(|cd| crate::ast::Stmt::Assign {
                 target: crate::ast::AssignTarget::Var(cd.name.clone()),
                 value: cd.init.clone(),

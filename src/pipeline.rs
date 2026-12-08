@@ -3517,6 +3517,120 @@ fn materialize_grouped_import_aliases(
     }
 }
 
+/// w185a：3.3.2.2(7) 多文件顶层初始化顺序。
+///
+/// cjc 1.0.5 实测（/tmp/w185a_f 矩阵）：文件间初始化顺序由**初始化式依赖**
+/// 决定——文件 i 的顶层变量/静态字段初始化式引用文件 j 声明的顶层变量或
+/// 类型（静态字段载体）时，j 必须先初始化；函数调用不构成依赖边。互不依赖
+/// 的文件按源文件列表**逆序**（实测为文件路径降序，与命令行顺序无关；
+/// 本实现以合并时收到的文件下标降序近似）。
+fn compute_file_init_order(programs: &[Program]) -> Vec<u32> {
+    use crate::sema::{collect_expr_direct_refs, collect_stmt_direct_refs};
+    use std::collections::{HashMap, HashSet};
+
+    let n = programs.len();
+    if n <= 1 {
+        return (0..n as u32).collect();
+    }
+    let mut value_owners: HashMap<&str, Vec<u32>> = HashMap::new();
+    let mut type_owners: HashMap<&str, Vec<u32>> = HashMap::new();
+    for (i, p) in programs.iter().enumerate() {
+        let i = i as u32;
+        for c in &p.constants {
+            value_owners.entry(c.name.as_str()).or_default().push(i);
+        }
+        for s in &p.structs {
+            type_owners.entry(s.name.as_str()).or_default().push(i);
+        }
+        for c in &p.classes {
+            type_owners.entry(c.name.as_str()).or_default().push(i);
+        }
+        for e in &p.enums {
+            type_owners.entry(e.name.as_str()).or_default().push(i);
+        }
+        for it in &p.interfaces {
+            type_owners.entry(it.name.as_str()).or_default().push(i);
+        }
+        for (alias, _) in &p.type_aliases {
+            type_owners.entry(alias.as_str()).or_default().push(i);
+        }
+    }
+    // deps[i] = 文件 i 依赖（须先于 i 初始化）的其它文件；rev[j] = 依赖 j 的文件。
+    let mut deps: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+    let mut rev: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (i, p) in programs.iter().enumerate() {
+        let mut refs: Vec<String> = Vec::new();
+        for c in &p.constants {
+            collect_expr_direct_refs(&c.init, &mut refs);
+        }
+        for st in &p.structs {
+            for f in st.fields.iter().filter(|f| f.is_static) {
+                if let Some(d) = &f.default {
+                    collect_expr_direct_refs(d, &mut refs);
+                }
+            }
+        }
+        for cl in &p.classes {
+            for f in cl.fields.iter().filter(|f| f.is_static) {
+                if let Some(d) = &f.default {
+                    collect_expr_direct_refs(d, &mut refs);
+                }
+            }
+            if let Some(stmts) = &cl.static_init {
+                for s in stmts {
+                    collect_stmt_direct_refs(s, &mut refs);
+                }
+            }
+        }
+        for r in &refs {
+            // 同名在多文件重复声明时无法确定归属，跳过（与环检测一致）。
+            let owner = match value_owners.get(r.as_str()) {
+                Some(v) if v.len() == 1 => Some(v[0]),
+                _ => match type_owners.get(r.as_str()) {
+                    Some(v) if v.len() == 1 => Some(v[0]),
+                    _ => None,
+                },
+            };
+            if let Some(j) = owner {
+                if j != i as u32 && deps[i].insert(j) {
+                    rev[j as usize].push(i as u32);
+                }
+            }
+        }
+    }
+    // Kahn 拓扑排序；就绪集合每次取文件下标最大者（逆源序 tie-break）。
+    let mut remaining: Vec<usize> = deps.iter().map(|s| s.len()).collect();
+    let mut ready: Vec<u32> = (0..n as u32)
+        .filter(|&i| remaining[i as usize] == 0)
+        .collect();
+    let mut order: Vec<u32> = Vec::with_capacity(n);
+    while !ready.is_empty() {
+        let pos = ready
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, &f)| f)
+            .map(|(i, _)| i)
+            .unwrap();
+        let f = ready.swap_remove(pos);
+        order.push(f);
+        for &d in &rev[f as usize] {
+            let d = d as usize;
+            remaining[d] -= 1;
+            if remaining[d] == 0 {
+                ready.push(d as u32);
+            }
+        }
+    }
+    if order.len() < n {
+        // 依赖环（同包环由 check_cross_file_initializer_cycles 拒绝；跨包环
+        // 无定义顺序）：剩余文件按下标降序追加，保持确定性。
+        let mut rest: Vec<u32> = (0..n as u32).filter(|f| !order.contains(f)).collect();
+        rest.sort_unstable_by(|a, b| b.cmp(a));
+        order.extend(rest);
+    }
+    order
+}
+
 /// 合并多个 Program AST 为一个
 pub fn merge_programs(programs: Vec<Program>) -> Program {
     // w170a：合并前统计每个 (顶层函数名, 元数) 的声明包集合；仅对出现在 ≥2 个
@@ -3593,6 +3707,15 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
         constants: vec![],
     };
 
+    // w185a：在消耗前按单位程序计算文件级顶层初始化顺序（3.3.2.2(7)）。
+    // 把每个文件的 `file_id` 重映射为其初始化名次——既保留「同文件相等、
+    // 跨文件不等」的既有判定语义（semantics/环检测只用相等性），又让
+    // `__init_globals`（lower.rs）能按 file_id 升序重排顶层绑定求值。
+    let file_init_order = compute_file_init_order(&programs);
+    let mut file_rank: Vec<u32> = vec![0; file_init_order.len()];
+    for (r, &f) in file_init_order.iter().enumerate() {
+        file_rank[f as usize] = r as u32;
+    }
     for (file_idx, prog) in programs.into_iter().enumerate() {
         let mut prog = prog;
         if merged.package_name.is_none() && prog.package_name.is_some() {
@@ -3621,8 +3744,9 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
         merged.constants.extend(prog.constants);
         // w117c：为每个源文件的顶层绑定打上文件编号，供 3.2.3.1(4)
         // 「同文件内先定义后使用」判定（跨文件可见，不受声明顺序限制）。
+        // w185a：编号取该文件的**初始化名次**（见上），同文件仍相等。
         for c in &mut merged.constants[const_start..] {
-            c.file_id = file_idx as u32;
+            c.file_id = file_rank[file_idx];
         }
         merged.attr_meta.merge(prog.attr_meta);
     }

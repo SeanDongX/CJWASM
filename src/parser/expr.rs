@@ -271,10 +271,15 @@ impl Parser {
 
     /// 解析逻辑与 (&&)
     pub(crate) fn parse_logical_and(&mut self) -> Result<Expr, ParseErrorAt> {
-        let mut left = self.parse_comparison()?;
+        // w185a：Cangjie 优先级自低到高为 `&&` < `|` < `^` < `&` < `==/!=` <
+        // `</<=/>/>=` < `is/as` < 移位（cjc 1.0.5 实测：`1<2 & 3` 得
+        // `(1<2)&3`，`1==1 & 2` 得 `(1==1)&2`，`1 is Int64 < 2` 得
+        // `(1 is Int64)<2`）。此前位运算/`is` 在比较之下、`&` 紧贴移位，
+        // 使 `c<c&c` 解析为 `c<(c&c)`（运算符重载 a09 前置断言失败）。
+        let mut left = self.parse_bitwise_or()?;
         while matches!(self.peek(), Some(Token::AndAnd)) {
             self.advance();
-            let right = self.parse_comparison()?;
+            let right = self.parse_bitwise_or()?;
             left = Expr::Binary {
                 op: BinOp::LogicalAnd,
                 left: Box::new(left),
@@ -284,16 +289,17 @@ impl Parser {
         Ok(left)
     }
 
-    /// 解析比较表达式
+    /// 解析相等比较 (`==` / `!=`)。w185a：关系运算 (`<` `<=` `>` `>=`) 比
+    /// 相等运算更紧（cjc 实测 `c==c<c` ≡ `c==(c<c)`、`1<2==true` 合法）。
     pub(crate) fn parse_comparison(&mut self) -> Result<Expr, ParseErrorAt> {
-        let mut left = self.parse_is_expr()?;
+        let mut left = self.parse_relational()?;
 
         // P6: `!in` 运算符 — expr !in collection
         if self.check(&Token::Bang) {
             if matches!(self.peek_next(), Some(Token::In)) {
                 self.advance(); // consume !
                 self.advance(); // consume in
-                let right = self.parse_is_expr()?;
+                let right = self.parse_relational()?;
                 return Ok(Expr::Binary {
                     op: BinOp::NotIn,
                     left: Box::new(left),
@@ -305,6 +311,25 @@ impl Parser {
         while let Some(op) = match self.peek() {
             Some(Token::Eq) => Some(BinOp::Eq),
             Some(Token::NotEq) => Some(BinOp::NotEq),
+            _ => None,
+        } {
+            self.advance();
+            let right = self.parse_relational()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+
+        Ok(left)
+    }
+
+    /// 解析关系比较 (`<` `<=` `>` `>=`)。w185a：比相等运算紧、比 `is/as` 松
+    /// （`1 is Int64 < 2` ≡ `(1 is Int64) < 2`）。
+    pub(crate) fn parse_relational(&mut self) -> Result<Expr, ParseErrorAt> {
+        let mut left = self.parse_is_expr()?;
+        while let Some(op) = match self.peek() {
             Some(Token::Lt) => {
                 // 启发式区分泛型 Array<T> 与比较 a < b：
                 // 仅当 < 后是类型关键字且紧跟 > 或 , 时才视为泛型实参列表。
@@ -349,7 +374,6 @@ impl Parser {
                 right: Box::new(right),
             };
         }
-
         Ok(left)
     }
 
@@ -363,9 +387,11 @@ impl Parser {
             )
     }
 
-    /// 解析 `is` 类型检查（优先级高于 ==/!=，低于位运算）
+    /// 解析 `is` 类型检查（w185a：优先级介于移位与关系运算之间——cjc 实测
+    /// `1 << 2 is Int64` ≡ `(1<<2) is Int64`，`1 is Int64 < 2` ≡
+    /// `(1 is Int64) < 2`）
     pub(crate) fn parse_is_expr(&mut self) -> Result<Expr, ParseErrorAt> {
-        let mut left = self.parse_bitwise_or()?;
+        let mut left = self.parse_shift()?;
         while self.check(&Token::Is) {
             // 4.17(2)/4.28(25)：`is` 不满足结合性，`x is T is U` / `x as T is U` 非法；
             // 但括号可改变结合，`(x as T) is U`、`(x is T) is Bool` 合法。
@@ -419,10 +445,12 @@ impl Parser {
 
     /// 解析按位与 &
     pub(crate) fn parse_bitwise_and(&mut self) -> Result<Expr, ParseErrorAt> {
-        let mut left = self.parse_shift()?;
+        // w185a：`&` 优先级低于 `==/!=` 与关系运算（`1<2 & 3` ≡ `(1<2)&3`），
+        // 高于 `^`/`|`。
+        let mut left = self.parse_comparison()?;
         while matches!(self.peek(), Some(Token::And)) {
             self.advance();
-            let right = self.parse_shift()?;
+            let right = self.parse_comparison()?;
             left = Expr::Binary {
                 op: BinOp::BitAnd,
                 left: Box::new(left),
@@ -1530,7 +1558,7 @@ impl Parser {
             _ => None,
         } {
             self.advance();
-            let right = self.parse_bitwise_or()?;
+            let right = self.parse_relational()?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
@@ -1540,7 +1568,7 @@ impl Parser {
         // && (比 || 优先级高)
         while self.check(&Token::AndAnd) {
             self.advance();
-            let right = self.parse_comparison()?;
+            let right = self.parse_bitwise_or()?;
             left = Expr::Binary {
                 op: BinOp::LogicalAnd,
                 left: Box::new(left),

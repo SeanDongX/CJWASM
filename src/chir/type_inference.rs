@@ -361,6 +361,12 @@ impl TypeInferenceContext {
     }
 
     pub fn from_program(program: &Program) -> Self {
+        // w185a：无返回标注的函数/方法返回类型由 sema 预分析推断（与 lower 的
+        // `func_return_types` 同口径）。此前本上下文只读显式标注，使重载运算符
+        // （如 `operator func <(other) { C(...) }` 无标注）在 `class_method_returns`
+        // 中记为 Unit → 比较链上的字段读取按 Int32 打印对象指针。此处一次
+        // 取得推断表，供下方函数/方法签名登记。
+        let inferred_rets = crate::sema::analyze(program).inferred_return_types;
         // w165b：收集导入绑定的包标识符（小写开头；大写末段模块绑定的是类型）。
         fn pkg_like(s: &str) -> bool {
             !s.chars().next().map_or(true, |c| c.is_ascii_uppercase())
@@ -478,10 +484,14 @@ impl TypeInferenceContext {
 
         // 收集函数签名（支持重载：用 name$arity 修饰名额外注册一份）
         for func in &program.functions {
+            // w185a：无标注时取 sema 推断返回类型（含运算符重载）。
+            let ret_ty = func.return_type.clone()
+                .or_else(|| inferred_rets.get(&func.name).cloned())
+                .unwrap_or(Type::Unit);
             let sig = FunctionSignature {
                 name: func.name.clone(),
                 params: func.params.iter().map(|p| p.ty.clone()).collect(),
-                return_ty: func.return_type.clone().unwrap_or(Type::Unit),
+                return_ty: ret_ty.clone(),
             };
             // 修饰名（精确匹配重载版本）
             let mangled = format!("{}${}", func.name, func.params.len());
@@ -494,7 +504,6 @@ impl TypeInferenceContext {
             if let Some(dot_pos) = func.name.find('.') {
                 let type_name = &func.name[..dot_pos];
                 let method_name = &func.name[dot_pos + 1..];
-                let ret_ty = func.return_type.clone().unwrap_or(Type::Unit);
                 ctx.class_method_returns
                     .entry(type_name.to_string())
                     .or_default()
@@ -562,10 +571,13 @@ impl TypeInferenceContext {
                     .insert(ext.target_type.clone(), ext.type_args.clone());
             }
             for method in &ext.methods {
+                let ret_ty = method.return_type.clone()
+                    .or_else(|| inferred_rets.get(&method.name).cloned())
+                    .unwrap_or(Type::Unit);
                 let sig = FunctionSignature {
                     name: method.name.clone(),
                     params: method.params.iter().map(|p| p.ty.clone()).collect(),
-                    return_ty: method.return_type.clone().unwrap_or(Type::Unit),
+                    return_ty: ret_ty.clone(),
                 };
                 let mangled = format!("{}${}", method.name, method.params.len());
                 ctx.functions.insert(mangled, sig.clone());
@@ -574,7 +586,6 @@ impl TypeInferenceContext {
                 if let Some(dot_pos) = method.name.find('.') {
                     let type_name = &method.name[..dot_pos];
                     let method_name = &method.name[dot_pos + 1..];
-                    let ret_ty = method.return_type.clone().unwrap_or(Type::Unit);
                     ctx.class_method_returns
                         .entry(type_name.to_string())
                         .or_default()
@@ -634,14 +645,17 @@ impl TypeInferenceContext {
                 let full_name = &method.func.name; // "ClassName.methodName"
                 let short_name = full_name.strip_prefix(&format!("{}.", class_def.name))
                     .unwrap_or(full_name);
-                let ret_ty = method.func.return_type.clone().unwrap_or(Type::Unit);
-                method_returns.insert(short_name.to_string(), ret_ty);
+                // w185a：无标注的方法（含重载运算符）取 sema 推断返回类型。
+                let ret_ty = method.func.return_type.clone()
+                    .or_else(|| inferred_rets.get(full_name).cloned())
+                    .unwrap_or(Type::Unit);
+                method_returns.insert(short_name.to_string(), ret_ty.clone());
 
                 // 注册完整签名到 functions（含 this 参数）
                 let sig = FunctionSignature {
                     name: full_name.clone(),
                     params: method.func.params.iter().map(|p| p.ty.clone()).collect(),
-                    return_ty: method.func.return_type.clone().unwrap_or(Type::Unit),
+                    return_ty: ret_ty.clone(),
                 };
                 let mangled = format!("{}${}", full_name, method.func.params.len());
                 ctx.functions.insert(mangled, sig.clone());
@@ -1702,8 +1716,28 @@ impl TypeInferenceContext {
     /// 推断二元运算结果类型
     fn infer_binary_result(&self, op: &BinOp, left: &Type, right: &Type) -> Result<Type, String> {
         match op {
-            // 比较运算符返回 Bool
+            // 比较运算符默认返回 Bool；w185a：类/结构体重载了对应比较运算符时，
+            // 结果类型是该重载的返回类型（cjc 允许 `operator func <(other): C`）。
+            // 此前一律 Bool，使 `(c<c)&c` 的外层字段读取把接收者推断为 Bool →
+            // 按 Int32 打印对象指针（期望字符串）。
             BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
+                let opname = match op {
+                    BinOp::Eq => "op_eq",
+                    BinOp::NotEq => "op_ne",
+                    BinOp::Lt => "op_lt",
+                    BinOp::LtEq => "op_le",
+                    BinOp::Gt => "op_gt",
+                    _ => "op_ge",
+                };
+                if let Type::Struct(n, args) = left {
+                    for name in Self::resolve_type_names(n, args) {
+                        if let Some(methods) = self.class_method_returns.get(&name) {
+                            if let Some(ret) = methods.get(opname) {
+                                return Ok(ret.clone());
+                            }
+                        }
+                    }
+                }
                 Ok(Type::Bool)
             }
             // 逻辑运算符返回 Bool
