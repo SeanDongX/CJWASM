@@ -3406,6 +3406,191 @@ fn collect_qualified_type_uses(prog: &Program, out: &mut HashSet<(String, String
     }
 }
 
+/// w199a：收集程序内**不加包限定**使用的类型名（`idStruct()` / `s is idStruct` /
+/// `: idStruct` / `<: idStruct` / `pkg.T` 之外）。用于把「跨包同名类型的裸引用」
+/// 也纳入改名触发条件——当当前包声明某类型名且被本包裸引用，而另一包也声明同名
+/// 类型时，扁平合并的 last-wins 会以另一包的定义覆盖，使本包裸引用取错布局
+/// （03.2.4 a01_07：本包 `struct idStruct { let pField }` 被 `import other.*` 的
+/// 同名 struct 覆盖 → `s.pField` 读到垃圾指针）。仅收集名字，与碰撞集求交后触发
+/// 既有的按包改名（TypeRenamer 会把本包裸引用改写到本包别名）。
+fn collect_unqualified_type_uses(prog: &Program, out: &mut HashSet<String>) {
+    fn scan_ty(t: &crate::ast::Type, out: &mut HashSet<String>) {
+        use crate::ast::Type::*;
+        match t {
+            Struct(n, args) => {
+                if !n.contains('.') {
+                    out.insert(n.clone());
+                }
+                for a in args {
+                    scan_ty(a, out);
+                }
+            }
+            Array(x) | VArray(x, _) | Option(x) | Slice(x) => scan_ty(x, out),
+            Result(a, b) | Map(a, b) => {
+                scan_ty(a, out);
+                scan_ty(b, out);
+            }
+            Tuple(xs) => {
+                for x in xs {
+                    scan_ty(x, out);
+                }
+            }
+            Function { params, ret } => {
+                for p in params {
+                    scan_ty(p, out);
+                }
+                if let Some(r) = ret.as_ref() {
+                    scan_ty(r, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn scan_pat(p: &crate::ast::Pattern, out: &mut HashSet<String>) {
+        use crate::ast::Pattern::*;
+        match p {
+            Struct { name, fields } => {
+                if !name.contains('.') {
+                    out.insert(name.clone());
+                }
+                for (_, s) in fields {
+                    scan_pat(s, out);
+                }
+            }
+            Tuple(xs) | Or(xs) => {
+                for s in xs {
+                    scan_pat(s, out);
+                }
+            }
+            Variant { enum_name, payload, .. } => {
+                if !enum_name.contains('.') {
+                    out.insert(enum_name.clone());
+                }
+                if let Some(s) = payload {
+                    scan_pat(s, out);
+                }
+            }
+            TypeTest { ty, .. } => scan_ty(ty, out),
+            _ => {}
+        }
+    }
+    fn scan_body(body: &[crate::ast::Stmt], out: &mut HashSet<String>) {
+        crate::sema::walk_stmts(body, &mut |e| match e {
+            crate::ast::Expr::ConstructorCall { name, .. }
+            | crate::ast::Expr::StructInit { name, .. } => {
+                if !name.contains('.') {
+                    out.insert(name.clone());
+                }
+            }
+            crate::ast::Expr::IsType { target_ty, .. }
+            | crate::ast::Expr::Cast { target_ty, .. } => scan_ty(target_ty, out),
+            _ => {}
+        });
+    }
+    fn scan_variantconst(body: &[crate::ast::Stmt], out: &mut HashSet<String>) {
+        crate::sema::walk_stmts(body, &mut |e| {
+            if let crate::ast::Expr::VariantConst { enum_name, .. } = e {
+                if !enum_name.contains('.') {
+                    out.insert(enum_name.clone());
+                }
+            }
+        });
+    }
+    for f in &prog.functions {
+        for p in &f.params {
+            scan_ty(&p.ty, out);
+        }
+        if let Some(r) = &f.return_type {
+            scan_ty(r, out);
+        }
+        scan_body(&f.body, out);
+        scan_variantconst(&f.body, out);
+    }
+    for c in &prog.classes {
+        if let Some(e) = &c.extends {
+            if !e.contains('.') {
+                out.insert(e.clone());
+            }
+        }
+        for i in &c.implements {
+            if !i.contains('.') {
+                out.insert(i.clone());
+            }
+        }
+        for fld in &c.fields {
+            scan_ty(&fld.ty, out);
+        }
+        for p in &c.primary_ctor_params {
+            scan_ty(&p.ty, out);
+        }
+        for i in &c.inits {
+            for p in &i.params {
+                scan_ty(&p.ty, out);
+            }
+            scan_body(&i.body, out);
+        }
+        if let Some(i) = &c.init {
+            scan_body(&i.body, out);
+        }
+        if let Some(d) = &c.deinit {
+            scan_body(d, out);
+        }
+        if let Some(s) = &c.static_init {
+            scan_body(s, out);
+        }
+        for m in &c.methods {
+            for p in &m.func.params {
+                scan_ty(&p.ty, out);
+            }
+            if let Some(r) = &m.func.return_type {
+                scan_ty(r, out);
+            }
+            scan_body(&m.func.body, out);
+        }
+    }
+    for s in &prog.structs {
+        for fld in &s.fields {
+            scan_ty(&fld.ty, out);
+        }
+        for p in &s.primary_ctor_params {
+            scan_ty(&p.ty, out);
+        }
+        for i in &s.inits {
+            for p in &i.params {
+                scan_ty(&p.ty, out);
+            }
+            scan_body(&i.body, out);
+        }
+    }
+    for it in &prog.interfaces {
+        for p in &it.parents {
+            if !p.contains('.') {
+                out.insert(p.clone());
+            }
+        }
+        for t in &it.parent_types {
+            scan_ty(t, out);
+        }
+        for m in &it.methods {
+            for p in &m.params {
+                scan_ty(&p.ty, out);
+            }
+            if let Some(r) = &m.return_type {
+                scan_ty(r, out);
+            }
+            if let Some(b) = &m.default_body {
+                scan_body(b, out);
+            }
+        }
+    }
+    for (_, t) in &prog.type_aliases {
+        scan_ty(t, out);
+    }
+    for c in &prog.constants {
+        scan_ty(&c.ty, out);
+    }
+}
+
 /// w172a：合并前按包重命名「跨包同名且确有 `pkg.Type` 限定使用」的类/接口。
 ///
 /// 单包 / 无冲突 / 无限定使用的路径完全不改 AST（零行为变化；cjgrapht driver
@@ -3474,9 +3659,19 @@ fn rename_cross_package_types(programs: &mut [Program]) {
         return;
     }
     // 2) 确有包限定类型使用（且限定包确实声明该名）的碰撞名才参与改名。
+    // w199a：除限定使用外，**本包裸引用**（`idStruct()` / `s is idStruct` /
+    // `<: idInterface` 等）同名类型也应触发改名——扁平合并 last-wins 会让另一包
+    // 的同名定义覆盖本包定义，使本包裸引用取错布局（03.2.4 a01_07）。
     let mut used: HSet<(String, String)> = HSet::new();
+    let mut unq: HSet<(String, String)> = HSet::new();
     for prog in programs.iter() {
         collect_qualified_type_uses(prog, &mut used);
+        let mut bare: HSet<String> = HSet::new();
+        collect_unqualified_type_uses(prog, &mut bare);
+        let pkg = prog.package_name.clone().unwrap_or_default();
+        for n in bare {
+            unq.insert((pkg.clone(), n));
+        }
     }
     let hit: HSet<String> = used
         .iter()
@@ -3485,6 +3680,14 @@ fn rename_cross_package_types(programs: &mut [Program]) {
                 && owners.get(n).map_or(false, |s| s.contains(q))
         })
         .map(|(_, n)| n.clone())
+        .chain(
+            unq.iter()
+                .filter(|(pkg, n)| {
+                    collisions.contains(n)
+                        && owners.get(n).map_or(false, |s| s.contains(pkg))
+                })
+                .map(|(_, n)| n.clone()),
+        )
         .collect();
     if hit.is_empty() {
         return;
