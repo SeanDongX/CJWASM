@@ -388,9 +388,19 @@ impl TypeInferenceContext {
             // `import a.b` / `import a.b as q`：绑定末段或别名 → 声明包 `a.b`。
             if !imp.module_path.is_empty() {
                 let canon = imp.module_path.join(".");
-                let ident = plain_alias.or_else(|| imp.module_path.last().cloned());
+                // w199a：显式别名（`import pkg as O`）绑定的是包还是类型，取决于被
+                // 导入目标的末段——末段小写（pkg_like）为包，大写为类型；别名本身
+                // 的字母大小写与绑定类别无关（`import pkg as O` 的 O 仍是包）。
+                // 此前按别名自身的 pkg_like 判定，使大写包别名 O 不被登记为包标识符，
+                // `O.func()` 退化到未知方法占位/错误解析（05.1.1.1 a01/a02）。
+                let target_is_pkg = imp
+                    .module_path
+                    .last()
+                    .map(|l| pkg_like(l))
+                    .unwrap_or(false);
+                let ident = plain_alias.clone().or_else(|| imp.module_path.last().cloned());
                 if let Some(ident) = ident {
-                    if pkg_like(&ident) {
+                    if pkg_like(&ident) || (plain_alias.is_some() && target_is_pkg) {
                         pkg_idents.insert(ident.clone());
                         pkg_alias_canon.insert(ident, canon);
                     }

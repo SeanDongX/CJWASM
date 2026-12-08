@@ -1485,6 +1485,27 @@ impl<'a> LoweringContext<'a> {
             chain.push(c.clone());
             cur = self.class_extends.get(&c).cloned();
         }
+        // w199a：接口继承链——接口默认方法体内无前缀引用继承的 static 成员
+        //（`interface J <: Base { func v() { f2() } }` 中 f2 定义于 Base）。
+        // `class_extends` 只记类父类，不含接口 `<:` 关系，此前链止于接口自身，
+        // 使继承的 static func 解析落空（06.2.2.1 a05：f2() 恒返回 Unit）。
+        // 仅在起点本身是接口时追加，避免改变既有类静态作用域的解析顺序/可见性。
+        if let Some(s) = start {
+            if self.type_ctx.iface_methods.contains_key(s) {
+                let mut idx = 0;
+                while idx < chain.len() {
+                    let c = chain[idx].clone();
+                    idx += 1;
+                    if let Some(ss) = self.class_dispatch.supers.get(&c) {
+                        for sup in ss {
+                            if !chain.contains(sup) {
+                                chain.push(sup.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         chain
     }
 
