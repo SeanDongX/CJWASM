@@ -1610,12 +1610,21 @@ enum MacroBody {
     /// 求值——对应官方语义「内层宏展开结果并入外层宏体后再执行」
     ///（14.2.4(2)(16)、14.2.5(6)）。`args` 为各实参在宏体中的原文。
     NestedCall { name: String, args: Vec<String> },
+    /// w194a（阶段 B2a）：文本展开无法静态规约的宏体（含 `Token(...)` 构造、
+    /// Tokens 拼接、条件/return、宏体内 `@Other(...)` 调用等）。展开时把宏体
+    /// 翻译成一段仓颉程序、由编译器自身编译为 wasm 交 `wasmtime` 执行，结果
+    /// 词法校验后回灌。原文见 `MacroDef.raw_body`。
+    Eval,
 }
 
 #[derive(Clone, Debug)]
 struct MacroDef {
+    /// w194a：宏名（用于执行路径生成被调宏函数与去重）。
+    name: String,
     params: Vec<String>,
     body: MacroBody,
+    /// w194a：宏体原文（花括号之间的源码），供 `MacroBody::Eval` 翻译执行。
+    raw_body: String,
     /// 所属宏包名（用于 import 可见性判定）。
     package: String,
     /// 宏定义所在源文件编号（同文件定义可直接调用）。
@@ -2435,10 +2444,26 @@ pub fn collect_macro_defs(sources: &[&str]) -> MacroDefs {
                 i = after2;
                 continue;
             };
-            if let Some(body) = analyze_macro_body(&src[m + 1..bclose], &params) {
-                defs.by_name.entry(name).or_default().push(MacroDef {
+            let raw_body = &src[m + 1..bclose];
+            // w194a（阶段 B2a）：静态可规约的宏体沿用原形态；无法静态规约、但
+            // 不是「编译期中止」的宏体登记为 `Eval`，在默认路径（wasmtime 可用）
+            // 或 `--macro-eval` 下把宏体编译执行。执行不成功则回退到原行为
+            //（不展开，留给语义层容忍），因此不会改变不支持形态的既有结果。
+            let body = match analyze_macro_body(raw_body, &params) {
+                Some(b) => Some(b),
+                None if !body_contains_pass_abort(&strip_comments_to_spaces(raw_body))
+                    && !raw_body.trim().is_empty() =>
+                {
+                    Some(MacroBody::Eval)
+                }
+                None => None,
+            };
+            if let Some(body) = body {
+                defs.by_name.entry(name.clone()).or_default().push(MacroDef {
+                    name: name.clone(),
                     params,
                     body,
+                    raw_body: raw_body.to_string(),
                     package: pkg.clone(),
                     file_id,
                     imports: file_imports.clone(),
@@ -3734,12 +3759,328 @@ fn build_eval_program(items: &[MacroTplItem], args: &[String]) -> Option<String>
 /// 仅当实验开关打开时执行；任何失败都返回 `None`，由调用方回退到既有文本展开，
 /// 因此默认路径与实验路径的输出保持一致。
 fn eval_template_via_wasm(items: &[MacroTplItem], args: &[String]) -> Option<String> {
-    if !crate::macro_runtime::enabled() {
+    // 模板宏体只在显式 `--macro-eval` 下走执行路径；默认路径继续文本拼接，
+    // 保证既有探针/基准逐字节不变（w194a）。
+    if !crate::macro_runtime::forced() {
         return None;
     }
     let program = build_eval_program(items, args)?;
     let out = crate::macro_runtime::run_program(&program)?;
     // 返回的词法单元重新接入展开流程前先做词法校验（与文本展开同样的 token 序列）。
+    crate::macro_runtime::Tokens::parse(&out)?;
+    Some(out)
+}
+
+/// w194a（阶段 B2a）：把「含逻辑的宏体」翻译成可执行仓颉程序所需的类型前置。
+///
+/// `Tokens` 以源码文本 + token 数表示；`+` 以单个空格分隔拼接（空格不会合并
+/// 或拆分已有 token，因此重新词法后得到同样的词法单元序列）。`size` 为 token 数，
+/// `toString()` 返回源码文本。`Token(kind)` / `Token(kind, text)` /
+/// `Tokens()` 与 `quote(...)` 由翻译器静态改写，因此这里只需最小运行时表示。
+const EVAL_PRELUDE: &str = r#"class Tokens {
+    public var text: String
+    public var size: Int64
+    public init(t: String, n: Int64) { this.text = t; this.size = n }
+    public init() { this.text = ""; this.size = 0 }
+    public func toString(): String { return this.text }
+    operator func +(rhs: Tokens): Tokens {
+        if (this.text.size == 0) { return rhs }
+        if (rhs.text.size == 0) { return this }
+        return Tokens(this.text + " " + rhs.text, this.size + rhs.size)
+    }
+}"#;
+
+/// w194a：一次宏体执行翻译的上下文（生成被调宏函数、去重、防递归）。
+struct EvalTranslator<'a> {
+    defs: &'a MacroDefs,
+    fns: Vec<String>,
+    /// (file_id, name, param_count) -> 生成的函数名
+    emitted: Vec<(usize, String, usize, String)>,
+    /// 正在翻译的宏（自递归/互递归检测）。
+    stack: Vec<(usize, String, usize)>,
+    /// 生成函数名的单调计数（避免父子函数重名）。
+    next_id: usize,
+}
+
+impl<'a> EvalTranslator<'a> {
+    fn new(defs: &'a MacroDefs) -> Self {
+        EvalTranslator {
+            defs,
+            fns: Vec::new(),
+            emitted: Vec::new(),
+            stack: Vec::new(),
+            next_id: 0,
+        }
+    }
+
+    fn key(def: &MacroDef) -> (usize, String, usize) {
+        (def.file_id, def.name.clone(), def.params.len())
+    }
+
+    /// 为 `def` 生成（或复用）一个执行函数，返回函数名。
+    fn ensure_fn(&mut self, def: &MacroDef) -> Option<String> {
+        let key = Self::key(def);
+        if let Some((_, _, _, name)) = self.emitted.iter().find(|e| e.0 == key.0 && e.1 == key.1 && e.2 == key.2) {
+            return Some(name.clone());
+        }
+        if self.stack.contains(&key) {
+            return None; // 自递归/互递归：不展开
+        }
+        let fname = format!("__cjwasm_macro_{}", self.next_id);
+        self.next_id += 1;
+        self.stack.push(key);
+        let body_src = self.translate_body(def);
+        self.stack.pop();
+        let body_src = body_src?;
+        let params = def
+            .params
+            .iter()
+            .map(|p| format!("{}: Tokens", p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.fns.push(format!(
+            "func {}({}): Tokens {{\n{}\n}}",
+            fname, params, body_src
+        ));
+        self.emitted.push((
+            def.file_id,
+            def.name.clone(),
+            def.params.len(),
+            fname.clone(),
+        ));
+        Some(fname)
+    }
+
+    /// 翻译宏体为一个 Cangjie 函数体（含显式 `return` 或语句块）。
+    fn translate_body(&mut self, def: &MacroDef) -> Option<String> {
+        let rewritten = self.rewrite(def, &def.raw_body)?;
+        let trimmed = rewritten.trim();
+        if trimmed.is_empty() {
+            return Some("    return Tokens(\"\", 0);".to_string());
+        }
+        // 单个尾随分号不改变表达式性质。
+        let expr = trimmed.strip_suffix(';').map(str::trim_end).unwrap_or(trimmed);
+        if starts_statement(expr) || has_top_level_semicolon(expr) {
+            Some(format!("    {}", trimmed))
+        } else {
+            Some(format!("    return ({});", expr))
+        }
+    }
+
+    /// 改写一段源码中的 `quote(...)` / `@Macro(...)` / `Token(...)` / `Tokens()`。
+    fn rewrite(&mut self, def: &MacroDef, text: &str) -> Option<String> {
+        let toks: Vec<(usize, Token, usize)> = crate::lexer::Lexer::new(text)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        let mut i = 0usize;
+        while i < toks.len() {
+            let (s, tok, e) = &toks[i];
+            out.push_str(text.get(cursor..*s)?);
+            match tok {
+                Token::Quote => {
+                    if !matches!(toks.get(i + 1).map(|t| &t.1), Some(Token::LParen)) {
+                        return None;
+                    }
+                    let close = match_close(&toks, i + 1)?;
+                    let content = text.get(toks[i + 1].2..toks[close].0)?;
+                    out.push_str(&self.quote_expr(def, content)?);
+                    cursor = toks[close].2;
+                    i = close + 1;
+                }
+                Token::At => {
+                    let name_tok = toks.get(i + 1)?;
+                    let name = ident_text(text, name_tok)?.to_string();
+                    if !matches!(toks.get(i + 2).map(|t| &t.1), Some(Token::LParen)) {
+                        return None;
+                    }
+                    let close = match_close(&toks, i + 2)?;
+                    let inner = text.get(toks[i + 2].2..toks[close].0)?;
+                    let raw_args = split_top_level_args(inner);
+                    let mut args = Vec::with_capacity(raw_args.len());
+                    for a in &raw_args {
+                        args.push(self.rewrite(def, a)?);
+                    }
+                    let cand = self.defs.get(&name)?.iter().find(|d| {
+                        nested_def_visible(d, def) && d.params.len() == args.len()
+                    })?;
+                    let fname = self.ensure_fn(cand)?;
+                    out.push_str(&format!("{}({})", fname, args.join(", ")));
+                    cursor = toks[close].2;
+                    i = close + 1;
+                }
+                _ => {
+                    // `Token(...)` / `Tokens()` 构造。
+                    let word = ident_text(text, &toks[i]);
+                    if let (Some(w), Some(Token::LParen)) =
+                        (word, toks.get(i + 1).map(|t| &t.1))
+                    {
+                        if w == "Token" || w == "Tokens" {
+                            let close = match_close(&toks, i + 1)?;
+                            let inner = text.get(toks[i + 1].2..toks[close].0)?;
+                            out.push_str(&self.token_expr(def, w, inner)?);
+                            cursor = toks[close].2;
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                    out.push_str(text.get(*s..*e)?);
+                    cursor = *e;
+                    i += 1;
+                }
+            }
+        }
+        out.push_str(text.get(cursor..)?);
+        Some(out)
+    }
+
+    /// `Token(kind)` / `Token(kind, text)` / `Tokens()` → 常量 Tokens 表达式。
+    fn token_expr(&mut self, def: &MacroDef, word: &str, inner: &str) -> Option<String> {
+        let args = split_top_level_args(inner);
+        if word == "Tokens" {
+            if args.is_empty() {
+                return Some("Tokens(\"\", 0)".to_string());
+            }
+            return None;
+        }
+        match args.len() {
+            1 => {
+                let kind = args[0].trim().trim_start_matches("TokenKind.").trim();
+                let text = crate::macro_runtime::token_kind_default_text(kind)?;
+                Some(format!("Tokens({}, 1)", crate::macro_runtime::cj_string_literal(text)))
+            }
+            2 => {
+                // 第二实参是词法单元文本表达式（字面量或运行期字符串）。
+                let text_expr = self.rewrite(def, &args[1])?;
+                Some(format!("Tokens({}, 1)", text_expr))
+            }
+            _ => None,
+        }
+    }
+
+    /// `quote(内容)` → 由常量片段与形参拼接成的 Tokens 表达式。
+    fn quote_expr(&mut self, def: &MacroDef, content: &str) -> Option<String> {
+        let items = parse_template(content, &def.params)?;
+        let mut parts: Vec<String> = Vec::new();
+        let mut pending = String::new();
+        let mut flush = |pending: &mut String, parts: &mut Vec<String>| -> Option<()> {
+            if !pending.trim().is_empty() {
+                let n = crate::macro_runtime::Tokens::parse(pending)
+                    .map(|t| t.tokens.len())
+                    .unwrap_or(0);
+                parts.push(format!(
+                    "Tokens({}, {})",
+                    crate::macro_runtime::cj_string_literal(pending),
+                    n
+                ));
+            }
+            pending.clear();
+            Some(())
+        };
+        for it in items {
+            match it {
+                MacroTplItem::Lit { gap, text } => {
+                    pending.push_str(&gap);
+                    pending.push_str(&text);
+                }
+                MacroTplItem::Param { gap, index } => {
+                    pending.push_str(&gap);
+                    flush(&mut pending, &mut parts)?;
+                    parts.push(def.params.get(index)?.clone());
+                }
+            }
+        }
+        flush(&mut pending, &mut parts)?;
+        if parts.is_empty() {
+            Some("Tokens(\"\", 0)".to_string())
+        } else {
+            Some(format!("({})", parts.join(" + ")))
+        }
+    }
+}
+
+/// 宏体（去掉单个尾随分号后）是否以语句关键字开头。
+fn starts_statement(t: &str) -> bool {
+    let word: String = t
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    matches!(
+        word.as_str(),
+        "if" | "match" | "for" | "while" | "let" | "var" | "return" | "try" | "do" | "break"
+            | "continue" | "throw"
+    )
+}
+
+/// （字符串/注释感知的）顶层 `;` 检测。
+fn has_top_level_semicolon(t: &str) -> bool {
+    let toks: Vec<(usize, Token, usize)> = match crate::lexer::Lexer::new(t).collect() {
+        Ok(v) => v,
+        Err(_) => return true,
+    };
+    let mut depth = 0i32;
+    for (_, tok, _) in &toks {
+        match tok {
+            Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+            Token::RParen | Token::RBracket | Token::RBrace => depth -= 1,
+            Token::Semicolon if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// w194a：把 `def` 的宏体与实参翻译成可执行程序，返回宿主可运行的程序源码。
+fn build_macro_eval_program(
+    defs: &MacroDefs,
+    def: &MacroDef,
+    args: &[String],
+) -> Option<String> {
+    let mut tr = EvalTranslator::new(defs);
+    let target = tr.ensure_fn(def)?;
+    let mut call_args = Vec::with_capacity(args.len());
+    for a in args {
+        let n = crate::macro_runtime::Tokens::parse(a)
+            .map(|t| t.tokens.len())
+            .unwrap_or(0);
+        call_args.push(format!(
+            "Tokens({}, {})",
+            crate::macro_runtime::cj_string_literal(a),
+            n
+        ));
+    }
+    Some(format!(
+        "{}\n\n{}\n\nmain() {{\n    let r = {}({})\n    let s = r.text\n    println(s.size.toString())\n    print(s)\n}}\n",
+        EVAL_PRELUDE,
+        tr.fns.join("\n\n"),
+        target,
+        call_args.join(", ")
+    ))
+}
+
+/// w194a（阶段 B2a）：经「编译为 wasm + 宿主执行」求值一个含逻辑的宏体。
+///
+/// 仅当执行路径可用时执行；翻译失败、编译失败、运行失败或结果词法校验失败
+/// 都返回 `None`，调用方保持原有「不展开」行为。
+fn eval_macro_def_via_wasm(
+    def: &MacroDef,
+    args: &[String],
+    defs: &MacroDefs,
+) -> Option<String> {
+    if !crate::macro_runtime::enabled() {
+        // 默认路径：首次遇到不可静态展开的宏体时惰性探测 wasmtime。库调用者
+        // 未允许自动模式时这里直接返回 false，行为与改动前一致。
+        if !crate::macro_runtime::enable_auto() {
+            return None;
+        }
+    }
+    if !crate::macro_runtime::enabled() {
+        return None;
+    }
+    let program = build_macro_eval_program(defs, def, args)?;
+    let out = crate::macro_runtime::run_program(&program)?;
+    // 结果重新词法后必须能得到同样的 token 序列，否则视为不可执行。
     crate::macro_runtime::Tokens::parse(&out)?;
     Some(out)
 }
@@ -3776,6 +4117,13 @@ fn resolve_macro_body(
         }
         MacroBody::PassThrough(idx) => args.get(*idx).cloned(),
         MacroBody::Empty => Some(String::new()),
+        MacroBody::Eval => {
+            // w194a（阶段 B2a）：文本展开无法处理的宏体交给编译期执行。
+            if depth >= MAX_NESTED_MACRO_DEPTH {
+                return None;
+            }
+            eval_macro_def_via_wasm(def, args, defs)
+        }
         MacroBody::NestedCall { name, args: arg_tmpls } => {
             if depth >= MAX_NESTED_MACRO_DEPTH {
                 return None;
@@ -4144,6 +4492,56 @@ mod tests {
         let src3 = "import ml.*\n@MacroVar[z](2)\n";
         let out3 = expand_macro_invocations(src3, &defs, 1);
         assert!(out3.contains("var z = 2"), "out3={}", out3);
+    }
+
+    #[test]
+    fn test_eval_program_translates_logic_body() {
+        // w194a：含 Token 构造 / 拼接 / 宏体内嵌套调用的宏体被翻译为可执行程序。
+        let aux = "macro package ml\nimport std.ast.*\n\
+                   public macro Inner(x: Tokens): Tokens { x }\n\
+                   public macro Outer(x: Tokens): Tokens {\n\
+                     Token(INTEGER_LITERAL, \"4\") + Token(ADD) + @Inner(x)\n\
+                   }\n";
+        let defs = collect_macro_defs(&[aux]);
+        let def = defs
+            .get("Outer")
+            .and_then(|v| v.iter().find(|d| matches!(d.body, MacroBody::Eval)))
+            .expect("Outer 应登记为 Eval");
+        let prog = build_macro_eval_program(&defs, def, &[String::from("66")]).expect("应可翻译");
+        assert!(prog.contains("class Tokens"), "prog={}", prog);
+        assert!(prog.contains("Tokens(\"4\", 1)"), "prog={}", prog);
+        assert!(prog.contains("Tokens(\"+\", 1)"), "prog={}", prog);
+        // 宏体内 `@Inner(x)` → 生成的被调函数调用。
+        assert!(prog.contains("__cjwasm_macro_"), "prog={}", prog);
+        assert!(prog.contains("Tokens(\"66\", 1)"), "prog={}", prog);
+
+        // quote 分支 + if/return：翻译为常量 Tokens。
+        let aux2 = "macro package m2\nimport std.ast.*\n\
+                    public macro IsT(x: Tokens): Tokens {\n\
+                      if (x is Tokens) { return quote(true) } else { return quote(false) }\n\
+                    }\n";
+        let defs2 = collect_macro_defs(&[aux2]);
+        let d2 = defs2
+            .get("IsT")
+            .and_then(|v| v.iter().find(|d| matches!(d.body, MacroBody::Eval)))
+            .expect("IsT 应登记为 Eval");
+        let prog2 = build_macro_eval_program(&defs2, d2, &[String::from("0")]).expect("应可翻译");
+        assert!(prog2.contains("if (x is Tokens)"), "prog2={}", prog2);
+        assert!(prog2.contains("Tokens(\"true\", 1)"), "prog2={}", prog2);
+
+        // 未知种类不猜测：翻译失败（展开时保持原行为）。
+        let aux3 = "macro package m3\nimport std.ast.*\n\
+                    public macro Bad(x: Tokens): Tokens { Token(NOT_A_KIND) + x }\n";
+        let defs3 = collect_macro_defs(&[aux3]);
+        if let Some(d3) = defs3
+            .get("Bad")
+            .and_then(|v| v.iter().find(|d| matches!(d.body, MacroBody::Eval)))
+        {
+            assert!(
+                build_macro_eval_program(&defs3, d3, &[String::from("1")]).is_none(),
+                "未知种类应拒绝翻译"
+            );
+        }
     }
 
     #[test]

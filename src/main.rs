@@ -248,6 +248,11 @@ fn cmd_compile(args: &[String]) {
     if macro_eval {
         // 实验路径：wasmtime 不可用时由 enable_from_cli 打印诊断并保持文本展开。
         cjwasm::macro_runtime::enable_from_cli();
+    } else {
+        // w194a：默认路径允许自动模式——遇到文本展开无法处理的宏体时，若
+        // PATH 上有 wasmtime 则走执行路径；缺失/失败时保持原行为。此处不探测，
+        // 零开销。
+        cjwasm::macro_runtime::allow_auto();
     }
 
     if !use_chir {
