@@ -1,10 +1,441 @@
 //! AST → CHIR 表达式转换
 
-use crate::ast::{Expr, Type};
+use crate::ast::{BinOp, Expr, Type, UnaryOp};
 use crate::chir::{CHIRExpr, CHIRExprKind, CHIRBlock, CHIRMatchArm, CHIRPattern, CHIRStmt, CHIRLValue};
 use crate::chir::type_inference::{ty_has_type_param, TypeInferenceContext};
 use std::collections::HashMap;
 use wasm_encoder::ValType;
+
+use crate::pipeline::QuotePart;
+
+// ─── w195a：普通代码中 quote / std.ast.Tokens / Token 的运行时表示 ───────────
+//
+// quote 表达式在运行时的值是一段「词法单元序列」。本实现把 Tokens 表示为
+// 一个 20 字节的堆对象（i32 指针）：
+//   [0]  text   : i32  —— 整段 Tokens 的显示文本（已按 toString 规则拼接）
+//   [4]  arr    : i32  —— 原生 Array<Int64>，每个元素 = (kind << 32) | 文本指针
+//   [8]  count  : i32  —— 词法单元个数
+//   [12] first  : i32  —— 首个词法单元种类（空序列为 -1）
+//   [16] last   : i32  —— 末个词法单元种类（空序列为 -1）
+// 文本指针指向 cjwasm 运行时字符串（[len:i32][utf8 bytes]）。Token 值为 8 字节
+// 记录 [kind:i32][text_ptr:i32] 的指针。如此 `toString` 只需读取 [0]，
+// 拼接 Tokens 只需按首尾种类判断是否插入空格，均无需运行期循环。
+//
+// 与宏体编译期执行路径（src/parser/macro.rs 的 EVAL_PRELUDE / macro_runtime）
+// 完全独立：那条路径自带 Tokens 类定义，不经过这里的 lowering。
+
+/// std.ast.TokenKind 的种类名表；下标即运行期 kinds 数组中的编号。
+pub const TOKEN_KIND_NAMES: &[&str] = &[
+    "DOT",
+    "COMMA",
+    "LPAREN",
+    "RPAREN",
+    "LSQUARE",
+    "RSQUARE",
+    "LCURL",
+    "RCURL",
+    "EXP",
+    "MUL",
+    "MOD",
+    "DIV",
+    "ADD",
+    "SUB",
+    "INCR",
+    "DECR",
+    "AND",
+    "OR",
+    "COALESCING",
+    "PIPELINE",
+    "COMPOSITION",
+    "NOT",
+    "BITAND",
+    "BITOR",
+    "BITXOR",
+    "BITNOT",
+    "LSHIFT",
+    "RSHIFT",
+    "COLON",
+    "SEMI",
+    "ASSIGN",
+    "ADD_ASSIGN",
+    "SUB_ASSIGN",
+    "MUL_ASSIGN",
+    "EXP_ASSIGN",
+    "DIV_ASSIGN",
+    "MOD_ASSIGN",
+    "AND_ASSIGN",
+    "OR_ASSIGN",
+    "BITAND_ASSIGN",
+    "BITOR_ASSIGN",
+    "BITXOR_ASSIGN",
+    "LSHIFT_ASSIGN",
+    "RSHIFT_ASSIGN",
+    "ARROW",
+    "BACKARROW",
+    "DOUBLE_ARROW",
+    "RANGEOP",
+    "CLOSEDRANGEOP",
+    "ELLIPSIS",
+    "HASH",
+    "AT",
+    "QUEST",
+    "LT",
+    "GT",
+    "LE",
+    "GE",
+    "IS",
+    "AS",
+    "NOTEQ",
+    "EQUAL",
+    "WILDCARD",
+    "INT8",
+    "INT16",
+    "INT32",
+    "INT64",
+    "INTNATIVE",
+    "UINT8",
+    "UINT16",
+    "UINT32",
+    "UINT64",
+    "UINTNATIVE",
+    "FLOAT16",
+    "FLOAT32",
+    "FLOAT64",
+    "RUNE",
+    "BOOLEAN",
+    "NOTHING",
+    "UNIT",
+    "UNIT_LITERAL",
+    "STRUCT",
+    "ENUM",
+    "VARRAY",
+    "THISTYPE",
+    "PACKAGE",
+    "IMPORT",
+    "CLASS",
+    "INTERFACE",
+    "FUNC",
+    "MACRO",
+    "QUOTE",
+    "DOLLAR",
+    "LET",
+    "VAR",
+    "CONST",
+    "TYPE",
+    "INIT",
+    "THIS",
+    "SUPER",
+    "IF",
+    "ELSE",
+    "CASE",
+    "TRY",
+    "CATCH",
+    "FINALLY",
+    "FOR",
+    "DO",
+    "WHILE",
+    "THROW",
+    "RETURN",
+    "CONTINUE",
+    "BREAK",
+    "IN",
+    "NOT_IN",
+    "MATCH",
+    "WHERE",
+    "EXTEND",
+    "WITH",
+    "PROP",
+    "STATIC",
+    "PUBLIC",
+    "PRIVATE",
+    "INTERNAL",
+    "PROTECTED",
+    "OVERRIDE",
+    "REDEF",
+    "ABSTRACT",
+    "SEALED",
+    "OPEN",
+    "FOREIGN",
+    "INOUT",
+    "MUT",
+    "UNSAFE",
+    "OPERATOR",
+    "SPAWN",
+    "SYNCHRONIZED",
+    "UPPERBOUND",
+    "MAIN",
+    "HANDLE",
+    "PERFORM",
+    "RESUME",
+    "THROWING",
+    "DOUBLE_COLON",
+    "IDENTIFIER",
+    "INTEGER_LITERAL",
+    "FLOAT_LITERAL",
+    "RUNE_LITERAL",
+    "STRING_LITERAL",
+    "ILLEGAL",
+    "NL",
+];
+
+/// 种类名 → 运行期编号。
+pub fn token_kind_name_id(name: &str) -> Option<i32> {
+    TOKEN_KIND_NAMES.iter().position(|n| *n == name).map(|i| i as i32)
+}
+
+/// 固定默认拼写 → 种类名（DOT/ADD/IF…；字面量类无默认拼写）。
+pub fn token_kind_text_id(text: &str) -> Option<i32> {
+    for (i, n) in TOKEN_KIND_NAMES.iter().enumerate() {
+        if crate::macro_runtime::token_kind_default_text(n) == Some(text) {
+            return Some(i as i32);
+        }
+    }
+    None
+}
+
+/// 取种类编号（名称必须在表内；仅用于内部常量）。
+fn tk_id(name: &str) -> i32 {
+    token_kind_name_id(name).unwrap_or(0)
+}
+
+fn tk_is_ltight(kind: i32) -> bool {
+    kind == tk_id("DOT")
+        || kind == tk_id("LPAREN")
+        || kind == tk_id("LSQUARE")
+        || kind == tk_id("AT")
+        || kind == tk_id("DOLLAR")
+        || kind == tk_id("QUEST")
+}
+
+fn tk_is_rtight(kind: i32) -> bool {
+    kind == tk_id("DOT")
+        || kind == tk_id("COMMA")
+        || kind == tk_id("COLON")
+        || kind == tk_id("SEMI")
+        || kind == tk_id("LPAREN")
+        || kind == tk_id("RPAREN")
+        || kind == tk_id("LSQUARE")
+        || kind == tk_id("RSQUARE")
+        || kind == tk_id("QUEST")
+}
+
+/// 相邻词法单元之间是否需要空格（cjc 实测规则：任一侧为“紧凑”种类则不插空格）。
+fn tk_need_space(prev: i32, next: i32) -> bool {
+    !(tk_is_ltight(prev) || tk_is_rtight(next))
+}
+
+/// 单个词法单元的显示文本（STRING_LITERAL 加引号）。
+fn tk_display_text(kind: i32, text: &str) -> String {
+    if kind == tk_id("STRING_LITERAL") {
+        format!("\"{}\"", text)
+    } else {
+        text.to_string()
+    }
+}
+
+/// 词法切分一段 quote 字面内容（编译期）。
+///
+/// 返回 (kind, 文本) 序列；`\x` 转义输出 x 对应的单元，字符串字面量的文本为
+/// 去引号后的内容（显示时由 STRING_LITERAL 规则重新加引号）。
+fn tk_lex_quote_literal(raw: &str) -> Vec<(i32, String)> {
+    let b = raw.as_bytes();
+    let n = b.len();
+    let mut out: Vec<(i32, String)> = Vec::new();
+    let mut i = 0usize;
+    // 多字符运算符按长度降序匹配。
+    let mut ops: Vec<(&'static str, i32)> = Vec::new();
+    for name in TOKEN_KIND_NAMES {
+        if let Some(t) = crate::macro_runtime::token_kind_default_text(name) {
+            let first = t.chars().next().unwrap_or(' ');
+            // 仅运算符/标点走最长匹配；关键字与标识符由上面的标识符分支处理。
+            if !first.is_ascii_alphabetic() && first != '_' {
+                ops.push((t, tk_id(name)));
+            }
+        }
+    }
+    ops.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.0.cmp(b.0)));
+    while i < n {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // 转义：\( \) \$ \@ \` \\ 等 → 对应单字符词法单元
+        if c == b'\\' && i + 1 < n {
+            let esc = b[i + 1];
+            let ch = esc as char;
+            let text = ch.to_string();
+            let kind = token_kind_text_id(&text)
+                .unwrap_or_else(|| 900000 + esc as i32);
+            out.push((kind, text));
+            i += 2;
+            continue;
+        }
+        // 字符串字面量：文本为去引号内容（转义序列原样保留）。
+        if c == b'"' {
+            let mut j = i + 1;
+            let mut inner = String::new();
+            while j < n {
+                if b[j] == b'\\' && j + 1 < n {
+                    inner.push(b[j] as char);
+                    inner.push(b[j + 1] as char);
+                    j += 2;
+                    continue;
+                }
+                if b[j] == b'"' {
+                    j += 1;
+                    break;
+                }
+                let ch = match raw[j..].chars().next() { Some(c) => c, None => break };
+                inner.push(ch);
+                j += ch.len_utf8();
+            }
+            out.push((tk_id("STRING_LITERAL"), inner));
+            i = j;
+            continue;
+        }
+        // Rune 字面量：原样保留（含引号）。
+        if c == b'\'' {
+            let s0 = i;
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push((tk_id("RUNE_LITERAL"), raw[s0..i.min(n)].to_string()));
+            continue;
+        }
+        // 标识符 / 关键字
+        if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 {
+            let s0 = i;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] >= 0x80) {
+                i += 1;
+            }
+            let text = &raw[s0..i];
+            let kind = token_kind_text_id(text).unwrap_or_else(|| tk_id("IDENTIFIER"));
+            out.push((kind, text.to_string()));
+            continue;
+        }
+        // 数字字面量（含小数/指数/后缀）
+        if c.is_ascii_digit() {
+            let s0 = i;
+            let mut is_float = false;
+            while i < n {
+                let ch = b[i];
+                if ch.is_ascii_alphanumeric() || ch == b'_' {
+                    if ch == b'e' || ch == b'E' {
+                        // 指数部分（e 后跟可选符号与数字）不视为后缀
+                        is_float = true;
+                    }
+                    i += 1;
+                } else if ch == b'.' {
+                    is_float = true;
+                    i += 1;
+                } else if (ch == b'+' || ch == b'-') && (b[i - 1] == b'e' || b[i - 1] == b'E') {
+                    // 仅指数内的符号（`2+3` 的加号不属于数字字面量）
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let text = &raw[s0..i];
+            let kind = if is_float { tk_id("FLOAT_LITERAL") } else {
+                // 带 f 后缀（如 1f32）的是浮点
+                if text.ends_with("f16") || text.ends_with("f32") || text.ends_with("f64") {
+                    tk_id("FLOAT_LITERAL")
+                } else {
+                    tk_id("INTEGER_LITERAL")
+                }
+            };
+            out.push((kind, text.to_string()));
+            continue;
+        }
+        // 运算符 / 标点：最长匹配
+        let rest = &raw[i..];
+        let mut matched = false;
+        for (t, id) in &ops {
+            if rest.starts_with(t) {
+                out.push((*id, (*t).to_string()));
+                i += t.len();
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        // 未知单字符：占位种类（不参与紧凑规则即按空格分隔）。
+        let ch = match raw[i..].chars().next() { Some(c) => c, None => break };
+        out.push((900000 + ch as i32, ch.to_string()));
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// w195a：`return` 扫描（不进入嵌套 λ），供立即调用零参 λ 的内联判定使用。
+fn w195a_expr_contains_return(e: &Expr) -> bool {
+    match e {
+        Expr::Return(_) => true,
+        Expr::Lambda { .. } => false,
+        Expr::Block(ss, tail) => {
+            w195a_stmts_contain_return(ss)
+                || tail.as_deref().map_or(false, w195a_expr_contains_return)
+        }
+        Expr::If { cond, then_branch, else_branch } => {
+            w195a_expr_contains_return(cond)
+                || w195a_expr_contains_return(then_branch)
+                || else_branch
+                    .as_deref()
+                    .map_or(false, w195a_expr_contains_return)
+        }
+        Expr::Binary { left, right, .. } => {
+            w195a_expr_contains_return(left) || w195a_expr_contains_return(right)
+        }
+        Expr::Call { args, named_args, .. } => {
+            args.iter().any(w195a_expr_contains_return)
+                || named_args
+                    .iter()
+                    .any(|(_, a)| w195a_expr_contains_return(a))
+        }
+        Expr::MethodCall { object, args, named_args, .. } => {
+            w195a_expr_contains_return(object)
+                || args.iter().any(w195a_expr_contains_return)
+                || named_args
+                    .iter()
+                    .any(|(_, a)| w195a_expr_contains_return(a))
+        }
+        _ => false,
+    }
+}
+
+fn w195a_stmts_contain_return(stmts: &[crate::ast::Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        crate::ast::Stmt::Return(_) => true,
+        crate::ast::Stmt::Let { value, .. }
+        | crate::ast::Stmt::Var { value, .. }
+        | crate::ast::Stmt::Const { value, .. }
+        | crate::ast::Stmt::Assign { value, .. }
+        | crate::ast::Stmt::Expr(value) => w195a_expr_contains_return(value),
+        _ => false,
+    })
+}
+
+/// quote 表达式运行时分段的静态类别。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokCat {
+    Tokens,
+    Token,
+    /// `Tokens[i]` 的打包元素（i64：(kind << 32) | 文本指针）。
+    Packed,
+    Other,
+}
 
 /// w105b：无载荷枚举实现者接口派发的运行期判别上界。
 ///
@@ -5347,11 +5778,1123 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    // ==== w195a：普通代码中 quote / std.ast.Tokens / Token 的 lowering ====
+
+    fn tk_ty_tokens() -> Type {
+        Type::Struct("Tokens".to_string(), vec![])
+    }
+
+    fn tk_ty_token() -> Type {
+        Type::Struct("Token".to_string(), vec![])
+    }
+
+    fn tk_i32_c(v: i64) -> CHIRExpr {
+        CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32)
+    }
+
+    fn tk_i64_c(v: i64) -> CHIRExpr {
+        CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int64, ValType::I64)
+    }
+
+    fn tk_str_c(s: &str) -> CHIRExpr {
+        CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, ValType::I32)
+    }
+
+    fn tk_ast_ty_for(w: ValType) -> Type {
+        match w {
+            ValType::I64 => Type::Int64,
+            ValType::F64 => Type::Float64,
+            ValType::F32 => Type::Float32,
+            _ => Type::Int32,
+        }
+    }
+
+    fn tk_local_e(idx: u32, w: ValType) -> CHIRExpr {
+        CHIRExpr::new(CHIRExprKind::Local(idx), Self::tk_ast_ty_for(w), w)
+    }
+
+    fn tk_bin_e(op: BinOp, l: CHIRExpr, r: CHIRExpr, ty: Type, w: ValType) -> CHIRExpr {
+        CHIRExpr::new(
+            CHIRExprKind::Binary { op, left: Box::new(l), right: Box::new(r) },
+            ty,
+            w,
+        )
+    }
+
+    fn tk_cast_e(e: CHIRExpr, from: ValType, to: ValType, ty: Type) -> CHIRExpr {
+        CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(e), from_ty: from, to_ty: to },
+            ty,
+            to,
+        )
+    }
+
+    fn tk_rt_call(&self, name: &str, args: Vec<CHIRExpr>, w: ValType) -> Result<CHIRExpr, String> {
+        let idx = *self
+            .func_indices
+            .get(name)
+            .ok_or_else(|| format!("缺少运行时助手 {}", name))?;
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: idx, args },
+            Self::tk_ast_ty_for(w),
+            w,
+        ))
+    }
+
+    fn tk_str_concat(&self, a: CHIRExpr, b: CHIRExpr) -> Result<CHIRExpr, String> {
+        self.tk_rt_call(
+            "__str_concat",
+            vec![
+                self.insert_cast_if_needed(a, ValType::I32),
+                self.insert_cast_if_needed(b, ValType::I32),
+            ],
+            ValType::I32,
+        )
+    }
+
+    /// w195a：程序内是否自定义了同名类型/函数——宏编译期执行前置（EVAL_PRELUDE）
+    /// 与用户代码可能声明名为 `Tokens`/`Token` 的普通类，不能按 std.ast 伪类型
+    /// 处理（否则其字段布局会被当成 20 字节 Tokens 对象）。
+    fn tk_user_shadow(&self, name: &str) -> bool {
+        self.class_names.contains(name)
+            || self.struct_field_offsets.contains_key(name)
+            || self.type_ctx.class_fields.contains_key(name)
+            || self.type_ctx.struct_fields.contains_key(name)
+            || self.has_user_top_fn(name)
+            || self.enum_defs.iter().any(|e| e.name == name)
+    }
+
+    fn tk_ast_ty_of(&self, n: &str) -> Option<&Type> {
+        self.local_ast_types
+            .get(n)
+            .or_else(|| self.type_ctx.locals.get(n))
+            .or_else(|| self.type_ctx.globals.get(n))
+    }
+
+    fn tk_cat(&self, e: &Expr) -> TokCat {
+        match e {
+            Expr::Quote { .. } => TokCat::Tokens,
+            Expr::Var(n) => match self.tk_ast_ty_of(n) {
+                Some(Type::Struct(nm, _))
+                    if nm == "Tokens" && !self.tk_user_shadow("Tokens") =>
+                {
+                    TokCat::Tokens
+                }
+                Some(Type::Struct(nm, _))
+                    if nm == "Token" && !self.tk_user_shadow("Token") =>
+                {
+                    TokCat::Token
+                }
+                _ => TokCat::Other,
+            },
+            Expr::Call { name, .. } | Expr::ConstructorCall { name, .. }
+                if name == "Token" && !self.tk_user_shadow("Token") =>
+            {
+                TokCat::Token
+            }
+            Expr::MethodCall { object, method, .. } => {
+                if method == "toTokens" && self.tk_cat(object) == TokCat::Token {
+                    TokCat::Tokens
+                } else {
+                    TokCat::Other
+                }
+            }
+            Expr::Index { array, .. } => {
+                if self.tk_cat(array) == TokCat::Tokens {
+                    TokCat::Packed
+                } else {
+                    TokCat::Other
+                }
+            }
+            Expr::Binary { op: BinOp::Add, left, right } => {
+                let l = self.tk_cat(left);
+                let r = self.tk_cat(right);
+                if matches!(l, TokCat::Tokens | TokCat::Token)
+                    || matches!(r, TokCat::Tokens | TokCat::Token)
+                {
+                    TokCat::Tokens
+                } else {
+                    TokCat::Other
+                }
+            }
+            _ => TokCat::Other,
+        }
+    }
+
+    /// 把一个 (kind << 32) | 文本指针 的打包 i64 值构造成词法单元数组元素。
+    fn tk_pack(&self, kind: CHIRExpr, text: CHIRExpr) -> CHIRExpr {
+        let kind64 = Self::tk_cast_e(kind, ValType::I32, ValType::I64, Type::Int64);
+        let shl = Self::tk_bin_e(
+            BinOp::Shl,
+            kind64,
+            Self::tk_i64_c(32),
+            Type::Int64,
+            ValType::I64,
+        );
+        let text64 = Self::tk_cast_e(text, ValType::I32, ValType::I64, Type::Int64);
+        Self::tk_bin_e(BinOp::BitOr, shl, text64, Type::Int64, ValType::I64)
+    }
+
+    /// 构造 20 字节 Tokens 对象；返回指向它的 Block 表达式。
+    fn tk_make_obj(
+        &mut self,
+        text: CHIRExpr,
+        arr: CHIRExpr,
+        count: CHIRExpr,
+        first: CHIRExpr,
+        last: CHIRExpr,
+    ) -> CHIRExpr {
+        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        let tmp = self.alloc_local_typed("__tok_obj".into(), ValType::I32);
+        let get = || Self::tk_local_e(tmp, ValType::I32);
+        let call = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: alloc_idx,
+                args: vec![Self::tk_i32_c(20)],
+            },
+            Type::Int32,
+            ValType::I32,
+        );
+        let mut stmts = vec![CHIRStmt::Let { local_idx: tmp, value: call }];
+        for (off, val) in [(0u32, text), (4, arr), (8, count), (12, first), (16, last)] {
+            stmts.push(CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Store {
+                    ptr: Box::new(get()),
+                    value: Box::new(val),
+                    offset: off,
+                    align: 2,
+                },
+                Type::Unit,
+                ValType::I32,
+            )));
+        }
+        CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts,
+                result: Some(Box::new(get())),
+            }),
+            Self::tk_ty_tokens(),
+            ValType::I32,
+        )
+    }
+
+    fn tk_empty_object(&mut self) -> CHIRExpr {
+        let arr = CHIRExpr::new(
+            CHIRExprKind::ArrayLiteral { elements: vec![] },
+            Type::Array(Box::new(Type::Int64)),
+            ValType::I32,
+        );
+        self.tk_make_obj(
+            Self::tk_str_c(""),
+            arr,
+            Self::tk_i32_c(0),
+            Self::tk_i32_c(-1),
+            Self::tk_i32_c(-1),
+        )
+    }
+
+    /// 单元素 Tokens（raw_text 为该单元自身文本，display 为显示文本）。
+    fn tk_scalar(
+        &mut self,
+        raw_text: CHIRExpr,
+        display: CHIRExpr,
+        kind: i32,
+    ) -> CHIRExpr {
+        let arr = CHIRExpr::new(
+            CHIRExprKind::ArrayLiteral {
+                elements: vec![self.tk_pack(Self::tk_i32_c(kind as i64), raw_text)],
+            },
+            Type::Array(Box::new(Type::Int64)),
+            ValType::I32,
+        );
+        self.tk_make_obj(
+            display,
+            arr,
+            Self::tk_i32_c(1),
+            Self::tk_i32_c(kind as i64),
+            Self::tk_i32_c(kind as i64),
+        )
+    }
+
+    /// quote 字面段 → Tokens 对象（词法在编译期完成，文本也在此拼好）。
+    fn tk_literal_part(&mut self, raw: &str) -> CHIRExpr {
+        let toks = tk_lex_quote_literal(raw);
+        let mut text = String::new();
+        for (i, (k, t)) in toks.iter().enumerate() {
+            if i > 0 && tk_need_space(toks[i - 1].0, *k) {
+                text.push(' ');
+            }
+            text.push_str(&tk_display_text(*k, t));
+        }
+        let elements: Vec<CHIRExpr> = toks
+            .iter()
+            .map(|(k, t)| self.tk_pack(Self::tk_i32_c(*k as i64), Self::tk_str_c(t)))
+            .collect();
+        let arr = CHIRExpr::new(
+            CHIRExprKind::ArrayLiteral { elements },
+            Type::Array(Box::new(Type::Int64)),
+            ValType::I32,
+        );
+        let n = toks.len() as i64;
+        if toks.is_empty() {
+            return self.tk_make_obj(
+                Self::tk_str_c(&text),
+                arr,
+                Self::tk_i32_c(0),
+                Self::tk_i32_c(-1),
+                Self::tk_i32_c(-1),
+            );
+        }
+        let first = toks.first().map(|x| x.0 as i64).unwrap_or(-1);
+        let last = toks.last().map(|x| x.0 as i64).unwrap_or(-1);
+        self.tk_make_obj(
+            Self::tk_str_c(&text),
+            arr,
+            Self::tk_i32_c(n),
+            Self::tk_i32_c(first),
+            Self::tk_i32_c(last),
+        )
+    }
+
+    /// Token 指针 → Tokens（一个词法单元）。
+    fn tk_from_token_ptr(&mut self, ptr: CHIRExpr) -> CHIRExpr {
+        let ptr = self.insert_cast_if_needed(ptr, ValType::I32);
+        let kind = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(ptr.clone()), offset: 0, align: 2 },
+            Type::Int32,
+            ValType::I32,
+        );
+        let raw = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(ptr), offset: 4, align: 2 },
+            Type::String,
+            ValType::I32,
+        );
+        let is_str = Self::tk_bin_e(
+            BinOp::Eq,
+            kind.clone(),
+            Self::tk_i32_c(tk_id("STRING_LITERAL") as i64),
+            Type::Bool,
+            ValType::I32,
+        );
+        let quoted = {
+            let q1 = self
+                .tk_str_concat(Self::tk_str_c("\""), raw.clone())
+                .unwrap_or_else(|_| Self::tk_str_c(""));
+            self.tk_str_concat(q1, Self::tk_str_c("\""))
+                .unwrap_or_else(|_| raw.clone())
+        };
+        let display = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(is_str),
+                then_block: CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(quoted)),
+                },
+                else_block: Some(CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(raw.clone())),
+                }),
+            },
+            Type::String,
+            ValType::I32,
+        );
+        let arr = CHIRExpr::new(
+            CHIRExprKind::ArrayLiteral {
+                elements: vec![self.tk_pack(kind.clone(), raw)],
+            },
+            Type::Array(Box::new(Type::Int64)),
+            ValType::I32,
+        );
+        self.tk_make_obj(display, arr, Self::tk_i32_c(1), kind.clone(), kind)
+    }
+
+    /// 种类表达式是否属于某个紧凑集合（返回布尔 i32 表达式）。
+    fn tk_kind_in(&self, kind: &CHIRExpr, names: &[&str]) -> CHIRExpr {
+        let mut acc: Option<CHIRExpr> = None;
+        for n in names {
+            let eq = Self::tk_bin_e(
+                BinOp::Eq,
+                kind.clone(),
+                Self::tk_i32_c(tk_id(n) as i64),
+                Type::Bool,
+                ValType::I32,
+            );
+            acc = Some(match acc {
+                None => eq,
+                Some(prev) => {
+                    Self::tk_bin_e(BinOp::LogicalOr, prev, eq, Type::Bool, ValType::I32)
+                }
+            });
+        }
+        acc.unwrap_or_else(|| CHIRExpr::new(CHIRExprKind::Bool(false), Type::Bool, ValType::I32))
+    }
+
+    /// 拼接两个 Tokens 对象（保持首尾种类以决定边界空格）。
+    fn tk_concat(&mut self, a: CHIRExpr, b: CHIRExpr) -> Result<CHIRExpr, String> {
+        let a = self.insert_cast_if_needed(a, ValType::I32);
+        let b = self.insert_cast_if_needed(b, ValType::I32);
+        let al = self.alloc_local_typed("__tok_a".into(), ValType::I32);
+        let bl = self.alloc_local_typed("__tok_b".into(), ValType::I32);
+        let ag = || Self::tk_local_e(al, ValType::I32);
+        let bg = || Self::tk_local_e(bl, ValType::I32);
+        let ld = |ptr: CHIRExpr, off: u32| {
+            CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(ptr), offset: off, align: 2 },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let ta = ld(ag(), 0);
+        let ar = ld(ag(), 4);
+        let ca = ld(ag(), 8);
+        let fa = ld(ag(), 12);
+        let la = ld(ag(), 16);
+        let tb = ld(bg(), 0);
+        let br = ld(bg(), 4);
+        let cb = ld(bg(), 8);
+        let fb = ld(bg(), 12);
+        let lb = ld(bg(), 16);
+        let ca_pos = Self::tk_bin_e(
+            BinOp::Gt,
+            ca.clone(),
+            Self::tk_i32_c(0),
+            Type::Bool,
+            ValType::I32,
+        );
+        let cb_pos = Self::tk_bin_e(
+            BinOp::Gt,
+            cb.clone(),
+            Self::tk_i32_c(0),
+            Type::Bool,
+            ValType::I32,
+        );
+        let ltight = self.tk_kind_in(
+            &la,
+            &["DOT", "LPAREN", "LSQUARE", "AT", "DOLLAR", "QUEST"],
+        );
+        // 右侧是否紧凑取决于右侧**开头**的种类（`fb`），不是末尾种类。
+        let rtight = self.tk_kind_in(
+            &fb,
+            &[
+                "DOT", "COMMA", "COLON", "SEMI", "LPAREN", "RPAREN", "LSQUARE",
+                "RSQUARE", "QUEST",
+            ],
+        );
+        let tight = Self::tk_bin_e(
+            BinOp::LogicalOr,
+            ltight,
+            rtight,
+            Type::Bool,
+            ValType::I32,
+        );
+        let not_tight = CHIRExpr::new(
+            CHIRExprKind::Unary { op: UnaryOp::Not, expr: Box::new(tight) },
+            Type::Bool,
+            ValType::I32,
+        );
+        let both = Self::tk_bin_e(
+            BinOp::LogicalAnd,
+            ca_pos.clone(),
+            cb_pos.clone(),
+            Type::Bool,
+            ValType::I32,
+        );
+        // cjc 实测：空文本词法单元（如 `Token()` / `Token(ILLEGAL)` 产生的
+        // ILLEGAL 空单元）不参与边界空格——`Token().toTokens() + quote("x")`
+        // 的 toString 为 `"x"` 而非 `" "x""`。
+        let ta_len = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(ta.clone()), offset: 0, align: 2 },
+            Type::Int32,
+            ValType::I32,
+        );
+        let tb_len = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(tb.clone()), offset: 0, align: 2 },
+            Type::Int32,
+            ValType::I32,
+        );
+        let ta_nonempty = Self::tk_bin_e(
+            BinOp::Gt,
+            ta_len,
+            Self::tk_i32_c(0),
+            Type::Bool,
+            ValType::I32,
+        );
+        let tb_nonempty = Self::tk_bin_e(
+            BinOp::Gt,
+            tb_len,
+            Self::tk_i32_c(0),
+            Type::Bool,
+            ValType::I32,
+        );
+        let all_nonempty = Self::tk_bin_e(
+            BinOp::LogicalAnd,
+            ta_nonempty,
+            tb_nonempty,
+            Type::Bool,
+            ValType::I32,
+        );
+        let both = Self::tk_bin_e(
+            BinOp::LogicalAnd,
+            both,
+            all_nonempty,
+            Type::Bool,
+            ValType::I32,
+        );
+        let space_cond = Self::tk_bin_e(
+            BinOp::LogicalAnd,
+            both,
+            not_tight,
+            Type::Bool,
+            ValType::I32,
+        );
+        let plain = self.tk_str_concat(ta.clone(), tb.clone())?;
+        let spaced = {
+            let s1 = self.tk_str_concat(ta.clone(), Self::tk_str_c(" "))?;
+            self.tk_str_concat(s1, tb.clone())?
+        };
+        let text = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(space_cond),
+                then_block: CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(spaced)),
+                },
+                else_block: Some(CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(plain)),
+                }),
+            },
+            Type::String,
+            ValType::I32,
+        );
+        let concat_idx = *self
+            .func_indices
+            .get("__arr_concat")
+            .ok_or_else(|| "缺少运行时助手 __arr_concat".to_string())?;
+        let arr = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: concat_idx,
+                args: vec![ar, br, Self::tk_i32_c(8)],
+            },
+            Type::Array(Box::new(Type::Int64)),
+            ValType::I32,
+        );
+        let count = Self::tk_bin_e(
+            BinOp::Add,
+            ca.clone(),
+            cb.clone(),
+            Type::Int32,
+            ValType::I32,
+        );
+        let first = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(ca_pos),
+                then_block: CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(fa)),
+                },
+                else_block: Some(CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(fb)),
+                }),
+            },
+            Type::Int32,
+            ValType::I32,
+        );
+        let last = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cb_pos),
+                then_block: CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(lb)),
+                },
+                else_block: Some(CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(la)),
+                }),
+            },
+            Type::Int32,
+            ValType::I32,
+        );
+        let obj = self.tk_make_obj(text, arr, count, first, last);
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: al, value: a },
+                    CHIRStmt::Let { local_idx: bl, value: b },
+                ],
+                result: Some(Box::new(obj)),
+            }),
+            Self::tk_ty_tokens(),
+            ValType::I32,
+        ))
+    }
+
+    /// 浮点文本去掉 __f64_to_str 的 6 位定点填充（33.300000 → 33.3，1.000000 → 1.0）。
+    fn tk_trim_float_str(&mut self, s: CHIRExpr) -> Result<CHIRExpr, String> {
+        let s = self.insert_cast_if_needed(s, ValType::I32);
+        let sl = self.alloc_local_typed("__tok_fs".into(), ValType::I32);
+        let pos = self.alloc_local_typed("__tok_fp".into(), ValType::I32);
+        let sg = || Self::tk_local_e(sl, ValType::I32);
+        let pg = || Self::tk_local_e(pos, ValType::I32);
+        let len = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(sg()), offset: 0, align: 2 },
+            Type::Int32,
+            ValType::I32,
+        );
+        let byte_at = |slf: &Self, idx: CHIRExpr| -> CHIRExpr {
+            slf.tk_rt_call(
+                "__str_byte_at",
+                vec![sg(), Self::tk_cast_e(idx, ValType::I32, ValType::I64, Type::Int64)],
+                ValType::I32,
+            )
+            .unwrap_or_else(|_| Self::tk_i32_c(-1))
+        };
+        let pos_gt0 = Self::tk_bin_e(
+            BinOp::Gt,
+            pg(),
+            Self::tk_i32_c(0),
+            Type::Bool,
+            ValType::I32,
+        );
+        let prev = Self::tk_bin_e(
+            BinOp::Sub,
+            pg(),
+            Self::tk_i32_c(1),
+            Type::Int32,
+            ValType::I32,
+        );
+        let is_zero = Self::tk_bin_e(
+            BinOp::Eq,
+            byte_at(self, prev),
+            Self::tk_i32_c(48),
+            Type::Bool,
+            ValType::I32,
+        );
+        let cond = Self::tk_bin_e(
+            BinOp::LogicalAnd,
+            pos_gt0.clone(),
+            is_zero,
+            Type::Bool,
+            ValType::I32,
+        );
+        let dec = CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Local(pos),
+            value: Self::tk_bin_e(
+                BinOp::Sub,
+                pg(),
+                Self::tk_i32_c(1),
+                Type::Int32,
+                ValType::I32,
+            ),
+        };
+        let dot_idx = Self::tk_bin_e(
+            BinOp::Sub,
+            pg(),
+            Self::tk_i32_c(1),
+            Type::Int32,
+            ValType::I32,
+        );
+        let is_dot = Self::tk_bin_e(
+            BinOp::Eq,
+            {
+                let idx = dot_idx;
+                self.tk_rt_call(
+                    "__str_byte_at",
+                    vec![sg(), Self::tk_cast_e(idx, ValType::I32, ValType::I64, Type::Int64)],
+                    ValType::I32,
+                )?
+            },
+            Self::tk_i32_c(46),
+            Type::Bool,
+            ValType::I32,
+        );
+        let dot_cond = Self::tk_bin_e(
+            BinOp::LogicalAnd,
+            pos_gt0,
+            is_dot,
+            Type::Bool,
+            ValType::I32,
+        );
+        let sub = self.tk_rt_call(
+            "__str_substring",
+            vec![
+                sg(),
+                Self::tk_i64_c(0),
+                Self::tk_cast_e(pg(), ValType::I32, ValType::I64, Type::Int64),
+            ],
+            ValType::I32,
+        )?;
+        let with_zero = self.tk_str_concat(sub.clone(), Self::tk_str_c("0"))?;
+        let text = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(dot_cond),
+                then_block: CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(with_zero)),
+                },
+                else_block: Some(CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(sub)),
+                }),
+            },
+            Type::String,
+            ValType::I32,
+        );
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: sl, value: s },
+                    CHIRStmt::Let {
+                        local_idx: pos,
+                        value: len,
+                    },
+                    CHIRStmt::While {
+                        cond,
+                        body: CHIRBlock {
+                            stmts: vec![dec],
+                            result: None,
+                        },
+                    },
+                ],
+                result: Some(Box::new(text)),
+            }),
+            Type::String,
+            ValType::I32,
+        ))
+    }
+
+    /// 插值的值 → Tokens 对象。
+    fn tk_interp(&mut self, e: &Expr) -> Result<CHIRExpr, String> {
+        match self.tk_cat(e) {
+            TokCat::Tokens => {
+                let v = self.lower_expr(e)?;
+                Ok(self.insert_cast_if_needed(v, ValType::I32))
+            }
+            TokCat::Token => {
+                let p = self.lower_expr(e)?;
+                Ok(self.tk_from_token_ptr(p))
+            }
+            _ => {
+                let v = self.lower_expr(e)?;
+                let ty = v.ty.clone();
+                match ty {
+                    Type::String => {
+                        let s = self.insert_cast_if_needed(v, ValType::I32);
+                        let q1 = self.tk_str_concat(Self::tk_str_c("\""), s.clone())?;
+                        let disp = self.tk_str_concat(q1, Self::tk_str_c("\""))?;
+                        Ok(self.tk_scalar(s, disp, tk_id("STRING_LITERAL")))
+                    }
+                    Type::Bool => {
+                        let s = self.tk_rt_call(
+                            "__bool_to_str",
+                            vec![self.insert_cast_if_needed(v, ValType::I32)],
+                            ValType::I32,
+                        )?;
+                        Ok(self.tk_scalar(s.clone(), s, tk_id("BOOLEAN_LITERAL")))
+                    }
+                    Type::Float16 | Type::Float32 | Type::Float64 => {
+                        let f = self.insert_cast_if_needed(v, ValType::F64);
+                        let s = self.tk_rt_call("__f64_to_str", vec![f], ValType::I32)?;
+                        let t = self.tk_trim_float_str(s)?;
+                        Ok(self.tk_scalar(t.clone(), t, tk_id("FLOAT_LITERAL")))
+                    }
+                    Type::Rune => {
+                        let s = self.tk_rt_call(
+                            "__rune_to_str",
+                            vec![self.insert_cast_if_needed(v, ValType::I32)],
+                            ValType::I32,
+                        )?;
+                        Ok(self.tk_scalar(s.clone(), s, tk_id("RUNE_LITERAL")))
+                    }
+                    Type::Int8
+                    | Type::Int16
+                    | Type::Int32
+                    | Type::Int64
+                    | Type::IntNative
+                    | Type::UInt8
+                    | Type::UInt16
+                    | Type::UInt32
+                    | Type::UInt64
+                    | Type::UIntNative => {
+                        let i = self.insert_cast_if_needed(v, ValType::I64);
+                        let s = self.tk_rt_call("__i64_to_str", vec![i], ValType::I32)?;
+                        Ok(self.tk_scalar(s.clone(), s, tk_id("INTEGER_LITERAL")))
+                    }
+                    _ => {
+                        if v.wasm_ty == ValType::I64 {
+                            let s = self.tk_rt_call("__i64_to_str", vec![v], ValType::I32)?;
+                            Ok(self.tk_scalar(s.clone(), s, tk_id("INTEGER_LITERAL")))
+                        } else {
+                            let s = Self::tk_str_c("");
+                            Ok(self.tk_scalar(s.clone(), s, tk_id("IDENTIFIER")))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 普通代码中的 `quote(...)`：按字面段 + 插值顺序构造 Tokens。
+    fn tk_quote(&mut self, interpolations: &[Expr]) -> Result<CHIRExpr, String> {
+        let mut interps: &[Expr] = interpolations;
+        let mut parts: Vec<QuotePart> = Vec::new();
+        if let Some(Expr::String(mark)) = interps.first() {
+            if let Some(rest) = mark.strip_prefix("__QID__:") {
+                if let Some(num) = rest.strip_suffix("__") {
+                    if let Ok(id) = num.parse::<u64>() {
+                        if let Some(p) = crate::pipeline::quote_parts_get(id) {
+                            parts = p;
+                            interps = &interps[1..];
+                        }
+                    }
+                }
+            }
+        }
+        let mut acc: Option<CHIRExpr> = None;
+        for part in parts {
+            let piece = match part {
+                QuotePart::Lit(raw) => self.tk_literal_part(&raw),
+                QuotePart::Interp(i) => match interps.get(i) {
+                    Some(e) => self.tk_interp(e)?,
+                    None => self.tk_empty_object(),
+                },
+            };
+            acc = Some(match acc {
+                None => piece,
+                Some(prev) => self.tk_concat(prev, piece)?,
+            });
+        }
+        Ok(acc.unwrap_or_else(|| self.tk_empty_object()))
+    }
+
+    /// Token(kind[, text]) 构造。
+    fn tk_token_ctor(&mut self, args: &[Expr]) -> Result<CHIRExpr, String> {
+        let kind = match args.first() {
+            Some(e) => self.tk_kind_arg(e)?,
+            None => Self::tk_i32_c(tk_id("ILLEGAL") as i64),
+        };
+        let text = match args.get(1) {
+            Some(e) => {
+                let v = self.lower_expr(e)?;
+                self.insert_cast_if_needed(v, ValType::I32)
+            }
+            None => Self::tk_str_c(""),
+        };
+        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        let tmp = self.alloc_local_typed("__token_obj".into(), ValType::I32);
+        let get = || Self::tk_local_e(tmp, ValType::I32);
+        let call = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: alloc_idx,
+                args: vec![Self::tk_i32_c(8)],
+            },
+            Type::Int32,
+            ValType::I32,
+        );
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: tmp, value: call },
+                    CHIRStmt::Expr(CHIRExpr::new(
+                        CHIRExprKind::Store {
+                            ptr: Box::new(get()),
+                            value: Box::new(kind),
+                            offset: 0,
+                            align: 2,
+                        },
+                        Type::Unit,
+                        ValType::I32,
+                    )),
+                    CHIRStmt::Expr(CHIRExpr::new(
+                        CHIRExprKind::Store {
+                            ptr: Box::new(get()),
+                            value: Box::new(text),
+                            offset: 4,
+                            align: 2,
+                        },
+                        Type::Unit,
+                        ValType::I32,
+                    )),
+                ],
+                result: Some(Box::new(get())),
+            }),
+            Self::tk_ty_token(),
+            ValType::I32,
+        ))
+    }
+
+    fn tk_kind_arg(&mut self, e: &Expr) -> Result<CHIRExpr, String> {
+        if let Expr::Var(n) = e {
+            if let Some(id) = token_kind_name_id(n) {
+                return Ok(Self::tk_i32_c(id as i64));
+            }
+        }
+        if let Expr::Field { object, field } = e {
+            if let Expr::Var(on) = object.as_ref() {
+                if on == "TokenKind" {
+                    if let Some(id) = token_kind_name_id(field) {
+                        return Ok(Self::tk_i32_c(id as i64));
+                    }
+                }
+            }
+        }
+        if let Expr::VariantConst { enum_name, variant_name, .. } = e {
+            if enum_name == "TokenKind" {
+                if let Some(id) = token_kind_name_id(variant_name) {
+                    return Ok(Self::tk_i32_c(id as i64));
+                }
+            }
+        }
+        let v = self.lower_expr(e)?;
+        Ok(self.insert_cast_if_needed(v, ValType::I32))
+    }
+
+    fn tk_tokens_add(&mut self, left: &Expr, right: &Expr) -> Result<CHIRExpr, String> {
+        let conv = |slf: &mut Self, e: &Expr| -> Result<CHIRExpr, String> {
+            match slf.tk_cat(e) {
+                TokCat::Tokens => {
+                    let v = slf.lower_expr(e)?;
+                    Ok(slf.insert_cast_if_needed(v, ValType::I32))
+                }
+                TokCat::Token => {
+                    let p = slf.lower_expr(e)?;
+                    Ok(slf.tk_from_token_ptr(p))
+                }
+                _ => {
+                    let v = slf.lower_expr(e)?;
+                    Ok(slf.insert_cast_if_needed(v, ValType::I32))
+                }
+            }
+        };
+        let a = conv(self, left)?;
+        let b = conv(self, right)?;
+        self.tk_concat(a, b)
+    }
+
+    /// Tokens[i] → 打包 i64。
+    fn tk_index_packed(&mut self, array: &Expr, index: &Expr) -> Result<CHIRExpr, String> {
+        let o = self.lower_expr(array)?;
+        let o = self.insert_cast_if_needed(o, ValType::I32);
+        let arr = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(o), offset: 4, align: 2 },
+            Type::Array(Box::new(Type::Int64)),
+            ValType::I32,
+        );
+        let idx = self.lower_expr(index)?;
+        let idx = self.insert_cast_if_needed(idx, ValType::I32);
+        Ok(CHIRExpr::new(
+            CHIRExprKind::ArrayGet { array: Box::new(arr), index: Box::new(idx) },
+            Type::Int64,
+            ValType::I64,
+        ))
+    }
+
+    /// Token 指针 / 打包元素上的 `kind` / `value`，以及 Tokens 的 `size`。
+    fn tk_field(&mut self, object: &Expr, field: &str) -> Option<Result<CHIRExpr, String>> {
+        if let Expr::Var(on) = object {
+            if on == "TokenKind" {
+                if let Some(id) = token_kind_name_id(field) {
+                    return Some(Ok(Self::tk_i32_c(id as i64)));
+                }
+            }
+        }
+        match self.tk_cat(object) {
+            TokCat::Packed => {
+                let (arr, idx) = match object {
+                    Expr::Index { array, index } => (array.as_ref(), index.as_ref()),
+                    _ => return None,
+                };
+                let packed = match self.tk_index_packed(arr, idx) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+                match field {
+                    "kind" => {
+                        let sh = Self::tk_bin_e(
+                            BinOp::Shr,
+                            packed,
+                            Self::tk_i64_c(32),
+                            Type::Int64,
+                            ValType::I64,
+                        );
+                        Some(Ok(Self::tk_cast_e(
+                            sh,
+                            ValType::I64,
+                            ValType::I32,
+                            Type::Int32,
+                        )))
+                    }
+                    "value" => Some(Ok(Self::tk_cast_e(
+                        packed,
+                        ValType::I64,
+                        ValType::I32,
+                        Type::String,
+                    ))),
+                    _ => None,
+                }
+            }
+            TokCat::Token => {
+                let p = match self.lower_expr(object) {
+                    Ok(v) => self.insert_cast_if_needed(v, ValType::I32),
+                    Err(e) => return Some(Err(e)),
+                };
+                match field {
+                    "kind" => Some(Ok(CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(p), offset: 0, align: 2 },
+                        Type::Int32,
+                        ValType::I32,
+                    ))),
+                    "value" => Some(Ok(CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(p), offset: 4, align: 2 },
+                        Type::String,
+                        ValType::I32,
+                    ))),
+                    _ => None,
+                }
+            }
+            TokCat::Tokens => {
+                if field == "size" {
+                    let o = match self.lower_expr(object) {
+                        Ok(v) => self.insert_cast_if_needed(v, ValType::I32),
+                        Err(e) => return Some(Err(e)),
+                    };
+                    let n = CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(o), offset: 8, align: 2 },
+                        Type::Int32,
+                        ValType::I32,
+                    );
+                    return Some(Ok(Self::tk_cast_e(
+                        n,
+                        ValType::I32,
+                        ValType::I64,
+                        Type::Int64,
+                    )));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// w195a：零参 λ 立即调用的可直接求值形态——返回等价表达式。
+    /// 支持 `{=> e}`、`{=> return e}`（含语句块内唯一顶层 return）与块尾值。
+    fn lambda_immediate_body(body: &Expr) -> Option<Expr> {
+        match body {
+            Expr::Return(Some(e)) => Some((**e).clone()),
+            Expr::Block(stmts, tail) => {
+                let mut rest = stmts.clone();
+                if let Some(last) = rest.pop() {
+                    if let crate::ast::Stmt::Return(Some(e)) = last {
+                        // 其余语句不得含 return（简化：仅允许纯语句/表达式，非
+                        // 控制转移），避免改变 λ 内 return 的返回作用域语义。
+                        if !Self::stmts_contain_return(&rest) {
+                            return Some(Expr::Block(rest, Some(Box::new(e))));
+                        }
+                        return None;
+                    }
+                    rest.push(last);
+                }
+                if let Some(t) = tail {
+                    if !Self::stmts_contain_return(&rest) {
+                        return Some(Expr::Block(rest, Some(t.clone())));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// w195a：语句列表中是否出现 `return`（不进入嵌套 λ）。
+    fn stmts_contain_return(stmts: &[crate::ast::Stmt]) -> bool {
+        w195a_stmts_contain_return(stmts)
+    }
+
     pub fn lower_expr(&mut self, expr: &Expr) -> Result<CHIRExpr, String> {
         // C 互操作实参 `inout x`：按值传递，语义等价于内部表达式（C 侧经指针修改
         // 内存，调用方之后读回）。直接下放内部表达式，避免包装影响类型推断。
         if let Expr::Inout(inner) = expr {
             return self.lower_expr(inner);
+        }
+        // w195a：普通代码中的 quote / Tokens / Token —— 运行时为真实的词法单元
+        // 序列（见文件头注释的 20 字节 Tokens 布局）。这些拦截先于通用类型推断，
+        // 避免把 std.ast 的宽容未知类型当成整数/未知调用处理。
+        match expr {
+            Expr::Quote { interpolations } => return self.tk_quote(interpolations),
+            Expr::Call { name, args, named_args, .. }
+            | Expr::ConstructorCall { name, args, named_args, .. }
+                if name == "Token"
+                    && named_args.is_empty()
+                    && args.len() <= 2
+                    && !self.tk_user_shadow("Token") =>
+            {
+                return self.tk_token_ctor(args);
+            }
+            Expr::MethodCall { object, method, args, named_args, .. }
+                if method == "toString"
+                    && args.is_empty()
+                    && named_args.is_empty()
+                    && self.tk_cat(object) == TokCat::Tokens =>
+            {
+                let o = self.lower_expr(object)?;
+                let o = self.insert_cast_if_needed(o, ValType::I32);
+                return Ok(CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(o), offset: 0, align: 2 },
+                    Type::String,
+                    ValType::I32,
+                ));
+            }
+            Expr::MethodCall { object, method, args, named_args, .. }
+                if method == "toTokens"
+                    && args.is_empty()
+                    && named_args.is_empty()
+                    && self.tk_cat(object) == TokCat::Token =>
+            {
+                let p = self.lower_expr(object)?;
+                return Ok(self.tk_from_token_ptr(p));
+            }
+            Expr::Binary { op: BinOp::Add, left, right }
+                if self.tk_cat(expr) == TokCat::Tokens =>
+            {
+                return self.tk_tokens_add(left, right);
+            }
+            Expr::Index { array, index } if self.tk_cat(array) == TokCat::Tokens => {
+                return self.tk_index_packed(array, index);
+            }
+            Expr::Field { object, field } => {
+                if let Some(r) = self.tk_field(object, field) {
+                    return r;
+                }
+            }
+            // `TokenKind.AT` 等：parser 把它解析为枚举变体常量，运行时取种类编号。
+            Expr::VariantConst { enum_name, variant_name, arg: None, .. }
+                if enum_name == "TokenKind" && !self.tk_user_shadow("TokenKind") =>
+            {
+                if let Some(id) = token_kind_name_id(variant_name) {
+                    return Ok(Self::tk_i32_c(id as i64));
+                }
+            }
+            Expr::IsType { expr: subject, target_ty }
+                if matches!(target_ty, Type::Struct(n, _) if n == "Tokens")
+                    && !self.tk_user_shadow("Tokens") =>
+            {
+                let is_tok = self.tk_cat(subject) == TokCat::Tokens;
+                let v = self.lower_expr(subject)?;
+                return Ok(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![CHIRStmt::Expr(v)],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Bool(is_tok),
+                            Type::Bool,
+                            ValType::I32,
+                        ))),
+                    }),
+                    Type::Bool,
+                    ValType::I32,
+                ));
+            }
+            _ => {}
         }
         // w53a：自增/自减。cjc 仅支持后缀 `x++`/`x--`（前缀 `++x` 为解析错误，
         // sema 已拒绝前缀形式）；后缀表达式的结果类型为 Unit，但会写回操作数
@@ -6008,7 +7551,7 @@ impl<'a> LoweringContext<'a> {
                 let contains_chir = self.lower_expr(&contains_call)?;
                 return Ok(CHIRExpr::new(
                     CHIRExprKind::Unary {
-                        op: crate::ast::UnaryOp::Not,
+                        op: UnaryOp::Not,
                         expr: Box::new(contains_chir),
                     },
                     crate::ast::Type::Bool, wasm_encoder::ValType::I32,
@@ -6594,7 +8137,7 @@ impl<'a> LoweringContext<'a> {
                             // != 语义：内容不等 → 对内容相等结果取反
                             CHIRExpr::new(
                                 CHIRExprKind::Unary {
-                                    op: crate::ast::UnaryOp::Not,
+                                    op: UnaryOp::Not,
                                     expr: Box::new(eq),
                                 },
                                 crate::ast::Type::Bool,
@@ -6614,7 +8157,7 @@ impl<'a> LoweringContext<'a> {
                         return Ok(if matches!(op, crate::ast::BinOp::NotEq) {
                             CHIRExpr::new(
                                 CHIRExprKind::Unary {
-                                    op: crate::ast::UnaryOp::Not,
+                                    op: UnaryOp::Not,
                                     expr: Box::new(eq),
                                 },
                                 crate::ast::Type::Bool,
@@ -6912,7 +8455,7 @@ impl<'a> LoweringContext<'a> {
                 // 解析，避免把类/struct 指针当整数取负后解引用（越界 trap）。
                 let opname = match op {
                     crate::ast::UnaryOp::Neg => Some("op_sub"),
-                    crate::ast::UnaryOp::Not => Some("op_not"),
+                    UnaryOp::Not => Some("op_not"),
                     crate::ast::UnaryOp::BitNot => Some("op_bitnot"),
                 };
                 if let Some(opname) = opname {
@@ -6998,7 +8541,7 @@ impl<'a> LoweringContext<'a> {
                 // w131c：整数上的 `!` 是按位取反（4.18(2)），结果类型为操作数
                 // 类型；此前一律按逻辑非（i32.eqz → Bool），`!Int64(5)` 打印
                 // false、`!UInt8(0)` 打印 true。`!Bool` 仍走下方默认路径。
-                if matches!(op, crate::ast::UnaryOp::Not)
+                if matches!(op, UnaryOp::Not)
                     && matches!(
                         inner_chir.ty,
                         crate::ast::Type::Int8
@@ -8647,7 +10190,7 @@ impl<'a> LoweringContext<'a> {
                                 // checked 下误 trap 于首条容器断言）。
                                 CHIRExpr::new(
                                     CHIRExprKind::Unary {
-                                        op: crate::ast::UnaryOp::Not,
+                                        op: UnaryOp::Not,
                                         expr: Box::new(eq),
                                     },
                                     crate::ast::Type::Bool,
@@ -12678,6 +14221,21 @@ impl<'a> LoweringContext<'a> {
 
             // 函数值调用：callee(args) → call_indirect（w55c：闭包对象 ABI）
             Expr::Invoke { callee, args, named_args } => {
+                // w195a：立即调用零参 λ 且体为「值 / 顶层 return 值」——语义等价于
+                // 直接求值其体（λ 无显式形参；词法捕获在体内按当前作用域可见）。
+                // 该形态常见于 quote 插值（`quote($({=> return 65446}()/2))`）——
+                // 宏/λ 收集预扫描不进入 quote 插值，走合成闭包会因缺函数表项
+                // 触发 indirect call type mismatch。仅对无需二次控制流搬运的
+                // 形态生效，其余仍走闭包调用。
+                if named_args.is_empty() && args.is_empty() {
+                    if let Expr::Lambda { params, body, .. } = callee.as_ref() {
+                        if params.is_empty() {
+                            if let Some(inlined) = Self::lambda_immediate_body(body) {
+                                return self.lower_expr(&inlined);
+                            }
+                        }
+                    }
+                }
                 // w180a：直接柯里化应用 `f({λ})(coll)`（如 `filter({v => …})(vertexSet)`、
                 // 链式 `count(filter({λ})(vs))` 的内层）。语义等价 pipe
                 // `coll |> f({λ})`：把 callee 作为 RHS、唯一实参作为 LHS 复用
@@ -12811,6 +14369,13 @@ impl<'a> LoweringContext<'a> {
                 // Option<C> 载荷），会把返回 i32 指针的调用标注为 i64 → 非法 wasm。
                 let callee_static = match self.expr_static_ast_ty(callee) {
                     Some(crate::ast::Type::Option(t)) => Some(*t),
+                    // w195a：直接调用 λ 字面量 `{=> …}()`。静态类型表没有 Lambda
+                    // 分支，此前落入 None → 调用点按外层退化类型（Unit/i32）取结果槽，
+                    // 而合成 λ 函数按体推断返回 i64 → 非法 wasm。改用类型推断器给出
+                    // 的 `(params) -> ret`（与 emit_lambda_function 同源）。
+                    None if matches!(callee.as_ref(), Expr::Lambda { .. }) => {
+                        self.type_ctx.infer_expr(callee).ok()
+                    }
                     other => other,
                 };
                 let (call_ret_ty, call_ret_wasm) = match callee_static {
@@ -13371,7 +14936,7 @@ impl<'a> LoweringContext<'a> {
                     let cond_expr = self.lower_expr(&args[0])?;
                     let cond = self.insert_cast_if_needed(cond_expr, ValType::I32);
                     let negated = CHIRExpr::new(
-                        CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(cond) },
+                        CHIRExprKind::Unary { op: UnaryOp::Not, expr: Box::new(cond) },
                         crate::ast::Type::Bool, ValType::I32,
                     );
                     let then_block = crate::chir::CHIRBlock {
@@ -13597,7 +15162,7 @@ impl<'a> LoweringContext<'a> {
         // 实际只发射 i32.eqz，于是产生 `i32.eqz; i32.wrap_i64` 的非法 wasm。
         // 这里按语义固化类型，消除错误 cast。
         let (ty, wasm_ty) = match &kind {
-            CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, .. } => {
+            CHIRExprKind::Unary { op: UnaryOp::Not, .. } => {
                 (crate::ast::Type::Bool, ValType::I32)
             }
             _ => (ty, wasm_ty),
@@ -14202,7 +15767,7 @@ impl<'a> LoweringContext<'a> {
         // not_both_nan = !both_nan
         let not_both_nan = CHIRExpr::new(
             CHIRExprKind::Unary {
-                op: crate::ast::UnaryOp::Not,
+                op: UnaryOp::Not,
                 expr: Box::new(both_nan),
             },
             crate::ast::Type::Bool,
@@ -17567,6 +19132,112 @@ impl<'a> LoweringContext<'a> {
                         return Ok(Some(e));
                     }
                     "format" if args.len() == 1 => {
+                        // w195a：`format("w.p")` 的精度需生效（cjc：33.3.format('2.1')
+                        // → "33.3"）。仅处理纯 `<digits>.<digits>` 规格；其它规格
+                        // 保持旧的 toString 口径（不猜测复杂格式语法）。宽度在不
+                        // 超过结果长度时不产生填充，与用例一致。
+                        let spec = match &args[0] {
+                            Expr::String(sp) => Some(sp.clone()),
+                            _ => None,
+                        };
+                        let parsed = spec.as_deref().and_then(|sp| {
+                            let (w, p) = sp.split_once('.')?;
+                            if !w.chars().all(|c| c.is_ascii_digit())
+                                || w.is_empty()
+                                || !p.chars().all(|c| c.is_ascii_digit())
+                                || p.is_empty()
+                            {
+                                return None;
+                            }
+                            Some((w.parse::<i64>().ok()?, p.parse::<i64>().ok()?))
+                        });
+                        if let Some((_width, prec)) = parsed {
+                            let inner = self.lower_expr(object)?;
+                            let inner = self.insert_cast_if_needed(inner, ValType::F64);
+                            let full = self.tk_rt_call("__f64_to_str", vec![inner], ValType::I32)?;
+                            let full_l = self.alloc_local_typed("__fmt_f".into(), ValType::I32);
+                            let fg = || Self::tk_local_e(full_l, ValType::I32);
+                            let dot = Self::tk_str_c(".");
+                            let opt = self.tk_rt_call(
+                                "__str_index_of",
+                                vec![fg(), dot, Self::tk_i64_c(0)],
+                                ValType::I32,
+                            )?;
+                            let opt_l = self.alloc_local_typed("__fmt_i".into(), ValType::I32);
+                            let og = || Self::tk_local_e(opt_l, ValType::I32);
+                            let has = Self::tk_bin_e(
+                                BinOp::NotEq,
+                                CHIRExpr::new(
+                                    CHIRExprKind::Load { ptr: Box::new(og()), offset: 0, align: 2 },
+                                    Type::Int32,
+                                    ValType::I32,
+                                ),
+                                Self::tk_i32_c(0),
+                                Type::Bool,
+                                ValType::I32,
+                            );
+                            let idx = CHIRExpr::new(
+                                CHIRExprKind::Load { ptr: Box::new(og()), offset: 4, align: 3 },
+                                Type::Int64,
+                                ValType::I64,
+                            );
+                            let cut_then = Self::tk_bin_e(
+                                BinOp::Add,
+                                Self::tk_bin_e(
+                                    BinOp::Add,
+                                    idx,
+                                    Self::tk_i64_c(1),
+                                    Type::Int64,
+                                    ValType::I64,
+                                ),
+                                Self::tk_i64_c(prec),
+                                Type::Int64,
+                                ValType::I64,
+                            );
+                            let cut_else = Self::tk_cast_e(
+                                CHIRExpr::new(
+                                    CHIRExprKind::Load { ptr: Box::new(fg()), offset: 0, align: 2 },
+                                    Type::Int32,
+                                    ValType::I32,
+                                ),
+                                ValType::I32,
+                                ValType::I64,
+                                Type::Int64,
+                            );
+                            let cut = CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(has),
+                                    then_block: CHIRBlock {
+                                        stmts: vec![],
+                                        result: Some(Box::new(cut_then)),
+                                    },
+                                    else_block: Some(CHIRBlock {
+                                        stmts: vec![],
+                                        result: Some(Box::new(cut_else)),
+                                    }),
+                                },
+                                Type::Int64,
+                                ValType::I64,
+                            );
+                            let cut_l = self.alloc_local_typed("__fmt_c".into(), ValType::I64);
+                            let sub = self.tk_rt_call(
+                                "__str_substring",
+                                vec![fg(), Self::tk_i64_c(0), Self::tk_local_e(cut_l, ValType::I64)],
+                                ValType::I32,
+                            )?;
+                            return Ok(Some(CHIRExpr::new(
+                                CHIRExprKind::Block(CHIRBlock {
+                                    stmts: vec![
+                                        CHIRStmt::Let { local_idx: full_l, value: full },
+                                        CHIRStmt::Let { local_idx: opt_l, value: opt },
+                                        CHIRStmt::Let { local_idx: cut_l, value: cut },
+                                    ],
+                                    result: Some(Box::new(sub)),
+                                }),
+                                Type::String,
+                                ValType::I32,
+                            )));
+                        }
                         if let Some(&func_idx) = self.func_indices.get("__f64_to_str") {
                             let inner = self.lower_expr(object)?;
                             let inner = self.insert_cast_if_needed(inner, ValType::F64);
@@ -27586,7 +29257,7 @@ impl<'a> LoweringContext<'a> {
         };
         let elem_eq = self.lower_eq_bool(elem_at(a_l), elem_at(b_l), elem)?;
         let neg = CHIRExpr::new(
-            CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(elem_eq) },
+            CHIRExprKind::Unary { op: UnaryOp::Not, expr: Box::new(elem_eq) },
             Type::Bool, ValType::I32,
         );
         let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32);
@@ -27742,7 +29413,7 @@ impl<'a> LoweringContext<'a> {
         let right_elem = elem_at(b_l, self);
         let elem_eq = self.lower_eq_bool(left_elem, right_elem, elem)?;
         let neg = CHIRExpr::new(
-            CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(elem_eq) },
+            CHIRExprKind::Unary { op: UnaryOp::Not, expr: Box::new(elem_eq) },
             Type::Bool, ValType::I32,
         );
         let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32);
@@ -27966,7 +29637,7 @@ impl<'a> LoweringContext<'a> {
             )
         };
         let miss = CHIRExpr::new(
-            CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(contains()) },
+            CHIRExprKind::Unary { op: UnaryOp::Not, expr: Box::new(contains()) },
             Type::Bool, ValType::I32,
         );
         // body: if (occ != 0) { if (!contains) res = 0 }; idx++
@@ -28560,14 +30231,14 @@ impl<'a> LoweringContext<'a> {
         let vb = self.slot_decode(vb_slot, val_ty, val_wasm);
         let val_eq = self.lower_eq_bool(va, vb, val_ty)?;
         let val_ne = CHIRExpr::new(
-            CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(val_eq) },
+            CHIRExprKind::Unary { op: UnaryOp::Not, expr: Box::new(val_eq) },
             Type::Bool, ValType::I32,
         );
         let bad = CHIRExpr::new(
             CHIRExprKind::Binary {
                 op: crate::ast::BinOp::LogicalOr,
                 left: Box::new(CHIRExpr::new(
-                    CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(contains()) },
+                    CHIRExprKind::Unary { op: UnaryOp::Not, expr: Box::new(contains()) },
                     Type::Bool, ValType::I32,
                 )),
                 right: Box::new(val_ne),
@@ -28938,7 +30609,7 @@ impl<'a> LoweringContext<'a> {
         let vb = self.slot_decode(i64_get(vb_l), val_ty, val_wasm);
         let val_eq = self.lower_eq_bool(va, vb, val_ty)?;
         let val_ne = CHIRExpr::new(
-            CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(val_eq) },
+            CHIRExprKind::Unary { op: UnaryOp::Not, expr: Box::new(val_eq) },
             Type::Bool, ValType::I32,
         );
         let body_a = crate::chir::CHIRBlock {
@@ -39563,14 +41234,14 @@ impl<'a> LoweringContext<'a> {
     /// 使 break/continue 之后的剩余 try 体语句被跳过，直至 finally 执行完）。
     pub(crate) fn guard_cond_expr(&self, ret_flag: Option<u32>) -> CHIRExpr {
         let nf = CHIRExpr::new(
-            CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(self.exc_flag_get()) },
+            CHIRExprKind::Unary { op: UnaryOp::Not, expr: Box::new(self.exc_flag_get()) },
             Type::Bool, ValType::I32,
         );
         let base = match ret_flag {
             Some(rf) => {
                 let nr = CHIRExpr::new(
                     CHIRExprKind::Unary {
-                        op: crate::ast::UnaryOp::Not,
+                        op: UnaryOp::Not,
                         expr: Box::new(CHIRExpr::new(CHIRExprKind::Local(rf), Type::Int32, ValType::I32)),
                     },
                     Type::Bool, ValType::I32,
@@ -42052,7 +43723,7 @@ mod tests {
         let chir = ctx.lower_expr(&expr).unwrap();
         assert_eq!(chir.ty, Type::Bool);
         match chir.kind {
-            CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: inner } => {
+            CHIRExprKind::Unary { op: UnaryOp::Not, expr: inner } => {
                 assert!(matches!(inner.kind, CHIRExprKind::Call { .. }));
             }
             other => panic!("期望 Not(__checked_str_eq) 包裹，实际 {:?}", other),

@@ -28,6 +28,92 @@ pub fn l1_std_top_modules() -> &'static [&'static str] {
 /// 为检查 `ToTokens` 约束（14.1.1(6)）与“Tokens 只能与 Tokens 相加”
 /// （14.1.2(4)），把 `$ident` / `$(expr)` 代码插值抽取为 `quote(__Q__(e...))`，
 /// 由解析器保留为 `Expr::Quote` 的插值表达式；无插值时退化为 `quote()`。
+/// w195a：quote 表达式中的运行时分段。字面 token 原文由 lowering 在编译期切分，
+/// 而插值表达式按顺序保留 AST 节点。`Interp(i)` 的下标指向 `Expr::Quote` 的
+/// `interpolations`（经流水线重写后，`interpolations[0]` 是承载本分段表的
+/// 标记字符串，故实际下标为 `i + 1`）。
+#[derive(Clone, Debug)]
+pub enum QuotePart {
+    /// 原文块（尚未词法切分；`\(`、`\$`、`\@` 等转义保持原样）。
+    Lit(String),
+    /// 代码插值（`$ident` / `$(expr)`）在插值列表中的下标。
+    Interp(usize),
+}
+
+static QUOTE_PARTS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<u64, Vec<QuotePart>>>,
+> = std::sync::OnceLock::new();
+static QUOTE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn quote_parts_store(parts: Vec<QuotePart>) -> u64 {
+    let id = QUOTE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(m) = QUOTE_PARTS.get() {
+        if let Ok(mut g) = m.lock() {
+            g.insert(id, parts);
+        }
+    } else {
+        let m = QUOTE_PARTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        if let Ok(mut g) = m.lock() {
+            g.insert(id, parts);
+        }
+    }
+    id
+}
+
+/// w195a：按 id 取回 quote 分段表（lowering 侧使用；克隆返回，允许同一表达式
+/// 被 lowering 多次，如泛型特化）。
+pub fn quote_parts_get(id: u64) -> Option<Vec<QuotePart>> {
+    let m = QUOTE_PARTS.get()?;
+    let g = m.lock().ok()?;
+    g.get(&id).cloned()
+}
+
+fn quote_is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// 从 `quote(` 之后开始，寻找与起始 `(` 配对的 `)`；返回 (内容结束位置, 下一位置)。
+/// 跳过字符串字面量与反斜杠转义（其括号不参与配对）。
+fn quote_find_close(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    let mut depth = 1usize;
+    while i < len && depth > 0 {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+/// 将 `quote(...)` 内容替换为 `quote(__Q__(<标记字符串>, interp, ...))`。
+///
+/// w64a：为检查 `ToTokens` 约束（14.1.1(6)）与“Tokens 只能与 Tokens 相加”
+/// （14.1.2(4)），`$ident` / `$(expr)` 代码插值抽取为 `__Q__(...)` 的实参。
+/// w195a：字面 token 原文不再丢弃——按出现顺序存入分段表（由标记 id 关联），
+/// 供 lowering 在编译期切分成词法单元，使普通代码中的 quote 在运行时有真实值。
 fn strip_quote_contents(source: &str) -> String {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -36,140 +122,196 @@ fn strip_quote_contents(source: &str) -> String {
     while i < len {
         // 检查是否以 "quote(" 开始（quote 后紧跟括号）
         if i + 6 <= len && &bytes[i..i + 6] == b"quote(" {
-            i += 6; // 跳过 "quote("
-            let mut depth = 1usize;
+            let content_start = i + 6;
+            // 已经由本函数改写过的形态（`__Q__("__QID__:…`）：原样复制，避免二次编码。
+            let mut probe = content_start;
+            while probe < len && (bytes[probe] as char).is_ascii_whitespace() {
+                probe += 1;
+            }
+            let already = probe + 16 <= len
+                && &bytes[probe..probe + 5] == b"__Q__"
+                && {
+                    let mut q = probe + 5;
+                    while q < len && (bytes[q] as char).is_ascii_whitespace() {
+                        q += 1;
+                    }
+                    q + 10 <= len
+                        && bytes[q] == b'('
+                        && bytes[q + 1] == b'"'
+                        && &bytes[q + 2..q + 9] == b"__QID__"
+                };
+            let end = quote_find_close(bytes, content_start);
+            if already {
+                out.push_str(&source[i..end]);
+                i = end;
+                continue;
+            }
+            // 扫描内容：字面块 + 插值表达式。
+            let mut parts: Vec<QuotePart> = Vec::new();
             let mut interps: Vec<String> = Vec::new();
-            // 消费直到匹配的 ')'，跟踪嵌套深度，同时抽取代码插值。
-            while i < len && depth > 0 {
-                match bytes[i] {
-                    // 转义序列（如 \$、\(、\)）：跳过下一字节，不参与计数/插值。
+            let mut lit = String::new();
+            let mut j = content_start;
+            let mut depth = 1usize;
+            while j < len && depth > 0 {
+                match bytes[j] {
+                    // 转义序列（如 \$、\(、\)、\@）：原样进入字面块，不参与计数/插值。
                     b'\\' => {
-                        i += 2;
+                        if j + 1 < len {
+                            lit.push(bytes[j] as char);
+                            lit.push(bytes[j + 1] as char);
+                        }
+                        j += 2;
                     }
                     b'"' => {
-                        // 跳过字符串字面量（其中的 '(' ')' '$' 均非结构字符）。
-                        i += 1;
-                        while i < len {
-                            let sc = bytes[i];
-                            if sc == b'\\' {
-                                i += 2;
+                        // 字符串字面量整体进入字面块（其中的括号与 `$` 均非结构字符）。
+                        let s0 = j;
+                        j += 1;
+                        while j < len {
+                            if bytes[j] == b'\\' {
+                                j += 2;
                                 continue;
                             }
-                            if sc == b'"' {
+                            if bytes[j] == b'"' {
+                                j += 1;
                                 break;
                             }
-                            i += 1;
+                            j += 1;
                         }
-                        if i < len {
-                            i += 1;
-                        }
+                        lit.push_str(&source[s0..j.min(len)]);
                     }
                     b'$' => {
-                        let mut j = i + 1;
-                        if j < len && bytes[j] == b'(' {
+                        let mut k = j + 1;
+                        if k < len && bytes[k] == b'(' {
                             // $(expr)：定位与之匹配的 ')'（跳过字符串与转义）。
-                            j += 1;
-                            let inner_start = j;
+                            k += 1;
+                            let inner_start = k;
                             let mut d = 1i32;
-                            while j < len && d > 0 {
-                                match bytes[j] {
-                                    b'\\' => {
-                                        j += 2;
-                                        continue;
-                                    }
+                            while k < len && d > 0 {
+                                match bytes[k] {
+                                    b'\\' => k += 2,
                                     b'"' => {
-                                        j += 1;
-                                        while j < len {
-                                            let sc = bytes[j];
-                                            if sc == b'\\' {
-                                                j += 2;
+                                        k += 1;
+                                        while k < len {
+                                            if bytes[k] == b'\\' {
+                                                k += 2;
                                                 continue;
                                             }
-                                            if sc == b'"' {
+                                            if bytes[k] == b'"' {
+                                                k += 1;
                                                 break;
                                             }
-                                            j += 1;
+                                            k += 1;
                                         }
-                                        if j < len {
-                                            j += 1;
-                                        }
-                                        continue;
                                     }
-                                    b'(' => d += 1,
-                                    b')' => d -= 1,
-                                    _ => {}
-                                }
-                                if d > 0 {
-                                    j += 1;
+                                    b'(' => {
+                                        d += 1;
+                                        k += 1;
+                                    }
+                                    b')' => {
+                                        d -= 1;
+                                        if d > 0 {
+                                            k += 1;
+                                        }
+                                    }
+                                    _ => k += 1,
                                 }
                             }
-                            if d == 0 && j < len {
-                                let text = &source[inner_start..j];
+                            if d == 0 && k < len {
+                                let text = &source[inner_start..k];
                                 if !text.trim().is_empty() {
-                                    interps.push(text.to_string());
+                                    if !lit.trim().is_empty() {
+                                        parts.push(QuotePart::Lit(std::mem::take(&mut lit)));
+                                    } else {
+                                        lit.clear();
+                                    }
+                                    parts.push(QuotePart::Interp(interps.len()));
+                                    // w195a：插值表达式自身可能含嵌套 `quote(...)`
+                                    //（`quote($(quote($("abc" + "def"))))`）。外层扫描
+                                    // 会整体跳过插值文本，故在此对插值表达式再跑一遍
+                                    // 编码，保证嵌套 quote 也有字面分段表。
+                                    interps.push(strip_quote_contents(text));
                                 }
-                                i = j + 1;
+                                j = k + 1;
                             } else {
-                                i = j;
+                                lit.push('$');
+                                j += 1;
                             }
-                        } else if j < len && bytes[j] == b'`' {
+                        } else if k < len && bytes[k] == b'`' {
                             // $`raw ident`：反引号原始标识符插值。
-                            j += 1;
-                            while j < len && bytes[j] != b'`' {
-                                j += 1;
+                            k += 1;
+                            while k < len && bytes[k] != b'`' {
+                                k += 1;
                             }
-                            if j < len {
-                                interps.push(source[i + 1..=j].to_string());
-                                i = j + 1;
+                            if k < len {
+                                if !lit.trim().is_empty() {
+                                    parts.push(QuotePart::Lit(std::mem::take(&mut lit)));
+                                } else {
+                                    lit.clear();
+                                }
+                                parts.push(QuotePart::Interp(interps.len()));
+                                interps.push(source[j + 1..=k].to_string());
+                                j = k + 1;
                             } else {
-                                i = j;
-                            }
-                        } else if j < len
-                            && (bytes[j].is_ascii_alphabetic()
-                                || bytes[j] == b'_'
-                                || bytes[j] >= 0x80)
-                        {
-                            // $ident：简单标识符插值（按字节推进到非标识符字符）。
-                            while j < len
-                                && (bytes[j].is_ascii_alphanumeric()
-                                    || bytes[j] == b'_'
-                                    || bytes[j] >= 0x80)
-                            {
+                                lit.push('$');
                                 j += 1;
                             }
-                            let text = &source[i + 1..j];
+                        } else if k < len && quote_is_ident_byte(bytes[k]) {
+                            // $ident：简单标识符插值。
+                            while k < len && quote_is_ident_byte(bytes[k]) {
+                                k += 1;
+                            }
+                            let text = &source[j + 1..k];
                             if !text.is_empty() {
+                                if !lit.trim().is_empty() {
+                                    parts.push(QuotePart::Lit(std::mem::take(&mut lit)));
+                                } else {
+                                    lit.clear();
+                                }
+                                parts.push(QuotePart::Interp(interps.len()));
                                 interps.push(text.to_string());
                             }
-                            i = j;
+                            j = k;
                         } else {
                             // 孤立 '$'（无操作数）：保持原有词法/校验行为。
-                            i += 1;
+                            lit.push('$');
+                            j += 1;
                         }
                     }
                     b'(' => {
                         depth += 1;
-                        i += 1;
+                        lit.push('(');
+                        j += 1;
                     }
                     b')' => {
                         depth -= 1;
-                        i += 1;
-                        if depth == 0 {
-                            break;
+                        if depth > 0 {
+                            lit.push(')');
                         }
+                        j += 1;
                     }
                     _ => {
-                        i += 1;
+                        let c = match source[j..].chars().next() {
+                            Some(c) => c,
+                            None => break,
+                        };
+                        lit.push(c);
+                        j += c.len_utf8();
                     }
                 }
             }
-            if interps.is_empty() {
-                out.push_str("quote()");
-            } else {
-                out.push_str("quote(__Q__(");
-                out.push_str(&interps.join(", "));
-                out.push_str("))");
+            if !lit.trim().is_empty() {
+                parts.push(QuotePart::Lit(lit));
             }
+            let id = quote_parts_store(parts);
+            out.push_str("quote(__Q__(\"__QID__:");
+            out.push_str(&id.to_string());
+            out.push_str("__\"");
+            for t in &interps {
+                out.push_str(", ");
+                out.push_str(t);
+            }
+            out.push_str("))");
+            i = if end > content_start { end } else { j.max(content_start) };
             continue;
         }
         // 处理字符串字面量（跳过，防止把字符串内的 "quote(" 替换掉）
@@ -795,14 +937,234 @@ pub fn parse_source_ast_with_macros(
     crate::parser::validate_macro_visibility(&source, defs, file_id)?;
     // 宏二期：按宏定义表做真实 token 展开（quote/$param），再重词法解析。
     let source = crate::parser::expand_macro_invocations(&source, defs, file_id);
+    // w195a：宏展开可能引入新的 `quote(...)`（如宏体 `quote(quote($token))`
+    // 展开后留下的普通 quote 表达式）。首轮已编码的形态会原样保留，这里只对
+    // 展开产物中新出现的 quote 建立字面 token 分段表。
+    let source = strip_quote_contents(&source);
     let lexer = Lexer::new(&source);
     let tokens: Result<Vec<_>, _> = lexer.collect();
     let tokens = tokens.map_err(|e| format!("词法错误: {}", e))?;
 
     let mut parser = Parser::new(tokens).with_source(&source);
-    parser
+    let prog = parser
         .parse_program()
-        .map_err(|e| format!("语法错误: {}", e))
+        .map_err(|e| format!("语法错误: {}", e))?;
+    // w195a：普通代码中的 quote 表达式运行时为 std.ast.Tokens。为让无类型标注的
+    // `let r = quote(...)`（以及 `quote(...) + quote(...)` 等组合）具备正确静态类型，
+    // 在 AST 上为这类局部绑定补 `Tokens` 标注（下游 CHIR lowering 据此识别
+    // toString/索引/相加）。集中在此处理避免扩散到类型推断器。
+    let mut prog = prog;
+    // 仅当程序未自定义同名类型时把 quote 结果按 std.ast.Tokens 标注（宏编译期
+    // 执行前置 EVAL_PRELUDE 自带一个普通 `class Tokens`，不能误标）。
+    let user_shadow = prog.classes.iter().any(|c| c.name == "Tokens" || c.name == "Token")
+        || prog.structs.iter().any(|s| s.name == "Tokens" || s.name == "Token");
+    if !user_shadow {
+        w195a_annotate_program(&mut prog);
+    }
+    Ok(prog)
+}
+
+/// w195a：表达式是否产生 std.ast.Tokens 值（仅识别本流水线可静态判定的形态）。
+fn w195a_yields_tokens(e: &crate::ast::Expr, known: &HashSet<String>) -> bool {
+    use crate::ast::Expr;
+    match e {
+        Expr::Quote { .. } => true,
+        Expr::Binary { op: crate::ast::BinOp::Add, left, right } => {
+            w195a_yields_tokens(left, known) || w195a_yields_tokens(right, known)
+        }
+        Expr::Var(n) => known.contains(n),
+        Expr::MethodCall { method, .. } if method == "toTokens" => true,
+        _ => false,
+    }
+}
+
+/// w195a：递归为 Tokens 表达式的局部绑定补类型标注。
+fn w195a_annotate_program(prog: &mut Program) {
+    for f in &mut prog.functions {
+        let mut known: HashSet<String> = HashSet::new();
+        w195a_annotate_stmts(&mut f.body, &mut known);
+    }
+    for c in &mut prog.constants {
+        let mut known = HashSet::new();
+        w195a_annotate_expr(&mut c.init, &mut known);
+    }
+}
+
+fn w195a_tokens_ty() -> crate::ast::Type {
+    crate::ast::Type::Struct("Tokens".to_string(), vec![])
+}
+
+fn w195a_note_known(pattern: &crate::ast::Pattern, ty: &crate::ast::Type, known: &mut HashSet<String>) {
+    if let crate::ast::Pattern::Binding(name) = pattern {
+        if let crate::ast::Type::Struct(n, _) = ty {
+            if n == "Tokens" || n == "Token" {
+                known.insert(name.clone());
+            }
+        }
+    }
+}
+
+fn w195a_annotate_stmts(stmts: &mut Vec<crate::ast::Stmt>, known: &mut HashSet<String>) {
+    use crate::ast::Stmt;
+    for st in stmts.iter_mut() {
+        match st {
+            Stmt::Let { pattern, ty, value } | Stmt::Var { pattern, ty, value } => {
+                w195a_annotate_expr(value, known);
+                if ty.is_none() && w195a_yields_tokens(value, known) {
+                    *ty = Some(w195a_tokens_ty());
+                }
+                if let Some(t) = ty.clone() {
+                    w195a_note_known(pattern, &t, known);
+                }
+            }
+            Stmt::Const { value, .. } => w195a_annotate_expr(value, known),
+            Stmt::Expr(e) => w195a_annotate_expr(e, known),
+            Stmt::Assign { value, .. } => w195a_annotate_expr(value, known),
+            Stmt::Return(Some(e)) => w195a_annotate_expr(e, known),
+            Stmt::While { cond, body } => {
+                w195a_annotate_expr(cond, known);
+                w195a_annotate_stmts(body, known);
+            }
+            Stmt::WhileLet { expr, body, .. } => {
+                w195a_annotate_expr(expr, known);
+                w195a_annotate_stmts(body, known);
+            }
+            Stmt::DoWhile { body, cond } => {
+                w195a_annotate_stmts(body, known);
+                w195a_annotate_expr(cond, known);
+            }
+            Stmt::For { iterable, body, .. } => {
+                w195a_annotate_expr(iterable, known);
+                w195a_annotate_stmts(body, known);
+            }
+            Stmt::Loop { body } | Stmt::UnsafeBlock { body } => {
+                w195a_annotate_stmts(body, known)
+            }
+            Stmt::LocalFunc(f) => w195a_annotate_stmts(&mut f.body, known),
+            _ => {}
+        }
+    }
+}
+
+fn w195a_annotate_expr(e: &mut crate::ast::Expr, known: &mut HashSet<String>) {
+    use crate::ast::Expr;
+    match e {
+        Expr::Block(stmts, tail) => {
+            w195a_annotate_stmts(stmts, known);
+            if let Some(t) = tail {
+                w195a_annotate_expr(t, known);
+            }
+        }
+        Expr::If { cond, then_branch, else_branch } => {
+            w195a_annotate_expr(cond, known);
+            w195a_annotate_expr(then_branch, known);
+            if let Some(e2) = else_branch {
+                w195a_annotate_expr(e2, known);
+            }
+        }
+        Expr::IfLet { expr, then_branch, else_branch, .. } => {
+            w195a_annotate_expr(expr, known);
+            w195a_annotate_expr(then_branch, known);
+            if let Some(e2) = else_branch {
+                w195a_annotate_expr(e2, known);
+            }
+        }
+        Expr::Match { expr, arms } => {
+            w195a_annotate_expr(expr, known);
+            for a in arms {
+                if let Some(g) = &mut a.guard {
+                    w195a_annotate_expr(g, known);
+                }
+                w195a_annotate_expr(&mut a.body, known);
+            }
+        }
+        Expr::Lambda { body, .. } => w195a_annotate_expr(body, known),
+        Expr::TryBlock { body, catch_body, catch_clauses, finally_body, .. } => {
+            w195a_annotate_stmts(body, known);
+            w195a_annotate_stmts(catch_body, known);
+            for c in catch_clauses {
+                w195a_annotate_stmts(&mut c.body, known);
+            }
+            if let Some(f) = finally_body {
+                w195a_annotate_stmts(f, known);
+            }
+        }
+        Expr::Call { args, named_args, .. }
+        | Expr::ConstructorCall { args, named_args, .. }
+        | Expr::SuperCall { args, named_args, .. } => {
+            for a in args {
+                w195a_annotate_expr(a, known);
+            }
+            for (_, a) in named_args {
+                w195a_annotate_expr(a, known);
+            }
+        }
+        Expr::MethodCall { object, args, named_args, .. } => {
+            w195a_annotate_expr(object, known);
+            for a in args {
+                w195a_annotate_expr(a, known);
+            }
+            for (_, a) in named_args {
+                w195a_annotate_expr(a, known);
+            }
+        }
+        Expr::Invoke { callee, args, named_args } => {
+            w195a_annotate_expr(callee, known);
+            for a in args {
+                w195a_annotate_expr(a, known);
+            }
+            for (_, a) in named_args {
+                w195a_annotate_expr(a, known);
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            w195a_annotate_expr(left, known);
+            w195a_annotate_expr(right, known);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Inout(expr)
+        | Expr::Some(expr)
+        | Expr::Ok(expr)
+        | Expr::Err(expr)
+        | Expr::Throw(expr)
+        | Expr::Try(expr)
+        | Expr::Return(Some(expr))
+        | Expr::PostfixIncr(expr)
+        | Expr::PostfixDecr(expr)
+        | Expr::PrefixIncr(expr)
+        | Expr::PrefixDecr(expr) => w195a_annotate_expr(expr, known),
+        Expr::Field { object, .. }
+        | Expr::TupleIndex { object, .. }
+        | Expr::OptionalChain { object, .. } => w195a_annotate_expr(object, known),
+        Expr::Array(elems) | Expr::Tuple(elems) => {
+            for a in elems {
+                w195a_annotate_expr(a, known);
+            }
+        }
+        Expr::Index { array, index } => {
+            w195a_annotate_expr(array, known);
+            w195a_annotate_expr(index, known);
+        }
+        Expr::Range { start, end, step, .. } => {
+            w195a_annotate_expr(start, known);
+            w195a_annotate_expr(end, known);
+            if let Some(s) = step {
+                w195a_annotate_expr(s, known);
+            }
+        }
+        Expr::StructInit { fields, .. } => {
+            for (_, v) in fields {
+                w195a_annotate_expr(v, known);
+            }
+        }
+        Expr::NullCoalesce { option, default } => {
+            w195a_annotate_expr(option, known);
+            w195a_annotate_expr(default, known);
+        }
+        Expr::VariantConst { arg: Some(a), .. } => w195a_annotate_expr(a, known),
+        _ => {}
+    }
 }
 
 /// 解析源代码字符串为 Program AST
@@ -8070,26 +8432,26 @@ extend<T> Array<T> <: SortByExtension<T> {
 
     #[test]
     fn test_strip_quote_contents_extracts_interpolations() {
-        // w64a：无插值 → quote()；$ident / $(expr) 抽取为 __Q__(...)。
-        assert_eq!(strip_quote_contents("let t = quote(a + b)"), "let t = quote()");
-        assert_eq!(
-            strip_quote_contents("let t = quote(a + $x)"),
-            "let t = quote(__Q__(x))"
-        );
-        assert_eq!(
-            strip_quote_contents("let t = quote(2 + $(v + 1))"),
-            "let t = quote(__Q__(v + 1))"
-        );
+        // w64a：$ident / $(expr) 抽取为 __Q__(...) 实参；
+        // w195a：首实参为承载字面 token 分段的标记字符串（id 动态分配）。
+        let out = strip_quote_contents("let t = quote(a + b)");
+        assert!(out.starts_with("let t = quote(__Q__(\"__QID__:"), "got: {}", out);
+        assert!(out.ends_with("__\"))"), "got: {}", out);
+        let out = strip_quote_contents("let t = quote(a + $x)");
+        assert!(out.contains("__QID__:"), "got: {}", out);
+        assert!(out.ends_with(", x))"), "got: {}", out);
+        let out = strip_quote_contents("let t = quote(2 + $(v + 1))");
+        assert!(out.ends_with(", v + 1))"), "got: {}", out);
         // 字符串内的 `$` 与 `quote(` 不参与抽取。
-        assert_eq!(
-            strip_quote_contents("let t = quote(\"$x\" + $y)"),
-            "let t = quote(__Q__(y))"
-        );
+        let out = strip_quote_contents("let t = quote(\"$x\" + $y)");
+        assert!(out.ends_with(", y))"), "got: {}", out);
         // 转义 `\$` 不是插值。
-        assert_eq!(
-            strip_quote_contents("let t = quote(\\$x)"),
-            "let t = quote()"
-        );
+        let out = strip_quote_contents("let t = quote(\\$x)");
+        assert!(!out.contains(", x"), "got: {}", out);
+        assert!(out.ends_with("__\"))"), "got: {}", out);
+        // 二次编码保持不变（宏展开后的幂等性）。
+        let once = strip_quote_contents("let t = quote(a + b)");
+        assert_eq!(strip_quote_contents(&once), once);
     }
 
     #[test]
