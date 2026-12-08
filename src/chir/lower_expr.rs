@@ -10,12 +10,15 @@ use wasm_encoder::ValType;
 ///
 /// 无载荷枚举值在 CHIR/WASM 层以内联判别值（i32）表示，其值恒在
 /// `[0, 变体数)`；而堆分配指针（类/结构体实例，`__alloc` 返回 `block_ptr + 8`）
-/// 与数据段指针（字符串等，自 `DATA_SECTION_BASE = 128` 起）恒 `>= 128`。
+/// 与数据段指针（字符串等，自 `DATA_SECTION_BASE` 起）恒 `>= ENUM_DISC_LIMIT`。
 /// 故 `receiver < ENUM_DISC_LIMIT` 能可靠识别「无载荷枚举值」而绝不误伤指针，
 /// 用于在 type-id 派发链之前分流枚举实现者（d03/d05）。
 /// 约束：`ENUM_DISC_LIMIT <= DATA_SECTION_BASE`（见 codegen::chir_codegen），
 /// 且变体数须 `<= ENUM_DISC_LIMIT` 才会启用该分支；否则退回原派发（文档化限制）。
-pub const ENUM_DISC_LIMIT: i64 = 128;
+/// w183a：上界由 128 提升到 2048（复用 `[10001, …)` 结构体 id 命名空间之前的
+/// 空档），使 >128 变体的无载荷枚举不再因判别值落入指针区而放弃派发
+/// （b107_e02/e2：129/130 变体枚举 + 同接口 class 实现者的 mixed 派发）。
+pub const ENUM_DISC_LIMIT: i64 = 2048;
 
 /// w108a（方案 A）：class 对象头 RTTI type-id 的基址。
 ///
@@ -11997,7 +12000,7 @@ impl<'a> LoweringContext<'a> {
             }
 
             // 枚举变体构造
-            Expr::VariantConst { enum_name, variant_name, arg, type_args: _ } => {
+            Expr::VariantConst { enum_name, variant_name, arg, type_args } => {
                 // w69b（D16）：parser 把 `Type.Member`（Type/Member 均首字母大写）优先
                 // 解析为枚举变体常量；若 `Type` 实为类/结构体且 `Member` 是其 static
                 // 字段，则此处回退为静态字段读取（此前落入变体默认判别值 0）。
@@ -12019,6 +12022,10 @@ impl<'a> LoweringContext<'a> {
                     .and_then(|e| e.variant_index(variant_name))
                     .unwrap_or(0) as i64;
                 let has_payload = enum_def.map_or(false, |e| e.has_payload());
+                // w183a：保留变体构造点携带的类型实参，使 `let a = E<Int64>.A(1)`
+                // 的局部静态类型为 `E<Int64>` 而非无参模板 `E`——静态 `is`
+                // 判型（`a is E<String>`）与泛型枚举方法派发都依赖实参。
+                let variant_ty_args = type_args.clone().unwrap_or_default();
                 // 该变体声明的载荷类型（多关联值时为 Tuple）——决定载荷槽存储形态。
                 let variant_payload_ty = enum_def
                     .and_then(|e| e.variant_payload(variant_name).cloned());
@@ -12085,7 +12092,7 @@ impl<'a> LoweringContext<'a> {
                     let result = Some(Box::new(tmp_get()));
                     return Ok(CHIRExpr::new(
                         CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result }),
-                        crate::ast::Type::Struct(enum_name.clone(), vec![]), ValType::I32,
+                        crate::ast::Type::Struct(enum_name.clone(), variant_ty_args.clone()), ValType::I32,
                     ));
                 } else {
                     // w59b：无载荷枚举变体的静态类型保留为枚举类型（而非 Int32），
@@ -12093,7 +12100,7 @@ impl<'a> LoweringContext<'a> {
                     // WASM 表示仍是判别值 i32，算术/比较行为不变。
                     return Ok(CHIRExpr::new(
                         CHIRExprKind::Integer(disc),
-                        crate::ast::Type::Struct(enum_name.clone(), vec![]), ValType::I32,
+                        crate::ast::Type::Struct(enum_name.clone(), variant_ty_args.clone()), ValType::I32,
                     ));
                 }
             }
@@ -36877,6 +36884,37 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// w183a：静态枚举 `is` 判型——比较枚举名（去单态化 `$` 后缀）与类型实参。
+    /// 主体静态类型缺实参或含未定型形参时无法静态判定，保守按名字命中（保留
+    /// 旧行为，运行期兜底）；否则逐个实参按 `types_compatible` 比较。
+    fn static_enum_is_match(
+        subj_ty: &crate::ast::Type,
+        target: &crate::ast::Type,
+        target_cls: &str,
+    ) -> bool {
+        use crate::ast::Type;
+        let (sname, sargs) = match subj_ty {
+            Type::Struct(n, a) => (n.as_str(), a.as_slice()),
+            _ => return false,
+        };
+        let sbase = sname.split('$').next().unwrap_or(sname);
+        if sbase != target_cls {
+            return false;
+        }
+        let targs: &[Type] = match target {
+            Type::Struct(_, a) => a.as_slice(),
+            _ => &[],
+        };
+        if targs.is_empty() {
+            return true;
+        }
+        if sargs.is_empty() || sargs.len() != targs.len() {
+            // 缺实参 → 保守命中；数量不符（如 `E is E<Int64>`）→ 不是同一类型。
+            return sargs.is_empty();
+        }
+        sargs.iter().zip(targs.iter()).all(|(a, b)| Self::types_compatible(a, b))
+    }
+
     fn lower_is_type(&mut self, subject: &Expr, target: &crate::ast::Type) -> Option<CHIRExpr> {
         // w75b（项 2）：静态类型为 Any（运行期盒 `[tag][payload]`）的值，`is`
         // 必须读盒 tag/载荷判别，而不是按静态类型编译期等值。复用 match 类型
@@ -36938,7 +36976,10 @@ impl<'a> LoweringContext<'a> {
             if let Some(sn) = &static_name {
                 if self.enum_disc_info(sn).is_some() {
                     // 静态类型已是某个枚举：只有同一枚举可命中（其他枚举非子类型）。
-                    return Some(const_bool(if *sn == target_cls { 1 } else { 0 }));
+                    // w183a：泛型枚举还须比较类型实参——`Option<Int64> is Option<String>`
+                    // 此前只看外壳名而恒 true（cjc 为 false）。
+                    let same = Self::static_enum_is_match(&subj.ty, target, &target_cls);
+                    return Some(const_bool(if same { 1 } else { 0 }));
                 }
                 if self.class_dispatch.type_ids.contains_key(sn)
                     || self.class_dispatch.struct_type_ids.contains_key(sn)
@@ -43329,13 +43370,13 @@ mod tests {
 
     #[test]
     fn test_w108a_class_type_id_base128() {
-        // w108a（方案 A）：class type-id 基址 = ENUM_DISC_LIMIT(128)，首个类的
-        // RTTI id 为 128，故 head@0 < 128 的兜底分流绝不会误伤类对象
-        // （判别值区间 [0,128) 与 class id 区间 [128, ...) 不相交）。
-        assert_eq!(CLASS_TYPE_ID_BASE, 128);
+        // w108a（方案 A）：class type-id 基址 = ENUM_DISC_LIMIT，首个类的
+        // RTTI id 为该基址，故 head@0 < ENUM_DISC_LIMIT 的兜底分流绝不会误伤
+        // 类对象（判别值区间 [0, ENUM_DISC_LIMIT) 与 class id 区间不相交）。
+        // w183a：上界由 128 提升到 2048（覆盖 >128 变体枚举），不变量不变。
         assert_eq!(CLASS_TYPE_ID_BASE as i64, ENUM_DISC_LIMIT);
-        assert_eq!(class_type_id(0), 128);
-        assert_eq!(class_type_id(1), 129);
+        assert_eq!(class_type_id(0), CLASS_TYPE_ID_BASE);
+        assert_eq!(class_type_id(1), CLASS_TYPE_ID_BASE + 1);
         // 类 id 恒 >= 判别上界，且不落进结构体独立命名空间（10001 起）。
         assert!(class_type_id(0) as i64 >= ENUM_DISC_LIMIT);
         assert!(class_type_id(0) < 10001);

@@ -46,8 +46,10 @@ const MEMORY_PAGES_MAX: u64 = 8192;
 const IOVEC_OFFSET: i32 = 64;
 /// fd_write nwritten 输出指针偏移
 const NWRITTEN_OFFSET: i32 = 72;
-/// 数据段起始地址（前 128 字节保留给 I/O 缓冲区）
-const DATA_SECTION_BASE: u32 = 128;
+/// 数据段起始地址（w183a：前 2048 字节保留——I/O 缓冲区在前 128 字节，
+/// 其余空档使数据/堆指针恒 `>= ENUM_DISC_LIMIT`=2048，从而无载荷枚举的内联
+/// 判别值（`[0, 变体数)` ≤ 2048）与任何指针天然不相交）。
+const DATA_SECTION_BASE: u32 = crate::chir::lower_expr::ENUM_DISC_LIMIT as u32;
 
 // ─── 运行时助手函数名 ─────────────────────────────────────────────────────────
 
