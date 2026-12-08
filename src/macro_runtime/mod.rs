@@ -44,6 +44,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// 实验开关：仅当 CLI 传入 `--macro-eval` 且 wasmtime 可用时置真。
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// w194a：默认路径的自动模式——CLI 未显式传开关时，若 wasmtime 可用，则对
+/// **文本展开无法处理**的宏体（`MacroBody::Eval`）走执行路径；PATH 上没有
+/// wasmtime 时保持原来的行为（不展开）。模板类宏体仍只在显式开关下走执行路径，
+/// 因此默认路径下既有探针/基准的输出逐字节不变。
+static AUTO: AtomicBool = AtomicBool::new(false);
+/// 默认模式是否已探测过 wasmtime（只探测一次）。
+static AUTO_PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// w194a：CLI 主流程允许默认自动模式（库的直接调用者——如单测——不置位，
+/// 因此库级默认行为保持原样；只有命令行默认编译才会对不可静态展开的宏体求值）。
+static AUTO_ALLOWED: AtomicBool = AtomicBool::new(false);
 /// 基础设施不可用（wasmtime 缺失 / 子进程无法启动）后永久关闭，回退文本展开。
 static BROKEN: AtomicBool = AtomicBool::new(false);
 /// 诊断信息只打印一次，避免逐宏刷屏。
@@ -51,9 +61,37 @@ static REPORTED: AtomicBool = AtomicBool::new(false);
 /// 临时工程目录去重计数。
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// 执行路径是否启用（默认路径下恒为 false，driver 发射不受影响）。
+/// 执行路径是否启用（默认路径下由于 AUTO 可能为真，但模板宏体不受影响）。
 pub fn enabled() -> bool {
+    (ENABLED.load(Ordering::Relaxed)
+        || (AUTO_ALLOWED.load(Ordering::Relaxed) && AUTO.load(Ordering::Relaxed)))
+        && !BROKEN.load(Ordering::Relaxed)
+}
+
+/// 是否由 `--macro-eval` 显式强制（模板宏体也走执行路径）。
+pub fn forced() -> bool {
     ENABLED.load(Ordering::Relaxed) && !BROKEN.load(Ordering::Relaxed)
+}
+
+/// CLI 主流程调用：允许默认自动模式（不探测 wasmtime，代价为零）。
+pub fn allow_auto() {
+    AUTO_ALLOWED.store(true, Ordering::Relaxed);
+}
+
+/// w194a：默认路径的自动模式。只在第一次真正需要执行宏体时探测 wasmtime；
+/// 可用则允许 `MacroBody::Eval`（文本展开无法处理的宏体）走执行路径。
+///
+/// 返回是否可用。wasmtime 不在 PATH、或库调用者未允许自动模式时返回 false，
+/// 调用方保持原有文本行为。
+pub fn enable_auto() -> bool {
+    if !AUTO_ALLOWED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let ok = *AUTO_PROBED.get_or_init(wasmtime_available);
+    if ok {
+        AUTO.store(true, Ordering::Relaxed);
+    }
+    ok
 }
 
 /// `--macro-eval` 的处理入口：探测 wasmtime，可用则打开实验路径。
@@ -155,6 +193,161 @@ impl Tokens {
             text: text.to_string(),
         })
     }
+}
+
+/// `std.ast.TokenKind` 中**有固定默认文本**的种类名到源码拼写的对照
+/// （取自官方文档 `tokenkind_type.md` 的枚举注释）。返回 `None` 表示该种类
+/// 没有默认文本（如 IDENTIFIER/INTEGER_LITERAL 必须显式提供文本）或名称未知；
+/// 调用方据此拒绝执行（回退文本展开），绝不猜测。
+pub fn token_kind_default_text(name: &str) -> Option<&'static str> {
+    let text = match name {
+        "DOT" => ".",
+        "COMMA" => ",",
+        "LPAREN" => "(",
+        "RPAREN" => ")",
+        "LSQUARE" => "[",
+        "RSQUARE" => "]",
+        "LCURL" => "{",
+        "RCURL" => "}",
+        "EXP" => "**",
+        "MUL" => "*",
+        "MOD" => "%",
+        "DIV" => "/",
+        "ADD" => "+",
+        "SUB" => "-",
+        "INCR" => "++",
+        "DECR" => "--",
+        "AND" => "&&",
+        "OR" => "||",
+        "COALESCING" => "??",
+        "PIPELINE" => "|>",
+        "COMPOSITION" => "~>",
+        "NOT" => "!",
+        "BITAND" => "&",
+        "BITOR" => "|",
+        "BITXOR" => "^",
+        "BITNOT" => "~",
+        "LSHIFT" => "<<",
+        "RSHIFT" => ">>",
+        "COLON" => ":",
+        "SEMI" => ";",
+        "ASSIGN" => "=",
+        "ADD_ASSIGN" => "+=",
+        "SUB_ASSIGN" => "-=",
+        "MUL_ASSIGN" => "*=",
+        "EXP_ASSIGN" => "**=",
+        "DIV_ASSIGN" => "/=",
+        "MOD_ASSIGN" => "%=",
+        "AND_ASSIGN" => "&&=",
+        "OR_ASSIGN" => "||=",
+        "BITAND_ASSIGN" => "&=",
+        "BITOR_ASSIGN" => "|=",
+        "BITXOR_ASSIGN" => "^=",
+        "LSHIFT_ASSIGN" => "<<=",
+        "RSHIFT_ASSIGN" => ">>=",
+        "ARROW" => "->",
+        "BACKARROW" => "<-",
+        "DOUBLE_ARROW" => "=>",
+        "RANGEOP" => "..",
+        "CLOSEDRANGEOP" => "..=",
+        "ELLIPSIS" => "...",
+        "HASH" => "#",
+        "AT" => "@",
+        "QUEST" => "?",
+        "LT" => "<",
+        "GT" => ">",
+        "LE" => "<=",
+        "GE" => ">=",
+        "IS" => "is",
+        "AS" => "as",
+        "NOTEQ" => "!=",
+        "EQUAL" => "==",
+        "WILDCARD" => "_",
+        "INT8" => "Int8",
+        "INT16" => "Int16",
+        "INT32" => "Int32",
+        "INT64" => "Int64",
+        "INTNATIVE" => "IntNative",
+        "UINT8" => "UInt8",
+        "UINT16" => "UInt16",
+        "UINT32" => "UInt32",
+        "UINT64" => "UInt64",
+        "UINTNATIVE" => "UIntNative",
+        "FLOAT16" => "Float16",
+        "FLOAT32" => "Float32",
+        "FLOAT64" => "Float64",
+        "RUNE" => "Rune",
+        "BOOLEAN" => "Bool",
+        "NOTHING" => "Nothing",
+        "UNIT" => "Unit",
+        "UNIT_LITERAL" => "()",
+        "STRUCT" => "struct",
+        "ENUM" => "enum",
+        "VARRAY" => "VArray",
+        "THISTYPE" => "This",
+        "PACKAGE" => "package",
+        "IMPORT" => "import",
+        "CLASS" => "class",
+        "INTERFACE" => "interface",
+        "FUNC" => "func",
+        "MACRO" => "macro",
+        "QUOTE" => "quote",
+        "DOLLAR" => "$",
+        "LET" => "let",
+        "VAR" => "var",
+        "CONST" => "const",
+        "TYPE" => "type",
+        "INIT" => "init",
+        "THIS" => "this",
+        "SUPER" => "super",
+        "IF" => "if",
+        "ELSE" => "else",
+        "CASE" => "case",
+        "TRY" => "try",
+        "CATCH" => "catch",
+        "FINALLY" => "finally",
+        "FOR" => "for",
+        "DO" => "do",
+        "WHILE" => "while",
+        "THROW" => "throw",
+        "RETURN" => "return",
+        "CONTINUE" => "continue",
+        "BREAK" => "break",
+        "IN" => "in",
+        "NOT_IN" => "!in",
+        "MATCH" => "match",
+        "WHERE" => "where",
+        "EXTEND" => "extend",
+        "WITH" => "with",
+        "PROP" => "prop",
+        "STATIC" => "static",
+        "PUBLIC" => "public",
+        "PRIVATE" => "private",
+        "INTERNAL" => "internal",
+        "PROTECTED" => "protected",
+        "OVERRIDE" => "override",
+        "REDEF" => "redef",
+        "ABSTRACT" => "abstract",
+        "SEALED" => "sealed",
+        "OPEN" => "open",
+        "FOREIGN" => "foreign",
+        "INOUT" => "inout",
+        "MUT" => "mut",
+        "UNSAFE" => "unsafe",
+        "OPERATOR" => "operator",
+        "SPAWN" => "spawn",
+        "SYNCHRONIZED" => "synchronized",
+        "UPPERBOUND" => "<:",
+        "MAIN" => "main",
+        "HANDLE" => "handle",
+        "PERFORM" => "perform",
+        "RESUME" => "resume",
+        "THROWING" => "throwing",
+        "DOUBLE_COLON" => "::",
+        // 无固定默认文本的种类（必须显式提供）以及未知名称。
+        _ => return None,
+    };
+    Some(text)
 }
 
 fn token_kind(t: &crate::lexer::Token, text: &str) -> TokenKind {
@@ -322,6 +515,21 @@ mod tests {
         assert_eq!(parse_len_prefixed(&buf).as_deref(), Some("ä\nb"));
         assert_eq!(parse_len_prefixed(b"9\nshort"), None);
         assert_eq!(parse_len_prefixed(b"abc"), None);
+    }
+
+    #[test]
+    fn token_kind_default_texts_from_docs() {
+        // 固定拼写的种类。
+        assert_eq!(token_kind_default_text("ADD"), Some("+"));
+        assert_eq!(token_kind_default_text("SUB"), Some("-"));
+        assert_eq!(token_kind_default_text("EQUAL"), Some("=="));
+        assert_eq!(token_kind_default_text("PIPELINE"), Some("|>"));
+        assert_eq!(token_kind_default_text("RETURN"), Some("return"));
+        assert_eq!(token_kind_default_text("UNIT_LITERAL"), Some("()"));
+        // 无默认文本 / 未知：如实返回 None（调用方拒绝执行）。
+        assert_eq!(token_kind_default_text("INTEGER_LITERAL"), None);
+        assert_eq!(token_kind_default_text("IDENTIFIER"), None);
+        assert_eq!(token_kind_default_text("NOT_A_KIND"), None);
     }
 
     #[test]
