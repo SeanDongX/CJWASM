@@ -1900,6 +1900,46 @@ fn parse_template(content: &str, params: &[String]) -> Option<Vec<MacroTplItem>>
                             i += 2;
                             continue;
                         }
+                        // w191a：`$(param)` —— 括号插值的操作数恰为宏参数名时，
+                        // 其值就是该实参 token 序列，可静态替换（`$(first)` 等价
+                        // 于 `$first`）。仅接受「整个括号内就是一个参数标识符」的
+                        // 形态；`$(x + 1)` / `$(F1(1))` / `$(t.toString())` 等需要
+                        // 编译期求值的复杂插值仍按不可静态展开处理（返回 None），
+                        // 交给后续宏体执行机制，不在文本展开器中猜测语义。
+                        if matches!(next_tok.1, Token::LParen) {
+                            let mut depth = 0i32;
+                            let mut k = i + 1;
+                            let mut close: Option<usize> = None;
+                            while k < toks.len() {
+                                match &toks[k].1 {
+                                    Token::LParen => depth += 1,
+                                    Token::RParen => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            close = Some(k);
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                k += 1;
+                            }
+                            let close = close?;
+                            let lp_end = toks[i + 1].2;
+                            let rp_start = toks[close].0;
+                            let inner = content.get(lp_end..rp_start)?.trim();
+                            if is_ident_text(inner) {
+                                if let Some(idx) = params.iter().position(|p| p == inner) {
+                                    items.push(MacroTplItem::Param {
+                                        gap: content[cursor..*s].to_string(),
+                                        index: idx,
+                                    });
+                                    cursor = toks[close].2;
+                                    i = close + 1;
+                                    continue;
+                                }
+                            }
+                        }
                         // `$(...)` 代码插值：按复杂宏处理，不做展开。
                         return None;
                     }
@@ -3315,6 +3355,10 @@ fn is_decl_expansion(text: &str) -> bool {
 /// 提前展开会产生与 cjc 不一致的伪语义错误。
 fn is_simple_expr_expansion(text: &str) -> bool {
     let t = text.trim();
+    // w191a：单个「尾随」分号不改变产物的表达式性质。宏 quote 里常显式写
+    // 终止符（`quote("str";)`），展开到 `let x = @M()` 时该分号恰作语句终结，
+    // 仍是单一表达式（14.1 a07_02）。内部顶层 `;`（语句序列）仍在下方拒绝。
+    let t = t.strip_suffix(';').map(str::trim_end).unwrap_or(t);
     if t.is_empty() || t.starts_with('{') {
         return false;
     }
@@ -3414,6 +3458,18 @@ fn try_expand_at(
         for d in cands {
             if def_visible(d, &name, file_id, src) && d.params.len() == args.len() {
                 chosen = Some(d);
+                break;
+            }
+        }
+    }
+    // w191a：`@M()` 括号内为空、而宏恰有一个输入参数时，视为传入空 token 序列
+    //（14.1 a07_02：`public macro CompileTest3(input: Tokens)` 以 `@CompileTest3()`
+    // 调用）。此前按精确实参数拒绝，导致 quote 结果保留为 Expr::Macro 而取值为 0。
+    if chosen.is_none() && has_paren && args.is_empty() {
+        for d in cands {
+            if def_visible(d, &name, file_id, src) && d.params.len() == 1 {
+                chosen = Some(d);
+                args.push(String::new());
                 break;
             }
         }
@@ -3576,6 +3632,40 @@ mod tests {
         let src = "import ml.*\nclass Simple {\n  @MacroVar[macro_var](\"macro_var\")\n}\n";
         let out = expand_macro_invocations(src, &defs, 1);
         assert!(out.contains("var macro_var"), "out={}", out);
+    }
+
+    #[test]
+    fn test_expand_complex_param_interp() {
+        // w191a：`$(param)` 括号插值——操作数为宏参数名时按实参 token 静态替换。
+        let aux = "macro package ml\n\
+                   import std.ast.*\n\
+                   public macro Concat(first: Tokens, second: Tokens): Tokens {\n\
+                     quote($(first) + $(second))\n\
+                   }\n\
+                   public macro Echo(input: Tokens): Tokens { quote($(input)) }\n";
+        let defs = collect_macro_defs(&[aux]);
+        assert!(!defs.is_empty(), "$(param) 宏应可静态分析");
+        let src = "import ml.*\nmain() {\n  let s = @Concat[\"abc\"](\"def\")\n}\n";
+        let out = expand_macro_invocations(src, &defs, 1);
+        assert!(out.contains("\"abc\" + \"def\""), "out={}", out);
+        let src2 = "import ml.*\nmain() {\n  let s = @Echo(42)\n}\n";
+        let out2 = expand_macro_invocations(src2, &defs, 1);
+        assert!(out2.contains("let s = 42"), "out2={}", out2);
+        // 非参数名的复杂插值 `$(x + 1)` 仍不可静态展开。
+        let aux2 = "macro package ml2\n\
+                    import std.ast.*\n\
+                    public macro C(x: Tokens): Tokens { quote($(x + 1)) }\n";
+        let defs2 = collect_macro_defs(&[aux2]);
+        let out3 = expand_macro_invocations("import ml2.*\nmain() { let s = @C(2) }\n", &defs2, 1);
+        assert!(out3.contains("@C(2)"), "复杂插值不应展开: out3={}", out3);
+
+        // w191a：单输入参数宏以 `@Q()` 空括号调用 + quote 显式尾随分号。
+        let aux3 = "macro package ml3\n\
+                    import std.ast.*\n\
+                    public macro Q(input: Tokens): Tokens { quote(\"a;b\";) }\n";
+        let defs3 = collect_macro_defs(&[aux3]);
+        let out4 = expand_macro_invocations("import ml3.*\nmain() { let s = @Q() }\n", &defs3, 1);
+        assert!(out4.contains("\"a;b\";"), "out4={}", out4);
     }
 
     #[test]
