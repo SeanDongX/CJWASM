@@ -180,6 +180,8 @@ pub fn analyze(program: &Program) -> SemanticContext {
 
     // P4.5: 第三轮 — 推断无标注 class method 的返回类型
     // class method 已由解析器将 func.name 限定为 "ClassName.methodName"
+    let class_by_name: HashMap<&str, &crate::ast::ClassDef> =
+        program.classes.iter().map(|c| (c.name.as_str(), c)).collect();
     for _pass in 0..3 {
         let mut changed = false;
 
@@ -207,6 +209,42 @@ pub fn analyze(program: &Program) -> SemanticContext {
                     k.insert("self".to_string(), cls_ty);
                     for f in &cls.fields {
                         k.insert(f.name.clone(), f.ty.clone());
+                    }
+                    // w188a：同类兄弟方法的**非限定名**入推断作用域。类作用域内
+                    // `f()`（无 `this.` 前缀）解析为同类方法 `C.f`；此前 known 仅有
+                    // 限定键 `C.f`，`f()` 被当作未知自由函数 → 返回类型推断为 Unit，
+                    // 运行期丢弃返回值（03_04_01 a02：`callPrivateMethod(){privateMethod()}`
+                    // 返回 `()`）。多趟迭代下按定义顺序逐步补齐。
+                    for m2 in &cls.methods {
+                        if let Some(t) = known.get(&m2.func.name) {
+                            if let Some(short) = m2.func.name.rsplit('.').next() {
+                                k.entry(short.to_string()).or_insert(t.clone());
+                            }
+                        }
+                    }
+                    // w188a：继承链上的父类方法同样以非限定名入推断作用域（类作用域
+                    // 解析先本类再父类）。跨包继承的子类里 `callProtectedMethod(){
+                    // protectedMethod() }` 的 protectedMethod 来自父类，需一并可见
+                    // （03_04_01 a02：`sub.callProtectedMethod()` 返回 `()`）。
+                    let mut parent = cls.extends.clone();
+                    let mut depth = 0;
+                    while let Some(pn) = parent {
+                        if depth >= 16 {
+                            break;
+                        }
+                        depth += 1;
+                        if let Some(pcls) = class_by_name.get(pn.as_str()) {
+                            for m2 in &pcls.methods {
+                                if let Some(t) = known.get(&m2.func.name) {
+                                    if let Some(short) = m2.func.name.rsplit('.').next() {
+                                        k.entry(short.to_string()).or_insert(t.clone());
+                                    }
+                                }
+                            }
+                            parent = pcls.extends.clone();
+                        } else {
+                            break;
+                        }
                     }
                     collect_body_locals(&m.func.body, &mut k);
                     k
@@ -265,6 +303,20 @@ fn collect_body_locals(stmts: &[Stmt], known: &mut HashMap<String, Type>) {
                     if let Expr::Block(ss, _) = e.as_ref() {
                         collect_body_locals(ss, known);
                     }
+                }
+            }
+            // w188a：块内局部函数（`func inner(...) { ... }`）的返回类型入推断
+            // 作用域，使外层函数末尾/return 对局部函数的调用可推断出真实类型。
+            // 此前局部函数名不在 known 中，`return childFunc(x)` 被推断为 Unit，
+            // 运行期丢弃返回值（05_a01：`parentFunc` 返回 `()` 而非字符串）。
+            Stmt::LocalFunc(f) => {
+                let mut inner: HashMap<String, Type> = (*known).clone();
+                for p in &f.params {
+                    inner.insert(p.name.clone(), p.ty.clone());
+                }
+                collect_body_locals(&f.body, &mut inner);
+                if let Some(t) = infer_return_from_body(&f.body, &inner) {
+                    known.insert(f.name.clone(), t);
                 }
             }
             _ => {}
@@ -416,6 +468,45 @@ pub fn infer_expr(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
 
         // ── 变量引用 ──────────────────────────────────────────────────────────
         Expr::Var(name) => known.get(name.as_str()).cloned(),
+
+        // w188a：方法调用 `recv.m()` —— 由接收者静态类型解析 `Type.m` 的已知
+        // 返回类型。此前无此分支，凡“函数体末尾/return 为一次方法调用”的无标注
+        // 函数都被推断为 Unit，运行期丢弃返回值（03_04_01 a02：`callPrivateMethod
+        // () { privateMethod() }` 返回 `()` 而非 33）。接收者形态保守限定：
+        // 局部变量/形参（其类型在 known 中）、this/self、以及静态调用 `Type.m`。
+        Expr::MethodCall {
+            object, method, ..
+        } => {
+            // 静态调用 `Type.m()`：object 为大写类名的裸标识符。
+            if let Expr::Var(n) = object.as_ref() {
+                if let Some(t) = known.get(&format!("{}.{}", n, method)) {
+                    return Some(t.clone());
+                }
+            }
+            let recv_ty = infer_expr(object, known);
+            if let Some(Type::Struct(cls, _)) = recv_ty {
+                if let Some(t) = known.get(&format!("{}.{}", cls, method)) {
+                    return Some(t.clone());
+                }
+            }
+            None
+        }
+
+        // w188a：字段访问 `obj.f` —— 由接收者静态类型解析 `Type.f` 字段类型。
+        Expr::Field { object, field } => {
+            if let Expr::Var(n) = object.as_ref() {
+                if let Some(t) = known.get(&format!("{}.{}", n, field)) {
+                    return Some(t.clone());
+                }
+            }
+            let recv_ty = infer_expr(object, known);
+            if let Some(Type::Struct(cls, _)) = recv_ty {
+                if let Some(t) = known.get(&format!("{}.{}", cls, field)) {
+                    return Some(t.clone());
+                }
+            }
+            None
+        }
 
         // ── 二元运算 ──────────────────────────────────────────────────────────
         Expr::Binary { op, left, right } => {
