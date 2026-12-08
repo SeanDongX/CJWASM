@@ -5701,10 +5701,18 @@ impl<'a> LoweringContext<'a> {
                     _ => None,
                 };
                 if let Some(val) = math_const {
-                    return Ok(CHIRExpr::new(
-                        CHIRExprKind::Float(val),
-                        crate::ast::Type::Float64, ValType::F64,
-                    ));
+                    // w189a：用户声明的同名顶层绑定/局部变量优先于内置数学常量。
+                    // 此前 `public let PI = 3.14` 之类的用户声明被内置 PI 无条件遮蔽，
+                    // `Assert.equals(3.14, PI)` 取到 3.14159…（整数截断比较下巧合相等，
+                    // 改为浮点比较后暴露）。仅当该名不是局部或顶层全局时发射内置常量。
+                    let shadowed = self.local_map.contains_key(name.as_str())
+                        || self.type_ctx.globals.contains_key(name.as_str());
+                    if !shadowed {
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Float(val),
+                            crate::ast::Type::Float64, ValType::F64,
+                        ));
+                    }
                 }
                 // 裸枚举变体（无载荷）：如 `Maybe<Int64> = Nil` 的 Nil。若并非局部
                 // 变量且为某枚举的无载荷变体，按变体构造处理。
@@ -8536,6 +8544,35 @@ impl<'a> LoweringContext<'a> {
                         {
                             let expected = self.lower_expr(&args[0])?;
                             let actual = self.lower_expr(&args[1])?;
+                            // w189a：浮点操作数按 cjc `utils.assert.Assert.equals`
+                            // 实测语义比较（此前一律 i64 强转，1.235e24 之类超出
+                            // i64 范围的值触发 i64.trunc_f64_s 整数溢出陷阱）。
+                            // cjc 实现：`expected != actual && !bothAreNans(...)`
+                            // ——按 `!=` 运算符比较（非逐位），两边皆为 NaN 视为相等，
+                            // +0/-0 相等，无容差（容差见 approxEquals）。
+                            if matches!(expected.wasm_ty, ValType::F64 | ValType::F32)
+                                && matches!(actual.wasm_ty, ValType::F64 | ValType::F32)
+                            {
+                                let cond =
+                                    self.lower_assert_float_ne(&expected, &actual);
+                                let then_block = crate::chir::CHIRBlock {
+                                    stmts: vec![],
+                                    result: Some(Box::new(CHIRExpr::new(
+                                        CHIRExprKind::Unreachable,
+                                        crate::ast::Type::Unit,
+                                        ValType::I32,
+                                    ))),
+                                };
+                                return Ok(CHIRExpr::new(
+                                    CHIRExprKind::If {
+                                        cond: Box::new(cond),
+                                        then_block,
+                                        else_block: None,
+                                    },
+                                    crate::ast::Type::Unit,
+                                    ValType::I32,
+                                ));
+                            }
                             let is_str = matches!(expected.ty, crate::ast::Type::String)
                                 || matches!(actual.ty, crate::ast::Type::String);
                             let cond = if is_str {
@@ -13987,6 +14024,106 @@ impl<'a> LoweringContext<'a> {
             ty,
             wasm_ty: target_ty,
             span: None,
+        }
+    }
+
+    /// w189a：`Assert.equals` 浮点操作数的「不等」条件，按 cjc `utils.assert`
+    /// 实现：`expected != actual && !(expected.isNaN() && actual.isNaN())`。
+    /// 用 `x != x` 判 NaN（浮点唯一自反失败的值）。为避免操作数副作用被重复
+    /// 求值，先把两侧绑定到临时局部（同 f64_bits_to_i64 的临时槽做法），再做
+    /// 多次 Local 读取。
+    ///
+    /// 精度口径（cjc 1.0.5 实测）：`equals<T>` 两操作数同型；无后缀浮点字面量
+    /// 按另一操作数定型（`Assert.equals(20.23, a10)` 中 a10 为 Float16 时 20.23
+    /// 先舍入到 half 精度再比较）。故混用 F32/F64 时优先把「无后缀字面量」一侧
+    /// 归约到另一操作数的类型（Float16 须 half 舍入）；两侧均为非字面量且不同型
+    /// 时按更宽者（F64 优先）比较——合法 cjc 程序不会出现这种情况。
+    fn lower_assert_float_ne(&mut self, expected: &CHIRExpr, actual: &CHIRExpr) -> CHIRExpr {
+        use crate::ast::Type as T;
+        let is_float = |t: &T| matches!(t, T::Float16 | T::Float32 | T::Float64);
+        // 无后缀字面量：lowering 为 Float(f64) 且 AST 类型 Float64。
+        let e_lit = matches!(expected.kind, CHIRExprKind::Float(_)) && expected.ty == T::Float64;
+        let a_lit = matches!(actual.kind, CHIRExprKind::Float(_)) && actual.ty == T::Float64;
+        let target_ast: T = if expected.ty == actual.ty {
+            expected.ty.clone()
+        } else if e_lit && is_float(&actual.ty) {
+            actual.ty.clone()
+        } else if a_lit && is_float(&expected.ty) {
+            expected.ty.clone()
+        } else if expected.ty == T::Float64 || actual.ty == T::Float64 {
+            T::Float64
+        } else {
+            T::Float32
+        };
+        let target = target_ast.to_wasm();
+        let e = self.coerce_assert_float_operand(expected, &target_ast);
+        let a = self.coerce_assert_float_operand(actual, &target_ast);
+        let ast_ty = target_ast;
+
+        let le = self.alloc_local_typed("__assert_l".into(), target);
+        let la = self.alloc_local_typed("__assert_r".into(), target);
+        let lhs = || CHIRExpr::new(CHIRExprKind::Local(le), ast_ty.clone(), target);
+        let rhs = || CHIRExpr::new(CHIRExprKind::Local(la), ast_ty.clone(), target);
+        let bool_bin = |op: crate::ast::BinOp, l: CHIRExpr, r: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op,
+                    left: Box::new(l),
+                    right: Box::new(r),
+                },
+                crate::ast::Type::Bool,
+                ValType::I32,
+            )
+        };
+        // neq = lhs != rhs
+        let neq = bool_bin(crate::ast::BinOp::NotEq, lhs(), rhs());
+        // lnan = lhs != lhs ; rnan = rhs != rhs ; both = lnan && rnan
+        let lnan = bool_bin(crate::ast::BinOp::NotEq, lhs(), lhs());
+        let rnan = bool_bin(crate::ast::BinOp::NotEq, rhs(), rhs());
+        let both_nan = bool_bin(crate::ast::BinOp::LogicalAnd, lnan, rnan);
+        // not_both_nan = !both_nan
+        let not_both_nan = CHIRExpr::new(
+            CHIRExprKind::Unary {
+                op: crate::ast::UnaryOp::Not,
+                expr: Box::new(both_nan),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        // cond = neq && not_both_nan
+        let cond = bool_bin(crate::ast::BinOp::LogicalAnd, neq, not_both_nan);
+        // block { let l = expected; let r = actual; cond }
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    crate::chir::CHIRStmt::Let {
+                        local_idx: le,
+                        value: e,
+                    },
+                    crate::chir::CHIRStmt::Let {
+                        local_idx: la,
+                        value: a,
+                    },
+                ],
+                result: Some(Box::new(cond)),
+            }),
+            crate::ast::Type::Bool,
+            ValType::I32,
+        )
+    }
+
+    /// w189a：把 `Assert.equals` 的一个浮点操作数归约到共同类型 `target_ast`。
+    /// Float64：直接转 f64；Float32：转 f32；Float16：先取 f32 再 half 舍入
+    /// （`round_ctx_literal_to_f16`，对已是 f16 表示的值幂等）。
+    fn coerce_assert_float_operand(
+        &self,
+        x: &CHIRExpr,
+        target_ast: &crate::ast::Type,
+    ) -> CHIRExpr {
+        match target_ast {
+            crate::ast::Type::Float16 => self.round_ctx_literal_to_f16(x.clone()),
+            crate::ast::Type::Float32 => self.insert_cast_if_needed(x.clone(), ValType::F32),
+            _ => self.insert_cast_if_needed(x.clone(), ValType::F64),
         }
     }
 
@@ -35975,6 +36112,30 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// w189a：形参类型是否为浮点（Float16/32/64）。
+    fn is_float_ast_ty(t: &crate::ast::Type) -> bool {
+        matches!(
+            t,
+            crate::ast::Type::Float16 | crate::ast::Type::Float32 | crate::ast::Type::Float64
+        )
+    }
+
+    /// w189a：实参是否为无后缀浮点字面量（`1.5` / `-1.5`）。此类字面量在 cjc 中
+    /// 是多态的，可被定型为任意浮点形参类型（含 Float16/Float32）；`infer_expr`
+    /// 归其为 Float64，导致 `add(20.00, 0.23)` 面对 `add(Float16,Float16)` 与
+    /// `add(Int64,Int64)` 重载时两者皆「不可接受」→ 回退 last-wins 误选整型重载
+    /// （0.23 截断为 0）。此处让浮点字面量对浮点形参计为可接受。
+    fn arg_is_float_literal(a: &Expr) -> bool {
+        match a {
+            Expr::Float(_) => true,
+            Expr::Unary {
+                op: crate::ast::UnaryOp::Neg,
+                expr,
+            } => matches!(**expr, Expr::Float(_)),
+            _ => false,
+        }
+    }
+
     /// w82f：同 arity 重载按实参静态类型决议。返回 `(函数索引, 选中候选形参类型,
     /// 返回类型)`。
     ///
@@ -36009,6 +36170,12 @@ impl<'a> LoweringContext<'a> {
         for (_, v) in named_args.iter() {
             arg_tys.push(self.overload_arg_ty(v));
         }
+        // w189a：与 arg_tys 对齐的无后缀浮点字面量标记（lead 位置恒 false）。
+        let mut lit_flags: Vec<bool> = vec![false; lead.len()];
+        lit_flags.extend(args.iter().map(Self::arg_is_float_literal));
+        for (_, v) in named_args.iter() {
+            lit_flags.push(Self::arg_is_float_literal(v));
+        }
         let mut best: Option<(u32, Vec<crate::ast::Type>, crate::ast::Type, i32, usize)> = None;
         for (params, ret, idx) in cands.iter() {
             if params.len() < arg_tys.len() {
@@ -36026,6 +36193,12 @@ impl<'a> LoweringContext<'a> {
                     None => {} // 未知：通配
                     Some(a) if pt == a => score += 2,
                     Some(a) if Self::overload_accepts(pt, a) => score += 1,
+                    // w189a：无后缀浮点字面量可定型为任意浮点形参。
+                    Some(_) if lit_flags.get(i).copied().unwrap_or(false)
+                        && Self::is_float_ast_ty(pt) =>
+                    {
+                        score += 1
+                    }
                     Some(_) => {
                         acceptable = false;
                         break;
@@ -36088,15 +36261,20 @@ impl<'a> LoweringContext<'a> {
             let mut pi = 0usize;
             let mut named_hit = vec![false; named_tys.len()];
             for (i, p) in params.iter().enumerate() {
-                let at: Option<&crate::ast::Type> = if i < lead.len() {
-                    lead[i].as_ref()
+                // w189a：同时取出该形参对应实参的「无后缀浮点字面量」标记。
+                let (at, is_flit): (Option<&crate::ast::Type>, bool) = if i < lead.len() {
+                    (lead[i].as_ref(), false)
                 } else if let Some(j) = named_tys.iter().position(|(n, _)| n == &p.name) {
                     named_hit[j] = true;
-                    named_tys[j].1.as_ref()
+                    (
+                        named_tys[j].1.as_ref(),
+                        Self::arg_is_float_literal(&named_args[j].1),
+                    )
                 } else if !p.is_named && pi < args.len() {
                     let t = pos_tys[pi].as_ref();
+                    let l = Self::arg_is_float_literal(&args[pi]);
                     pi += 1;
-                    t
+                    (t, l)
                 } else if p.default.is_some() {
                     continue; // 缺省补全：不参与类型打分
                 } else {
@@ -36110,6 +36288,8 @@ impl<'a> LoweringContext<'a> {
                     None => {} // 未知：通配
                     Some(a) if p.ty == *a => score += 2,
                     Some(a) if Self::overload_accepts(&p.ty, a) => score += 1,
+                    // w189a：无后缀浮点字面量可定型为任意浮点形参。
+                    Some(_) if is_flit && Self::is_float_ast_ty(&p.ty) => score += 1,
                     Some(_) => {
                         acceptable = false;
                         break;
@@ -44037,6 +44217,41 @@ mod tests {
         // 隐式数值拓宽可作平局之外的次选：Int8 实参对 Int64 形参可接受。
         assert!(LoweringContext::overload_accepts(&Type::Int64, &Type::Int8));
         assert!(!LoweringContext::overload_accepts(&Type::UInt8, &Type::Int8));
+    }
+
+    #[test]
+    fn test_w189a_float_literal_overload_prefers_float_param() {
+        // w189a：无后缀浮点字面量可定型为任意浮点形参。`f(20.00, 0.23)` 面对
+        // `f(Int64, Int64)` 与 `f(Float16, Float16)` 时须选浮点重载（此前因
+        // infer_expr(Float)=Float64 两者皆不可接受 → last-wins 误选整型重载，
+        // 0.23 截断为 0）。
+        use crate::ast::Expr as E;
+        let mut type_ctx = TypeInferenceContext::new();
+        type_ctx.function_overloads.insert(
+            "f$2".to_string(),
+            vec![
+                (vec![Type::Int64, Type::Int64], Type::Int64, 5),
+                (vec![Type::Float16, Type::Float16], Type::Float16, 6),
+            ],
+        );
+        let fi = HashMap::new();
+        let fp = HashMap::new();
+        let so = HashMap::new();
+        let co = HashMap::new();
+        let ci = HashMap::new();
+        let ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        let args = [E::Float(20.0), E::Float(0.23)];
+        let (idx, params, ret) = ctx
+            .resolve_function_overload("f$2", &args, &[])
+            .expect("浮点字面量实参应命中浮点重载");
+        assert_eq!((idx, params, ret), (6, vec![Type::Float16, Type::Float16], Type::Float16));
+        // 辅助判定：无后缀 Float 字面量（含一元负）为浮点字面量。
+        assert!(LoweringContext::arg_is_float_literal(&E::Float(1.5)));
+        assert!(LoweringContext::arg_is_float_literal(&E::Unary {
+            op: crate::ast::UnaryOp::Neg,
+            expr: Box::new(E::Float(1.5)),
+        }));
+        assert!(!LoweringContext::arg_is_float_literal(&E::Integer(1)));
     }
 
     #[test]
