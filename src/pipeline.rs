@@ -3164,6 +3164,314 @@ fn program_pkg_ident_canon(prog: &Program) -> HashMap<String, String> {
     map
 }
 
+/// w186a：顶层「函数值」绑定（`let f = someFunc` / `var g = someFunc`）降级为
+/// 函数名别名。此前这类全局绑定在 lowering 期没有函数值 thunk（thunk 收集只扫
+/// 函数体，不扫顶层绑定初始化式），`f()` 落到未知调用/全局占位（a02_02、a02_03
+/// 恒返回空）。这里把所有对 `f` 的 Call/Var 引用改写为 `someFunc`（局部同名
+/// 绑定遮蔽时跳过），与直接调用完全同构；Constant 定义保留（其初值被丢弃，
+/// 不影响语义），从而无需改动 thunk 收集面。
+fn lower_function_value_globals(programs: &mut [Program]) {
+    use crate::ast::Expr;
+    use std::collections::{HashMap as HMap, HashSet as HSet};
+    let mut all_fns: HSet<String> = HSet::new();
+    for p in programs.iter() {
+        for f in &p.functions {
+            if !f.name.contains('.') && !f.name.contains("::") && f.extern_import.is_none() {
+                all_fns.insert(f.name.clone());
+            }
+        }
+    }
+    if all_fns.is_empty() {
+        return;
+    }
+    // 统一映射：函数值绑定可能声明在其它文件、被本文件调用（a02_03：ext 里
+    // `let foo = someFunc`、main 里 `foo()`）。绑定名与任一真实顶层函数同名时
+    // 不改写（保持既有解析）。
+    let mut repl: HMap<String, String> = HMap::new();
+    for p in programs.iter() {
+        for c in &p.constants {
+            if let Expr::Var(target) = &c.init {
+                if target != &c.name && all_fns.contains(target) && !all_fns.contains(&c.name) {
+                    repl.entry(c.name.clone()).or_insert_with(|| target.clone());
+                }
+            }
+        }
+    }
+    if repl.is_empty() {
+        return;
+    }
+    for p in programs.iter_mut() {
+        let apply = |body: &mut Vec<crate::ast::Stmt>| {
+            let mut bound: HSet<String> = HSet::new();
+            collect_bound_names_stmts(body, &mut bound);
+            crate::monomorph::walk_all_exprs_mut(body, &mut |e: &mut Expr| match e {
+                Expr::Call { name, .. } | Expr::Var(name) => {
+                    if bound.contains(name.as_str()) {
+                        return;
+                    }
+                    if let Some(t) = repl.get(name.as_str()) {
+                        *name = t.clone();
+                    }
+                }
+                _ => {}
+            });
+        };
+        for f in &mut p.functions {
+            apply(&mut f.body);
+        }
+        for c in &mut p.classes {
+            for m in &mut c.methods {
+                apply(&mut m.func.body);
+            }
+            if let Some(i) = &mut c.init {
+                apply(&mut i.body);
+            }
+            for i in &mut c.inits {
+                apply(&mut i.body);
+            }
+            if let Some(d) = &mut c.deinit {
+                apply(d);
+            }
+            if let Some(s) = &mut c.static_init {
+                apply(s);
+            }
+        }
+        for s in &mut p.structs {
+            for i in &mut s.inits {
+                apply(&mut i.body);
+            }
+        }
+        for it in &mut p.interfaces {
+            for m in &mut it.methods {
+                if let Some(b) = &mut m.default_body {
+                    apply(b);
+                }
+            }
+        }
+        for e in &mut p.extends {
+            for m in &mut e.methods {
+                apply(&mut m.body);
+            }
+        }
+    }
+}
+
+/// w186a：包限定顶层变量访问 `p1.name`。扁平合并后同名顶层绑定互相覆盖
+/// （`p1.packageName`/`p2.packageName` 同键，读到的永远是 first-wins 的那个
+/// 值）。这里为每个被 `pkg.var` 形态访问的 (包, 变量) 生成独立别名常量
+/// `__pkg$<pkg>$<name>`（初始化式克隆），并把访问点改写为该别名；与 w170a 的
+/// 包限定函数别名同构。仅在 `import pkg` 绑定了包标识符时生效。
+fn materialize_pkg_qualified_variables(programs: &mut [Program]) {
+    use crate::ast::Expr;
+    use std::collections::{HashMap as HMap, HashSet as HSet};
+    let declared: HSet<String> = programs
+        .iter()
+        .filter_map(|p| p.package_name.clone())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if declared.is_empty() {
+        return;
+    }
+    // (包全名, 变量名) → 声明该变量的程序下标（同包重复声明取首个）。
+    let mut var_owner: HMap<(String, String), usize> = HMap::new();
+    for (i, p) in programs.iter().enumerate() {
+        let pkg = p.package_name.clone().unwrap_or_default();
+        if pkg.is_empty() {
+            continue;
+        }
+        for c in &p.constants {
+            var_owner.entry((pkg.clone(), c.name.clone())).or_insert(i);
+        }
+    }
+    if var_owner.is_empty() {
+        return;
+    }
+    // 需要的别名：别名名 → (声明包, 变量名)。
+    let mut needed: HMap<String, (String, String)> = HMap::new();
+    let rewrite = |body: &mut Vec<crate::ast::Stmt>,
+                   map: &HMap<String, String>,
+                   needed: &mut HMap<String, (String, String)>| {
+        let mut bound: HSet<String> = HSet::new();
+        collect_bound_names_stmts(body, &mut bound);
+        crate::monomorph::walk_all_exprs_mut(body, &mut |e: &mut Expr| {
+            let Expr::Field { object, field } = e else { return };
+            let Expr::Var(n) = object.as_ref() else { return };
+            if bound.contains(n.as_str()) {
+                return;
+            }
+            let Some(canon) = map.get(n.as_str()) else { return };
+            if !var_owner.contains_key(&(canon.clone(), field.clone())) {
+                return;
+            }
+            let alias = crate::pipeline::pkg_alias_fn_name(canon, field);
+            needed.insert(alias.clone(), (canon.clone(), field.clone()));
+            *e = Expr::Var(alias);
+        });
+    };
+    for p in programs.iter_mut() {
+        let map = program_pkg_ident_canon(p);
+        if map.is_empty() {
+            continue;
+        }
+        for f in &mut p.functions {
+            rewrite(&mut f.body, &map, &mut needed);
+        }
+        for c in &mut p.classes {
+            for m in &mut c.methods {
+                rewrite(&mut m.func.body, &map, &mut needed);
+            }
+            if let Some(i) = &mut c.init {
+                rewrite(&mut i.body, &map, &mut needed);
+            }
+            for i in &mut c.inits {
+                rewrite(&mut i.body, &map, &mut needed);
+            }
+            if let Some(d) = &mut c.deinit {
+                rewrite(d, &map, &mut needed);
+            }
+            if let Some(s) = &mut c.static_init {
+                rewrite(s, &map, &mut needed);
+            }
+        }
+        for s in &mut p.structs {
+            for i in &mut s.inits {
+                rewrite(&mut i.body, &map, &mut needed);
+            }
+        }
+        for it in &mut p.interfaces {
+            for m in &mut it.methods {
+                if let Some(b) = &mut m.default_body {
+                    rewrite(b, &map, &mut needed);
+                }
+            }
+        }
+        for ex in &mut p.extends {
+            for m in &mut ex.methods {
+                rewrite(&mut m.body, &map, &mut needed);
+            }
+        }
+        for c in &mut p.constants {
+            let mut tmp = vec![crate::ast::Stmt::Expr(std::mem::replace(
+                &mut c.init,
+                crate::ast::Expr::Var(String::new()),
+            ))];
+            rewrite(&mut tmp, &map, &mut needed);
+            if let Some(crate::ast::Stmt::Expr(e)) = tmp.pop() {
+                c.init = e;
+            }
+        }
+    }
+    // 追加别名常量克隆（保持初始化式与可变性；类型/inference 走原路径）。
+    for (alias, (pkg, name)) in needed.into_iter() {
+        let Some(&owner) = var_owner.get(&(pkg.clone(), name.clone())) else { continue };
+        let orig = programs[owner]
+            .constants
+            .iter()
+            .find(|c| c.name == name)
+            .cloned();
+        if let Some(mut cd) = orig {
+            cd.name = alias;
+            cd.file_id = 0;
+            programs[owner].constants.push(cd);
+        }
+    }
+}
+
+/// w186a：跨文件小写类型名的构造调用归一为 `Expr::ConstructorCall`。
+///
+/// parser 按「本文件已声明类型集合 + 首字母大写」分类 `Name(...)`；类型在另一
+/// 文件声明（尤以小写类名 `tempTest()`）时落为普通 `Call`，类型推断与 lowering
+/// 都查不到函数 → 全局槽按 Int64 占位、字段读取类型丢失（11.1.2 a01_13/14/15）。
+/// 合并后类型集合完备，这里把「无同名顶层函数、名字是类/结构体」的 Call 改写为
+/// 构造调用（仅小写开头，避免影响既有大写函数名回退路径）。
+fn lower_cross_file_ctor_calls(programs: &mut [Program]) {
+    use crate::ast::Expr;
+    use std::collections::HashSet;
+    let mut type_names: HashSet<String> = HashSet::new();
+    for p in programs.iter() {
+        for c in &p.classes {
+            type_names.insert(c.name.clone());
+        }
+        for s in &p.structs {
+            type_names.insert(s.name.clone());
+        }
+    }
+    if type_names.is_empty() {
+        return;
+    }
+    let mut fn_names: HashSet<String> = HashSet::new();
+    for p in programs.iter() {
+        for f in &p.functions {
+            fn_names.insert(f.name.clone());
+        }
+    }
+    let rewrite = |body: &mut Vec<crate::ast::Stmt>,
+                   type_names: &HashSet<String>,
+                   fn_names: &HashSet<String>| {
+        crate::monomorph::walk_all_exprs_mut(body, &mut |e: &mut Expr| {
+            let Expr::Call { name, type_args, args, named_args } = e else { return };
+            let is_lower = name.chars().next().map_or(false, |c| c.is_ascii_lowercase());
+            if is_lower && type_names.contains(name) && !fn_names.contains(name) {
+                *e = Expr::ConstructorCall {
+                    name: name.clone(),
+                    type_args: type_args.take(),
+                    args: std::mem::take(args),
+                    named_args: std::mem::take(named_args),
+                };
+            }
+        });
+    };
+    for p in programs.iter_mut() {
+        for f in &mut p.functions {
+            rewrite(&mut f.body, &type_names, &fn_names);
+        }
+        for c in &mut p.classes {
+            for m in &mut c.methods {
+                rewrite(&mut m.func.body, &type_names, &fn_names);
+            }
+            if let Some(i) = &mut c.init {
+                rewrite(&mut i.body, &type_names, &fn_names);
+            }
+            for i in &mut c.inits {
+                rewrite(&mut i.body, &type_names, &fn_names);
+            }
+            if let Some(d) = &mut c.deinit {
+                rewrite(d, &type_names, &fn_names);
+            }
+            if let Some(si) = &mut c.static_init {
+                rewrite(si, &type_names, &fn_names);
+            }
+        }
+        for s in &mut p.structs {
+            for i in &mut s.inits {
+                rewrite(&mut i.body, &type_names, &fn_names);
+            }
+        }
+        for it in &mut p.interfaces {
+            for m in &mut it.methods {
+                if let Some(b) = &mut m.default_body {
+                    rewrite(b, &type_names, &fn_names);
+                }
+            }
+        }
+        for ex in &mut p.extends {
+            for m in &mut ex.methods {
+                rewrite(&mut m.body, &type_names, &fn_names);
+            }
+        }
+        for c in &mut p.constants {
+            let mut tmp = vec![crate::ast::Stmt::Expr(std::mem::replace(
+                &mut c.init,
+                crate::ast::Expr::Var(String::new()),
+            ))];
+            rewrite(&mut tmp, &type_names, &fn_names);
+            if let Some(crate::ast::Stmt::Expr(e)) = tmp.pop() {
+                c.init = e;
+            }
+        }
+    }
+}
+
 /// w170a：Program 中所有 `pkg.f(args)` 形态的 (声明包全名, 函数名, 实参数) 集合。
 /// 仅当 receiver 是导入绑定的包标识符时计入（局部变量/成员访问不计）。
 fn collect_pkg_qualified_calls(prog: &Program) -> HashSet<(String, String, usize)> {
@@ -3395,6 +3703,30 @@ fn materialize_grouped_import_aliases(
     for prog in programs.iter() {
         let pkg = prog.package_name.clone().unwrap_or_default();
         for imp in &prog.imports {
+            // w186a：普通（非分组）别名 `import p.m as q`（module_path 已含成员）。
+            // 取「最长且严格短于全长的已声明包前缀」为声明包，剩余单段为成员；
+            // 与分组别名同构地登记到 pkg_alias，后续按调用点改写为包限定克隆。
+            if let Some(a) = &imp.alias {
+                if !a.contains('\u{1}') && imp.items.is_none() && !imp.wildcard {
+                    let segs = imp.module_path.clone();
+                    let mut best: Option<(usize, String)> = None;
+                    for j in 1..segs.len() {
+                        let cand = segs[..j].join(".");
+                        if declared.contains(&cand) {
+                            best = Some((j, cand));
+                        }
+                    }
+                    if let Some((j, q)) = best {
+                        let member = segs[j..].join(".");
+                        if !member.is_empty() && !member.contains('.') && a.as_str() != member {
+                            pkg_alias
+                                .entry(pkg.clone())
+                                .or_default()
+                                .insert(a.clone(), (q, member));
+                        }
+                    }
+                }
+            }
             let pairs = grouped_item_aliases(imp);
             for (orig, alias) in &pairs {
                 if orig == "*" || alias == "*" || orig == alias {
@@ -3512,6 +3844,17 @@ fn materialize_grouped_import_aliases(
             let methods: HSet<String> = ex.methods.iter().map(|m| m.name.clone()).collect();
             for m in &mut ex.methods {
                 rewrite_body(&mut m.body, &methods);
+            }
+        }
+        // w186a：顶层绑定初始化式中的别名调用（`var r = f1()`）同样改写。
+        for c in &mut prog.constants {
+            let mut tmp = vec![crate::ast::Stmt::Expr(std::mem::replace(
+                &mut c.init,
+                crate::ast::Expr::Var(String::new()),
+            ))];
+            rewrite_body(&mut tmp, &no_methods);
+            if let Some(crate::ast::Stmt::Expr(e)) = tmp.pop() {
+                c.init = e;
             }
         }
     }
@@ -3639,6 +3982,12 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
     let mut programs = programs;
     // w172a：跨包同名类/接口的类面命名空间（仅冲突且有限定使用时改名）。
     rename_cross_package_types(&mut programs);
+    // w186a：顶层函数值绑定（`let f = someFunc`）按函数名别名改写。
+    lower_function_value_globals(&mut programs);
+    // w186a：包限定顶层变量访问 `pkg.var` → 包限定别名常量。
+    materialize_pkg_qualified_variables(&mut programs);
+    // w186a：跨文件小写类型名构造调用归一（`tempTest()` → ConstructorCall）。
+    lower_cross_file_ctor_calls(&mut programs);
     let mut alias_funcs: Vec<crate::ast::Function> = Vec::new();
     {
         use std::collections::{HashMap as HMap, HashSet as HSet};
