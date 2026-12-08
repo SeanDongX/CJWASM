@@ -1618,6 +1618,18 @@ impl TypeInferenceContext {
                 Ok(Type::Function { params: param_tys, ret: Box::new(ret) })
             }
 
+            // 15.1.1(5)：`spawn { body }` 类型为 `Future<T>`，T 为线程函数体的
+            // 结果类型。单线程顺序模拟把 body 视作零参闭包，结果口径与
+            // `Expr::Block(body, None)` 一致（块尾表达式 / 末尾 `return e`）。
+            // 该推断与 lower.rs 的合成函数返回类型、lower_expr 的 CallIndirect
+            // 结果类型必须完全同源，否则间接调用签名失配。
+            Expr::Spawn { body } => {
+                let ret = self
+                    .infer_block_result_ty(&Expr::Block(body.clone(), None))
+                    .unwrap_or(Type::Unit);
+                Ok(Type::Struct("Future".to_string(), vec![ret]))
+            }
+
             // 函数值调用：返回被调用者函数类型的返回值类型
             Expr::Invoke { callee, args, named_args } => {
                 // w67c（D14）：柯里化 `zip(b)(a)`（a,b 均为原生 Array）→

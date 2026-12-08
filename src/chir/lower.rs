@@ -5016,6 +5016,15 @@ fn collect_bound_names_expr(expr: &crate::ast::Expr, bound: &mut Vec<String>) {
             for (n, _) in params { bound.push(n.clone()); }
             collect_bound_names_expr(body, bound);
         }
+        // w187a：spawn / synchronized 体位于独立合成函数作用域，其内部声明
+        // 不计为外层绑定；体内自由变量参与外层捕获分析（见 collect_used_vars_expr）。
+        Expr::Spawn { body } => {
+            for s in body { collect_bound_names_stmt(s, bound); }
+        }
+        Expr::Synchronized { lock, body } => {
+            collect_bound_names_expr(lock, bound);
+            for s in body { collect_bound_names_stmt(s, bound); }
+        }
         Expr::Binary { left, right, .. } => {
             collect_bound_names_expr(left, bound);
             collect_bound_names_expr(right, bound);
@@ -5180,6 +5189,15 @@ pub(crate) fn collect_used_vars_expr(expr: &crate::ast::Expr, out: &mut Vec<Stri
             }
         }
         Expr::Lambda { body, .. } => collect_used_vars_expr(body, out),
+        // w187a：spawn / synchronized 体内的自由变量同样是外层闭包的捕获来源
+        // （单线程模拟把 spawn 体发射为独立合成函数，其捕获值取自外层的捕获槽）。
+        Expr::Spawn { body } => {
+            for s in body { collect_used_vars_stmt(s, out); }
+        }
+        Expr::Synchronized { lock, body } => {
+            collect_used_vars_expr(lock, out);
+            for s in body { collect_used_vars_stmt(s, out); }
+        }
         Expr::NullCoalesce { option, default } => {
             collect_used_vars_expr(option, out);
             collect_used_vars_expr(default, out);
@@ -5641,6 +5659,24 @@ fn emit_lambda_function(
         extern_import: None,
     });
     caps_out.push((lambda_name, captures));
+}
+
+/// w187a：`spawn { body }` 的单线程顺序模拟合成函数。
+///
+/// 线程函数体按零参闭包发射（`__lambda_N`，与 λ 共用编号序列），返回类型
+/// 由 `Expr::Block(body, None)` 推断——与 `type_inference::Expr::Spawn` 的
+/// payload 推断、`lower_expr` 的 CallIndirect 结果类型同源，保证间调签名一致。
+/// 创建点（lower_expr 的 Spawn 分支）立即通过 call_indirect 把该函数执行到
+/// 结束，并把结果存入 Future 盒；`.get()` 读取已保存结果。
+fn emit_spawn_function(
+    body: &[crate::ast::Stmt],
+    counter: &mut u32,
+    out: &mut Vec<Function>,
+    caps_out: &mut Vec<(String, Vec<(String, Type)>)>,
+    ctx: &TypeInferenceContext,
+) {
+    let block = crate::ast::Expr::Block(body.to_vec(), None);
+    emit_lambda_function(&[], &block, None, None, counter, out, caps_out, ctx);
 }
 
 /// 收集一次调用/构造调用的实参中的 lambda。
@@ -6125,7 +6161,11 @@ fn collect_lambdas_from_expr(
             }
         }
         Expr::Spawn { body } => {
-            for s in body { collect_lambdas_from_stmt(s, expected_ret, counter, out, caps_out, ctx); }
+            // w187a：单线程顺序模拟。spawn 体预注册为一个零参合成函数
+            // `__lambda_N`（与 λ 同一编号序列，lower_expr 的 Spawn 分支创建一个
+            // 等价的无捕获参数闭包并以 call_indirect 立即调用），因此这里不再
+            // 递归扫描 body 自身的 λ——它们在该合成函数被扫描时发射。
+            emit_spawn_function(body, counter, out, caps_out, ctx);
         }
         Expr::Synchronized { lock, body } => {
             collect_lambdas_from_expr(lock, expected_ret, counter, out, caps_out, ctx);
