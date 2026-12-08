@@ -9370,13 +9370,45 @@ impl<'a> LoweringContext<'a> {
                 // call_indirect，而不是被同名顶层函数抢先解析。此前
                 // `func f(){...10}` 与全局 `func f(){...100}` 同名时，调用派发到
                 // 全局（cjc：局部遮蔽全局）。同时阻止单态化/隐式泛型同名匹配截胡。
+                // w200a：类作用域（含父类链）的实例方法高于顶层函数（3.2.2(6)）。
+                // 同名成员方法存在时，裸调用应派发到成员方法（`this.name(args)`），
+                // 而非顶层同名函数。此前 `class C { func f(){1}; test(){ f() } }`
+                // 内的 `f()` 命中顶层 `f(){0.431}`（a06_01）。成员方法命中后走
+                // 下方 `current_class` 块（虚派发），返回类型按成员签名修正。
+                let member_method_shadow = !name.contains('.')
+                    && self.current_class.as_ref().map_or(false, |(cls, _)| {
+                        self.resolve_class_method(cls, name, args.len() + 1).is_some()
+                    });
+                if member_method_shadow {
+                    if let Some((cls, _)) = self.current_class.clone() {
+                        if let Some((_fi, key)) =
+                            self.resolve_class_method(&cls, name, args.len() + 1)
+                        {
+                            let arity = args.len() + 1;
+                            let rt = self.func_return_types.get(&key).cloned()
+                                .or_else(|| self.type_ctx.functions
+                                    .get(&format!("{}${}", key, arity))
+                                    .map(|s| s.return_ty.clone()))
+                                .or_else(|| self.type_ctx.functions.get(&key)
+                                    .map(|s| s.return_ty.clone()));
+                            if let Some(rt) = rt {
+                                wasm_ty = match &rt {
+                                    crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                    t => t.to_wasm(),
+                                };
+                                ty = rt;
+                            }
+                        }
+                    }
+                }
                 let local_fn_shadow = !name.contains('.')
                     && (self.local_fn_bindings.contains_key(name.as_str())
                         || (self.local_map.contains_key(name.as_str())
                             && matches!(
                                 self.local_ast_types.get(name.as_str()),
                                 Some(crate::ast::Type::Function { .. })
-                            )));
+                            ))
+                        || member_method_shadow);
                 // w58c：单态化后的隐式泛型调用。monomorph 阶段会根据实参推断出
                 // 类型实参并生成 `show$Dog`，但调用点（无显式 type_args）名字仍是
                 // `show`，而原泛型定义已被移除 —— 此前落到「未知函数」返回 Nop，
@@ -10466,6 +10498,63 @@ impl<'a> LoweringContext<'a> {
                                     break;
                                 }
                                 cur = self.class_extends.get(&p).cloned();
+                            }
+                        }
+                        // w200a：静态字段为函数类型时的调用 `C.f(args)`（f 是
+                        // static let/var 存闭包值，不是 static func）。此前无该形态
+                        // 的解析：落到实例派发/Nop，运行期 call_indirect 签名失配或
+                        // 静默 0（a05_01 `A.a()`）。此处按闭包 ABI 降级：读全局槽得
+                        // 闭包对象指针，`[env=指针, 实参...]` 经 call_indirect。
+                        if func_idx.is_none() {
+                            if let Some((gname, fty)) = self.class_static_field_global(cls_name, method) {
+                                if let crate::ast::Type::Function { params, ret } = &fty {
+                                    let fn_local = self.alloc_local_typed("__sf_fn".into(), ValType::I32);
+                                    let fn_get = || CHIRExpr::new(
+                                        CHIRExprKind::Local(fn_local),
+                                        crate::ast::Type::Int32, ValType::I32,
+                                    );
+                                    let gval = CHIRExpr::new(
+                                        CHIRExprKind::Global(gname),
+                                        fty.clone(), ValType::I32,
+                                    );
+                                    let mut call_args = vec![fn_get()];
+                                    for (i, arg) in args.iter().enumerate() {
+                                        let a = self.lower_expr_expected(arg, params.get(i))?;
+                                        call_args.push(a);
+                                    }
+                                    for (_, val) in named_args.iter() {
+                                        call_args.push(self.lower_expr(val)?);
+                                    }
+                                    let callee_expr = CHIRExpr::new(
+                                        CHIRExprKind::Load {
+                                            ptr: Box::new(fn_get()),
+                                            offset: 0, align: 2,
+                                        },
+                                        crate::ast::Type::Int32, ValType::I32,
+                                    );
+                                    let ret_ty = ret.as_ref().as_ref()
+                                        .cloned().unwrap_or(crate::ast::Type::Unit);
+                                    let ret_wasm = match &ret_ty {
+                                        crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                        t => t.to_wasm(),
+                                    };
+                                    let block = crate::chir::CHIRBlock {
+                                        stmts: vec![crate::chir::CHIRStmt::Let {
+                                            local_idx: fn_local, value: gval,
+                                        }],
+                                        result: Some(Box::new(CHIRExpr::new(
+                                            CHIRExprKind::CallIndirect {
+                                                type_idx: 0,
+                                                args: call_args,
+                                                callee: Box::new(callee_expr),
+                                            },
+                                            ret_ty.clone(), ret_wasm,
+                                        ))),
+                                    };
+                                    return Ok(CHIRExpr::new(
+                                        CHIRExprKind::Block(block), ret_ty, ret_wasm,
+                                    ));
+                                }
                             }
                         }
                         if let Some(func_idx) = func_idx {

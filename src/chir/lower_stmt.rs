@@ -544,6 +544,13 @@ impl<'a> LoweringContext<'a> {
 
             // For 循环：降低为 While
             Stmt::For { var, iterable, body } => {
+                // w200a：for 的循环变量绑定只在其作用域内可见（3.2.2(6)）——循环
+                // 结束后应恢复外层的同名绑定，而不是让循环变量泄漏出去覆盖外层
+                // 变量（a06_01 `for (g in [6])` 后的 `g` 应仍为外层的 564）。此处
+                // 用块作用域快照包住整个 for 降低逻辑（所有 return 经闭包收敛），
+                // 结束时恢复 local_map/local_ast_types 等名字映射。
+                let __for_scope = self.begin_block_scope();
+                let __for_res = (|| -> Result<CHIRStmt, String> {
                 fn replace_continue_in_block(block: &mut crate::chir::CHIRBlock, make_inc: &dyn Fn() -> CHIRStmt) {
                     let mut new_stmts = Vec::new();
                     for stmt in block.stmts.drain(..) {
@@ -1256,6 +1263,9 @@ impl<'a> LoweringContext<'a> {
                         wasm_encoder::ValType::I32,
                     )))
                 }
+                })();
+                self.end_block_scope(__for_scope);
+                __for_res
             }
 
             // DoWhile 循环：降为 loop { body; if !cond break }

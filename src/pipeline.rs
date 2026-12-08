@@ -5306,6 +5306,21 @@ pub fn resolve_package_qualified_ctors(
             rewrite_stmts(&mut m.body, &pkg_names, &type_names);
         }
     }
+    // w200a：接口默认实现体同样需要包限定改写。此前未遍历 `program.interfaces`，
+    // 使接口默认方法内的 `pkg.Type.staticMember` / `pkg.Type()` 保留为嵌套 Field，
+    // 静态字段读得 0（a06_01 `interface I { func a() { p.AuxTestA0601.a } }`）。
+    for i in &mut program.interfaces {
+        for m in &mut i.methods {
+            for p in &mut m.params {
+                if let Some(d) = &mut p.default {
+                    rewrite_expr(d, &pkg_names, &type_names);
+                }
+            }
+            if let Some(body) = &mut m.default_body {
+                rewrite_stmts(body, &pkg_names, &type_names);
+            }
+        }
+    }
     for k in &mut program.constants {
         rewrite_expr(&mut k.init, &pkg_names, &type_names);
     }

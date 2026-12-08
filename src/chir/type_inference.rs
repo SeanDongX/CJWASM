@@ -1270,6 +1270,23 @@ impl TypeInferenceContext {
                         return Ok(t);
                     }
                 }
+                // w200a：`Assert`/`Expect`（utils.assert）断言方法的返回类型为 Unit。
+                // 这些方法在 lowering 端特判为「不相等则 trap / 空操作」，但类型推断
+                // 不认识该 API，落到通用 fallback 返回 Int64 —— 使以断言调用结尾的 λ
+                // 体被推断为返回 Int64，合成函数按 i64 生成，而调用点按声明类型
+                // `() -> Unit` 生成 → indirect call type mismatch（a05_01 `g(A.b)`）。
+                if let Expr::Var(n) = object.as_ref() {
+                    if n == "Assert" || n == "Expect" {
+                        match method.as_str() {
+                            "equals" | "notEquals" | "approxEquals" | "isTrue" | "isFalse"
+                            | "isSome" | "isNone" | "fail" | "pass" | "returns" | "throws" => {
+                                return Ok(Type::Unit);
+                            }
+                            "isNan" | "bothAreNans" => return Ok(Type::Bool),
+                            _ => {}
+                        }
+                    }
+                }
                 // w62c：std.convert 的 `Int64.parse` / `Float64.parse` 静态调用。
                 // 接收者是类型名（被推断为对象引用），需在此特判返回类型，使
                 // `let b = Float64.parse(..)` 的局部类型为 Float64（否则按 Int64 打印）。
