@@ -1929,6 +1929,13 @@ fn parse_template(content: &str, params: &[String]) -> Option<Vec<MacroTplItem>>
 
 /// 分析宏体，得到可静态展开的形态。
 fn analyze_macro_body(body: &str, params: &[String]) -> Option<MacroBody> {
+    // w184a：宏体内调用 `Assert.pass()`/`.pass()` 表示「编译期直接判定通过」
+    //（14.2.2 a21：@pass 宏吞掉后续 `1/0` 编译错误，compileonly 正例）。此类
+    // 宏不做文本展开——展开会遗留后续非法代码使正例反被拒收（先前保留
+    // Expr::Macro → 降级 Nop 的行为）。
+    if body_contains_pass_abort(body) {
+        return None;
+    }
     // 统计顶层/任意位置的 `quote(` 调用。
     let mut quotes: Vec<usize> = Vec::new();
     let mut i = 0usize;
@@ -1968,7 +1975,12 @@ fn analyze_macro_body(body: &str, params: &[String]) -> Option<MacroBody> {
         let pclose = find_matching(body, ppos, '(', ')')?;
         let before = body[..qpos].trim();
         let after = body[pclose + 1..].trim();
-        let before_ok = before.is_empty() || before == "return";
+        // w184a：宏体允许在唯一 quote 之前有编译期日志语句
+        //（`print("Compiling ...")` / `println(...)`）——宏执行时的日志对
+        // 展开结果无副作用，可安全忽略。此前仅接受空/`return` 前缀，导致
+        // 大量官方宏（PlusOne/Concat/GenerateClass/ToCpp 等）不可静态展开，
+        // 表达式位调用退化为 0。
+        let before_ok = before.is_empty() || before == "return" || is_logging_prefix(before);
         let after_ok = after.is_empty() || after == ";";
         if before_ok && after_ok {
             let content = &body[ppos + 1..pclose];
@@ -1992,6 +2004,78 @@ fn analyze_macro_body(body: &str, params: &[String]) -> Option<MacroBody> {
     }
     // `Assert.pass(); x` 之类：取最后一个分号后的表达式。
     find_last_param_expr(t, params).map(MacroBody::PassThrough)
+}
+
+/// w184a：宏体中唯一 `quote` 之前的编译期日志语句（`print(...)` /
+/// `println(...)`，可带分号）——可忽略，不影响展开产物。
+fn is_logging_prefix(s: &str) -> bool {
+    let mut i = 0usize;
+    loop {
+        i = skip_trivia(s, i);
+        if i >= s.len() {
+            return true;
+        }
+        let Some((c, _)) = next_char(s, i) else { return false };
+        if !is_ident_start(c) {
+            return false;
+        }
+        let Some((w, after)) = read_word(s, i) else { return false };
+        if w != "print" && w != "println" {
+            return false;
+        }
+        let j = skip_trivia(s, after);
+        if !s[j..].starts_with('(') {
+            return false;
+        }
+        let Some(pclose) = find_matching(s, j, '(', ')') else { return false };
+        let k = skip_trivia(s, pclose + 1);
+        if k < s.len() && s[k..].starts_with(';') {
+            i = k + 1;
+        } else {
+            i = k;
+        }
+    }
+}
+
+/// w184a：宏体是否调用 `X.pass()`（编译期判定通过的中止信号）。
+fn body_contains_pass_abort(body: &str) -> bool {
+    let mut i = 0usize;
+    while i < body.len() {
+        i = skip_trivia(body, i);
+        if i >= body.len() {
+            break;
+        }
+        let Some((c, n)) = next_char(body, i) else { break };
+        if c == '"' || c == '\'' {
+            i = skip_literal(body, i);
+            continue;
+        }
+        if !is_ident_start(c) {
+            i = n;
+            continue;
+        }
+        let Some((w, after)) = read_word(body, i) else { break };
+        if w == "pass" {
+            let j = skip_trivia(body, after);
+            if body[j..].starts_with('(') {
+                // 向前找最近的显著字符，须为 `.`（成员调用 `Assert.pass()`）。
+                let mut k = i;
+                while k > 0 {
+                    let prev = body[..k].chars().next_back().unwrap();
+                    if prev.is_whitespace() {
+                        k -= prev.len_utf8();
+                        continue;
+                    }
+                    if prev == '.' {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        i = after;
+    }
+    false
 }
 
 /// 从宏体尾部找“最后一个语句表达式恰为某参数”的透传宏体。
@@ -3224,6 +3308,54 @@ fn is_decl_expansion(text: &str) -> bool {
     )
 }
 
+/// w184a：表达式位展开产物是否为「单一表达式」。
+///
+/// 拒绝：空串、顶层 `;`（语句序列）、以 `{` 开头的块、以 return/throw/let/var
+/// 等语句关键字开头的产物。此类产物由语义层在未展开时按 Expr::Macro 容忍，
+/// 提前展开会产生与 cjc 不一致的伪语义错误。
+fn is_simple_expr_expansion(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.starts_with('{') {
+        return false;
+    }
+    let first_word: String = t
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if matches!(
+        first_word.as_str(),
+        "return" | "throw" | "break" | "continue" | "let" | "var" | "if" | "for" | "while" | "match" | "try"
+    ) {
+        return false;
+    }
+    // 顶层语句分隔符 `;`（字符串字面量内的分号不算）。
+    let mut depth = 0i32;
+    let mut chars = t.char_indices().peekable();
+    while let Some((_, c)) = chars.next() {
+        match c {
+            '"' | '\'' => {
+                let quote = c;
+                while let Some((_, c2)) = chars.next() {
+                    if c2 == '\\' {
+                        chars.next();
+                    } else if c2 == quote {
+                        break;
+                    }
+                }
+            }
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ';' if depth == 0 => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 fn def_visible(def: &MacroDef, name: &str, file_id: usize, src: &str) -> bool {
     def.file_id == file_id || def.package.is_empty() || import_visible(src, &def.package, name)
 }
@@ -3322,7 +3454,15 @@ fn try_expand_at(
         MacroBody::Empty => String::new(),
     };
     if !matches!(def.body, MacroBody::Empty) && !is_decl_expansion(&out) {
-        return None;
+        // w184a：表达式位宏调用展开。此前仅声明位展开，`var r = @M(1)` /
+        // `if (@compile(true))` 等表达式位调用保留为 Expr::Macro，语义层按
+        // 未知表达式降级为 0（run_ok 失败的主因之一）。
+        // 仅接受「单一表达式」产物：含顶层 `;` 的语句序列 / 块 / return 等
+        // 语句形态保持不展开（语义层未覆盖，展开会引入伪错误——04 a11 的
+        // @check 产物 `{ => … }(); f(…)` 被误报"返回类型不匹配"）。
+        if !is_simple_expr_expansion(&out) {
+            return None;
+        }
     }
     // 纯透传宏若输入是嵌套宏调用（`@Outer @Inner(...)`），保持第一期的嵌套
     // 可见性路径（14.2.5(3)：内层宏名不可见时整体拒收），不做文本替换。
@@ -3375,6 +3515,17 @@ pub fn expand_macro_invocations(source: &str, defs: &MacroDefs, file_id: usize) 
                 continue;
             }
             if matches!(&tokens[i].1, Token::At) {
+                // w184a：嵌套宏输入（`@Outer @Inner(x)`）中的内层 `@` 不是独立
+                // 调用——其输入原文由外层宏的展开文本携带，在下一轮再展开。
+                // 若在外层未展开时单独展开内层，会破坏外层调用形态（a02：
+                // `@Outer @Inner(22+3)` 变成 `@Outer 22+3` → 解析错误）。
+                if i >= 2
+                    && matches!(&tokens[i - 1].1, Token::Ident(_))
+                    && matches!(&tokens[i - 2].1, Token::At)
+                {
+                    i += 1;
+                    continue;
+                }
                 if let Some((text, next)) = try_expand_at(&tokens, i, &cur, defs, file_id) {
                     if next > i && next <= tokens.len() {
                         let end = tokens[next - 1].2;

@@ -5578,6 +5578,21 @@ impl<'a> LoweringContext<'a> {
 
             // 变量
             Expr::Var(name) => {
+                // w184a：`import p.x as y` 的变量别名——y 等价于全局 x。全局槽与
+                // 类型表均以原名为键，且别名通常不在局部表中；仅在本名未被局部
+                // 绑定遮蔽时改写为原名（类型推断侧的对应改写见 type_inference）。
+                let canon_owned: String;
+                let name: &String = if !self.local_map.contains_key(name.as_str()) {
+                    let c = self.type_ctx.canon_name(name);
+                    if c != *name {
+                        canon_owned = c;
+                        &canon_owned
+                    } else {
+                        name
+                    }
+                } else {
+                    name
+                };
                 // w58b：被局部函数按引用捕获的变量在堆 cell 中，读取经指针 Load。
                 if self.boxed_vars.contains(name.as_str()) {
                     if let Some(&cell) = self.local_map.get(name.as_str()) {
@@ -8614,7 +8629,12 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
                 // ── 静态方法调用：ClassName.method(args) ──
-                if let Expr::Var(cls_name) = object.as_ref() {
+                if let Expr::Var(cls_var) = object.as_ref() {
+                    // w184a：`import pkg.Type as Alias` 的类别名——`Alias.staticFn()`
+                    // 须按原名 Type 解析静态调用（11.1.3.2 a04/a18：mod2.moduleName()
+                    // 别名类未命中 → 未知方法占位 → trap）。非别名原样返回。
+                    let cls_canon = self.type_ctx.canon_name(cls_var);
+                    let cls_name: &String = if cls_canon != *cls_var { &cls_canon } else { cls_var };
                     // w62c：std.convert 的 `Int64.parse(s)` / `Float64.parse(s)`。
                     if let Some(e) = self.try_lower_parse_static(cls_name, method, args, &named_args)? {
                         return Ok(e);
@@ -10477,6 +10497,31 @@ impl<'a> LoweringContext<'a> {
                         };
                         return self.lower_expr(&vc);
                     }
+                }
+                // w184a：大写首字母的顶层函数调用被 parser 的构造调用启发式
+                // （首字母大写 → ConstructorCall）误分类，导致绕过按实参类型
+                // 的重载决议：`Check(i16)` 被当作构造调用、经 func_indices 的
+                // last-wins 派发到错误的宽度重载（10.1.2.1 a09/a11 断言失败）。
+                // 若 name 不是任何已声明类型/枚举，却存在同名顶层函数，则改按
+                // 普通调用重降级，复用 resolve_function_overload 的精确决议。
+                if !self.struct_field_offsets.contains_key(name.as_str())
+                    && !self.class_field_offsets.contains_key(name.as_str())
+                    && !self.class_field_info.contains_key(name.as_str())
+                    && !self.type_ctx.type_aliases.contains_key(name.as_str())
+                    && !self.enum_defs.iter().any(|e| e.name == *name)
+                    && (self.type_ctx.function_overloads_named.contains_key(name.as_str())
+                        || self.func_indices.contains_key(name.as_str())
+                        || self
+                            .func_indices
+                            .contains_key(&format!("{}${}", name, args.len())))
+                {
+                    let call = Expr::Call {
+                        name: name.clone(),
+                        type_args: type_args.clone(),
+                        args: args.clone(),
+                        named_args: named_args.clone(),
+                    };
+                    return self.lower_expr(&call);
                 }
                 // ArrayList<T>() → __arraylist_new
                 // w54a: 返回 Struct("ArrayList", [T]) 而非 Type::Array(Int64)，

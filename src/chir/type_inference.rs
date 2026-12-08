@@ -775,6 +775,10 @@ impl TypeInferenceContext {
                 if let Some(ty) = self.locals.get(name) {
                     return Ok(ty.clone());
                 }
+                // w184a：`import p.x as y` 的变量别名按原名解析（全局槽/类型表
+                // 以原名为键）。局部绑定优先，故仅在局部未命中时改写。
+                let canon = self.canon_name(name);
+                let name: &String = if canon != *name { &canon } else { name };
                 // 再查全局变量
                 if let Some(ty) = self.globals.get(name) {
                     return Ok(ty.clone());
