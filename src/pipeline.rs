@@ -4728,8 +4728,35 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
     for (r, &f) in file_init_order.iter().enumerate() {
         file_rank[f as usize] = r as u32;
     }
+    // w201a：把「文件内顶层声明序号」重映射为「全局声明序号」，供 main 启动序
+    // 把顶层绑定初始化与类型的静态初始化按源码顺序（先文件初始化名次、再文件内
+    // 声明序）交错求值。项为 `file_rank * stride + 文件内序号`，stride 取所有
+    // 文件内最大序号 + 1，保证不同文件的序号区间不重叠。单文件 stride=1、
+    // 名次=0，序号不变（产物字节不变）。
+    let stride = programs
+        .iter()
+        .flat_map(|p| {
+            p.classes
+                .iter()
+                .map(|c| c.decl_order)
+                .chain(p.structs.iter().map(|s| s.decl_order))
+                .chain(p.constants.iter().map(|c| c.decl_order))
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
     for (file_idx, prog) in programs.into_iter().enumerate() {
         let mut prog = prog;
+        let decl_off = file_rank[file_idx] as usize * stride;
+        for s in &mut prog.structs {
+            s.decl_order += decl_off;
+        }
+        for c in &mut prog.classes {
+            c.decl_order += decl_off;
+        }
+        for c in &mut prog.constants {
+            c.decl_order += decl_off;
+        }
         if merged.package_name.is_none() && prog.package_name.is_some() {
             merged.package_name = prog.package_name;
         }
