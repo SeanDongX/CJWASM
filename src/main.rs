@@ -21,6 +21,7 @@ fn print_usage() {
     eprintln!("  --unchecked      关闭运行时检查（依赖 wrap 语义时使用）");
     eprintln!("  --check-packages 多文件编译时校验包结构（同目录单包/路径包名/循环 import/入口唯一）");
     eprintln!("  --require-main   按可执行模块编译：要求顶层存在 main（缺失即报错，11.1.5.1(7)）");
+    eprintln!("  --macro-eval     实验性：编译期执行宏包（宿主 wasmtime）；不可用时回退文本展开");
     eprintln!();
     eprintln!("示例:");
     eprintln!("  cjwasm build                       # 编译 cjpm 工程");
@@ -205,6 +206,8 @@ fn cmd_compile(args: &[String]) {
     let mut check_packages = false;
     // w46a：可执行模块入口校验（仅显式请求时启用；默认关闭，保持旧行为）。
     let mut require_main = false;
+    // w193a：实验性编译期宏执行路径（默认关闭，保持文本展开与 driver 发射不变）。
+    let mut macro_eval = false;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "-o" && i + 1 < args.len() {
@@ -215,6 +218,9 @@ fn cmd_compile(args: &[String]) {
             i += 1;
         } else if args[i] == "--require-main" {
             require_main = true;
+            i += 1;
+        } else if args[i] == "--macro-eval" {
+            macro_eval = true;
             i += 1;
         } else if args[i] == "--no-chir" {
             use_chir = false;
@@ -237,6 +243,11 @@ fn cmd_compile(args: &[String]) {
             input_files.push(args[i].clone());
             i += 1;
         }
+    }
+
+    if macro_eval {
+        // 实验路径：wasmtime 不可用时由 enable_from_cli 打印诊断并保持文本展开。
+        cjwasm::macro_runtime::enable_from_cli();
     }
 
     if !use_chir {

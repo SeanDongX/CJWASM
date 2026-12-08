@@ -5,6 +5,7 @@ pub mod chir;
 pub mod cjpm;
 pub mod codegen;
 pub mod lexer;
+pub mod macro_runtime;
 pub mod memory;
 pub mod metadata;
 pub mod monomorph;
