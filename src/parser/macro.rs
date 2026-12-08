@@ -2893,6 +2893,88 @@ fn macro_body_outside_quote_calls(body: &str) -> Vec<String> {
     out
 }
 
+/// w197a：宏体文本中、`quote(...)` 之外的 `assertParentContext("X")` 的 X。
+/// 语义见 14.2.4(5)/14.2.4(7)：当前宏调用必须处于 X 的展开结果之中。
+fn macro_body_assert_parent_contexts(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < body.len() {
+        if body[i..].starts_with("//") {
+            i = macro_skip_line(body, i);
+            continue;
+        }
+        if body[i..].starts_with("/*") {
+            let mut j = i + 2;
+            let mut d = 1i32;
+            while j < body.len() && d > 0 {
+                if body[j..].starts_with("*/") {
+                    d -= 1;
+                    j += 2;
+                } else if body[j..].starts_with("/*") {
+                    d += 1;
+                    j += 2;
+                } else {
+                    let Some((_, m)) = next_char(body, j) else { return out };
+                    j = m;
+                }
+            }
+            i = j;
+            continue;
+        }
+        let Some((c, n)) = next_char(body, i) else { break };
+        if c == '"' || c == '\'' {
+            i = skip_literal(body, i);
+            continue;
+        }
+        if is_ident_start(c) {
+            let Some((w, after)) = read_word(body, i) else { break };
+            if w == "quote" {
+                let k = macro_skip_trivia(body, after);
+                if body[k..].starts_with('(') {
+                    if let Some(pc) = macro_find_matching(body, k, '(', ')') {
+                        i = pc + 1;
+                        continue;
+                    }
+                }
+            }
+            if w == "assertParentContext" {
+                let k = macro_skip_trivia(body, after);
+                if body[k..].starts_with('(') {
+                    if let Some(pc) = macro_find_matching(body, k, '(', ')') {
+                        if let Some(v) = literal_string_value(&body[k + 1..pc]) {
+                            out.push(v);
+                        }
+                        i = pc + 1;
+                        continue;
+                    }
+                }
+            }
+            i = after;
+            continue;
+        }
+        i = n;
+    }
+    out
+}
+
+/// w197a：把一段形如 `"Outer"` / `'Outer'` 的字符串字面量取值为内容。
+fn literal_string_value(s: &str) -> Option<String> {
+    let t = s.trim();
+    let mut ch = t.chars();
+    let q = ch.next()?;
+    if q != '"' && q != '\'' {
+        return None;
+    }
+    if !t.ends_with(q) || t.len() < 2 {
+        return None;
+    }
+    let inner = &t[q.len_utf8()..t.len() - q.len_utf8()];
+    if inner.contains(q) {
+        return None;
+    }
+    Some(crate::lexer::unescape_string(inner))
+}
+
 /// 严格解析首个包声明：返回 (是否宏包, 包名)。
 /// 与 [`macro_package_name`] 不同，本函数正确跳过注释，避免把注释里出现的
 /// “macro package” 误当成真实声明。
@@ -4015,10 +4097,15 @@ struct EvalTranslator<'a> {
     user_fns: Vec<String>,
     /// 生成函数名的单调计数（避免父子函数重名）。
     next_id: usize,
+    /// w197a：本次宏调用所处的展开栈（外层宏名，由外到内）。用于把
+    /// `insideParentContext("X")` 折叠为常量、并校验 `assertParentContext("X")`。
+    ancestry: Vec<String>,
+    /// w197a：展开期违规（如 assertParentContext 失败）的错误信息。
+    err: Option<String>,
 }
 
 impl<'a> EvalTranslator<'a> {
-    fn new(defs: &'a MacroDefs) -> Self {
+    fn new(defs: &'a MacroDefs, ancestry: &[String]) -> Self {
         EvalTranslator {
             defs,
             fns: Vec::new(),
@@ -4026,6 +4113,8 @@ impl<'a> EvalTranslator<'a> {
             stack: Vec::new(),
             user_fns: Vec::new(),
             next_id: 0,
+            ancestry: ancestry.to_vec(),
+            err: None,
         }
     }
 
@@ -4129,6 +4218,43 @@ impl<'a> EvalTranslator<'a> {
                 _ => {
                     // `Token(...)` / `Tokens()` 构造。
                     let word = ident_text(text, &toks[i]);
+                    // w197a：父上下文查询/断言折叠。
+                    // - `insideParentContext("X")` → 该调用是否处于 X 的展开之中；
+                    // - `assertParentContext("X")` → 不成立时编译错误（上方
+                    //   resolve 已按 raw_body 预检；此处只需在成立时折叠为空）。
+                    if let Some(w) = word {
+                        if (w == "insideParentContext" || w == "assertParentContext")
+                            && matches!(toks.get(i + 1).map(|t| &t.1), Some(Token::LParen))
+                        {
+                            let close = match_close(&toks, i + 1)?;
+                            let inner = text.get(toks[i + 1].2..toks[close].0)?;
+                            let ctx = literal_string_value(inner)?;
+                            let inside = self.ancestry.iter().any(|n| n == &ctx);
+                            if w == "insideParentContext" {
+                                out.push_str(if inside { "true" } else { "false" });
+                            } else if !inside {
+                                // 预检应已拦截；此处作为兜底。
+                                self.err = Some(format!(
+                                    "宏调用不处于 '{}' 的展开之中（assertParentContext，14.2.4(5)）",
+                                    ctx
+                                ));
+                                return None;
+                            } else {
+                                // 断言成立：整条语句折叠为空（吞掉紧随的 `;`，
+                                // 使后续语句/表达式保持合法）。
+                                cursor = toks[close].2;
+                                i = close + 1;
+                                if matches!(toks.get(i).map(|t| &t.1), Some(Token::Semicolon)) {
+                                    cursor = toks[i].2;
+                                    i += 1;
+                                }
+                                continue;
+                            }
+                            cursor = toks[close].2;
+                            i = close + 1;
+                            continue;
+                        }
+                    }
                     if let (Some(w), Some(Token::LParen)) =
                         (word, toks.get(i + 1).map(|t| &t.1))
                     {
@@ -4396,24 +4522,33 @@ fn has_top_level_semicolon(t: &str) -> bool {
 }
 
 /// w194a：把 `def` 的宏体与实参翻译成可执行程序，返回宿主可运行的程序源码。
+/// w197a：返回 `Err` 表示展开期硬违规（如 assertParentContext 失败）；`Ok(None)`
+/// 仍表示翻译失败、按原行为回退为「不展开」。
 fn build_macro_eval_program(
     defs: &MacroDefs,
     def: &MacroDef,
     args: &[String],
-) -> Option<String> {
-    let mut tr = EvalTranslator::new(defs);
-    let target = tr.ensure_fn(def)?;
+    ancestry: &[String],
+) -> Result<Option<String>, String> {
+    let mut tr = EvalTranslator::new(defs, ancestry);
+    let target = match tr.ensure_fn(def) {
+        Some(t) => t,
+        None => return match tr.err {
+            Some(e) => Err(e),
+            None => Ok(None),
+        },
+    };
     let mut call_args = Vec::with_capacity(args.len());
     for a in args {
         call_args.push(tokens_literal(a));
     }
-    Some(format!(
+    Ok(Some(format!(
         "{}\n\n{}\n\nmain() {{\n    let r = {}({})\n    let s = r.text\n    println(s.size.toString())\n    print(s)\n}}\n",
         EVAL_PRELUDE,
         tr.fns.join("\n\n"),
         target,
         call_args.join(", ")
-    ))
+    )))
 }
 
 /// w194a（阶段 B2a）：经「编译为 wasm + 宿主执行」求值一个含逻辑的宏体。
@@ -4424,22 +4559,30 @@ fn eval_macro_def_via_wasm(
     def: &MacroDef,
     args: &[String],
     defs: &MacroDefs,
-) -> Option<String> {
+    ancestry: &[String],
+) -> Result<Option<String>, String> {
     if !crate::macro_runtime::enabled() {
         // 默认路径：首次遇到不可静态展开的宏体时惰性探测 wasmtime。库调用者
         // 未允许自动模式时这里直接返回 false，行为与改动前一致。
         if !crate::macro_runtime::enable_auto() {
-            return None;
+            return Ok(None);
         }
     }
     if !crate::macro_runtime::enabled() {
-        return None;
+        return Ok(None);
     }
-    let program = build_macro_eval_program(defs, def, args)?;
-    let out = crate::macro_runtime::run_program(&program)?;
+    let program = match build_macro_eval_program(defs, def, args, ancestry)? {
+        Some(p) => p,
+        None => return Ok(None),
+    };
+    let Some(out) = crate::macro_runtime::run_program(&program) else {
+        return Ok(None);
+    };
     // 结果重新词法后必须能得到同样的 token 序列，否则视为不可执行。
-    crate::macro_runtime::Tokens::parse(&out)?;
-    Some(out)
+    if crate::macro_runtime::Tokens::parse(&out).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(out))
 }
 
 /// w192a：对一份宏体（在 `def` 的形参作用域内、以 `args` 为形参取值）求展开文本。
@@ -4451,11 +4594,23 @@ fn resolve_macro_body(
     args: &[String],
     defs: &MacroDefs,
     depth: usize,
-) -> Option<String> {
+    ancestry: &[String],
+) -> Result<Option<String>, String> {
+    // w197a：assertParentContext("X") 预检——把该调用视为硬性约束：当前展开不在
+    // X 的展开结果之中时直接编译失败（14.2.4(5)）。扫描宏体（quote 之外），
+    // 因此 `quote(...)` 内的同名文本只是模板 token，不参与判定。
+    for ctx in macro_body_assert_parent_contexts(&def.raw_body) {
+        if !ancestry.iter().any(|n| n == &ctx) {
+            return Err(format!(
+                "The macro call '{}' should with the surround code contains a call '{}'",
+                def.name, ctx
+            ));
+        }
+    }
     match body {
         MacroBody::Template(items) => {
             if let Some(out) = eval_template_via_wasm(items, args) {
-                return Some(out);
+                return Ok(Some(out));
             }
             let mut s = String::new();
             for it in items {
@@ -4465,53 +4620,81 @@ fn resolve_macro_body(
                         s.push_str(text);
                     }
                     MacroTplItem::Param { gap, index } => {
+                        let Some(a) = args.get(*index) else {
+                            return Ok(None);
+                        };
                         s.push_str(gap);
-                        s.push_str(args.get(*index)?);
+                        s.push_str(a);
                     }
                 }
             }
-            Some(s)
+            Ok(Some(s))
         }
-        MacroBody::PassThrough(idx) => args.get(*idx).cloned(),
-        MacroBody::Empty => Some(String::new()),
+        MacroBody::PassThrough(idx) => Ok(args.get(*idx).cloned()),
+        MacroBody::Empty => Ok(Some(String::new())),
         MacroBody::Eval => {
             // w194a（阶段 B2a）：文本展开无法处理的宏体交给编译期执行。
             if depth >= MAX_NESTED_MACRO_DEPTH {
-                return None;
+                return Ok(None);
             }
-            eval_macro_def_via_wasm(def, args, defs)
+            eval_macro_def_via_wasm(def, args, defs, ancestry)
         }
         MacroBody::NestedCall { name, args: arg_tmpls } => {
             if depth >= MAX_NESTED_MACRO_DEPTH {
-                return None;
+                return Ok(None);
             }
             let mut nargs = Vec::with_capacity(arg_tmpls.len());
             for tmpl in arg_tmpls {
-                nargs.push(render_body_arg(tmpl, &def.params, args)?);
+                let Some(v) = render_body_arg(tmpl, &def.params, args) else {
+                    return Ok(None);
+                };
+                nargs.push(v);
             }
-            let cand = defs
-                .get(name)?
-                .iter()
-                .find(|d| nested_def_visible(d, def) && d.params.len() == nargs.len())?;
-            let nested_out = resolve_macro_body(&cand.body, cand, &nargs, defs, depth + 1)?;
+            let Some(cand) = defs.get(name).and_then(|v| {
+                v.iter()
+                    .find(|d| nested_def_visible(d, def) && d.params.len() == nargs.len())
+            }) else {
+                return Ok(None);
+            };
+            // w197a：quote 之外的宏递归（直接或间接）不允许（14.2.4(11)(16)）：
+            // `NestedCall` 是「宏体恰为一条顶层 @Other 调用」，若目标宏已出现在
+            // 当前展开栈中（含自身），即为递归调用。
+            if cand.name == def.name || ancestry.iter().any(|n| n == &cand.name) {
+                return Err(format!(
+                    "macro cannot invoke itself as a macro, directly or indirectly（14.2.4(11)）：'{}' -> @{}",
+                    def.name, cand.name
+                ));
+            }
+            // w197a：内层宏执行时处于本宏的展开之中——父上下文栈追加本宏名。
+            let mut child_ancestry = ancestry.to_vec();
+            child_ancestry.push(def.name.clone());
+            let Some(nested_out) =
+                resolve_macro_body(&cand.body, cand, &nargs, defs, depth + 1, &child_ancestry)?
+            else {
+                return Ok(None);
+            };
             // 内层展开文本并入本宏体后继续求值；若无法规约为宏体形态，则它就是
             // 本宏体的取值（无显式返回类型的宏直接透传其 token 序列，如 05 a02）。
             match analyze_macro_body(&nested_out, &def.params) {
-                Some(next) => resolve_macro_body(&next, def, args, defs, depth + 1),
-                None => Some(nested_out),
+                Some(next) => resolve_macro_body(&next, def, args, defs, depth + 1, ancestry),
+                None => Ok(Some(nested_out)),
             }
         }
     }
 }
 
 /// 尝试在 tokens[i]（必须为 `@`）处展开宏调用。
+/// w197a：返回 `(展开文本, 结束 token, 宏名)`；`ancestry` 为当前调用所处的
+/// 外层宏展开栈；`err` 记录展开期硬违规（assertParentContext 失败）。
 fn try_expand_at(
     tokens: &[(usize, Token, usize)],
     i: usize,
     src: &str,
     defs: &MacroDefs,
     file_id: usize,
-) -> Option<(String, usize)> {
+    ancestry: &[String],
+    err: &mut Option<String>,
+) -> Option<(String, usize, String)> {
     let name = match tokens.get(i + 1) {
         Some(tok) => ident_text(src, tok)?.to_string(),
         None => return None,
@@ -4602,7 +4785,14 @@ fn try_expand_at(
         return None;
     }
 
-    let out = resolve_macro_body(&def.body, def, &args, defs, 0)?;
+    let out = match resolve_macro_body(&def.body, def, &args, defs, 0, ancestry) {
+        Ok(Some(out)) => out,
+        Ok(None) => return None,
+        Err(e) => {
+            *err = Some(e);
+            return None;
+        }
+    };
     if !matches!(def.body, MacroBody::Empty) && !is_decl_expansion(&out) {
         // w184a：表达式位宏调用展开。此前仅声明位展开，`var r = @M(1)` /
         // `if (@compile(true))` 等表达式位调用保留为 Expr::Macro，语义层按
@@ -4635,23 +4825,43 @@ fn try_expand_at(
             return None;
         }
     }
-    Some((out, next))
+    Some((out, next, def.name.clone()))
 }
 
 /// 对已 strip 的源码做宏调用展开（文本替换 + 重词法，最多若干轮以支持嵌套宏）。
-pub fn expand_macro_invocations(source: &str, defs: &MacroDefs, file_id: usize) -> String {
+///
+/// w197a：每轮记录「替换产物区间 → 外层宏展开栈（由外到内）」，下一轮展开该区间
+/// 内的宏调用时即可得到正确的父上下文（`insideParentContext` /
+/// `assertParentContext`），并在深度用尽后对**仍在递归展开**的残留调用报错
+///（14.2.4(11)(13)：无终止条件的递归）。
+pub fn expand_macro_invocations(
+    source: &str,
+    defs: &MacroDefs,
+    file_id: usize,
+) -> Result<String, String> {
     if defs.is_empty() || !source.contains('@') {
-        return source.to_string();
+        return Ok(source.to_string());
     }
     let mut cur = source.to_string();
+    // (start, end, ancestry)：当前源码中由宏展开产生的字节区间及其展开栈。
+    let mut origins: Vec<(usize, usize, Vec<String>)> = Vec::new();
     for _ in 0..8 {
         let lexer = crate::lexer::Lexer::new(&cur);
-        let tokens: Vec<(usize, Token, usize)> =
-            match lexer.collect::<Result<Vec<_>, _>>() {
-                Ok(t) => t,
-                Err(_) => return cur,
-            };
-        let mut repls: Vec<(usize, usize, String)> = Vec::new();
+        let tokens: Vec<(usize, Token, usize)> = match lexer.collect::<Result<Vec<_>, _>>() {
+            Ok(t) => t,
+            Err(_) => return Ok(cur),
+        };
+        // 调用点 byte 位置对应的展开栈（最内层）。
+        let ancestry_at = |pos: usize| -> Vec<String> {
+            origins
+                .iter()
+                .filter(|(a, b, _)| *a <= pos && pos < *b)
+                .max_by_key(|(a, _, _)| *a)
+                .map(|(_, _, c)| c.clone())
+                .unwrap_or_default()
+        };
+        let mut repls: Vec<(usize, usize, String, Vec<String>)> = Vec::new();
+        let mut expand_err: Option<String> = None;
         let mut i = 0usize;
         while i < tokens.len() {
             // `\@Name`：转义后的 `@` 是字面量 token，不是宏调用（14.2.2(19)
@@ -4675,15 +4885,23 @@ pub fn expand_macro_invocations(source: &str, defs: &MacroDefs, file_id: usize) 
                     i += 1;
                     continue;
                 }
-                if let Some((text, next)) = try_expand_at(&tokens, i, &cur, defs, file_id) {
+                let ancestry = ancestry_at(tokens[i].0);
+                if let Some((text, next, def_name)) =
+                    try_expand_at(&tokens, i, &cur, defs, file_id, &ancestry, &mut expand_err)
+                {
                     if next > i && next <= tokens.len() {
                         let end = tokens[next - 1].2;
                         if tokens[i].0 < end {
-                            repls.push((tokens[i].0, end, text));
+                            let mut chain = ancestry;
+                            chain.push(def_name);
+                            repls.push((tokens[i].0, end, text, chain));
                             i = next;
                             continue;
                         }
                     }
+                }
+                if let Some(e) = expand_err.take() {
+                    return Err(e);
                 }
             }
             i += 1;
@@ -4691,13 +4909,77 @@ pub fn expand_macro_invocations(source: &str, defs: &MacroDefs, file_id: usize) 
         if repls.is_empty() {
             break;
         }
-        for (s, e, t) in repls.into_iter().rev() {
+        // 在**旧坐标**下计算新区间位置：每个被替换区间之后的位置按累计 delta 平移。
+        let shift_of = |pos: usize| -> usize {
+            let mut d: isize = 0;
+            for (s, e, t, _) in &repls {
+                if *e <= pos {
+                    d += t.len() as isize - (*e as isize - *s as isize);
+                }
+            }
+            (pos as isize + d) as usize
+        };
+        let mut new_origins: Vec<(usize, usize, Vec<String>)> = Vec::new();
+        for (a, b, chain) in origins.drain(..) {
+            let overlapped = repls.iter().any(|(s, e, _, _)| a < *e && b > *s);
+            if overlapped {
+                continue;
+            }
+            new_origins.push((shift_of(a), shift_of(b), chain));
+        }
+        for (s, _e, t, chain) in &repls {
+            let ns = shift_of(*s);
+            new_origins.push((ns, ns + t.len(), chain.clone()));
+        }
+        origins = new_origins;
+        for (s, e, t, _) in repls.into_iter().rev() {
             if s <= e && e <= cur.len() {
                 cur.replace_range(s..e, &t);
             }
         }
     }
-    cur
+    // 深度用尽后：仍残留且处于**自身递归展开**中的宏调用 → 非终止递归，编译失败。
+    if let Ok(tokens) = crate::lexer::Lexer::new(&cur).collect::<Result<Vec<_>, _>>() {
+        let ancestry_at = |pos: usize| -> Vec<String> {
+            origins
+                .iter()
+                .filter(|(a, b, _)| *a <= pos && pos < *b)
+                .max_by_key(|(a, _, _)| *a)
+                .map(|(_, _, c)| c.clone())
+                .unwrap_or_default()
+        };
+        for i in 0..tokens.len() {
+            if !matches!(&tokens[i].1, Token::At) {
+                continue;
+            }
+            if i > 0 && matches!(&tokens[i - 1].1, Token::Backslash) {
+                continue;
+            }
+            if i >= 2
+                && matches!(&tokens[i - 1].1, Token::Ident(_))
+                && matches!(&tokens[i - 2].1, Token::At)
+            {
+                continue;
+            }
+            let Some(name) = tokens.get(i + 1).and_then(|t| ident_text(&cur, t)) else {
+                continue;
+            };
+            let visible = defs
+                .get(name)
+                .map(|v| v.iter().any(|d| def_visible(d, name, file_id, &cur)))
+                .unwrap_or(false);
+            if !visible {
+                continue;
+            }
+            if ancestry_at(tokens[i].0).iter().any(|n| n == name) {
+                return Err(format!(
+                    "macro recursion requires a termination condition（14.2.4(13)）：@{}",
+                    name
+                ));
+            }
+        }
+    }
+    Ok(cur)
 }
 
 #[cfg(test)]
@@ -4723,7 +5005,7 @@ mod tests {
         let defs = collect_macro_defs(&[aux.as_str()]);
         assert!(!defs.is_empty());
         let src = "import ml.*\nclass Simple {\n  @MacroVar[macro_var](\"macro_var\")\n}\n";
-        let out = expand_macro_invocations(src, &defs, 1);
+        let out = expand_macro_invocations(src, &defs, 1).unwrap();
         assert!(out.contains("var macro_var"), "out={}", out);
     }
 
@@ -4739,17 +5021,17 @@ mod tests {
         let defs = collect_macro_defs(&[aux]);
         assert!(!defs.is_empty(), "$(param) 宏应可静态分析");
         let src = "import ml.*\nmain() {\n  let s = @Concat[\"abc\"](\"def\")\n}\n";
-        let out = expand_macro_invocations(src, &defs, 1);
+        let out = expand_macro_invocations(src, &defs, 1).unwrap();
         assert!(out.contains("\"abc\" + \"def\""), "out={}", out);
         let src2 = "import ml.*\nmain() {\n  let s = @Echo(42)\n}\n";
-        let out2 = expand_macro_invocations(src2, &defs, 1);
+        let out2 = expand_macro_invocations(src2, &defs, 1).unwrap();
         assert!(out2.contains("let s = 42"), "out2={}", out2);
         // 非参数名的复杂插值 `$(x + 1)` 仍不可静态展开。
         let aux2 = "macro package ml2\n\
                     import std.ast.*\n\
                     public macro C(x: Tokens): Tokens { quote($(x + 1)) }\n";
         let defs2 = collect_macro_defs(&[aux2]);
-        let out3 = expand_macro_invocations("import ml2.*\nmain() { let s = @C(2) }\n", &defs2, 1);
+        let out3 = expand_macro_invocations("import ml2.*\nmain() { let s = @C(2) }\n", &defs2, 1).unwrap();
         assert!(out3.contains("@C(2)"), "复杂插值不应展开: out3={}", out3);
 
         // w191a：单输入参数宏以 `@Q()` 空括号调用 + quote 显式尾随分号。
@@ -4757,7 +5039,7 @@ mod tests {
                     import std.ast.*\n\
                     public macro Q(input: Tokens): Tokens { quote(\"a;b\";) }\n";
         let defs3 = collect_macro_defs(&[aux3]);
-        let out4 = expand_macro_invocations("import ml3.*\nmain() { let s = @Q() }\n", &defs3, 1);
+        let out4 = expand_macro_invocations("import ml3.*\nmain() { let s = @Q() }\n", &defs3, 1).unwrap();
         assert!(out4.contains("\"a;b\";"), "out4={}", out4);
     }
 
@@ -4777,7 +5059,7 @@ mod tests {
         let defs = collect_macro_defs(&[aux]);
         assert!(!defs.is_empty(), "quote 绑定宏应可静态分析");
         let src = "import ml.*\nmain() {\n  var r1 = @CompileTest1()\n  var r2 = @CompileTest2()\n}\n";
-        let out = expand_macro_invocations(src, &defs, 1);
+        let out = expand_macro_invocations(src, &defs, 1).unwrap();
         assert!(out.contains("var r1 = 88"), "out={}", out);
         assert!(out.contains("var r2 = 77"), "out={}", out);
         assert!(!out.contains("@CompileTest"), "out={}", out);
@@ -4789,7 +5071,7 @@ mod tests {
                       quote($a)\n\
                     }\n";
         let defs2 = collect_macro_defs(&[aux2]);
-        let out2 = expand_macro_invocations("import ml2.*\nmain() { let v = @Bad(0) }\n", &defs2, 1);
+        let out2 = expand_macro_invocations("import ml2.*\nmain() { let v = @Bad(0) }\n", &defs2, 1).unwrap();
         assert!(out2.contains("@Bad(0)"), "含控制流不应展开: out2={}", out2);
     }
 
@@ -4804,7 +5086,7 @@ mod tests {
         let defs = collect_macro_defs(&[dep, main]);
         assert!(!defs.is_empty(), "顶层 @Other 宏体应可静态分析");
         let src = "import outer.*\nmain() { let r = @M(176) }\n";
-        let out = expand_macro_invocations(src, &defs, 2);
+        let out = expand_macro_invocations(src, &defs, 2).unwrap();
         assert!(out.contains("let r = 176"), "out={}", out);
         // 内层 quote 结果并入外层宏体后再求值（quote 套 quote，14.2.4(16)）。
         let dep2 = "macro package dep2\nimport std.ast.*\n\
@@ -4813,14 +5095,14 @@ mod tests {
                      public macro M1(x: Tokens): Tokens { @M2(6) }\n";
         let defs2 = collect_macro_defs(&[dep2, main2]);
         let src2 = "import outer2.*\nmain() { let r = @M1(6) }\n";
-        let out2 = expand_macro_invocations(src2, &defs2, 2);
+        let out2 = expand_macro_invocations(src2, &defs2, 2).unwrap();
         assert!(out2.contains("let r = 6 + 6"), "out2={}", out2);
         // 内层不可见（定义点未 import 其宏包）时不应展开。
         let main3 = "macro package outer3\nimport std.ast.*\n\
                      public macro M(x: Tokens) { @M1(x) }\n";
         let defs3 = collect_macro_defs(&[dep, main3]);
         let src3 = "import outer3.*\nimport dep.*\nmain() { let r = @M(176) }\n";
-        let out3 = expand_macro_invocations(src3, &defs3, 2);
+        let out3 = expand_macro_invocations(src3, &defs3, 2).unwrap();
         assert!(out3.contains("@M(176)"), "内层不可见不应展开: out3={}", out3);
     }
 
@@ -4833,7 +5115,7 @@ mod tests {
                    public macro Inner(x: Tokens): Tokens { x }\n";
         let defs = collect_macro_defs(&[aux]);
         let src = "import ml.*\nmain() { let r = @Outer @Inner(22+3) }\n";
-        let out = expand_macro_invocations(src, &defs, 1);
+        let out = expand_macro_invocations(src, &defs, 1).unwrap();
         assert!(out.contains("let r = 22+3"), "out={}", out);
         assert!(!out.contains('@'), "out={}", out);
     }
@@ -4850,17 +5132,17 @@ mod tests {
         let defs = collect_macro_defs(&[aux]);
         assert!(!defs.is_empty());
         let src = "import ml.*\nclass A {\n  @MacroVar[x](1)\n}\n";
-        let out = expand_macro_invocations(src, &defs, 1);
+        let out = expand_macro_invocations(src, &defs, 1).unwrap();
         assert!(out.contains("var x = 1"), "out={}", out);
 
         let src2 = "import ml.*\nmain() {\n  @Nothing(y)\n  @Echo(func f() {})\n}\n";
-        let out2 = expand_macro_invocations(src2, &defs, 1);
+        let out2 = expand_macro_invocations(src2, &defs, 1).unwrap();
         assert!(!out2.contains("@Nothing"), "out2={}", out2);
         assert!(!out2.contains("@Echo"), "out2={}", out2);
         assert!(out2.contains("func f()"), "out2={}", out2);
 
         let src3 = "import ml.*\n@MacroVar[z](2)\n";
-        let out3 = expand_macro_invocations(src3, &defs, 1);
+        let out3 = expand_macro_invocations(src3, &defs, 1).unwrap();
         assert!(out3.contains("var z = 2"), "out3={}", out3);
     }
 
@@ -4877,7 +5159,7 @@ mod tests {
             .get("Outer")
             .and_then(|v| v.iter().find(|d| matches!(d.body, MacroBody::Eval)))
             .expect("Outer 应登记为 Eval");
-        let prog = build_macro_eval_program(&defs, def, &[String::from("66")]).expect("应可翻译");
+        let prog = build_macro_eval_program(&defs, def, &[String::from("66")], &[]).expect("应可翻译").expect("应可翻译");
         assert!(prog.contains("class Tokens"), "prog={}", prog);
         assert!(prog.contains("__cjwasm_token_of(\"4\")"), "prog={}", prog);
         assert!(prog.contains("Tokens(\"+\", 1, [\"+\"])"), "prog={}", prog);
@@ -4895,7 +5177,7 @@ mod tests {
             .get("IsT")
             .and_then(|v| v.iter().find(|d| matches!(d.body, MacroBody::Eval)))
             .expect("IsT 应登记为 Eval");
-        let prog2 = build_macro_eval_program(&defs2, d2, &[String::from("0")]).expect("应可翻译");
+        let prog2 = build_macro_eval_program(&defs2, d2, &[String::from("0")], &[]).expect("应可翻译").expect("应可翻译");
         assert!(prog2.contains("if (x is Tokens)"), "prog2={}", prog2);
         assert!(prog2.contains("Tokens(\"true\", 1, [\"true\"])"), "prog2={}", prog2);
 
@@ -4908,7 +5190,7 @@ mod tests {
             .and_then(|v| v.iter().find(|d| matches!(d.body, MacroBody::Eval)))
         {
             assert!(
-                build_macro_eval_program(&defs3, d3, &[String::from("1")]).is_none(),
+                build_macro_eval_program(&defs3, d3, &[String::from("1")], &[]).unwrap().is_none(),
                 "未知种类应拒绝翻译"
             );
         }
