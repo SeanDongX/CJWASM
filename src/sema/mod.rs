@@ -5664,6 +5664,7 @@ fn is_builtin_user_attr(name: &str) -> bool {
             | "Annotation"
             | "OverflowWrapping"
             | "OverflowSaturating"
+            | "OverflowThrowing"
             | "CallingConv"
             | "Deprecated"
             | "Frozen"
