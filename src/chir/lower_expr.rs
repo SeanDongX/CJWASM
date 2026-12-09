@@ -27758,7 +27758,17 @@ impl<'a> LoweringContext<'a> {
                 let arr_l = self.alloc_local_typed("__gc_al_arr".into(), src.wasm_ty);
                 let n_l = self.alloc_local_typed("__gc_al_n".into(), ValType::I32);
                 let i_l = self.alloc_local_typed("__gc_al_i".into(), ValType::I32);
-                let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), elem.clone(), src.wasm_ty);
+                // w220a：局部表达式的静态类型必须是「数组」而非元素类型——codegen
+                // 的 ArrayLen/ArrayGet 以 `array.ty` 经 `array_index_of` 判定 GC array
+                // 并取元素类型索引；此前误填为 `elem`（如 String），使 ArrayGet 走线性
+                // 槽读取 → 对 `(ref $GArr$Str)` 发射 i32 load → 模块非法。
+                let arr_get = || {
+                    CHIRExpr::new(
+                        CHIRExprKind::Local(arr_l),
+                        crate::ast::Type::Array(Box::new(elem.clone())),
+                        src.wasm_ty,
+                    )
+                };
                 let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), crate::ast::Type::Int32, ValType::I32);
                 let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), crate::ast::Type::Int32, ValType::I32);
                 let len = CHIRExpr::new(
@@ -35399,10 +35409,15 @@ impl<'a> LoweringContext<'a> {
                 // 任务包 #4（2.1b）：GC ArrayList 的命名参数方法（add(at:)/remove(at:)/clear）。
                 if let Some(l) = self.gc_al_layout(obj_ty) {
                     let list_valty = Self::gc_al_list_valty(&l);
-                    let obj = self.lower_expr(object)?;
-                    let obj = self.insert_cast_if_needed(obj, list_valty);
+                    // w220a：接收者只在真正消费它的 add/remove 分支内 lowering。
+                    // 此前无条件 `lower_expr(object)`，当方法不是这三种（如 `toArray()`）
+                    // 时该降级被丢弃，却已推进 `lambda_counter`——若接收者含内联 λ
+                    //（`ArrayList<P>(2, {i => ...}).toArray()`）λ 被降级两次，第二次
+                    // 查不到 `__lambda_N` → 闭包 fn_idx 0 → call_indirect 类型失配 trap。
                     if method == "add" && args.len() == 1 {
                         if let Some(at_expr) = at_arg {
+                            let obj = self.lower_expr(object)?;
+                            let obj = self.insert_cast_if_needed(obj, list_valty);
                             let ins_idx = self.self_fn("insert", &l)?;
                             let idx = self.lower_expr(at_expr)?;
                             let idx = self.insert_cast_if_needed(idx, ValType::I32);
@@ -35417,11 +35432,14 @@ impl<'a> LoweringContext<'a> {
                     }
                     if method == "remove" && args.is_empty() {
                         if let Some(at_expr) = at_arg {
+                            let obj = self.lower_expr(object)?;
+                            let obj = self.insert_cast_if_needed(obj, list_valty);
                             let idx = self.lower_expr(at_expr)?;
                             return Ok(Some(self.gc_al_remove_call(obj, &l, idx)?));
                         }
                     }
                     if method == "clear" && args.is_empty() && named_args.is_empty() {
+                        // gc_al_clear 自行 lowering 接收者，此处不再预降级。
                         return Ok(Some(self.gc_al_clear(object, &l)?));
                     }
                     // add(all: arr) 等其它命名形式暂不支持：返回 None 交给兜底
@@ -40458,11 +40476,23 @@ impl<'a> LoweringContext<'a> {
         let Some((av, elem)) = self.pipeline_array_view(coll, &coll_ty) else {
             return Ok(None);
         };
-        let elem_wasm = match &elem {
-            crate::ast::Type::Unit | crate::ast::Type::Nothing => return Ok(None),
-            t => t.to_wasm(),
+        // w220a：--gc 下引用类型元素的 Array 视图（容器 toArray 的结果）是 GC array
+        //（`(ref $GArr$T)`，元素槽为 ref），长度/元素必须走 array.len / array.get，
+        // 而非线性头的 `Load offset 0` / 按槽宽读取。此前对 String 等元素仍按线性
+        // 数组处理 → 对 ref 发射 i32 load → 模块非法（first/last 全失败）。
+        let gc_elem = matches!(
+            self.gc_wasm_ty(&crate::ast::Type::Array(Box::new(elem.clone()))),
+            ValType::Ref(_)
+        );
+        let elem_wasm = if gc_elem {
+            self.gc_wasm_ty(&elem)
+        } else {
+            match &elem {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => return Ok(None),
+                t => t.to_wasm(),
+            }
         };
-        if !matches!(elem_wasm, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64) {
+        if !gc_elem && !matches!(elem_wasm, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64) {
             return Ok(None);
         }
         let is_num = matches!(
@@ -40482,21 +40512,57 @@ impl<'a> LoweringContext<'a> {
                 | crate::ast::Type::Float64
                 | crate::ast::Type::Rune
         );
-        if name != "first" && name != "last" && !is_num {
+        // GC 元素只支持 first/last（min/max 需数值比较，GC ref 不可比较）。
+        if gc_elem && name != "first" && name != "last" {
+            return Ok(None);
+        }
+        if !gc_elem && name != "first" && name != "last" && !is_num {
             return Ok(None);
         }
         let arr = self.lower_expr(&av)?;
-        let arr = self.insert_cast_if_needed(arr, ValType::I32);
-        let arr_l = self.alloc_local_typed("__w182a_eo_arr".into(), ValType::I32);
+        let arr = if gc_elem {
+            arr
+        } else {
+            self.insert_cast_if_needed(arr, ValType::I32)
+        };
+        let arr_valty = if gc_elem { arr.wasm_ty } else { ValType::I32 };
+        let arr_l = self.alloc_local_typed("__w182a_eo_arr".into(), arr_valty);
         let len_l = self.alloc_local_typed("__w182a_eo_len".into(), ValType::I32);
-        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), crate::ast::Type::Int32, ValType::I32);
+        let arr_get = || {
+            if gc_elem {
+                CHIRExpr::new(
+                    CHIRExprKind::Local(arr_l),
+                    crate::ast::Type::Array(Box::new(elem.clone())),
+                    arr_valty,
+                )
+            } else {
+                CHIRExpr::new(CHIRExprKind::Local(arr_l), crate::ast::Type::Int32, ValType::I32)
+            }
+        };
         let len_get = || CHIRExpr::new(CHIRExprKind::Local(len_l), crate::ast::Type::Int32, ValType::I32);
         let idx0 = || CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32);
-        let len_load = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(arr_get()), offset: 0, align: 2 },
-            crate::ast::Type::Int32,
-            ValType::I32,
-        );
+        let len_load = if gc_elem {
+            // GC array 长度 = array.len（i32），再按原口径扩为 i64。
+            CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::ArrayLen(Box::new(arr_get())),
+                        crate::ast::Type::Int64,
+                        ValType::I64,
+                    )),
+                    from_ty: ValType::I64,
+                    to_ty: ValType::I32,
+                },
+                crate::ast::Type::Int32,
+                ValType::I32,
+            )
+        } else {
+            CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(arr_get()), offset: 0, align: 2 },
+                crate::ast::Type::Int32,
+                ValType::I32,
+            )
+        };
         let zero_len_cond = CHIRExpr::new(
             CHIRExprKind::Binary {
                 op: crate::ast::BinOp::Gt,
@@ -40646,6 +40712,12 @@ impl<'a> LoweringContext<'a> {
             then_result = self.lower_option_some(best_get(), elem.clone())?;
         }
         let none_result = self.lower_option_none(elem.clone());
+        // Option<T> 的结果 wasm 类型：GC 元素为可空 ref，线性元素为 i32 盒。
+        let opt_wasm_out = if gc_elem {
+            self.gc_wasm_ty(&crate::ast::Type::Option(Box::new(elem.clone())))
+        } else {
+            ValType::I32
+        };
         let if_expr = CHIRExpr::new(
             CHIRExprKind::If {
                 cond: Box::new(zero_len_cond),
@@ -40659,7 +40731,7 @@ impl<'a> LoweringContext<'a> {
                 }),
             },
             crate::ast::Type::Option(Box::new(elem.clone())),
-            ValType::I32,
+            opt_wasm_out,
         );
         Ok(Some(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock {
@@ -40667,7 +40739,7 @@ impl<'a> LoweringContext<'a> {
                 result: Some(Box::new(if_expr)),
             }),
             crate::ast::Type::Option(Box::new(elem)),
-            ValType::I32,
+            opt_wasm_out,
         )))
     }
 
