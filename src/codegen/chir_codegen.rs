@@ -14162,14 +14162,27 @@ impl CHIRCodeGen {
             }
 
             CHIRExprKind::Binary { op, left, right } => {
+                // w209a：CHIR 的 `&&` / `||` 统一按短路求值发射。
+                //
+                // 用户源码里的 `&&`/`||` 在 lowering 阶段已经降为 `If`，但 lowering
+                // 内部（容器判等、边界检查、assert 等辅助代码）仍有大量**手工构造**的
+                // `CHIRExprKind::Binary { op: LogicalAnd | LogicalOr, .. }`。历史实现把它
+                // 们直接发射成 `i32.and` / `i32.or`，两侧都会被求值：一旦右侧是对左侧
+                // 守卫的解引用（典型「槽位非空 && 读取槽位」），空槽就会按指针解引用
+                // （w208a 的 HashSet 越界）。这里在 CHIR 的唯一发射入口统一生成短路
+                // 控制流，使任何构造点都不再可能退化为 eager 求值：
+                //   a && b → if (a != 0) { (b != 0) as i32 } else { 0 }
+                //   a || b → if (a != 0) { 1 }            else { (b != 0) as i32 }
+                if matches!(op, BinOp::LogicalAnd | BinOp::LogicalOr) {
+                    self.emit_logical_short_circuit(op, left, right, expr, func);
+                    return;
+                }
                 // 确定操作所需的操作数类型：
                 // - 算术/位操作：使用结果类型（expr.wasm_ty）
                 // - 比较操作：使用操作数类型（left.wasm_ty），结果为 I32 (bool)
                 let operand_ty = match op {
                     BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq
                     | BinOp::Gt | BinOp::GtEq => left.wasm_ty,
-                    // 逻辑 And/Or 始终使用 i32 操作数
-                    BinOp::LogicalAnd | BinOp::LogicalOr => ValType::I32,
                     _ => expr.wasm_ty,
                 };
                 self.emit_expr(left, func);
@@ -16430,6 +16443,68 @@ impl CHIRCodeGen {
         }
     }
 
+    /// w209a：把 CHIR 的 `LogicalAnd` / `LogicalOr` 发射为短路控制流。
+    ///
+    /// 这是 CHIR 逻辑运算的**唯一**发射路径（`emit_expr` 的 `Binary` 分支在
+    /// 进入通用二元运算前先分流到这里）。左侧为假时 `&&` 不求值右侧、左侧为真
+    /// 时 `||` 不求值右侧；两侧都按布尔归一为 0/1，避免把非 0/1 的 i32 值按
+    /// 位运算解释。`emit_expr_void` 走同一条路径，只是最后丢弃结果。
+    fn emit_logical_short_circuit(
+        &self,
+        op: &BinOp,
+        left: &CHIRExpr,
+        right: &CHIRExpr,
+        expr: &CHIRExpr,
+        func: &mut wasm_encoder::Function,
+    ) {
+        debug_assert!(matches!(op, BinOp::LogicalAnd | BinOp::LogicalOr));
+        // 左侧求值并归一为 0/1（非零 → 1）。
+        self.emit_expr(left, func);
+        if !self.expr_produces_wasm_value_ctx(left) {
+            emit_zero(ValType::I32, func);
+        } else if left.wasm_ty != ValType::I32 {
+            self.emit_cast(left.wasm_ty, ValType::I32, func);
+        }
+        func.instruction(&Instruction::I32Eqz);
+        func.instruction(&Instruction::I32Eqz);
+        func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+        // if 指令新增一层标签，分支内 break/continue 的深度 +1（与 If 表达式一致）。
+        let prev_depth = self.loop_break_depth.get();
+        if prev_depth > 0 {
+            self.loop_break_depth.set(prev_depth + 1);
+        }
+        // 在当前（then）分支发射右侧并归一为 0/1。
+        let emit_right = |this: &Self, func: &mut wasm_encoder::Function| {
+            this.emit_expr(right, func);
+            if !this.expr_produces_wasm_value_ctx(right) {
+                emit_zero(ValType::I32, func);
+            } else if right.wasm_ty != ValType::I32 {
+                this.emit_cast(right.wasm_ty, ValType::I32, func);
+            }
+            func.instruction(&Instruction::I32Eqz);
+            func.instruction(&Instruction::I32Eqz);
+        };
+        match op {
+            BinOp::LogicalAnd => {
+                // 左侧为真：结果为右侧的布尔值；左侧为假：false，右侧不求值。
+                emit_right(self, func);
+                func.instruction(&Instruction::Else);
+                func.instruction(&Instruction::I32Const(0));
+            }
+            _ => {
+                // 左侧为真：true，右侧不求值；左侧为假：结果为右侧的布尔值。
+                func.instruction(&Instruction::I32Const(1));
+                func.instruction(&Instruction::Else);
+                emit_right(self, func);
+            }
+        }
+        func.instruction(&Instruction::End);
+        self.loop_break_depth.set(prev_depth);
+        if expr.wasm_ty != ValType::I32 {
+            self.emit_cast(ValType::I32, expr.wasm_ty, func);
+        }
+    }
+
     fn emit_binary_op(&self, op: &BinOp, ty: ValType, func: &mut wasm_encoder::Function) {
         match (op, ty) {
             (BinOp::Add,   ValType::I32) => { func.instruction(&Instruction::I32Add); }
@@ -16490,9 +16565,14 @@ impl CHIRCodeGen {
             (BinOp::Gt,    ValType::F32) => { func.instruction(&Instruction::F32Gt); }
             (BinOp::GtEq,  ValType::F32) => { func.instruction(&Instruction::F32Ge); }
 
-            // 逻辑 And/Or：操作数已经是 i32，直接 And/Or
-            (BinOp::LogicalAnd, _) => { func.instruction(&Instruction::I32And); }
-            (BinOp::LogicalOr,  _) => { func.instruction(&Instruction::I32Or); }
+            // w209a：逻辑 And/Or **不再**有按位实现。它们统一由
+            // `emit_expr` 的短路路径（`emit_logical_short_circuit`）发射；
+            // 若日后有调用点绕过该分流而直接落到这里，说明引入了不短路的
+            // 求值路径，直接 panic 暴露，避免静默退化为 `i32.and`/`i32.or`
+            // （w208a：空槽解引用的根因）。
+            (BinOp::LogicalAnd, _) | (BinOp::LogicalOr, _) => {
+                unreachable!("logical and/or must be emitted via emit_logical_short_circuit");
+            }
 
             _ => {}
         }
@@ -20827,5 +20907,314 @@ mod tests {
         let mut cos_bytes = Vec::new();
         <wasm_encoder::Function as wasm_encoder::Encode>::encode(&cos, &mut cos_bytes);
         assert!(cos_bytes.len() > 64, "cos body too small: {} bytes", cos_bytes.len());
+    }
+
+    // ─── w209a：CHIR 逻辑与/或统一按短路发射 ──────────────────────────────
+    //
+    // 背景（w208a）：CHIR 里手工构造的 `Binary { LogicalAnd, ... }` 过去被
+    // 发射成 `i32.and`，两侧都会求值，导致「槽位非空 && 读取槽位」对空槽
+    // 解引用。现在 emit_expr 对逻辑二元运算统一走 emit_logical_short_circuit。
+
+    /// 地址 0x7FFF_0000 远超线性内存上限（8 MiB..512 MiB），一旦被求值必 trap。
+    fn w209a_trapping_load() -> CHIRExpr {
+        CHIRExpr::new(
+            CHIRExprKind::Load {
+                ptr: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Integer(0x7FFF_0000),
+                    Type::Int32,
+                    ValType::I32,
+                )),
+                offset: 0,
+                align: 2,
+            },
+            Type::Int32,
+            ValType::I32,
+        )
+    }
+
+    /// 右侧用一个带辨识度的 call 指令（0x10 0x7E）标记。
+    fn w209a_marker_call() -> CHIRExpr {
+        CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: 0x7E, args: vec![] },
+            Type::Bool,
+            ValType::I32,
+        )
+    }
+
+    fn w209a_encode(expr: &CHIRExpr) -> Vec<u8> {
+        let gen = CHIRCodeGen::new();
+        let mut f = wasm_encoder::Function::new(vec![]);
+        gen.emit_expr(expr, &mut f);
+        let mut bytes = Vec::new();
+        <wasm_encoder::Function as wasm_encoder::Encode>::encode(&f, &mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn test_w209a_logical_and_rhs_is_in_then_branch() {
+        // `false && call()`：右侧只能在 `if` 的 then 分支里（左为假时不执行）。
+        let expr = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: BinOp::LogicalAnd,
+                left: Box::new(CHIRExpr::new(CHIRExprKind::Bool(false), Type::Bool, ValType::I32)),
+                right: Box::new(w209a_marker_call()),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let bytes = w209a_encode(&expr);
+        let if_pos = bytes.iter().position(|&b| b == 0x04).expect("if opcode");
+        let call_pos = bytes
+            .windows(2)
+            .position(|w| w == [0x10, 0x7E])
+            .expect("marker call opcode");
+        let else_pos = bytes.iter().position(|&b| b == 0x05).expect("else opcode");
+        assert!(
+            if_pos < call_pos && call_pos < else_pos,
+            "LogicalAnd 右侧必须位于 if 的 then 分支（短路）：if={} call={} else={}",
+            if_pos, call_pos, else_pos
+        );
+        // 不得再出现按位与（0x71 = i32.and）。
+        assert!(!bytes.contains(&0x71), "LogicalAnd 不得发射 i32.and");
+    }
+
+    #[test]
+    fn test_w209a_logical_or_rhs_is_in_else_branch() {
+        // `true || call()`：右侧只能在 `if` 的 else 分支里（左为真时不执行）。
+        let expr = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: BinOp::LogicalOr,
+                left: Box::new(CHIRExpr::new(CHIRExprKind::Bool(true), Type::Bool, ValType::I32)),
+                right: Box::new(w209a_marker_call()),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let bytes = w209a_encode(&expr);
+        let if_pos = bytes.iter().position(|&b| b == 0x04).expect("if opcode");
+        let else_pos = bytes.iter().position(|&b| b == 0x05).expect("else opcode");
+        let call_pos = bytes
+            .windows(2)
+            .position(|w| w == [0x10, 0x7E])
+            .expect("marker call opcode");
+        assert!(
+            if_pos < else_pos && else_pos < call_pos,
+            "LogicalOr 右侧必须位于 if 的 else 分支（短路）：if={} else={} call={}",
+            if_pos, else_pos, call_pos
+        );
+        // 不得再出现按位或（0x72 = i32.or）。
+        assert!(!bytes.contains(&0x72), "LogicalOr 不得发射 i32.or");
+    }
+
+    fn w209a_wasmtime_available() -> bool {
+        std::process::Command::new("wasmtime")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// 运行生成模块的导出 `main`，返回 (退出码, stdout)。
+    fn w209a_run_main(wasm: &[u8]) -> Option<(i32, String)> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "cjwasm_w209a_{}_{}.wasm",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, wasm).ok()?;
+        let out = std::process::Command::new("wasmtime")
+            .arg("run")
+            .arg("--invoke")
+            .arg("main")
+            .arg(&path)
+            .output()
+            .ok()?;
+        let _ = std::fs::remove_file(&path);
+        Some((
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        ))
+    }
+
+    fn w209a_compile_source(src: &str) -> Vec<u8> {
+        crate::pipeline::compile_source_to_wasm(src).expect("compile ok")
+    }
+
+    #[test]
+    fn test_w209a_user_and_does_not_evaluate_rhs_when_left_false() {
+        if !w209a_wasmtime_available() {
+            eprintln!("skip: wasmtime 不在 PATH 上");
+            return;
+        }
+        let src = r#"
+var hits = 0
+func bump(): Bool {
+    hits += 1
+    return true
+}
+main() {
+    let a = false
+    let r = a && bump()
+    println(r)
+    println(hits)
+    let b = true
+    let q = b && bump()
+    println(q)
+    println(hits)
+}
+"#;
+        let wasm = w209a_compile_source(src);
+        let (code, out) = w209a_run_main(&wasm).expect("run");
+        assert_eq!(code, 0, "运行失败: {}", out);
+        assert_eq!(out, "false\n0\ntrue\n1\n", "&& 右侧副作用执行次数不符");
+    }
+
+    #[test]
+    fn test_w209a_user_or_does_not_evaluate_rhs_when_left_true() {
+        if !w209a_wasmtime_available() {
+            eprintln!("skip: wasmtime 不在 PATH 上");
+            return;
+        }
+        let src = r#"
+var hits = 0
+func bump(): Bool {
+    hits += 1
+    return true
+}
+main() {
+    let a = true
+    let r = a || bump()
+    println(r)
+    println(hits)
+    let b = false
+    let q = b || bump()
+    println(q)
+    println(hits)
+}
+"#;
+        let wasm = w209a_compile_source(src);
+        let (code, out) = w209a_run_main(&wasm).expect("run");
+        assert_eq!(code, 0, "运行失败: {}", out);
+        assert_eq!(out, "true\n0\ntrue\n1\n", "|| 右侧副作用执行次数不符");
+    }
+
+    /// 手工构造的循环条件：`空槽检查 && 解引用槽位`。左侧为假时右侧（越界
+    /// load）不得求值——否则 w208a 的空槽解引用会重演。
+    #[test]
+    fn test_w209a_manual_while_cond_does_not_deref_empty_slot() {
+        let src = r#"
+main() {
+    var i = 0
+    var s = 0
+    while (i < 3) {
+        s += i
+        i += 1
+    }
+    println(s)
+}
+"#;
+        let lower = |src: String| {
+            std::thread::Builder::new()
+                .stack_size(32 * 1024 * 1024)
+                .spawn(move || {
+                    let mut program = crate::pipeline::parse_source(&src).expect("parse ok");
+                    crate::optimizer::optimize_program(&mut program);
+                    crate::monomorph::monomorphize_program(&mut program);
+                    crate::chir::lower_program(&program).expect("lower ok")
+                })
+                .expect("spawn")
+                .join()
+                .expect("join")
+        };
+        let mut prog = lower(src.to_string());
+        let main_fn = prog
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "main")
+            .expect("main 函数");
+        let mut replaced = false;
+        // lowering 会把每条语句包进异常标志守卫的 If 里，while 不一定在顶层，
+        // 需递归查找第一个 While 条件。
+        fn find_while_in_expr(e: &mut CHIRExpr) -> Option<&mut CHIRExpr> {
+            match &mut e.kind {
+                CHIRExprKind::If { then_block, else_block, .. } => {
+                    if let Some(c) = find_while_in_block(then_block) {
+                        return Some(c);
+                    }
+                    if let Some(eb) = else_block {
+                        if let Some(c) = find_while_in_block(eb) {
+                            return Some(c);
+                        }
+                    }
+                    None
+                }
+                CHIRExprKind::Block(b) => find_while_in_block(b),
+                CHIRExprKind::Match { arms, .. } => {
+                    for arm in arms.iter_mut() {
+                        if let Some(c) = find_while_in_block(&mut arm.body) {
+                            return Some(c);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        fn find_while_in_block(block: &mut CHIRBlock) -> Option<&mut CHIRExpr> {
+            for stmt in block.stmts.iter_mut() {
+                match stmt {
+                    CHIRStmt::While { cond, .. } => return Some(cond),
+                    CHIRStmt::Loop { body } => {
+                        if let Some(c) = find_while_in_block(body) {
+                            return Some(c);
+                        }
+                    }
+                    CHIRStmt::Expr(e)
+                    | CHIRStmt::Let { value: e, .. }
+                    | CHIRStmt::Assign { value: e, .. } => {
+                        if let Some(c) = find_while_in_expr(e) {
+                            return Some(c);
+                        }
+                    }
+                    CHIRStmt::Return(Some(e)) => {
+                        if let Some(c) = find_while_in_expr(e) {
+                            return Some(c);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        {
+            let cond = find_while_in_block(&mut main_fn.body).expect("未找到 while 语句");
+            // 手工构造 Binary LogicalAnd：左 = 空槽检查（假），右 = 解引用。
+            *cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: BinOp::LogicalAnd,
+                    left: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Bool(false),
+                        Type::Bool,
+                        ValType::I32,
+                    )),
+                    right: Box::new(w209a_trapping_load()),
+                },
+                Type::Bool,
+                ValType::I32,
+            );
+            replaced = true;
+        }
+        assert!(replaced, "未找到 while 语句");
+        let mut gen = CHIRCodeGen::new();
+        let wasm = gen.generate(&prog);
+        if !w209a_wasmtime_available() {
+            eprintln!("skip: wasmtime 不在 PATH 上");
+            return;
+        }
+        let (code, out) = w209a_run_main(&wasm).expect("run");
+        assert_eq!(code, 0, "空槽右侧被求值（trap）: {}", out);
+        assert_eq!(out, "0\n", "循环不应进入，s 应为 0");
     }
 }
