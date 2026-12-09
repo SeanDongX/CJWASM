@@ -15312,29 +15312,48 @@ impl<'a> LoweringContext<'a> {
         // w75b（项 1）：直接函数调用（CHIRExprKind::Call）的静态结果类型。
         // type_ctx 的函数签名来自 AST 标注，不含 sema 对无返回标注函数的推断；
         // 若按 Unit 丢弃调用结果，而 wasm 调用实际压入返回值 → 栈残留
-        // （"values remaining on stack"）。以 func_return_types（含推断，见
-        // lower_program）为准修正调用表达式的静态类型。
-        let (ty, wasm_ty) = if matches!(kind, CHIRExprKind::Call { .. }) {
-            let rt = if let Expr::Call { name, .. } = expr {
-                let canon = self.type_ctx.canon_name(name);
-                let key: &str = if canon.as_str() != name.as_str() {
-                    canon.as_str()
-                } else {
-                    name.as_str()
-                };
-                self.func_return_types.get(key).cloned()
+        // （"values remaining on stack"）。仅当调用表达式当前静态类型为
+        // Unit/Nothing（会被当作 void 丢弃）时才以函数实际返回类型补齐。
+        //
+        // w213a：原实现**无条件**用按「函数名」索引的 func_return_types 覆盖，
+        // 遇到仅以整数位宽区分的同名重载（`f(Int32):Int32` 与 `f(Int64):Int64`）
+        // 时会用 last-wins 的 Int64 覆盖重载决议已选出的 Int32，调用点据此插入
+        // I64→I32 的 `i32.wrap_i64`，而实被调函数返回 i32 → 非法 wasm
+        // （expected i64, found i32）。改为：仅补齐 Unit/Nothing；且优先按
+        // `func_idx` 查「实际发射签名的返回类型」`func_ret_by_idx`（可区分同 arity
+        // 不同位宽的重载），名字索引的推断表仅在该 idx 无登记时回退。
+        let (ty, wasm_ty) = if matches!(kind, CHIRExprKind::Call { .. })
+            && matches!(
+                ty,
+                crate::ast::Type::Unit | crate::ast::Type::Nothing
+            )
+        {
+            // 按函数索引取实际发射返回类型（重载各自独立）；无登记时回退名字表。
+            let per_idx = if let CHIRExprKind::Call { func_idx, .. } = &kind {
+                self.func_ret_by_idx.get(func_idx).cloned()
             } else {
                 None
             };
-            match rt {
-                Some(rt) => {
-                    let wt = match &rt {
-                        crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                        t => t.to_wasm(),
+            let rt = per_idx.or_else(|| {
+                if let Expr::Call { name, .. } = expr {
+                    let canon = self.type_ctx.canon_name(name);
+                    let key: &str = if canon.as_str() != name.as_str() {
+                        canon.as_str()
+                    } else {
+                        name.as_str()
                     };
+                    self.func_return_types.get(key).cloned()
+                } else {
+                    None
+                }
+            });
+            match rt {
+                // Unit/Nothing 的“返回值”不产生栈值，保持原静态类型（I32 占位）。
+                Some(rt) if !matches!(rt, crate::ast::Type::Unit | crate::ast::Type::Nothing) => {
+                    let wt = rt.to_wasm();
                     (rt, wt)
                 }
-                None => (ty, wasm_ty),
+                _ => (ty, wasm_ty),
             }
         } else {
             (ty, wasm_ty)
@@ -48303,5 +48322,126 @@ mod tests {
             "应按 tag 守卫分支，实际 {:?}",
             result.kind
         );
+    }
+
+    /// w213a：同名重载仅以整数位宽区分（`g(Int32):Int32` 与 `g(Int64):Int64`）时，
+    /// 调用点的静态返回类型必须保留重载决议选中的候选（Int32），不能被按函数名
+    /// last-wins 的 Int64 覆盖后插入 I64→I32 的 wrap（会产生非法 wasm：
+    /// expected i64, found i32）。此测试降到 CHIR 层检查调用表达式类型与包裹 cast。
+    #[test]
+    fn test_w213a_int_width_overload_call_type() {
+        use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRStmt};
+
+        fn scan_expr(
+            e: &CHIRExpr,
+            target: u32,
+            out: &mut Vec<(Type, wasm_encoder::ValType, bool)>,
+            under_bad_conv: bool,
+        ) {
+            match &e.kind {
+                CHIRExprKind::Call { func_idx, args } => {
+                    if *func_idx == target {
+                        out.push((e.ty.clone(), e.wasm_ty, under_bad_conv));
+                    }
+                    for a in args {
+                        scan_expr(a, target, out, under_bad_conv);
+                    }
+                }
+                CHIRExprKind::Cast { expr, from_ty, to_ty } => {
+                    let bad = under_bad_conv
+                        || (*from_ty == wasm_encoder::ValType::I64
+                            && *to_ty == wasm_encoder::ValType::I32);
+                    scan_expr(expr, target, out, bad);
+                }
+                CHIRExprKind::Block(b) => scan_block(b, target, out, under_bad_conv),
+                CHIRExprKind::Binary { left, right, .. } => {
+                    scan_expr(left, target, out, under_bad_conv);
+                    scan_expr(right, target, out, under_bad_conv);
+                }
+                CHIRExprKind::Unary { expr, .. } => {
+                    scan_expr(expr, target, out, under_bad_conv);
+                }
+                CHIRExprKind::If { cond, then_block, else_block } => {
+                    scan_expr(cond, target, out, under_bad_conv);
+                    scan_block(then_block, target, out, under_bad_conv);
+                    if let Some(eb) = else_block {
+                        scan_block(eb, target, out, under_bad_conv);
+                    }
+                }
+                CHIRExprKind::Print { arg: Some(a), .. } => {
+                    scan_expr(a, target, out, under_bad_conv);
+                }
+                _ => {}
+            }
+        }
+
+        fn scan_block(
+            b: &CHIRBlock,
+            target: u32,
+            out: &mut Vec<(Type, wasm_encoder::ValType, bool)>,
+            under_bad_conv: bool,
+        ) {
+            for s in &b.stmts {
+                match s {
+                    CHIRStmt::Let { value, .. } | CHIRStmt::Expr(value) => {
+                        scan_expr(value, target, out, under_bad_conv)
+                    }
+                    CHIRStmt::Assign { value, .. } => {
+                        scan_expr(value, target, out, under_bad_conv)
+                    }
+                    CHIRStmt::Return(Some(value)) => {
+                        scan_expr(value, target, out, under_bad_conv)
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(r) = &b.result {
+                scan_expr(r, target, out, under_bad_conv);
+            }
+        }
+
+        let prog = parse_and_lower(
+            r#"
+            func g(x: Int32): Int32 { return x + 1i32 }
+            func g(x: Int64): Int64 { return x + 2i64 }
+            main() {
+                let r: Int32 = g(3i32)
+                println(r)
+                return 0
+            }
+        "#,
+        );
+        // 返回 Int32 的 g 重载的函数索引。发射索引 = import_offset(4) + 在
+        // functions 中的位置（lower_program 以 import_offset 起编号）。
+        let int32_g_idx = 4
+            + prog
+                .functions
+                .iter()
+                .position(|f| f.name == "g" && f.return_ty == Type::Int32)
+                .expect("应存在返回 Int32 的 g 重载") as u32;
+        let main = prog
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .expect("应存在 main");
+        let mut calls = Vec::new();
+        scan_block(&main.body, int32_g_idx, &mut calls, false);
+
+        assert!(
+            !calls.is_empty(),
+            "main 中应存在对 Int32 返回型 g 的调用"
+        );
+        for (ty, wasm_ty, under_bad_conv) in &calls {
+            assert_eq!(
+                *ty,
+                Type::Int32,
+                "调用 Int32 位宽重载的静态类型应为 Int32（不被按名 last-wins 的 Int64 覆盖）"
+            );
+            assert_eq!(*wasm_ty, wasm_encoder::ValType::I32);
+            assert!(
+                !*under_bad_conv,
+                "调用点不得包裹 I64→I32 的 wrap（非法 wasm）"
+            );
+        }
     }
 }
