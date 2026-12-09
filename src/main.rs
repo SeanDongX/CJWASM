@@ -208,11 +208,17 @@ fn cmd_compile(args: &[String]) {
     let mut require_main = false;
     // w193a：实验性编译期宏执行路径（默认关闭，保持文本展开与 driver 发射不变）。
     let mut macro_eval = false;
+    // w221a：单元测试模式（cjc `--test`）。带 @Test/@TestCase 的文件自动生成
+    // 运行入口，逐个执行并汇总；无测试声明时与普通编译相同。
+    let mut test_mode = false;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "-o" && i + 1 < args.len() {
             output_path = Some(args[i + 1].clone());
             i += 2;
+        } else if args[i] == "--test" {
+            test_mode = true;
+            i += 1;
         } else if args[i] == "--check-packages" {
             check_packages = true;
             i += 1;
@@ -642,6 +648,22 @@ fn cmd_compile(args: &[String]) {
         std::process::exit(1);
     }
 
+    // w221a：测试运行入口注入（--test，或存在 @Test 声明且无 main 的测试文件）。
+    let has_test_decls = !program.attr_meta.test_classes.is_empty()
+        || !program.attr_meta.test_functions.is_empty();
+    let has_main = program
+        .functions
+        .iter()
+        .any(|f| f.name == "main" && f.extern_import.is_none());
+    if has_test_decls && (test_mode || !has_main) {
+        // 测试模式下 cjc 不执行用户 main，仅运行测试用例。
+        if test_mode {
+            program.functions.retain(|f| f.name != "main" || f.extern_import.is_some());
+        }
+        unsafe { env::set_var("CJWASM_TEST_MODE", "1") };
+        inject_test_main(&mut program);
+    }
+
     cjwasm::optimizer::optimize_program(&mut program);
     cjwasm::monomorph::monomorphize_program(&mut program);
 
@@ -680,4 +702,186 @@ fn cmd_compile(args: &[String]) {
             std::process::exit(1);
         }
     }
+}
+
+// ── w221a：单元测试运行入口生成 ──────────────────────────────
+//
+// 程序含 `@Test` 类（或顶层 `@Test` 函数）时，生成一个 `main`：逐个实例化测试类
+// （每类一个实例，与 cjc 一致）、按声明顺序执行每个 `@TestCase`；失败用例不中断
+// 其余用例；最后输出逐个用例结果与汇总。失败通过 `AssertException` 传播，由此处
+// 的 per-用例 try/catch 捕获并继续。输出格式对齐 cjc 的要点（TCS/CASE/Summary）。
+fn inject_test_main(program: &mut cjwasm::ast::Program) {
+    use cjwasm::ast::*;
+
+    let test_classes = program.attr_meta.test_classes.clone();
+    if std::env::var("CJWASM_TEST_DEBUG").is_ok() {
+        eprintln!("[test-debug] classes={:?} funcs={:?}", test_classes, program.attr_meta.test_functions);
+    }
+    let test_funcs = program.attr_meta.test_functions.clone();
+
+    let println_stmt = |s: String| -> Stmt {
+        Stmt::Expr(Expr::Call {
+            name: "println".to_string(),
+            type_args: None,
+            args: vec![Expr::String(s)],
+            named_args: vec![],
+        })
+    };
+    let incr = |name: &str| -> Stmt {
+        Stmt::Assign {
+            target: AssignTarget::Var(name.to_string()),
+            value: Expr::Binary {
+                op: BinOp::Add,
+                left: Box::new(Expr::Var(name.to_string())),
+                right: Box::new(Expr::Integer(1)),
+            },
+        }
+    };
+
+    let mut body: Vec<Stmt> = vec![
+        Stmt::Var {
+            pattern: Pattern::Binding("__cjwasm_passed".to_string()),
+            ty: Some(Type::Int64),
+            value: Expr::Integer(0),
+        },
+        Stmt::Var {
+            pattern: Pattern::Binding("__cjwasm_failed".to_string()),
+            ty: Some(Type::Int64),
+            value: Expr::Integer(0),
+        },
+    ];
+
+    // 单个用例：try { call; passed++ } catch { failed++ }，失败不中断后续用例。
+    let case_stmt = |call: Expr, label: String| -> Stmt {
+        let pass_body = vec![
+            Stmt::Expr(call),
+            println_stmt(format!("[ PASSED ] CASE: {}", label)),
+            incr("__cjwasm_passed"),
+        ];
+        let fail_body = vec![
+            println_stmt(format!("[ FAILED ] CASE: {}", label)),
+            incr("__cjwasm_failed"),
+        ];
+        // 无类型 catch 捕获一切异常（含未被 Exception 层级覆盖的 std 异常），
+        // 保证任一用例失败/异常都不影响其余用例。
+        Stmt::Expr(Expr::TryBlock {
+            resources: vec![],
+            body: pass_body.clone(),
+            catch_var: Some("__cjwasm_e".to_string()),
+            catch_type: None,
+            catch_types: vec![],
+            catch_body: fail_body.clone(),
+            catch_clauses: vec![CatchClause {
+                var: Some("__cjwasm_e".to_string()),
+                types: vec![],
+                body: fail_body,
+            }],
+            finally_body: None,
+        })
+    };
+
+    let mut t_idx = 0usize;
+    for (class, methods) in &test_classes {
+        if methods.is_empty() {
+            continue;
+        }
+        body.push(println_stmt(format!("TCS: {}, RESULT:", class)));
+        let inst = format!("__cjwasm_t{}", t_idx);
+        t_idx += 1;
+        // 每类一个实例（cjc 实测同一测试类各用例共享实例字段状态）。
+        body.push(Stmt::Let {
+            pattern: Pattern::Binding(inst.clone()),
+            ty: None,
+            value: Expr::ConstructorCall {
+                name: class.clone(),
+                type_args: None,
+                args: vec![],
+                named_args: vec![],
+            },
+        });
+        for m in methods {
+            let call = Expr::MethodCall {
+                object: Box::new(Expr::Var(inst.clone())),
+                method: m.clone(),
+                args: vec![],
+                named_args: vec![],
+                type_args: None,
+                optional: false,
+            };
+            body.push(case_stmt(call, m.clone()));
+        }
+    }
+
+    for f in &test_funcs {
+        body.push(println_stmt(format!("TCS: TestCase_{}, RESULT:", f)));
+        let call = Expr::Call {
+            name: f.clone(),
+            type_args: None,
+            args: vec![],
+            named_args: vec![],
+        };
+        body.push(case_stmt(call, f.clone()));
+    }
+
+    body.push(println_stmt("Summary: TOTAL: __TOTAL__".to_string()));
+    // 汇总行用插值输出实际数字。
+    body.pop();
+    body.push(Stmt::Expr(Expr::Call {
+        name: "println".to_string(),
+        type_args: None,
+        named_args: vec![],
+        args: vec![Expr::Interpolate(vec![
+            InterpolatePart::Literal("Summary: TOTAL: ".to_string()),
+            InterpolatePart::Expr(Box::new(Expr::Binary {
+                op: BinOp::Add,
+                left: Box::new(Expr::Var("__cjwasm_passed".to_string())),
+                right: Box::new(Expr::Var("__cjwasm_failed".to_string())),
+            })),
+        ])],
+    }));
+    body.push(Stmt::Expr(Expr::Call {
+        name: "println".to_string(),
+        type_args: None,
+        named_args: vec![],
+        args: vec![Expr::Interpolate(vec![
+            InterpolatePart::Literal("PASSED: ".to_string()),
+            InterpolatePart::Expr(Box::new(Expr::Var("__cjwasm_passed".to_string()))),
+            InterpolatePart::Literal(", FAILED: ".to_string()),
+            InterpolatePart::Expr(Box::new(Expr::Var("__cjwasm_failed".to_string()))),
+        ])],
+    }));
+    // 末行给出无数字的总判定，便于系统测试按文本比对（cjc 无此行）。
+    body.push(Stmt::Expr(Expr::If {
+        cond: Box::new(Expr::Binary {
+            op: BinOp::Eq,
+            left: Box::new(Expr::Var("__cjwasm_failed".to_string())),
+            right: Box::new(Expr::Integer(0)),
+        }),
+        then_branch: Box::new(Expr::Block(
+            vec![println_stmt("OK".to_string())],
+            None,
+        )),
+        else_branch: Some(Box::new(Expr::Block(
+            vec![println_stmt("FAILED".to_string())],
+            None,
+        ))),
+    }));
+    // 返回失败用例数（0 = 全部通过），便于系统测试/CI 用退出值判定。
+    body.push(Stmt::Return(Some(Expr::Var("__cjwasm_failed".to_string()))));
+
+    program.functions.push(Function {
+        visibility: Visibility::Internal,
+        name: "main".to_string(),
+        type_params: vec![],
+        constraints: vec![],
+        params: vec![],
+        return_type: Some(Type::Int64),
+        throws: None,
+        body,
+        extern_import: None,
+        is_const: false,
+        is_unsafe: false,
+        is_c_func: false,
+        is_mut: false,
+    });
 }

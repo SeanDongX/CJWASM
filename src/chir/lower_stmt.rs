@@ -1328,42 +1328,14 @@ impl<'a> LoweringContext<'a> {
                 Ok(CHIRStmt::Loop { body: body_block })
             }
 
-            // Assert 语句
-            Stmt::Assert { left, right, .. } => {
-                let left_chir = self.lower_expr(left)?;
-                let right_chir = self.lower_expr(right)?;
-                // 如果 left != right → unreachable (trap)
-                let ne_expr = crate::chir::CHIRExpr::new(
-                    crate::chir::CHIRExprKind::Binary {
-                        op: crate::ast::BinOp::NotEq,
-                        left: Box::new(left_chir),
-                        right: Box::new(right_chir),
-                    },
-                    crate::ast::Type::Bool,
-                    wasm_encoder::ValType::I32,
-                );
-                let trap_block = crate::chir::CHIRBlock {
-                    stmts: vec![CHIRStmt::Expr(crate::chir::CHIRExpr::new(
-                        crate::chir::CHIRExprKind::Unreachable,
-                        crate::ast::Type::Nothing,
-                        wasm_encoder::ValType::I32,
-                    ))],
-                    result: None,
-                };
-                let empty_block = crate::chir::CHIRBlock {
-                    stmts: vec![],
-                    result: None,
-                };
-                let if_trap = crate::chir::CHIRExpr::new(
-                    crate::chir::CHIRExprKind::If {
-                        cond: Box::new(ne_expr),
-                        then_block: trap_block,
-                        else_block: Some(empty_block),
-                    },
-                    crate::ast::Type::Unit,
-                    wasm_encoder::ValType::I32,
-                );
-                Ok(CHIRStmt::Expr(if_trap))
+            // Assert 语句：left != right 时按官方断言语义失败。
+            Stmt::Assert { left, right, line } => {
+                self.lower_assert_expect(left, right, true, *line)
+            }
+            // Expect 语句：比较语义同 @Assert，但普通模式失败不终止（cjc 实测：
+            // 非 --test 下静默继续）；--test 下失败标记该用例失败（抛可捕获异常）。
+            Stmt::Expect { left, right, line } => {
+                self.lower_assert_expect(left, right, false, *line)
             }
 
             // Const 语句：等价于 Let
@@ -1605,6 +1577,53 @@ impl<'a> LoweringContext<'a> {
                 wasm_encoder::ValType::I32,
             ))),
         }
+    }
+
+    /// w221a：@Assert/@Expect 运行期检查。比较语义与源码 `left != right` 一致
+    /// （字符串按内容、集合/对象走 Equatable/== 重载），失败时：
+    /// - `--test` 模式（CJWASM_TEST_MODE）：抛可捕获异常（AssertException），
+    ///   由生成的测试入口按用例捕获并计为失败，不终止其余用例；
+    /// - 普通模式：@Assert 抛异常终止（cjc 实测为 AssertException，rc=1）；
+    ///   @Expect 仅求值比较、失败静默继续（cjc 普通模式实测）。
+    fn lower_assert_expect(
+        &mut self,
+        left: &crate::ast::Expr,
+        right: &crate::ast::Expr,
+        is_assert: bool,
+        line: usize,
+    ) -> Result<CHIRStmt, String> {
+        let ne = crate::ast::Expr::Binary {
+            op: crate::ast::BinOp::NotEq,
+            left: Box::new(left.clone()),
+            right: Box::new(right.clone()),
+        };
+        let cond = self.lower_expr(&ne)?;
+        let test_mode = std::env::var("CJWASM_TEST_MODE").is_ok();
+        if !is_assert && !test_mode {
+            // 普通模式 @Expect：求值并比较，失败不终止（无报告）。
+            return Ok(CHIRStmt::Expr(cond));
+        }
+        let kind = if is_assert { "Assert" } else { "Expect" };
+        let msg = format!("{} Failed: (at {})", kind, line);
+        let mut then_stmts = vec![CHIRStmt::Expr(
+            self.build_raise_exc_block_ex(&msg, "AssertException", false, None),
+        )];
+        // 不在任何 try 体内：与 src `throw` 一致，向上传播（main 打印并退出）。
+        if self.try_body_depth == 0 {
+            then_stmts.extend(self.exc_propagate_action());
+        }
+        let then_block = crate::chir::CHIRBlock { stmts: then_stmts, result: None };
+        let empty_block = crate::chir::CHIRBlock { stmts: vec![], result: None };
+        let iff = crate::chir::CHIRExpr::new(
+            crate::chir::CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block,
+                else_block: Some(empty_block),
+            },
+            crate::ast::Type::Unit,
+            wasm_encoder::ValType::I32,
+        );
+        Ok(CHIRStmt::Expr(iff))
     }
 
     /// Struct deconstruction: let Point { x, y } = expr

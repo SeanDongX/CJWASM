@@ -8889,6 +8889,26 @@ impl<'a> LoweringContext<'a> {
                         return Ok(e);
                     }
                 }
+                // w221a：std.collection `isEmpty(coll: Collection<T>): Bool`
+                // 自由函数（数组/容器/可迭代接口）。此前未降级 → 未知调用得 0，
+                // 使 `@Expect(isEmpty(emptyArr))` 恒失败。经 count 同一套 Array
+                // 视图桥接后比较长度是否为 0。
+                if name == "isEmpty"
+                    && args.len() == 1
+                    && named_args.is_empty()
+                    && !self.has_user_top_fn(name)
+                {
+                    if let Some(c) = self.try_lower_free_count(&args[0])? {
+                        let zero = CHIRExpr::new(CHIRExprKind::Integer(0),
+                            crate::ast::Type::Int64, ValType::I64);
+                        let c = self.insert_cast_if_needed(c, ValType::I64);
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Binary { op: crate::ast::BinOp::Eq,
+                                left: Box::new(c), right: Box::new(zero) },
+                            crate::ast::Type::Bool, ValType::I32,
+                        ));
+                    }
+                }
                 // w182a：std.collection 端操作直接形态 `first(a)` / `min(a)` /
                 // `max(a)`（单参自由函数）→ Array 视图扫描 + Option 装箱。
                 // w219a：补 `last(a)`（cjc std.collection `last(it): Option<T>`，
@@ -15721,6 +15741,145 @@ impl<'a> LoweringContext<'a> {
                 let mut stmts = Vec::new();
                 for stmt in body {
                     stmts.push(self.lower_stmt(stmt)?);
+                }
+                return Ok(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: None }),
+                    crate::ast::Type::Unit, ValType::I32,
+                ));
+            }
+
+            // w221a：@AssertThrows/@ExpectThrows（表达式形态）。
+            // 语义（cjc 实测）：
+            //  - body 抛出异常 → @AssertThrows 返回该异常对象；@ExpectThrows 返回 Some(异常)；
+            //  - body 正常返回 → 普通模式下 @ExpectThrows 返回 None（不终止）；
+            //    @AssertThrows 抛 AssertException；--test 下两者都使当前用例失败。
+            // 结果用显式初始化的结果变量承载（不依赖 try 表达式的值类型推断，
+            // 后者在「成功路径无值 / catch 路径有值」时会把变量推断成 Int，使
+            // `.isNone()` 按错误布局读取）。
+            // 说明：属性列表中的期望异常类型（[E1 | E2]）当前不在运行期细化——
+            // 任一异常都视为「有异常抛出」（目标包用法均是「该操作确会抛异常」）。
+            Expr::Macro { name, args } if name == "AssertThrows" || name == "ExpectThrows" => {
+                let body = args
+                    .first()
+                    .cloned()
+                    .unwrap_or(crate::ast::Expr::Block(vec![], None));
+                let ok_var = "__cjwasm_throws_ok".to_string();
+                let e_var = "__cjwasm_throws_e".to_string();
+                let ex_var = "__cjwasm_throws_ex".to_string();
+                let r_var = "__cjwasm_throws_r".to_string();
+                let exc_ty = crate::ast::Type::Struct("Exception".to_string(), vec![]);
+                let opt_ty = crate::ast::Type::Option(Box::new(exc_ty.clone()));
+                // catch：把异常对象记为 Exception，并把结果变量置为 Some(异常)。
+                let catch_body = vec![
+                    crate::ast::Stmt::Let {
+                        pattern: crate::ast::Pattern::Binding(ex_var.clone()),
+                        ty: Some(exc_ty.clone()),
+                        value: crate::ast::Expr::Var(e_var.clone()),
+                    },
+                    crate::ast::Stmt::Assign {
+                        target: crate::ast::AssignTarget::Var(r_var.clone()),
+                        value: crate::ast::Expr::Some(Box::new(crate::ast::Expr::Var(ex_var.clone()))),
+                    },
+                ];
+                let try_ast = crate::ast::Expr::TryBlock {
+                    resources: vec![],
+                    body: vec![
+                        crate::ast::Stmt::Expr(body),
+                        crate::ast::Stmt::Assign {
+                            target: crate::ast::AssignTarget::Var(ok_var.clone()),
+                            value: crate::ast::Expr::Bool(true),
+                        },
+                    ],
+                    catch_var: Some(e_var.clone()),
+                    catch_type: None,
+                    catch_types: vec![],
+                    catch_body: catch_body.clone(),
+                    catch_clauses: vec![crate::ast::CatchClause {
+                        var: Some(e_var.clone()),
+                        types: vec![],
+                        body: catch_body,
+                    }],
+                    finally_body: None,
+                };
+                // body 正常返回（无异常）→ 断言失败（作为语句抛出）。
+                let fail_if = crate::ast::Expr::If {
+                    cond: Box::new(crate::ast::Expr::Var(ok_var.clone())),
+                    then_branch: Box::new(crate::ast::Expr::Macro {
+                        name: "__cjwasm_fail".to_string(),
+                        args: vec![],
+                    }),
+                    else_branch: None,
+                };
+                let test_mode = std::env::var("CJWASM_TEST_MODE").is_ok();
+                let mut stmts = vec![
+                    crate::ast::Stmt::Var {
+                        pattern: crate::ast::Pattern::Binding(r_var.clone()),
+                        ty: Some(opt_ty),
+                        value: crate::ast::Expr::None { typed: false },
+                    },
+                    crate::ast::Stmt::Var {
+                        pattern: crate::ast::Pattern::Binding(ok_var.clone()),
+                        ty: Some(crate::ast::Type::Bool),
+                        value: crate::ast::Expr::Bool(false),
+                    },
+                    crate::ast::Stmt::Expr(try_ast),
+                ];
+                // cjc 实测：普通模式下 @ExpectThrows 未捕获到异常时静默返回 None，
+                // 不报错不终止；@AssertThrows 则抛 AssertException。--test 下两者
+                // 都使该用例失败。
+                if name != "ExpectThrows" || test_mode {
+                    stmts.push(crate::ast::Stmt::Expr(fail_if));
+                }
+                let result = if name == "ExpectThrows" {
+                    crate::ast::Expr::Var(r_var.clone())
+                } else {
+                    crate::ast::Expr::MethodCall {
+                        object: Box::new(crate::ast::Expr::Var(r_var.clone())),
+                        method: "getOrThrow".to_string(),
+                        args: vec![],
+                        named_args: vec![],
+                        type_args: None,
+                        optional: false,
+                    }
+                };
+                let block = crate::ast::Expr::Block(stmts, Some(Box::new(result)));
+                return self.lower_expr(&block);
+            }
+
+            // w221a：内部失败哨兵（@AssertThrows/@ExpectThrows 未抛出、@Fail 等）。
+            Expr::Macro { name, .. } if name == "__cjwasm_fail" => {
+                let raise = self.build_raise_exc_block_ex(
+                    "Expect Failed", "AssertException", false, None,
+                );
+                let mut stmts = vec![crate::chir::CHIRStmt::Expr(raise)];
+                if self.try_body_depth == 0 {
+                    stmts.extend(self.exc_propagate_action());
+                }
+                return Ok(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: None }),
+                    crate::ast::Type::Unit, ValType::I32,
+                ));
+            }
+
+            // w221a：@Fail(msg) / @FailExpect(msg)。@Fail 返回 Nothing（抛异常终止）；
+            // @FailExpect 在普通模式下仅报告后继续（此处按静默继续实现），--test 下
+            // 两者都计该用例失败。
+            Expr::Macro { name, args } if name == "Fail" || name == "FailExpect" => {
+                let test_mode = std::env::var("CJWASM_TEST_MODE").is_ok();
+                if name == "FailExpect" && !test_mode {
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::Block(crate::chir::CHIRBlock { stmts: vec![], result: None }),
+                        crate::ast::Type::Unit, ValType::I32,
+                    ));
+                }
+                let msg = match args.first() {
+                    Some(crate::ast::Expr::String(s)) => s.clone(),
+                    _ => "Fail".to_string(),
+                };
+                let raise = self.build_raise_exc_block_ex(&msg, "AssertException", false, None);
+                let mut stmts = vec![crate::chir::CHIRStmt::Expr(raise)];
+                if self.try_body_depth == 0 {
+                    stmts.extend(self.exc_propagate_action());
                 }
                 return Ok(CHIRExpr::new(
                     CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: None }),
