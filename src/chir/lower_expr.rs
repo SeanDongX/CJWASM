@@ -40857,51 +40857,120 @@ impl<'a> LoweringContext<'a> {
         let v_l = self.alloc_local_typed("__ncast_v".into(), ValType::I64);
         let v_get = || CHIRExpr::new(CHIRExprKind::Local(v_l), crate::ast::Type::Int64, ValType::I64);
         let v_val = self.insert_cast_if_needed(inner.clone(), ValType::I64);
-        let maxc = CHIRExpr::new(CHIRExprKind::Integer(max), crate::ast::Type::Int64, ValType::I64);
-        let minc = CHIRExpr::new(CHIRExprKind::Integer(min), crate::ast::Type::Int64, ValType::I64);
-        let big = CHIRExpr::new(
-            CHIRExprKind::Binary { op: crate::ast::BinOp::Gt, left: Box::new(v_get()), right: Box::new(maxc) },
-            Type::Bool, ValType::I32);
-        let small = CHIRExpr::new(
-            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(v_get()), right: Box::new(minc) },
-            Type::Bool, ValType::I32);
-        let raise_big = self.build_raise_exc_block(
-            &format!("The result would be greater than {}.Max.", tname),
-            "OverflowException",
-        );
-        let raise_small = self.build_raise_exc_block(
-            &format!("The result would be less than {}.Min.", tname),
-            "OverflowException",
-        );
-        let inner_if = CHIRExpr::new(
-            CHIRExprKind::If {
-                cond: Box::new(small),
-                then_block: crate::chir::CHIRBlock {
-                    stmts: vec![crate::chir::CHIRStmt::Expr(raise_small)], result: None },
-                else_block: None,
-            },
-            Type::Unit, ValType::I32,
-        );
-        let outer_if = CHIRExpr::new(
-            CHIRExprKind::If {
-                cond: Box::new(big),
-                then_block: crate::chir::CHIRBlock {
-                    stmts: vec![crate::chir::CHIRStmt::Expr(raise_big)], result: None },
-                else_block: Some(crate::chir::CHIRBlock {
-                    stmts: vec![crate::chir::CHIRStmt::Expr(inner_if)], result: None }),
-            },
-            Type::Unit, ValType::I32,
-        );
-        let result = CHIRExpr::new(
+        let i32c = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), crate::ast::Type::Int32, ValType::I32);
+        let as_i32 = || CHIRExpr::new(
             CHIRExprKind::Cast { expr: Box::new(v_get()), from_ty: ValType::I64, to_ty: ValType::I32 },
-            target_ty.clone(), ValType::I32,
-        );
+            crate::ast::Type::Int32, ValType::I32);
+        // w215a：`@OverflowWrapping` / `@OverflowSaturating` 上下文下的窄化转换不再
+        // 抛越界异常，而是按位宽截断 / 钳制到目标类型取值范围（与 cjc 一致）。
+        let result: CHIRExpr = match self.overflow_mode {
+            OverflowMode::Wrapping => match tname {
+                "Int8" => {
+                    let shl = CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::Shl,
+                            left: Box::new(as_i32()), right: Box::new(i32c(24)) },
+                        crate::ast::Type::Int32, ValType::I32);
+                    CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::Shr,
+                            left: Box::new(shl), right: Box::new(i32c(24)) },
+                        target_ty.clone(), ValType::I32)
+                }
+                "Int16" => {
+                    let shl = CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::Shl,
+                            left: Box::new(as_i32()), right: Box::new(i32c(16)) },
+                        crate::ast::Type::Int32, ValType::I32);
+                    CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::Shr,
+                            left: Box::new(shl), right: Box::new(i32c(16)) },
+                        target_ty.clone(), ValType::I32)
+                }
+                "UInt8" => CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::BitAnd,
+                        left: Box::new(as_i32()), right: Box::new(i32c(0xFF)) },
+                    target_ty.clone(), ValType::I32),
+                _ => CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::BitAnd,
+                        left: Box::new(as_i32()), right: Box::new(i32c(0xFFFF)) },
+                    target_ty.clone(), ValType::I32),
+            },
+            OverflowMode::Saturating => {
+                let i64c = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), crate::ast::Type::Int64, ValType::I64);
+                let lt = CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Lt,
+                        left: Box::new(v_get()), right: Box::new(i64c(min)) },
+                    Type::Bool, ValType::I32);
+                let gt = CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Gt,
+                        left: Box::new(v_get()), right: Box::new(i64c(max)) },
+                    Type::Bool, ValType::I32);
+                let gt_sel = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(gt),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(i64c(max))) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(v_get())) }),
+                    }, crate::ast::Type::Int64, ValType::I64);
+                let sat = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(lt),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(i64c(min))) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(gt_sel)) }),
+                    }, crate::ast::Type::Int64, ValType::I64);
+                CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(sat), from_ty: ValType::I64, to_ty: ValType::I32 },
+                    target_ty.clone(), ValType::I32)
+            }
+            // 默认（抛异常）上下文：范围检查，越界抛 OverflowException。
+            _ => {
+                let maxc = CHIRExpr::new(CHIRExprKind::Integer(max), crate::ast::Type::Int64, ValType::I64);
+                let minc = CHIRExpr::new(CHIRExprKind::Integer(min), crate::ast::Type::Int64, ValType::I64);
+                let big = CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Gt, left: Box::new(v_get()), right: Box::new(maxc) },
+                    Type::Bool, ValType::I32);
+                let small = CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(v_get()), right: Box::new(minc) },
+                    Type::Bool, ValType::I32);
+                let raise_big = self.build_raise_exc_block(
+                    &format!("The result would be greater than {}.Max.", tname),
+                    "OverflowException",
+                );
+                let raise_small = self.build_raise_exc_block(
+                    &format!("The result would be less than {}.Min.", tname),
+                    "OverflowException",
+                );
+                let inner_if = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(small),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Expr(raise_small)], result: None },
+                        else_block: None,
+                    },
+                    Type::Unit, ValType::I32,
+                );
+                let outer_if = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(big),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Expr(raise_big)], result: None },
+                        else_block: Some(crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Expr(inner_if)], result: None }),
+                    },
+                    Type::Unit, ValType::I32,
+                );
+                CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![crate::chir::CHIRStmt::Expr(outer_if)],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Cast { expr: Box::new(v_get()), from_ty: ValType::I64, to_ty: ValType::I32 },
+                            target_ty.clone(), ValType::I32,
+                        ))),
+                    }),
+                    target_ty.clone(), ValType::I32)
+            }
+        };
         Some(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock {
-                stmts: vec![
-                    crate::chir::CHIRStmt::Let { local_idx: v_l, value: v_val },
-                    crate::chir::CHIRStmt::Expr(outer_if),
-                ],
+                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: v_l, value: v_val }],
                 result: Some(Box::new(result)),
             }),
             target_ty.clone(), ValType::I32,

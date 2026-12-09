@@ -1370,6 +1370,40 @@ impl<'a> LoweringContext<'a> {
             // → loop { if current.tag != 1 { break }; let n = current.value; body }
             Stmt::WhileLet { pattern, expr, body } => {
                 use crate::ast::Pattern;
+                // w215a：类型测试模式 `while (let d: T <- e) { ... }` 不是 Option 解包
+                // （tag 判别），而是每轮对 e 做运行期类型判别：命中则绑定 d=e 并执行
+                // 循环体，未命中则退出。旧路径一律按 Option tag 处理，使对象指针被判为
+                // 「非 Some」而循环体从不执行（typecast.md 实测）。此处脱糖为
+                // `loop { match (e) { case d: T => body, case _ => break } }`，复用
+                // match 的 TypeTest 判别（与 if-let 类型测试同一机制）。Option 等其它
+                // 模式保持下方原有路径。
+                if matches!(pattern, Pattern::TypeTest { .. }) {
+                    let match_expr = crate::ast::Expr::Match {
+                        expr: expr.clone(),
+                        arms: vec![
+                            crate::ast::MatchArm {
+                                pattern: pattern.clone(),
+                                guard: None,
+                                body: Box::new(crate::ast::Expr::Block(body.clone(), None)),
+                            },
+                            crate::ast::MatchArm {
+                                pattern: Pattern::Wildcard,
+                                guard: None,
+                                // 用 Block 包裹 Break 语句：match 臂体按表达式降低，
+                                // 裸 Expr::Break 会落入 Nop；块内 Stmt::Break 才会
+                                // 降低为真正的 CHIRStmt::Break（退出外层 loop）。
+                                body: Box::new(crate::ast::Expr::Block(
+                                    vec![crate::ast::Stmt::Break],
+                                    None,
+                                )),
+                            },
+                        ],
+                    };
+                    let loop_stmt = crate::ast::Stmt::Loop {
+                        body: vec![crate::ast::Stmt::Expr(match_expr)],
+                    };
+                    return self.lower_stmt(&loop_stmt);
+                }
                 let expr_chir = self.lower_expr(expr)?;
                 let ptr_local = self.alloc_local_typed("__wl_ptr".into(), wasm_encoder::ValType::I32);
 

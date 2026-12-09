@@ -829,12 +829,6 @@ pub fn lower_function(
     if !prologue.is_empty() {
         body.stmts.splice(0..0, prologue);
     }
-    // w59b：main 末尾补未捕获异常检查（跨函数传播到 main 的异常以 stderr + 退出码 1
-    // 终止，而非静默返回）。
-    if func.name == "main" {
-        body.stmts.push(ctx.main_uncaught_guard());
-    }
-
     // 返回类型（w75b：无标注时使用 sema 推断；w89b：优先按 name$arity）
     let arity_key = format!("{}${}", func.name, func.params.len());
     let return_ty = func
@@ -843,6 +837,38 @@ pub fn lower_function(
         .or_else(|| func_return_types.get(&arity_key).cloned())
         .or_else(|| func_return_types.get(&func.name).cloned())
         .unwrap_or(Type::Unit);
+
+    // w59b：main 末尾补未捕获异常检查（跨函数传播到 main 的异常以 stderr + 退出码 1
+    // 终止，而非静默返回）。
+    //
+    // w215a：codegen 先发射 `block.stmts`、再发射 `block.result`（尾表达式）。
+    // 若 main 的尾表达式本身在被调函数中抛出异常，守卫若留在 stmts 里会先于尾
+    // 表达式执行——异常标志在守卫之后才置位，最终落到 codegen 的 unreachable
+    // trap（rc 134），而非优雅的 stderr + 退出码 1。故先把尾表达式前移为语句
+    // （Unit 返回时丢弃）或临时局部（值返回时保留），使守卫确实最后执行。
+    if func.name == "main" {
+        if let Some(r) = body.result.take() {
+            let is_unit_ret = matches!(return_ty, Type::Unit | Type::Nothing);
+            if is_unit_ret {
+                body.stmts.push(crate::chir::CHIRStmt::Expr(*r));
+            } else {
+                let wasm_ty = r.wasm_ty;
+                let ty = r.ty.clone();
+                let tmp = ctx.alloc_local_typed("__main_tail".to_string(), wasm_ty);
+                body.stmts.push(crate::chir::CHIRStmt::Let {
+                    local_idx: tmp,
+                    value: *r,
+                });
+                body.result = Some(Box::new(crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Local(tmp),
+                    ty,
+                    wasm_ty,
+                )));
+            }
+        }
+        body.stmts.push(ctx.main_uncaught_guard());
+    }
+
     let return_wasm_ty = match &return_ty {
         Type::Unit | Type::Nothing => wasm_encoder::ValType::I32, // 占位，Unit 函数无返回值
         t => t.to_wasm(),

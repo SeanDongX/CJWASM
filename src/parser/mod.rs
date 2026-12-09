@@ -747,16 +747,12 @@ impl Parser {
                         )));
                     }
                 }
-                // Check for @When[os == "Windows"] — skip following decl on non-Windows
+                // 平台条件编译 `@When[<cond>]`（17.3）。
+                // 以本编译器模拟的目标环境（cjnative 后端、cjc 1.0.5、release 模式、
+                // macOS/aarch64）求值条件；条件为假则跳过紧随其后的顶层声明。
+                // 条件无法静态求值时保守保留声明（不跳过），避免误删。
                 if attr_name == "When" {
-                    // Pattern: [Ident("os"), Eq, StringLit("Windows")]
-                    let is_os_eq_windows = matches!(
-                        collected.as_slice(),
-                        [Token::Ident(k), Token::Eq,
-                         Token::StringLit(StringOrInterpolated::Plain(v)), ..]
-                        if k == "os" && v == "Windows"
-                    );
-                    if is_os_eq_windows {
+                    if let Some(false) = eval_when_condition(&collected) {
                         should_skip_next = true;
                     }
                 }
@@ -836,6 +832,181 @@ pub(crate) fn is_valid_raw_ident_text(s: &str) -> bool {
     chars.all(|c| c == '_' || c.is_alphanumeric())
 }
 
+/// w215a：`@When[...]` 平台条件编译求值（17.3）。
+///
+/// `tokens` 为 `@When[` 与 `]` 之间的 token 序列。以本编译器模拟的目标环境
+/// （后端 cjnative、cjc 版本 1.0.5、release 构建、macOS/aarch64）求值。
+/// 支持 `!`、`&&`、`||`、括号，`os` / `arch` / `backend` 的字符串比较、
+/// `cjc_version` 的版本号比较，以及 `debug` / `test` 布尔标志。
+/// 无法静态求值时返回 `None`（调用方保守保留声明，不跳过）。
+fn eval_when_condition(tokens: &[Token]) -> Option<bool> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut cur = WhenCursor { toks: tokens, pos: 0 };
+    cur.parse_or()
+}
+
+#[derive(Clone, Copy)]
+enum WhenCmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+fn when_cmp_op(t: &Token) -> Option<WhenCmp> {
+    match t {
+        Token::Eq => Some(WhenCmp::Eq),
+        Token::NotEq => Some(WhenCmp::Ne),
+        Token::Lt => Some(WhenCmp::Lt),
+        Token::LtEq => Some(WhenCmp::Le),
+        Token::Gt => Some(WhenCmp::Gt),
+        Token::GtEq => Some(WhenCmp::Ge),
+        _ => None,
+    }
+}
+
+/// 字符串型环境键（仅这四个参与字符串/版本比较）。
+fn when_env_str(key: &str) -> Option<&'static str> {
+    match key {
+        "os" => Some("macOS"),
+        "arch" => Some("aarch64"),
+        "backend" => Some("cjnative"),
+        "cjc_version" => Some("1.0.5"),
+        _ => None,
+    }
+}
+
+/// 布尔型环境键。
+fn when_env_bool(key: &str) -> Option<bool> {
+    match key {
+        "debug" => Some(false),
+        "test" => Some(false),
+        _ => None,
+    }
+}
+
+/// 版本号按点分段数值比较（如 "1.0.5" > "0.18.6"）。
+fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let xn: u64 = x.parse().unwrap_or(0);
+                let yn: u64 = y.parse().unwrap_or(0);
+                match xn.cmp(&yn) {
+                    Ordering::Equal => {}
+                    o => return o,
+                }
+            }
+        }
+    }
+}
+
+fn when_compare(key: &str, lhs: &str, rhs: &str, op: WhenCmp) -> Option<bool> {
+    use std::cmp::Ordering;
+    let ord = if key == "cjc_version" {
+        version_cmp(lhs, rhs)
+    } else {
+        lhs.cmp(rhs)
+    };
+    Some(match op {
+        WhenCmp::Eq => ord == Ordering::Equal,
+        WhenCmp::Ne => ord != Ordering::Equal,
+        WhenCmp::Lt => ord == Ordering::Less,
+        WhenCmp::Le => ord != Ordering::Greater,
+        WhenCmp::Gt => ord == Ordering::Greater,
+        WhenCmp::Ge => ord != Ordering::Less,
+    })
+}
+
+struct WhenCursor<'a> {
+    toks: &'a [Token],
+    pos: usize,
+}
+
+impl<'a> WhenCursor<'a> {
+    fn peek(&self) -> Option<&'a Token> {
+        self.toks.get(self.pos)
+    }
+    fn bump(&mut self) -> Option<&'a Token> {
+        let t = self.toks.get(self.pos);
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+    fn parse_or(&mut self) -> Option<bool> {
+        let mut acc = self.parse_and()?;
+        while matches!(self.peek(), Some(Token::OrOr)) {
+            self.bump();
+            let rhs = self.parse_and()?;
+            acc = acc || rhs;
+        }
+        Some(acc)
+    }
+    fn parse_and(&mut self) -> Option<bool> {
+        let mut acc = self.parse_unary()?;
+        while matches!(self.peek(), Some(Token::AndAnd)) {
+            self.bump();
+            let rhs = self.parse_unary()?;
+            acc = acc && rhs;
+        }
+        Some(acc)
+    }
+    fn parse_unary(&mut self) -> Option<bool> {
+        if matches!(self.peek(), Some(Token::Bang)) {
+            self.bump();
+            return Some(!self.parse_unary()?);
+        }
+        self.parse_primary()
+    }
+    fn parse_primary(&mut self) -> Option<bool> {
+        match self.peek() {
+            Some(Token::True) => {
+                self.bump();
+                Some(true)
+            }
+            Some(Token::False) => {
+                self.bump();
+                Some(false)
+            }
+            Some(Token::LParen) => {
+                self.bump();
+                let v = self.parse_or()?;
+                match self.bump() {
+                    Some(Token::RParen) => Some(v),
+                    _ => None,
+                }
+            }
+            Some(Token::Ident(key)) => {
+                let key = key.clone();
+                self.bump();
+                if let Some(cmp) = self.peek().and_then(when_cmp_op) {
+                    self.bump();
+                    let rhs = match self.bump()? {
+                        Token::StringLit(StringOrInterpolated::Plain(s)) => s.clone(),
+                        _ => return None,
+                    };
+                    let lhs = when_env_str(&key)?;
+                    when_compare(&key, lhs, &rhs, cmp)
+                } else {
+                    when_env_bool(&key)
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 /// w88d(D3)：token 是否为「修饰符上下文关键字」（规范 1.1(6)：abstract/open/
 /// override/private/protected/public/redef/sealed）。这些关键字在非修饰符位置
 /// 可作普通标识符（变量名、类型名、泛型形参名、λ 形参名等）。
@@ -894,6 +1065,26 @@ mod tests {
         let program = parser.parse_program().unwrap();
         assert_eq!(program.functions.len(), 1);
         assert_eq!(program.functions[0].name, "test");
+    }
+
+    // w215a：`@When[...]` 平台条件编译求值（目标环境 cjnative / cjc 1.0.5 /
+    // release / macOS-aarch64）。
+    #[test]
+    fn test_w215a_when_condition_eval() {
+        let ev = |src: &str| {
+            let lexer = Lexer::new(src);
+            let toks: Vec<Token> = lexer.filter_map(|r| r.ok()).map(|(_, t, _)| t).collect();
+            eval_when_condition(&toks)
+        };
+        assert_eq!(ev(r#"backend == "cjnative""#), Some(true));
+        assert_eq!(ev(r#"backend != "cjnative""#), Some(false));
+        assert_eq!(ev(r#"cjc_version > "0.18.6""#), Some(true));
+        assert_eq!(ev(r#"cjc_version <= "0.18.6""#), Some(false));
+        assert_eq!(ev("debug"), Some(false));
+        assert_eq!(ev("!debug"), Some(true));
+        assert_eq!(ev(r#"debug || backend == "cjnative""#), Some(true));
+        assert_eq!(ev(r#"debug && backend == "cjnative""#), Some(false));
+        assert_eq!(ev(r#"os == "Windows""#), Some(false));
     }
 
     // w92c：`public package` 包声明（11.1.1；正例 11_01_01_a10）。
