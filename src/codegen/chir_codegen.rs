@@ -18697,7 +18697,18 @@ impl CHIRCodeGen {
 
             CHIRExprKind::Nop => {
                 if !matches!(expr.ty, Type::Unit | Type::Nothing) {
-                    emit_zero(expr.wasm_ty, func);
+                    // w224a：--gc 下 String 的零值是「空串」而非 `ref.null`——
+                    // 线性模式里 Nop 产出的 0 指针被所有 String 消费点当作空串
+                    // （长度 0），而 GC 表示 `(ref null $Str)` 的 null 在
+                    // `array.len`/打印时直接 trap。未解析方法（如 std.collection
+                    // 中 cjwasm 尚未实现的 ArrayQueue/ArrayStack.toString）落到
+                    // Nop 返回 String 时，须给合法空 GC 串，保持与线性模式一致的
+                    // 「空串」语义。非 GC 模式仍走 emit_zero，字节不变。
+                    if self.gc {
+                        emit_zero_gc(expr.wasm_ty.clone(), &self.gc_types, func);
+                    } else {
+                        emit_zero(expr.wasm_ty, func);
+                    }
                 }
             }
             CHIRExprKind::Unreachable => {
@@ -24435,6 +24446,18 @@ fn emit_zero_gc(
     func: &mut wasm_encoder::Function,
 ) {
     if let ValType::Ref(rt) = ty {
+        if let wasm_encoder::HeapType::Concrete(idx) = rt.heap_type {
+            // w224a：String 的 wasm 表示是可空 `(ref null $Str)`，但 cjc 的
+            // String 类型不允许 null——线性模式中零值 0 指针被当作空串。GC 下
+            // null 在 `array.len`/打印时 trap，故 String 的零值一律给空串
+            // （`array.new_default 0` 产生的零长 i8 数组）。非 String 的可空
+            // ref 仍走 `ref.null`（Option 的 None 语义依赖 null）。
+            if rt.nullable && gc.string_type_index == Some(idx) {
+                func.instruction(&Instruction::I32Const(0));
+                func.instruction(&Instruction::ArrayNewDefault(idx));
+                return;
+            }
+        }
         if !rt.nullable {
             if let wasm_encoder::HeapType::Concrete(idx) = rt.heap_type {
                 let is_array = gc.string_type_index == Some(idx)
