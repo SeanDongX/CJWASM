@@ -38392,6 +38392,33 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// w212a：形参类型是否为整型（Int8..IntNative / UInt8..UIntNative）。
+    fn is_int_ast_ty(t: &crate::ast::Type) -> bool {
+        use crate::ast::Type as T;
+        matches!(
+            t,
+            T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::IntNative
+                | T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 | T::UIntNative
+        )
+    }
+
+    /// w212a：实参是否为**无后缀**整数字面量（`1` / `-1`）。cjc 中此类字面量是
+    /// 多态的，可定型为任意整数形参类型；带后缀者（`Expr::IntegerSuffixed`，如
+    /// `1u8`）保持精确类型。`infer_expr` 把无后缀字面量归为 Int64，导致 `f(1)`
+    /// 面对 `f(Int32)` 与 `f(String)` 时 Int64→Int32 为窄化（不接受）而两者皆
+    /// 「不可接受」，回退 last-wins 误选 `f(String)`。此处让整数形参对无后缀
+    /// 整数字面量计为可接受（与 w189a 浮点字面量处理对称）。
+    fn arg_is_int_literal(a: &Expr) -> bool {
+        match a {
+            Expr::Integer(_) => true,
+            Expr::Unary {
+                op: crate::ast::UnaryOp::Neg,
+                expr,
+            } => matches!(**expr, Expr::Integer(_)),
+            _ => false,
+        }
+    }
+
     /// w82f：同 arity 重载按实参静态类型决议。返回 `(函数索引, 选中候选形参类型,
     /// 返回类型)`。
     ///
@@ -38450,6 +38477,12 @@ impl<'a> LoweringContext<'a> {
         for (_, v) in named_args.iter() {
             lit_flags.push(Self::arg_is_float_literal(v));
         }
+        // w212a：与 arg_tys 对齐的无后缀整数字面量标记（lead 位置恒 false）。
+        let mut int_lit_flags: Vec<bool> = vec![false; lead.len()];
+        int_lit_flags.extend(args.iter().map(Self::arg_is_int_literal));
+        for (_, v) in named_args.iter() {
+            int_lit_flags.push(Self::arg_is_int_literal(v));
+        }
         let mut best: Option<(u32, Vec<crate::ast::Type>, crate::ast::Type, i32, usize)> = None;
         for (params, ret, idx) in cands.iter() {
             // w202a：按可见函数集过滤（当前包 ∪ 被导入包）。
@@ -38474,6 +38507,12 @@ impl<'a> LoweringContext<'a> {
                     // w189a：无后缀浮点字面量可定型为任意浮点形参。
                     Some(_) if lit_flags.get(i).copied().unwrap_or(false)
                         && Self::is_float_ast_ty(pt) =>
+                    {
+                        score += 1
+                    }
+                    // w212a：无后缀整数字面量可定型为任意整数形参。
+                    Some(_) if int_lit_flags.get(i).copied().unwrap_or(false)
+                        && Self::is_int_ast_ty(pt) =>
                     {
                         score += 1
                     }
@@ -38544,25 +38583,29 @@ impl<'a> LoweringContext<'a> {
             let mut named_hit = vec![false; named_tys.len()];
             for (i, p) in params.iter().enumerate() {
                 // w189a：同时取出该形参对应实参的「无后缀浮点字面量」标记。
-                let (at, is_flit): (Option<&crate::ast::Type>, bool) = if i < lead.len() {
-                    (lead[i].as_ref(), false)
-                } else if let Some(j) = named_tys.iter().position(|(n, _)| n == &p.name) {
-                    named_hit[j] = true;
-                    (
-                        named_tys[j].1.as_ref(),
-                        Self::arg_is_float_literal(&named_args[j].1),
-                    )
-                } else if !p.is_named && pi < args.len() {
-                    let t = pos_tys[pi].as_ref();
-                    let l = Self::arg_is_float_literal(&args[pi]);
-                    pi += 1;
-                    (t, l)
-                } else if p.default.is_some() {
-                    continue; // 缺省补全：不参与类型打分
-                } else {
-                    acceptable = false;
-                    break;
-                };
+                // w212a：以及「无后缀整数字面量」标记（可定型为任意整数形参）。
+                let (at, is_flit, is_ilit): (Option<&crate::ast::Type>, bool, bool) =
+                    if i < lead.len() {
+                        (lead[i].as_ref(), false, false)
+                    } else if let Some(j) = named_tys.iter().position(|(n, _)| n == &p.name) {
+                        named_hit[j] = true;
+                        (
+                            named_tys[j].1.as_ref(),
+                            Self::arg_is_float_literal(&named_args[j].1),
+                            Self::arg_is_int_literal(&named_args[j].1),
+                        )
+                    } else if !p.is_named && pi < args.len() {
+                        let t = pos_tys[pi].as_ref();
+                        let l = Self::arg_is_float_literal(&args[pi]);
+                        let il = Self::arg_is_int_literal(&args[pi]);
+                        pi += 1;
+                        (t, l, il)
+                    } else if p.default.is_some() {
+                        continue; // 缺省补全：不参与类型打分
+                    } else {
+                        acceptable = false;
+                        break;
+                    };
                 if matches!(p.ty, crate::ast::Type::TypeParam(_)) {
                     type_params += 1;
                 }
@@ -38572,6 +38615,8 @@ impl<'a> LoweringContext<'a> {
                     Some(a) if Self::overload_accepts(&p.ty, a) => score += 1,
                     // w189a：无后缀浮点字面量可定型为任意浮点形参。
                     Some(_) if is_flit && Self::is_float_ast_ty(&p.ty) => score += 1,
+                    // w212a：无后缀整数字面量可定型为任意整数形参。
+                    Some(_) if is_ilit && Self::is_int_ast_ty(&p.ty) => score += 1,
                     Some(_) => {
                         acceptable = false;
                         break;

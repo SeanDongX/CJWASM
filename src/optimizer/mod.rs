@@ -12,12 +12,29 @@ pub fn optimize_program(program: &mut crate::ast::Program) {
     // 按默认值表达式推断字段类型，供后续布局（class_field_info）与类型推断
     // （TypeInferenceContext）统一使用。
     infer_untyped_field_types(program);
+    // w211a：按名统计重载数量——尾递归优化按**函数名**匹配尾调用，同名不同
+    // 签名的重载（`getBit(Int8,…)` 体内调用 `getBit(UInt8,…)`）会被误判为
+    // 自递归并改写成循环 → 运行时无限循环。重载名仅在尾调用实参静态类型可
+    // 明确归入本重载时才应用 TCO（见 optimize_tail_recursion 的 extra 校验）。
+    let mut overload_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for f in &program.functions {
+        *overload_counts.entry(f.name.clone()).or_default() += 1;
+    }
+    for c in &program.classes {
+        for m in &c.methods {
+            *overload_counts.entry(m.func.name.clone()).or_default() += 1;
+        }
+    }
+    let is_overloaded = |name: &str| overload_counts.get(name).copied().unwrap_or(0) > 1;
     for func in &mut program.functions {
-        optimize_function(func);
+        let ov = is_overloaded(&func.name);
+        optimize_function(func, ov);
     }
     for class in &mut program.classes {
         for m in &mut class.methods {
-            optimize_function(&mut m.func);
+            let ov = is_overloaded(&m.func.name);
+            optimize_function(&mut m.func, ov);
         }
         if let Some(ref mut init) = class.init {
             for stmt in &mut init.body {
@@ -143,7 +160,7 @@ fn infer_untyped_field_types(program: &mut crate::ast::Program) {
     }
 }
 
-fn optimize_function(func: &mut crate::ast::Function) {
+fn optimize_function(func: &mut crate::ast::Function, overloaded_name: bool) {
     // w106d：Float16 返回上下文——`return 0.1 + 0.2` 的纯字面量常量表达式
     // 不能在 f64 域折叠（只做一次终末舍入会得到与 cjc 不同的 half 值），
     // 交由 lowering 逐算子按 binary16 舍入。
@@ -163,7 +180,7 @@ fn optimize_function(func: &mut crate::ast::Function) {
     // Pass 2: 死代码消除 (return/break/continue 后的语句)
     eliminate_dead_code(&mut func.body);
     // Pass 3: 尾递归优化
-    optimize_tail_recursion(func);
+    optimize_tail_recursion(func, overloaded_name);
 }
 
 /// 死代码消除：移除 return/break/continue 后不可达的语句
@@ -199,7 +216,12 @@ fn eliminate_dead_code(stmts: &mut Vec<Stmt>) {
 
 /// 尾递归优化：将尾递归函数转换为循环
 /// 检测模式：func f(params) { ... return f(new_args) }
-fn optimize_tail_recursion(func: &mut crate::ast::Function) {
+///
+/// w211a：`overloaded_name` 为真（同名函数存在多个重载）时，按函数名匹配的
+/// 尾调用可能指向**另一个重载**（`getBit(Int8,…)` 体内 `getBit(UInt8,…)`）。
+/// 此时仅当实参静态类型可明确归入本重载的形参（`tco_args_compatible`）才
+/// 应用优化，否则放弃（保持普通调用），避免把跨重载调用改写成无限自循环。
+fn optimize_tail_recursion(func: &mut crate::ast::Function, overloaded_name: bool) {
     use crate::ast::AssignTarget;
     let func_name = func.name.clone();
     let param_names: Vec<String> = func.params.iter().map(|p| p.name.clone()).collect();
@@ -221,6 +243,19 @@ fn optimize_tail_recursion(func: &mut crate::ast::Function) {
 
     if !is_tail_call {
         return;
+    }
+
+    if overloaded_name {
+        let args_ok = match func.body.last() {
+            Some(Stmt::Return(Some(Expr::Call { args, .. })))
+            | Some(Stmt::Expr(Expr::Call { args, .. })) => {
+                tco_args_compatible(&func.params, args)
+            }
+            _ => false,
+        };
+        if !args_ok {
+            return;
+        }
     }
 
     // 提取尾调用的参数
@@ -266,6 +301,77 @@ fn optimize_tail_recursion(func: &mut crate::ast::Function) {
         Stmt::Loop { body: loop_body },
         Stmt::Return(Some(Expr::Integer(0))),
     ];
+}
+
+/// w211a：尾调用实参的静态类型是否可归入本重载形参（仅用于重载名下的 TCO
+/// 安全判定）。推断不出类型的实参视为通配（保守保留原优化）；推断出且**明确
+/// 不相容**（如 `UInt8(x)` 对 `Int8` 形参）则拒绝 TCO。
+fn tco_args_compatible(params: &[crate::ast::Param], args: &[Expr]) -> bool {
+    let known = std::collections::HashMap::new();
+    for (p, a) in params.iter().zip(args.iter()) {
+        let Some(at) = crate::sema::infer_expr(a, &known) else { continue };
+        if !tco_param_accepts(&p.ty, &at) {
+            return false;
+        }
+    }
+    true
+}
+
+fn tco_param_accepts(param: &crate::ast::Type, arg: &crate::ast::Type) -> bool {
+    use crate::ast::Type as T;
+    // 原始类型构造（`UInt8(x)` 在 sema 推断为 `Struct("UInt8")`）还原为标量类型。
+    fn norm(t: &T) -> T {
+        match t {
+            T::Struct(n, a) if a.is_empty() => match n.as_str() {
+                "Int8" => T::Int8,
+                "Int16" => T::Int16,
+                "Int32" => T::Int32,
+                "Int64" => T::Int64,
+                "IntNative" => T::IntNative,
+                "UInt8" => T::UInt8,
+                "UInt16" => T::UInt16,
+                "UInt32" => T::UInt32,
+                "UInt64" => T::UInt64,
+                "UIntNative" => T::UIntNative,
+                "Float16" => T::Float16,
+                "Float32" => T::Float32,
+                "Float64" => T::Float64,
+                "Bool" => T::Bool,
+                "Rune" => T::Rune,
+                "String" => T::String,
+                _ => t.clone(),
+            },
+            _ => t.clone(),
+        }
+    }
+    if matches!(param, T::TypeParam(_))
+        || matches!(param, T::Struct(n, a) if n == "Any" && a.is_empty())
+    {
+        return true;
+    }
+    let p = norm(param);
+    let a = norm(arg);
+    if p == a {
+        return true;
+    }
+    let int_rank = |t: &T| -> Option<(bool, u8)> {
+        Some(match t {
+            T::Int8 => (true, 1),
+            T::Int16 => (true, 2),
+            T::Int32 => (true, 3),
+            T::Int64 | T::IntNative => (true, 4),
+            T::UInt8 => (false, 1),
+            T::UInt16 => (false, 2),
+            T::UInt32 => (false, 3),
+            T::UInt64 | T::UIntNative => (false, 4),
+            _ => return None,
+        })
+    };
+    match (int_rank(&p), int_rank(&a)) {
+        (Some((ps, pr)), Some((as_, ar))) => ps == as_ && pr >= ar,
+        // 整数实参可拓宽到浮点形参。
+        _ => false,
+    }
 }
 
 /// w106d：`ty` 是否为 Float16 上下文类型（决定常量折叠是否按 f64 域进行）。
