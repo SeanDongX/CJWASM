@@ -524,6 +524,13 @@ pub const ITER_KIND_TAG: i64 = 0xF150_0B3D;
 /// 决定：与 Float32/Float16 操作数做四则运算/比较时按该类型计算（cjc 1.0.5
 /// 实测 `let m: Float32 = …; m * 1.5` 以 f32 计算；`m == 3.4028235e38` 按 f32
 /// 比较为 true）。带显式后缀的字面量（`1.5f64` 等）不在此列。
+/// w214a：AST 类型是否为 UInt8/Byte（`Byte` 为 UInt8 别名，解析层保留为
+/// `Struct("Byte")`）。用于 1 字符字符串字面量按码点降低的期望类型判定。
+fn is_byte_like_ast_type(t: &crate::ast::Type) -> bool {
+    matches!(t, crate::ast::Type::UInt8)
+        || matches!(t, crate::ast::Type::Struct(n, a) if n == "Byte" && a.is_empty())
+}
+
 fn is_ctx_float_literal(e: &Expr) -> bool {
     match e {
         Expr::Float(_) => true,
@@ -3490,10 +3497,22 @@ impl<'a> LoweringContext<'a> {
         // 只由「初始化 / 赋值 / 模式」三处惰性上下文传入 expected=Rune；其余上下文
         // 的类型检查已在 sema 拒收，不会走到这里。复用 `r'a'`（Expr::Rune）既有路径，
         // 保证位型与 Rune 完全一致。
-        if let (Expr::String(s), Some(Type::Rune)) = (expr, expected) {
+        // w214a：cjc 1.0.5 同样允许 1 字符字符串字面量初始化/赋值给 Byte（UInt8）
+        //（官方 strings.md `var b: Byte = "0"; b = "1"`），按字符码点降低为 UInt8。
+        // `Byte` 是 UInt8 的别名，解析层保留为 `Struct("Byte")`，两者都要识别。
+        if let Expr::String(s) = expr {
             let mut it = s.chars();
             if let (Some(c), None) = (it.next(), it.next()) {
-                return self.lower_expr(&Expr::Rune(c));
+                if matches!(expected, Some(Type::Rune)) {
+                    return self.lower_expr(&Expr::Rune(c));
+                }
+                if expected.map_or(false, is_byte_like_ast_type) {
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::Integer(c as i64),
+                        Type::UInt8,
+                        ValType::I32,
+                    ));
+                }
             }
         }
         self.lower_expr(expr)
@@ -9962,12 +9981,31 @@ impl<'a> LoweringContext<'a> {
                 }
                 let this_offset = args_chir.len();
 
+                // w214a：5.3.4(6) 变长实参糖——末位形参为 `Array<T>` 且位置实参
+                // 多于形参个数时，把多余实参打包为该数组（`sum(1, 2, 3)` ≡
+                // `sum([1, 2, 3])`；官方 function_call_desugar.md 实测）。此前多余
+                // 实参原样传给单参函数，被调方读到空数组。
+                let pos_params: &[crate::ast::Type] =
+                    &param_ast_tys[this_offset.min(param_ast_tys.len())..];
+                let effective_args: Vec<Expr> = if args.len() > pos_params.len()
+                    && pos_params
+                        .last()
+                        .map_or(false, |p| matches!(p, crate::ast::Type::Array(_)))
+                {
+                    let n = pos_params.len();
+                    let mut v: Vec<Expr> = args[..n - 1].to_vec();
+                    v.push(Expr::Array(args[n - 1..].to_vec()));
+                    v
+                } else {
+                    args.clone()
+                };
+
                 // lower 位置参数
-                let mut positional_args: Vec<CHIRExpr> = Vec::with_capacity(args.len());
+                let mut positional_args: Vec<CHIRExpr> = Vec::with_capacity(effective_args.len());
                 // w81c(D19)：实参位置出现无值表达式（如 `take(throw E())`）时，
                 // 须保留其语句（抛异常/副作用）并对调用加异常守卫，使抛出后调用不发生。
                 let mut has_raising_arg = false;
-                for (i, a) in args.iter().enumerate() {
+                for (i, a) in effective_args.iter().enumerate() {
                     let param_idx = this_offset + i;
                     // 形参的 AST 类型已知时，数组字面量实参按形参元素类型归一化
                     let mut arg_chir = self.lower_expr_expected(a, param_ast_tys.get(param_idx))?;
@@ -35225,7 +35263,10 @@ impl<'a> LoweringContext<'a> {
                             // Wildcard，令该臂恒命中。元素静态类型为 Rune 时按码点
                             // 比较（与顶层 w133a 一致），否则记为字符串常量按内容比较。
                             if let crate::ast::Literal::String(s) = lit {
-                                let rune_cp = if matches!(et, Some(crate::ast::Type::Rune)) {
+                                // w214a：Rune / Byte 元素上的 1 字符字符串常量按码点比较。
+                                let rune_cp = if matches!(et, Some(crate::ast::Type::Rune))
+                                    || et.as_ref().map_or(false, is_byte_like_ast_type)
+                                {
                                     let mut it = s.chars();
                                     match (it.next(), it.next()) {
                                         (Some(c), None) => Some(c as i64),
@@ -35457,8 +35498,11 @@ impl<'a> LoweringContext<'a> {
                     crate::ast::Literal::Bool(b) => crate::chir::CHIRLiteral::Bool(*b),
                     // w133a：主体为 Rune 时，1 字符字符串字面量模式（`case 'a'`，解析层
                     // Literal::String）按 Unicode 码点整数比较；否则按字符串常量比较。
+                    // w214a：主体为 UInt8（Byte）时同样按码点整数比较
+                    //（官方 pattern_overview.md `func translate(n: Byte) { case "1" }`）。
                     crate::ast::Literal::String(s)
-                        if matches!(subject_ty, Some(crate::ast::Type::Rune)) =>
+                        if matches!(subject_ty, Some(crate::ast::Type::Rune))
+                            || subject_ty.map_or(false, is_byte_like_ast_type) =>
                     {
                         let mut it = s.chars();
                         match (it.next(), it.next()) {
