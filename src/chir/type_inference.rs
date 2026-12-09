@@ -1005,6 +1005,19 @@ impl TypeInferenceContext {
                                         return Ok(Type::Array(inner));
                                     }
                                 }
+                                // w222a：柯里化谓词/端点（lowering 见
+                                // try_lower_pipeline_std_free 与 lower_array_*）：
+                                // contains/all/any/none → Bool；at/reduce → Option<elem>。
+                                "contains" | "all" | "any" | "none"
+                                    if args.len() == 1 =>
+                                {
+                                    return Ok(Type::Bool);
+                                }
+                                "at" | "reduce" if args.len() == 1 => {
+                                    if let Some(e) = &iter_elem {
+                                        return Ok(Type::Option(Box::new(e.clone())));
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -2208,6 +2221,15 @@ impl TypeInferenceContext {
             match method {
                 "keys" => return Ok(Type::Array(k.clone())),
                 "values" => return Ok(Type::Array(v.clone())),
+                // w222a：HashMap.iterator() → Iterator<(K, V)>（toArray 快照包装）。
+                // 此前落通用 fallback（Int64），`map.iterator().next()` 的 Option
+                // 装箱类型错位 → 闭包调用 indirect call type mismatch trap。
+                "iterator" => {
+                    return Ok(Type::Struct(
+                        "Iterator".to_string(),
+                        vec![Type::Tuple(vec![(**k).clone(), (**v).clone()])],
+                    ))
+                }
                 // w65d：cjc 的 HashMap.get 返回 Option<V>（此前按裸 V 推断，标签丢失）。
                 "get" => return Ok(Type::Option(v.clone())),
                 // w73b（项 1）：cjc 的 HashMap.remove 同样返回 Option<V>。
@@ -2255,6 +2277,12 @@ impl TypeInferenceContext {
                 match method {
                     "keys" => return Ok(Type::Array(Box::new(a[0].clone()))),
                     "values" => return Ok(Type::Array(Box::new(a[1].clone()))),
+                    "iterator" => {
+                        return Ok(Type::Struct(
+                            "Iterator".to_string(),
+                            vec![Type::Tuple(vec![a[0].clone(), a[1].clone()])],
+                        ))
+                    }
                     // w65d：get → Option<V>，clone → 同型 HashMap。
                     "get" => return Ok(Type::Option(Box::new(a[1].clone()))),
                     // w73b（项 1）：remove → Option<V>。

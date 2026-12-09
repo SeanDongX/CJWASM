@@ -2511,6 +2511,192 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         all_funcs.extend(funcval_thunks_owned.iter());
     }
 
+    // ── w222a：实例方法作一等值（绑定方法）──
+    // cjc 语义：`obj.method`（不调用）是捕获接收者的函数值。此前的字段偏移
+    // 读取把方法名当字段（读到对象指针/0），后续 call_indirect 按闭包 ABI
+    // 解释 → indirect call type mismatch。这里为被值引用的实例方法合成 thunk
+    // `__bound_<Cls>_<method>`：签名 [__env:i32, 声明形参...] → ret，体内
+    // 从闭包槽 `__env+8` 取接收者后调用原方法（lower_expr 侧构造 16 字节
+    // 闭包对象 `[thunk_idx][receiver]`）。
+    let mut bound_thunks_owned: Vec<Function> = Vec::new();
+    {
+        use crate::monomorph::AstWalk;
+        use std::collections::BTreeMap;
+        #[derive(Clone)]
+        struct BoundSig {
+            cls_ty: Type,
+            params: Vec<Type>,
+            ret: Type,
+        }
+        // 用户类：字段集合 + 非静态方法签名（按方法基名）。
+        let mut class_fields: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut class_methods: HashMap<String, HashMap<String, BoundSig>> = HashMap::new();
+        for c in &program.classes {
+            class_fields
+                .entry(c.name.clone())
+                .or_default()
+                .extend(c.fields.iter().map(|f| f.name.clone()).filter(|_| true));
+            let mm = class_methods.entry(c.name.clone()).or_default();
+            for m in &c.methods {
+                if m.is_static {
+                    continue;
+                }
+                let base = m
+                    .func
+                    .name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&m.func.name)
+                    .to_string();
+                let ps: Vec<Type> = m
+                    .func
+                    .params
+                    .iter()
+                    .filter(|p| p.name != "this" && p.name != "self")
+                    .map(|p| p.ty.clone())
+                    .collect();
+                let ret = m.func.return_type.clone().unwrap_or(Type::Unit);
+                if ps.iter().any(ty_has_type_param) || ty_has_type_param(&ret) {
+                    continue;
+                }
+                mm.entry(base).or_insert(BoundSig {
+                    cls_ty: Type::Struct(c.name.clone(), vec![]),
+                    params: ps,
+                    ret,
+                });
+            }
+        }
+        let mut used: BTreeMap<(String, String), BoundSig> = BTreeMap::new();
+        {
+            let mut visit = |e: &crate::ast::Expr| {
+                if let crate::ast::Expr::Field { object, field } = e {
+                    if let Ok(Type::Struct(cls, _)) = type_ctx.infer_expr(object) {
+                        if let Some(mm) = class_methods.get(&cls) {
+                            if let Some(sig) = mm.get(field) {
+                                let is_field = class_fields
+                                    .get(&cls)
+                                    .map(|f| f.contains(field))
+                                    .unwrap_or(false);
+                                if !is_field {
+                                    used.entry((cls.clone(), field.clone()))
+                                        .or_insert_with(|| sig.clone());
+                                }
+                            }
+                        } else if cls == "Random" {
+                            let ret = match field.as_str() {
+                                "nextInt8" => Some(Type::Int8),
+                                "nextInt16" => Some(Type::Int16),
+                                "nextInt32" => Some(Type::Int32),
+                                "nextInt64" => Some(Type::Int64),
+                                "nextUInt8" => Some(Type::UInt8),
+                                "nextUInt16" => Some(Type::UInt16),
+                                "nextUInt32" => Some(Type::UInt32),
+                                "nextUInt64" => Some(Type::UInt64),
+                                "nextBool" => Some(Type::Bool),
+                                "nextFloat16" => Some(Type::Float16),
+                                "nextFloat32" => Some(Type::Float32),
+                                "nextFloat64" => Some(Type::Float64),
+                                _ => None,
+                            };
+                            if let Some(ret) = ret {
+                                used.entry((cls.clone(), field.clone())).or_insert(BoundSig {
+                                    cls_ty: Type::Struct("Random".to_string(), vec![]),
+                                    params: vec![],
+                                    ret,
+                                });
+                            }
+                        }
+                    }
+                }
+            };
+            for f in &all_funcs {
+                for stmt in &f.body {
+                    stmt.walk(&mut visit);
+                }
+            }
+            for c in &program.classes {
+                if let Some(i) = &c.init {
+                    for stmt in &i.body {
+                        stmt.walk(&mut visit);
+                    }
+                }
+                for i in &c.inits {
+                    for stmt in &i.body {
+                        stmt.walk(&mut visit);
+                    }
+                }
+                if let Some(si) = &c.static_init {
+                    for stmt in si {
+                        stmt.walk(&mut visit);
+                    }
+                }
+            }
+        }
+        for ((cls, method), sig) in used {
+            let mut params: Vec<Param> = vec![Param {
+                name: "__env".to_string(),
+                ty: Type::Int32,
+                default: None,
+                variadic: false,
+                is_named: false,
+                is_inout: false,
+            }];
+            let mut call_args: Vec<crate::ast::Expr> = Vec::new();
+            for (i, t) in sig.params.iter().enumerate() {
+                let name = format!("__bp{}", i);
+                params.push(Param {
+                    name: name.clone(),
+                    ty: t.clone(),
+                    default: None,
+                    variadic: false,
+                    is_named: false,
+                    is_inout: false,
+                });
+                call_args.push(crate::ast::Expr::Var(name));
+            }
+            let recv = crate::ast::Expr::Call {
+                name: "__bound_this".to_string(),
+                type_args: None,
+                args: vec![crate::ast::Expr::Var("__env".to_string())],
+                named_args: vec![],
+            };
+            let let_stmt = crate::ast::Stmt::Let {
+                pattern: crate::ast::Pattern::Binding("__bt".to_string()),
+                ty: Some(sig.cls_ty.clone()),
+                value: recv,
+            };
+            let mc = crate::ast::Expr::MethodCall {
+                object: Box::new(crate::ast::Expr::Var("__bt".to_string())),
+                method: method.clone(),
+                args: call_args,
+                named_args: vec![],
+                type_args: None,
+                optional: false,
+            };
+            let body = if matches!(sig.ret, Type::Unit) {
+                vec![let_stmt, crate::ast::Stmt::Expr(mc)]
+            } else {
+                vec![let_stmt, crate::ast::Stmt::Return(Some(mc))]
+            };
+            bound_thunks_owned.push(Function {
+                is_unsafe: false,
+                is_mut: false,
+                is_c_func: false,
+                is_const: false,
+                visibility: crate::ast::Visibility::Public,
+                name: format!("__bound_{}_{}", cls, method),
+                type_params: vec![],
+                constraints: vec![],
+                params,
+                return_type: Some(sig.ret.clone()),
+                throws: None,
+                body,
+                extern_import: None,
+            });
+        }
+    }
+    all_funcs.extend(bound_thunks_owned.iter());
+
     // w75b（项 3）：`Option<C>`（C 为实现了 Hashable/Equatable 的类）作 HashMap
     // 键时，cjc 1.0.5 实测语义是把哈希/相等**委托给 C 的 hashCode/operator ==**
     // （不同实例只要 hashCode/== 相等即同键），而非按对象指针。为把该语义接入
