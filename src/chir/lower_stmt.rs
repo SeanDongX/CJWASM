@@ -1159,6 +1159,17 @@ impl<'a> LoweringContext<'a> {
                         Some(e) => e,
                         None => self.lower_expr(iterable)?,
                     };
+                    // w210a：凡以 GC 引用表示的数组（如 `HashMap.keys()` 得到的
+                    // `Array<Option<String>>`，其元素为可空 typed ref）都须走
+                    // array.len / array.get 迭代——线性头布局（load len@0、按槽
+                    // 步长取元素）对 ref 值无效（ref→i32 转换即产生非法 wasm）。
+                    // 默认模式 `wasm_ty` 恒为 I32，永不命中，字节不变。
+                    if matches!(arr_chir.wasm_ty, wasm_encoder::ValType::Ref(_))
+                        && self.gc_types.array_index_of(&arr_chir.ty).is_some()
+                    {
+                        let stmt = self.lower_for_gc_array(var, arr_chir, body)?;
+                        return Ok(stmt);
+                    }
                     // 阶段 6（6b-1）：`Array<String>`（`$GArr$Str`）以
                     // array.len / array.get 迭代（线性头布局不适用）。
                     if (matches!(&arr_chir.ty, crate::ast::Type::Array(e) if matches!(**e, crate::ast::Type::String))
@@ -2603,7 +2614,14 @@ impl<'a> LoweringContext<'a> {
                     expected_ty = self.type_ctx.infer_expr(value).ok();
                 }
                 let recv = self.lower_expr(&obj_expr)?;
-                let recv = self.insert_cast_if_needed(recv, wasm_encoder::ValType::I32);
+                // w210a：--gc 下接口/类接收者是 GC ref，不可强转 I32——虚派发需
+                // 看到 ref 才能按实现类 `ref.cast` 并满足 setter 的非空 ref 形参。
+                // 默认（线性）模式接收者本就是 i32，走原转换，字节不变。
+                let recv = if matches!(recv.wasm_ty, wasm_encoder::ValType::Ref(_)) {
+                    recv
+                } else {
+                    self.insert_cast_if_needed(recv, wasm_encoder::ValType::I32)
+                };
                 let mut val = match &expected_ty {
                     Some(t) => self.lower_expr_expected(value, Some(t))?,
                     None => self.lower_expr(value)?,
@@ -2614,6 +2632,8 @@ impl<'a> LoweringContext<'a> {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => {
                             wasm_encoder::ValType::I32
                         }
+                        // w210a：--gc 下属性值为 GC ref 时按 gc_wasm_ty 取表示。
+                        t if self.gc_types.enabled => self.gc_wasm_ty(t),
                         t => t.to_wasm(),
                     };
                     val = self.insert_cast_if_needed(val, w);
@@ -2644,6 +2664,9 @@ impl<'a> LoweringContext<'a> {
                 .map(|sig| (
                     sig.params.iter().map(|p| match p {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
+                        // w210a：--gc 下类/String 形参为 GC ref，须按 gc_wasm_ty 取
+                        // 表示；默认模式 to_wasm() 不变。
+                        t if self.gc_types.enabled => self.gc_wasm_ty(t),
                         t => t.to_wasm(),
                     }).collect(),
                     sig.params.clone(),
@@ -2651,7 +2674,12 @@ impl<'a> LoweringContext<'a> {
                 .unwrap_or_default()
         };
         let recv = self.lower_expr(&obj_expr)?;
-        let recv = self.insert_cast_if_needed(recv, wasm_encoder::ValType::I32);
+        // w210a：--gc 下接收者按 setter 首形参的表示收紧（非空 ref），
+        // 避免可空 ref 直接流入期望非空 ref 的形参。
+        let recv = match param_tys.first() {
+            Some(w) if self.gc_types.enabled => self.insert_cast_if_needed(recv, *w),
+            _ => self.insert_cast_if_needed(recv, wasm_encoder::ValType::I32),
+        };
         let mut val = self.lower_expr_expected(value, param_ast_tys.get(1))?;
         if let Some(pt) = param_ast_tys.get(1) {
             val = self.coerce_value_to_any(val, Some(pt));
@@ -2854,10 +2882,13 @@ impl<'a> LoweringContext<'a> {
         if expected_ty.is_none() {
             expected_ty = self.type_ctx.infer_expr(value).ok();
         }
+        let recv_ty = crate::ast::Type::Struct(owner.to_string(), vec![]);
         let recv = crate::chir::CHIRExpr::new(
             crate::chir::CHIRExprKind::Local(this_idx),
-            crate::ast::Type::Struct(owner.to_string(), vec![]),
-            wasm_encoder::ValType::I32,
+            recv_ty.clone(),
+            // w210a：--gc 下接口/类 this 为 GC ref（接口为可空根 ref），不可写死
+            // I32；虚派发据此按实现类 ref.cast 到非空形参。默认模式同 to_wasm。
+            self.gc_wasm_ty(&recv_ty),
         );
         let mut val = match &expected_ty {
             Some(t) => self.lower_expr_expected(value, Some(t))?,
@@ -2867,7 +2898,8 @@ impl<'a> LoweringContext<'a> {
             val = self.coerce_value_to_any(val, Some(t));
             let w = match t {
                 crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                t => t.to_wasm(),
+                // w210a：--gc 下属性值为 GC ref 时按 gc_wasm_ty 取表示。
+                t => self.gc_wasm_ty(t),
             };
             val = self.insert_cast_if_needed(val, w);
         }

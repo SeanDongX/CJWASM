@@ -707,6 +707,22 @@ fn collect_arraylist_expr(e: &crate::ast::Expr, out: &mut Vec<Type>, seen: &mut 
         | Expr::ConstructorCall { name, type_args, args, named_args, .. } => {
             scan_ctor_containers(name, type_args);
             collect_arraylist_targs(type_args, out, seen);
+            // w210a：`ArrayList<T>(...)` 的显式类型实参即元素类型（`type_args`
+            // 是 `[T]`，不是 `[ArrayList<T>]`），`collect_arraylist_targs` 只识别
+            // 类型实参本身为 `ArrayList<..>` 的形态，故此处单独登记。否则未绑定
+            // 变量的内联构造（`ArrayList<String>([...])` 直接参与比较/取属性）
+            // 不会进入 GC 族表，lowering 回退线性构造 —— 把 GC array 当 i32 指针。
+            if name == "ArrayList" {
+                if let Some(ts) = type_args {
+                    if ts.len() == 1 {
+                        collect_arraylist_ty(
+                            &Type::Struct("ArrayList".to_string(), vec![ts[0].clone()]),
+                            out,
+                            seen,
+                        );
+                    }
+                }
+            }
             for a in args {
                 collect_arraylist_expr(a, out, seen);
             }
