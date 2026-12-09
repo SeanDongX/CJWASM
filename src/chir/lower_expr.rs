@@ -3432,6 +3432,18 @@ impl<'a> LoweringContext<'a> {
     /// parser 把 `Option<T>.None` 折叠成 `Field{object: Var("Option")}`（T 丢失）
     /// 或 `Field{object: Call{name:"Option", type_args:[T], args:[]}}`（T 保留）；
     /// `Option<T>.Some(v)` 则落到 `MethodCall{object: Var("Option"), "Some"}`。
+    /// w211a：表达式是否为 `None` 值（裸 `None` 或静态成员形态 `Option<T>.None` /
+    /// `Option.None`）。用于在 `Option<类/String>` 期望类型下统一生成 `ref.null $T`。
+    fn is_option_none_expr(expr: &Expr) -> bool {
+        match expr {
+            Expr::None { .. } => true,
+            Expr::Field { object, field } if field == "None" => {
+                Self::option_static_head_inner(object).is_some()
+            }
+            _ => false,
+        }
+    }
+
     fn option_static_head_inner(object: &Expr) -> Option<crate::ast::Type> {
         match object {
             // 类型实参常被 parser/sema 丢弃；内建 Option 的载荷按 Int64 处理
@@ -3556,7 +3568,11 @@ impl<'a> LoweringContext<'a> {
     ) -> Result<CHIRExpr, String> {
         // G3：`None` 在 `Option<注册类>` 期望类型下 → `ref.null $T`（可空 typed ref）。
         // 无期望类型时仍保留线性 `[tag=0]` 盒（值类型 Option 路径不变）。
-        if matches!(expr, Expr::None { .. }) {
+        // w211a：静态成员形态 `Option<T>.None`（parser/sema 常丢弃类型实参，降为
+        // `Option.None`）与裸 `None` 语义相同；在 `Option<类/String>` 期望类型下也须
+        // 生成 `ref.null $T`。此前只有裸 Expr::None 走本分支，静态形态降为线性 i32
+        // 盒，写入 ref 局部 → "expected (ref null $type), found i32"。
+        if Self::is_option_none_expr(expr) {
             if let Some(expected) = expected {
                 if let Some(idx) = self.gc_types.option_heap_index(expected) {
                     if let Some(inner) = crate::chir::gc::option_inner(expected) {
@@ -13373,6 +13389,17 @@ impl<'a> LoweringContext<'a> {
                         return Ok(self.lower_option_none(inner));
                     }
                 }
+                // w65d: `Option<T>.None` → 空 Option 盒（tag=0）。
+                if field == "None" {
+                    if let Expr::Call { name, type_args, args, .. } = object.as_ref() {
+                        if name == "Option" && args.is_empty() {
+                            let inner = type_args.as_ref()
+                                .and_then(|t| t.first().cloned())
+                                .unwrap_or(crate::ast::Type::Int64);
+                            return Ok(self.make_option_none(&inner));
+                        }
+                    }
+                }
                 // w60c：`Enum<TypeArgs>.Variant`（无载荷/无括号）泛型枚举变体构造。
                 if let Some(e) = self.try_lower_enum_variant_member(object.as_ref(), field, &[])? {
                     return Ok(e);
@@ -13404,17 +13431,6 @@ impl<'a> LoweringContext<'a> {
                             CHIRExprKind::Call { func_idx, args: vec![] },
                             ret_ty, ret_wasm,
                         ));
-                    }
-                }
-                // w65d: `Option<T>.None` → 空 Option 盒（tag=0）。
-                if field == "None" {
-                    if let Expr::Call { name, type_args, args, .. } = object.as_ref() {
-                        if name == "Option" && args.is_empty() {
-                            let inner = type_args.as_ref()
-                                .and_then(|t| t.first().cloned())
-                                .unwrap_or(crate::ast::Type::Int64);
-                            return Ok(self.make_option_none(&inner));
-                        }
                     }
                 }
                 // w54c: 整数类型静态常量 Int64.Max / Int64.Min 等
@@ -13911,6 +13927,19 @@ impl<'a> LoweringContext<'a> {
                         let v = self.lower_expr_expected(e, Some(&elem_ast_ty))?;
                         // w65c：值语义 struct 元素按值拷贝（容器不共享源变量存储）
                         let v = self.copy_struct_element(v, &elem_ast_ty)?;
+                        // w211a：无声明类型的字面量推断出 `Array<Any>`（如
+                        // `[CM1(), C2(), 18]`，最小公共超类型为 Any）时，元素必须
+                        // 先装箱为 `$AnyBox`。此前直接 gc_elem_coerce → 对类 ref
+                        // 发 `ref.cast $AnyBox`（运行期 cast failure），对 Int64 走
+                        // 「空元素」分支被替换成 ref.null（丢掉值）。与声明类型已知
+                        // 的数组字面量路径（期望 Array<Any>）保持一致。
+                        let v = if Self::is_any_type(&elem_ast_ty)
+                            && !Self::is_any_type(&v.ty)
+                        {
+                            self.box_value_to_any(v)
+                        } else {
+                            v
+                        };
                         // fix#4：GC array 元素槽是 ref；无值元素（如 `[return 5]` 的
                         // return 表达式）降为 I32 占位，须替换为 `ref.null $E` 才能
                         // 通过 array.new_fixed 的类型校验（线性路径忽略此情形）。
@@ -15077,10 +15106,11 @@ impl<'a> LoweringContext<'a> {
                             .unwrap_or(crate::ast::Type::Int64),
                     };
                     // 阶段 6（6b-1）：`Array<String>` → 长度 0 的 array.new_default。
-                    if (matches!(&ty, crate::ast::Type::Array(e) if matches!(**e, crate::ast::Type::String))
-                        || matches!(&ty, crate::ast::Type::Struct(n, a)
-                            if n == "Array" && a.len() == 1 && matches!(a[0], crate::ast::Type::String)))
-                        && self.gc_types.array_index_of(&ty).is_some()
+                    // w211a：任何已登记为 GC array 的元素族（String/接口/已登记类/
+                    // Any/元组）都必须走 array.new_default(0) 生成很 ref，否则返回
+                    // 线性 i32 指针，而 `Array<T>` 的静态 wasm 类型是 `(ref ...)`，
+                    // 后续 `.size`（array.len）等消费点会触发 "expected ref but found i32"。
+                    if self.gc_types.array_index_of(&ty).is_some()
                     {
                         let arr_wasm = self.gc_wasm_ty(&ty);
                         return Ok(CHIRExpr::new(
@@ -17022,7 +17052,11 @@ impl<'a> LoweringContext<'a> {
                         Some(rt) => {
                             let w = match &rt {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                // w211a：--gc 下闭包返回类/String/Option 等为 GC ref，
+                                // 必须按 gc_wasm_ty 取表示；此前用 to_wasm()（线性 i32），
+                                // 使 call_indirect 结果按 i32 发射，而外围块按 ref 接收
+                                // → "expected (ref null $type), found i32"。
+                                t => self.gc_wasm_ty(t),
                             };
                             (rt, w)
                         }
@@ -25527,6 +25561,25 @@ impl<'a> LoweringContext<'a> {
                 return CHIRExpr::new(
                     CHIRExprKind::RefNull(idx),
                     Type::Option(Box::new(elem_ty.clone())),
+                    ValType::Ref(wasm_encoder::RefType {
+                        nullable: true,
+                        heap_type: wasm_encoder::HeapType::Concrete(idx),
+                    }),
+                );
+            }
+        }
+        // w211a：--gc 下 `Option<类回/String>` 的表示是可空 typed ref，`None` 必须是
+        // `ref.null $T`。此前静态成员形态 `Option<Test>.None`（无 core Option 枚举
+        // 时走本函数）一律分配线性 `[tag=0]` 盒，得到 i32；当外层带声明类型
+        // `let x: Option<Test> = Option<Test>.None` 时，i32 写入 ref 局部 → 校验失败
+        //（"expected (ref null $type), found i32"）。与 lower_option_none 的统一
+        // option_heap_index 分派保持一致。
+        let opt_ty = Type::Option(Box::new(elem_ty.clone()));
+        if let ValType::Ref(rt) = self.gc_wasm_ty(&opt_ty) {
+            if let wasm_encoder::HeapType::Concrete(idx) = rt.heap_type {
+                return CHIRExpr::new(
+                    CHIRExprKind::RefNull(idx),
+                    opt_ty,
                     ValType::Ref(wasm_encoder::RefType {
                         nullable: true,
                         heap_type: wasm_encoder::HeapType::Concrete(idx),
@@ -45134,6 +45187,7 @@ impl<'a> LoweringContext<'a> {
             return fallback.clone();
         }
         let mut names: Vec<String> = Vec::new();
+        let mut has_non_class = false;
         for e in elems {
             match self.type_ctx.infer_expr(e).ok() {
                 Some(Type::Struct(n, a))
@@ -45143,8 +45197,18 @@ impl<'a> LoweringContext<'a> {
                 {
                     names.push(n)
                 }
-                _ => return fallback.clone(),
+                _ => has_non_class = true,
             }
+        }
+        // w211a：类实例与值类型（Int64/String 等）混合字面量（`[CM1(), C2(), 18]`）
+        // 在 cjc 下的最小公共超类型是 Any。此前直接回退到首元素类型（如 Array<CM1>），
+        // 后续对异类 ref 发 ref.cast、对整数走空元素替换 → 运行期 cast failure 或丢值。
+        // 统一推断为 Array<Any>，元素在构造处装箱。仅当 GC Any 盒存在且确有类元素时启用。
+        if has_non_class {
+            if !names.is_empty() && self.gc_types.any_box_index().is_some() {
+                return Type::Struct("Any".to_string(), vec![]);
+            }
+            return fallback.clone();
         }
         let mut cand = names[0].clone();
         let mut guard = 0;
@@ -45186,7 +45250,7 @@ impl<'a> LoweringContext<'a> {
         self.insert_cast_if_needed(v, elem_wasm)
     }
 
-    fn chir_zero(&self, wasm: ValType) -> CHIRExpr {
+    pub(crate) fn chir_zero(&self, wasm: ValType) -> CHIRExpr {
         match wasm {
             ValType::I64 => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int64, ValType::I64),
             ValType::F32 => CHIRExpr::new(CHIRExprKind::Float32(0.0), crate::ast::Type::Float32, ValType::F32),
@@ -46316,15 +46380,26 @@ impl<'a> LoweringContext<'a> {
                     _ => None,
                 };
                 let mut impl_idx: Option<u32> = None;
+                // w211a：实现类须取 resolve_class_method 返回键的**声明类**
+                //（`key = "Decl.method"`），而不是首个「解析到同一实现」的子类。
+                // 子类继承基类方法时也会解析到同一 fi；若按首个匹配子类 cast，
+                // 运行期为基类实例 → `ref.cast` 失败（trap: cast failure）。
+                let mut impl_name: Option<String> = None;
                 for c in self.class_dispatch.all_classes.iter() {
                     if !self.class_dispatch.is_subtype(c, static_cls) {
                         continue;
                     }
-                    if let Some((fi, _)) = self.resolve_class_method(c, method, arity) {
+                    if let Some((fi, key)) = self.resolve_class_method(c, method, arity) {
                         if fi == distinct[0] {
+                            let owner = key
+                                .split('.')
+                                .next()
+                                .unwrap_or(c.as_str())
+                                .to_string();
                             impl_idx = self
                                 .gc_types
-                                .type_of(&crate::ast::Type::Struct(c.clone(), vec![]));
+                                .type_of(&crate::ast::Type::Struct(owner.clone(), vec![]));
+                            impl_name = Some(owner);
                             break;
                         }
                     }
@@ -46332,16 +46407,7 @@ impl<'a> LoweringContext<'a> {
                 if let Some(gidx) = impl_idx {
                     if recv_heap != Some(wasm_encoder::HeapType::Concrete(gidx)) {
                         let cand_ty = crate::ast::Type::Struct(
-                            self.class_dispatch
-                                .all_classes
-                                .iter()
-                                .find(|c| {
-                                    self.resolve_class_method(c, method, arity)
-                                        .map(|(fi, _)| fi == distinct[0])
-                                        .unwrap_or(false)
-                                })
-                                .cloned()
-                                .unwrap_or_else(|| static_cls.to_string()),
+                            impl_name.unwrap_or_else(|| static_cls.to_string()),
                             vec![],
                         );
                         let cand_wasm = self.gc_types.gc_wasm_ty(&cand_ty);
@@ -46958,6 +47024,32 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// w211a：实参是否为**无后缀**整数数字面量（`1` / `-1`）。cjc 中此类字面量
+    /// 是多态的，可定型为任意整数形参类型；带后缀者（`Expr::IntegerSuffixed`，
+    /// 如 `1u8`）保持精确类型。此前 `f(1)` 面对 `f(Int32)` 与导入的 `f(String)`
+    /// 时，`1` 被当作 Int64 → Int32 不接受（无窄化）→ 两候选择优失败，回退
+    /// last-wins 误选 `f(String)`，参数以 i64 入 ref 形参 → 非法 wasm。
+    fn arg_is_int_literal(a: &Expr) -> bool {
+        match a {
+            Expr::Integer(_) => true,
+            Expr::Unary {
+                op: crate::ast::UnaryOp::Neg,
+                expr,
+            } => matches!(**expr, Expr::Integer(_)),
+            _ => false,
+        }
+    }
+
+    /// w211a：AST 类型是否为整数类型（无后缀整数字面量可定型到任一种）。
+    fn is_int_ast_ty(t: &crate::ast::Type) -> bool {
+        use crate::ast::Type as T;
+        matches!(
+            t,
+            T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::IntNative
+                | T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 | T::UIntNative
+        )
+    }
+
     /// w82f：同 arity 重载按实参静态类型决议。返回 `(函数索引, 选中候选形参类型,
     /// 返回类型)`。
     ///
@@ -47016,6 +47108,12 @@ impl<'a> LoweringContext<'a> {
         for (_, v) in named_args.iter() {
             lit_flags.push(Self::arg_is_float_literal(v));
         }
+        // w211a：与 arg_tys 对齐的无后缀整数数字面量标记（lead 位置恒 false）。
+        let mut int_lit_flags: Vec<bool> = vec![false; lead.len()];
+        int_lit_flags.extend(args.iter().map(Self::arg_is_int_literal));
+        for (_, v) in named_args.iter() {
+            int_lit_flags.push(Self::arg_is_int_literal(v));
+        }
         let mut best: Option<(u32, Vec<crate::ast::Type>, crate::ast::Type, i32, usize)> = None;
         for (params, ret, idx) in cands.iter() {
             // w202a：按可见函数集过滤（当前包 ∪ 被导入包）。
@@ -47040,6 +47138,12 @@ impl<'a> LoweringContext<'a> {
                     // w189a：无后缀浮点字面量可定型为任意浮点形参。
                     Some(_) if lit_flags.get(i).copied().unwrap_or(false)
                         && Self::is_float_ast_ty(pt) =>
+                    {
+                        score += 1
+                    }
+                    // w211a：无后缀整数字面量可定型为任意整数形参。
+                    Some(_) if int_lit_flags.get(i).copied().unwrap_or(false)
+                        && Self::is_int_ast_ty(pt) =>
                     {
                         score += 1
                     }
@@ -47110,25 +47214,29 @@ impl<'a> LoweringContext<'a> {
             let mut named_hit = vec![false; named_tys.len()];
             for (i, p) in params.iter().enumerate() {
                 // w189a：同时取出该形参对应实参的「无后缀浮点字面量」标记。
-                let (at, is_flit): (Option<&crate::ast::Type>, bool) = if i < lead.len() {
-                    (lead[i].as_ref(), false)
-                } else if let Some(j) = named_tys.iter().position(|(n, _)| n == &p.name) {
-                    named_hit[j] = true;
-                    (
-                        named_tys[j].1.as_ref(),
-                        Self::arg_is_float_literal(&named_args[j].1),
-                    )
-                } else if !p.is_named && pi < args.len() {
-                    let t = pos_tys[pi].as_ref();
-                    let l = Self::arg_is_float_literal(&args[pi]);
-                    pi += 1;
-                    (t, l)
-                } else if p.default.is_some() {
-                    continue; // 缺省补全：不参与类型打分
-                } else {
-                    acceptable = false;
-                    break;
-                };
+                // w211a：以及「无后缀整数字面量」标记（可定型为任意整数形参）。
+                let (at, is_flit, is_ilit): (Option<&crate::ast::Type>, bool, bool) =
+                    if i < lead.len() {
+                        (lead[i].as_ref(), false, false)
+                    } else if let Some(j) = named_tys.iter().position(|(n, _)| n == &p.name) {
+                        named_hit[j] = true;
+                        (
+                            named_tys[j].1.as_ref(),
+                            Self::arg_is_float_literal(&named_args[j].1),
+                            Self::arg_is_int_literal(&named_args[j].1),
+                        )
+                    } else if !p.is_named && pi < args.len() {
+                        let t = pos_tys[pi].as_ref();
+                        let l = Self::arg_is_float_literal(&args[pi]);
+                        let il = Self::arg_is_int_literal(&args[pi]);
+                        pi += 1;
+                        (t, l, il)
+                    } else if p.default.is_some() {
+                        continue; // 缺省补全：不参与类型打分
+                    } else {
+                        acceptable = false;
+                        break;
+                    };
                 if matches!(p.ty, crate::ast::Type::TypeParam(_)) {
                     type_params += 1;
                 }
@@ -47138,6 +47246,8 @@ impl<'a> LoweringContext<'a> {
                     Some(a) if Self::overload_accepts(&p.ty, a) => score += 1,
                     // w189a：无后缀浮点字面量可定型为任意浮点形参。
                     Some(_) if is_flit && Self::is_float_ast_ty(&p.ty) => score += 1,
+                    // w211a：无后缀整数字面量可定型为任意整数形参。
+                    Some(_) if is_ilit && Self::is_int_ast_ty(&p.ty) => score += 1,
                     Some(_) => {
                         acceptable = false;
                         break;

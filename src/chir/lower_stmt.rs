@@ -2673,12 +2673,27 @@ impl<'a> LoweringContext<'a> {
                 ))
                 .unwrap_or_default()
         };
-        let recv = self.lower_expr(&obj_expr)?;
-        // w210a：--gc 下接收者按 setter 首形参的表示收紧（非空 ref），
-        // 避免可空 ref 直接流入期望非空 ref 的形参。
-        let recv = match param_tys.first() {
-            Some(w) if self.gc_types.enabled => self.insert_cast_if_needed(recv, *w),
-            _ => self.insert_cast_if_needed(recv, wasm_encoder::ValType::I32),
+        // w211a：静态属性 setter（`C2.prop = v`）的 `this` 是不读的占位形参，
+        // --gc 下已放宽为可空 ref；调用点必须传 `ref.null $T`，不能像此前那样把
+        // 类名当值降低成 i32 0（"expected (ref $type), found i32"）。
+        let recv = if is_type_name_receiver {
+            match param_tys.first().cloned() {
+                Some(w @ wasm_encoder::ValType::Ref(_)) if self.gc_types.enabled => {
+                    self.chir_zero(w)
+                }
+                _ => {
+                    let r = self.lower_expr(&obj_expr)?;
+                    self.insert_cast_if_needed(r, wasm_encoder::ValType::I32)
+                }
+            }
+        } else {
+            let recv = self.lower_expr(&obj_expr)?;
+            // w210a：--gc 下接收者按 setter 首形参的表示收紧（非空 ref），
+            // 避免可空 ref 直接流入期望非空 ref 的形参。
+            match param_tys.first() {
+                Some(w) if self.gc_types.enabled => self.insert_cast_if_needed(recv, *w),
+                _ => self.insert_cast_if_needed(recv, wasm_encoder::ValType::I32),
+            }
         };
         let mut val = self.lower_expr_expected(value, param_ast_tys.get(1))?;
         if let Some(pt) = param_ast_tys.get(1) {

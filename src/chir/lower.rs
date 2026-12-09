@@ -4195,9 +4195,13 @@ fn lower_program_with(
     // 转换所有函数（包含类方法）
     // w69b（D16）：类静态属性 getter 集合（`Cls.__get_<prop>`）——其 `this`
     // 形参在 --gc 下放宽为可空 ref（调用方传 ref.null 占位）。
+    // w211a：静态属性 setter（`Cls.__set_<prop>`）同样由 parser 无条件附加
+    // `this`（静态调用无真实接收者），一并放宽，否则 GC 下非空 ref 形参收到
+    // 调用点的 i32 占位 → "expected (ref $type), found i32"。
     let static_prop_getters: HashSet<String> = program.classes.iter()
         .flat_map(|c| c.methods.iter())
-        .filter(|m| m.is_static && m.func.name.contains(".__get_"))
+        .filter(|m| m.is_static
+            && (m.func.name.contains(".__get_") || m.func.name.contains(".__set_")))
         .map(|m| m.func.name.clone())
         .collect();
     let mut chir_functions = Vec::new();
