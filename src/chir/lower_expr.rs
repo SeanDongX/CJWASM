@@ -27738,14 +27738,29 @@ impl<'a> LoweringContext<'a> {
             }
             None => default_contains(),
         };
-        // 仅在「已占用且不在 other 中」时失败
+        // w208a：仅在「已占用且不在 other 中」时失败。
+        // 关键：CHIR 的 `Binary LogicalAnd` 在代码生成时是**按位与、两侧都求值**
+        // （见 chir_codegen 的 `BinOp::LogicalAnd => I32And`）。空槽（occ==0）没有
+        // 有效 slot，`i64.load` 读到 0；若此时仍把 0 交给 contains_str / 用户
+        // hashCode 当字符串/对象指针解引用，会读取地址 0 处的“长度”——该处一旦被
+        // 任何输出覆盖（如 `println(true)` 把 "true" 写到地址 0），str_hash 就会按
+        // 巨大长度遍历而越界。故用 If 实现真正的短路：只有 occ!=0 才评估 contains。
         let fail_cond = CHIRExpr::new(
-            CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalAnd,
-                left: Box::new(occ_ne0),
-                right: Box::new(CHIRExpr::new(
-                    CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(contains),
-                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)) },
-                    Type::Bool, ValType::I32)) },
+            CHIRExprKind::If {
+                cond: Box::new(occ_ne0),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(contains),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)) },
+                        Type::Bool, ValType::I32))),
+                },
+                else_block: Some(crate::chir::CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(CHIRExpr::new(
+                        CHIRExprKind::Bool(false), Type::Bool, ValType::I32))),
+                }),
+            },
             Type::Bool, ValType::I32);
         let cond = CHIRExpr::new(
             CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalAnd,
@@ -27961,13 +27976,24 @@ impl<'a> LoweringContext<'a> {
             Type::Bool, ValType::I32);
         let body = crate::chir::CHIRBlock {
             stmts: vec![
+                // w208a：短路求值——CHIR 的 `Binary LogicalAnd` 在代码生成时两侧都会
+                // 求值（I32And）。空槽（occ==0）的 slot 为 0，若 predicate/retain 判定
+                // 仍被求值，会把 0 当作字符串/对象指针解引用（removeIf 的析取比较通常
+                // 因长度不等而侥幸安全，但 hashCode 谓词或等长脏数据会越界）。用嵌套
+                // If 保证只有在 occ!=0 时才评估 should_remove/删除。
                 crate::chir::CHIRStmt::Expr(CHIRExpr::new(
                     CHIRExprKind::If {
-                        cond: Box::new(CHIRExpr::new(
-                            CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalAnd,
-                                left: Box::new(occ_cond), right: Box::new(should_remove) },
-                            Type::Bool, ValType::I32)),
-                        then_block: crate::chir::CHIRBlock { stmts: vec![crate::chir::CHIRStmt::Expr(remove_call)], result: None },
+                        cond: Box::new(occ_cond),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(should_remove),
+                                    then_block: crate::chir::CHIRBlock {
+                                        stmts: vec![crate::chir::CHIRStmt::Expr(remove_call)],
+                                        result: None },
+                                    else_block: None },
+                                Type::Unit, ValType::I32))],
+                            result: None },
                         else_block: None },
                     Type::Unit, ValType::I32)),
                 crate::chir::CHIRStmt::Assign {
