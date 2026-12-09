@@ -19195,6 +19195,15 @@ impl<'a> LoweringContext<'a> {
             }
             other => other,
         };
+        // w206a：用户/继承链上定义的 `clone` 优先于内建复制。`clone` 的若干内建
+        // 分支（Array/ArrayList/HashSet，以及任意 Struct 的通用数组头复制）按
+        // 方法名匹配、先于下方类/结构体方法派发生效，会劫持用户自己声明的 clone，
+        // 使其方法体不执行（cjc 实测：用户 clone 必须执行方法体）。接收者静态
+        // 类型（沿继承链，含接口默认实现的派生副本）存在用户声明的同名方法时，
+        // 这里直接放行，交回类/结构体方法派发；只有不存在用户定义时才用内建复制。
+        if method == "clone" && self.type_chain_has_user_method(obj_ty, method, args.len()) {
+            return Ok(None);
+        }
         // w54c: Option<T> 内建方法 isSome/isNone/map。Option 运行时布局为
         // [tag: i32 @0][value @4]（Some 的 tag=1）。兼容类型注解 Type::Option(inner)
         // 与解析得到的 Struct("Option", [inner]) 两种形态。
@@ -19523,6 +19532,14 @@ impl<'a> LoweringContext<'a> {
                     // 此前落到通用 fallback 生成 Nop，`"a:" + s.toString()` 得到
                     // 空/长度错误的 NUL 串（D8）。
                     "toString" if args.is_empty() => {
+                        let inner = self.lower_expr(object)?;
+                        let inner = self.insert_cast_if_needed(inner, ValType::I32);
+                        return Ok(Some(CHIRExpr::new(inner.kind, Type::String, ValType::I32)));
+                    }
+                    // w206a：String.clone() —— cjc 1.0.5 实测 `"abc".clone() == "abc"`。
+                    // String 不可变，clone 与 toString 一样返回自身即可。此前无此臂，
+                    // 落到未知方法占位（返回 0），`println(s.clone())` 打印空串/0。
+                    "clone" if args.is_empty() => {
                         let inner = self.lower_expr(object)?;
                         let inner = self.insert_cast_if_needed(inner, ValType::I32);
                         return Ok(Some(CHIRExpr::new(inner.kind, Type::String, ValType::I32)));
@@ -33674,6 +33691,71 @@ impl<'a> LoweringContext<'a> {
     pub(crate) fn is_user_declared_type_name(&self, name: &str) -> bool {
         self.struct_field_offsets.contains_key(name)
             || self.class_field_offsets.contains_key(name)
+    }
+
+    /// w206a：接收者静态类型的继承链上是否存在用户声明、且与调用实参数相容的
+    /// 名为 `method` 的方法。
+    ///
+    /// 内建方法分派（如 `clone` 的数组头复制）按方法名匹配且先于类/结构体方法
+    /// 派发执行；若用户在自己的类/结构体（或其父类、或经由接口默认实现派生的
+    /// 副本）上定义了同名方法，必须让内建分支让路，否则用户方法体不会执行。
+    ///
+    /// 查找口径与下方实例方法派发一致：先试单态化名 `Name$T1$T2`，再试原名；
+    /// 每个起点沿 `class_extends` 上溯父类；键名 `{cls}.{method}${arity}`（含
+    /// `this` 的 arity）或裸名（形参数相容时）。
+    fn type_chain_has_user_method(
+        &self,
+        obj_ty: &crate::ast::Type,
+        method: &str,
+        argc: usize,
+    ) -> bool {
+        let (base, type_args): (&str, &[crate::ast::Type]) = match obj_ty {
+            crate::ast::Type::Struct(n, a) => (n.as_str(), a.as_slice()),
+            crate::ast::Type::Qualified(parts) => match parts.last() {
+                Some(n) => (n.as_str(), &[]),
+                None => return false,
+            },
+            _ => return false,
+        };
+        let arity = 1 + argc;
+        let mut starts: Vec<String> = Vec::new();
+        if !type_args.is_empty() {
+            starts.push(crate::monomorph::mangle_name(base, type_args));
+        }
+        starts.push(base.to_string());
+        for start in starts {
+            let mut cur = Some(start);
+            let mut guard = 0usize;
+            while let Some(cls) = cur {
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+                let bare = format!("{}.{}", cls, method);
+                let with_arity = format!("{}${}", bare, arity);
+                if self.func_indices.contains_key(&with_arity) {
+                    return true;
+                }
+                if self.func_indices.contains_key(&bare) {
+                    let compatible = match self.func_params.get(&bare) {
+                        Some(ps) => {
+                            // 显式 `self: T` 接收者形参的旧式成员方法形参表与调用
+                            // arity 不一致，保持既有解析（与实例方法派发同口径）。
+                            ps.first().map_or(false, |p| p.name == "self")
+                                || ps.len() == arity
+                                || (ps.len() > arity
+                                    && ps[arity..].iter().all(|p| p.default.is_some()))
+                        }
+                        None => true,
+                    };
+                    if compatible {
+                        return true;
+                    }
+                }
+                cur = self.class_extends.get(&cls).cloned();
+            }
+        }
+        false
     }
 
     /// w154f：接口 `iface` 是否有已实例化的用户实现类/handle。
