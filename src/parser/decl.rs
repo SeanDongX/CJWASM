@@ -1461,6 +1461,10 @@ impl Parser {
                         }
                         // w123a：登记声明级溢出策略（逐函数生效）。
                         self.record_overflow_attr(&f.name, &decl_attrs);
+                        // w221a：顶层 @Test 函数登记（每个函数一个用例）。
+                        if decl_attrs.iter().any(|a| a == "Test") {
+                            self.attr_meta.test_functions.push(f.name.clone());
+                        }
                         functions.push(f)
                     }
                     // cjc: unsafe func — 忽略 unsafe 修饰符，当普通函数处理
@@ -4806,6 +4810,8 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
         let has_decl_attr = self.pending_decl_attr;
         // w63a：成员 @TestCase/@BeforeAll 等要求所在类带 @Test 或 @TestTemplate。
         let in_test_class = class_attrs.iter().any(|a| a == "Test" || a == "TestTemplate");
+        // w221a：收集本类中 @TestCase 标注的成员函数名，供测试运行入口生成。
+        let mut test_cases: Vec<String> = Vec::new();
         self.expect(Token::Class)?;
         // w100a：取走本声明的 `@Derive[...]` 名单与 `@DeriveOrder[...]`。
         let derive_names: Vec<String> = std::mem::take(&mut self.last_attr_derives);
@@ -5907,6 +5913,16 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
                 self.current_type_params = prev_params;
                 // w63a：成员函数上的 unittest 宏（@Test/@TestCase/@TestBuilder 等）。
                 let member_attrs = std::mem::take(&mut self.pending_attr_names);
+                // w221a：@TestCase 成员登记（供测试运行入口生成）。成员函数名在类体
+                // 解析时已限定为 `Class.method`，此处剥离类名前缀保留方法名。
+                if member_attrs.iter().any(|a| a == "TestCase") {
+                    let prefix = format!("{}.", name);
+                    let short = m_name
+                        .strip_prefix(&prefix)
+                        .unwrap_or(m_name.as_str())
+                        .to_string();
+                    test_cases.push(short);
+                }
                 if let Some(msg) = ut_check_function_attrs(
                     &member_attrs,
                     &m_name,
@@ -6092,6 +6108,10 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
         {
             implements.push("ToString".to_string());
             supertype_args.push(("ToString".to_string(), Vec::new()));
+        }
+        // w221a：登记 @Test 类及其 @TestCase 成员（--test / 无 main 测试文件入口生成）。
+        if in_test_class {
+            self.attr_meta.test_classes.push((name.clone(), test_cases.clone()));
         }
         let mut class_def = crate::ast::ClassDef {
             decl_order: 0,

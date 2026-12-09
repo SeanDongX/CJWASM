@@ -1036,6 +1036,12 @@ pub struct AttrMeta {
     /// w202a：初始化名次（= `ConstDef::file_id`）→ 该文件声明包名。顶层绑定
     /// 初始化被降低为合成 `__init_global_*` 函数，需据此还原调用点所属包。
     pub file_packages: Vec<Option<String>>,
+    /// w221a：`@Test` 标注的类 → 其中 `@TestCase` 标注的成员函数名（按声明顺序）。
+    /// 供 `--test` / 无 main 的测试文件自动生成运行入口。
+    pub test_classes: Vec<(String, Vec<String>)>,
+    /// w221a：顶层 `@Test` 标注的函数名（按声明顺序）。每个函数视为一个用例，
+    /// cjc 将其归入名为 `TestCase_<func>` 的测试类。
+    pub test_functions: Vec<String>,
 }
 
 impl AttrMeta {
@@ -1048,6 +1054,8 @@ impl AttrMeta {
         self.is_macro_package |= other.is_macro_package;
         self.overflow_funcs.extend(other.overflow_funcs);
         self.public_type_aliases.extend(other.public_type_aliases);
+        self.test_classes.extend(other.test_classes);
+        self.test_functions.extend(other.test_functions);
     }
 }
 
