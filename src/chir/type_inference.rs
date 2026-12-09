@@ -949,7 +949,7 @@ impl TypeInferenceContext {
                     match right.as_ref() {
                         Expr::Var(n) if n == "count" => return Ok(Type::Int64),
                         // w182a：`x |> first/min/max` → Option<elem>。
-                        Expr::Var(n) if matches!(n.as_str(), "first" | "min" | "max") => {
+                        Expr::Var(n) if matches!(n.as_str(), "first" | "min" | "max" | "last") => {
                             if let Some(e) = &iter_elem {
                                 return Ok(Type::Option(Box::new(e.clone())));
                             }
@@ -1118,7 +1118,7 @@ impl TypeInferenceContext {
                     "exit" => Ok(Type::Nothing),
                     // w182a：std.collection 端操作直接形态 `first(coll)` /
                     // `min(coll)` / `max(coll)`（单参、容器实参）→ Option<elem>。
-                    "first" | "min" | "max" if args.len() == 1 => {
+                    "first" | "min" | "max" | "last" if args.len() == 1 => {
                         let elem = match self.infer_expr(&args[0]) {
                             Ok(Type::Array(e)) => Some(*e),
                             Ok(Type::Struct(n, a))
@@ -1541,11 +1541,18 @@ impl TypeInferenceContext {
                             .unwrap_or(Type::Int64);
                         Ok(Type::Array(Box::new(elem_ty)))
                     }
+                    // w219a：内联构造的 ArrayList/LinkedList（未赋给局部变量）此前
+                    // 被推断为 `Array(elem)`，而 lowering 产物实际是
+                    // `Struct("ArrayList", [elem])`（len@0/cap@4/data_ptr@8 的集合
+                    // 布局）。接收者经 type_ctx 解析的内联方法调用/下标/for-in 因此
+                    // 按原生数组（4 字节头 + 8 字节步长）读取集合头与元素槽 → 垃圾。
+                    // 与 HashMap/HashSet 一致，返回容器 Struct 表示，使下游分派到
+                    // ArrayList 运行时 get/iterator。
                     "ArrayList" | "LinkedList" => {
                         let elem_ty = type_args.as_ref()
                             .and_then(|ta| ta.first().cloned())
                             .unwrap_or(Type::Int64);
-                        Ok(Type::Array(Box::new(elem_ty)))
+                        Ok(Type::Struct(name.clone(), vec![elem_ty]))
                     }
                     _ => {
                         // w132b：parser 把首字母大写的 `Name(args)` 记为 ConstructorCall
@@ -4859,14 +4866,53 @@ is_c: false,
         assert_eq!(ctx.canon_name("AL"), "ArrayList");
         assert_eq!(ctx.canon_name("ArrayList"), "ArrayList");
         assert_eq!(ctx.canon_name("Other"), "Other");
-        // 别名构造 `<AL<Int64>>()` 的推断类型为容器（ArrayList/LinkedList → Array）。
+        // 别名构造 `<AL<Int64>>()` 的推断类型为容器 Struct 表示（w219a：与
+        // lowering 产物 Struct("ArrayList",[T]) 对齐；此前误推为 Array，使
+        // 内联构造表达式的内联 get/下标/for-in 按原生数组布局读集合头）。
         let expr = Expr::ConstructorCall {
             name: "AL".to_string(),
             args: vec![],
             named_args: vec![],
             type_args: Some(vec![Type::Int64]),
         };
-        assert_eq!(ctx.infer_expr(&expr).unwrap(), Type::Array(Box::new(Type::Int64)));
+        assert_eq!(
+            ctx.infer_expr(&expr).unwrap(),
+            Type::Struct("ArrayList".to_string(), vec![Type::Int64])
+        );
+    }
+
+    // w219a：内联构造表达式的静态类型必须与 lowering 的容器 Struct 表示一致
+    // （Array 保持 Array；ArrayList/LinkedList 为 Struct；ArrayStack/HashMap/
+    // HashSet 走各自容器形态），否则内联用法的下游分派按错误布局读取。
+    #[test]
+    fn test_w219a_inline_collection_ctor_ty() {
+        let ctx = TypeInferenceContext::new();
+        let mk = |name: &str, tas: Vec<Type>| Expr::ConstructorCall {
+            name: name.to_string(),
+            args: vec![],
+            named_args: vec![],
+            type_args: Some(tas),
+        };
+        assert_eq!(
+            ctx.infer_expr(&mk("ArrayList", vec![Type::Int64])).unwrap(),
+            Type::Struct("ArrayList".to_string(), vec![Type::Int64])
+        );
+        assert_eq!(
+            ctx.infer_expr(&mk("LinkedList", vec![Type::String])).unwrap(),
+            Type::Struct("LinkedList".to_string(), vec![Type::String])
+        );
+        assert_eq!(
+            ctx.infer_expr(&mk("Array", vec![Type::Int64])).unwrap(),
+            Type::Array(Box::new(Type::Int64))
+        );
+        assert_eq!(
+            ctx.infer_expr(&mk("ArrayStack", vec![Type::Int64])).unwrap(),
+            Type::Struct("ArrayStack".to_string(), vec![Type::Int64])
+        );
+        assert_eq!(
+            ctx.infer_expr(&mk("HashSet", vec![Type::Int64])).unwrap(),
+            Type::Struct("HashSet".to_string(), vec![Type::Int64])
+        );
     }
 
     #[test]
