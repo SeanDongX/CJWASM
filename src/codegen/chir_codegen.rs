@@ -10951,7 +10951,10 @@ impl CHIRCodeGen {
         // w61a：头部扩展为 16 字节（0=size, 4=capacity, 8=buckets, 12=modCount）。
         // w69d：再扩展为 32 字节，追加 16=ord_ptr / 20=ord_cap / 24=ord_len，
         // 维护插入序键表（for-in 按插入序迭代，对齐 cjc 1.0.5）。
-        f.instruction(&Instruction::I32Const(32));
+        // w223a：头部再扩展为 48 字节，44 = 逻辑 capacity（cjc 报告的 capacity，
+        // 与内部桶数 offset 4 解耦：集合构造后逻辑容量 = 元素数，但桶数仍为
+        // 16 以免改变哈希布局）。
+        f.instruction(&Instruction::I32Const(48));
         f.instruction(&Instruction::Call(alloc_idx));
         f.instruction(&Instruction::LocalSet(0));
         f.instruction(&Instruction::I32Const(320));
@@ -11009,6 +11012,10 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Const(IFACE_MAGIC_MAP));
         f.instruction(&Instruction::I32Store(mem(28, 2)));
+        // w223a：@44 写逻辑容量（cjc 默认 HashMap 容量 16）。
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(16));
+        f.instruction(&Instruction::I32Store(mem(44, 2)));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::End);
         f
@@ -11572,6 +11579,10 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Const(IFACE_MAGIC_SET));
         f.instruction(&Instruction::I32Store(mem(40, 2)));
+        // w223a：@44 写逻辑容量（cjc 默认 HashSet 容量 16）。
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(16));
+        f.instruction(&Instruction::I32Store(mem(44, 2)));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::End);
         f
