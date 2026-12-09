@@ -1692,11 +1692,11 @@ impl TypeInferenceContext {
             // 的返回类型被推断为 Int32 而实际计算为 Int64（D8）。
             Expr::Block(..) => self.infer_block_result_ty(expr),
 
-            // w76b（D6）：`e as T`（e 为 Any）——lowering（lower_as_cast）把它建模为
-            // Option<T>（类型判别失败为 None）。此前兜底 Int32，使
+            // w76b（D6）：`e as T`——lowering（lower_as_cast / lower_static_builtin_as）
+            // 把它建模为 Option<T>（类型判别失败为 None）。此前兜底 Int32，使
             // `(a as Int64).getOrThrow()` 的 receiver 不被识别为 Option，按标量
-            // 兜底生成 → 载荷恒 0。仅对 Any 源 + 内建/已知用户类型目标返回
-            // Option<T>；其余保持原保守行为（Int32）。
+            // 兜底生成 → 载荷恒 0。w204a：用户类型目标（类/结构体/接口/枚举）
+            // 不论源类型都返回 Option<T>；Any 源的内建标量目标同前；其余保守 Int32。
             Expr::Cast { expr: inner, target_ty } => {
                 // w152b：源为完全静态的值语义类型、目标为内建标量时，`as` 恒为
                 // Option<T>（同型 Some、异型 None，见 lower_static_builtin_as）。
@@ -1722,20 +1722,29 @@ impl TypeInferenceContext {
                         | Type::UIntNative | Type::Float32 | Type::Float64 | Type::Bool
                         | Type::Rune | Type::String
                 );
+                // w204a：`as` 的 lowering 对用户类型目标（类/结构体/接口/枚举）
+                // 恒产 Option<T> 盒（见 lower_as_cast，与源类型无关）；唯有
+                // Any 源才会把内建标量目标也装箱。此前这里要求 `any_src`，
+                // 于是「静态已知父类/接口 → 子类」的 cast（如
+                // `(e as LitConstExpr).getOrThrow()`）被保守推断为 Int32，
+                // 绑定该结果的局部与链式后续 receiver 静态类型一并退化为标量，
+                // 使外层方法误派发到数值 toString（把结构体指针当整数打印）。
                 let user_type = match target_ty {
                     Type::Struct(n, _) if n != "Any" => {
                         self.class_fields.contains_key(n)
                             || self.struct_fields.contains_key(n)
                             || self.type_params_of.contains_key(n)
+                            || self.enum_variants.contains_key(n)
                     }
                     Type::Qualified(parts) => parts.last().map_or(false, |n| {
                         self.class_fields.contains_key(n)
                             || self.struct_fields.contains_key(n)
                             || self.type_params_of.contains_key(n)
+                            || self.enum_variants.contains_key(n)
                     }),
                     _ => false,
                 };
-                if any_src && (builtin_target || user_type) {
+                if user_type || (any_src && builtin_target) {
                     Ok(Type::Option(Box::new(target_ty.clone())))
                 } else {
                     Ok(Type::Int32)
@@ -5152,5 +5161,91 @@ mod tests_w97a {
         };
         ctx.collect_locals_from_function(&f);
         assert_eq!(ctx.get_local("base"), Some(&Type::Int64));
+    }
+}
+
+#[cfg(test)]
+mod tests_w204a {
+    use super::*;
+
+    fn ctx_with_types() -> TypeInferenceContext {
+        let mut ctx = TypeInferenceContext::new();
+        ctx.class_fields.insert("Sub".into(), HashMap::new());
+        ctx.class_fields.insert("Base".into(), HashMap::new());
+        ctx.enum_variants
+            .insert("Kind".into(), ["A".to_string()].into_iter().collect());
+        ctx
+    }
+
+    /// w204a：`as` 对静态已知父类/接口/枚举目标恒产 Option<T>。此前仅 Any
+    /// 源会得到 Option，类→子类的 cast 被保守推断为 Int32，使
+    /// `(x as Sub).getOrThrow()` 及其后续链式 receiver 退化到数值路径。
+    #[test]
+    fn test_w204a_cast_to_user_type_is_option() {
+        let ctx = ctx_with_types();
+        let cast_sub = Expr::Cast {
+            expr: Box::new(Expr::Var("base".into())),
+            target_ty: Type::Struct("Sub".into(), vec![]),
+        };
+        assert_eq!(
+            ctx.infer_expr(&cast_sub).unwrap(),
+            Type::Option(Box::new(Type::Struct("Sub".into(), vec![])))
+        );
+
+        // 枚举目标同样按 Option<E> 定型。
+        let cast_enum = Expr::Cast {
+            expr: Box::new(Expr::Var("base".into())),
+            target_ty: Type::Struct("Kind".into(), vec![]),
+        };
+        assert_eq!(
+            ctx.infer_expr(&cast_enum).unwrap(),
+            Type::Option(Box::new(Type::Struct("Kind".into(), vec![])))
+        );
+    }
+
+    /// w204a：cast → getOrThrow 的链式 receiver 类型为 cast 目标（而非标量），
+    /// 使外层方法派发按用户类解析。
+    #[test]
+    fn test_w204a_cast_getorthrow_chain_receiver() {
+        let ctx = ctx_with_types();
+        let chain = Expr::MethodCall {
+            object: Box::new(Expr::Cast {
+                expr: Box::new(Expr::Var("base".into())),
+                target_ty: Type::Struct("Sub".into(), vec![]),
+            }),
+            method: "getOrThrow".into(),
+            args: vec![],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        assert_eq!(
+            ctx.infer_expr(&chain).unwrap(),
+            Type::Struct("Sub".into(), vec![])
+        );
+    }
+
+    /// 保守行为不回归：Any 源 → 内建标量目标仍为 Option<T>；非用户类型目标
+    /// 且源非 Any 时保持 Int32。
+    #[test]
+    fn test_w204a_cast_builtin_and_unknown_targets() {
+        let mut ctx = ctx_with_types();
+        ctx.class_fields
+            .insert("Any".into(), HashMap::new());
+        let any_src = Expr::Cast {
+            expr: Box::new(Expr::Var("a".into())),
+            target_ty: Type::Int64,
+        };
+        ctx.add_local("a".into(), Type::Struct("Any".into(), vec![]));
+        assert_eq!(
+            ctx.infer_expr(&any_src).unwrap(),
+            Type::Option(Box::new(Type::Int64))
+        );
+        // 未知目标（既非内建也非已知用户类型）维持保守 Int32。
+        let unknown = Expr::Cast {
+            expr: Box::new(Expr::Var("a".into())),
+            target_ty: Type::Struct("Nope".into(), vec![]),
+        };
+        assert_eq!(ctx.infer_expr(&unknown).unwrap(), Type::Int32);
     }
 }

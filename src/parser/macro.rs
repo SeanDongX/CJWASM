@@ -4370,8 +4370,6 @@ func parseDecl(code: Tokens): VarDecl {
 }
 
 func __cjwasm_token_of(s: String): Tokens { return Tokens(s, 1, [s]) }
-func __cjwasm_tok_ident(v: Tokens): Tokens { return v }
-func __cjwasm_str_to_tokens(v: String): Tokens { let s = "\"" + v + "\""; return Tokens(s, 1, [s]) }
 func __cjwasm_to_tokens(v: Tokens): Tokens { return v }
 func __cjwasm_to_tokens(v: Int64): Tokens { let s = v.toString(); return Tokens(s, 1, [s]) }
 func __cjwasm_to_tokens(v: Bool): Tokens { let s = v.toString(); return Tokens(s, 1, [s]) }
@@ -4699,7 +4697,7 @@ impl<'a> EvalTranslator<'a> {
                         // quote(@rec($lhs) + ...)`）。裸 `$ident` 按 Tokens 处理。
                         pending.push_str(content.get(cursor..*s)?);
                         self.flush_literal(&mut pending, &mut parts);
-                        parts.push(format!("__cjwasm_tok_ident({})", txt));
+                        parts.push(format!("__cjwasm_to_tokens({})", txt));
                         cursor = next.2;
                         i += 2;
                         continue;
@@ -4719,24 +4717,17 @@ impl<'a> EvalTranslator<'a> {
                             }
                         }
                         let rewritten = self.rewrite(def, inner)?;
-                        // w198a：语法上已确定产生 Tokens 的插值（`.toTokens()` /
-                        // `Tokens(...)` / 嵌套 `quote(...)`）直接用非重载的恒等
-                        // 转换——链式方法调用的静态类型在重载消解处可能退化为
-                        // Unknown，从而误选 String 重载（实测会把结果当指针打印）。
-                        let t = inner.trim();
-                        let known_tokens = t.ends_with(".toTokens()")
-                            || t.starts_with("Tokens(")
-                            || t.starts_with("quote(");
-                        if known_tokens {
-                            parts.push(format!("__cjwasm_tok_ident({})", rewritten));
-                        } else if t.ends_with(".toString()") {
-                            // 字符串值插值（`$(x.toString())`）：单一签名的
-                            // String 转换，不经过重载消解（链式调用的静态类型
-                            // 在重载处可能 Unknown，误选其它重载）。
-                            parts.push(format!("__cjwasm_str_to_tokens({})", rewritten));
-                        } else {
-                            parts.push(format!("__cjwasm_to_tokens({})", rewritten));
-                        }
+                        // w204a：插值统一走 `__cjwasm_to_tokens` 的重载消解。
+                        // w198a 曾为规避「链式调用静态类型退化 → 误选重载」而
+                        // 引入单签名辅助函数 `__cjwasm_tok_ident` /
+                        // `__cjwasm_str_to_tokens`；根因分两处修复：
+                        //  - chir/type_inference.rs：Cast 表达式对用户类型目标
+                        //    恒按 Option<T> 定型（此前非 Any 源一律 Int32）；
+                        //  - chir/lower_expr.rs：重载实参静态类型改用
+                        //    expr_static_ast_ty（含 match/模式绑定等 lowering 侧
+                        //    局部类型）。
+                        // 故恢复直接的插值写法。
+                        parts.push(format!("__cjwasm_to_tokens({})", rewritten));
                         cursor = toks[close].2;
                         i = close + 1;
                         continue;

@@ -38053,7 +38053,14 @@ impl<'a> LoweringContext<'a> {
                 return Some(t.clone());
             }
         }
-        self.type_ctx.infer_expr(a).ok()
+        // w204a：非裸变量的重载实参静态类型改与 lowering 共用
+        // `expr_static_ast_ty`——它会先查 `local_ast_types`（match/模式绑定、
+        // 无注解 let 的 lowering 侧类型），再退回类型推断。此前只看
+        // `type_ctx.infer_expr`，使以 match 绑定为基址的链式实参
+        //（`$(b.leftExpr.toTokens())`、b 来自 `match (e as T)`）退化为标量，
+        // 同 arity 重载按错误类型打分（误选数值/String 重载）。
+        self.expr_static_ast_ty(a)
+            .or_else(|| self.type_ctx.infer_expr(a).ok())
     }
 
     /// 泛型形状兼容（忽略 `TypeParam` 的具体取值）。
