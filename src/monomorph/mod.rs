@@ -9191,6 +9191,87 @@ pub fn monomorphize_program(program: &mut Program) {
     }
     program.functions.append(&mut new_functions);
 
+    // w216a：非泛型目标类型上的 extend 方法级泛型成员单态化。
+    // `extend Int64 { func printIntAndArg<T>(a: T) { ... } }` 的方法级实例
+    // （调用点已由 method_renames 改名为 `printIntAndArg$String`）此前从未合成
+    // 实体函数，调用点解析不到 → lowering 落 Nop（generic_function.md #5：输出
+    // 为空）。为每个被调用的 (短名, 类型实参) 组合合成
+    // `Owner.name$Args`（Owner 为 extend 的目标类型）。泛型目标的 extend 已由
+    // 上方类级特化处理，这里只覆盖 `ext.type_params.is_empty()` 的目标。
+    {
+        let mut emitted: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut ext_insts: Vec<Function> = Vec::new();
+        for ext in &program.extends {
+            if !ext.type_params.is_empty() {
+                continue;
+            }
+            for f in &ext.methods {
+                if f.type_params.is_empty() {
+                    continue;
+                }
+                let short = f.name.rsplit('.').next().unwrap_or(f.name.as_str()).to_string();
+                let Some((owner, _)) = f.name.rsplit_once('.') else { continue; };
+                for (mname, margs) in &method_insts {
+                    if mname != &short
+                        || margs.len() != f.type_params.len()
+                        || margs.iter().any(contains_type_param)
+                    {
+                        continue;
+                    }
+                    let new_name =
+                        format!("{}.{}", owner, method_mangled_short(&short, margs));
+                    if !emitted.insert(new_name.clone())
+                        || program.functions.iter().any(|g| g.name == new_name)
+                    {
+                        continue;
+                    }
+                    let subst: HashMap<String, Type> = f
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(margs.iter().cloned())
+                        .collect();
+                    let params: Vec<Param> = f
+                        .params
+                        .iter()
+                        .map(|p| Param {
+                            name: p.name.clone(),
+                            ty: substitute_type(&p.ty, &subst),
+                            default: p
+                                .default
+                                .as_ref()
+                                .map(|d| substitute_expr(d.clone(), &subst, &rewrites)),
+                            variadic: p.variadic,
+                            is_named: p.is_named,
+                            is_inout: p.is_inout,
+                        })
+                        .collect();
+                    ext_insts.push(Function {
+                        is_unsafe: f.is_unsafe,
+                        is_mut: f.is_mut,
+                        is_c_func: f.is_c_func,
+                        is_const: f.is_const,
+                        visibility: f.visibility.clone(),
+                        name: new_name,
+                        type_params: vec![],
+                        constraints: vec![],
+                        params,
+                        return_type: f.return_type.as_ref().map(|t| substitute_type(t, &subst)),
+                        throws: f.throws.clone(),
+                        body: f
+                            .body
+                            .iter()
+                            .cloned()
+                            .map(|s| substitute_stmt(s, &subst, &rewrites))
+                            .collect(),
+                        extern_import: None,
+                    });
+                }
+            }
+        }
+        program.functions.extend(ext_insts);
+    }
+
     // w120b：接口静态泛型方法按调用点类型实参单态化。非泛型接口上的
     // `static func id<T>(x: T): T` 此前被 lower 的 interface_default_funcs 以
     // `type_params.is_empty()` 过滤，从不生成任何实体；调用点 `I.id<Int64>(7)`

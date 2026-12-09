@@ -1601,7 +1601,7 @@ impl CHIRCodeGen {
         // w31a：检查模式下生成 WASI `_start` 包装函数——调用 main，然后把
         // main 的返回值作为进程退出码（仓颉运行期语义：main(): Int64 的返回
         // 值为退出码；Unit 为 0）。默认模式下沿用 `_start = main` 别名。
-        let checked_start: Option<(u32, u32, ValType, bool)> = {
+        let checked_start: Option<(u32, u32, ValType, bool, Vec<ValType>)> = {
             let has_user_start = program.functions.iter().any(|f| f.name == "_start");
             if self.checked && !has_user_start {
                 program.functions.iter().find(|f| f.name == "main").map(|main_func| {
@@ -1611,7 +1611,9 @@ impl CHIRCodeGen {
                     let start_idx = IMPORT_COUNT + user_count + RT_NAMES.len() as u32;
                     let main_idx = self.func_indices["main"];
                     let is_void = matches!(main_func.return_ty, Type::Unit | Type::Nothing);
-                    (main_idx, start_idx, main_func.return_wasm_ty, is_void)
+                    let param_tys: Vec<ValType> =
+                        main_func.params.iter().map(|p| p.wasm_ty).collect();
+                    (main_idx, start_idx, main_func.return_wasm_ty, is_void, param_tys)
                 })
             } else {
                 None
@@ -1673,7 +1675,7 @@ impl CHIRCodeGen {
             }
         }
         // 兼容 WASI: _start = main（仅在用户未定义 _start 时添加）
-        if let Some((_, start_idx, _, _)) = checked_start {
+        if let Some((_, start_idx, _, _, _)) = checked_start {
             // w31a：检查模式下的 _start 包装函数（带退出码传播）
             if exported_names.insert("_start".to_string()) {
                 exports.export("_start", ExportKind::Func, start_idx);
@@ -1702,8 +1704,30 @@ impl CHIRCodeGen {
         self.emit_rt_functions(&rt_type_indices, &mut codes);
 
         // w31a：检查模式下的 _start 包装函数代码（main 返回值 → proc_exit）
-        if let Some((main_idx, _, ret_wasm, is_void)) = checked_start {
-            let mut f = wasm_encoder::Function::new(vec![]);
+        if let Some((main_idx, _, ret_wasm, is_void, ref param_tys)) = checked_start {
+            // w216a：`main(args: Array<String>)` —— 包装函数以空 argv 数组调用
+            // main，否则零参调用带参函数生成非法 wasm（entry.md）。数组表示与
+            // ArrayLiteral 一致：[len@0][元素...]（元素槽 i32）；空数组长度 0。
+            let needs_argv = param_tys.len() == 1 && param_tys[0] == ValType::I32;
+            let mut f = if needs_argv {
+                wasm_encoder::Function::new(vec![(1, ValType::I32)])
+            } else {
+                wasm_encoder::Function::new(vec![])
+            };
+            if needs_argv {
+                let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
+                f.instruction(&Instruction::I32Const(8));
+                f.instruction(&Instruction::Call(alloc_idx));
+                f.instruction(&Instruction::LocalSet(0));
+                f.instruction(&Instruction::LocalGet(0));
+                f.instruction(&Instruction::I32Const(0));
+                f.instruction(&Instruction::I32Store(MemArg {
+                    offset: 0,
+                    align: 2,
+                    memory_index: 0,
+                }));
+                f.instruction(&Instruction::LocalGet(0));
+            }
             f.instruction(&Instruction::Call(main_idx));
             if is_void {
                 f.instruction(&Instruction::I32Const(0));

@@ -346,15 +346,28 @@ fn collect_body_locals(stmts: &[Stmt], known: &mut HashMap<String, Type>) {
             // 作用域，使外层函数末尾/return 对局部函数的调用可推断出真实类型。
             // 此前局部函数名不在 known 中，`return childFunc(x)` 被推断为 Unit，
             // 运行期丢弃返回值（05_a01：`parentFunc` 返回 `()` 而非字符串）。
+            //
+            // w216a：局部函数名同时是一等值（闭包对象）。此前只登记其返回类型，
+            // `return nestAdd`（把局部函数作为值返回）被误推断为 Int64，调用方
+            // 拿到整数后经间接调用恒得 0（nested_functions.md）。改为按函数类型
+            // 登记；`infer_expr(Call)` 再取其返回类型保持调用推断不变。
             Stmt::LocalFunc(f) => {
                 let mut inner: HashMap<String, Type> = (*known).clone();
                 for p in &f.params {
                     inner.insert(p.name.clone(), p.ty.clone());
                 }
                 collect_body_locals(&f.body, &mut inner);
-                if let Some(t) = infer_return_from_body(&f.body, &inner) {
-                    known.insert(f.name.clone(), t);
-                }
+                let ret = f
+                    .return_type
+                    .clone()
+                    .or_else(|| infer_return_from_body(&f.body, &inner));
+                known.insert(
+                    f.name.clone(),
+                    Type::Function {
+                        params: f.params.iter().map(|p| p.ty.clone()).collect(),
+                        ret: Box::new(ret),
+                    },
+                );
             }
             _ => {}
         }
@@ -493,6 +506,12 @@ pub fn infer_expr(expr: &Expr, known: &HashMap<String, Type>) -> Option<Type> {
         Expr::Call { name, type_args, .. } => {
             // 优先查已知符号表
             if let Some(ty) = known.get(name.as_str()) {
+                // w216a：局部函数在 known 中以函数类型登记（其名字作为一等值
+                // 即闭包对象）；调用表达式的结果应为函数的返回类型而非函数
+                // 类型本身。
+                if let Type::Function { ret, .. } = ty {
+                    return ret.as_ref().as_ref().cloned();
+                }
                 return Some(ty.clone());
             }
             // 大写开头名字 → 构造函数，返回 Struct 类型

@@ -46,6 +46,19 @@ impl<'a> LoweringContext<'a> {
                         if let crate::ast::Type::Struct(sname, _) = &ast_ty {
                             if self.is_value_struct(sname) {
                                 value_chir = self.copy_struct_value_typed(value_chir, &ast_ty)?;
+                            } else if self.class_dispatch.iface_names.contains(sname.as_str()) {
+                                // w216a：`var b: I = a`（a 为值语义 struct，I 为接口）——
+                                // struct 赋值/绑定按值复制。此前接口变量直接别名原对象，
+                                // 经接口调用 mut 方法改到了原 struct（struct/mut.md：
+                                // `b.f()` 不应修改 `a`）。运行期接口值以「RTTI 头 +
+                                // 字段块」表示，复制整块即得到独立副本。
+                                if let crate::ast::Type::Struct(vn, _) = &value_chir.ty {
+                                    if self.is_value_struct(vn) {
+                                        let vty = value_chir.ty.clone();
+                                        value_chir =
+                                            self.copy_struct_value_typed(value_chir, &vty)?;
+                                    }
+                                }
                             }
                         }
                         // w58b：被局部函数按引用捕获的可变变量 → 堆 cell 表示
@@ -135,6 +148,19 @@ impl<'a> LoweringContext<'a> {
                         if let crate::ast::Type::Struct(sname, _) = &ast_ty {
                             if self.is_value_struct(sname) {
                                 value_chir = self.copy_struct_value_typed(value_chir, &ast_ty)?;
+                            } else if self.class_dispatch.iface_names.contains(sname.as_str()) {
+                                // w216a：`var b: I = a`（a 为值语义 struct，I 为接口）——
+                                // struct 赋值/绑定按值复制。此前接口变量直接别名原对象，
+                                // 经接口调用 mut 方法改到了原 struct（struct/mut.md：
+                                // `b.f()` 不应修改 `a`）。运行期接口值以「RTTI 头 +
+                                // 字段块」表示，复制整块即得到独立副本。
+                                if let crate::ast::Type::Struct(vn, _) = &value_chir.ty {
+                                    if self.is_value_struct(vn) {
+                                        let vty = value_chir.ty.clone();
+                                        value_chir =
+                                            self.copy_struct_value_typed(value_chir, &vty)?;
+                                    }
+                                }
                             }
                         }
                         // w58b：被局部函数按引用捕获的可变变量 → 堆 cell 表示
