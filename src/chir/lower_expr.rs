@@ -7206,7 +7206,26 @@ impl<'a> LoweringContext<'a> {
         CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int64, ValType::I64)
     }
 
-    fn tk_str_c(s: &str) -> CHIRExpr {
+    /// 编译期字面串 → **线性**串指针表达式（tk_ 内部表示）。
+    /// --gc 下字符串字面量的数据段是 passive（只供 `array.new_data` 读取），
+    /// 直接取地址得到的线性串未初始化（读出 len=0 的空串）。故先构 GC 字面量，
+    /// 再经 `__gc_str_to_linear` 拷入线性堆；默认路径仍直接取数据段地址。
+    fn tk_str_c(&self, s: &str) -> CHIRExpr {
+        if self.gc_string() {
+            let lit = CHIRExpr::new(
+                CHIRExprKind::String(s.to_string()),
+                Type::String,
+                self.str_val_ty(),
+            );
+            if let Some(&idx) = self.func_indices.get("__gc_str_to_linear") {
+                return CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: idx, args: vec![lit] },
+                    Type::String,
+                    ValType::I32,
+                );
+            }
+            return lit;
+        }
         CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, ValType::I32)
     }
 
@@ -7395,7 +7414,7 @@ impl<'a> LoweringContext<'a> {
             ValType::I32,
         );
         self.tk_make_obj(
-            Self::tk_str_c(""),
+            self.tk_str_c(""),
             arr,
             Self::tk_i32_c(0),
             Self::tk_i32_c(-1),
@@ -7438,7 +7457,7 @@ impl<'a> LoweringContext<'a> {
         }
         let elements: Vec<CHIRExpr> = toks
             .iter()
-            .map(|(k, t)| self.tk_pack(Self::tk_i32_c(*k as i64), Self::tk_str_c(t)))
+            .map(|(k, t)| self.tk_pack(Self::tk_i32_c(*k as i64), self.tk_str_c(t)))
             .collect();
         let arr = CHIRExpr::new(
             CHIRExprKind::ArrayLiteral { elements },
@@ -7448,7 +7467,7 @@ impl<'a> LoweringContext<'a> {
         let n = toks.len() as i64;
         if toks.is_empty() {
             return self.tk_make_obj(
-                Self::tk_str_c(&text),
+                self.tk_str_c(&text),
                 arr,
                 Self::tk_i32_c(0),
                 Self::tk_i32_c(-1),
@@ -7458,7 +7477,7 @@ impl<'a> LoweringContext<'a> {
         let first = toks.first().map(|x| x.0 as i64).unwrap_or(-1);
         let last = toks.last().map(|x| x.0 as i64).unwrap_or(-1);
         self.tk_make_obj(
-            Self::tk_str_c(&text),
+            self.tk_str_c(&text),
             arr,
             Self::tk_i32_c(n),
             Self::tk_i32_c(first),
@@ -7488,9 +7507,9 @@ impl<'a> LoweringContext<'a> {
         );
         let quoted = {
             let q1 = self
-                .tk_str_concat(Self::tk_str_c("\""), raw.clone())
-                .unwrap_or_else(|_| Self::tk_str_c(""));
-            self.tk_str_concat(q1, Self::tk_str_c("\""))
+                .tk_str_concat(self.tk_str_c("\""), raw.clone())
+                .unwrap_or_else(|_| self.tk_str_c(""));
+            self.tk_str_concat(q1, self.tk_str_c("\""))
                 .unwrap_or_else(|_| raw.clone())
         };
         let display = CHIRExpr::new(
@@ -7659,7 +7678,7 @@ impl<'a> LoweringContext<'a> {
         );
         let plain = self.tk_str_concat(ta.clone(), tb.clone())?;
         let spaced = {
-            let s1 = self.tk_str_concat(ta.clone(), Self::tk_str_c(" "))?;
+            let s1 = self.tk_str_concat(ta.clone(), self.tk_str_c(" "))?;
             self.tk_str_concat(s1, tb.clone())?
         };
         let text = CHIRExpr::new(
@@ -7835,7 +7854,7 @@ impl<'a> LoweringContext<'a> {
             ],
             ValType::I32,
         )?;
-        let with_zero = self.tk_str_concat(sub.clone(), Self::tk_str_c("0"))?;
+        let with_zero = self.tk_str_concat(sub.clone(), self.tk_str_c("0"))?;
         let text = CHIRExpr::new(
             CHIRExprKind::If {
                 cond: Box::new(dot_cond),
@@ -7891,8 +7910,8 @@ impl<'a> LoweringContext<'a> {
                 match ty {
                     Type::String => {
                         let s = self.insert_cast_if_needed(v, ValType::I32);
-                        let q1 = self.tk_str_concat(Self::tk_str_c("\""), s.clone())?;
-                        let disp = self.tk_str_concat(q1, Self::tk_str_c("\""))?;
+                        let q1 = self.tk_str_concat(self.tk_str_c("\""), s.clone())?;
+                        let disp = self.tk_str_concat(q1, self.tk_str_c("\""))?;
                         Ok(self.tk_scalar(s, disp, tk_id("STRING_LITERAL")))
                     }
                     Type::Bool => {
@@ -7936,7 +7955,7 @@ impl<'a> LoweringContext<'a> {
                             let s = self.tk_rt_call("__i64_to_str", vec![v], ValType::I32)?;
                             Ok(self.tk_scalar(s.clone(), s, tk_id("INTEGER_LITERAL")))
                         } else {
-                            let s = Self::tk_str_c("");
+                            let s = self.tk_str_c("");
                             Ok(self.tk_scalar(s.clone(), s, tk_id("IDENTIFIER")))
                         }
                     }
@@ -7989,7 +8008,7 @@ impl<'a> LoweringContext<'a> {
                 let v = self.lower_expr(e)?;
                 self.insert_cast_if_needed(v, ValType::I32)
             }
-            None => Self::tk_str_c(""),
+            None => self.tk_str_c(""),
         };
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let tmp = self.alloc_local_typed("__token_obj".into(), ValType::I32);
@@ -8135,12 +8154,16 @@ impl<'a> LoweringContext<'a> {
                             Type::Int32,
                         )))
                     }
-                    "value" => Some(Ok(Self::tk_cast_e(
-                        packed,
-                        ValType::I64,
-                        ValType::I32,
-                        Type::String,
-                    ))),
+                    "value" => {
+                        // 打包元素低 32 位是线性串指针；--gc 下 String 需 GC ref。
+                        let lin = Self::tk_cast_e(
+                            packed,
+                            ValType::I64,
+                            ValType::I32,
+                            Type::String,
+                        );
+                        Some(Ok(if self.gc_string() { self.gc_wrap_str(lin) } else { lin }))
+                    }
                     _ => None,
                 }
             }
@@ -8155,11 +8178,15 @@ impl<'a> LoweringContext<'a> {
                         Type::Int32,
                         ValType::I32,
                     ))),
-                    "value" => Some(Ok(CHIRExpr::new(
-                        CHIRExprKind::Load { ptr: Box::new(p), offset: 4, align: 2 },
-                        Type::String,
-                        ValType::I32,
-                    ))),
+                    "value" => {
+                        // Token.text 字段为线性串指针；--gc 下须桥接为 GC 串。
+                        let lin = CHIRExpr::new(
+                            CHIRExprKind::Load { ptr: Box::new(p), offset: 4, align: 2 },
+                            Type::String,
+                            ValType::I32,
+                        );
+                        Some(Ok(if self.gc_string() { self.gc_wrap_str(lin) } else { lin }))
+                    }
                     _ => None,
                 }
             }
@@ -8249,11 +8276,15 @@ impl<'a> LoweringContext<'a> {
             {
                 let o = self.lower_expr(object)?;
                 let o = self.insert_cast_if_needed(o, ValType::I32);
-                return Ok(CHIRExpr::new(
+                // Tokens 对象的 text 字段是线性串指针；--gc 下 String 值必须是
+                // GC 串 ref，须经 `__gc_linear_to_str` 桥接（否则 i32 流入
+                // `__gc_str_concat`/String 槽 → 非法 wasm）。
+                let lin = CHIRExpr::new(
                     CHIRExprKind::Load { ptr: Box::new(o), offset: 0, align: 2 },
                     Type::String,
                     ValType::I32,
-                ));
+                );
+                return Ok(if self.gc_string() { self.gc_wrap_str(lin) } else { lin });
             }
             Expr::MethodCall { object, method, args, named_args, .. }
                 if method == "toTokens"
@@ -12931,7 +12962,8 @@ impl<'a> LoweringContext<'a> {
                                 .or_else(|| self.type_ctx.functions.get(key.as_str()))
                                 .map(|sig| sig.params.iter().map(|p| match p {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                    t => t.to_wasm(),
+                                    // GC：Array<T_ref> 扩展方法的 this/形参为 GC typed ref。
+                                    t => self.gc_wasm_ty(t),
                                 }).collect())
                                 .unwrap_or_default()
                         };
@@ -12960,7 +12992,8 @@ impl<'a> LoweringContext<'a> {
                             .map(|rt| {
                                 let wt = match rt {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                    t => t.to_wasm(),
+                                    // GC：扩展方法返回值可能为 GC typed ref。
+                                    t => self.gc_wasm_ty(t),
                                 };
                                 (rt.clone(), wt)
                             })
@@ -13008,7 +13041,10 @@ impl<'a> LoweringContext<'a> {
                                             crate::ast::Type::Unit | crate::ast::Type::Nothing => {
                                                 ValType::I32
                                             }
-                                            t => t.to_wasm(),
+                                            // GC：Option<String> 的 this 为可空 typed ref，
+                                            // 须按 gc_wasm_ty 取表示（否则按 to_wasm 的 i32
+                                            // 插入 ref→i32 转换，生成非法 wasm）。
+                                            t => self.gc_wasm_ty(t),
                                         })
                                         .collect()
                                 })
@@ -13043,7 +13079,8 @@ impl<'a> LoweringContext<'a> {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => {
                                         ValType::I32
                                     }
-                                    t => t.to_wasm(),
+                                    // GC：扩展方法返回值可能为 GC typed ref。
+                                    t => self.gc_wasm_ty(t),
                                 };
                                 (rt.clone(), wt)
                             })
@@ -13104,14 +13141,14 @@ impl<'a> LoweringContext<'a> {
                                 .or_else(|| self.type_ctx.functions.get(resolved_key.as_str()))
                                 .map(|sig| sig.params.iter().map(|p| match p {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                    t => t.to_wasm(),
+                                    t => self.gc_wasm_ty(t),
                                 }).collect())
                                 .unwrap_or_default()
                         };
                         if let Some(rp) = &resolved_ext_param_ast_tys {
                             param_tys = rp.iter().map(|p| match p {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                t => self.gc_wasm_ty(t),
                             }).collect();
                         }
                         let mut recv = self.lower_expr(object)?;
@@ -13138,7 +13175,7 @@ impl<'a> LoweringContext<'a> {
                             Some(rt) => {
                                 let wt = match rt {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                    t => t.to_wasm(),
+                                    t => self.gc_wasm_ty(t),
                                 };
                                 (rt.clone(), wt)
                             }
@@ -13149,7 +13186,7 @@ impl<'a> LoweringContext<'a> {
                                 .map(|rt| {
                                     let wt = match rt {
                                         crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                        t => t.to_wasm(),
+                                        t => self.gc_wasm_ty(t),
                                     };
                                     (rt.clone(), wt)
                                 })
@@ -21822,7 +21859,7 @@ impl<'a> LoweringContext<'a> {
                             let full = self.tk_rt_call("__f64_to_str", vec![inner], ValType::I32)?;
                             let full_l = self.alloc_local_typed("__fmt_f".into(), ValType::I32);
                             let fg = || Self::tk_local_e(full_l, ValType::I32);
-                            let dot = Self::tk_str_c(".");
+                            let dot = self.tk_str_c(".");
                             let opt = self.tk_rt_call(
                                 "__str_index_of",
                                 vec![fg(), dot, Self::tk_i64_c(0)],
@@ -45248,6 +45285,9 @@ impl<'a> LoweringContext<'a> {
             ok(&arity).or_else(|| ok(&plain))
         };
         let mut cands: Vec<(i64, u32)> = Vec::new();
+        // GC（--gc）：候选类同时记录 GC struct 索引与继承深度，供 ref.test 链
+        // 派发。线性 path 仍用 class_type_id 读对象头。
+        let mut gc_cands: Vec<(usize, u32, u32)> = Vec::new();
         for (id, c) in self.class_dispatch.all_classes.iter().enumerate() {
             // 泛型模板不可实例化，运行期无其 type-id。
             if self.class_dispatch.generic_templates.contains(c) {
@@ -45258,6 +45298,14 @@ impl<'a> LoweringContext<'a> {
             }
             if let Some(fi) = lookup_static(self.func_indices, self.func_params, c) {
                 cands.push((class_type_id(id) as i64, fi));
+                if self.gc_types.enabled {
+                    if let Some(gidx) = self
+                        .gc_types
+                        .type_of(&crate::ast::Type::Struct(c.clone(), vec![]))
+                    {
+                        gc_cands.push((self.class_depth(c), gidx, fi));
+                    }
+                }
             }
         }
         // 静态类型为接口时，合并「实现该接口且带 RTTI 头的结构体」候选。
@@ -45300,7 +45348,7 @@ impl<'a> LoweringContext<'a> {
                 (crate::ast::Type::Unit, ValType::I32)
             }
             t => {
-                let w = t.to_wasm();
+                let w = self.gc_wasm_ty(&t);
                 (t, w)
             }
         };
@@ -45319,6 +45367,78 @@ impl<'a> LoweringContext<'a> {
         }
         // 多实现：以 `this` 对象头 type-id 分派。
         let is_unit_ret = matches!(ret_ty, crate::ast::Type::Unit | crate::ast::Type::Nothing);
+        // GC（--gc）：对象是 typed ref，头部的 field 0 是 vtable 槽（存 GC 类型
+        // 索引，且派生类实例不写本类线性 id），按线性偏移 load→i32 会把 ref 当
+        // 整数读（非法 wasm / 错误派发）。改用 wasm struct subtyping 的 ref.test
+        // 链：深派生类先测，最浅候选作无条件兜底。
+        let recv_ast = crate::ast::Type::Struct(static_cls.to_string(), vec![]);
+        let recv_wasm = self.gc_wasm_ty(&recv_ast);
+        if matches!(recv_wasm, ValType::Ref(_)) {
+            if !gc_cands.is_empty() {
+                let mut gcs = gc_cands;
+                gcs.sort_by(|a, b| b.0.cmp(&a.0)); // 深→浅
+                gcs.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2);
+                let recv = || {
+                    CHIRExpr::new(
+                        CHIRExprKind::Local(this_idx),
+                        recv_ast.clone(),
+                        recv_wasm,
+                    )
+                };
+                let mk_call = |fi: u32| {
+                    CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: fi, args: lowered.clone() },
+                        ret_ty.clone(),
+                        ret_wasm,
+                    )
+                };
+                let mut acc: CHIRExpr = if let Some(shallow) = gcs.last() {
+                    mk_call(shallow.2)
+                } else if is_unit_ret {
+                    CHIRExpr::new(
+                        CHIRExprKind::Block(crate::chir::CHIRBlock { stmts: vec![], result: None }),
+                        crate::ast::Type::Unit,
+                        ValType::I32,
+                    )
+                } else {
+                    self.chir_zero(ret_wasm)
+                };
+                for (_, gidx, fi) in gcs.iter().rev().skip(1) {
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::RefTest { expr: Box::new(recv()), heap_idx: *gidx },
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    );
+                    let then_block = crate::chir::CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(mk_call(*fi))),
+                    };
+                    let else_block = crate::chir::CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(acc)),
+                    };
+                    acc = CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(cond),
+                            then_block,
+                            else_block: Some(else_block),
+                        },
+                        ret_ty.clone(),
+                        ret_wasm,
+                    );
+                }
+                return Ok(Some(acc));
+            }
+            // 有候选但均非 GC 登记类（例如仅结构体实现者）：退化为首个候选的
+            // 静态调用，避免线性对象头读取把 ref 当 i32 生成非法模块。
+            if let Some(&fi) = distinct.first() {
+                return Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: lowered },
+                    ret_ty,
+                    ret_wasm,
+                )));
+            }
+        }
         let this_get = || {
             CHIRExpr::new(
                 CHIRExprKind::Local(this_idx),
