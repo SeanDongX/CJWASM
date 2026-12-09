@@ -446,6 +446,40 @@ fn cmd_compile(args: &[String]) {
         }
     }
 
+    // w203a：同包跨文件 private 顶层声明不可见（3.1(4)/11.1.3：private 顶层声明
+    // 仅在所在文件可见）。此前该判定只在 --check-packages 路径下运行，普通多文件
+    // 显式编译（11 章 complex-main 负例的默认路径）漏判，故此处无条件启用。
+    if multi_explicit && units.len() > 1 {
+        let priv_errs = pipeline::check_cross_file_private_top_level(&units);
+        if !priv_errs.is_empty() {
+            for e in &priv_errs {
+                eprintln!("语义错误: {}", e);
+            }
+            std::process::exit(1);
+        }
+        let member_errs = pipeline::check_cross_file_private_member_typed(&units);
+        if !member_errs.is_empty() {
+            for e in &member_errs {
+                eprintln!("语义错误: {}", e);
+            }
+            std::process::exit(1);
+        }
+        let unimported_errs = pipeline::check_cross_package_unimported_usage(&units);
+        if !unimported_errs.is_empty() {
+            for e in &unimported_errs {
+                eprintln!("语义错误: {}", e);
+            }
+            std::process::exit(1);
+        }
+        let import_missing = pipeline::check_unresolved_import_strict(&units);
+        if !import_missing.is_empty() {
+            for e in &import_missing {
+                eprintln!("语义错误: {}", e);
+            }
+            std::process::exit(1);
+        }
+    }
+
     // w164a：import 符号表门禁（多文件显式编译，合并前）。
     // 包 → public 导出声明集（含 public import 别名）与每包独立重载集：
     // - 通配 import 指向已声明包时，未定义标识符逐标识符判定（a11_02）；

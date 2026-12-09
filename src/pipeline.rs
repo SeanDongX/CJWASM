@@ -7664,12 +7664,23 @@ pub fn check_cross_file_private_top_level(units: &[(String, Program)]) -> Vec<St
     for (idx, (path, prog)) in units.iter().enumerate() {
         let pkg = pkg_of(prog).unwrap_or("").to_string();
         let mut called: Vec<String> = Vec::new();
+        // w203a：除裸调用外，还要收集裸变量引用（如 `Assert.equals(1, case12)`
+        // 里的 `case12`），否则对文件私有顶层 `let/var` 的跨文件读取漏判。
+        // 用 bare_refs_and_locals_in_body 排除形参/局部绑定，避免同名局部误报。
+        let mut local_names: HashSet<String> = HashSet::new();
         for f in &prog.functions {
             called.extend(crate::sema::order_call_names_in_body(&f.body));
+            let (refs, locals) = crate::sema::bare_refs_and_locals_in_body(&f.body, &f.params);
+            called.extend(refs);
+            local_names.extend(locals);
         }
         for c in &prog.classes {
             for m in &c.methods {
                 called.extend(crate::sema::order_call_names_in_body(&m.func.body));
+                let (refs, locals) =
+                    crate::sema::bare_refs_and_locals_in_body(&m.func.body, &m.func.params);
+                called.extend(refs);
+                local_names.extend(locals);
             }
             if let Some(init) = &c.init {
                 called.extend(crate::sema::order_call_names_in_body(&init.body));
@@ -7686,7 +7697,7 @@ pub fn check_cross_file_private_top_level(units: &[(String, Program)]) -> Vec<St
             if !seen.insert(name.clone()) {
                 continue;
             }
-            if local_decls[idx].contains(&name) {
+            if local_decls[idx].contains(&name) || local_names.contains(&name) {
                 continue;
             }
             if let Some(&decl_idx) = private_decls.get(&(pkg.clone(), name.clone())) {
@@ -7698,6 +7709,596 @@ pub fn check_cross_file_private_top_level(units: &[(String, Program)]) -> Vec<St
                 }
             }
         }
+    }
+    errors
+}
+
+/// w203a：同包跨文件访问他人类型的 private 成员（6.1.2.4(28) / 11.1.3）。
+///
+/// `private` 成员（字段/方法）仅在其类型定义内部可见。多文件同包编译时，若某
+/// 文件通过局部/顶层变量（类型可由构造调用静态确定）访问另一文件所定义类型的
+/// private 成员，cjc 报 `can not access field 'x'`。这里仅在接收者类型可静态确定
+/// （变量初值为该类型构造调用）时判定，避免对未知接收者误伤正例。
+pub fn check_cross_file_private_member_typed(units: &[(String, Program)]) -> Vec<String> {
+    use crate::ast::{Expr, Pattern, Stmt, Visibility};
+    use std::collections::{HashMap, HashSet};
+
+    // (类型名) -> (成员名 -> 是否 private)，以及类型 -> 定义文件下标。
+    let mut members: HashMap<String, HashMap<String, bool>> = HashMap::new();
+    let mut type_file: HashMap<String, usize> = HashMap::new();
+    let mut type_names: HashSet<String> = HashSet::new();
+    for (idx, (_, prog)) in units.iter().enumerate() {
+        for c in &prog.classes {
+            type_file.insert(c.name.clone(), idx);
+            type_names.insert(c.name.clone());
+            let e = members.entry(c.name.clone()).or_default();
+            for f in &c.fields {
+                e.insert(f.name.clone(), matches!(f.visibility, Visibility::Private));
+            }
+            for m in &c.methods {
+                let short = m.func.name.rsplit('.').next().unwrap_or(&m.func.name);
+                e.insert(short.to_string(), matches!(m.func.visibility, Visibility::Private));
+            }
+        }
+        for s in &prog.structs {
+            type_file.insert(s.name.clone(), idx);
+            type_names.insert(s.name.clone());
+            let e = members.entry(s.name.clone()).or_default();
+            for f in &s.fields {
+                e.insert(f.name.clone(), matches!(f.visibility, Visibility::Private));
+            }
+        }
+    }
+    if type_names.is_empty() {
+        return Vec::new();
+    }
+    // 构造调用 → 用户类型名（`T(...)` 且 T 是本编译单元声明的类型）。
+    fn ctor_type(e: &Expr, type_names: &HashSet<String>) -> Option<String> {
+        match e {
+            Expr::ConstructorCall { name, .. } | Expr::StructInit { name, .. } => {
+                if type_names.contains(name) {
+                    Some(name.clone())
+                } else {
+                    None
+                }
+            }
+            Expr::Call { name, .. } if type_names.contains(name) => Some(name.clone()),
+            _ => None,
+        }
+    }
+    let mut errors = Vec::new();
+    for (idx, (path, prog)) in units.iter().enumerate() {
+        // 收集本文件可静态确定类型的变量（顶层 + 各函数局部）。
+        let mut var_ty: HashMap<String, String> = HashMap::new();
+        for cd in &prog.constants {
+            if let Some(t) = ctor_type(&cd.init, &type_names) {
+                var_ty.insert(cd.name.clone(), t);
+            }
+        }
+        let mut local_tys: Vec<HashMap<String, String>> = Vec::new();
+        let mut scan_body = |body: &[Stmt], out: &mut HashMap<String, String>| {
+            for s in body {
+                if let Stmt::Let { pattern, value: init, .. }
+                | Stmt::Var { pattern, value: init, .. } = s
+                {
+                    if let Pattern::Binding(n) = pattern {
+                        if let Some(t) = ctor_type(init, &type_names) {
+                            out.insert(n.clone(), t);
+                        }
+                    }
+                }
+            }
+        };
+        for f in &prog.functions {
+            let mut m: HashMap<String, String> = HashMap::new();
+            scan_body(&f.body, &mut m);
+            local_tys.push(m);
+        }
+        for c in &prog.classes {
+            for m in &c.methods {
+                let mut mm: HashMap<String, String> = HashMap::new();
+                scan_body(&m.func.body, &mut mm);
+                local_tys.push(mm);
+            }
+        }
+        // 扫描成员访问：`v.field` / `v.method(...)`。
+        let mut reported: HashSet<String> = HashSet::new();
+        let mut check_expr = |e: &Expr| {
+            let (obj, member, is_call) = match e {
+                Expr::Field { object, field } => (object.as_ref(), field.as_str(), false),
+                Expr::MethodCall { object, method, .. } => (object.as_ref(), method.as_str(), true),
+                _ => return,
+            };
+            let ty = match obj {
+                Expr::Var(v) => var_ty
+                    .get(v)
+                    .or_else(|| local_tys.iter().find_map(|m| m.get(v)))
+                    .cloned(),
+                other => ctor_type(other, &type_names),
+            };
+            let Some(ty) = ty else { return };
+            let Some(&def_idx) = type_file.get(&ty) else { return };
+            if def_idx == idx {
+                return;
+            }
+            let is_priv = members
+                .get(&ty)
+                .and_then(|m| m.get(member))
+                .copied()
+                .unwrap_or(false);
+            if !is_priv {
+                return;
+            }
+            let key = format!("{}::{}", ty, member);
+            if reported.insert(key) {
+                errors.push(format!(
+                    "跨文件访问类型 '{}' 的私有成员 '{}'（{}：private 成员仅在类型定义内可见，cjc: can not access {} '{}'）",
+                    ty,
+                    member,
+                    path,
+                    if is_call { "member method" } else { "field" },
+                    member
+                ));
+            }
+        };
+        for f in &prog.functions {
+            crate::sema::walk_stmts(&f.body, &mut check_expr);
+        }
+        for c in &prog.classes {
+            for m in &c.methods {
+                crate::sema::walk_stmts(&m.func.body, &mut check_expr);
+            }
+            if let Some(init) = &c.init {
+                crate::sema::walk_stmts(&init.body, &mut check_expr);
+            }
+            for init in &c.inits {
+                crate::sema::walk_stmts(&init.body, &mut check_expr);
+            }
+        }
+        for cd in &prog.constants {
+            crate::sema::walk_expr(&cd.init, &mut check_expr);
+        }
+    }
+    errors
+}
+
+/// w203a：跨包**未导入**名字的使用（11(2) / 11.1.3：包成员须显式导入后方可使用）。
+///
+/// 扁平合并把各包顶层名放进同一命名空间，导致主包裸引用依赖包成员即便未 import
+/// 也能解析。cjc 对此报 `undeclared identifier`。本检查在合并前按文件计算：
+///   - 同包（含同包其它文件）顶层名、import 显式绑定的名字为可见；
+///   - 通配 import 已声明包 → 该包 public 导出名可见；
+///   - 否则若裸引用名恰是**另一个非 std 用户包**的顶层声明 → 报未导入；
+///   - `pkg.member` 形态：若 `pkg` 是已声明包名但未通过 `import pkg` 绑定为包
+///     标识符（通配 `import pkg.*` 不绑定包名）→ 报未导入（cjc: undeclared identifier）。
+///
+/// 仅统计非厂商（std/utils/…）用户包，避免把 prelude/std 名字当依赖成员误伤正例。
+pub fn check_cross_package_unimported_usage(units: &[(String, Program)]) -> Vec<String> {
+    use crate::ast::{Expr, Stmt};
+    use std::collections::{HashMap, HashSet};
+
+    fn is_vendor(pkg: &str) -> bool {
+        matches!(
+            pkg.split('.').next().unwrap_or(""),
+            "std" | "utils" | "sys" | "os" | "shutil" | "random" | "unittest"
+        )
+    }
+    fn pkg_key(p: &Program) -> Option<String> {
+        match p.package_name.as_deref() {
+            None | Some("") | Some("default") => None,
+            Some(x) => Some(x.to_string()),
+        }
+    }
+
+    // 每个非厂商用户包的顶层声明名（任意可见性）与 public 导出名。
+    let mut all_names: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut exports: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut declared: HashSet<String> = HashSet::new();
+    for (_, prog) in units {
+        let Some(pkg) = pkg_key(prog) else { continue };
+        if is_vendor(&pkg) {
+            continue;
+        }
+        declared.insert(pkg.clone());
+        let names = all_names.entry(pkg.clone()).or_default();
+        let ex = exports.entry(pkg.clone()).or_default();
+        for f in &prog.functions {
+            if f.name.contains('.') || f.name.contains("::") {
+                continue;
+            }
+            names.insert(f.name.clone());
+            if f.visibility == crate::ast::Visibility::Public {
+                ex.insert(f.name.clone());
+            }
+        }
+        for c in &prog.classes {
+            names.insert(c.name.clone());
+            if c.visibility == crate::ast::Visibility::Public {
+                ex.insert(c.name.clone());
+            }
+        }
+        for s in &prog.structs {
+            names.insert(s.name.clone());
+            if s.visibility == crate::ast::Visibility::Public {
+                ex.insert(s.name.clone());
+            }
+        }
+        for e in &prog.enums {
+            names.insert(e.name.clone());
+            if e.visibility == crate::ast::Visibility::Public {
+                ex.insert(e.name.clone());
+                for v in &e.variants {
+                    ex.insert(v.name.clone());
+                    names.insert(v.name.clone());
+                }
+            }
+        }
+        for i in &prog.interfaces {
+            names.insert(i.name.clone());
+            if i.visibility == crate::ast::Visibility::Public {
+                ex.insert(i.name.clone());
+            }
+        }
+        for cd in &prog.constants {
+            names.insert(cd.name.clone());
+            if cd.visibility == crate::ast::Visibility::Public {
+                ex.insert(cd.name.clone());
+            }
+        }
+        for (n, _) in &prog.type_aliases {
+            names.insert(n.clone());
+            ex.insert(n.clone());
+        }
+    }
+    if declared.is_empty() {
+        return Vec::new();
+    }
+
+    let mut errors = Vec::new();
+    for (_, prog) in units {
+        let cur = pkg_key(prog);
+        if let Some(p) = &cur {
+            if is_vendor(p) {
+                continue;
+            }
+        }
+        // 同包（含同包其它文件）顶层名。
+        let mut visible: HashSet<String> = HashSet::new();
+        if let Some(p) = &cur {
+            if let Some(n) = all_names.get(p) {
+                visible.extend(n.iter().cloned());
+            }
+        }
+        for (_, other) in units {
+            if pkg_key(other) == cur {
+                visible.extend(top_level_decl_names(other));
+            }
+        }
+        // 本文件该文件内的顶层声明名（其自身可见）。
+        visible.extend(top_level_decl_names(prog));
+        // import 绑定与通配可见性；同时收集包标识符绑定。
+        // w203a：同包其它文件的 import 绑定在包内同样可见（`internal import p2.x`
+        // 在包内其它文件可直接用 x），故一并纳入。
+        let mut bound_pkg: HashSet<String> = HashSet::new();
+        let same_pkg_progs: Vec<&Program> = units
+            .iter()
+            .filter(|(_, p)| pkg_key(p) == cur)
+            .map(|(_, p)| p)
+            .collect();
+        for sp in &same_pkg_progs {
+            for imp in &sp.imports {
+                if imp.wildcard {
+                    let pkg = imp.module_path.join(".");
+                    if declared.contains(&pkg) {
+                        if let Some(e) = exports.get(&pkg) {
+                            visible.extend(e.iter().cloned());
+                        }
+                    }
+                    continue;
+                }
+                match &imp.items {
+                    Some(items) => {
+                        for it in items {
+                            if let Some(pre) = it.strip_suffix(".*") {
+                                if declared.contains(pre) {
+                                    if let Some(e) = exports.get(pre) {
+                                        visible.extend(e.iter().cloned());
+                                    }
+                                }
+                            } else if let Some(seg) = it.rsplit('.').next() {
+                                if !seg.is_empty() && seg != "*" {
+                                    visible.insert(seg.to_string());
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        // `import a.b` 中 a.b 为已声明包 → 绑定末段 b 为包标识符；
+                        // 其余（`import p.X`）绑定成员名 X / 别名。
+                        let full = imp.module_path.join(".");
+                        if declared.contains(&full) {
+                            if let Some(last) = imp.module_path.last() {
+                                bound_pkg.insert(imp.alias.clone().unwrap_or_else(|| last.clone()));
+                            }
+                        } else if let Some(last) = imp.module_path.last() {
+                            visible.insert(imp.alias.clone().unwrap_or_else(|| last.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        // 其它用户包的名字（用于判定“未导入即引用”）。
+        let mut foreign_names: HashSet<String> = HashSet::new();
+        for (p, n) in &all_names {
+            if Some(p) != cur.as_ref() {
+                foreign_names.extend(n.iter().cloned());
+            }
+        }
+        let mut reported: HashSet<String> = HashSet::new();
+
+        let mut check_expr = |e: &Expr, errors: &mut Vec<String>| {
+            // 仅裸调用名（`foo(...)`）：值位置裸名（`g is T`、实参）可能来自
+            // 隐式 this 成员作用域或局部，交给既有保守检查，避免误伤正例。
+            let bare = match e {
+                Expr::Call { name, .. } if !name.contains('.') => Some(name.as_str()),
+                _ => None,
+            };
+            if let Some(n) = bare {
+                if n.chars().next().map_or(false, |c| c.is_uppercase()) {
+                    return;
+                }
+                if visible.contains(n) {
+                    return;
+                }
+                if foreign_names.contains(n) && reported.insert(n.to_string()) {
+                    errors.push(format!(
+                        "未声明/未导入的标识符 '{}'（11(2)：包成员须显式导入后方可使用，cjc: undeclared identifier '{}'）",
+                        n, n
+                    ));
+                }
+                return;
+            }
+            // 包限定 `pkg.member`：pkg 已声明但未绑定为包标识符。
+            let obj = match e {
+                Expr::Field { object, .. } => object.as_ref(),
+                Expr::MethodCall { object, .. } => object.as_ref(),
+                _ => return,
+            };
+            if let Expr::Var(p) = obj {
+                if p.chars().next().map_or(false, |c| c.is_uppercase()) {
+                    return;
+                }
+                if visible.contains(p)
+                    || bound_pkg.contains(p)
+                    || !declared.contains(p)
+                {
+                    return;
+                }
+                if reported.insert(p.clone()) {
+                    errors.push(format!(
+                        "未声明的包标识符 '{}'（11.1.3(15)：`import {0}.*` 不绑定包名，须 `import {0}` 才能以 {0}.x 访问，cjc: undeclared identifier '{0}'）",
+                        p
+                    ));
+                }
+            }
+        };
+        for f in &prog.functions {
+            crate::sema::walk_stmts(&f.body, &mut |e| check_expr(e, &mut errors));
+        }
+    }
+    errors
+}
+
+/// w203a：显式导入项在**已声明用户包**中必须真实存在（11.1.3(10)/11.1.3.5）。
+///
+/// 与 `check_unresolved_declared_import` 不同，这里不依赖“≥2 个非默认包”的旧门限
+/// （单 aux 包 + 默认主包也判定），并支持模块前缀路径（`import mod.pkg.X`：
+/// 取最长已声明包后缀 `pkg` 作为目标包）。为避免误伤宏包/未建模声明，跳过宏包
+/// 与 std 厂商包；仅当目标名既不在声明集也不在导出集中时报告。
+pub fn check_unresolved_import_strict(units: &[(String, Program)]) -> Vec<String> {
+    use std::collections::HashSet;
+
+    fn is_vendor(pkg: &str) -> bool {
+        matches!(
+            pkg.split('.').next().unwrap_or(""),
+            "std" | "utils" | "sys" | "os" | "shutil" | "random" | "unittest"
+        )
+    }
+    // 已声明用户包 → (全部声明名, public 导出名)。
+    let mut decls: std::collections::HashMap<String, HashSet<String>> =
+        std::collections::HashMap::new();
+    let mut exports: std::collections::HashMap<String, HashSet<String>> =
+        std::collections::HashMap::new();
+    let mut macro_pkgs: HashSet<String> = HashSet::new();
+    // 含 public import（再导出）的包：其导出面经传递闭包可能引入本函数未建模
+    // 的名字，为避免误判，跳过对这些包的“导入项存在性”检查。
+    let mut reexport_pkgs: HashSet<String> = HashSet::new();
+    for (_, prog) in units {
+        let Some(pkg) = prog.package_name.as_deref() else { continue };
+        if pkg.is_empty() || pkg == "default" || is_vendor(pkg) {
+            continue;
+        }
+        if prog.attr_meta.is_macro_package {
+            macro_pkgs.insert(pkg.to_string());
+        }
+        if prog
+            .imports
+            .iter()
+            .any(|imp| imp.visibility == crate::ast::Visibility::Public)
+        {
+            reexport_pkgs.insert(pkg.to_string());
+        }
+        let d = decls.entry(pkg.to_string()).or_default();
+        let e = exports.entry(pkg.to_string()).or_default();
+        for f in &prog.functions {
+            if f.name.contains('.') || f.name.contains("::") {
+                continue;
+            }
+            d.insert(f.name.clone());
+            if f.visibility == crate::ast::Visibility::Public {
+                e.insert(f.name.clone());
+            }
+        }
+        for c in &prog.classes {
+            d.insert(c.name.clone());
+            if c.visibility == crate::ast::Visibility::Public {
+                e.insert(c.name.clone());
+            }
+        }
+        for s in &prog.structs {
+            d.insert(s.name.clone());
+            if s.visibility == crate::ast::Visibility::Public {
+                e.insert(s.name.clone());
+            }
+        }
+        for en in &prog.enums {
+            d.insert(en.name.clone());
+            if en.visibility == crate::ast::Visibility::Public {
+                e.insert(en.name.clone());
+                for v in &en.variants {
+                    e.insert(v.name.clone());
+                    d.insert(v.name.clone());
+                }
+            }
+        }
+        for i in &prog.interfaces {
+            d.insert(i.name.clone());
+            if i.visibility == crate::ast::Visibility::Public {
+                e.insert(i.name.clone());
+            }
+        }
+        for cd in &prog.constants {
+            d.insert(cd.name.clone());
+            if cd.visibility == crate::ast::Visibility::Public {
+                e.insert(cd.name.clone());
+            }
+        }
+        for (n, _) in &prog.type_aliases {
+            d.insert(n.clone());
+            e.insert(n.clone());
+        }
+        // public import 再导出名（别名）。
+        for imp in &prog.imports {
+            if imp.visibility != crate::ast::Visibility::Public {
+                continue;
+            }
+            if let Some(alias) = &imp.alias {
+                e.insert(alias.clone());
+            }
+            if let Some(items) = &imp.items {
+                for it in items {
+                    if let Some(seg) = it.rsplit('.').next() {
+                        if !seg.is_empty() && seg != "*" {
+                            e.insert(seg.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 最长已声明包后缀匹配（模块名前缀可省略：`mod.pkg` → `pkg`）。
+    let find_pkg = |segs: &[&str]| -> Option<String> {
+        for start in 0..segs.len() {
+            let p = segs[start..].join(".");
+            if decls.contains_key(&p) {
+                return Some(p);
+            }
+        }
+        None
+    };
+    let mut errors = Vec::new();
+    for (_, prog) in units {
+        let own = prog.package_name.as_deref().unwrap_or("");
+        let mut reported: HashSet<(String, String)> = HashSet::new();
+        let mut check = |pkg: &str, name: &str, errors: &mut Vec<String>| {
+            if name.is_empty() || name == "*" || name.contains('*') {
+                return;
+            }
+            if macro_pkgs.contains(pkg) || reexport_pkgs.contains(pkg) {
+                return;
+            }
+            let ok = decls.get(pkg).map_or(false, |d| d.contains(name))
+                || exports.get(pkg).map_or(false, |e| e.contains(name));
+            if ok {
+                return;
+            }
+            // 名字本身可能是子包路径段（`import p.sub` 且 p.sub 是包）——已在上层跳过。
+            if reported.insert((pkg.to_string(), name.to_string())) {
+                errors.push(format!(
+                    "包 '{}' 中不存在导入的声明 '{}'（11.1.3(10)，cjc: '{}' is not accessible in package '{}'）",
+                    pkg, name, name, pkg
+                ));
+            }
+        };
+        for imp in &prog.imports {
+            if imp.wildcard {
+                continue;
+            }
+            // 厂商前缀（std.*/utils.*…）不参与（避免 `std.time.X` 误对齐用户包 time）。
+            if imp
+                .module_path
+                .first()
+                .map_or(false, |s| is_vendor(s))
+            {
+                continue;
+            }
+            // 分组导入的别名（`import p.{X as Y}` 的 Y）不是包成员，跳过。
+            let grouped_aliases: HashSet<String> = imp
+                .alias
+                .as_deref()
+                .map(|enc| {
+                    enc.split('\u{2}')
+                        .filter_map(|pair| pair.split('\u{1}').nth(1))
+                        .map(|s| s.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            match &imp.items {
+                Some(items) => {
+                    for it in items {
+                        if it.contains('*') || grouped_aliases.contains(it) {
+                            continue;
+                        }
+                        // 全路径 = 模块前缀 ++ 分组项路径。
+                        let mut segs: Vec<&str> = imp
+                            .module_path
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect();
+                        segs.extend(it.split('.'));
+                        if segs.len() < 2 {
+                            continue;
+                        }
+                        let full = segs.join(".");
+                        if decls.contains_key(&full) {
+                            continue; // 包导入
+                        }
+                        let pre = &segs[..segs.len() - 1];
+                        if let Some(pkg) = find_pkg(pre) {
+                            let name = segs[segs.len() - 1];
+                            check(&pkg, name, &mut errors);
+                        }
+                    }
+                }
+                None => {
+                    // module_path 形：末段是成员名，其前缀取最长已声明包后缀。
+                    if imp.module_path.len() < 2 {
+                        continue;
+                    }
+                    let full = imp.module_path.join(".");
+                    if decls.contains_key(&full) {
+                        continue; // 包绑定
+                    }
+                    let pre = &imp.module_path[..imp.module_path.len() - 1];
+                    let pre_refs: Vec<&str> = pre.iter().map(|s| s.as_str()).collect();
+                    if let Some(pkg) = find_pkg(&pre_refs) {
+                        let name = imp.module_path.last().unwrap();
+                        check(&pkg, name, &mut errors);
+                    }
+                }
+            }
+        }
+        let _ = own;
     }
     errors
 }
