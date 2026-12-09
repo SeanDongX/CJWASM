@@ -5186,7 +5186,7 @@ fn check_struct_type_rules(
             }
             let value = static_expr_ty(d);
             // w133a：Rune 字段默认值允许 1 字符字符串字面量隐式转 Rune。
-            let rune_char_lit = matches!(target, Ty::Rune) && is_single_char_string_literal(d);
+            let rune_char_lit = matches!(target, Ty::Rune | Ty::UInt8) && is_single_char_string_literal(d);
             if target.is_concrete() && value.is_definite() && !compatible(&target, &value)
                 && !rune_char_lit
             {
@@ -5498,7 +5498,7 @@ fn check_class_field_defaults(
                 continue;
             }
             let value = static_expr_ty(d);
-            let rune_char_lit = matches!(target, Ty::Rune) && is_single_char_string_literal(d);
+            let rune_char_lit = matches!(target, Ty::Rune | Ty::UInt8) && is_single_char_string_literal(d);
             if value.is_definite() && value.is_prim() && !compatible(&target, &value)
                 && !rune_char_lit
             {
@@ -11392,7 +11392,7 @@ impl<'a> Checker<'a> {
                             // w133a：带 Rune 标注的初始化允许 1 字符字符串字面量
                             // 隐式转 Rune（cjc 1.0.5 三处惰性上下文之一）。
                             let rune_char_lit =
-                                matches!(ann, Ty::Rune) && is_single_char_string_literal(value);
+                                matches!(ann, Ty::Rune | Ty::UInt8) && is_single_char_string_literal(value);
                             if !rune_char_lit {
                                 self.check_assignable(ann, &value_ty, "变量初始化");
                             }
@@ -11567,7 +11567,7 @@ impl<'a> Checker<'a> {
                             // w133a：带 Rune 标注的初始化允许 1 字符字符串字面量
                             // 隐式转 Rune（cjc 1.0.5 三处惰性上下文之一）。
                             let rune_char_lit =
-                                matches!(ann, Ty::Rune) && is_single_char_string_literal(value);
+                                matches!(ann, Ty::Rune | Ty::UInt8) && is_single_char_string_literal(value);
                             if !rune_char_lit {
                                 self.check_assignable(ann, &value_ty, "变量初始化");
                             }
@@ -11640,7 +11640,7 @@ impl<'a> Checker<'a> {
                 }
                 if let Some(ann) = ann_ty.as_ref() {
                     // w133a：Rune 标注的 const 初始化允许 1 字符字符串字面量隐式转 Rune。
-                    if !(matches!(ann, Ty::Rune) && is_single_char_string_literal(value)) {
+                    if !(matches!(ann, Ty::Rune | Ty::UInt8) && is_single_char_string_literal(value)) {
                         self.check_assignable(ann, &value_ty, "常量初始化");
                     }
                     self.check_literal_range(ann, value);
@@ -13146,7 +13146,7 @@ impl<'a> Checker<'a> {
         let explicit_ann = !matches!(ann, Ty::Int64 | Ty::Unknown);
         // w133a：Rune 标注 + 1 字符字符串字面量是 cjc 1.0.5 允许的隐式转换
         //（`let r: Rune = 'a'` / `= "a"`），不按字符串字面量类别冲突处理。
-        let rune_char_lit = matches!(ann, Ty::Rune) && is_single_char_string_literal(v);
+        let rune_char_lit = matches!(ann, Ty::Rune | Ty::UInt8) && is_single_char_string_literal(v);
         if ann.is_float() && is_int_lit {
             self.err(format!(
                 "变量初始化类型不匹配: 浮点类型 {} 不能用整数字面量初始化（4.1(1)）",
@@ -13395,7 +13395,7 @@ impl<'a> Checker<'a> {
                     }
                     // w133a：对 Rune 左值的再赋值允许 1 字符字符串字面量隐式转 Rune
                     // （cjc 1.0.5 三处惰性上下文之一）。其余 String 值仍按类型拒收。
-                    let rune_char_lit = matches!(info.ty, Ty::Rune)
+                    let rune_char_lit = matches!(info.ty, Ty::Rune | Ty::UInt8)
                         && value_expr.map_or(false, is_single_char_string_literal);
                     if !rune_char_lit {
                         self.check_assignable(&info.ty, value_ty, "赋值");
@@ -22327,7 +22327,7 @@ impl<'a> Checker<'a> {
                 // w133a：主体为 Rune 时允许 1 字符字符串字面量模式隐式转 Rune
                 // （cjc 1.0.5 三处惰性上下文之一，如 `match (r: Rune) { case 'a' }`）。
                 // 反向（String 主体 + `case r'a'`）不转换，仍按类型不一致拒收。
-                let rune_char_lit = matches!(sel, Ty::Rune) && literal_is_single_char_string(lit);
+                let rune_char_lit = matches!(sel, Ty::Rune | Ty::UInt8) && literal_is_single_char_string(lit);
                 if !compatible(sel, &lt) && !rune_char_lit {
                     self.err(format!(
                         "常量模式的字面量类型 {} 与选择子类型 {} 不一致（4.4.1.1(2)）",

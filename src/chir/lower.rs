@@ -2109,6 +2109,7 @@ fn lower_program_with(
                 .iter()
                 .any(|i| i.body.iter().any(|s| ctor_delegation_of(s).is_some()));
             let mut ancestor_has_init_body = false;
+            let mut ancestor_has_field_defaults = false;
             let mut cur = c.extends.clone();
             let mut guard = 0;
             while let Some(pn) = cur {
@@ -2121,6 +2122,9 @@ fn lower_program_with(
                         if ctor_inits(p).iter().any(|i| !i.body.is_empty()) {
                             ancestor_has_init_body = true;
                         }
+                        if p.fields.iter().any(|f| !f.is_static && f.default.is_some()) {
+                            ancestor_has_field_defaults = true;
+                        }
                         cur = p.extends.clone();
                     }
                     None => break,
@@ -2131,8 +2135,14 @@ fn lower_program_with(
             // 把「每层都有字段默认值」的多级链（b90_a4：Leaf/Mid 均有 `var x = n`）
             // 全部排除在模型外，回退到 w89b 的「内联祖先字段但丢弃祖先 init 体」
             // 路径，导致静态 var 自增不执行（counter 恒 0）。
+            // w214a：显式 init 且未写 super() 的子类同样必须进入模型——官方文档
+            // `class B <: A { var x = foo(0); init() { x = foo(1) } }` 的构造顺序为
+            // 「子类字段 → 父类字段/init 体 → 子类 init 体」；旧简单路径只写子类
+            // 字段、从不执行父类 init 体/字段默认值（缺 "I'm A"、父字段恒 0）。
             let needs_default = inits.is_empty() && ancestor_has_init_body;
-            if has_deleg || needs_default {
+            let needs_implicit_super =
+                !inits.is_empty() && (ancestor_has_init_body || ancestor_has_field_defaults);
+            if has_deleg || needs_default || needs_implicit_super {
                 set.insert(c.name.clone());
             }
         }

@@ -254,6 +254,67 @@ impl Parser {
         Ok(left)
     }
 
+    /// w214a：把 `if (let p <- e && let q <- f || guard)` 的条件项脱糖为嵌套
+    /// `IfLet`/`If`。`&&` 结合更紧：同组按 `&&` 自左向右嵌套，失败落到本组的
+    /// else（对于 `||` 即下一组，末组则为整体 else）；`||` 失败继续下一组，
+    /// 成功则执行 then 分支。
+    fn build_if_let_chain(
+        terms: &[(crate::ast::BinOp, Option<crate::ast::Pattern>, Expr)],
+        then_b: Box<Expr>,
+        else_b: Option<Box<Expr>>,
+    ) -> Expr {
+        let mut groups: Vec<Vec<usize>> = vec![vec![0]];
+        for i in 1..terms.len() {
+            if matches!(terms[i].0, crate::ast::BinOp::LogicalOr) {
+                groups.push(vec![i]);
+            } else {
+                groups.last_mut().unwrap().push(i);
+            }
+        }
+        Self::build_if_let_or_groups(terms, &groups, then_b, else_b)
+    }
+
+    fn build_if_let_or_groups(
+        terms: &[(crate::ast::BinOp, Option<crate::ast::Pattern>, Expr)],
+        groups: &[Vec<usize>],
+        then_b: Box<Expr>,
+        else_b: Option<Box<Expr>>,
+    ) -> Expr {
+        if groups.len() == 1 {
+            return Self::build_if_let_and_group(terms, &groups[0], then_b, else_b);
+        }
+        let rest =
+            Self::build_if_let_or_groups(terms, &groups[1..], then_b.clone(), else_b.clone());
+        Self::build_if_let_and_group(terms, &groups[0], then_b, Some(Box::new(rest)))
+    }
+
+    fn build_if_let_and_group(
+        terms: &[(crate::ast::BinOp, Option<crate::ast::Pattern>, Expr)],
+        idxs: &[usize],
+        then_b: Box<Expr>,
+        else_b: Option<Box<Expr>>,
+    ) -> Expr {
+        if idxs.is_empty() {
+            return *then_b;
+        }
+        let (_, pat, subject) = &terms[idxs[0]];
+        let rest =
+            Self::build_if_let_and_group(terms, &idxs[1..], then_b, else_b.clone());
+        match pat {
+            Some(p) => Expr::IfLet {
+                pattern: p.clone(),
+                expr: Box::new(subject.clone()),
+                then_branch: Box::new(rest),
+                else_branch: else_b,
+            },
+            None => Expr::If {
+                cond: Box::new(subject.clone()),
+                then_branch: Box::new(rest),
+                else_branch: else_b,
+            },
+        }
+    }
+
     /// 解析逻辑或 (||)
     pub(crate) fn parse_logical_or(&mut self) -> Result<Expr, ParseErrorAt> {
         let mut left = self.parse_logical_and()?;
@@ -2119,7 +2180,18 @@ impl Parser {
                 self.parse_string_or_interpolated(s)
             }
             Some(Token::MultiLineStringLit(s)) => self.parse_multiline_string(s),
-            Some(Token::RawStringLit(s)) | Some(Token::HashRawStringLit(s)) | Some(Token::SingleQuoteStringLit(s)) => {
+            Some(Token::RawStringLit(s)) => {
+                // w214a：仓颉的 `r"x"` 是 Rune 字面量（官方 characters.md 用
+                // `let b: Rune = r"b"`；cjc 对多字符报 "rune literal may only
+                // contain one character"）。此前按原始字符串处理成 String，
+                // 使 `f(r"C")` 实参类型不匹配。单字符按 Rune、其余保守保留 String。
+                let mut it = s.chars();
+                match (it.next(), it.next()) {
+                    (Some(c), None) => Ok(Expr::Rune(c)),
+                    _ => Ok(Expr::String(s)),
+                }
+            }
+            Some(Token::HashRawStringLit(s)) | Some(Token::SingleQuoteStringLit(s)) => {
                 Ok(Expr::String(s))
             }
             // Option/Result 构造器（允许 Some(e1,e2,...) 解析为 Some(Tuple(...))）
@@ -3325,8 +3397,40 @@ impl Parser {
                         ));
                     }
                     self.advance();
-                    // cjc: if (let pattern <- expr && extra_cond && ...) — 用 parse_expr 消费完整条件
-                    let expr = Box::new(self.parse_expr()?);
+                    // w214a：cjc 允许 `if (let p <- e && let q <- f || g > 1)` 形态——
+                    // 条件由若干 let 模式项与布尔项按 && / || 组合。主体表达式按
+                    // `parse_bitwise_or` 解析（低于 &&/|| 的优先级），以免把后续
+                    // `&& let` 当作二元表达式右操作数。先收集条件项，再在解析完
+                    // then/else 块后脱糖为嵌套 IfLet/If。
+                    let first_subject = self.parse_bitwise_or()?;
+                    let mut terms: Vec<(crate::ast::BinOp, Option<crate::ast::Pattern>, Expr)> =
+                        vec![(crate::ast::BinOp::LogicalAnd, Some(pattern), first_subject)];
+                    loop {
+                        let op = if self.check(&Token::AndAnd) {
+                            crate::ast::BinOp::LogicalAnd
+                        } else if self.check(&Token::OrOr) {
+                            crate::ast::BinOp::LogicalOr
+                        } else {
+                            break;
+                        };
+                        self.advance();
+                        if self.check(&Token::Let) {
+                            self.advance();
+                            let p = self.parse_pattern()?;
+                            if !self.check(&Token::Assign) && !self.check(&Token::LeftArrow) {
+                                return self.bail(ParseError::UnexpectedToken(
+                                    self.peek().cloned().unwrap_or(Token::Assign),
+                                    "`=` 或 `<-`".to_string(),
+                                ));
+                            }
+                            self.advance();
+                            let e = self.parse_bitwise_or()?;
+                            terms.push((op, Some(p), e));
+                        } else {
+                            let e = self.parse_bitwise_or()?;
+                            terms.push((op, None, e));
+                        }
+                    }
                     self.expect(Token::RParen)?;
                     self.expect(Token::LBrace)?;
                     let then_stmts = self.parse_stmts()?;
@@ -3375,12 +3479,7 @@ impl Parser {
                     } else {
                         None
                     };
-                    Ok(Expr::IfLet {
-                        pattern,
-                        expr,
-                        then_branch: then_expr,
-                        else_branch,
-                    })
+                    Ok(Self::build_if_let_chain(&terms, then_expr, else_branch))
                 } else if is_let {
                     self.advance();
                     let pattern = self.parse_pattern()?;
@@ -3522,8 +3621,14 @@ impl Parser {
                 Ok(Expr::Match { expr, arms })
             }
             // P5.1: spawn { block } — 单线程桩实现
+            // w214a：仓颉文档写法 `spawn { => ... }` 的 `{ ... }` 是无参 λ 字面量，
+            // `=>` 是 λ 参数分隔符。此前按普通语句块解析，遇到 `=>` 报
+            // "意外的 token: FatArrow"（concurrency 文档 6 个示例无法编译）。
             Some(Token::Spawn) => {
                 self.expect(Token::LBrace)?;
+                if self.check(&Token::FatArrow) {
+                    self.advance();
+                }
                 let body = self.parse_stmts()?;
                 self.expect(Token::RBrace)?;
                 Ok(Expr::Spawn { body })
@@ -3881,7 +3986,15 @@ impl Parser {
                 self.parse_string_or_interpolated(s)?
             }
             Some(Token::MultiLineStringLit(s)) => self.parse_multiline_string(s)?,
-            Some(Token::RawStringLit(s)) | Some(Token::HashRawStringLit(s)) | Some(Token::SingleQuoteStringLit(s)) => Expr::String(s),
+            Some(Token::RawStringLit(s)) => {
+                // w214a：`r"x"` 是 Rune 字面量（同 parse_primary 处的说明）。
+                let mut it = s.chars();
+                match (it.next(), it.next()) {
+                    (Some(c), None) => Expr::Rune(c),
+                    _ => Expr::String(s),
+                }
+            }
+            Some(Token::HashRawStringLit(s)) | Some(Token::SingleQuoteStringLit(s)) => Expr::String(s),
             Some(Token::Ident(name)) => {
                 // 泛型实参形式的主体：match (A<Bool>)
                 if self.check(&Token::Lt) {
