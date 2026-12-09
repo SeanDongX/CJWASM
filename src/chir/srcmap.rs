@@ -44,6 +44,46 @@ pub fn source_path() -> String {
     SOURCE_PATH.with(|p| p.borrow().clone())
 }
 
+thread_local! {
+    /// 正在解析的源文件的基本文件名（`@sourceFile()` 的展开值）。
+    static PARSE_FILE: RefCell<String> = RefCell::new(String::new());
+}
+
+/// 设置正在解析的源文件名。
+pub fn set_parse_file(name: &str) {
+    PARSE_FILE.with(|p| *p.borrow_mut() = name.to_string());
+}
+
+/// 取正在解析的源文件名（未设置时为空串）。
+pub fn parse_file_name() -> String {
+    PARSE_FILE.with(|p| p.borrow().clone())
+}
+
+/// 在作用域内把正在解析的源文件名设为 `name`，离开作用域时恢复原值。
+pub struct ParseFileGuard(String);
+
+impl ParseFileGuard {
+    pub fn new(name: &str) -> Self {
+        let prev = parse_file_name();
+        set_parse_file(name);
+        Self(prev)
+    }
+}
+
+impl Drop for ParseFileGuard {
+    fn drop(&mut self) {
+        set_parse_file(&self.0);
+    }
+}
+
+/// 路径的基本文件名（cjc 的 `@sourceFile()` 取基本文件名：`cjc sub/a.cj` 得 `a.cj`）。
+pub fn base_file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

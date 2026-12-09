@@ -1011,6 +1011,11 @@ pub struct AttrMeta {
     pub macro_decls: std::collections::HashSet<String>,
     /// 声明位置出现的 `@Name` 使用：`(名字, 是否为修饰符关键字误作注解名)`。
     pub used_decl_attrs: Vec<(String, bool)>,
+    /// w217a：本文件 package 声明的规范化修饰符 `(包名, 修饰符)`，包名用空串
+    /// 表示根包；修饰符规范化为 `public` / `internal` / `protected` / `macro`
+    /// （无修饰符按 `internal`）。多文件合并后据此校验同一包各文件修饰符一致
+    /// （11.1.1）。仅单文件自身或合并时聚合，不参与代码生成。
+    pub package_modifiers: Vec<(String, String)>,
     /// 本文件是否以 `macro package` 形式声明包（宏包）。14.2.1(1)：宏声明
     /// 只能位于宏包中；非宏包（含无 package）内的宏声明为非法。
     pub is_macro_package: bool,
@@ -1039,6 +1044,7 @@ impl AttrMeta {
         self.annotation_decls.extend(other.annotation_decls);
         self.macro_decls.extend(other.macro_decls);
         self.used_decl_attrs.extend(other.used_decl_attrs);
+        self.package_modifiers.extend(other.package_modifiers);
         self.is_macro_package |= other.is_macro_package;
         self.overflow_funcs.extend(other.overflow_funcs);
         self.public_type_aliases.extend(other.public_type_aliases);

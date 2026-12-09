@@ -330,6 +330,14 @@ fn validate_unicode_escape(remainder: &str, bytes: &[u8], pos: usize) -> bool {
 /// 终止条件是未被反斜杠转义的 `"""`；`\"""` 中的 `\"` 是转义引号，不构成终止。
 /// `${...}` 按插值处理（与普通字符串一致）；无插值时返回 Ok(Plain)。
 fn lex_multiline_string(lex: &mut logos::Lexer<Token>) -> Option<Result<String, Vec<StringPart>>> {
+    lex_multiline_string_with(lex, b'"')
+}
+
+/// 通用多行字符串解析：`quote` 为定界符（`"` 或 `'`），三连定界符开启/结束。
+fn lex_multiline_string_with(
+    lex: &mut logos::Lexer<Token>,
+    quote: u8,
+) -> Option<Result<String, Vec<StringPart>>> {
     let remainder = lex.remainder();
     let bytes = remainder.as_bytes();
     let mut pos = 0usize;
@@ -349,10 +357,10 @@ fn lex_multiline_string(lex: &mut logos::Lexer<Token>) -> Option<Result<String, 
 
     while pos < bytes.len() {
         // 终止符 """（到达此处时一定未被转义，因为转义引号已在下面消耗）
-        if bytes[pos] == b'"'
+        if bytes[pos] == quote
             && pos + 2 < bytes.len()
-            && bytes[pos + 1] == b'"'
-            && bytes[pos + 2] == b'"'
+            && bytes[pos + 1] == quote
+            && bytes[pos + 2] == quote
         {
             lex.bump(pos + 3);
             if !has_interpolation {
@@ -449,6 +457,17 @@ fn lex_any_multiline_string(
     lex: &mut logos::Lexer<Token>,
 ) -> logos::FilterResult<StringOrInterpolated, ()> {
     match lex_multiline_string(lex) {
+        Some(Ok(s)) => logos::FilterResult::Emit(StringOrInterpolated::Plain(s)),
+        Some(Err(parts)) => logos::FilterResult::Emit(StringOrInterpolated::Interpolated(parts)),
+        None => logos::FilterResult::Error(()),
+    }
+}
+
+/// 词法分析入口：三单引号多行字符串 `'''...'''`（与 `"""` 语义一致）。
+fn lex_any_multiline_single(
+    lex: &mut logos::Lexer<Token>,
+) -> logos::FilterResult<StringOrInterpolated, ()> {
+    match lex_multiline_string_with(lex, b'\'') {
         Some(Ok(s)) => logos::FilterResult::Emit(StringOrInterpolated::Plain(s)),
         Some(Err(parts)) => logos::FilterResult::Emit(StringOrInterpolated::Interpolated(parts)),
         None => logos::FilterResult::Error(()),
@@ -686,10 +705,10 @@ fn lex_any_backtick_string(
 /// 解析 #"..."#, ##"..."##, ###"..."### 定界符原始字符串
 fn lex_hash_raw_string(lex: &mut logos::Lexer<Token>) -> logos::FilterResult<String, ()> {
     let slice = lex.slice();
-    let hash_count = slice.len() - 1; // 去掉末尾的 "
+    let hash_count = slice.len() - 1; // 去掉末尾的定界符（" 或 '）
     let remainder = lex.remainder();
-    // 构造结束标记: " + N个#
-    let end_marker_char = '"';
+    // 结束标记：与起始相同的定界符 + N 个 #
+    let end_marker_char = slice.as_bytes()[slice.len() - 1];
     let mut pos = 0;
     let bytes = remainder.as_bytes();
     while pos < bytes.len() {
@@ -1138,7 +1157,9 @@ pub enum Token {
     False,
 
     // 多行字符串 """..."""（strip 公共缩进；支持转义与 ${...} 插值）
+    // 以及三单引号多行字符串 '''...'''（同语义）
     #[token(r#"""""#, lex_any_multiline_string)]
+    #[token("'''", lex_any_multiline_single)]
     MultiLineStringLit(StringOrInterpolated),
 
     // 原始字符串 r"..."（不处理转义）
@@ -1250,8 +1271,8 @@ pub enum Token {
     DotDotEq,
     #[token("...")]
     DotDotDot,
-    // 定界符原始字符串 #"..."#, ##"..."##, ###"..."### (不处理转义/插值)
-    #[regex(r#"#+""#, lex_hash_raw_string)]
+    // 定界符原始字符串 #"..."#, ##"..."##, ###"..."### 以及 #'...'# 形态 (不处理转义/插值)
+    #[regex(r#"#+["']"#, lex_hash_raw_string)]
     HashRawStringLit(String),
     #[token("#")]
     Hash,
