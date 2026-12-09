@@ -713,6 +713,24 @@ fn pattern_is_enum_catch_all(p: &Pattern, variants: &HashSet<String>) -> bool {
     }
 }
 
+/// w217a：枚举选择子上的类型测试兜底（`case k: T`，T 与选择子类型同名）。
+/// 仅识别 `TypeTest`（含 `|` 组合），不把裸绑定当作兜底（`case Green` 中的
+/// `Green` 可能是枚举变体名的绑定形态）。
+fn pattern_is_enum_type_test_catch_all(p: &Pattern, sel_ty: &Ty) -> bool {
+    match p {
+        Pattern::TypeTest { ty, .. } => {
+            let Some(head) = type_head_name(ty) else {
+                return false;
+            };
+            head == "Any" || sel_ty.name() == head
+        }
+        Pattern::Or(ps) => ps
+            .iter()
+            .any(|q| pattern_is_enum_type_test_catch_all(q, sel_ty)),
+        _ => false,
+    }
+}
+
 /// 整型 match 模式是否为兜底（wildcard / 变量绑定，含 `|` 连接的子模式）。
 /// 整型选择子上出现即视为穷尽（4.4(14)）。
 #[allow(dead_code)]
@@ -2355,17 +2373,8 @@ fn check_member_decl_keywords(program: &Program, errors: &mut Vec<SemanticError>
     }
 }
 
-fn check_sealed_open_conflict(program: &Program, errors: &mut Vec<SemanticError>) {
-    for c in &program.classes {
-        if c.is_sealed && c.is_open {
-            errors.push(SemanticError {
-                message: format!(
-                    "类 '{}' 不能同时使用 sealed 与 open 修饰符（3.4.2(10)）",
-                    c.name
-                ),
-            });
-        }
-    }
+fn check_sealed_open_conflict(_program: &Program, _errors: &mut Vec<SemanticError>) {
+    // w217a：cjc 接受 `sealed open class`（redundant modifier 警告），不再报错。
 }
 
 /// 对整个 Program 做表达式/赋值类型检查，错误追加到 `errors`。
@@ -2437,9 +2446,8 @@ pub(crate) fn check_program_with_cross(
     // 使用 let/var；`x: T` / `x = v` 这类无关键字成员声明非法。
     check_member_decl_keywords(program, errors);
 
-    // 3.4.2(10)：`sealed` 表示类只能在本包内被继承，`open` 表示允许被继承，
-    // 二者语义互斥，不得同时修饰同一个类。
-    check_sealed_open_conflict(program, errors);
+    // w217a：cjc 接受 `sealed open class`（仅是 redundant modifier 警告），
+    // 二者并非互斥，故不再报错。
 
     let mut globals = HashMap::new();
     for c in &program.constants {
@@ -11868,7 +11876,9 @@ impl<'a> Checker<'a> {
                     VarInfo { ann_ast: None,
                         is_const: false,
                         ty: elem_ty,
-                        mutable: true,
+                        // w217a：for-in 循环变量不可赋值（cjc: cannot assign to
+                        // immutable value）。
+                        mutable: false,
                         const_int: None,
                     explicit_bool: false,
                     uninit_let: false,
@@ -12341,7 +12351,10 @@ impl<'a> Checker<'a> {
     /// 无法确定的形态（Unknown）保守跳过，避免误伤。
     fn check_bool_condition(&mut self, cond: &Expr, ctx: &str) {
         let t = self.check_expr_ty_peek(cond);
-        if t.is_definite() && t != Ty::Bool && t != Ty::IntLit {
+        // w217a：整数字面量/整数字面量绑定同样不能作条件（cjc: cannot convert an
+        // integer literal to type 'Bool' / mismatched types）。此前豁免 IntLit
+        // 导致 `if (number)`（number = 1）漏拒。
+        if t.is_definite() && t != Ty::Bool {
             self.err(format!(
                 "{} 的条件表达式必须为 Bool 类型，当前为 '{}'（4.5.2(3)/4.5.3(2)）",
                 ctx,
@@ -13128,6 +13141,9 @@ impl<'a> Checker<'a> {
     /// 浮点字面量”报错（Int64 注解 + 浮点字面量保守跳过）。
     fn check_toplevel_literal_annotation(&mut self, ty: &Type, value: &Expr) {
         let ann = self.ty_of_ann(ty);
+        // w217a：顶层显式标注的整数类型同样要做字面量取值范围检查
+        // （cjc: the number '128' exceeds the value range of type 'Int8'）。
+        self.check_literal_range(&ann, value);
         let mut v = value;
         while let Expr::Unary {
             op: UnaryOp::Neg,
@@ -14377,6 +14393,11 @@ impl<'a> Checker<'a> {
         }
         for arm in arms {
             if pattern_is_enum_catch_all(&arm.pattern, &self.enum_variants) {
+                return;
+            }
+            // w217a：`case k: T =>`（T 为选择子静态类型）在枚举选择子上恒匹配，
+            // 属兜底模式（cjc 接受）。
+            if arm.guard.is_none() && pattern_is_enum_type_test_catch_all(&arm.pattern, sel_ty) {
                 return;
             }
         }
@@ -15820,13 +15841,32 @@ impl<'a> Checker<'a> {
             return;
         }
         // 情况二：`obj.field = v`——object 是类型为该用户类型的变量/参数。
-        let immutable = match self.lookup(object).map(|v| v.ty.clone()) {
-            Some(Ty::User(type_name)) => self
+        let obj_user_ty = match self.lookup(object).map(|v| v.ty.clone()) {
+            Some(Ty::User(type_name)) => Some(type_name),
+            _ => None,
+        };
+        // w217a：写目标同样要遵守私有可见性（读路径已检查，写路径此前漏掉）。
+        if let Some(type_name) = &obj_user_ty {
+            self.check_class_member_access(type_name, false, field);
+            if self.cur_struct.as_deref() != Some(type_name.as_str())
+                && self
+                    .struct_private_fields
+                    .get(type_name)
+                    .map_or(false, |set| set.contains(field))
+            {
+                self.err(format!(
+                    "不能访问结构体 '{}' 的私有成员 '{}'（2.1.10.4(6)）",
+                    type_name, field
+                ));
+            }
+        }
+        let immutable = match obj_user_ty.as_ref() {
+            Some(type_name) => self
                 .class_fields
-                .get(&type_name)
+                .get(type_name)
                 .and_then(|m| m.get(field))
                 .map(|&is_mut| !is_mut),
-            _ => None,
+            None => None,
         };
         if immutable == Some(true) {
             self.err(format!("不可变字段 '{}.{}' 不能被重新赋值", object, field));
@@ -19504,6 +19544,8 @@ impl<'a> Checker<'a> {
                 else_branch,
             } => {
                 self.check_expr(cond);
+                // w217a：if 条件必须为 Bool（cjc: type mismatch）。
+                self.check_bool_condition(cond, "if");
                 // 延迟赋值状态按分支合并：仅当所有分支都确定赋值才保持“确定已赋”。
                 let before = self.deferred_state.clone();
                 // if 分支属于“条件执行”，其内的延迟 let 赋值记为可能赋值。
@@ -27562,8 +27604,9 @@ mod tests {
 
     #[test]
     fn test_w26b_sealed_open_conflict() {
-        // 3.4.2(10)：sealed 与 open 互斥。
-        assert_err("sealed open class C {\n}\nmain() { }", "sealed");
+        // w217a：cjc 接受 sealed 与 open 同时出现（仅 redundant modifier 警告）。
+        assert_ok("sealed open class C {\n}\nmain() { }");
+        assert_ok("sealed open abstract class C {\n}\nmain() { }");
         // w81d（n07）：sealed 只能修饰 abstract 类（该规则在 validate_program 中，
         // 具体拒绝用例见 sema::tests::test_w81d_sealed_non_abstract_rejected）。
         assert_ok("sealed abstract class C {\n}\nmain() { }");

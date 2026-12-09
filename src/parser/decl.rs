@@ -831,6 +831,28 @@ impl Parser {
             // 14.2.1(1)：宏声明只能位于宏包中，记录本文件为宏包。
             self.attr_meta.is_macro_package = true;
         }
+        // w217a：`internal package a.b`（11.1.1 允许 internal 修饰包声明）。
+        if self.check(&Token::Internal) && matches!(self.peek_at(1), Some(Token::Package)) {
+            self.advance(); // internal
+            self.advance(); // package
+            let name = self.parse_package_dotted_name()?;
+            // 11.1.1：根包（单段名）不能被 internal 修饰（cjc: root package can
+            // only modified by 'public'）。
+            if !name.contains('.') {
+                return self.bail(ParseError::Message(
+                    "根包只能被 public 修饰（11.1.1）".to_string(),
+                ));
+            }
+            self.attr_meta
+                .package_modifiers
+                .push((name.clone(), "internal".to_string()));
+            if package_name.is_some() {
+                return self.bail(ParseError::Message(
+                    "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
+                ));
+            }
+            package_name = Some(name);
+        }
         // 11.1.1：`package` 可被 `public`/`internal`/`protected` 修饰。cjc 允许
         // `public package a.b`（模块外可见）；此处先行消费 public 形式（正例
         // 11_01_01_a10、11_01_03_06_a06 均使用 `public package`）。
@@ -838,6 +860,9 @@ impl Parser {
             self.advance(); // public
             self.advance(); // package
             let name = self.parse_package_dotted_name()?;
+            self.attr_meta
+                .package_modifiers
+                .push((name.clone(), "public".to_string()));
             if package_name.is_some() {
                 return self.bail(ParseError::Message(
                     "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
@@ -880,6 +905,9 @@ impl Parser {
                     "根包不能被 protected 修饰（11.1.1）".to_string(),
                 ));
             }
+            self.attr_meta
+                .package_modifiers
+                .push((name.clone(), "protected".to_string()));
             if package_name.is_some() {
                 return self.bail(ParseError::Message(
                     "每个文件只能有一个 package 声明（11.1.1(4)）".to_string(),
@@ -973,6 +1001,21 @@ impl Parser {
                 ));
             }
             package_name = Some(name);
+        }
+
+        // w217a：未带可见性修饰符的 `package` / `macro package` 记录规范化修饰符
+        // （无修饰符等价 internal），供多文件合并后校验同一包各文件修饰符一致。
+        if let Some(ref pn) = package_name {
+            if self.attr_meta.package_modifiers.is_empty() {
+                let modifier = if self.attr_meta.is_macro_package {
+                    "macro"
+                } else {
+                    "internal"
+                };
+                self.attr_meta
+                    .package_modifiers
+                    .push((pn.clone(), modifier.to_string()));
+            }
         }
 
         // 解析 import 语句
@@ -1452,6 +1495,13 @@ impl Parser {
                             // w123a：声明级溢出策略（unsafe func 同样适用）。
                             self.record_overflow_attr(&f.name, &decl_attrs);
                             functions.push(f)
+                        } else if self.check(&Token::Main) {
+                            // w217a：cjc 接受 `unsafe main() { ... }`（入口函数带
+                            // unsafe 修饰符，无 func 关键字）。
+                            let mut mf = self.parse_main_function(visibility)?;
+                            mf.is_unsafe = true;
+                            self.record_overflow_attr(&mf.name, &decl_attrs);
+                            functions.push(mf);
                         } else {
                             let tok = self.advance().unwrap_or(Token::Semicolon);
                             return self.bail(ParseError::UnexpectedToken(
@@ -6581,6 +6631,9 @@ fn c_bad_field_type(
         Type::Range => Some("Range 类型"),
         Type::Tuple(_) => Some("元组类型"),
         Type::Function { .. } => Some("函数类型"),
+        // 无显式类型标注的字段（`var a = expr`）解析为占位 `_`，类型由初始化式
+        // 推断，不应按类型参数拒绝（w217a：cjc 接受 VArray 字段初值）。
+        Type::TypeParam(n) if n == "_" => None,
         Type::TypeParam(_) => Some("类型参数"),
         // `Range<T>` 带实参时解析为 Struct("Range", ...)。
         Type::Struct(name, _) if name == "Range" => Some("Range 类型"),

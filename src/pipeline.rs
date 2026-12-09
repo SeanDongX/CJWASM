@@ -654,6 +654,9 @@ fn strip_block_comments(source: &str) -> String {
 /// 必须在宏展开之前、基于原始源码调用：宏展开会插入/删除行，改变后续行号；
 /// 官方语义（cjc 实测）取宏调用 `@` 所在的原源码行（1 起）。两处调用之间隔一条
 /// 展开为两行声明的宏语句时，行号差即原源码行差（2）。
+///
+/// w217a：`@sourceFile()` 同理展开为字符串字面量，值为正在编译源文件的基本
+/// 文件名（cjc 实测：`cjc sub/a.cj` 得 `a.cj`）。
 fn expand_source_line_calls(source: &str) -> String {
     let Ok(toks) = Lexer::new(source).collect::<Result<Vec<_>, _>>() else {
         return source.to_string();
@@ -695,7 +698,7 @@ fn expand_source_line_calls(source: &str) -> String {
                 Some(crate::lexer::Token::Ident(n)) => Some(n.as_str()),
                 _ => None,
             };
-            if name == Some("sourceLine")
+            if matches!(name, Some("sourceLine" | "sourceFile"))
                 && matches!(
                     toks.get(i + 2).map(|t| &t.1),
                     Some(crate::lexer::Token::LParen)
@@ -724,9 +727,15 @@ fn expand_source_line_calls(source: &str) -> String {
                     let escaped =
                         i > 0 && matches!(&toks[i - 1].1, crate::lexer::Token::Backslash);
                     if inner.trim().is_empty() && !escaped {
-                        let line = 1 + source[..*s].bytes().filter(|b| *b == b'\n').count();
                         out.push_str(&source[cursor..*s]);
-                        out.push_str(&line.to_string());
+                        if name == Some("sourceFile") {
+                            let file = crate::chir::srcmap::parse_file_name();
+                            let file = if file.is_empty() { "main.cj" } else { file.as_str() };
+                            out.push_str(&format!("{:?}", file));
+                        } else {
+                            let line = 1 + source[..*s].bytes().filter(|b| *b == b'\n').count();
+                            out.push_str(&line.to_string());
+                        }
                         cursor = toks[close].2;
                         i = close + 1;
                         continue;
@@ -1291,6 +1300,9 @@ pub fn parse_source(source: &str) -> Result<Program, String> {
 pub fn parse_file_ast(path: &str) -> Result<(Program, String), String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("无法读取文件 '{}': {}", path, e))?;
+    let _file = crate::chir::srcmap::ParseFileGuard::new(&crate::chir::srcmap::base_file_name(
+        path,
+    ));
     let program = parse_source_ast(&source).map_err(|e| format!("{}: {}", path, e))?;
     Ok((program, source))
 }
@@ -1303,6 +1315,9 @@ pub fn parse_file_ast_with_macros(
 ) -> Result<(Program, String), String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("无法读取文件 '{}': {}", path, e))?;
+    let _file = crate::chir::srcmap::ParseFileGuard::new(&crate::chir::srcmap::base_file_name(
+        path,
+    ));
     let program = parse_source_ast_with_macros(&source, defs, file_id)
         .map_err(|e| format!("{}: {}", path, e))?;
     Ok((program, source))
@@ -1312,6 +1327,9 @@ pub fn parse_file_ast_with_macros(
 pub fn parse_file(path: &str) -> Result<(Program, String), String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("无法读取文件 '{}': {}", path, e))?;
+    let _file = crate::chir::srcmap::ParseFileGuard::new(&crate::chir::srcmap::base_file_name(
+        path,
+    ));
     let program = parse_source(&source).map_err(|e| format!("{}: {}", path, e))?;
     Ok((program, source))
 }
@@ -8854,6 +8872,9 @@ pub fn compile_files_to_wasm(files: &[&str]) -> Result<Vec<u8>, String> {
         let src_refs: Vec<&str> = sources.iter().map(|s| s.as_str()).collect();
         let macro_defs = crate::parser::collect_macro_defs(&src_refs);
         for (file_id, source) in sources.iter().enumerate() {
+            let _file = crate::chir::srcmap::ParseFileGuard::new(
+                &crate::chir::srcmap::base_file_name(&files[file_id].to_string()),
+            );
             let prog = parse_source_ast_with_macros(source, &macro_defs, file_id)
                 .map_err(|e| format!("{}: {}", files[file_id], e))?;
             programs.push(prog);
@@ -9520,6 +9541,35 @@ mod batch04_tests {
         let src = "main() { let s = \"/* not a comment */\" }\n";
         let out = strip_block_comments(src);
         assert!(out.contains("/* not a comment */"), "string content preserved: {:?}", out);
+    }
+
+    #[test]
+    fn test_w217a_source_file_macro_expansion() {
+        let _g = crate::chir::srcmap::ParseFileGuard::new("sub dir/a\"b.cj");
+        let out = expand_source_line_calls("let s = @sourceFile()\nlet n = @sourceLine()");
+        assert_eq!(out, "let s = \"sub dir/a\\\"b.cj\"\nlet n = 2");
+        // 带实参的调用、quote 内的字面 token 与转义形态都不展开。
+        let out = expand_source_line_calls("let s = @sourceFile(1) // quote(@sourceFile())\nlet t = \\@sourceFile()");
+        assert!(out.contains("@sourceFile(1)") && out.contains("quote(@sourceFile())"));
+        assert!(out.contains("\\@sourceFile()"));
+    }
+
+    #[test]
+    fn test_w217a_source_file_macro_default_and_scoped() {
+        assert_eq!(crate::chir::srcmap::parse_file_name(), "");
+        {
+            let _g = crate::chir::srcmap::ParseFileGuard::new("x.cj");
+            assert_eq!(
+                expand_source_line_calls("@sourceFile()"),
+                "\"x.cj\""
+            );
+        }
+        assert_eq!(
+            expand_source_line_calls("@sourceFile()"),
+            "\"main.cj\""
+        );
+        assert_eq!(crate::chir::srcmap::base_file_name("/p/q/demo.cj"), "demo.cj");
+        assert_eq!(crate::chir::srcmap::base_file_name("demo.cj"), "demo.cj");
     }
 }
 

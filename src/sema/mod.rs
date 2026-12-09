@@ -854,6 +854,10 @@ pub fn validate_program_with_cross_package_ex(
     // 单文件程序若声明宏，官方报「macro declaration must be defined in macro
     // package」（01/04 a02_2）。
     check_macro_declarations_in_macro_package(program, &mut errors);
+    // w217a：14.2.1 —— 宏包中 public func（非宏）非法。
+    check_macro_package_public_decls(program, &mut errors);
+    // w217a：11.1.1 —— 同包多文件的 package 修饰符须一致。
+    check_package_modifier_consistency(program, &mut errors);
     // `import utils.macros.*`（官方测试辅助宏包）单通配导入下的宏名/宏值解析
     // （01/04 a02_1 裸用宏名、a02_3 宏名拼写错误；cjc 1.0.5 均报 undeclared identifier）。
     check_utils_macros_import_resolution(program, &mut errors);
@@ -5191,7 +5195,20 @@ fn walk_expr_for_dups(
                 if let Some(g) = &arm.guard {
                     walk_expr_for_dups(g, scopes, errors);
                 }
-                walk_expr_for_dups(&arm.body, scopes, errors);
+                // w217a：match 分支体的顶层 let/var 与模式绑定处于同一作用域
+                // （cjc: `case n => let n = 0` 报 redefinition）。不能走
+                // walk_expr_for_dups（Block 会再压一层作用域）。
+                match arm.body.as_ref() {
+                    Expr::Block(stmts, tail) => {
+                        for s in stmts {
+                            walk_stmt_for_dups(s, scopes, errors);
+                        }
+                        if let Some(t) = tail {
+                            walk_expr_for_dups(t, scopes, errors);
+                        }
+                    }
+                    other => walk_expr_for_dups(other, scopes, errors),
+                }
                 scopes.pop();
             }
         }
@@ -5281,15 +5298,46 @@ fn walk_expr_for_dups(
         Expr::TryBlock {
             resources,
             body,
+            catch_var,
             catch_body,
+            catch_clauses,
             finally_body,
             ..
         } => {
             for (_, e) in resources {
                 walk_expr_for_dups(e, scopes, errors);
             }
-            walk_block_for_dups(body, scopes, errors);
-            walk_block_for_dups(catch_body, scopes, errors);
+            // w217a：try-with-resources 的资源变量与 try 体顶层同一作用域
+            // （cjc: `try (r = R()) { let r = 0 }` 报 redefinition）。
+            scopes.push(HashSet::new());
+            let rnames: Vec<String> = resources.iter().map(|(n, _)| n.clone()).collect();
+            declare_local_names(&rnames, scopes, errors);
+            for s in body {
+                walk_stmt_for_dups(s, scopes, errors);
+            }
+            scopes.pop();
+            // catch 变量与 catch 体顶层同一作用域。
+            if catch_clauses.is_empty() {
+                scopes.push(HashSet::new());
+                if let Some(v) = catch_var {
+                    declare_local_names(std::slice::from_ref(v), scopes, errors);
+                }
+                for s in catch_body {
+                    walk_stmt_for_dups(s, scopes, errors);
+                }
+                scopes.pop();
+            } else {
+                for c in catch_clauses {
+                    scopes.push(HashSet::new());
+                    if let Some(v) = &c.var {
+                        declare_local_names(std::slice::from_ref(v), scopes, errors);
+                    }
+                    for s in &c.body {
+                        walk_stmt_for_dups(s, scopes, errors);
+                    }
+                    scopes.pop();
+                }
+            }
             if let Some(fb) = finally_body {
                 walk_block_for_dups(fb, scopes, errors);
             }
@@ -5713,6 +5761,10 @@ fn is_builtin_user_attr(name: &str) -> bool {
             | "ObjC"
             | "CJ"
             | "PowerAssert"
+            // w217a：内建编译期宏（std.core，无需 import / package）。
+            // cjc 1.0.5 实测只认识这两个；`@sourcePackageName` 报未声明标识符。
+            | "sourceFile"
+            | "sourceLine"
             // std.unittest 断言 / mock 宏（无 package 的 std unittest 用例在
             // 语句位置调用，如 `@Assert(...)` / `@AssertThrows[...]`）。
             | "Assert"
@@ -5812,7 +5864,10 @@ fn check_macro_declarations_in_macro_package(
     program: &Program,
     errors: &mut Vec<SemanticError>,
 ) {
-    if program.package_name.is_some() || !program.imports.is_empty() {
+    // w217a：宏声明必须位于 `macro package` 中与是否 import 无关（cjc 对
+    // `import std.ast.*` + `public macro` 的无包文件同样报此错）。仍保留
+    // package 门限以避免多文件合并包的误伤。
+    if program.package_name.is_some() {
         return;
     }
     let meta = &program.attr_meta;
@@ -5825,6 +5880,65 @@ fn check_macro_declarations_in_macro_package(
         errors.push(SemanticError {
             message: format!("宏声明 '{}' 必须定义在宏包（macro package）中（14.2.1）", n),
         });
+    }
+}
+
+/// w217a：14.2.1 —— 宏包不允许对外可见的非宏函数声明。
+///
+/// cjc：`cannot use 'public' on func declarations in a macro package`。宏包中
+/// 只有宏声明（`public macro`）可以对外可见；`public func`（非宏）非法。
+fn check_macro_package_public_decls(program: &Program, errors: &mut Vec<SemanticError>) {
+    if !program.attr_meta.is_macro_package {
+        return;
+    }
+    // w217a：多文件合并时 `is_macro_package` 是整个合并 Program 的 OR，无法区分
+    // 每个函数声明所在文件是否为宏包（官方 14_02_03 a07：宏包 A/C + 普通包 B 的
+    // `public func F1` 合法）。`fn_packages` 仅多文件合并时填充，故该检查只对
+    // 单文件程序生效（文档片段形态），避免误伤多包合并正例。
+    if !program.attr_meta.fn_packages.is_empty() {
+        return;
+    }
+    let mut reported: HashSet<String> = HashSet::new();
+    for f in &program.functions {
+        if f.visibility == Visibility::Public
+            && !program.attr_meta.macro_decls.contains(&f.name)
+            && reported.insert(f.name.clone())
+        {
+            errors.push(SemanticError {
+                message: format!(
+                    "cannot use 'public' on func declarations in a macro package（14.2.1）：'{}'",
+                    f.name
+                ),
+            });
+        }
+    }
+}
+
+/// w217a：11.1.1 —— 同一包在不同文件中的 `package` 声明必须使用相同修饰符
+/// （官方 11_01_01 a04：`public package a.a` 与 `internal package a.a` 同包多文件
+/// 冲突，cjc 报错）。无修饰符规范化为 `internal`。
+fn check_package_modifier_consistency(program: &Program, errors: &mut Vec<SemanticError>) {
+    let mut seen: HashMap<&str, &str> = HashMap::new();
+    let mut reported: HashSet<&str> = HashSet::new();
+    for (pkg, m) in &program.attr_meta.package_modifiers {
+        match seen.get(pkg.as_str()) {
+            Some(prev) if *prev != m.as_str() => {
+                if reported.insert(pkg.as_str()) {
+                    errors.push(SemanticError {
+                        message: format!(
+                            "同一包 '{}' 在不同文件中的 package 声明修饰符必须一致（11.1.1）：{} 与 {}",
+                            if pkg.is_empty() { "<root>" } else { pkg },
+                            prev,
+                            m
+                        ),
+                    });
+                }
+            }
+            Some(_) => {}
+            None => {
+                seen.insert(pkg.as_str(), m.as_str());
+            }
+        }
     }
 }
 
