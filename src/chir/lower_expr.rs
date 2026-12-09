@@ -3396,6 +3396,13 @@ impl<'a> LoweringContext<'a> {
                     .and_then(|tas| tas.first().cloned())
                     .unwrap_or(crate::ast::Type::Int64))
             }
+            // w225a：parser 对 `Option<T>` 可能保留为 GenericFunctionRef（类型实参
+            // 不丢）。此前该形态未识别 → 落入核心 Option 枚举的 None 构造（载荷按
+            // Int64）→ `Option<String>.None` 被降成 Option<Int64> 盒，与
+            // Option<String> 比较恒不等（test_HashMap.get/remove）。
+            Expr::GenericFunctionRef { name, type_args } if name == "Option" => {
+                Some(type_args.first().cloned().unwrap_or(crate::ast::Type::Int64))
+            }
             _ => None,
         }
     }
@@ -8133,6 +8140,30 @@ impl<'a> LoweringContext<'a> {
                 }
                 CHIRExprKind::Nop
             }
+            // w225a：HashSet 交集 `a & b` / 并集 `a | b`（cjc 1.0.5 运算符重载）。
+            // 此前落到整数按位与/或，把对象指针当整数运算得到垃圾指针。
+            // 交集 = 新集合 + 遍历 a 的元素，other 含则加入；并集 = clone(a) 后
+            // 逐个加入 b 的元素（均保持 a 的插入序）。
+            Expr::Binary { op: crate::ast::BinOp::BitAnd, left, right }
+                if self.hashset_static_elem(left).is_some()
+                    && self.hashset_static_elem(left) == self.hashset_static_elem(right) =>
+            {
+                let elem = self.hashset_static_elem(left).unwrap();
+                if let Some(e) = self.lower_hashset_intersect(left, right, &elem)? {
+                    return Ok(e);
+                }
+                CHIRExprKind::Nop
+            }
+            Expr::Binary { op: crate::ast::BinOp::BitOr, left, right }
+                if self.hashset_static_elem(left).is_some()
+                    && self.hashset_static_elem(left) == self.hashset_static_elem(right) =>
+            {
+                let elem = self.hashset_static_elem(left).unwrap();
+                if let Some(e) = self.lower_hashset_union(left, right, &elem)? {
+                    return Ok(e);
+                }
+                CHIRExprKind::Nop
+            }
             Expr::Binary { op, left, right } => {
                 // w59a：checked 模式下整数移位/除法/取模的运行期检查（可捕获异常）。
                 // 移位：count<0 或 count>=位宽 → ArithmeticException("shift")；
@@ -12168,9 +12199,15 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
                 // w65c：core `Option<T>.None` 静态访问。此前落到普通字段/内建
-                // 枚举变体构造，把结果当裸整数打印（0）。parser/sema 会丢弃类型
-                // 实参，故载荷类型按内建 Option 约定取 Int64（打印与 `??` 均正确）。
-                if field == "None" && self.has_core_option_enum() {
+                // 枚举变体构造，把结果当裸整数打印（0）。parser 会保留类型实参
+                // （`Option<T>` → GenericFunctionRef），按首个类型实参确定箱载荷；
+                // 无类型实参时退回内建 Option 约定 Int64。
+                // w225a：不再要求「注入核心 Option 枚举」——`Option<String>.None`
+                // 此前因未注入核心枚举而落通用枚举变体（载荷 Int64），与
+                // Option<String> 比较恒不等。用户自定义（非核心）Option 枚举时不接管。
+                let std_option = !self.enum_defs.iter().any(|e| e.name == "Option")
+                    || self.has_core_option_enum();
+                if field == "None" && std_option {
                     if let Some(inner) = Self::option_static_head_inner(object.as_ref()) {
                         return Ok(self.lower_option_none(inner));
                     }
@@ -13316,7 +13353,8 @@ impl<'a> LoweringContext<'a> {
                                             };
                                             let val = self.lower_expr(&items[1])?;
                                             let val = self.copy_container_payload_value(val)?;
-                                            let val = self.insert_cast_if_needed(val, ValType::I64);
+                                            // w225a：浮点值按位型写入 i64 槽（数值截断会丢值）。
+                                            let val = self.slot_encode(val, v_ty.to_wasm());
                                             stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
                                                 CHIRExprKind::Call {
                                                     func_idx: put_idx,
@@ -22178,6 +22216,29 @@ impl<'a> LoweringContext<'a> {
                             )));
                         }
                     }
+                    // ── w225a：HashSet 集合级接口（cjc 1.0.5 实测语义）──
+                    // contains(all: Collection<T>) → Bool（全部元素存在）。
+                    "contains" if args.is_empty() => {
+                        if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                            return Ok(Some(self.lower_hashset_contains_all(object, all_e, &elem)?));
+                        }
+                    }
+                    // add(all: Collection<T>) → Unit（逐元素插入）。
+                    "add" if args.is_empty() => {
+                        if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                            return Ok(Some(self.lower_hashset_foreach(object, all_e, &elem, 0)?));
+                        }
+                    }
+                    // remove(all: Collection<T>) → Unit（逐元素删除）。
+                    "remove" if args.is_empty() => {
+                        if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                            return Ok(Some(self.lower_hashset_foreach(object, all_e, &elem, 1)?));
+                        }
+                    }
+                    // reserve(additional) → Unit（容量增长，与 HashMap.reserve 同式）。
+                    "reserve" if args.len() == 1 => {
+                        return Ok(Some(self.lower_hash_reserve(object, &args[0])?));
+                    }
                     // ── w65d: HashSet 余项 ──
                     "clone" if args.is_empty() => {
                         return Ok(Some(self.lower_hashset_clone(object)?));
@@ -23413,8 +23474,27 @@ impl<'a> LoweringContext<'a> {
                     return Ok(Some(self.lower_hashmap_to_string(obj, &k_ty, &v_ty)));
                 }
                 match method {
+                    // w225a：cjc HashMap.add(k, v): Option<V> —— 插入并返回旧值
+                    // （键此前不存在 → None）。此前 add 与 put 同走 Unit 插入，
+                    // 使 `@Expect(map.add(k, v), ..)` 的类型/值错位（test_HashMap）。
+                    "add" if args.len() == 2 => {
+                        if let Some(e) = self.lower_hashmap_set_option(
+                            object, &args[0], &args[1], &**k, &**v, key_is_str, 0,
+                        )? {
+                            return Ok(Some(e));
+                        }
+                    }
+                    // w225a：cjc HashMap.replace(k, v): Option<V> —— 键存在则替换并
+                    // 返回旧值；键不存在返回 None 且不插入。
+                    "replace" if args.len() == 2 => {
+                        if let Some(e) = self.lower_hashmap_set_option(
+                            object, &args[0], &args[1], &**k, &**v, key_is_str, 1,
+                        )? {
+                            return Ok(Some(e));
+                        }
+                    }
                     // w59b：cjc HashMap 的插入方法名为 `add`（另有既有 `put` 别名）。
-                    "put" | "add" if args.len() == 2 => {
+                    "put" if args.len() == 2 => {
                         if key_is_struct {
                             if let Some(e) = self.lower_hashmap_struct_call(
                                 object, &args[0], Some(&args[1]), Some(&**v), &**k, 0,
@@ -23436,7 +23516,12 @@ impl<'a> LoweringContext<'a> {
                             let val = self.lower_expr(&args[1])?;
                             // w106c：值语义 struct 值按值拷贝后再入表。
                             let val = self.copy_container_payload_value(val)?;
-                            let val = self.insert_cast_if_needed(val, ValType::I64);
+                            // w225a：浮点值按位型写入 i64 槽。
+                            let val_wasm = match &**v {
+                                Type::Unit | Type::Nothing => ValType::I32,
+                                t => t.to_wasm(),
+                            };
+                            let val = self.slot_encode(val, val_wasm);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj, key, val] },
                                 Type::Unit, ValType::I32,
@@ -23536,7 +23621,8 @@ impl<'a> LoweringContext<'a> {
                             let val = self.lower_expr(&args[1])?;
                             // w106c：值语义 struct 值按值拷贝后再入表。
                             let val = self.copy_container_payload_value(val)?;
-                            let val = self.insert_cast_if_needed(val, ValType::I64);
+                            // w225a：浮点值按位型写入 i64 槽。
+                            let val = self.slot_encode(val, val_wasm);
                             let obj_l = self.alloc_local_typed("__hmai_obj".into(), ValType::I32);
                             let key_l = self.alloc_local_typed("__hmai_key".into(), key_wasm);
                             let val_l = self.alloc_local_typed("__hmai_val".into(), ValType::I64);
@@ -23821,6 +23907,29 @@ impl<'a> LoweringContext<'a> {
                     "add" if args.len() == 1 => {
                         // w56d：HashSet 已改为 Struct 表示，Map 分支不再有 add。
                         // 保留空分支以避免落入通用方法推断。
+                    }
+                    // w225a：HashMap.add(all: Collection<(K,V)>) —— 逐对 put。
+                    "add" if args.is_empty() => {
+                        if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                            return Ok(Some(self.lower_hashmap_foreach_pair_put(object, all_e)?));
+                        }
+                    }
+                    // w225a：HashMap.remove(all: Collection<K>) —— 逐键 remove。
+                    "remove" if args.is_empty() => {
+                        if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                            return Ok(Some(self.lower_hashmap_foreach_key_remove(object, all_e)?));
+                        }
+                    }
+                    // w225a：HashMap.contains(all: Collection<K>) —— 全部键存在。
+                    "contains" if args.is_empty() => {
+                        if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                            return Ok(Some(self.lower_hashmap_contains_all(object, all_e)?));
+                        }
+                    }
+                    // w225a：HashMap.reserve(additional) —— 逻辑容量增长（cjc 实测：
+                    // capacity = max(cap + cap/2, size + additional)）。
+                    "reserve" if args.len() == 1 => {
+                        return Ok(Some(self.lower_hash_reserve(object, &args[0])?));
                     }
                     "contains" if args.len() == 1 => {
                         // w56d：HashMap 的 contains 恒走 20 字节桶布局的哈希表助手
@@ -30428,7 +30537,8 @@ impl<'a> LoweringContext<'a> {
             v_ty.clone(), v_ty.to_wasm(),
         );
         let val = self.copy_container_payload_value(val_raw)?;
-        let val = self.insert_cast_if_needed(val, ValType::I64);
+        // w225a：浮点值按位型写入 i64 槽。
+        let val = self.slot_encode(val, v_ty.to_wasm());
         let put = CHIRExpr::new(
             CHIRExprKind::Call { func_idx: put_idx, args: vec![map_get(), key, val] },
             Type::Unit, ValType::I32,
@@ -31209,6 +31319,663 @@ impl<'a> LoweringContext<'a> {
             Type::Unit, ValType::I32))
     }
 
+    // ── w225a：HashMap / HashSet 集合级接口（add(all:)/remove(all:)/contains(all:)/
+    //    retain(all:)/reserve/&/|）────────────────────────────────────────────
+    // 通过合成 for-in 循环复用既有的迭代/元组解构/接口派发机制，避免手写容器
+    // 快照布局；循环变量名带 __w225a_ 前缀，用户代码不会使用。
+
+    /// 合成 `for (bind in iterable) { body }` 块表达式并降级。
+    fn lower_w225a_for_block(
+        &mut self,
+        bind: &str,
+        iterable: &Expr,
+        body: Vec<crate::ast::Stmt>,
+    ) -> Result<CHIRExpr, String> {
+        let blk = Expr::Block(
+            vec![crate::ast::Stmt::For {
+                var: bind.to_string(),
+                iterable: iterable.clone(),
+                body,
+            }],
+            None,
+        );
+        self.lower_expr(&blk)
+    }
+
+    /// HashMap.add(replace)(k, v) → Option<V>。mode 0 = add（总是插入，返回旧值），
+    /// mode 1 = replace（键存在才插入，返回旧值；不存在不插入、返回 None）。
+    fn lower_hashmap_set_option(
+        &mut self,
+        object: &Expr,
+        key_e: &Expr,
+        val_e: &Expr,
+        k: &Type,
+        v: &Type,
+        key_is_str: bool,
+        mode: u8,
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRStmt};
+        let val_ty = v.clone();
+        let val_wasm = match &val_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let result_ty = Type::Option(Box::new(val_ty.clone()));
+        // struct 键：get 得 Option<V>，add 总是 put、replace 仅在 Some 时 put。
+        if !key_is_str && self.user_key_hash_eq(k).is_some() {
+            let Some(old) = self.lower_hashmap_get_struct_option(object, key_e, k, v, false)?
+            else {
+                return Ok(None);
+            };
+            let Some(put) = self.lower_hashmap_struct_call(object, key_e, Some(val_e), Some(v), k, 0)?
+            else {
+                return Ok(None);
+            };
+            let old_l = self.alloc_local_typed("__hmso_old".into(), ValType::I32);
+            let old_get =
+                || CHIRExpr::new(CHIRExprKind::Local(old_l), Type::Int32, ValType::I32);
+            let mut stmts: Vec<CHIRStmt> = Vec::new();
+            stmts.push(CHIRStmt::Let { local_idx: old_l, value: old });
+            if mode == 0 {
+                // 总是插入；先取旧值再 put，结果返回旧 Option。
+                stmts.push(CHIRStmt::Expr(put));
+                return Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts,
+                        result: Some(Box::new(old_get())),
+                    }),
+                    result_ty, ValType::I32,
+                )));
+            }
+            // replace：仅在 Some（tag==1）时 put，结果仍为旧 Option。
+            let tag = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(old_get()), offset: 0, align: 2 },
+                Type::Int32, ValType::I32,
+            );
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(tag),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                },
+                Type::Bool, ValType::I32,
+            );
+            let ife = CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(cond),
+                    then_block: CHIRBlock { stmts: vec![CHIRStmt::Expr(put)], result: None },
+                    else_block: None,
+                },
+                Type::Unit, ValType::I32,
+            );
+            stmts.push(CHIRStmt::Expr(ife));
+            return Ok(Some(CHIRExpr::new(
+                CHIRExprKind::Block(CHIRBlock {
+                    stmts,
+                    result: Some(Box::new(old_get())),
+                }),
+                result_ty, ValType::I32,
+            )));
+        }
+        let key_wasm = if key_is_str { ValType::I32 } else { ValType::I64 };
+        let (put_rt, con_rt, get_rt) = if key_is_str {
+            ("__hashmap_put_str", "__hashmap_contains_str", "__hashmap_get_str")
+        } else {
+            ("__hashmap_put", "__hashmap_contains", "__hashmap_get")
+        };
+        let (Some(&put_idx), Some(&con_idx), Some(&get_idx)) = (
+            self.func_indices.get(put_rt),
+            self.func_indices.get(con_rt),
+            self.func_indices.get(get_rt),
+        ) else {
+            return Ok(None);
+        };
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let key = self.lower_expr(key_e)?;
+        let key = if key_is_str {
+            self.insert_cast_if_needed(key, key_wasm)
+        } else {
+            // 查找/插入共用同一键编码（NaN 标签空间对两者一致）。
+            self.encode_container_key(key, k, true)
+        };
+        let val = self.lower_expr(val_e)?;
+        let val = self.copy_container_payload_value(val)?;
+        // w225a：浮点值按位型写入 i64 槽。
+        let val = self.slot_encode(val, val_wasm);
+        let obj_l = self.alloc_local_typed("__hmso_obj".into(), ValType::I32);
+        let key_l = self.alloc_local_typed("__hmso_key".into(), key_wasm);
+        let val_l = self.alloc_local_typed("__hmso_val".into(), ValType::I64);
+        let c_l = self.alloc_local_typed("__hmso_c".into(), ValType::I32);
+        let old_l = self.alloc_local_typed("__hmso_raw".into(), ValType::I64);
+        let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+        let key_ty = if key_is_str { Type::String } else { Type::Int64 };
+        let key_get = || CHIRExpr::new(CHIRExprKind::Local(key_l), key_ty.clone(), key_wasm);
+        let val_get = || CHIRExpr::new(CHIRExprKind::Local(val_l), Type::Int64, ValType::I64);
+        let old_get = || CHIRExpr::new(CHIRExprKind::Local(old_l), Type::Int64, ValType::I64);
+        let c_get = || CHIRExpr::new(CHIRExprKind::Local(c_l), Type::Int32, ValType::I32);
+        let contains = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: con_idx, args: vec![obj_get(), key_get()] },
+            Type::Bool, ValType::I32,
+        );
+        let raw = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: get_idx, args: vec![obj_get(), key_get()] },
+            Type::Int64, ValType::I64,
+        );
+        let put_call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: put_idx, args: vec![obj_get(), key_get(), val_get()] },
+            Type::Unit, ValType::I32,
+        );
+        let decoded = self.slot_decode(old_get(), &val_ty, val_wasm);
+        let some = self.wrap_value_in_option(decoded, val_ty.clone());
+        let none = self.make_option_none(&val_ty);
+        let ife = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(c_get()),
+                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(some)) },
+                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(none)) }),
+            },
+            result_ty.clone(), ValType::I32,
+        );
+        let mut stmts: Vec<CHIRStmt> = vec![
+            CHIRStmt::Let { local_idx: obj_l, value: obj },
+            CHIRStmt::Let { local_idx: key_l, value: key },
+            CHIRStmt::Let { local_idx: val_l, value: val },
+            CHIRStmt::Let { local_idx: c_l, value: contains },
+        ];
+        if mode == 0 {
+            stmts.push(CHIRStmt::Let { local_idx: old_l, value: raw });
+            stmts.push(CHIRStmt::Expr(put_call));
+            Ok(Some(CHIRExpr::new(
+                CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(ife)) }),
+                result_ty, ValType::I32,
+            )))
+        } else {
+            // replace：仅在 contains 的 then 分支取旧值并插入。
+            let then_block = CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: old_l, value: raw },
+                    CHIRStmt::Expr(put_call),
+                ],
+                result: None,
+            };
+            let if_put = CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(c_get()),
+                    then_block,
+                    else_block: None,
+                },
+                Type::Unit, ValType::I32,
+            );
+            stmts.push(CHIRStmt::Expr(if_put));
+            Ok(Some(CHIRExpr::new(
+                CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(ife)) }),
+                result_ty, ValType::I32,
+            )))
+        }
+    }
+
+    /// HashMap.add(all: Collection<(K,V)>)：逐对 put（旧值丢弃）。
+    fn lower_hashmap_foreach_pair_put(
+        &mut self,
+        object: &Expr,
+        all_e: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        let m = "__w225a_hm_m";
+        let p = "__w225a_hm_p";
+        let put = Expr::MethodCall {
+            object: Box::new(Expr::Var(m.into())),
+            method: "put".into(),
+            args: vec![
+                Expr::Index {
+                    array: Box::new(Expr::Var(p.into())),
+                    index: Box::new(Expr::Integer(0)),
+                },
+                Expr::Index {
+                    array: Box::new(Expr::Var(p.into())),
+                    index: Box::new(Expr::Integer(1)),
+                },
+            ],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let blk = Expr::Block(
+            vec![
+                crate::ast::Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding(m.into()),
+                    ty: None,
+                    value: object.clone(),
+                },
+                crate::ast::Stmt::For {
+                    var: p.into(),
+                    iterable: all_e.clone(),
+                    body: vec![crate::ast::Stmt::Expr(put)],
+                },
+            ],
+            None,
+        );
+        let mut e = self.lower_expr(&blk)?;
+        e.ty = Type::Unit;
+        e.wasm_ty = ValType::I32;
+        Ok(e)
+    }
+
+    /// HashMap.remove(all: Collection<K>)：逐键 remove（返回值丢弃）。
+    fn lower_hashmap_foreach_key_remove(
+        &mut self,
+        object: &Expr,
+        all_e: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        self.lower_container_foreach_member_call(object, all_e, "remove", "__w225a_hm_rk")
+    }
+
+    /// HashSet.add(all:) / remove(all:)（mode 0=add, 1=remove）。
+    fn lower_hashset_foreach(
+        &mut self,
+        object: &Expr,
+        all_e: &Expr,
+        _elem: &Type,
+        mode: u8,
+    ) -> Result<CHIRExpr, String> {
+        let m = if mode == 0 { "add" } else { "remove" };
+        self.lower_container_foreach_member_call(object, all_e, m, "__w225a_hs_x")
+    }
+
+    /// 合成 `let c = object; for (x in all) { c.<method>(x) }`（返回值丢弃）。
+    fn lower_container_foreach_member_call(
+        &mut self,
+        object: &Expr,
+        all_e: &Expr,
+        method: &str,
+        var_prefix: &str,
+    ) -> Result<CHIRExpr, String> {
+        let c = format!("{}_c", var_prefix);
+        let x = format!("{}_x", var_prefix);
+        let call = Expr::MethodCall {
+            object: Box::new(Expr::Var(c.clone())),
+            method: method.to_string(),
+            args: vec![Expr::Var(x.clone())],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let blk = Expr::Block(
+            vec![
+                crate::ast::Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding(c),
+                    ty: None,
+                    value: object.clone(),
+                },
+                crate::ast::Stmt::For {
+                    var: x,
+                    iterable: all_e.clone(),
+                    body: vec![crate::ast::Stmt::Expr(call)],
+                },
+            ],
+            None,
+        );
+        let mut e = self.lower_expr(&blk)?;
+        e.ty = Type::Unit;
+        e.wasm_ty = ValType::I32;
+        Ok(e)
+    }
+
+    /// HashMap/HashSet.contains(all: Collection<T>) → Bool（全部元素存在）。
+    fn lower_hashmap_contains_all(
+        &mut self,
+        object: &Expr,
+        all_e: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        self.lower_container_contains_all(object, all_e, "__w225a_hm_ca")
+    }
+
+    fn lower_hashset_contains_all(
+        &mut self,
+        object: &Expr,
+        all_e: &Expr,
+        _elem: &Type,
+    ) -> Result<CHIRExpr, String> {
+        self.lower_container_contains_all(object, all_e, "__w225a_hs_ca")
+    }
+
+    /// 合成 `let c = object; var ok = true; for (x in all) { if (!c.contains(x)) { ok = false } } ok`。
+    fn lower_container_contains_all(
+        &mut self,
+        object: &Expr,
+        all_e: &Expr,
+        var_prefix: &str,
+    ) -> Result<CHIRExpr, String> {
+        let c = format!("{}_c", var_prefix);
+        let x = format!("{}_x", var_prefix);
+        let ok = format!("{}_ok", var_prefix);
+        let contains = Expr::MethodCall {
+            object: Box::new(Expr::Var(c.clone())),
+            method: "contains".into(),
+            args: vec![Expr::Var(x.clone())],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let not_contains = Expr::Unary {
+            op: crate::ast::UnaryOp::Not,
+            expr: Box::new(contains),
+        };
+        let set_false = Expr::Block(
+            vec![crate::ast::Stmt::Assign {
+                target: crate::ast::AssignTarget::Var(ok.clone()),
+                value: Expr::Bool(false),
+            }],
+            None,
+        );
+        let if_body = Expr::If {
+            cond: Box::new(not_contains),
+            then_branch: Box::new(set_false),
+            else_branch: None,
+        };
+        let blk = Expr::Block(
+            vec![
+                crate::ast::Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding(c),
+                    ty: None,
+                    value: object.clone(),
+                },
+                crate::ast::Stmt::Var {
+                    pattern: crate::ast::Pattern::Binding(ok.clone()),
+                    ty: None,
+                    value: Expr::Bool(true),
+                },
+                crate::ast::Stmt::For {
+                    var: x,
+                    iterable: all_e.clone(),
+                    body: vec![crate::ast::Stmt::Expr(if_body)],
+                },
+            ],
+            Some(Box::new(Expr::Var(ok))),
+        );
+        let mut e = self.lower_expr(&blk)?;
+        // 合成块的尾值静态类型在 type_ctx 中不可知（合成局部），这里按 cjc 语义
+        // 显式标注为 Bool，避免外层 println/@Expect 按整数派发。
+        e.ty = Type::Bool;
+        e.wasm_ty = ValType::I32;
+        Ok(e)
+    }
+
+    /// HashSet.retain(all: Set<T>)：先物化本集合快照，再删除不在 other 的元素。
+    fn lower_hashset_retain(
+        &mut self,
+        object: &Expr,
+        all_e: &Expr,
+        _elem: &Type,
+    ) -> Result<CHIRExpr, String> {
+        let c = "__w225a_hsr_c";
+        let tmp = "__w225a_hsr_tmp";
+        let x = "__w225a_hsr_x";
+        let snapshot = Expr::MethodCall {
+            object: Box::new(Expr::Var(c.into())),
+            method: "toArray".into(),
+            args: vec![],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let contains = Expr::MethodCall {
+            object: Box::new(all_e.clone()),
+            method: "contains".into(),
+            args: vec![Expr::Var(x.into())],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let remove = Expr::MethodCall {
+            object: Box::new(Expr::Var(c.into())),
+            method: "remove".into(),
+            args: vec![Expr::Var(x.into())],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let if_body = Expr::If {
+            cond: Box::new(Expr::Unary {
+                op: crate::ast::UnaryOp::Not,
+                expr: Box::new(contains),
+            }),
+            then_branch: Box::new(Expr::Block(vec![crate::ast::Stmt::Expr(remove)], None)),
+            else_branch: None,
+        };
+        let blk = Expr::Block(
+            vec![
+                crate::ast::Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding(c.into()),
+                    ty: None,
+                    value: object.clone(),
+                },
+                crate::ast::Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding(tmp.into()),
+                    ty: None,
+                    value: snapshot,
+                },
+                crate::ast::Stmt::For {
+                    var: x.into(),
+                    iterable: Expr::Var(tmp.into()),
+                    body: vec![crate::ast::Stmt::Expr(if_body)],
+                },
+            ],
+            None,
+        );
+        let mut e = self.lower_expr(&blk)?;
+        e.ty = Type::Unit;
+        e.wasm_ty = ValType::I32;
+        Ok(e)
+    }
+
+    /// HashSet 交集 `a & b`：clone(a) 后删除不在 other 中的元素（遍历 a 的快照，
+    /// 避免在变异的集合上直接迭代）。
+    fn lower_hashset_intersect(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        elem: &Type,
+    ) -> Result<Option<CHIRExpr>, String> {
+        let res = "__w225a_hsi_res";
+        let tmp = "__w225a_hsi_tmp";
+        let x = "__w225a_hsi_x";
+        let clone = Expr::MethodCall {
+            object: Box::new(left.clone()),
+            method: "clone".into(),
+            args: vec![],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let snapshot = Expr::MethodCall {
+            object: Box::new(left.clone()),
+            method: "toArray".into(),
+            args: vec![],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let contains = Expr::MethodCall {
+            object: Box::new(right.clone()),
+            method: "contains".into(),
+            args: vec![Expr::Var(x.into())],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let remove = Expr::MethodCall {
+            object: Box::new(Expr::Var(res.into())),
+            method: "remove".into(),
+            args: vec![Expr::Var(x.into())],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let if_body = Expr::If {
+            cond: Box::new(Expr::Unary {
+                op: crate::ast::UnaryOp::Not,
+                expr: Box::new(contains),
+            }),
+            then_branch: Box::new(Expr::Block(vec![crate::ast::Stmt::Expr(remove)], None)),
+            else_branch: None,
+        };
+        let blk = Expr::Block(
+            vec![
+                crate::ast::Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding(res.into()),
+                    ty: None,
+                    value: clone,
+                },
+                crate::ast::Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding(tmp.into()),
+                    ty: None,
+                    value: snapshot,
+                },
+                crate::ast::Stmt::For {
+                    var: x.into(),
+                    iterable: Expr::Var(tmp.into()),
+                    body: vec![crate::ast::Stmt::Expr(if_body)],
+                },
+            ],
+            Some(Box::new(Expr::Var(res.into()))),
+        );
+        let mut e = self.lower_expr(&blk)?;
+        e.ty = Type::Struct("HashSet".to_string(), vec![elem.clone()]);
+        e.wasm_ty = ValType::I32;
+        Ok(Some(e))
+    }
+
+    /// HashSet 并集 `a | b`：clone(a) 后逐个加入 b 的元素（保持 a 的插入序）。
+    fn lower_hashset_union(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        _elem: &Type,
+    ) -> Result<Option<CHIRExpr>, String> {
+        let res = "__w225a_hsu_res";
+        let x = "__w225a_hsu_x";
+        let clone = Expr::MethodCall {
+            object: Box::new(left.clone()),
+            method: "clone".into(),
+            args: vec![],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let add = Expr::MethodCall {
+            object: Box::new(Expr::Var(res.into())),
+            method: "add".into(),
+            args: vec![Expr::Var(x.into())],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let blk = Expr::Block(
+            vec![
+                crate::ast::Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding(res.into()),
+                    ty: None,
+                    value: clone,
+                },
+                crate::ast::Stmt::For {
+                    var: x.into(),
+                    iterable: right.clone(),
+                    body: vec![crate::ast::Stmt::Expr(add)],
+                },
+            ],
+            Some(Box::new(Expr::Var(res.into()))),
+        );
+        let mut e = self.lower_expr(&blk)?;
+        e.ty = Type::Struct("HashSet".to_string(), vec![_elem.clone()]);
+        e.wasm_ty = ValType::I32;
+        Ok(Some(e))
+    }
+
+    /// HashMap/HashSet.reserve(additional)：逻辑容量增长。cjc 实测：
+    /// additional<=0 或 size+additional<=capacity 不变；否则
+    /// capacity = max(capacity + capacity/2, size + additional)。
+    fn lower_hash_reserve(
+        &mut self,
+        object: &Expr,
+        additional: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRStmt};
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let add = self.lower_expr_expected(additional, Some(&Type::Int64))?;
+        let add = self.insert_cast_if_needed(add, ValType::I64);
+        let obj_l = self.alloc_local_typed("__hrs_obj".into(), ValType::I32);
+        let add_l = self.alloc_local_typed("__hrs_add".into(), ValType::I64);
+        let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+        let add_get = || CHIRExpr::new(CHIRExprKind::Local(add_l), Type::Int64, ValType::I64);
+        let i64v = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int64, ValType::I64);
+        let load_i64 = |off: u32| {
+            CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(obj_get()), offset: off, align: 2 },
+                        Type::Int32, ValType::I32,
+                    )),
+                    from_ty: ValType::I32, to_ty: ValType::I64,
+                },
+                Type::Int64, ValType::I64,
+            )
+        };
+        let size = load_i64(0);
+        let cap = load_i64(44);
+        let bin = |op: crate::ast::BinOp, l: CHIRExpr, r: CHIRExpr, t: Type, w: ValType| {
+            CHIRExpr::new(CHIRExprKind::Binary { op, left: Box::new(l), right: Box::new(r) }, t, w)
+        };
+        let half = bin(crate::ast::BinOp::Div, cap.clone(), i64v(2), Type::Int64, ValType::I64);
+        let grow = bin(crate::ast::BinOp::Add, cap.clone(), half, Type::Int64, ValType::I64);
+        let need = bin(crate::ast::BinOp::Add, size, add_get(), Type::Int64, ValType::I64);
+        let gt0 = bin(crate::ast::BinOp::Gt, add_get(), i64v(0), Type::Bool, ValType::I32);
+        let over = bin(crate::ast::BinOp::Gt, need.clone(), cap.clone(), Type::Bool, ValType::I32);
+        let cond = bin(crate::ast::BinOp::LogicalAnd, gt0, over, Type::Bool, ValType::I32);
+        // newcap = max(grow, need)
+        let grow_gt_need = bin(crate::ast::BinOp::Gt, grow.clone(), need.clone(), Type::Bool, ValType::I32);
+        let newcap = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(grow_gt_need),
+                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(grow)) },
+                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(need)) }),
+            },
+            Type::Int64, ValType::I64,
+        );
+        let newcap32 = CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(newcap), from_ty: ValType::I64, to_ty: ValType::I32 },
+            Type::Int32, ValType::I32,
+        );
+        let store = CHIRExpr::new(
+            CHIRExprKind::Store {
+                ptr: Box::new(obj_get()),
+                value: Box::new(newcap32),
+                offset: 44, align: 2,
+            },
+            Type::Unit, ValType::I32,
+        );
+        let ife = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: CHIRBlock { stmts: vec![CHIRStmt::Expr(store)], result: None },
+                else_block: None,
+            },
+            Type::Unit, ValType::I32,
+        );
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: obj_l, value: obj },
+                    CHIRStmt::Let { local_idx: add_l, value: add },
+                    CHIRStmt::Expr(ife),
+                ],
+                result: None,
+            }),
+            Type::Unit, ValType::I32,
+        ))
+    }
+
     /// HashSet / HashMap 的 clear()：size 归零并清空全部桶状态位。
     /// w222a：顺序容器（ArrayList/ArrayStack/LinkedList）clear：len@0 = 0。
     fn lower_sequence_clear(&mut self, object: &Expr) -> Result<CHIRExpr, String> {
@@ -31698,11 +32465,14 @@ impl<'a> LoweringContext<'a> {
             }
         }
         // w65d: HashSet.retain(all: other) → 保留 other 中存在的元素。
+        // w225a：改为「先物化本集合快照，再遍历快照删除不在 other 的元素」——
+        // 旧实现按物理桶序号前向扫描并在扫描中删除，后向簇重排会搬移条目，
+        // 前向游标跳过被搬来的元素（retain 后残留不在 other 中的元素）。
         if let Type::Struct(n, a) = obj_ty {
             if n == "HashSet" && method == "retain" && args.is_empty() {
                 let elem = a.first().cloned().unwrap_or(Type::Int64);
                 if let Some((_, all_expr)) = named_args.iter().find(|(nm, _)| nm == "all") {
-                    return Ok(Some(self.lower_hashset_filter(object, all_expr, &elem, 1)?));
+                    return Ok(Some(self.lower_hashset_retain(object, all_expr, &elem)?));
                 }
             }
         }
@@ -32372,6 +33142,23 @@ impl<'a> LoweringContext<'a> {
             }
             if let Some(rhs) = self.lift_option_rhs(&left.ty, right.clone()) {
                 return self.lower_option_eq(left.clone(), rhs, &inner);
+            }
+            // w225a：两侧都是 Option 但载荷类型不同，且隐式 Some 提升也失败。
+            // 合法源码中该形态只来自 `Option<T>.None`（parser 保留/丢弃类型实参
+            // 不一致时被降成 Option<Int64> 盒，如 `Option<String>.None`）。None 盒
+            // 不含载荷语义，按 tag 比较：双方 None 相等，任一 Some 不等（不同载荷
+            // 类型的 Some 本就不可能相等）。避免把 None 盒指针当作载荷再包 Some
+            // 导致恒不等。
+            if let Some(ri) = Self::option_payload_type(&right.ty) {
+                let ri = Self::normalize_unit_ty(ri);
+                if !Self::option_ty_eq(&inner, &ri)
+                    && !matches!(ri, Type::Nothing)
+                    && !matches!(ri, Type::Function { .. })
+                    && !matches!(ri, Type::Option(_))
+                    && !matches!(ri, Type::Struct(ref n, _) if n == "Option")
+                {
+                    return Some(self.lower_option_tag_eq(left.clone(), right.clone()));
+                }
             }
             // 无法隐式包裹（如 `Option<Int64> == Option<Option<Int64>>`）：
             // 不做有风险的同深度载荷比较，交回调用方（sema 会拒收该形状）。
@@ -34278,6 +35065,62 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// w60b：Option 值相等（Both None → true；Some/None 混合 → false；Some/Some → 载荷相等）。
+    /// w225a：两个 Option 盒仅按 tag 相等比较（载荷类型不一致时使用）。
+    fn lower_option_tag_eq(&mut self, a: CHIRExpr, b: CHIRExpr) -> CHIRExpr {
+        use crate::ast::Type;
+        let a_l = self.alloc_local_typed("__otag_a".into(), ValType::I32);
+        let b_l = self.alloc_local_typed("__otag_b".into(), ValType::I32);
+        let a_get = || CHIRExpr::new(CHIRExprKind::Local(a_l), Type::Int32, ValType::I32);
+        let b_get = || CHIRExpr::new(CHIRExprKind::Local(b_l), Type::Int32, ValType::I32);
+        let tag = |p: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(p), offset: 0, align: 2 },
+                Type::Int32, ValType::I32,
+            )
+        };
+        let is_some = |p: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(tag(p)),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                },
+                Type::Bool, ValType::I32,
+            )
+        };
+        // both None → true；否则 false（Some vs 不同载荷 Some 不相等）。
+        let both_none = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::LogicalAnd,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(is_some(a_get())) },
+                    Type::Bool, ValType::I32,
+                )),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(is_some(b_get())) },
+                    Type::Bool, ValType::I32,
+                )),
+            },
+            Type::Bool, ValType::I32,
+        );
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    crate::chir::CHIRStmt::Let {
+                        local_idx: a_l,
+                        value: self.insert_cast_if_needed(a, ValType::I32),
+                    },
+                    crate::chir::CHIRStmt::Let {
+                        local_idx: b_l,
+                        value: self.insert_cast_if_needed(b, ValType::I32),
+                    },
+                ],
+                result: Some(Box::new(both_none)),
+            }),
+            Type::Bool, ValType::I32,
+        )
+    }
+
     fn lower_option_eq(
         &mut self,
         a: CHIRExpr,
@@ -49419,7 +50262,9 @@ mod tests {
 
         let expr = Expr::MethodCall {
             object: Box::new(Expr::Var("m".into())),
-            method: "add".into(),
+            // w225a：`add` 现降为返回 Option<V> 的块（add 语义），浮点键的
+            // 位型编码断言改由 `put` 形态覆盖（两者共用同一键编码）。
+            method: "put".into(),
             args: vec![Expr::Float32(0.5), Expr::Integer(1)],
             named_args: vec![],
             type_args: None,

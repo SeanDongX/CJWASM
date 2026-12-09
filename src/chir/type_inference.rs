@@ -1373,6 +1373,29 @@ impl TypeInferenceContext {
 
             // 字段访问
             Expr::Field { object, field } => {
+                // w225a：限定访问 `Option<T>.None` 的静态类型。parser 把
+                // `Option<T>.None` 表示为 Field{object: Call/GenericFunctionRef("Option"),
+                // field:"None"}；此前该形态按未知字段推断退化为标量，使
+                // `g: Option<String> == Option<String>.None` 走「标量隐式包 Some」路径
+                // （把 None 盒当 String 载荷）恒判不等（test_HashMap.get/remove 等）。
+                if field == "None" {
+                    let inner = match object.as_ref() {
+                        Expr::Call { name, type_args, args, named_args }
+                            if name == "Option" && args.is_empty() && named_args.is_empty() =>
+                        {
+                            Some(type_args.as_ref().and_then(|t| t.first().cloned()))
+                        }
+                        Expr::GenericFunctionRef { name, type_args } if name == "Option" => {
+                            Some(type_args.first().cloned())
+                        }
+                        _ => None,
+                    };
+                    if let Some(inner) = inner {
+                        return Ok(Type::Option(Box::new(
+                            inner.unwrap_or(Type::Nothing),
+                        )));
+                    }
+                }
                 // w54c: 整数类型静态常量 Int64.Max/Min（cjc 编译期常量）
                 if let Expr::Var(name) = object.as_ref() {
                     if let Some(ty) = Self::int_static_const_type(name, field) {
@@ -2236,6 +2259,8 @@ impl TypeInferenceContext {
                 "remove" => return Ok(Type::Option(v.clone())),
                 // w109c：cjc 的 HashMap.addIfAbsent 返回 Option<V>（已存在→Some，插入→None）。
                 "addIfAbsent" => return Ok(Type::Option(v.clone())),
+                // w225a：cjc 的 HashMap.add / replace 返回 Option<V>（旧值）。
+                "add" | "replace" => return Ok(Type::Option(v.clone())),
                 "clone" => return Ok(obj_ty.clone()),
                 "toArray" => return Ok(Type::Array(v.clone())),
                 _ => {}
@@ -2252,9 +2277,11 @@ impl TypeInferenceContext {
                     "get" | "remove" | "addIfAbsent" => {
                         return Ok(Type::Option(Box::new(a[1].clone())))
                     }
+                    // w225a：add / replace 返回旧值 Option<V>。
+                    "add" | "replace" => return Ok(Type::Option(Box::new(a[1].clone()))),
                     "contains" | "containsKey" | "isEmpty" => return Ok(Type::Bool),
                     "size" => return Ok(Type::Int64),
-                    "put" | "add" | "clear" => return Ok(Type::Unit),
+                    "put" | "clear" => return Ok(Type::Unit),
                     "clone" => return Ok(obj_ty.clone()),
                     "toArray" => return Ok(Type::Array(Box::new(a[1].clone()))),
                     _ => {}
@@ -2289,6 +2316,8 @@ impl TypeInferenceContext {
                     "remove" => return Ok(Type::Option(Box::new(a[1].clone()))),
                     // w109c：addIfAbsent → Option<V>（cjc 1.0.5）。
                     "addIfAbsent" => return Ok(Type::Option(Box::new(a[1].clone()))),
+                    // w225a：add / replace → Option<V>（旧值）。
+                    "add" | "replace" => return Ok(Type::Option(Box::new(a[1].clone()))),
                     // w131c：contains/containsKey/isEmpty 返回 Bool；此前落到
                     // 通用 fallback 的 Int64，使 `!m.contains(k)` 的整数化推断
                     // 与 `!` 的按位语义串扰（生成类型不符的 wasm）。
@@ -2326,6 +2355,9 @@ impl TypeInferenceContext {
                     "remove" => return Ok(Type::Bool),
                     // w131c：HashSet.contains 返回 Bool（此前 fallback Int64）。
                     "contains" => return Ok(Type::Bool),
+                    // w225a：HashSet.add 返回 Bool（是否新增，cjc 1.0.5）；reserve → Unit。
+                    "add" => return Ok(Type::Bool),
+                    "reserve" => return Ok(Type::Unit),
                     "removeIf" | "retain" => return Ok(Type::Unit),
                     // w158b：独立 `set.iterator()` → 迭代器值对象 `Iterator<T>`
                     // （此前 fallback Int64，局部迭代器 next() 恒空）。
@@ -2529,7 +2561,8 @@ impl TypeInferenceContext {
             ("HashMap", "get" | "remove" | "size") => return Ok(Type::Int64),
             ("HashMap", "contains" | "containsKey" | "isEmpty") => return Ok(Type::Bool),
             // HashSet
-            ("HashSet", "add" | "clear") => return Ok(Type::Unit),
+            ("HashSet", "add") => return Ok(Type::Bool),
+            ("HashSet", "clear" | "reserve") => return Ok(Type::Unit),
             ("HashSet", "size") => return Ok(Type::Int64),
             ("HashSet", "contains" | "isEmpty") => return Ok(Type::Bool),
             // Array
