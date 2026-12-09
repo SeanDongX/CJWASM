@@ -4652,6 +4652,8 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
     // w186a：跨文件小写类型名构造调用归一（`tempTest()` → ConstructorCall）。
     lower_cross_file_ctor_calls(&mut programs);
     let mut alias_funcs: Vec<crate::ast::Function> = Vec::new();
+    // w202a：与 alias_funcs 对齐的声明包名（供裸调用可见性过滤）。
+    let mut alias_pkgs: Vec<Option<String>> = Vec::new();
     {
         use std::collections::{HashMap as HMap, HashSet as HSet};
         // 仅当某 unit 确实以 `pkg.f(...)` 形态访问时，才为该 (包,名,元数)
@@ -4700,8 +4702,60 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
                     let mut alias = f.clone();
                     alias.name = pkg_alias_fn_name(&pkg, &f.name);
                     alias_funcs.push(alias);
+                    alias_pkgs.push(Some(pkg.clone()));
                 }
             }
+        }
+    }
+
+    // w202a：合并前收集「已声明包名集合」与「每个包 → 其显式导入的已声明包」。
+    // 裸调用重载候选须按 10.1.2.1(12) 的可见函数集（当前包 ∪ 被导入包）过滤，
+    // 避免扁平合并把未被 import 的依赖包同名重载暴露给主包。
+    let declared_pkgs: std::collections::HashSet<String> = programs
+        .iter()
+        .filter_map(|p| p.package_name.clone())
+        .collect();
+    let mut pkg_imports: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for prog in &programs {
+        let key = prog.package_name.clone().unwrap_or_default();
+        let entry = pkg_imports.entry(key).or_default();
+        for imp in &prog.imports {
+            // 与 parser 的「导入包路径」计算一致（见 parser/decl.rs 11.1.3(15)）：
+            // `import p.*` / `import p.{...}` / 单项 `import p.X` 的包路径即
+            // module_path；多段且非单项时去掉末段声明名。完全分组写法
+            //（module_path 为空）按 items 逐项取包前缀。
+            let mut push_pkg = |segs: &[String]| {
+                let name = segs.join(".");
+                if declared_pkgs.contains(&name) && !entry.contains(&name) {
+                    entry.push(name);
+                }
+            };
+            if imp.module_path.is_empty() {
+                if let Some(items) = &imp.items {
+                    for it in items {
+                        let segs: Vec<&str> = it.split('.').collect();
+                        let pkg_part: Vec<String> = match segs.last() {
+                            Some(&"*") => segs[..segs.len() - 1].iter().map(|s| s.to_string()).collect(),
+                            Some(_) if segs.len() >= 2 => {
+                                segs[..segs.len() - 1].iter().map(|s| s.to_string()).collect()
+                            }
+                            _ => segs.iter().map(|s| s.to_string()).collect(),
+                        };
+                        push_pkg(&pkg_part);
+                    }
+                }
+                continue;
+            }
+            let segs: Vec<String> = if imp.wildcard
+                || imp.items.is_some()
+                || imp.module_path.len() == 1
+            {
+                imp.module_path.clone()
+            } else {
+                imp.module_path[..imp.module_path.len() - 1].to_vec()
+            };
+            push_pkg(&segs);
         }
     }
 
@@ -4724,9 +4778,18 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
     // 跨文件不等」的既有判定语义（semantics/环检测只用相等性），又让
     // `__init_globals`（lower.rs）能按 file_id 升序重排顶层绑定求值。
     let file_init_order = compute_file_init_order(&programs);
+    // w202a：与 merged.functions 对齐的声明包名。
+    let mut fn_packages: Vec<Option<String>> = Vec::new();
     let mut file_rank: Vec<u32> = vec![0; file_init_order.len()];
     for (r, &f) in file_init_order.iter().enumerate() {
         file_rank[f as usize] = r as u32;
+    }
+    // w202a：初始化名次（`ConstDef::file_id`）→ 声明包名（在 programs 被消费前算好）。
+    let mut file_packages: Vec<Option<String>> = vec![None; file_rank.len()];
+    for (f, p) in programs.iter().enumerate() {
+        if let Some(slot) = file_packages.get_mut(file_rank[f] as usize) {
+            *slot = p.package_name.clone();
+        }
     }
     // w201a：把「文件内顶层声明序号」重映射为「全局声明序号」，供 main 启动序
     // 把顶层绑定初始化与类型的静态初始化按源码顺序（先文件初始化名次、再文件内
@@ -4758,7 +4821,7 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
             c.decl_order += decl_off;
         }
         if merged.package_name.is_none() && prog.package_name.is_some() {
-            merged.package_name = prog.package_name;
+            merged.package_name = prog.package_name.clone();
         }
         // w158b 二期：宏包（`macro package`）文件只提供宏定义（解析期已被抽取）；
         // 其中若有 `main`（官方 aux 文件常写一个占位入口以便独立编译），合并到
@@ -4771,11 +4834,16 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
         merged.classes.extend(prog.classes);
         merged.enums.extend(prog.enums);
         if is_macro_pkg {
-            merged
-                .functions
-                .extend(functions.into_iter().filter(|f| f.name != "main"));
+            for f in functions.into_iter().filter(|f| f.name != "main") {
+                merged.functions.push(f);
+                fn_packages.push(prog.package_name.clone());
+            }
         } else {
-            merged.functions.extend(functions);
+            let pkg = prog.package_name.clone();
+            for f in functions {
+                merged.functions.push(f);
+                fn_packages.push(pkg.clone());
+            }
         }
         merged.extends.extend(prog.extends);
         merged.type_aliases.extend(prog.type_aliases);
@@ -4792,6 +4860,14 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
 
     // w170a：追加包限定别名克隆（在原名函数之后，保持原名首见/末见语义不变）。
     merged.functions.extend(alias_funcs);
+    fn_packages.extend(alias_pkgs);
+    // w202a：持久化逐函数声明包与逐包导入表，供 lowering 端按可见函数集过滤
+    // 裸调用重载候选（扁平合并后包身份的唯一来源）。
+    merged.attr_meta.fn_packages = fn_packages;
+    merged.attr_meta.pkg_imports = pkg_imports;
+    // w202a：初始化名次（`ConstDef::file_id`）→ 声明包名，供合成 `__init_global_*`
+    // 还原其调用点所属包（否则顶层绑定初始化里的裸调用被当成根包上下文）。
+    merged.attr_meta.file_packages = file_packages;
 
     merged
 }
