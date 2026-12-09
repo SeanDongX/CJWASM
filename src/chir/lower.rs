@@ -506,6 +506,11 @@ pub fn lower_function(
     class_dispatch: &ClassDispatchInfo,
     // w122b：`@OverflowSaturating`/`@OverflowWrapping` 上下文下的运行期溢出策略。
     overflow_mode: crate::chir::lower_expr::OverflowMode,
+    // w202a：扁平合并后「函数索引 → 声明包」与「包 → 被导入包」表，以及当前
+    // 函数所属包——裸调用重载候选按可见函数集（当前包 ∪ 被导入包）过滤。
+    fn_pkg_by_idx: &HashMap<u32, Option<String>>,
+    pkg_imports: &HashMap<String, Vec<String>>,
+    current_fn_pkg: Option<String>,
 ) -> Result<CHIRFunction, String> {
     // 为每个函数创建局部类型推断上下文（包含参数和局部变量）
     let mut type_ctx = base_type_ctx.clone();
@@ -608,6 +613,9 @@ pub fn lower_function(
     ctx.class_dispatch = class_dispatch.clone();
     ctx.current_func_name = Some(func.name.clone());
     ctx.overflow_mode = overflow_mode;
+    ctx.fn_pkg_by_idx = fn_pkg_by_idx.clone();
+    ctx.pkg_imports = pkg_imports.clone();
+    ctx.current_fn_pkg = current_fn_pkg;
     // w58b：局部函数声明点构造闭包所需的合成信息，以及外层可变变量的装箱集合。
     ctx.local_funcs = localfn_infos
         .iter()
@@ -1967,6 +1975,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // 求值（3.3.2.2/6.1.2.2，w201a cjc 实测）。故每个顶层声明（同一元组绑定
     // 共享一个序号）生成独立单元 `__init_global_{序号}`，由 codegen 的 main
     // 序言按声明序号与类型的静态初始化单元归并调用。
+    // w202a：合成 `__init_global_*` 函数的所属包（取该序号下常量声明文件的包），
+    // 供裸调用可见性过滤还原调用点上下文。
+    let mut init_global_pkg: HashMap<String, Option<String>> = HashMap::new();
     let globals_init_funcs: Vec<Function> = {
         // w166a：与 CHIR globals 同口径——跨包同名顶层绑定只初始化首个
         // （主包优先），避免后声明的同名项把槽值覆盖成另一包的值。
@@ -1982,6 +1993,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         let mut i = 0;
         while i < selected.len() {
             let ord = selected[i].decl_order;
+            let group_file_id = selected[i].file_id;
             let mut body: Vec<crate::ast::Stmt> = Vec::new();
             while i < selected.len() && selected[i].decl_order == ord {
                 let cd = selected[i];
@@ -1991,13 +2003,23 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 });
                 i += 1;
             }
+            let name = format!("__init_global_{}", ord);
+            init_global_pkg.insert(
+                name.clone(),
+                program
+                    .attr_meta
+                    .file_packages
+                    .get(group_file_id as usize)
+                    .cloned()
+                    .flatten(),
+            );
             out.push(Function {
                 is_unsafe: false,
                 is_mut: false,
                 is_c_func: false,
                 is_const: false,
                 visibility: crate::ast::Visibility::Public,
-                name: format!("__init_global_{}", ord),
+                name,
                 type_params: vec![],
                 constraints: vec![],
                 params: vec![],
@@ -3500,6 +3522,17 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // 确定性：按 (结构体名, 接口名) 排序，避免 HashMap 迭代序影响派发选择。
         struct_impls.sort();
         struct_impls.dedup();
+        // w202a：把结构体实现的接口并入其 supers，与枚举（w89a）/ 类一致，
+        // 使结构体方法体内无前缀引用继承自接口的实例默认方法（`S.check { f1() }`
+        // 中 f1 定义于所实现接口）可经 `resolve_class_method` 沿 supers 解析；
+        // 此前结构体接口只在 struct_impls 中，`resolve_class_method(S, …)` 从
+        // 空 supers 出发查不到接口默认体 → 裸调用降为零值。
+        for (s, iface) in &struct_impls {
+            let ss = class_dispatch.supers.entry(s.clone()).or_insert_with(Vec::new);
+            if !ss.iter().any(|x| x == iface) {
+                ss.push(iface.clone());
+            }
+        }
         class_dispatch.struct_impls = struct_impls;
         // w74d：为直接实现接口的结构体分配独立 type-id 命名空间（10001 起，
         // 与 1 起的 class type-id 不冲突）。编号顺序与 codegen 端一致，均取
@@ -3604,6 +3637,22 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     // 转换所有函数（包含类方法）
     let mut chir_functions = Vec::new();
     let mut global_lambda_offset = 0u32;
+    // w202a：函数索引 → 声明包（仅前段 program.functions；合成函数视为未追踪，
+    // 恒可见，避免改变既有类方法/默认方法派发）。
+    let fn_pkg_by_idx: HashMap<u32, Option<String>> = {
+        let mut m: HashMap<u32, Option<String>> = HashMap::new();
+        for i in 0..program.functions.len() {
+            let pkg = program
+                .attr_meta
+                .fn_packages
+                .get(i)
+                .cloned()
+                .flatten();
+            m.insert(import_offset + i as u32, pkg);
+        }
+        m
+    };
+    let pkg_imports: &HashMap<String, Vec<String>> = &program.attr_meta.pkg_imports;
     for (fi, func) in all_funcs.iter().enumerate() {
         // w69a（D5）：λ 合成函数继承外层方法的类上下文（裸字段/方法经 this 解析）。
         let current_class_name = method_class_map
@@ -3665,6 +3714,16 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             &class_dispatch,
             // w123a：逐函数按声明属性选择溢出策略。
             func_overflow_mode,
+            // w202a：扁平合并后的包身份（裸调用重载可见性过滤）。
+            &fn_pkg_by_idx,
+            pkg_imports,
+            program
+                .attr_meta
+                .fn_packages
+                .get(fi)
+                .cloned()
+                .flatten()
+                .or_else(|| init_global_pkg.get(&func.name).cloned().flatten()),
         ) {
             Ok(chir_func) => {
                 chir_functions.push(chir_func);
@@ -6898,6 +6957,9 @@ mod tests {
             &HashMap::new(),
             &ClassDispatchInfo::default(),
             crate::chir::lower_expr::OverflowMode::Normal,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
         ).unwrap();
 
         assert_eq!(chir_func.name, "test");
@@ -6952,6 +7014,9 @@ mod tests {
             &HashMap::new(),
             &ClassDispatchInfo::default(),
             crate::chir::lower_expr::OverflowMode::Normal,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
         ).unwrap();
 
         assert_eq!(chir_func.params.len(), 2);
@@ -7060,6 +7125,9 @@ mod tests {
             &HashMap::new(),
             &ClassDispatchInfo::default(),
             crate::chir::lower_expr::OverflowMode::Normal,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
         ).unwrap();
 
         assert_eq!(chir_func.name, "Counter.getN");

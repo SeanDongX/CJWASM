@@ -855,6 +855,14 @@ pub struct LoweringContext<'a> {
     /// 形参的静态成员靠它解析无前缀的 static 字段访问。
     pub current_static_class: Option<String>,
 
+    /// w202a：顶层函数索引 → 声明包名（`None` = 根包）。扁平合并后包身份的唯一
+    /// 来源，供裸调用重载候选按可见函数集过滤（10.1.2.1(12)）。空表 = 不过滤。
+    pub fn_pkg_by_idx: HashMap<u32, Option<String>>,
+    /// w202a：包名（根包用空串）→ 该包显式导入的已声明包名集合。
+    pub pkg_imports: HashMap<String, Vec<String>>,
+    /// w202a：当前正在降低的函数所属包名（`None` = 根包）。
+    pub current_fn_pkg: Option<String>,
+
     /// 类继承关系：class_name → parent_class_name
     pub class_extends: HashMap<String, String>,
 
@@ -1207,6 +1215,9 @@ impl<'a> LoweringContext<'a> {
             static_field_types: HashMap::new(),
             class_names: std::collections::HashSet::new(),
             current_static_class: None,
+            fn_pkg_by_idx: HashMap::new(),
+            pkg_imports: HashMap::new(),
+            current_fn_pkg: None,
             class_extends: HashMap::new(),
             class_init_info: HashMap::new(),
             func_return_types: HashMap::new(),
@@ -1490,8 +1501,19 @@ impl<'a> LoweringContext<'a> {
         // `class_extends` 只记类父类，不含接口 `<:` 关系，此前链止于接口自身，
         // 使继承的 static func 解析落空（06.2.2.1 a05：f2() 恒返回 Unit）。
         // 仅在起点本身是接口时追加，避免改变既有类静态作用域的解析顺序/可见性。
+        // w202a：结构体/枚举同理——其方法体内无前缀引用所实现接口的继承 static
+        //（`struct S <: I { func check { f2() } }`，f2 为 I 的 static func）。此前
+        // 只在起点是接口时展开，结构体/枚举的 supers（已含所实现接口）未展开 →
+        // 裸调用 static 落空。仅对结构体/枚举起点扩展，保持类静态作用域不变。
         if let Some(s) = start {
-            if self.type_ctx.iface_methods.contains_key(s) {
+            let is_iface = self.type_ctx.iface_methods.contains_key(s);
+            let is_struct_or_enum = self
+                .class_dispatch
+                .struct_impls
+                .iter()
+                .any(|(n, _)| n == s)
+                || self.class_dispatch.enum_impls.iter().any(|(n, _)| n == s);
+            if is_iface || is_struct_or_enum {
                 let mut idx = 0;
                 while idx < chain.len() {
                     let c = chain[idx].clone();
@@ -9753,6 +9775,20 @@ impl<'a> LoweringContext<'a> {
                                 }
                             }
                             let has_direct = direct.is_some();
+                            // w202a：实例方法体内对 **static 成员** 的无前缀调用。
+                            // cjc 实测：`redef static` 按 `this` 的运行期类型派发到最
+                            // 派生的重定义版本（即使调用点位于接口默认体/基类方法）。
+                            // static 成员无实例体，`resolve_class_method` 不会命中
+                            //（形参数不含 this → arity 不相容），故 `direct` 为 None。
+                            // 仅当该名字在当前作用域确有 static 声明时尝试，避免把
+                            // 未解析的实例调用误路由到同名 static。
+                            if !has_direct && !name.contains('.') {
+                                if let Some(e) = self.try_static_member_dispatch(
+                                    &cls, name, args, this_idx, ty.clone(),
+                                )? {
+                                    return Ok(e);
+                                }
+                            }
                             let cls_is_interface = !self.class_dispatch.type_ids.contains_key(&cls)
                                 && self.class_dispatch.supers.values()
                                     .any(|v| v.iter().any(|s| s == &cls));
@@ -36991,6 +37027,173 @@ impl<'a> LoweringContext<'a> {
         self.build_virtual_dispatch_args(static_cls, &[], method, call_args, ret_ty, ret_wasm)
     }
 
+    /// w202a：实例方法体内无前缀调用 **static 成员** 的运行期派发。
+    ///
+    /// cjc 实测语义：`redef static` 按接收者 `this` 的运行期类型派发到最派生的
+    /// 重定义版本——接口默认方法体（`interface J <: I { func v() { f() } }`）、
+    /// 基类方法体内裸调用 static 成员时，实际调用的是运行期对象所属类的
+    /// `redef static`。static 调用不携带 `this` 形参，故本派发只在 `call_args`
+    /// 首位的 `this` 上读 type-id 做选择，臂内调用各具体类型的 `C.name`（无 this）。
+    ///
+    /// 返回 `Ok(None)` 表示无静态候选：此时**不**降低实参，交回既有路径（实例
+    /// 虚派发 / static_scope_chain 直调 / 未知占位），以免重复 lowering 推进
+    /// lambda 编号。
+    fn try_static_member_dispatch(
+        &mut self,
+        static_cls: &str,
+        name: &str,
+        args: &[Expr],
+        this_idx: u32,
+        fallback_ret: crate::ast::Type,
+    ) -> Result<Option<CHIRExpr>, String> {
+        let argn = args.len();
+        // static 成员无接收者形参：仅接受形参数恰为 argn 的 `C.name`（排除同名
+        // 实例方法 `C.name`，其形参含 this）。`func_params` 缺键时视为不可判定。
+        let lookup_static = |fi: &HashMap<String, u32>,
+                             fp: &HashMap<String, Vec<crate::ast::Param>>,
+                             c: &str|
+         -> Option<u32> {
+            let plain = format!("{}.{}", c, name);
+            let arity = format!("{}.{}$ {}", c, name, argn);
+            let ok = |key: &str| -> Option<u32> {
+                let n = fp.get(key)?.len();
+                if n == argn {
+                    fi.get(key).copied()
+                } else {
+                    None
+                }
+            };
+            ok(&arity).or_else(|| ok(&plain))
+        };
+        let mut cands: Vec<(i64, u32)> = Vec::new();
+        for (id, c) in self.class_dispatch.all_classes.iter().enumerate() {
+            // 泛型模板不可实例化，运行期无其 type-id。
+            if self.class_dispatch.generic_templates.contains(c) {
+                continue;
+            }
+            if !self.class_dispatch.is_subtype(c, static_cls) {
+                continue;
+            }
+            if let Some(fi) = lookup_static(self.func_indices, self.func_params, c) {
+                cands.push((class_type_id(id) as i64, fi));
+            }
+        }
+        // 静态类型为接口时，合并「实现该接口且带 RTTI 头的结构体」候选。
+        if !self.class_dispatch.type_ids.contains_key(static_cls) {
+            let impls: Vec<String> = self
+                .class_dispatch
+                .struct_impls
+                .iter()
+                .filter(|(_, iface)| {
+                    iface.as_str() == static_cls
+                        || self.class_dispatch.is_subtype(iface.as_str(), static_cls)
+                })
+                .map(|(s, _)| s.clone())
+                .collect();
+            for s in impls {
+                let Some(&sid) = self.class_dispatch.struct_type_ids.get(&s) else {
+                    continue;
+                };
+                if let Some(fi) = lookup_static(self.func_indices, self.func_params, &s) {
+                    cands.push((sid as i64, fi));
+                }
+            }
+        }
+        cands.sort();
+        cands.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        let mut distinct: Vec<u32> = cands.iter().map(|&(_, f)| f).collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        if distinct.is_empty() {
+            return Ok(None);
+        }
+        let ret_of = |fi: u32| -> crate::ast::Type {
+            self.func_ret_by_idx
+                .get(&fi)
+                .cloned()
+                .unwrap_or_else(|| fallback_ret.clone())
+        };
+        let (ret_ty, ret_wasm) = match ret_of(distinct[0]) {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => {
+                (crate::ast::Type::Unit, ValType::I32)
+            }
+            t => {
+                let w = t.to_wasm();
+                (t, w)
+            }
+        };
+        // 实参只降低一次；仅在确有静态候选时执行（见上文 Ok(None) 约定）。
+        let mut lowered: Vec<CHIRExpr> = Vec::with_capacity(argn);
+        for a in args {
+            lowered.push(self.lower_expr(a)?);
+        }
+        // 所有候选解析到同一实现：直接静态调用（无需读 type-id）。
+        if distinct.len() == 1 {
+            return Ok(Some(CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: distinct[0], args: lowered },
+                ret_ty,
+                ret_wasm,
+            )));
+        }
+        // 多实现：以 `this` 对象头 type-id 分派。
+        let is_unit_ret = matches!(ret_ty, crate::ast::Type::Unit | crate::ast::Type::Nothing);
+        let this_get = || {
+            CHIRExpr::new(
+                CHIRExprKind::Local(this_idx),
+                crate::ast::Type::Int32,
+                ValType::I32,
+            )
+        };
+        let tag = || {
+            CHIRExpr::new(
+                CHIRExprKind::Load {
+                    ptr: Box::new(this_get()),
+                    offset: 0,
+                    align: 2,
+                },
+                crate::ast::Type::Int32,
+                ValType::I32,
+            )
+        };
+        let mut acc: CHIRExpr = if is_unit_ret {
+            CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock { stmts: vec![], result: None }),
+                crate::ast::Type::Unit,
+                ValType::I32,
+            )
+        } else {
+            self.chir_zero(ret_wasm)
+        };
+        for (id, fi) in cands.iter().rev() {
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(tag()),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(*id),
+                        crate::ast::Type::Int32,
+                        ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool,
+                ValType::I32,
+            );
+            let call = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: *fi, args: lowered.clone() },
+                ret_ty.clone(),
+                ret_wasm,
+            );
+            let then_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(call)) };
+            let else_block = crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(acc)) };
+            acc = CHIRExpr::new(
+                CHIRExprKind::If { cond: Box::new(cond), then_block, else_block: Some(else_block) },
+                ret_ty.clone(),
+                ret_wasm,
+            );
+        }
+        Ok(Some(acc))
+    }
+
     /// w75b（项 4）：静态类型为接口/抽象类时，推断「泛型方法 + λ 实参」的隐式
     /// 方法级类型实参（由 λ 体返回类型），返回 (特化方法短名, 特化签名形参)。
     /// 无推断结果（非泛型/无 λ/无法推断）返回 None，调用方沿用原方法名。
@@ -38041,6 +38244,24 @@ impl<'a> LoweringContext<'a> {
     /// 规则：精确匹配优先，其次隐式数值拓宽；实参类型未知视为通配，全未知时取
     /// 声明序首个；无任何候选可接受时返回 `None`（调用方保持原有 name$arity 行为）。
     /// 平局时优先 TypeParam 形参更少的具体候选，再取声明序靠前者（确定性）。
+    /// w202a：重载候选是否在当前包可见函数集内（10.1.2.1(12)）。
+    /// 可见 = 当前包自身 ∪ 当前包显式导入的包。未追踪（合成函数/单文件）与
+    /// 根包声明的函数一律可见——仅对「确知属于某个非根包」的候选做过滤，
+    /// 保证单文件/包内既有路径零影响。
+    fn overload_candidate_visible(&self, idx: u32) -> bool {
+        let pkg = match self.fn_pkg_by_idx.get(&idx) {
+            Some(Some(p)) => p,
+            _ => return true,
+        };
+        if self.current_fn_pkg.as_deref() == Some(pkg.as_str()) {
+            return true;
+        }
+        let key = self.current_fn_pkg.as_deref().unwrap_or("");
+        self.pkg_imports
+            .get(key)
+            .map_or(false, |v| v.iter().any(|p| p == pkg))
+    }
+
     fn resolve_function_overload(
         &self,
         key: &str,
@@ -38077,6 +38298,10 @@ impl<'a> LoweringContext<'a> {
         }
         let mut best: Option<(u32, Vec<crate::ast::Type>, crate::ast::Type, i32, usize)> = None;
         for (params, ret, idx) in cands.iter() {
+            // w202a：按可见函数集过滤（当前包 ∪ 被导入包）。
+            if !self.overload_candidate_visible(*idx) {
+                continue;
+            }
             if params.len() < arg_tys.len() {
                 continue; // 形参不足以接住全部实参
             }
@@ -38151,6 +38376,10 @@ impl<'a> LoweringContext<'a> {
             bool,
         )> = None;
         for (params, ret, idx) in cands.iter() {
+            // w202a：按可见函数集过滤（当前包 ∪ 被导入包）。
+            if !self.overload_candidate_visible(*idx) {
+                continue;
+            }
             if params.len() < lead.len() {
                 continue;
             }

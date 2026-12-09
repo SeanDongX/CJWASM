@@ -1021,6 +1021,16 @@ pub struct AttrMeta {
     /// `Program::type_aliases` 的 AST 形态不保留可见性，故在此持久化，供跨包
     /// 可见性判定使用（internal 别名跨包不可见）。
     pub public_type_aliases: std::collections::HashSet<String>,
+    /// w202a：合并后顶层函数（`Program::functions` 逐项）的声明包名（`None` = 根包）。
+    /// 扁平合并丢失了逐文件包身份；裸调用重载候选按「当前包 + 被导入包」过滤时
+    /// 需要每个函数声明所在包。仅多文件合并时填充（单文件为空，等同不过滤）。
+    pub fn_packages: Vec<Option<String>>,
+    /// w202a：包名（根包用空串）→ 该包显式导入的已声明包名集合。用于裸调用
+    /// 可见性过滤（10.1.2.1(12)：可见函数集 = 当前包 ∪ 被导入包）。
+    pub pkg_imports: std::collections::HashMap<String, Vec<String>>,
+    /// w202a：初始化名次（= `ConstDef::file_id`）→ 该文件声明包名。顶层绑定
+    /// 初始化被降低为合成 `__init_global_*` 函数，需据此还原调用点所属包。
+    pub file_packages: Vec<Option<String>>,
 }
 
 impl AttrMeta {
