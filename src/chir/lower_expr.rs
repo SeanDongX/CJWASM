@@ -2,7 +2,7 @@
 
 use crate::ast::{BinOp, Expr, Type, UnaryOp};
 use crate::chir::{CHIRExpr, CHIRExprKind, CHIRBlock, CHIRMatchArm, CHIRPattern, CHIRStmt, CHIRLValue};
-use crate::chir::type_inference::{ty_has_type_param, TypeInferenceContext};
+use crate::chir::type_inference::{subst_this_type, ty_has_type_param, TypeInferenceContext};
 use std::collections::HashMap;
 use wasm_encoder::ValType;
 
@@ -4709,6 +4709,8 @@ impl<'a> LoweringContext<'a> {
                     None
                 }
                 .or_else(|| self.type_ctx.infer_method_return(&inner, method, args).ok())?;
+                // w205a：`This` 返回类型按接收者静态类型代入（见普通 MethodCall 臂）。
+                let ret = subst_this_type(&ret, &inner);
                 Some(Type::Option(Box::new(ret)))
             }
             Expr::MethodCall { object, method, args, .. } => {
@@ -4730,15 +4732,17 @@ impl<'a> LoweringContext<'a> {
                         if let Some((full, sig)) =
                             self.resolve_specialized_call(&mangled, args)
                         {
+                            let recv_generic = Type::Struct(mangled_cls.clone(), tas.clone());
                             if let Some(t) = self.func_return_types.get(&full).cloned() {
-                                return Some(t);
+                                return Some(subst_this_type(&t, &recv_generic));
                             }
                             if !matches!(sig.return_ty, Type::Unit) {
-                                return Some(sig.return_ty);
+                                return Some(subst_this_type(&sig.return_ty, &recv_generic));
                             }
                         }
                         if let Some(t) = self.func_return_types.get(&mangled).cloned() {
-                            return Some(t);
+                            let recv_generic = Type::Struct(mangled_cls.clone(), tas.clone());
+                            return Some(subst_this_type(&t, &recv_generic));
                         }
                     }
                 }
@@ -4749,11 +4753,20 @@ impl<'a> LoweringContext<'a> {
                         self.resolve_class_method(&dispatch_cls, method, 1 + args.len())
                     {
                         if let Some(t) = self.func_return_types.get(&key).cloned() {
-                            return Some(t);
+                            // w205a：方法返回类型为 `This`（接收者自身类型，6.1.4）
+                            // 时按接收者静态类型代入。此前 `let y = x.self()` 的局部
+                            // 类型得到裸 `This`，后续 `y.m()` 因 `This` 不是
+                            // `Struct(name)` 无法派发 → 未知方法占位（0/空串）。
+                            return Some(subst_this_type(&t, &recv));
                         }
                     }
                 }
-                self.type_ctx.infer_method_return(&recv, method, args).ok()
+                // w205a：`infer_method_return` 的类方法分支已按接收者代入 `This`；
+                // 此处兜底同样代入（保持各返回类型来源口径一致）。
+                self.type_ctx
+                    .infer_method_return(&recv, method, args)
+                    .ok()
+                    .map(|t| subst_this_type(&t, &recv))
             }
             Expr::Call { name, .. } => self
                 .func_return_types
@@ -11094,6 +11107,11 @@ impl<'a> LoweringContext<'a> {
                             let rt = self.substitute_generic_extend_ret(
                                 &obj_ty, &mangled_method, ret_ty,
                             );
+                            // w205a：方法返回类型为 `This`（接收者自身类型，6.1.4）
+                            // 时按接收者静态类型代入；否则 `let y = x.self()` 的
+                            // CHIR 值类型为裸 `This`，局部绑定/链式 receiver 失去
+                            // 类派发信息（后续方法调用落未知方法占位 → 0/空串）。
+                            let rt = subst_this_type(&rt, &obj_ty);
                             let wt = match &rt {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
                                 t => t.to_wasm(),
@@ -11118,6 +11136,11 @@ impl<'a> LoweringContext<'a> {
                                 // （如 i64）构造；调用点已按接收者实参代入具体返回类型
                                 // （String/i32）时，转换派发结果为目标类型。
                                 let mut disp = disp;
+                                // w205a：虚派发结果类型取自方法签名的裸 `This`
+                                // 时，按接收者静态类型代入（与调用点 ret_ty 同口径）；
+                                // 否则 `let y = x.self()` 的局部绑定拿到 This →
+                                // 后续 y.method() 无类派发信息（0/空串）。
+                                disp.ty = subst_this_type(&disp.ty, &obj_ty);
                                 if self.is_placeholder_ret_ty(&disp.ty)
                                     && !self.is_placeholder_ret_ty(&ret_ty)
                                 {
@@ -11194,9 +11217,12 @@ impl<'a> LoweringContext<'a> {
                         // `Wrap.map`，其 TypeParam 形参与实际 λ 失配 → trap）。
                         let allow_dispatch = implicit.is_some() || dispatch_cls == cls;
                         if allow_dispatch {
-                            if let Some(disp) = self.build_virtual_dispatch_args(
+                            if let Some(mut disp) = self.build_virtual_dispatch_args(
                                 &dispatch_cls, obj_args, eff_method, call_args.clone(), ty.clone(), wasm_ty,
                             ) {
+                                // w205a：同上，虚派发结果中的裸 `This` 代入接收者
+                                // 静态类型（接口/抽象类接收者路径）。
+                                disp.ty = subst_this_type(&disp.ty, &obj_ty);
                                 return Ok(disp);
                             }
                         }
@@ -11562,11 +11588,19 @@ impl<'a> LoweringContext<'a> {
                                 }
                                 let (ret_ty, ret_wasm) = self.func_return_types.get(&key)
                                     .map(|rt| {
-                                        let wt = match rt {
+                                        // w205a：`super.method()` 的 `This` 返回按
+                                        // **父类**（super 的静态类型）代入——cjc
+                                        // 实测 `super.me()` 的静态类型为父类而非当前类
+                                        // （`x.only()` 在子类方法内被拒）。
+                                        let rt = subst_this_type(
+                                            rt,
+                                            &crate::ast::Type::Struct(parent.clone(), vec![]),
+                                        );
+                                        let wt = match &rt {
                                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
                                             t => t.to_wasm(),
                                         };
-                                        (rt.clone(), wt)
+                                        (rt, wt)
                                     })
                                     .unwrap_or((ty.clone(), wasm_ty));
                                 return Ok(CHIRExpr::new(
@@ -11594,7 +11628,12 @@ impl<'a> LoweringContext<'a> {
                         // 1) 父类（含祖先链）上的 prop getter 实现，非虚调用。
                         let getter = format!("__get_{}", field);
                         if let Some((fi, key)) = self.resolve_class_method(&parent, &getter, 1) {
-                            let ret_ty = self.func_return_types.get(&key).cloned()
+                            // w205a：`super.prop`（getter）的 `This` 返回按父类代入。
+                            let ret_ty = self.func_return_types.get(&key)
+                                .map(|rt| subst_this_type(
+                                    rt,
+                                    &crate::ast::Type::Struct(parent.clone(), vec![]),
+                                ))
                                 .unwrap_or_else(|| ty.clone());
                             let ret_wasm = match &ret_ty {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,

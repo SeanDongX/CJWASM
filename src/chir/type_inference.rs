@@ -1928,6 +1928,14 @@ impl TypeInferenceContext {
         method: &str,
         arity: usize,
     ) -> Type {
+        // w205a：`This`（接收者自身类型）→ 接收者的静态类型。`This` 只能作为
+        // 类实例方法的返回类型（6.1.4），语义上等于「当前接收者实例的类型」。
+        // 此前该类型原样流入局部变量/链式 receiver，`infer_method_return` 只认
+        // `Struct(name)`，对 `This` 无派发信息 → 后续方法调用落到未知方法占位
+        // （打印 0/空串）；显式标注局部类型后绕过推断才正确。此处按接收者
+        // 的 `Struct(name, args)` 代入（父类方法里的 `This` 在子类 receiver 上
+        // 即为子类类型，符合 self-type 语义）。字段/lowering 侧共用同一入口。
+        let ret = subst_this_type(&ret, obj_ty);
         if !ty_has_type_param(&ret) {
             return ret;
         }
@@ -1974,8 +1982,25 @@ impl TypeInferenceContext {
         crate::monomorph::substitute_type(&ret, &subst)
     }
 
+    /// w205a：`This`（接收者自身类型）返回按接收者静态类型代入后返回。
+    ///
+    /// 6.1.4(1)：`This` 只能用作类实例成员函数的返回类型，语义上等于「接收者
+    /// 实例的静态类型」。此前 `infer_method_return` 把裸 `This` 原样返回，
+    /// 使 `let y = x.self()` 的局部类型为 `This`（无类派发信息）→ 后续
+    /// `y.method()` 落未知方法占位（打印 0/空串）。统一在出口代入，覆盖类方法
+    /// /接口/隐式泛型等所有返回类型来源（见 [`subst_this_type`]）。
+    pub(crate) fn infer_method_return(
+        &self,
+        obj_ty: &Type,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<Type, String> {
+        let ret = self.infer_method_return_impl(obj_ty, method, args)?;
+        Ok(subst_this_type(&ret, obj_ty))
+    }
+
     /// 推断方法返回类型
-    pub(crate) fn infer_method_return(&self, obj_ty: &Type, method: &str, _args: &[Expr]) -> Result<Type, String> {
+    fn infer_method_return_impl(&self, obj_ty: &Type, method: &str, _args: &[Expr]) -> Result<Type, String> {
         // w54c: Option<T> 内建方法（兼容 Type::Option 与 Struct("Option",[T])）
         if let Some(inner) = Self::option_payload_type(obj_ty) {
             match method {
@@ -4893,6 +4918,64 @@ is_c: false,
     }
 
     #[test]
+    fn test_w205a_subst_this_type() {
+        // w205a：`This` 返回按接收者静态类型代入；嵌套容器/元组/函数类型内的
+        // This 一并代入；接收者不是具体 Struct 时保持原样（避免错误代入）。
+        let recv = Type::Struct("Derived".into(), vec![]);
+        assert_eq!(subst_this_type(&Type::This, &recv), recv);
+        assert_eq!(
+            subst_this_type(&Type::Option(Box::new(Type::This)), &recv),
+            Type::Option(Box::new(recv.clone()))
+        );
+        assert_eq!(
+            subst_this_type(&Type::Tuple(vec![Type::This, Type::Int64]), &recv),
+            Type::Tuple(vec![recv.clone(), Type::Int64])
+        );
+        assert_eq!(
+            subst_this_type(
+                &Type::Struct("Box".into(), vec![Type::This]),
+                &Type::Struct("Box".into(), vec![Type::String]),
+            ),
+            Type::Struct("Box".into(), vec![Type::Struct("Box".into(), vec![Type::String])])
+        );
+        // 非 Struct 接收者（如接口/未知）不代入。
+        assert_eq!(
+            subst_this_type(&Type::This, &Type::Int64),
+            Type::This
+        );
+    }
+
+    #[test]
+    fn test_w205a_infer_method_return_self_type() {
+        // w205a：类方法返回 `This` 时，`let y = x.self()` 的推断类型须为接收者
+        // 静态类型（而非裸 This，否则后续 `y.method()` 无类派发信息）。
+        let mut ctx = TypeInferenceContext::new();
+        let mut methods = HashMap::new();
+        methods.insert("self".into(), Type::This);
+        ctx.class_method_returns.insert("Base".into(), methods.clone());
+        // from_program 的继承合并会把父类方法表并入子类（同一份 `This`）。
+        ctx.class_method_returns.insert("Derived".into(), methods);
+
+        // 子类接收者：This = 接收者静态类型（self-type 语义）。
+        let derived = Type::Struct("Derived".into(), vec![]);
+        assert_eq!(
+            ctx.infer_method_return(&derived, "self", &[]).unwrap(),
+            derived
+        );
+        // 父类接收者：This = 父类静态类型（cjc：`b.self()` 静态类型为 Base）。
+        let base = Type::Struct("Base".into(), vec![]);
+        assert_eq!(ctx.infer_method_return(&base, "self", &[]).unwrap(), base);
+        // 非 This 返回不受影响。
+        let mut methods2 = HashMap::new();
+        methods2.insert("name".into(), Type::String);
+        ctx.class_method_returns.insert("Base".into(), methods2);
+        assert_eq!(
+            ctx.infer_method_return(&base, "name", &[]).unwrap(),
+            Type::String
+        );
+    }
+
+    #[test]
     fn test_infer_curried_zip_returns_tuple_array() {
         // w67c（D14）：zip(b)(a)（a: Array<Int64>，b: Array<String>）
         // → Array<(Int64, String)>。
@@ -5011,6 +5094,42 @@ is_c: false,
             "U must be inferred from lambda body as Int64"
         );
     }
+}
+
+/// w205a：把类型中的 `This`（接收者自身类型）替换为接收者的静态类型。
+///
+/// `This` 的语义是「当前实例的类型」：在父类方法签名里写 `This`、在子类
+/// receiver 上调用时结果即为子类类型（self-type 的协变语义）。推断层只认识
+/// `Struct(name, args)`，因此必须在方法返回类型流入局部变量/链式 receiver
+/// 之前代入，否则后续字段/方法派发无类型信息（返回 0/空串）。
+/// 递归处理容器/元组/函数类型中嵌套的 `This`；接收者本身不是具体 `Struct`
+/// （如仍是 `This`/未知）时保持原样，避免错误代入。
+pub(crate) fn subst_this_type(ret: &Type, recv: &Type) -> Type {
+    let recv = match recv {
+        Type::Struct(n, args) => Type::Struct(n.clone(), args.clone()),
+        _ => return ret.clone(),
+    };
+    fn go(t: &Type, recv: &Type) -> Type {
+        match t {
+            Type::This => recv.clone(),
+            Type::Array(i) => Type::Array(Box::new(go(i, recv))),
+            Type::VArray(i, n) => Type::VArray(Box::new(go(i, recv)), *n),
+            Type::Option(i) => Type::Option(Box::new(go(i, recv))),
+            Type::Slice(i) => Type::Slice(Box::new(go(i, recv))),
+            Type::Map(k, v) => Type::Map(Box::new(go(k, recv)), Box::new(go(v, recv))),
+            Type::Result(k, v) => Type::Result(Box::new(go(k, recv)), Box::new(go(v, recv))),
+            Type::Tuple(ts) => Type::Tuple(ts.iter().map(|x| go(x, recv)).collect()),
+            Type::Struct(n, args) => {
+                Type::Struct(n.clone(), args.iter().map(|x| go(x, recv)).collect())
+            }
+            Type::Function { params, ret } => Type::Function {
+                params: params.iter().map(|x| go(x, recv)).collect(),
+                ret: Box::new(ret.as_ref().as_ref().map(|r| go(r, recv))),
+            },
+            other => other.clone(),
+        }
+    }
+    go(ret, &recv)
 }
 
 /// w73b（项 3）：类型中是否含未绑定的 TypeParam（用于判断泛型模板签名）。
