@@ -1172,6 +1172,15 @@ impl TypeInferenceContext {
                     // 有符号上限误判溢出（抛 OverflowException）。
                     "UInt64" => Ok(Type::UInt64),
                     "UIntNative" => Ok(Type::UIntNative),
+                    // w228a：core `Box<T>(v)`（用户未声明 Box 时）——透明包装，
+                    // 静态类型取载荷类型，使 ==/compare/hashCode/toString 复用载荷实现。
+                    "Box" if args.len() == 1
+                        && !self.class_fields.contains_key("Box")
+                        && !self.struct_fields.contains_key("Box")
+                        && !self.enum_variants.contains_key("Box") =>
+                    {
+                        self.infer_expr(&args[0])
+                    }
                     // w69c：`Rune(Int64)` 构造 → Rune（此前落入未知返回 Int32，
                     // 使 `Rune(98).toString()` 按整数打印 98 而非字符 'b'）。
                     "Rune" if args.len() == 1 => Ok(Type::Rune),
@@ -1250,6 +1259,27 @@ impl TypeInferenceContext {
                         }
                         if method == "None" && args.is_empty() {
                             return Ok(Type::Option(Box::new(Type::Nothing)));
+                        }
+                    }
+                }
+                // w228a：`Option<T>.Some(v)` / `.None` —— parser 现保留类型实参为
+                // `Call{name:"Option", type_args:[T], args:[]}` 作 object，载荷固定为
+                // 显式 T（而非按实参推断），与 `Option<T>` 的 map/None 比较口径一致。
+                if let Expr::Call {
+                    name,
+                    type_args: Some(tas),
+                    args: ca,
+                    named_args: cn,
+                    ..
+                } = object.as_ref()
+                {
+                    if name == "Option" && ca.is_empty() && cn.is_empty() && !tas.is_empty() {
+                        let inner = tas.first().cloned().unwrap_or(Type::Nothing);
+                        if method == "Some" && args.len() == 1 {
+                            return Ok(Type::Option(Box::new(inner)));
+                        }
+                        if method == "None" && args.is_empty() {
+                            return Ok(Type::Option(Box::new(inner)));
                         }
                     }
                 }
@@ -1589,6 +1619,15 @@ impl TypeInferenceContext {
                             .and_then(|ta| ta.first().cloned())
                             .unwrap_or(Type::Int64);
                         Ok(Type::Struct(name.clone(), vec![elem_ty]))
+                    }
+                    // w228a：core `Box<T>(v)`（parser 记 ConstructorCall）——透明包装，
+                    // 静态类型取载荷类型（用户未声明 Box 时）。
+                    "Box" if args.len() == 1
+                        && !self.class_fields.contains_key("Box")
+                        && !self.struct_fields.contains_key("Box")
+                        && !self.enum_variants.contains_key("Box") =>
+                    {
+                        self.infer_expr(&args[0])
                     }
                     _ => {
                         // w132b：parser 把首字母大写的 `Name(args)` 记为 ConstructorCall
@@ -2085,6 +2124,14 @@ impl TypeInferenceContext {
                     return Ok(Type::Option(Box::new(inner)));
                 }
                 "getOrThrow" | "getOrElse" => return Ok(inner),
+                // w228a：Option<Option<T>>.flatten() → Option<T>（此前无推断，结果
+                // 静态类型丢失，与 Option<T>.None 比较按载荷类型不一致恒不等）。
+                "flatten" => {
+                    if let Some(p2) = Self::option_payload_type(&inner) {
+                        return Ok(Type::Option(Box::new(p2)));
+                    }
+                    return Ok(Type::Option(Box::new(inner)));
+                }
                 // w60b：flatMap 返回 λ 的 Option 结果类型（λ 未标注时取推断结果）。
                 "flatMap" => {
                     let lam_ret = match _args.first() {
@@ -2397,16 +2444,50 @@ impl TypeInferenceContext {
                 _ => {}
             }
         }
+        // w228a：core CString 常用接口返回类型（见 lower_expr 的
+        // try_lower_cstring_method）。
+        if matches!(obj_ty, Type::Struct(n, _) if n == "CString") {
+            match method {
+                "isNull" | "isEmpty" | "isNotEmpty" | "equals" | "equalsLower"
+                | "startsWith" | "endsWith" => return Ok(Type::Bool),
+                "size" | "compare" => return Ok(Type::Int64),
+                "toString" => return Ok(Type::String),
+                "subCString" => {
+                    return Ok(Type::Struct("CString".to_string(), vec![]))
+                }
+                _ => {}
+            }
+        }
         // w54b: Rune.toString() → String（按字符）
         // w126a：std.unicode 的 Rune 扩展方法静态返回类型（ASCII 子集内建，
         // 与 lower_expr 的 try_lower_rune_unicode_method 对应）。
         if matches!(obj_ty, Type::Rune) {
             match method {
-                "toString" => return Ok(Type::String),
+                "toString" | "format" => return Ok(Type::String),
                 "isAscii" | "isAsciiLetter" | "isAsciiLowerCase" | "isAsciiUpperCase"
-                | "isAsciiNumber" | "isAsciiWhiteSpace" | "isLetter" | "isLowerCase"
+                | "isAsciiNumber" | "isAsciiWhiteSpace" | "isAsciiHex" | "isAsciiOct"
+                | "isAsciiPunctuation" | "isAsciiGraphic" | "isAsciiControl"
+                | "isAsciiNumberOrLetter" | "isLetter" | "isLowerCase"
                 | "isUpperCase" | "isNumber" | "isWhiteSpace" => return Ok(Type::Bool),
-                "toUpperCase" | "toLowerCase" => return Ok(Type::Rune),
+                "toUpperCase" | "toLowerCase" | "toAsciiUpperCase" | "toAsciiLowerCase" => {
+                    return Ok(Type::Rune)
+                }
+                _ => {}
+            }
+        }
+        // w228a：Byte（UInt8 别名，解析层 Struct("Byte")）的扩展方法返回类型。
+        if matches!(
+            obj_ty,
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntNative
+                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::UIntNative
+        ) || matches!(obj_ty, Type::Struct(n, a) if n == "Byte" && a.is_empty())
+        {
+            match method {
+                "isAscii" | "isAsciiLetter" | "isAsciiLowerCase" | "isAsciiUpperCase"
+                | "isAsciiNumber" | "isAsciiWhiteSpace" | "isAsciiHex" | "isAsciiOct"
+                | "isAsciiPunctuation" | "isAsciiGraphic" | "isAsciiControl"
+                | "isAsciiNumberOrLetter" => return Ok(Type::Bool),
+                "toAsciiUpperCase" | "toAsciiLowerCase" => return Ok(Type::Rune),
                 _ => {}
             }
         }
@@ -2855,8 +2936,13 @@ impl TypeInferenceContext {
     /// w54c: 整数类型静态常量 Max/Min 的类型。
     fn int_static_const_type(type_name: &str, field: &str) -> Option<Type> {
         // w62a：Float64.NaN / Float32.NaN 常量（cjc 编译期常量，IEEE NaN）。
+        // w228a：Float16 静态常量（NaN/Inf/Max/Min）——此前未登记，泛型实参
+        // `testNaN(Float16.Max, Float16.NaN)` 的 T 被推为 Int32，f32 常量按
+        // 整数转换降级 → wasm `invalid conversion to integer` trap，整个测试
+        // 文件没有用例输出。
         if field == "NaN" {
             return match type_name {
+                "Float16" => Some(Type::Float16),
                 "Float64" => Some(Type::Float64),
                 "Float32" => Some(Type::Float32),
                 _ => None,
@@ -2865,6 +2951,7 @@ impl TypeInferenceContext {
         // w81a(D4)：Float64.Inf / Float32.Inf 常量（±∞）。
         if field == "Inf" {
             return match type_name {
+                "Float16" => Some(Type::Float16),
                 "Float64" => Some(Type::Float64),
                 "Float32" => Some(Type::Float32),
                 _ => None,
@@ -2887,6 +2974,7 @@ impl TypeInferenceContext {
             // w60b：浮点类型静态常量 Float64.Max/Min、Float32.Max/Min。
             "Float64" => Some(Type::Float64),
             "Float32" => Some(Type::Float32),
+            "Float16" => Some(Type::Float16),
             _ => None,
         }
     }

@@ -3420,6 +3420,14 @@ impl<'a> LoweringContext<'a> {
         })
     }
 
+    /// w228a：程序中是否声明了名为 `name` 的类/结构体/枚举（用于区分内建
+    /// core 类型（Box、Rune 等）与用户自定义的同名类型，避免内建特判劫持用户实现）。
+    pub(crate) fn user_declares_type(&self, name: &str) -> bool {
+        self.class_field_info.contains_key(name)
+            || self.struct_field_offsets.contains_key(name)
+            || self.enum_defs.iter().any(|e| e.name == name)
+    }
+
     /// w91b(NF1)：if 分支尾表达式是否为 `None` 字面量（含 `{ None }` 块尾）。
     fn branch_tail_is_none(&self, e: &Expr) -> bool {
         match e {
@@ -5116,6 +5124,15 @@ impl<'a> LoweringContext<'a> {
                 self.chain_static_cur_ty(e).map(|t| Type::Option(Box::new(t)))
             }
             Expr::Field { object, field } => {
+                // w228a：`Option<T>.None` 的静态类型 = Option<T>（此前 base 解析
+                // 成 Int32 → 无注解 `let f = Option<Option<Int64>>.None` 的局部类型
+                // 丢失外层载荷，`.flatten()` 退化为 Option<Nothing>，与
+                // Option<Int64>.None 比较恒不等）。
+                if field == "None" {
+                    if let Some(t) = Self::option_static_head_inner(object) {
+                        return Some(Type::Option(Box::new(t)));
+                    }
+                }
                 let base = self.expr_static_ast_ty(object)?;
                 if let Some(t) = self.field_value_type(&base, field) {
                     return Some(t);
@@ -5873,12 +5890,13 @@ impl<'a> LoweringContext<'a> {
         if tas.is_empty() {
             return None;
         }
-        Some(format!(
+        let out = format!(
             "{}.{}{}",
             mangled_cls,
             method,
             crate::monomorph::mangle_name("", &tas)
-        ))
+        );
+        Some(out)
     }
 
     /// w73b（项 3）：类型中是否含未绑定的 TypeParam。
@@ -9156,6 +9174,16 @@ impl<'a> LoweringContext<'a> {
                 if let Some(e) = self.try_lower_rune_ctor(name, args, &ty)? {
                     return Ok(e);
                 }
+                // w228a：core `Box<T>(v)` —— 用户未声明 Box 类型时按载荷值本身表示
+                // （透明包装；静态类型取实参类型），复用载荷类型的 ==/compare/
+                // hashCode/toString（test_box 三用例）。
+                if name == "Box"
+                    && args.len() == 1
+                    && named_args.is_empty()
+                    && !self.user_declares_type("Box")
+                {
+                    return self.lower_expr(&args[0]);
+                }
                 // w69d：`String(Array<Rune>)` —— 逐 Rune 编码为 UTF-8 字符串
                 //（解析器把内置类型 `String(...)` 记为 Expr::Call，而非 ConstructorCall）。
                 if name == "String" && args.len() == 1 && named_args.is_empty() {
@@ -11304,6 +11332,23 @@ impl<'a> LoweringContext<'a> {
                                 }
                             }
                         }
+                        // w228a：静态方法级泛型（`C.less<T>(...)`）隐式调用——按
+                        // 实参静态类型解析到已单态化的方法实例（`C.less$Float64`）。
+                        // 否则模板形参（裸 `Struct("T")`）按 i64 处理，浮点实参
+                        // （尤其 Max/NaN）经 f64→i64 转换触发 invalid conversion trap。
+                        if func_idx.is_some() && !args.is_empty() {
+                            if let Some((full, sig)) =
+                                self.resolve_specialized_call(&mangled, args)
+                            {
+                                if let Some(&i) = self.func_indices.get(&full) {
+                                    func_idx = Some(i);
+                                    resolved_static_key = full;
+                                    resolved_static_param_ast_tys = Some(sig.params.clone());
+                                    resolved_static_ret = Some(sig.return_ty.clone());
+                                    resolved_static_defs = None;
+                                }
+                            }
+                        }
                         if let Some(func_idx) = func_idx {
                             // w66b：静态方法形参 AST 类型，用于「实参 → Any」装箱。
                             let mut param_ast_tys: Vec<crate::ast::Type> =
@@ -11716,6 +11761,11 @@ impl<'a> LoweringContext<'a> {
                             }
                         }
                     }
+                    // w228a：静态方法级泛型（`C.less<T>(...)`）隐式调用——若当前
+                    // 解析到的是泛型模板（形参/返回仍含类型参数）且存在按实参类型
+                    // 特化的实例（`C.less$Float64`），改用该实例。否则模板按
+                    // TypeParam→i64 截断浮点实参（f64→i64 对 Max/NaN 触发
+                    // invalid conversion to integer）。
                     let mangled_method = resolved_method;
 
                     if let Some(func_idx) = func_idx {
@@ -13347,6 +13397,15 @@ impl<'a> LoweringContext<'a> {
                 // w67d：`Rune(Int64)` 构造（大写名走构造函数路径）。
                 if let Some(e) = self.try_lower_rune_ctor(name, args, &ty)? {
                     return Ok(e);
+                }
+                // w228a：core `Box<T>(v)`（ConstructorCall 形态）—— 同 Call 分支，
+                // 按载荷值本身表示（用户未声明 Box 时）。
+                if name == "Box"
+                    && args.len() == 1
+                    && named_args.is_empty()
+                    && !self.user_declares_type("Box")
+                {
+                    return self.lower_expr(&args[0]);
                 }
                 // w69d：`String(Array<Rune>)` —— 逐 Rune 编码为 UTF-8 字符串
                 //（cjc 合法构造；`String(Array<UInt8>)` 非法，故字节数组按 fromUtf8 处理）。
@@ -19292,13 +19351,22 @@ impl<'a> LoweringContext<'a> {
                 | "isAsciiUpperCase"
                 | "isAsciiNumber"
                 | "isAsciiWhiteSpace"
+                | "isAsciiHex"
+                | "isAsciiOct"
+                | "isAsciiPunctuation"
+                | "isAsciiGraphic"
+                | "isAsciiControl"
+                | "isAsciiNumberOrLetter"
                 | "isLetter"
                 | "isLowerCase"
                 | "isUpperCase"
                 | "isNumber"
                 | "isWhiteSpace"
         );
-        let is_case = matches!(method, "toUpperCase" | "toLowerCase");
+        let is_case = matches!(
+            method,
+            "toUpperCase" | "toLowerCase" | "toAsciiUpperCase" | "toAsciiLowerCase"
+        );
         if !is_predicate && !is_case {
             return Ok(None);
         }
@@ -19335,6 +19403,33 @@ impl<'a> LoweringContext<'a> {
                 in_range(0x09, 0x0D),
             )
         };
+        // w228a：ASCII 大小写转换（非 ASCII 原样返回）。
+        let ascii_case = |op: BinOp, lo: i64, hi: i64, delta: i64| -> CHIRExpr {
+            let adjusted = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op,
+                    left: Box::new(cp()),
+                    right: Box::new(ic(delta)),
+                },
+                Type::Rune,
+                ValType::I32,
+            );
+            CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(in_range(lo, hi)),
+                    then_block: crate::chir::CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(adjusted)),
+                    },
+                    else_block: Some(crate::chir::CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(cp())),
+                    }),
+                },
+                Type::Rune,
+                ValType::I32,
+            )
+        };
         let result = match method {
             "isAscii" => cmp(BinOp::LtEq, cp(), ic(0x7F)),
             "isAsciiLetter" => logic(
@@ -19346,11 +19441,53 @@ impl<'a> LoweringContext<'a> {
             "isAsciiUpperCase" => in_range(0x41, 0x5A),
             "isAsciiNumber" => in_range(0x30, 0x39),
             "isAsciiWhiteSpace" => is_ascii_ws(),
+            // w228a：Byte/RuneExtension 余下 ASCII 谓词（test_byte_extension /
+            // test_char_extension）。
+            "isAsciiHex" => logic(
+                BinOp::LogicalOr,
+                logic(
+                    BinOp::LogicalOr,
+                    in_range(0x30, 0x39),
+                    in_range(0x41, 0x46),
+                ),
+                in_range(0x61, 0x66),
+            ),
+            "isAsciiOct" => in_range(0x30, 0x37),
+            "isAsciiPunctuation" => logic(
+                BinOp::LogicalOr,
+                logic(
+                    BinOp::LogicalOr,
+                    in_range(0x21, 0x2F),
+                    in_range(0x3A, 0x40),
+                ),
+                logic(
+                    BinOp::LogicalOr,
+                    in_range(0x5B, 0x60),
+                    in_range(0x7B, 0x7E),
+                ),
+            ),
+            "isAsciiGraphic" => in_range(0x21, 0x7E),
+            "isAsciiControl" => logic(
+                BinOp::LogicalOr,
+                in_range(0x00, 0x1F),
+                cmp(BinOp::Eq, cp(), ic(0x7F)),
+            ),
+            "isAsciiNumberOrLetter" => logic(
+                BinOp::LogicalOr,
+                logic(
+                    BinOp::LogicalOr,
+                    in_range(0x30, 0x39),
+                    in_range(0x41, 0x5A),
+                ),
+                in_range(0x61, 0x7A),
+            ),
             "isLetter" => rune_range_table_or(cp_l, rune_unicode_tables::LETTER),
             "isLowerCase" => rune_range_table_or(cp_l, rune_unicode_tables::LOWER),
             "isUpperCase" => rune_range_table_or(cp_l, rune_unicode_tables::UPPER),
             "isNumber" => rune_range_table_or(cp_l, rune_unicode_tables::NUMBER),
             "isWhiteSpace" => rune_range_table_or(cp_l, rune_unicode_tables::WHITESPACE),
+            "toAsciiUpperCase" => ascii_case(BinOp::Sub, 0x61, 0x7A, 0x20),
+            "toAsciiLowerCase" => ascii_case(BinOp::Add, 0x41, 0x5A, 0x20),
             "toUpperCase" => {
                 let t = rune_unicode_tables::TO_UPPER;
                 rune_case_map_tree(cp_l, t, 0, t.len())
@@ -19372,9 +19509,389 @@ impl<'a> LoweringContext<'a> {
         )))
     }
 
-    /// w95a（NF20）：元素类型是否为 String（含类型注解解析出的
-    /// `Struct("String", [])` 形态）。String 型 HashSet/ArrayList 元素按**内容**
-    /// 判等（cjc 语义），运行时槽位存字符串指针。
+    /// w228a：core `CString` 常用接口（test_cstring 六用例）。本实现无独立
+    /// CString 运行时，`LibC.mallocCString(s)` 以字符串值表示（见同名分支），
+    /// 空 CString（`CString(CPointer<UInt8>())`）表示为 0。方法语义按 cjc 1.0.5
+    /// 实测：size 为 UTF-8 字节数；startsWith/equals/compare 对 null 的行为见下；
+    /// subCString 按字节区间取子串（start==size → null；start>size → IOOBE）。
+    fn try_lower_cstring_method(
+        &mut self,
+        object: &Expr,
+        method: &str,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::{BinOp, Type as T};
+        use crate::chir::{CHIRBlock, CHIRExpr as E, CHIRExprKind as K, CHIRStmt};
+        if !matches!(
+            method,
+            "isNull" | "isEmpty" | "isNotEmpty" | "size" | "toString"
+                | "equals" | "equalsLower" | "startsWith" | "endsWith" | "compare"
+                | "subCString"
+        ) {
+            return Ok(None);
+        }
+        if !named_args.is_empty() {
+            return Ok(None);
+        }
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let o_l = self.alloc_local_typed("__cs".into(), ValType::I32);
+        let og = || E::new(K::Local(o_l), T::Int32, ValType::I32);
+        let i32c = |v: i64| E::new(K::Integer(v), T::Int32, ValType::I32);
+        let i64c = |v: i64| E::new(K::Integer(v), T::Int64, ValType::I64);
+        let strlit = |s: &str| E::new(K::String(s.to_string()), T::String, ValType::I32);
+        let bin = |op: BinOp, l: E, r: E, ty: T, w: ValType| {
+            E::new(K::Binary { op, left: Box::new(l), right: Box::new(r) }, ty, w)
+        };
+        let is_null = || bin(BinOp::Eq, og(), i32c(0), T::Bool, ValType::I32);
+        let boolv = |b: bool| E::new(K::Integer(if b { 1 } else { 0 }), T::Bool, ValType::I32);
+        let load_len = || {
+            // String 头部长度是 i32 @0；CString 复用 String 表示，故按 i32 读取。
+            E::new(K::Load { ptr: Box::new(og()), offset: 0, align: 2 }, T::Int32, ValType::I32)
+        };
+        // 非 null 时的字节长度（null → 0）。
+        let len_or_zero = || {
+            E::new(
+                K::If {
+                    cond: Box::new(is_null()),
+                    then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(i64c(0))) },
+                    else_block: Some(CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(E::new(
+                            K::Cast { expr: Box::new(load_len()), from_ty: ValType::I32, to_ty: ValType::I64 },
+                            T::Int64,
+                            ValType::I64,
+                        ))),
+                    }),
+                },
+                T::Int64,
+                ValType::I64,
+            )
+        };
+        // 把结果包进 `{ let __cs = obj; result }` 块。
+        let wrap = move |result: E, ty: T, w: ValType| {
+            E::new(
+                K::Block(CHIRBlock {
+                    stmts: vec![CHIRStmt::Let { local_idx: o_l, value: obj }],
+                    result: Some(Box::new(result)),
+                }),
+                ty,
+                w,
+            )
+        };
+        // 两侧 null 守卫：null 时返回 given(else)，否则返回 otherwise。
+        let null_guard = |is_rhs: &E, yes: E, otherwise: E, ty: T, w: ValType| {
+            let rhs_null = bin(BinOp::Eq, is_rhs.clone(), i32c(0), T::Bool, ValType::I32);
+            E::new(
+                K::If {
+                    cond: Box::new(bin(
+                        BinOp::LogicalOr,
+                        is_null(),
+                        rhs_null,
+                        T::Bool,
+                        ValType::I32,
+                    )),
+                    then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(yes)) },
+                    else_block: Some(CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(otherwise)),
+                    }),
+                },
+                ty,
+                w,
+            )
+        };
+        match method {
+            "isNull" if args.is_empty() => Ok(Some(wrap(is_null(), T::Bool, ValType::I32))),
+            "isEmpty" if args.is_empty() => {
+                let empty = E::new(
+                    K::If {
+                        cond: Box::new(is_null()),
+                        then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(boolv(true))) },
+                        else_block: Some(CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(bin(
+                                BinOp::Eq, load_len(), i32c(0), T::Bool, ValType::I32,
+                            ))),
+                        }),
+                    },
+                    T::Bool,
+                    ValType::I32,
+                );
+                Ok(Some(wrap(empty, T::Bool, ValType::I32)))
+            }
+            "isNotEmpty" if args.is_empty() => {
+                let nonempty = E::new(
+                    K::If {
+                        cond: Box::new(is_null()),
+                        then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(boolv(false))) },
+                        else_block: Some(CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(bin(
+                                BinOp::NotEq, load_len(), i32c(0), T::Bool, ValType::I32,
+                            ))),
+                        }),
+                    },
+                    T::Bool,
+                    ValType::I32,
+                );
+                Ok(Some(wrap(nonempty, T::Bool, ValType::I32)))
+            }
+            "size" if args.is_empty() => Ok(Some(wrap(len_or_zero(), T::Int64, ValType::I64))),
+            "toString" if args.is_empty() => {
+                let zero_str = strlit("");
+                let raise1 = self.build_raise_exc_block(
+                    "Invalid utf8 byte sequence.", "IllegalArgumentException");
+                let raise2 = self.build_raise_exc_block(
+                    "Invalid unicode scalar value.", "IllegalArgumentException");
+                let Some(&valid_idx) = self.func_indices.get("__utf8_validate") else {
+                    return Ok(Some(wrap(og(), T::String, ValType::I32)));
+                };
+                let v_l = self.alloc_local_typed("__csv".into(), ValType::I32);
+                let vg = || E::new(K::Local(v_l), T::Int32, ValType::I32);
+                let validate = E::new(
+                    K::Call { func_idx: valid_idx, args: vec![og(), i32c(1)] },
+                    T::Int32,
+                    ValType::I32,
+                );
+                let if2 = E::new(
+                    K::If {
+                        cond: Box::new(bin(BinOp::Eq, vg(), i32c(2), T::Bool, ValType::I32)),
+                        then_block: CHIRBlock {
+                            stmts: vec![CHIRStmt::Expr(raise2)],
+                            result: Some(Box::new(zero_str.clone())),
+                        },
+                        else_block: Some(CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(og())),
+                        }),
+                    },
+                    T::String,
+                    ValType::I32,
+                );
+                let if1 = E::new(
+                    K::If {
+                        cond: Box::new(bin(BinOp::Eq, vg(), i32c(1), T::Bool, ValType::I32)),
+                        then_block: CHIRBlock {
+                            stmts: vec![CHIRStmt::Expr(raise1)],
+                            result: Some(Box::new(zero_str.clone())),
+                        },
+                        else_block: Some(CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(if2)),
+                        }),
+                    },
+                    T::String,
+                    ValType::I32,
+                );
+                let body = E::new(
+                    K::Block(CHIRBlock {
+                        stmts: vec![CHIRStmt::Let { local_idx: v_l, value: validate }],
+                        result: Some(Box::new(if1)),
+                    }),
+                    T::String,
+                    ValType::I32,
+                );
+                let non_null = E::new(
+                    K::If {
+                        cond: Box::new(is_null()),
+                        then_block: CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(zero_str)),
+                        },
+                        else_block: Some(CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(body)),
+                        }),
+                    },
+                    T::String,
+                    ValType::I32,
+                );
+                Ok(Some(wrap(non_null, T::String, ValType::I32)))
+            }
+            "equals" | "equalsLower" | "startsWith" | "endsWith" if args.len() == 1 => {
+                let rhs = self.lower_expr(&args[0])?;
+                let rhs = self.insert_cast_if_needed(rhs, ValType::I32);
+                let r_l = self.alloc_local_typed("__csr".into(), ValType::I32);
+                let rg = || E::new(K::Local(r_l), T::Int32, ValType::I32);
+                let rt = match method {
+                    "equals" => "__checked_str_eq",
+                    "equalsLower" => "__str_eq_ignore_case",
+                    "startsWith" => "__str_starts_with",
+                    _ => "__str_ends_with",
+                };
+                let Some(&fi) = self.func_indices.get(rt) else {
+                    return Ok(None);
+                };
+                let call = E::new(
+                    K::Call { func_idx: fi, args: vec![og(), rg()] },
+                    T::Bool,
+                    ValType::I32,
+                );
+                let body = null_guard(&rg(), boolv(false), call, T::Bool, ValType::I32);
+                let body = E::new(
+                    K::Block(CHIRBlock {
+                        stmts: vec![CHIRStmt::Let { local_idx: r_l, value: rhs }],
+                        result: Some(Box::new(body)),
+                    }),
+                    T::Bool,
+                    ValType::I32,
+                );
+                Ok(Some(wrap(body, T::Bool, ValType::I32)))
+            }
+            "compare" if args.len() == 1 => {
+                let rhs = self.lower_expr(&args[0])?;
+                let rhs = self.insert_cast_if_needed(rhs, ValType::I32);
+                let r_l = self.alloc_local_typed("__csr".into(), ValType::I32);
+                let rg = || E::new(K::Local(r_l), T::Int32, ValType::I32);
+                let Some(&cmp_idx) = self.func_indices.get("__str_compare") else {
+                    return Ok(None);
+                };
+                let raise = self.build_raise_exc_block(
+                    "The two CString values to be compared cannot be null.", "Exception");
+                let cmp = E::new(
+                    K::Call { func_idx: cmp_idx, args: vec![og(), rg()] },
+                    T::Int32,
+                    ValType::I32,
+                );
+                // __str_compare 返回 Ordering 码（0=LT/1=EQ/2=GT），CString.compare
+                // 返回 -1/0/1 → cmp - 1。
+                let mapped = E::new(
+                    K::Cast {
+                        expr: Box::new(bin(
+                            BinOp::Sub, cmp, i32c(1), T::Int32, ValType::I32,
+                        )),
+                        from_ty: ValType::I32,
+                        to_ty: ValType::I64,
+                    },
+                    T::Int64,
+                    ValType::I64,
+                );
+                let body = null_guard(&rg(), {
+                    // null 兜底值（raise 后不可达）。
+                    let mut z = i64c(0);
+                    z = E::new(
+                        K::Block(CHIRBlock {
+                            stmts: vec![CHIRStmt::Expr(raise)],
+                            result: Some(Box::new(z)),
+                        }),
+                        T::Int64,
+                        ValType::I64,
+                    );
+                    z
+                }, mapped, T::Int64, ValType::I64);
+                let body = E::new(
+                    K::Block(CHIRBlock {
+                        stmts: vec![CHIRStmt::Let { local_idx: r_l, value: rhs }],
+                        result: Some(Box::new(body)),
+                    }),
+                    T::Int64,
+                    ValType::I64,
+                );
+                Ok(Some(wrap(body, T::Int64, ValType::I64)))
+            }
+            "subCString" if args.len() == 1 || args.len() == 2 => {
+                let start = self.lower_expr(&args[0])?;
+                let start = self.insert_cast_if_needed(start, ValType::I64);
+                let s_l = self.alloc_local_typed("__css".into(), ValType::I64);
+                let sg = || E::new(K::Local(s_l), T::Int64, ValType::I64);
+                let sz_l = self.alloc_local_typed("__cssz".into(), ValType::I64);
+                let size_g = || E::new(K::Local(sz_l), T::Int64, ValType::I64);
+                let e_l = self.alloc_local_typed("__cse".into(), ValType::I64);
+                let eg = || E::new(K::Local(e_l), T::Int64, ValType::I64);
+                let Some(&sub_idx) = self.func_indices.get("__str_substring") else {
+                    return Ok(None);
+                };
+                let raise = self.build_raise_exc_block(
+                    "Invalid range start: ", "IndexOutOfBoundsException");
+                // 尾块：end <= start → null(0)，否则按字节区间 [start,end) 取子串。
+                let substring = E::new(
+                    K::Call { func_idx: sub_idx, args: vec![og(), sg(), eg()] },
+                    T::String,
+                    ValType::I32,
+                );
+                let tail = E::new(
+                    K::If {
+                        cond: Box::new(bin(
+                            BinOp::LtEq, eg(), sg(), T::Bool, ValType::I32,
+                        )),
+                        then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(i32c(0))) },
+                        else_block: Some(CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(substring)),
+                        }),
+                    },
+                    T::Struct("CString".to_string(), vec![]),
+                    ValType::I32,
+                );
+                // end = 两参 ? min(start+len, size) : size
+                let mut inner_stmts: Vec<CHIRStmt> = Vec::new();
+                let end_val = if args.len() == 2 {
+                    let len = self.lower_expr(&args[1])?;
+                    let len = self.insert_cast_if_needed(len, ValType::I64);
+                    let l_l = self.alloc_local_typed("__csl".into(), ValType::I64);
+                    let lg = || E::new(K::Local(l_l), T::Int64, ValType::I64);
+                    inner_stmts.push(CHIRStmt::Let { local_idx: l_l, value: len });
+                    let sum = bin(BinOp::Add, sg(), lg(), T::Int64, ValType::I64);
+                    E::new(
+                        K::If {
+                            cond: Box::new(bin(
+                                BinOp::Lt, sum.clone(), size_g(), T::Bool, ValType::I32,
+                            )),
+                            then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(sum)) },
+                            else_block: Some(CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(size_g())),
+                            }),
+                        },
+                        T::Int64,
+                        ValType::I64,
+                    )
+                } else {
+                    size_g()
+                };
+                inner_stmts.push(CHIRStmt::Let { local_idx: e_l, value: end_val });
+                let normal = E::new(
+                    K::Block(CHIRBlock { stmts: inner_stmts, result: Some(Box::new(tail)) }),
+                    T::Struct("CString".to_string(), vec![]),
+                    ValType::I32,
+                );
+                // start > size → IOOBE，否则走 normal。
+                let guard = E::new(
+                    K::If {
+                        cond: Box::new(bin(
+                            BinOp::Gt, sg(), size_g(), T::Bool, ValType::I32,
+                        )),
+                        then_block: CHIRBlock {
+                            stmts: vec![CHIRStmt::Expr(raise)],
+                            result: Some(Box::new(i32c(0))),
+                        },
+                        else_block: Some(CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(normal)),
+                        }),
+                    },
+                    T::Struct("CString".to_string(), vec![]),
+                    ValType::I32,
+                );
+                let body = E::new(
+                    K::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: s_l, value: start },
+                            CHIRStmt::Let { local_idx: sz_l, value: len_or_zero() },
+                        ],
+                        result: Some(Box::new(guard)),
+                    }),
+                    T::Struct("CString".to_string(), vec![]),
+                    ValType::I32,
+                );
+                Ok(Some(wrap(body, T::Struct("CString".to_string(), vec![]), ValType::I32)))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn is_string_elem_ty(elem: &Type) -> bool {
         matches!(elem, Type::String)
             || matches!(elem, Type::Struct(n, a) if n == "String" && a.is_empty())
@@ -21664,13 +22181,27 @@ impl<'a> LoweringContext<'a> {
         // Type::Map 表示不一致，使 get/contains/put 等无法派发到哈希容器实现
         //（内层 map 检索为空）。此处统一归一为 Type::Map。
         let map_norm;
+        let byte_norm;
         let obj_ty: &Type = match obj_ty {
             Type::Struct(n, a) if n == "HashMap" && a.len() >= 2 => {
                 map_norm = Type::Map(Box::new(a[0].clone()), Box::new(a[1].clone()));
                 &map_norm
             }
+            // w228a：`Byte` 是 UInt8 的别名（解析层记 Struct("Byte")），整型方法
+            // 派发（含 ByteExtension 的 ASCII 谓词）按 UInt8 处理。
+            Type::Struct(n, a) if n == "Byte" && a.is_empty() => {
+                byte_norm = Type::UInt8;
+                &byte_norm
+            }
             other => other,
         };
+        // w228a：core `CString` 常用接口（isNull/size/startsWith/equals/compare/
+        // subCString/toString 等），见 try_lower_cstring_method。
+        if matches!(obj_ty, Type::Struct(n, _) if n == "CString") {
+            if let Some(e) = self.try_lower_cstring_method(object, method, args, named_args)? {
+                return Ok(Some(e));
+            }
+        }
         // w206a：用户/继承链上定义的 `clone` 优先于内建复制。`clone` 的若干内建
         // 分支（Array/ArrayList/HashSet，以及任意 Struct 的通用数组头复制）按
         // 方法名匹配、先于下方类/结构体方法派发生效，会劫持用户自己声明的 clone，
@@ -21707,7 +22238,18 @@ impl<'a> LoweringContext<'a> {
                         return self.try_lower_checked_arith_method(object, method, args, obj_ty);
                     }
                     "format" if args.len() == 1 => {
-                        // fallback: format(spec) → toString() (ignores spec)
+                        // w228a：std.convert 整数 format(spec) —— 支持
+                        // `[+|-]width[.precision][bBoOxX]`（test_formatter 的
+                        // 8 种整数类型）；非法字面量规格抛 IllegalArgumentException。
+                        // 非字面量规格保持旧的 toString 口径。
+                        if let Expr::String(sp) = &args[0] {
+                            if let Some(spec) = Self::parse_int_fmt_spec(sp) {
+                                return Ok(Some(self.lower_int_format(object, obj_ty, &spec)?));
+                            }
+                            let raise = self.build_raise_exc_block(
+                                "Invalid format string.", "IllegalArgumentException");
+                            return Ok(Some(raise));
+                        }
                         // w81a(D7)：无符号整型按零扩展/无符号十进制打印。
                         return Ok(Some(self.lower_int_to_str(object, obj_ty)?));
                     }
@@ -21767,9 +22309,143 @@ impl<'a> LoweringContext<'a> {
                     }
                     _ => {}
                 }
+                // w228a：Byte（UInt8 别名）的 *Extension ASCII 谓词/大小写方法
+                // （test_byte_extension）。整数接收者按码点复用 Rune 的 ASCII 实现。
+                if let Some(e) = self.try_lower_rune_unicode_method(object, method)? {
+                    return Ok(Some(e));
+                }
             }
             // w54b: Rune.toString() → 按字符输出（cjc：r'x'.toString() → "x"）
             Type::Rune => {
+                // w228a：Rune.format(spec) —— `""` / `[-]<width>`（宽度空格对齐）；
+                // 其余（`*`/`+`/`#`/`0`/非法后缀/非法 UTF-8 规格串）抛 IAE
+                // （test_formatter 的 Rune 用例）。
+                if method == "format" && args.len() == 1 && named_args.is_empty() {
+                    use crate::chir::{CHIRBlock, CHIRExprKind as K, CHIRStmt};
+                    let inner = self.lower_expr(object)?;
+                    let inner = self.insert_cast_if_needed(inner, ValType::I32);
+                    let Some(&rune_str_idx) = self.func_indices.get("__rune_to_str") else {
+                        return Ok(None);
+                    };
+                    let rune_str = |v: CHIRExpr| {
+                        CHIRExpr::new(
+                            K::Call { func_idx: rune_str_idx, args: vec![v] },
+                            Type::String,
+                            ValType::I32,
+                        )
+                    };
+                    if let Expr::String(sp) = &args[0] {
+                        let s = sp.as_str();
+                        let mut ok = true;
+                        let mut left = false;
+                        let mut width = 0i64;
+                        if !s.is_empty() {
+                            let (l, rest) = if let Some(r) = s.strip_prefix('-') {
+                                (true, r)
+                            } else {
+                                (false, s)
+                            };
+                            if !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit()) {
+                                match rest.parse::<i64>() {
+                                    Ok(w) if w > 0 => {
+                                        left = l;
+                                        width = w;
+                                    }
+                                    _ => ok = false,
+                                }
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if !ok {
+                            let raise = self.build_raise_exc_block(
+                                "Invalid format string.", "IllegalArgumentException");
+                            return Ok(Some(raise));
+                        }
+                        let base = rune_str(inner);
+                        let helper = if left { "__str_pad_end" } else { "__str_pad_start" };
+                        if width > 1 {
+                            if let Some(&pi) = self.func_indices.get(helper) {
+                                return Ok(Some(CHIRExpr::new(
+                                    K::Call {
+                                        func_idx: pi,
+                                        args: vec![
+                                            base,
+                                            CHIRExpr::new(
+                                                K::Integer(width),
+                                                Type::Int64,
+                                                ValType::I64,
+                                            ),
+                                            CHIRExpr::new(
+                                                K::String(" ".to_string()),
+                                                Type::String,
+                                                ValType::I32,
+                                            ),
+                                        ],
+                                    },
+                                    Type::String,
+                                    ValType::I32,
+                                )));
+                            }
+                        }
+                        return Ok(Some(base));
+                    }
+                    // 非字面量规格：校验 UTF-8，非法 → IAE；否则忽略规格转字符。
+                    let spec = self.lower_expr(&args[0])?;
+                    let spec = self.insert_cast_if_needed(spec, ValType::I32);
+                    let base = rune_str(inner);
+                    if let Some(&vidx) = self.func_indices.get("__utf8_validate") {
+                        let st_l = self.alloc_local_typed("__rfmt_st".into(), ValType::I32);
+                        let stg = || CHIRExpr::new(K::Local(st_l), Type::Int32, ValType::I32);
+                        let validate = CHIRExpr::new(
+                            K::Call {
+                                func_idx: vidx,
+                                args: vec![
+                                    spec,
+                                    CHIRExpr::new(K::Integer(1), Type::Int32, ValType::I32),
+                                ],
+                            },
+                            Type::Int32,
+                            ValType::I32,
+                        );
+                        let raise = self.build_raise_exc_block(
+                            "Invalid format string.", "IllegalArgumentException");
+                        let bad = CHIRExpr::new(
+                            K::Binary {
+                                op: crate::ast::BinOp::NotEq,
+                                left: Box::new(stg()),
+                                right: Box::new(CHIRExpr::new(
+                                    K::Integer(0), Type::Int32, ValType::I32)),
+                            },
+                            Type::Bool,
+                            ValType::I32,
+                        );
+                        let body = CHIRExpr::new(
+                            K::If {
+                                cond: Box::new(bad),
+                                then_block: CHIRBlock {
+                                    stmts: vec![CHIRStmt::Expr(raise)],
+                                    result: Some(Box::new(base.clone())),
+                                },
+                                else_block: Some(CHIRBlock {
+                                    stmts: vec![],
+                                    result: Some(Box::new(base)),
+                                }),
+                            },
+                            Type::String,
+                            ValType::I32,
+                        );
+                        return Ok(Some(CHIRExpr::new(
+                            K::Block(CHIRBlock {
+                                stmts: vec![CHIRStmt::Let { local_idx: st_l, value: validate }],
+                                result: Some(Box::new(body)),
+                            }),
+                            Type::String,
+                            ValType::I32,
+                        )));
+                    }
+                    return Ok(Some(base));
+                }
                 // w126b：Rune 的 Comparable<Rune>.compare → Ordering（按码点序）。
                 if method == "compare" && args.len() == 1 {
                     let e = self.lower_numeric_compare(object, &args[0])?;
@@ -36311,6 +36987,371 @@ impl<'a> LoweringContext<'a> {
     /// w81a(D7)：整数 `toString()` / `format()` —— 按 AST 类型选择有符号/无符号
     /// 十进制展开。无符号 32 位及以下先零扩展到 i64 再用有符号十进制度打印
     /// （值域 [0, 2^32) 内有符号与无符号十进制一致）；UInt64 走 __u64_to_str。
+    /// w228a：std.convert 整数 `format(spec)` 规格解析。
+    /// 文法：`[+|-]<width>[.<precision>][bBoOxX]`（与 cjc 1.0.5 test_formatter
+    /// 实测一致；`*`、空精度、未知后缀均判非法 → 调用方抛 IAE）。
+    /// 返回 (left_align, plus_sign, width, precision, radix, upper_hex)。
+    /// 返回 (left_align, plus_sign, zero_pad, width, precision, radix, upper_hex)。
+    fn parse_int_fmt_spec(
+        s: &str,
+    ) -> Option<(bool, bool, bool, i64, Option<i64>, i64, bool)> {
+        let b = s.as_bytes();
+        let mut i = 0usize;
+        let mut left = false;
+        let mut plus = false;
+        let mut zero = false;
+        if i < b.len() && (b[i] == b'-' || b[i] == b'+' || b[i] == b'0') {
+            match b[i] {
+                b'-' => left = true,
+                b'+' => plus = true,
+                _ => zero = true,
+            }
+            i += 1;
+        }
+        // width 可省略（`x` / `b` / `d` 这类纯进制/纯对齐规格）。
+        let wstart = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let width: i64 = if i == wstart {
+            0
+        } else {
+            s[wstart..i].parse().ok()?
+        };
+        let mut prec: Option<i64> = None;
+        if i < b.len() && b[i] == b'.' {
+            i += 1;
+            let ps = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == ps {
+                return None;
+            }
+            prec = Some(s[ps..i].parse().ok()?);
+        }
+        let mut radix = 10i64;
+        let mut upper = false;
+        let mut has_radix = false;
+        if i < b.len() {
+            match b[i] {
+                b'd' => radix = 10,
+                b'b' | b'B' => radix = 2,
+                b'o' | b'O' => radix = 8,
+                b'x' => radix = 16,
+                b'X' => {
+                    radix = 16;
+                    upper = true;
+                }
+                _ => return None,
+            }
+            has_radix = true;
+            i += 1;
+        }
+        if i != b.len() {
+            return None;
+        }
+        // 空串、纯进制、纯宽度、带精度均为合法；仅 flag+非法尾缀等已被上面拒收。
+        let _ = has_radix;
+        Some((left, plus, zero, width, prec, radix, upper))
+    }
+
+    /// w228a：无符号二进制数字串（`__u64_to_str_radix` 的内部缓冲仅 23 字节，
+    /// radix 2 的 64 位输出会越界）。按 64 位从高到低逐位拼接，抑制前导零
+    /// （全零输出 "0"）。
+    fn lower_binary_digits(&mut self, v: CHIRExpr) -> Result<CHIRExpr, String> {
+        use crate::ast::{BinOp, Type as T};
+        use crate::chir::{CHIRBlock, CHIRExpr as E, CHIRExprKind as K, CHIRStmt};
+        let Some(&concat_idx) = self.func_indices.get("__str_concat") else {
+            return Ok(v);
+        };
+        let v_l = self.alloc_local_typed("__bin_v".into(), ValType::I64);
+        let acc_l = self.alloc_local_typed("__bin_a".into(), ValType::I32);
+        let seen_l = self.alloc_local_typed("__bin_s".into(), ValType::I32);
+        let vg = || E::new(K::Local(v_l), T::UInt64, ValType::I64);
+        let agg = || E::new(K::Local(acc_l), T::String, ValType::I32);
+        let seeng = || E::new(K::Local(seen_l), T::Int32, ValType::I32);
+        let i32c = |x: i64| E::new(K::Integer(x), T::Int32, ValType::I32);
+        let i64c = |x: i64| E::new(K::Integer(x), T::Int64, ValType::I64);
+        let strlit = |s: &str| E::new(K::String(s.to_string()), T::String, ValType::I32);
+        let bin = |op: BinOp, l: E, r: E, ty: T, w: ValType| {
+            E::new(K::Binary { op, left: Box::new(l), right: Box::new(r) }, ty, w)
+        };
+        let mut stmts: Vec<CHIRStmt> = vec![
+            CHIRStmt::Let { local_idx: v_l, value: v },
+            CHIRStmt::Let { local_idx: acc_l, value: strlit("") },
+            CHIRStmt::Let { local_idx: seen_l, value: i32c(0) },
+        ];
+        for i in (0..64).rev() {
+            let bit = bin(
+                BinOp::BitAnd,
+                bin(BinOp::Shr, vg(), i64c(i), T::UInt64, ValType::I64),
+                i64c(1),
+                T::UInt64,
+                ValType::I64,
+            );
+            let is_one = bin(BinOp::NotEq, bit.clone(), i64c(0), T::Bool, ValType::I32);
+            let take = bin(
+                BinOp::LogicalOr,
+                bin(BinOp::NotEq, seeng(), i32c(0), T::Bool, ValType::I32),
+                is_one.clone(),
+                T::Bool,
+                ValType::I32,
+            );
+            let ch = E::new(
+                K::If {
+                    cond: Box::new(is_one),
+                    then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(strlit("1"))) },
+                    else_block: Some(CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(strlit("0"))),
+                    }),
+                },
+                T::String,
+                ValType::I32,
+            );
+            let append = E::new(
+                K::Call { func_idx: concat_idx, args: vec![agg(), ch] },
+                T::String,
+                ValType::I32,
+            );
+            stmts.push(CHIRStmt::Expr(E::new(
+                K::If {
+                    cond: Box::new(take),
+                    then_block: CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Assign {
+                                target: crate::chir::CHIRLValue::Local(acc_l),
+                                value: append,
+                            },
+                            CHIRStmt::Assign {
+                                target: crate::chir::CHIRLValue::Local(seen_l),
+                                value: i32c(1),
+                            },
+                        ],
+                        result: None,
+                    },
+                    else_block: Some(CHIRBlock { stmts: vec![], result: None }),
+                },
+                T::Unit,
+                ValType::I32,
+            )));
+        }
+        let zero_fix = E::new(
+            K::If {
+                cond: Box::new(bin(BinOp::Eq, seeng(), i32c(0), T::Bool, ValType::I32)),
+                then_block: CHIRBlock {
+                    stmts: vec![CHIRStmt::Assign {
+                        target: crate::chir::CHIRLValue::Local(acc_l),
+                        value: strlit("0"),
+                    }],
+                    result: None,
+                },
+                else_block: Some(CHIRBlock { stmts: vec![], result: None }),
+            },
+            T::Unit,
+            ValType::I32,
+        );
+        stmts.push(CHIRStmt::Expr(zero_fix));
+        Ok(E::new(
+            K::Block(CHIRBlock { stmts, result: Some(Box::new(agg())) }),
+            T::String,
+            ValType::I32,
+        ))
+    }
+
+    /// w228a：整数 format 的实际生成。按 `[sign][digits 按 radix][precision 补零]
+    /// [符号前缀][width 空格对齐]` 组装（数字位数为 0 填充，宽度为空格填充）。
+    fn lower_int_format(
+        &mut self,
+        object: &Expr,
+        obj_ty: &crate::ast::Type,
+        spec: &(bool, bool, bool, i64, Option<i64>, i64, bool),
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::{BinOp, Type as T};
+        use crate::chir::{CHIRBlock, CHIRExpr as E, CHIRExprKind as K, CHIRStmt};
+        let (left_align, plus, zero_pad, width, prec, radix, upper) = *spec;
+        let raw = self.lower_expr(object)?;
+        let signed = matches!(
+            obj_ty,
+            T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::IntNative
+        );
+        let v0 = match obj_ty {
+            T::UInt8 | T::UInt16 | T::UInt32 => {
+                let mask = match obj_ty {
+                    T::UInt8 => 0xFFi64,
+                    T::UInt16 => 0xFFFFi64,
+                    _ => 0xFFFFFFFFi64,
+                };
+                self.zero_extend_uint_to_i64(raw, mask)
+            }
+            _ => self.insert_cast_if_needed(raw, ValType::I64),
+        };
+        let Some(&radix_idx) = self.func_indices.get("__u64_to_str_radix") else {
+            return Ok(v0);
+        };
+        let Some(&concat_idx) = self.func_indices.get("__str_concat") else {
+            return Ok(v0);
+        };
+        let Some(&repeat_idx) = self.func_indices.get("__str_repeat") else {
+            return Ok(v0);
+        };
+        let (pad_idx, pad_str) = if zero_pad {
+            (self.func_indices.get("__str_pad_start").copied(), "0")
+        } else if left_align {
+            (self.func_indices.get("__str_pad_end").copied(), " ")
+        } else {
+            (self.func_indices.get("__str_pad_start").copied(), " ")
+        };
+        let i64c = |v: i64| E::new(K::Integer(v), T::Int64, ValType::I64);
+        let i32c = |v: i64| E::new(K::Integer(v), T::Int32, ValType::I32);
+        let strlit = |s: &str| E::new(K::String(s.to_string()), T::String, ValType::I32);
+        let bin = |op: BinOp, l: E, r: E, ty: T, w: ValType| {
+            E::new(K::Binary { op, left: Box::new(l), right: Box::new(r) }, ty, w)
+        };
+        let v_l = self.alloc_local_typed("__ifmt_v".into(), ValType::I64);
+        let vg = || E::new(K::Local(v_l), T::Int64, ValType::I64);
+        let mut stmts: Vec<CHIRStmt> = vec![CHIRStmt::Let { local_idx: v_l, value: v0 }];
+        let isneg = bin(BinOp::Lt, vg(), i64c(0), T::Bool, ValType::I32);
+        let mag = if signed {
+            // BuiltinAbs 发原生 i64.sub 回绕指令（INT64_MIN 取模不抛溢出）。
+            let abs_tmp = self.alloc_local_typed("__ifmt_abs".into(), ValType::I64);
+            E::new(
+                K::BuiltinAbs { val: Box::new(vg()), tmp_local: abs_tmp },
+                T::Int64,
+                ValType::I64,
+            )
+        } else {
+            vg()
+        };
+        let d_l = self.alloc_local_typed("__ifmt_d".into(), ValType::I32);
+        let dg = || E::new(K::Local(d_l), T::String, ValType::I32);
+        let digits_expr = if radix == 2 {
+            self.lower_binary_digits(mag)?
+        } else if radix == 16 && upper {
+            // w228a：X 后缀（大写十六进制）——整体 ASCII 大写（a-f→A-F）。
+            let base = E::new(
+                K::Call { func_idx: radix_idx, args: vec![mag, i64c(radix)] },
+                T::String,
+                ValType::I32,
+            );
+            match self.func_indices.get("__str_ascii_upper").copied() {
+                Some(uidx) => E::new(
+                    K::Call { func_idx: uidx, args: vec![base] },
+                    T::String,
+                    ValType::I32,
+                ),
+                None => base,
+            }
+        } else {
+            E::new(
+                K::Call { func_idx: radix_idx, args: vec![mag, i64c(radix)] },
+                T::String,
+                ValType::I32,
+            )
+        };
+        stmts.push(CHIRStmt::Let { local_idx: d_l, value: digits_expr });
+        if let Some(p) = prec {
+            let len_l = self.alloc_local_typed("__ifmt_l".into(), ValType::I32);
+            let len_g = || E::new(K::Local(len_l), T::Int32, ValType::I32);
+            let len64 = E::new(
+                K::Cast { expr: Box::new(len_g()), from_ty: ValType::I32, to_ty: ValType::I64 },
+                T::Int64,
+                ValType::I64,
+            );
+            let need = bin(BinOp::Sub, i64c(p), len64, T::Int64, ValType::I64);
+            let has = bin(BinOp::Gt, need.clone(), i64c(0), T::Bool, ValType::I32);
+            let need32 = E::new(
+                K::Cast { expr: Box::new(need), from_ty: ValType::I64, to_ty: ValType::I32 },
+                T::Int32,
+                ValType::I32,
+            );
+            let zeros = E::new(
+                K::Call { func_idx: repeat_idx, args: vec![strlit("0"), need32] },
+                T::String,
+                ValType::I32,
+            );
+            let padded = E::new(
+                K::If {
+                    cond: Box::new(has),
+                    then_block: CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(E::new(
+                            K::Call { func_idx: concat_idx, args: vec![zeros, dg()] },
+                            T::String,
+                            ValType::I32,
+                        ))),
+                    },
+                    else_block: Some(CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(dg())),
+                    }),
+                },
+                T::String,
+                ValType::I32,
+            );
+            stmts.push(CHIRStmt::Let { local_idx: len_l, value: E::new(
+                K::Load { ptr: Box::new(dg()), offset: 0, align: 2 },
+                T::Int32, ValType::I32) });
+            stmts.push(CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Local(d_l),
+                value: padded,
+            });
+        }
+        let res_l = self.alloc_local_typed("__ifmt_r".into(), ValType::I32);
+        let res_g = || E::new(K::Local(res_l), T::String, ValType::I32);
+        let res = if signed || plus {
+            let prefix = {
+                let empty = strlit("");
+                let minus = strlit("-");
+                let pluss = strlit("+");
+                if signed {
+                    E::new(
+                        K::If {
+                            cond: Box::new(isneg.clone()),
+                            then_block: CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(minus)),
+                            },
+                            else_block: Some(CHIRBlock {
+                                stmts: vec![],
+                                result: Some(Box::new(if plus { pluss } else { empty })),
+                            }),
+                        },
+                        T::String,
+                        ValType::I32,
+                    )
+                } else {
+                    pluss
+                }
+            };
+            E::new(
+                K::Call { func_idx: concat_idx, args: vec![prefix, dg()] },
+                T::String,
+                ValType::I32,
+            )
+        } else {
+            dg()
+        };
+        stmts.push(CHIRStmt::Let { local_idx: res_l, value: res });
+        let result = match pad_idx {
+            Some(pi) if width > 0 => E::new(
+                K::Call {
+                    func_idx: pi,
+                    args: vec![res_g(), i64c(width), strlit(pad_str)],
+                },
+                T::String,
+                ValType::I32,
+            ),
+            _ => res_g(),
+        };
+        Ok(E::new(
+            K::Block(CHIRBlock { stmts, result: Some(Box::new(result)) }),
+            T::String,
+            ValType::I32,
+        ))
+    }
+
     fn lower_int_to_str(&mut self, object: &Expr, obj_ty: &crate::ast::Type) -> Result<CHIRExpr, String> {
         use crate::ast::Type;
         let inner = self.lower_expr(object)?;

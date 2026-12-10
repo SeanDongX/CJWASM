@@ -2946,9 +2946,13 @@ impl Parser {
                         // object；语义层 `Field "None"` 分支据此得出 `Option<T>`。
                         // 代码生成对该 object 形态沿用既有的“字段回退”路径，产出
                         // None（tag=0），与改动前写法一致。
+                        // w228a：`Option<T>.Some(v)` 与 `.None` 同理——保留类型实参，
+                        // 否则载荷按实参推断（`Option<Int32>.Some(2)` → Option<Int64>），
+                        // 与 `map` 结果的 Option<Int32> 比较恒不等。
                         if self.peek() == Some(&Token::Dot)
                             && name == "Option"
-                            && matches!(self.peek_at(1), Some(Token::None))
+                            && (matches!(self.peek_at(1), Some(Token::None))
+                                || matches!(self.peek_at(1), Some(Token::Ident(id)) if id == "Some"))
                         {
                             return Ok(match type_args {
                                 Some(tas) if !tas.is_empty() => Expr::Call {
