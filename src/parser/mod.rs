@@ -604,6 +604,10 @@ impl Parser {
             match self.peek_at(off) {
                 None => return false,
                 Some(Token::Lt) => depth += 1,
+                // w233a：泛型实参列表里不可能出现 `<=`。`[b < a, b <= a, b > a]`
+                // 这类比较列表若把 `b < a, b` 误当实参，会在 `<=` 处报「意外的
+                // token: LtEq」；深入泛型后遇到 `<=` 即判定为比较表达式。
+                Some(Token::LtEq) if depth > 0 => return false,
                 Some(Token::Gt) => {
                     depth -= 1;
                     if depth <= 0 {

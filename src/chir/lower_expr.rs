@@ -4891,6 +4891,10 @@ impl<'a> LoweringContext<'a> {
         }
         self.local_ast_types.get(name).cloned()
             .or_else(|| self.type_ctx.locals.get(name).cloned())
+            // w233a：顶层绑定（全局 var/let）的类型也须可查——否则
+            // `ArrayList<T>(全局数组)` 的源类型推断失败会落到容量/通用构造分支，
+            // 把数组指针当容量，得到 size 垃圾的空容器。
+            .or_else(|| self.type_ctx.globals.get(name).cloned())
     }
 
     /// w216a：λ 占位形参（`TypeParam("_")`，由组合运算符 `~>` 脱糖产生）的真实
@@ -13119,6 +13123,35 @@ impl<'a> LoweringContext<'a> {
                             &cls, &targs, "op_index", call_args, ty.clone(), wasm_ty,
                         ) {
                             return Ok(expr);
+                        }
+                    }
+                    // w233a：泛型类 receiver（如 `A<Int32>`）的下标运算符优先解析
+                    // 到单态化实现 `A$Int32.op_index`——单态化阶段把泛型类的方法
+                    // 体按类型实参特化后登记在该名之下；此前只按裸类名 `A` 解析，
+                    // 落空后退回原生数组下标（把对象指针当数组基址，读出垃圾/越界）。
+                    // 与二元运算符（w67c）同一处理顺序：先 mangled，再裸名。
+                    if !targs.is_empty() {
+                        let mangled = crate::monomorph::mangle_name(&cls, &targs);
+                        if let crate::ast::Expr::Tuple(elems) = index.as_ref() {
+                            let recv = self.lower_expr(array)?;
+                            let mut op_args: Vec<CHIRExpr> = Vec::with_capacity(elems.len());
+                            for e in elems {
+                                op_args.push(self.lower_expr(e)?);
+                            }
+                            if let Some(expr) = self.lower_operator_method_multi(
+                                &mangled, "op_index", recv, op_args, ty.clone(), wasm_ty,
+                            ) {
+                                return Ok(expr);
+                            }
+                        }
+                        if self.resolve_class_method(&mangled, "op_index", 2).is_some() {
+                            let recv = self.lower_expr(array)?;
+                            let idx = self.lower_expr(index)?;
+                            if let Some(expr) = self.lower_operator_method(
+                                &mangled, "op_index", recv, idx, ty.clone(), wasm_ty,
+                            ) {
+                                return Ok(expr);
+                            }
                         }
                     }
                     // w69c：多参数下标 `m[i, j]`（parser 将下标实参打包为 Tuple）。
@@ -29400,7 +29433,9 @@ impl<'a> LoweringContext<'a> {
                     }
                 })
                 .collect(),
-            _ => match self.expr_static_ast_ty(pred) {
+            _ => match self.expr_static_ast_ty(pred)
+                .or_else(|| self.type_ctx.infer_expr(pred).ok())
+            {
                 Some(Type::Function { params, .. }) => params,
                 _ => vec![Type::Int64, Type::Int64],
             },
@@ -33828,7 +33863,9 @@ impl<'a> LoweringContext<'a> {
                     }
                 })
                 .collect(),
-            _ => match self.expr_static_ast_ty(pred) {
+            _ => match self.expr_static_ast_ty(pred)
+                .or_else(|| self.type_ctx.infer_expr(pred).ok())
+            {
                 Some(Type::Function { params, .. }) => params,
                 _ => vec![Type::Int64, Type::Int64],
             },
@@ -48788,7 +48825,16 @@ impl<'a> LoweringContext<'a> {
                 return Some(e);
             }
         }
-        let (fi, key) = self.resolve_class_method_strict(&cls, opname, 1)?;
+        // w233a：泛型 receiver（`A<Int32>` 上的 `!x` / `-x`）优先解析单态化实现
+        // `A$Int32.op_not`——与二元/下标运算符同一顺序（w67c/w233a），否则裸类名
+        // 解析落空后把对象指针当整数取非/取负（结果恒为真，测试返回非零）。
+        let (fi, key) = if !targs.is_empty() {
+            let mangled = crate::monomorph::mangle_name(&cls, &targs);
+            self.resolve_class_method_strict(&mangled, opname, 1)
+                .or_else(|| self.resolve_class_method_strict(&cls, opname, 1))?
+        } else {
+            self.resolve_class_method_strict(&cls, opname, 1)?
+        };
         let mut recv = recv;
         let keya = format!("{}${}", key, 1);
         if let Some(sig) = self.type_ctx.functions.get(&keya)
