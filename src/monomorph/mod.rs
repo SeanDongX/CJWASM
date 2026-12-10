@@ -199,6 +199,14 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                     .struct_rewrites
                     .keys()
                     .any(|(n, _)| n == &name);
+            // w228a：`Option<T>/Result<T,E>` 是内建类型糖的前缀形态（`Option<T>.None`
+            // 的 object）。其类型实参不是泛型函数调用实参，substitute 期不得清空，
+            // 否则无注解嵌套 `let f = Option<Option<Int64>>.None` 的载荷退化
+            // Int64（flatten 后与 Option<Int64>.None 比较恒不等）。
+            let keep_tas = matches!(name.as_str(), "Option" | "Result")
+                && concrete_tas
+                    .as_ref()
+                    .map_or(false, |tas| !tas.is_empty() && !tas.iter().any(contains_type_param));
             let (new_name, new_type_args) = match concrete_tas.as_ref() {
                 Option::Some(tas) => match rewrites
                     .func_rewrites
@@ -233,6 +241,8 @@ fn substitute_expr(expr: Expr, subst: &HashMap<String, Type>, rewrites: &Rewrite
                             Option::Some(rw) => (rw.clone(), Option::None),
                             // w156：泛型类前缀静态调用保留具体类型实参（见上）。
                             Option::None if class_prefix_call => (name, Option::Some(tas.clone())),
+                            // w228a：保留 Option<T>/Result<...> 静态头的类型实参。
+                            Option::None if keep_tas => (name, Option::Some(tas.clone())),
                             Option::None => (name, Option::None),
                         },
                     },
@@ -1682,6 +1692,25 @@ fn collect_instantiations(
                 })
             }
             Expr::Cast { target_ty, .. } => Some(target_ty.clone()),
+            // w228a：静态浮点常量实参（`Float16/32/64.Max/Min/NaN/Inf`）。
+            // 此前该收集路径（infer_expr_type_ext）缺此臂 → `less(Float64.Max,
+            // Float64.Max)` 这类「全部实参都是静态常量」的隐式泛型调用不生成
+            // 特化实例，调用点查不到 `less$Float64` 而落模板（f64→i64 截断 trap）。
+            Expr::Field { object, field } => match object.as_ref() {
+                Expr::Var(tn) => match tn.as_str() {
+                    "Float16" if matches!(field.as_str(), "Max" | "Min" | "NaN" | "Inf") => {
+                        Some(Type::Float16)
+                    }
+                    "Float32" if matches!(field.as_str(), "Max" | "Min" | "NaN" | "Inf") => {
+                        Some(Type::Float32)
+                    }
+                    "Float64" if matches!(field.as_str(), "Max" | "Min" | "NaN" | "Inf") => {
+                        Some(Type::Float64)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
             // w131c：元组字面量作为泛型调用实参时推断 `(T1, T2, ...)`，
             // 使 `idt((1, "one"))` 能生成 `idt$Tuple_Int64_String` 实例；
             // 此前该形态无实例，调用点落到错误模板（q[0] 越界异常）。
@@ -1903,8 +1932,7 @@ fn collect_instantiations(
             stmt.walk(&mut visit);
         }
 
-        // w138c：隐式泛型类构造 `Box("hi")` 收集 `Box$String` 实例。此前只从
-        // 显式类型实参/类型注解收集类实例，隐式构造不单态化类本身（保留 TypeParam
+        // w138c：隐式泛型类构造 `Box("hi")` 收集 `Box$String` 实例。此前只从        // 显式类型实参/类型注解收集类实例，隐式构造不单态化类本身（保留 TypeParam
         // 模板），使 `b.get()` 的返回类型按模板推断错误、println 打印指针/整数。
         for stmt in &func.body {
             stmt.walk(&mut |e: &Expr| {
@@ -4241,6 +4269,45 @@ fn scan_implicit_static_method_calls(
                 if named_args.is_empty() {
                     if let Expr::Var(owner) = object.as_ref() {
                         collect_iface_static_insts(owner, method, args, &locals, program, out);
+                        // w228a：非泛型类上的「静态方法级泛型」隐式调用
+                        // （`C.less(Float64.Max, Float64.Max)`）——此前无收集臂，
+                        // 不生成 `C.less$Float64`，调用落到泛型模板按 i64 截断实参
+                        //（f64→i64 对 Max/NaN 触发 invalid conversion to integer）。
+                        for c in program.classes.iter().filter(|c| &c.name == owner) {
+                            for m in &c.methods {
+                                let short = m
+                                    .func
+                                    .name
+                                    .rsplit('.')
+                                    .next()
+                                    .unwrap_or(m.func.name.as_str());
+                                if m.is_static
+                                    && short == method.as_str()
+                                    && !m.func.type_params.is_empty()
+                                    && m.func.params.len() == args.len()
+                                {
+                                    let mut bindings: HashMap<String, Type> = HashMap::new();
+                                    for (p, a) in m.func.params.iter().zip(args.iter()) {
+                                        if let Some(at) = deep_expr_ast_ty(a, &locals, program)
+                                            .or_else(|| infer_static_arg_ast_type(a))
+                                        {
+                                            unify_static_tp(&p.ty, &at, &mut bindings);
+                                        }
+                                    }
+                                    let inferred: Option<Vec<Type>> = m
+                                        .func
+                                        .type_params
+                                        .iter()
+                                        .map(|tp| bindings.get(tp).cloned())
+                                        .collect();
+                                    if let Some(tas) = inferred {
+                                        if !tas.iter().any(contains_type_param) {
+                                            out.insert((method.clone(), tas));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
