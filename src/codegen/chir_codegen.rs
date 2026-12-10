@@ -218,6 +218,14 @@ const RT_HASHSET_REMOVE_STR: &str = "__hashset_remove_str";
 // w78b（项 2）：String.hashCode() —— 与 cjc 1.0.5 一致的 wyhash（seed=0，secret 为
 // 标准 _wyp[4]），对 UTF-8 字节求 64 位哈希。
 const RT_STR_WYHASH: &str = "__str_wyhash";
+// w226a：String.isAscii / isAsciiBlank / toAsciiTitle / equalsIgnoreAsciiCase
+// 与 UTF-8 校验（fromUtf8 / runes 迭代）。
+const RT_STR_IS_ASCII: &str = "__str_is_ascii";
+const RT_STR_IS_ASCII_BLANK: &str = "__str_is_ascii_blank";
+const RT_STR_ASCII_TITLE: &str = "__str_ascii_title";
+const RT_STR_EQ_IGNORE_CASE: &str = "__str_eq_ignore_case";
+const RT_UTF8_VALIDATE: &str = "__utf8_validate";
+const RT_STR_TRIM_PRED: &str = "__str_trim_pred";
 // w54c: 无符号 i64 → 字符串（UInt64/UIntNative 打印）
 const RT_U64_TO_STR: &str = "__u64_to_str";
 // w54b: String API / 迭代 / 插值余项（追加于末尾，保持既有助手索引稳定）
@@ -468,6 +476,10 @@ const RT_NAMES: &[&str] = &[
     RT_RANDOM_NEXT_UPPER,
     // w175a：Random.nextBits / nextGaussian*（追加于末尾；lower.rs 镜像须同步）
     RT_RANDOM_NEXT_BITS, RT_RANDOM_GAUSS,
+    // w226a：String isAscii/isAsciiBlank/toAsciiTitle/equalsIgnoreAsciiCase & UTF-8 校验
+    //（追加于末尾；lower.rs 镜像须同步）
+    RT_STR_IS_ASCII, RT_STR_IS_ASCII_BLANK, RT_STR_ASCII_TITLE,
+    RT_STR_EQ_IGNORE_CASE, RT_UTF8_VALIDATE, RT_STR_TRIM_PRED,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1514,6 +1526,13 @@ impl CHIRCodeGen {
             (RT_POW_I64_WRAP, vec![ValType::I64, ValType::I64]),
             // w169a：Random 带 upper 抽取 (ptr: i32, upper/mask/signbit: i64) → i64
             (RT_RANDOM_NEXT_UPPER, vec![ValType::I32, ValType::I64, ValType::I64, ValType::I64]),
+            // w226a：String 判定/大小写/UTF-8 校验
+            (RT_STR_IS_ASCII, vec![ValType::I32]),
+            (RT_STR_IS_ASCII_BLANK, vec![ValType::I32]),
+            (RT_STR_ASCII_TITLE, vec![ValType::I32]),
+            (RT_STR_EQ_IGNORE_CASE, vec![ValType::I32, ValType::I32]),
+            (RT_UTF8_VALIDATE, vec![ValType::I32, ValType::I32]),
+            (RT_STR_TRIM_PRED, vec![ValType::I32, ValType::I32, ValType::I32]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -2467,6 +2486,33 @@ impl CHIRCodeGen {
         );
         functions.function(ty_i32f64f64_f64);
         rt_type_indices.push(ty_i32f64f64_f64);
+        // w226a：String 判定/大小写/UTF-8 校验（顺序须与 RT_NAMES 尾部一致）
+        // __str_is_ascii / __str_is_ascii_blank / __str_ascii_title: i32 -> i32
+        for _ in 0..3 {
+            functions.function(ty_i32_i32);
+            rt_type_indices.push(ty_i32_i32);
+        }
+        // __str_eq_ignore_case (a, b) -> i32
+        let ty_i32i32_i32_2 = types.len();
+        types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+        functions.function(ty_i32i32_i32_2);
+        rt_type_indices.push(ty_i32i32_i32_2);
+        // __utf8_validate (base, stride) -> i32
+        functions.function(ty_i32i32_i32_2);
+        rt_type_indices.push(ty_i32i32_i32_2);
+        // __str_trim_pred (str, closure, from_end) -> i32；内部 call_indirect 复用
+        // (i32,i32)->i32 的闭包签名（__env + rune）。
+        let ty_trim_pred = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::I32, ValType::I32],
+            vec![ValType::I32],
+        );
+        self.func_type_by_sig.borrow_mut().insert(
+            (vec![ValType::I32, ValType::I32], vec![ValType::I32]),
+            ty_i32i32_i32_2,
+        );
+        functions.function(ty_trim_pred);
+        rt_type_indices.push(ty_trim_pred);
         rt_type_indices
     }
 
@@ -2761,6 +2807,13 @@ impl CHIRCodeGen {
             self.func_indices[RT_MATH_COS],
             self.func_indices[RT_MATH_LOG],
         ));
+        // w226a：String 判定/大小写/UTF-8 校验（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&Self::build_rt_str_is_ascii());
+        codes.function(&Self::build_rt_str_is_ascii_blank());
+        codes.function(&Self::build_rt_str_ascii_title(alloc_idx));
+        codes.function(&Self::build_rt_str_eq_ignore_case());
+        codes.function(&Self::build_rt_utf8_validate());
+        codes.function(&self.build_rt_str_trim_pred());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -8908,7 +8961,51 @@ impl CHIRCodeGen {
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
         let rune_at_idx = self.func_indices.get(RT_STR_RUNE_AT).copied().unwrap_or(0);
-        let mut f = wasm_encoder::Function::new(vec![(6, ValType::I32)]);
+        // w226a：locals 7=status/exc,8=msg（复用 1..6 保持既有语义）
+        let mut f = wasm_encoder::Function::new(vec![(8, ValType::I32)]);
+        // w226a：先做 UTF-8 校验（cjc 对非法字符串调用 runes()/toRuneArray()
+        // 抛 IllegalArgumentException）。非法时置异常并返回空数组，由外层
+        // try 守卫接管（迭代 0 次后进入 catch）。
+        if let Some(&valid_idx) = self.func_indices.get(RT_UTF8_VALIDATE) {
+            let seq_addr = self
+                .string_addresses
+                .get("Invalid utf8 byte sequence.")
+                .copied()
+                .unwrap_or(0) as i32;
+            let scalar_addr = self
+                .string_addresses
+                .get("Invalid unicode scalar value.")
+                .copied()
+                .unwrap_or(0) as i32;
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Const(1));
+            f.instruction(&Call(valid_idx));
+            f.instruction(&LocalSet(7));
+            f.instruction(&LocalGet(7));
+            f.instruction(&I32Eqz);
+            f.instruction(&I32Eqz);
+            f.instruction(&If(wasm_encoder::BlockType::Empty));
+            f.instruction(&LocalGet(7));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Eq);
+            f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+            f.instruction(&I32Const(seq_addr));
+            f.instruction(&Else);
+            f.instruction(&I32Const(scalar_addr));
+            f.instruction(&End);
+            f.instruction(&LocalSet(8));
+            self.emit_raise_exc_msg_local(&mut f, 7, 8, "IllegalArgumentException", Some(ValType::I32));
+            // 返回空 Array<Rune>
+            f.instruction(&I32Const(4));
+            f.instruction(&Call(alloc_idx));
+            f.instruction(&LocalSet(4));
+            f.instruction(&LocalGet(4));
+            f.instruction(&I32Const(0));
+            f.instruction(&I32Store(mem(0, 2)));
+            f.instruction(&LocalGet(4));
+            f.instruction(&Return);
+            f.instruction(&End);
+        }
         // len = str[0]
         f.instruction(&LocalGet(0));
         f.instruction(&I32Load(mem(0, 2)));
@@ -9983,6 +10080,663 @@ impl CHIRCodeGen {
         f
     }
 
+    /// w226a：`__str_is_ascii(str: i32) -> i32`：所有字节 < 0x80 → 1（空串 → 1）。
+    fn build_rt_str_is_ascii() -> wasm_encoder::Function {
+        use wasm_encoder::Instruction as I;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // locals: 2=len,3=i,4=b（参数 1 个：0=str；声明 4 个局部 → 1..4）
+        let mut f = wasm_encoder::Function::new(vec![(4, ValType::I32)]);
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Load(mem(0, 2)));
+        f.instruction(&I::LocalSet(2));
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::LocalSet(3));
+        f.instruction(&I::Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::BrIf(1));
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Const(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::I32Load8U(mem(0, 0)));
+        f.instruction(&I::LocalSet(4));
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(0x80));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::Return);
+        f.instruction(&I::End);
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(3));
+        f.instruction(&I::Br(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::End);
+        f
+    }
+
+    /// w226a：`__str_is_ascii_blank(str: i32) -> i32`：空串或全部为 ASCII
+    /// 空白（TAB/LF/VT/FF/CR/SPACE）→ 1。
+    fn build_rt_str_is_ascii_blank() -> wasm_encoder::Function {
+        use wasm_encoder::Instruction as I;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // locals: 2=len,3=i,4=b（参数 1 个：0=str；声明 4 个局部 → 1..4）
+        let mut f = wasm_encoder::Function::new(vec![(4, ValType::I32)]);
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Load(mem(0, 2)));
+        f.instruction(&I::LocalSet(2));
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::LocalSet(3));
+        f.instruction(&I::Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::BrIf(1));
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Const(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::I32Load8U(mem(0, 0)));
+        f.instruction(&I::LocalSet(4));
+        // ok = (b >= 9 && b <= 13) || b == 32
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(9));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(13));
+        f.instruction(&I::I32LeU);
+        f.instruction(&I::I32And);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(32));
+        f.instruction(&I::I32Eq);
+        f.instruction(&I::I32Or);
+        f.instruction(&I::I32Eqz);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::Return);
+        f.instruction(&I::End);
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(3));
+        f.instruction(&I::Br(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::End);
+        f
+    }
+
+    /// w226a：`__str_ascii_title(str: i32) -> i32`：ASCII 标题化——ASCII 字母
+    /// 统一小写，词首字母大写；词边界为非字母非数字字节，数字不消费词首标志。
+    fn build_rt_str_ascii_title(alloc_idx: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction as I;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // locals: 2=len,3=out,4=i,5=b,6=start,7=lower（参数 1 个 → 声明 7 个局部 1..7）
+        let mut f = wasm_encoder::Function::new(vec![(7, ValType::I32)]);
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Load(mem(0, 2)));
+        f.instruction(&I::LocalSet(2));
+        f.instruction(&I::I32Const(4));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::Call(alloc_idx));
+        f.instruction(&I::LocalSet(3));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32Store(mem(0, 2)));
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::LocalSet(4));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::LocalSet(6));
+        f.instruction(&I::Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::BrIf(1));
+        // b = str[4+i]
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Const(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::I32Load8U(mem(0, 0)));
+        f.instruction(&I::LocalSet(5));
+        // 字母？(b>=65 && b<=90) || (b>=97 && b<=122)
+        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::I32Const(65));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::I32Const(90));
+        f.instruction(&I::I32LeU);
+        f.instruction(&I::I32And);
+        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::I32Const(97));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::I32Const(122));
+        f.instruction(&I::I32LeU);
+        f.instruction(&I::I32And);
+        f.instruction(&I::I32Or);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        {
+            // lower = b | 0x20
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::I32Const(0x20));
+            f.instruction(&I::I32Or);
+            f.instruction(&I::LocalSet(7));
+            f.instruction(&I::LocalGet(6));
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            // 词首：大写 = lower - 32；start = 0
+            f.instruction(&I::LocalGet(7));
+            f.instruction(&I::I32Const(32));
+            f.instruction(&I::I32Sub);
+            f.instruction(&I::LocalSet(5));
+            f.instruction(&I::I32Const(0));
+            f.instruction(&I::LocalSet(6));
+            f.instruction(&I::Else);
+            f.instruction(&I::LocalGet(7));
+            f.instruction(&I::LocalSet(5));
+            f.instruction(&I::End);
+        }
+        f.instruction(&I::Else);
+        {
+            // 数字？b>=48 && b<=57 → 输出原字节，不改变 start
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::I32Const(48));
+            f.instruction(&I::I32GeU);
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::I32Const(57));
+            f.instruction(&I::I32LeU);
+            f.instruction(&I::I32And);
+            f.instruction(&I::I32Eqz);
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            // 非字母非数字 → start = 1
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::LocalSet(6));
+            f.instruction(&I::End);
+        }
+        f.instruction(&I::End);
+        // out[4+i] = b
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Const(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::I32Store8(mem(0, 0)));
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(4));
+        f.instruction(&I::Br(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::End);
+        f
+    }
+
+    /// w226a：`__str_eq_ignore_case(a: i32, b: i32) -> i32`：等长且逐字节 ASCII
+    /// 小写后相等 → 1。
+    fn build_rt_str_eq_ignore_case() -> wasm_encoder::Function {
+        use wasm_encoder::Instruction as I;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // locals: 2=alen,3=blen,4=i,5=x,6=y
+        let mut f = wasm_encoder::Function::new(vec![(5, ValType::I32)]);
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Load(mem(0, 2)));
+        f.instruction(&I::LocalSet(2));
+        f.instruction(&I::LocalGet(1));
+        f.instruction(&I::I32Load(mem(0, 2)));
+        f.instruction(&I::LocalSet(3));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Ne);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::Return);
+        f.instruction(&I::End);
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::LocalSet(4));
+        f.instruction(&I::Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::BrIf(1));
+        // x
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Const(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::I32Load8U(mem(0, 0)));
+        f.instruction(&I::LocalSet(5));
+        // y
+        f.instruction(&I::LocalGet(1));
+        f.instruction(&I::I32Const(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::I32Load8U(mem(0, 0)));
+        f.instruction(&I::LocalSet(6));
+        // x 小写
+        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::I32Const(65));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::I32Const(90));
+        f.instruction(&I::I32LeU);
+        f.instruction(&I::I32And);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::I32Const(32));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(5));
+        f.instruction(&I::End);
+        // y 小写
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::I32Const(65));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::I32Const(90));
+        f.instruction(&I::I32LeU);
+        f.instruction(&I::I32And);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::I32Const(32));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(6));
+        f.instruction(&I::End);
+        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::I32Ne);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::Return);
+        f.instruction(&I::End);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(4));
+        f.instruction(&I::Br(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::End);
+        f
+    }
+
+    /// w226a：`__utf8_validate(base: i32, stride: i32) -> i32`：校验 base 指向的
+    /// 序列（长度 @0，元素自 +4 起、步长 stride 交叉存放）。返回 0=合法、
+    /// 1=非法 UTF-8 字节序列、2=非法 Unicode 标量值（代理区 / > U+10FFFF）。
+    /// String（stride=1）与 Array<Byte>（stride=4/8）共用。
+    fn build_rt_utf8_validate() -> wasm_encoder::Function {
+        use wasm_encoder::Instruction as I;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // locals: 2=len,3=i,4=b0,5=b1,6=b2,7=b3,8=need,9=tmp
+        let mut f = wasm_encoder::Function::new(vec![(8, ValType::I32)]);
+        let load_at = |f: &mut wasm_encoder::Function, local: u32| {
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::I32Const(4));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::LocalGet(3));
+            f.instruction(&I::LocalGet(1));
+            f.instruction(&I::I32Mul);
+            f.instruction(&I::I32Add);
+            f.instruction(&I::I32Load8U(mem(0, 0)));
+            f.instruction(&I::LocalSet(local));
+        };
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Load(mem(0, 2)));
+        f.instruction(&I::LocalSet(2));
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::LocalSet(3));
+        f.instruction(&I::Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::BrIf(1));
+        load_at(&mut f, 4); // b0
+        // b0 < 0x80 → i++ ; continue
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(0x80));
+        f.instruction(&I::I32LtU);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(3));
+        f.instruction(&I::Br(1));
+        f.instruction(&I::End);
+        // 续字节 / 超长首字节（<0xC2 或 >=0xF5）→ 返回 1
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(0xC2));
+        f.instruction(&I::I32LtU);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(0xF5));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::I32Or);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::Return);
+        f.instruction(&I::End);
+        // need = b0<0xE0 ? 1 : b0<0xF0 ? 2 : 3
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(0xE0));
+        f.instruction(&I::I32LtU);
+        f.instruction(&I::If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::Else);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(0xF0));
+        f.instruction(&I::I32LtU);
+        f.instruction(&I::If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&I::I32Const(2));
+        f.instruction(&I::Else);
+        f.instruction(&I::I32Const(3));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+        f.instruction(&I::LocalSet(8));
+        // 截断：i + need >= len → 1
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::LocalGet(8));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::Return);
+        f.instruction(&I::End);
+        // b1 必须是续字节
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(3));
+        load_at(&mut f, 5); // b1
+        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::I32Const(0xC0));
+        f.instruction(&I::I32And);
+        f.instruction(&I::I32Const(0x80));
+        f.instruction(&I::I32Ne);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::Return);
+        f.instruction(&I::End);
+        // 3 字节（need==2）：E0 后必须 >= A0；ED 后必须 < A0
+        f.instruction(&I::LocalGet(8));
+        f.instruction(&I::I32Const(2));
+        f.instruction(&I::I32Eq);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        {
+            f.instruction(&I::LocalGet(4));
+            f.instruction(&I::I32Const(0xE0));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::I32Const(0xA0));
+            f.instruction(&I::I32LtU);
+            f.instruction(&I::I32And);
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+            f.instruction(&I::LocalGet(4));
+            f.instruction(&I::I32Const(0xED));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::I32Const(0xA0));
+            f.instruction(&I::I32GeU);
+            f.instruction(&I::I32And);
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::I32Const(2));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+        }
+        f.instruction(&I::End);
+        // need >= 2：b2 续字节
+        f.instruction(&I::LocalGet(8));
+        f.instruction(&I::I32Const(2));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        {
+            f.instruction(&I::LocalGet(3));
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::LocalSet(3));
+            load_at(&mut f, 6); // b2
+            f.instruction(&I::LocalGet(6));
+            f.instruction(&I::I32Const(0xC0));
+            f.instruction(&I::I32And);
+            f.instruction(&I::I32Const(0x80));
+            f.instruction(&I::I32Ne);
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+        }
+        f.instruction(&I::End);
+        // need == 3：b3 续字节
+        f.instruction(&I::LocalGet(8));
+        f.instruction(&I::I32Const(3));
+        f.instruction(&I::I32Eq);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        {
+            f.instruction(&I::LocalGet(3));
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::LocalSet(3));
+            load_at(&mut f, 7); // b3
+            f.instruction(&I::LocalGet(7));
+            f.instruction(&I::I32Const(0xC0));
+            f.instruction(&I::I32And);
+            f.instruction(&I::I32Const(0x80));
+            f.instruction(&I::I32Ne);
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+            // 4 字节：F0 后必须 >= 90（非过长编码）；F4 后必须 < 90（≤ U+10FFFF）
+            f.instruction(&I::LocalGet(4));
+            f.instruction(&I::I32Const(0xF0));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::I32Const(0x90));
+            f.instruction(&I::I32LtU);
+            f.instruction(&I::I32And);
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+            f.instruction(&I::LocalGet(4));
+            f.instruction(&I::I32Const(0xF4));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::I32Const(0x90));
+            f.instruction(&I::I32GeU);
+            f.instruction(&I::I32And);
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::I32Const(2));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+        }
+        f.instruction(&I::End);
+        // i = (当前位置) + 1：当前 i 已推进到最后一个续字节
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(3));
+        f.instruction(&I::Br(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::End);
+        f
+    }
+
+    /// w226a：`__str_trim_pred(str, closure, from_end) -> i32` —— 按谓词裁剪
+    /// 首/尾 Rune（cjc `trimStart(predicate)` / `trimEnd(predicate)`）。closure
+    /// 为闭包对象指针（offset0 = 表索引），按 ABI `(env, rune) -> Bool` 调用。
+    /// from_end=0 裁前导、1 裁尾随。返回裁剪后的新字符串。
+    fn build_rt_str_trim_pred(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction as I;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let rune_at = self.func_indices.get(RT_STR_RUNE_AT).copied().unwrap_or(0);
+        let substring = self.func_indices.get(RT_STR_SUBSTRING).copied().unwrap_or(0);
+        let tyidx = self.find_or_create_func_type_idx(
+            &[ValType::I32, ValType::I32],
+            &[ValType::I32],
+        );
+        // params 0..2; locals 3=len,4=i,5=b,6=rune,7=bytes,8=fnidx,9=j,10=ok
+        let mut f = wasm_encoder::Function::new(vec![(8, ValType::I32)]);
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Load(mem(0, 2)));
+        f.instruction(&I::LocalSet(3));
+        // from_end == 0 → trimStart
+        f.instruction(&I::LocalGet(2));
+        f.instruction(&I::I32Eqz);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        {
+            f.instruction(&I::I32Const(0));
+            f.instruction(&I::LocalSet(4));
+            f.instruction(&I::Block(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::Loop(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::LocalGet(4));
+            f.instruction(&I::LocalGet(3));
+            f.instruction(&I::I32GeU);
+            f.instruction(&I::BrIf(1));
+            // rune = __str_rune_at(str, i64(i))
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::LocalGet(4));
+            f.instruction(&I::I64ExtendI32U);
+            f.instruction(&I::Call(rune_at));
+            f.instruction(&I::LocalSet(6));
+            // fnidx = closure[0]
+            f.instruction(&I::LocalGet(1));
+            f.instruction(&I::I32Load(mem(0, 2)));
+            f.instruction(&I::LocalSet(8));
+            // ok = call_indirect(closure, rune)
+            f.instruction(&I::LocalGet(1));
+            f.instruction(&I::LocalGet(6));
+            f.instruction(&I::LocalGet(8));
+            f.instruction(&I::CallIndirect { type_index: tyidx, table_index: 0 });
+            f.instruction(&I::LocalSet(10));
+            f.instruction(&I::LocalGet(10));
+            f.instruction(&I::I32Eqz);
+            f.instruction(&I::BrIf(1));
+            // bytes = 1 + [rune>=0x80]+[rune>=0x800]+[rune>=0x10000]
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::LocalGet(6));
+            f.instruction(&I::I32Const(0x80));
+            f.instruction(&I::I32GeU);
+            f.instruction(&I::I32Add);
+            f.instruction(&I::LocalGet(6));
+            f.instruction(&I::I32Const(0x800));
+            f.instruction(&I::I32GeU);
+            f.instruction(&I::I32Add);
+            f.instruction(&I::LocalGet(6));
+            f.instruction(&I::I32Const(0x10000));
+            f.instruction(&I::I32GeU);
+            f.instruction(&I::I32Add);
+            f.instruction(&I::LocalSet(7));
+            f.instruction(&I::LocalGet(4));
+            f.instruction(&I::LocalGet(7));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::LocalSet(4));
+            f.instruction(&I::Br(0));
+            f.instruction(&I::End);
+            f.instruction(&I::End);
+            // return substring(str, i, len)
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::LocalGet(4));
+            f.instruction(&I::I64ExtendI32U);
+            f.instruction(&I::LocalGet(3));
+            f.instruction(&I::I64ExtendI32U);
+            f.instruction(&I::Call(substring));
+            f.instruction(&I::Return);
+        }
+        f.instruction(&I::End);
+        // trimEnd
+        f.instruction(&I::LocalGet(3));
+        f.instruction(&I::LocalSet(4));
+        f.instruction(&I::Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Eqz);
+        f.instruction(&I::BrIf(1));
+        // j = i-1; while j>0 && cont(byte[j]) j--
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Sub);
+        f.instruction(&I::LocalSet(9));
+        f.instruction(&I::Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::LocalGet(9));
+        f.instruction(&I::I32Eqz);
+        f.instruction(&I::BrIf(1));
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Const(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(9));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::I32Load8U(mem(0, 0)));
+        f.instruction(&I::I32Const(0xC0));
+        f.instruction(&I::I32And);
+        f.instruction(&I::I32Const(0x80));
+        f.instruction(&I::I32Ne);
+        f.instruction(&I::BrIf(1));
+        f.instruction(&I::LocalGet(9));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Sub);
+        f.instruction(&I::LocalSet(9));
+        f.instruction(&I::Br(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+        // rune = rune_at(str, j); ok = pred(rune)
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::LocalGet(9));
+        f.instruction(&I::I64ExtendI32U);
+        f.instruction(&I::Call(rune_at));
+        f.instruction(&I::LocalSet(6));
+        f.instruction(&I::LocalGet(1));
+        f.instruction(&I::I32Load(mem(0, 2)));
+        f.instruction(&I::LocalSet(8));
+        f.instruction(&I::LocalGet(1));
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::LocalGet(8));
+        f.instruction(&I::CallIndirect { type_index: tyidx, table_index: 0 });
+        f.instruction(&I::LocalSet(10));
+        f.instruction(&I::LocalGet(10));
+        f.instruction(&I::I32Eqz);
+        f.instruction(&I::BrIf(1));
+        // i = j
+        f.instruction(&I::LocalGet(9));
+        f.instruction(&I::LocalSet(4));
+        f.instruction(&I::Br(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+        // return substring(str, 0, i)
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I64Const(0));
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I64ExtendI32U);
+        f.instruction(&I::Call(substring));
+        f.instruction(&I::End);
+        f
+    }
+
     /// __str_count(str: i32, sub: i32) -> i64（非重叠计数；空 sub → len+1）
     fn build_rt_str_count() -> wasm_encoder::Function {
         use wasm_encoder::Instruction as I;
@@ -9999,12 +10753,46 @@ impl CHIRCodeGen {
         f.instruction(&I::LocalGet(1));
         f.instruction(&I::I32Load(mem(0, 2)));
         f.instruction(&I::LocalSet(3));
-        // sublen == 0 → return slen+1
+        // sublen == 0 → return (UTF-8 码点数)+1（cjc 1.0.5 实测：count("") 取
+        // 字符串的 Rune 数 + 1，而非字节数 + 1；如 "cangjie仓颉cangjie仓颉"
+        // 的 26 字节 / 18 Rune → 19）。码点数 = 非续字节（b & 0xC0 != 0x80）数。
         f.instruction(&I::LocalGet(3));
         f.instruction(&I::I32Eqz);
         f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::LocalSet(4)); // i = 0
+        f.instruction(&I::I64Const(0));
+        f.instruction(&I::LocalSet(7)); // count = 0
+        f.instruction(&I::Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::LocalGet(4));
         f.instruction(&I::LocalGet(2));
-        f.instruction(&I::I64ExtendI32U);
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::BrIf(1));
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Const(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::I32Load8U(mem(0, 0)));
+        f.instruction(&I::I32Const(0xC0));
+        f.instruction(&I::I32And);
+        f.instruction(&I::I32Const(0x80));
+        f.instruction(&I::I32Ne);
+        f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I::LocalGet(7));
+        f.instruction(&I::I64Const(1));
+        f.instruction(&I::I64Add);
+        f.instruction(&I::LocalSet(7));
+        f.instruction(&I::End);
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(4));
+        f.instruction(&I::Br(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+        f.instruction(&I::LocalGet(7));
         f.instruction(&I::I64Const(1));
         f.instruction(&I::I64Add);
         f.instruction(&I::Return);
@@ -10211,8 +10999,51 @@ impl CHIRCodeGen {
         f.instruction(&I::I32Load8U(mem(0, 0)));
         f.instruction(&I::I32Const(10));
         f.instruction(&I::I32Eq);
+        // w226a：cjc 的 lines() 同时按 '\n' 与孤立 '\r' 断行（"a\rb" → ["a","b"]）。
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Const(4));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalGet(5));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::I32Load8U(mem(0, 0)));
+        f.instruction(&I::I32Const(13));
+        f.instruction(&I::I32Eq);
+        f.instruction(&I::I32Or);
         f.instruction(&I::If(wasm_encoder::BlockType::Empty));
         {
+            // '\r' 后紧跟 '\n' 时整体消费为一次断行：i++
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::I32Const(4));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::I32Load8U(mem(0, 0)));
+            f.instruction(&I::I32Const(13));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::LocalGet(2));
+            f.instruction(&I::I32LtU);
+            f.instruction(&I::I32And);
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::I32Const(4));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::I32Load8U(mem(0, 0)));
+            f.instruction(&I::I32Const(10));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::I32Const(1));
+            f.instruction(&I::I32Add);
+            f.instruction(&I::LocalSet(5));
+            f.instruction(&I::End);
+            f.instruction(&I::End);
             // end = i；若 end>start 且 str[4+end-1]=='\r' → end--
             f.instruction(&I::LocalGet(5));
             f.instruction(&I::LocalSet(8));

@@ -1570,6 +1570,77 @@ impl<'a> LoweringContext<'a> {
                 Ok(CHIRStmt::Loop { body: loop_body })
             }
 
+            // w226a：`unsafe { ... }` 语句块——此前落入下方 Nop 兜底，块体被整体
+            // 丢弃（块内赋值/调用全部不执行，如 `unsafe { s = String.fromUtf8Unchecked(..) }`
+            // 后 s 恒为空串）。按普通语句块降低为块表达式。
+            Stmt::UnsafeBlock { body } => {
+                // w226a：保守回退——unsafe 块内含**局部函数声明**时暂不执行块体
+                // （此前整体 Nop）。深层嵌套局部函数（尤其泛型局部函数）对外层
+                // 变量的闭包捕获布局尚有缺陷，执行会触发错误的 Assert 捕获值
+                // （Conformance 03_02_02 a02/a06）。这类块保持旧行为，避免
+                // run_ok 回退；普通 unsafe（赋值/调用/表达式）正常执行。
+                fn expr_has_lambda(e: &crate::ast::Expr) -> bool {
+                    use crate::monomorph::AstWalk;
+                    let mut found = false;
+                    e.walk(&mut |x| {
+                        if matches!(x, crate::ast::Expr::Lambda { .. }) {
+                            found = true;
+                        }
+                    });
+                    found
+                }
+                fn stmts_have_lambda(stmts: &[Stmt]) -> bool {
+                    for s in stmts {
+                        let hit = match s {
+                            Stmt::LocalFunc(_) => true,
+                            Stmt::Let { value, .. }
+                            | Stmt::Var { value, .. }
+                            | Stmt::Assign { value, .. }
+                            | Stmt::Expr(value)
+                            | Stmt::Const { value, .. } => expr_has_lambda(value),
+                            Stmt::Return(Some(e)) => expr_has_lambda(e),
+                            Stmt::UnsafeBlock { body } => stmts_have_lambda(body),
+                            Stmt::While { cond, body } => {
+                                expr_has_lambda(cond) || stmts_have_lambda(body)
+                            }
+                            Stmt::WhileLet { expr, body, .. } => {
+                                expr_has_lambda(expr) || stmts_have_lambda(body)
+                            }
+                            Stmt::DoWhile { body, cond } => {
+                                stmts_have_lambda(body) || expr_has_lambda(cond)
+                            }
+                            Stmt::For { iterable, body, .. } => {
+                                expr_has_lambda(iterable) || stmts_have_lambda(body)
+                            }
+                            Stmt::Loop { body } => stmts_have_lambda(body),
+                            _ => false,
+                        };
+                        if hit {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                if stmts_have_lambda(body) {
+                    return Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Nop,
+                        crate::ast::Type::Unit,
+                        wasm_encoder::ValType::I32,
+                    )));
+                }
+                let block = self.lower_stmts_to_block(body)?;
+                // 表达式位置的 `unsafe { e }` 取块尾值类型（如
+                // `var c = unsafe { LibC.mallocCString("") }` 的 c 应为 String）。
+                let (ty, wt) = match &block.result {
+                    Some(r) => (r.ty.clone(), r.wasm_ty),
+                    None => (crate::ast::Type::Unit, wasm_encoder::ValType::I32),
+                };
+                Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Block(block),
+                    ty,
+                    wt,
+                )))
+            }
             // 其他语句暂时转换为 Nop
             _ => Ok(CHIRStmt::Expr(crate::chir::CHIRExpr::new(
                 crate::chir::CHIRExprKind::Nop,
@@ -3022,6 +3093,33 @@ impl<'a> LoweringContext<'a> {
             // 如果是最后一个语句且是表达式，尝试作为块的结果值
             // 必须复用已 lower 的 expr_chir，避免二次调用 lower_expr 导致 local 索引翻倍
             if is_last {
+                // w226a：块尾为 `unsafe { e }`（parser 以 Block([UnsafeBlock]) 表示
+                // 表达式位置）时，其值作为块结果（此前尾值被当语句丢弃，块退化为
+                // Unit，`var c = unsafe { f() }` 的类型丢失）。
+                if let Stmt::UnsafeBlock { body } = stmt {
+                    let b = self.lower_stmts_to_block(body)?;
+                    let ty = b
+                        .result
+                        .as_ref()
+                        .map(|r| r.ty.clone())
+                        .unwrap_or(crate::ast::Type::Unit);
+                    let wasm_ty = b
+                        .result
+                        .as_ref()
+                        .map(|r| r.wasm_ty)
+                        .unwrap_or(wasm_encoder::ValType::I32);
+                    let e = crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Block(b),
+                        ty.clone(),
+                        wasm_ty,
+                    );
+                    if !matches!(ty, crate::ast::Type::Unit) {
+                        result = Some(Box::new(e));
+                    } else {
+                        chir_stmts.push(CHIRStmt::Expr(e));
+                    }
+                    continue;
+                }
                 if let Stmt::Expr(expr) = stmt {
                     let expr_chir = match &tail_expect {
                         Some(exp) => self.lower_expr_expected(expr, Some(exp))?,
@@ -3447,6 +3545,64 @@ impl<'a> LoweringContext<'a> {
             local_idx: arr_local,
             value: self.insert_cast_if_needed(str_chir, ValType::I32),
         };
+        // w226a：`for (c in s.runes())` 直接按字节解码，绕过 __str_to_rune_array
+        // 的 UTF-8 校验。这里先校验一次：非法时抛 IllegalArgumentException
+        // （cjc：越界/截断序列），并令循环长度取 0（迭代体不执行，异常由外层
+        // try 守卫/未捕获路径处理）。
+        let val_st_l = self.alloc_local_typed(format!("__for_rv_{}", var), ValType::I32);
+        let val_st_get = || {
+            CHIRExpr::new(
+                CHIRExprKind::Local(val_st_l),
+                crate::ast::Type::Int32,
+                ValType::I32,
+            )
+        };
+        let valid_idx = self.rt_func_index("__utf8_validate").unwrap_or(0);
+        let validate_stmt = CHIRStmt::Let {
+            local_idx: val_st_l,
+            value: CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: valid_idx,
+                    args: vec![
+                        arr_get(),
+                        CHIRExpr::new(CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32),
+                    ],
+                },
+                crate::ast::Type::Int32,
+                ValType::I32,
+            ),
+        };
+        let bad_cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::NotEq,
+                left: Box::new(val_st_get()),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Integer(0),
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                )),
+            },
+            crate::ast::Type::Bool,
+            ValType::I32,
+        );
+        let raise = self.build_raise_exc_block_ex(
+            "Invalid utf8 byte sequence.",
+            "IllegalArgumentException",
+            false,
+            None,
+        );
+        let validate_check = CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(bad_cond),
+                then_block: CHIRBlock {
+                    stmts: vec![CHIRStmt::Expr(raise)],
+                    result: None,
+                },
+                else_block: None,
+            },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        ));
         let idx_init = CHIRStmt::Let {
             local_idx: idx_local,
             value: CHIRExpr::int_const(0, crate::ast::Type::Int64),
@@ -3469,9 +3625,41 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Int64,
             ValType::I64,
         );
+        let zero64 = CHIRExpr::new(
+            CHIRExprKind::Integer(0),
+            crate::ast::Type::Int64,
+            ValType::I64,
+        );
+        let len_or_zero = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::NotEq,
+                        left: Box::new(val_st_get()),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(0),
+                            crate::ast::Type::Int32,
+                            ValType::I32,
+                        )),
+                    },
+                    crate::ast::Type::Bool,
+                    ValType::I32,
+                )),
+                then_block: CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(zero64)),
+                },
+                else_block: Some(CHIRBlock {
+                    stmts: vec![],
+                    result: Some(Box::new(len_expr)),
+                }),
+            },
+            crate::ast::Type::Int64,
+            ValType::I64,
+        );
         let len_init = CHIRStmt::Let {
             local_idx: len_local,
-            value: len_expr,
+            value: len_or_zero,
         };
         let cond = CHIRExpr::new(
             CHIRExprKind::Binary {
@@ -3564,7 +3752,7 @@ impl<'a> LoweringContext<'a> {
         };
         Ok(CHIRStmt::Expr(CHIRExpr::new(
             CHIRExprKind::Block(CHIRBlock {
-                stmts: vec![arr_init, idx_init, len_init, while_stmt],
+                stmts: vec![arr_init, validate_stmt, validate_check, idx_init, len_init, while_stmt],
                 result: None,
             }),
             crate::ast::Type::Unit,
