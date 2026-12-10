@@ -2083,6 +2083,45 @@ impl TypeInferenceContext {
 
     /// 推断方法返回类型
     fn infer_method_return_impl(&self, obj_ty: &Type, method: &str, _args: &[Expr]) -> Result<Type, String> {
+        // w231a：TreeMap/TreeSet 方法返回类型（链式调用类型解析所需）。
+        if let Type::Struct(n, a) = obj_ty {
+            if n == "TreeMap" && a.len() >= 2 {
+                let k = a[0].clone();
+                let v = a[1].clone();
+                let r = match method {
+                    "get" | "remove" | "add" => Some(Type::Option(Box::new(v))),
+                    "contains" | "containsKey" | "isEmpty" => Some(Type::Bool),
+                    "size" => Some(Type::Int64),
+                    "keys" => Some(Type::Array(Box::new(k))),
+                    "values" => Some(Type::Array(Box::new(v))),
+                    "toArray" => Some(Type::Array(Box::new(Type::Tuple(vec![k, v])))),
+                    "clone" => Some(obj_ty.clone()),
+                    "removeFirst" | "removeLast" => {
+                        Some(Type::Option(Box::new(Type::Tuple(vec![k, v]))))
+                    }
+                    "toString" => Some(Type::String),
+                    _ => None,
+                };
+                if let Some(t) = r {
+                    return Ok(t);
+                }
+            }
+            if n == "TreeSet" && !a.is_empty() {
+                let e = a[0].clone();
+                let r = match method {
+                    "add" | "remove" | "contains" | "isEmpty" | "subsetOf" => Some(Type::Bool),
+                    "size" => Some(Type::Int64),
+                    "toArray" => Some(Type::Array(Box::new(e.clone()))),
+                    "clone" => Some(obj_ty.clone()),
+                    "removeFirst" | "removeLast" => Some(Type::Option(Box::new(e))),
+                    "toString" => Some(Type::String),
+                    _ => None,
+                };
+                if let Some(t) = r {
+                    return Ok(t);
+                }
+            }
+        }
         // w54c: Option<T> 内建方法（兼容 Type::Option 与 Struct("Option",[T])）
         if let Some(inner) = Self::option_payload_type(obj_ty) {
             match method {
@@ -3310,8 +3349,20 @@ impl TypeInferenceContext {
                 // 捕获被静默丢弃（读取未初始化槽的垃圾）。
                 self.collect_locals_from_expr(value);
             }
-            Stmt::Assign { value, .. } | Stmt::Const { value, .. } => {
+            Stmt::Assign { value, .. } => {
                 self.collect_locals_from_expr(value);
+            }
+            // w231a：局部 `const Name = v` 也是可被 λ 捕获的局部绑定——此前只
+            // 收集初始化式而漏登记名字，λ 捕获分析（lambda_captures 过滤
+            // type_ctx.locals）看不到该名字 → 捕获列表为空，合成函数体内按全局
+            // 兜底（Global(name) 落到 heap_ptr）读取垃圾。
+            Stmt::Const { name, ty, value } => {
+                self.collect_locals_from_expr(value);
+                let cty = ty
+                    .clone()
+                    .or_else(|| self.infer_expr(value).ok())
+                    .unwrap_or(Type::Int64);
+                self.add_local(name.clone(), cty);
             }
             // 递归处理嵌套语句
             Stmt::While { cond: _, body } | Stmt::Loop { body } => {

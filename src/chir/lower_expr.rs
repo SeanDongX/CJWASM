@@ -8194,6 +8194,37 @@ impl<'a> LoweringContext<'a> {
                 }
                 CHIRExprKind::Nop
             }
+            // w231a：TreeSet 集合运算（`-` 差集 / `&` 交集 / `|` 并集）。
+            Expr::Binary { op: crate::ast::BinOp::Sub, left, right }
+                if self.treeset_static_elem(left).is_some()
+                    && self.treeset_static_elem(left) == self.treeset_static_elem(right) =>
+            {
+                let elem = self.treeset_static_elem(left).unwrap();
+                if let Some(e) = self.lower_treeset_setop(left, right, &elem, "difference")? {
+                    return Ok(e);
+                }
+                CHIRExprKind::Nop
+            }
+            Expr::Binary { op: crate::ast::BinOp::BitAnd, left, right }
+                if self.treeset_static_elem(left).is_some()
+                    && self.treeset_static_elem(left) == self.treeset_static_elem(right) =>
+            {
+                let elem = self.treeset_static_elem(left).unwrap();
+                if let Some(e) = self.lower_treeset_setop(left, right, &elem, "intersect")? {
+                    return Ok(e);
+                }
+                CHIRExprKind::Nop
+            }
+            Expr::Binary { op: crate::ast::BinOp::BitOr, left, right }
+                if self.treeset_static_elem(left).is_some()
+                    && self.treeset_static_elem(left) == self.treeset_static_elem(right) =>
+            {
+                let elem = self.treeset_static_elem(left).unwrap();
+                if let Some(e) = self.lower_treeset_setop(left, right, &elem, "union")? {
+                    return Ok(e);
+                }
+                CHIRExprKind::Nop
+            }
             Expr::Binary { op, left, right } => {
                 // w59a：checked 模式下整数移位/除法/取模的运行期检查（可捕获异常）。
                 // 移位：count<0 或 count>=位宽 → ArithmeticException("shift")；
@@ -10929,6 +10960,12 @@ impl<'a> LoweringContext<'a> {
                 if let Some(e) = self.try_lower_enum_variant_member(object.as_ref(), method, args)? {
                     return Ok(e);
                 }
+                // w231a：`TreeSet<T>.of(...)` 静态构造。
+                if let Some(e) = self.try_lower_tree_static_type_method(
+                    object.as_ref(), method, args, &named_args,
+                )? {
+                    return Ok(e);
+                }
                 // w72b（D4）：`Gen<Int64>.of<Int64>(7)` 泛型类前缀的泛型静态方法。
                 if let Some(e) = self.try_lower_generic_static_type_method(
                     object.as_ref(), method, args, &named_args,
@@ -12570,6 +12607,17 @@ impl<'a> LoweringContext<'a> {
                             let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
                             return Ok(self.lower_arraylist_first_last(object, &elem, field == "first")?);
                         }
+                        // w231a：TreeMap.first/last → Option<(K,V)>；TreeSet → Option<T>。
+                        if n == "TreeMap" && a.len() >= 2 && !self.is_user_declared_type_name(n) {
+                            return Ok(self.lower_tree_first_last(
+                                object, &a[0], Some(&a[1]), field == "first",
+                            )?);
+                        }
+                        if n == "TreeSet" && !a.is_empty() && !self.is_user_declared_type_name(n) {
+                            return Ok(self.lower_tree_first_last(
+                                object, &a[0], None, field == "first",
+                            )?);
+                        }
                     }
                 }
 
@@ -12711,6 +12759,13 @@ impl<'a> LoweringContext<'a> {
                                     | "ArrayDeque" | "ArrayQueue") =>
                         {
                             Some("__arraylist_size")
+                        }
+                        // w231a：TreeMap/TreeSet 的 size 在头部 offset 0（同哈希容器）。
+                        crate::ast::Type::Struct(n, _)
+                            if (n == "TreeMap" || n == "TreeSet")
+                                && !self.is_user_declared_type_name(n) =>
+                        {
+                            Some("__hashmap_size")
                         }
                         _ => None,
                     };
@@ -13523,6 +13578,132 @@ impl<'a> LoweringContext<'a> {
                         named_args: named_args.clone(),
                     };
                     return self.lower_expr(&call);
+                }
+                // ── w231a：TreeMap / TreeSet 构造 ──
+                // TreeMap<K,V>() / TreeSet<T>() → __treemap_new(cmp)
+                // 其余形态：集合/数组/HashMap 源、varargs 二元组、或 (n, fn)。
+                if (name == "TreeMap" || name == "TreeSet")
+                    && self.func_indices.contains_key("__treemap_new")
+                    && named_args.is_empty()
+                    && !self.user_declares_type(name)
+                {
+                    let ta = type_args.clone().unwrap_or_default();
+                    let is_map = name == "TreeMap";
+                    if is_map && ta.len() >= 2 {
+                        let k_ty = ta[0].clone();
+                        let v_ty = ta[1].clone();
+                        if args.is_empty() {
+                            if let Some(e) = self.lower_tree_new_expr("TreeMap", &k_ty, Some(&v_ty)) {
+                                return Ok(e);
+                            }
+                        }
+                        if args.len() == 2 && matches!(&args[1], Expr::Lambda { .. }) {
+                            if let Some(e) = self.lower_tree_from_fn(
+                                "TreeMap", &k_ty, Some(&v_ty), &args[0], &args[1],
+                            )? {
+                                return Ok(e);
+                            }
+                        }
+                        if args.len() == 1 {
+                            if let Some(e) = self.lower_tree_from_source(
+                                "TreeMap", &k_ty, Some(&v_ty), &args[0],
+                            )? {
+                                return Ok(e);
+                            }
+                        }
+                        if args.len() > 1
+                            && args.iter().all(|a| matches!(a, Expr::Tuple(items) if items.len() == 2))
+                        {
+                            // varargs 二元组构造：空表 + 逐个 add。
+                            let m = "__w231a_tm_va_m";
+                            let mut stmts = vec![crate::ast::Stmt::Let {
+                                pattern: crate::ast::Pattern::Binding(m.into()),
+                                ty: None,
+                                value: Expr::ConstructorCall {
+                                    name: "TreeMap".into(),
+                                    args: vec![],
+                                    named_args: vec![],
+                                    type_args: Some(vec![k_ty.clone(), v_ty.clone()]),
+                                },
+                            }];
+                            for a in args {
+                                let add = Expr::MethodCall {
+                                    object: Box::new(Expr::Var(m.into())),
+                                    method: "add".into(),
+                                    args: vec![
+                                        Expr::Index {
+                                            array: Box::new(a.clone()),
+                                            index: Box::new(Expr::Integer(0)),
+                                        },
+                                        Expr::Index {
+                                            array: Box::new(a.clone()),
+                                            index: Box::new(Expr::Integer(1)),
+                                        },
+                                    ],
+                                    named_args: vec![],
+                                    type_args: None,
+                                    optional: false,
+                                };
+                                stmts.push(crate::ast::Stmt::Expr(add));
+                            }
+                            let blk = Expr::Block(stmts, Some(Box::new(Expr::Var(m.into()))));
+                            let mut e = self.lower_expr(&blk)?;
+                            e.ty = Type::Struct("TreeMap".into(), vec![k_ty, v_ty]);
+                            e.wasm_ty = ValType::I32;
+                            return Ok(e);
+                        }
+                    } else if !is_map && !ta.is_empty() {
+                        let e_ty = ta[0].clone();
+                        if args.is_empty() {
+                            if let Some(e) = self.lower_tree_new_expr("TreeSet", &e_ty, None) {
+                                return Ok(e);
+                            }
+                        }
+                        if args.len() == 2 && matches!(&args[1], Expr::Lambda { .. }) {
+                            if let Some(e) =
+                                self.lower_tree_from_fn("TreeSet", &e_ty, None, &args[0], &args[1])?
+                            {
+                                return Ok(e);
+                            }
+                        }
+                        if args.len() == 1 {
+                            if let Some(e) =
+                                self.lower_tree_from_source("TreeSet", &e_ty, None, &args[0])?
+                            {
+                                return Ok(e);
+                            }
+                        }
+                        if args.len() > 1 {
+                            // varargs 元素构造。
+                            let m = "__w231a_ts_va_m";
+                            let mut stmts = vec![crate::ast::Stmt::Let {
+                                pattern: crate::ast::Pattern::Binding(m.into()),
+                                ty: None,
+                                value: Expr::ConstructorCall {
+                                    name: "TreeSet".into(),
+                                    args: vec![],
+                                    named_args: vec![],
+                                    type_args: Some(vec![e_ty.clone()]),
+                                },
+                            }];
+                            for a in args {
+                                let add = Expr::MethodCall {
+                                    object: Box::new(Expr::Var(m.into())),
+                                    method: "add".into(),
+                                    args: vec![a.clone()],
+                                    named_args: vec![],
+                                    type_args: None,
+                                    optional: false,
+                                };
+                                stmts.push(crate::ast::Stmt::Expr(add));
+                            }
+                            let blk = Expr::Block(stmts, Some(Box::new(Expr::Var(m.into()))));
+                            let mut e = self.lower_expr(&blk)?;
+                            e.ty = Type::Struct("TreeSet".into(), vec![e_ty]);
+                            e.wasm_ty = ValType::I32;
+                            return Ok(e);
+                        }
+                    }
                 }
                 // ArrayList<T>() → __arraylist_new
                 // w54a: 返回 Struct("ArrayList", [T]) 而非 Type::Array(Int64)，
@@ -22439,6 +22620,23 @@ impl<'a> LoweringContext<'a> {
         };
         // w228a：core `CString` 常用接口（isNull/size/startsWith/equals/compare/
         // subCString/toString 等），见 try_lower_cstring_method。
+        // w231a：TreeMap/TreeSet（有序数组实现）优先于通用 struct 派发。
+        if let Type::Struct(n, a) = obj_ty {
+            if n == "TreeMap" && a.len() >= 2 && !self.is_user_declared_type_name(n) {
+                if let Some(e) =
+                    self.try_lower_treemap_method(object, &a[0], &a[1], method, args, named_args)?
+                {
+                    return Ok(Some(e));
+                }
+            }
+            if n == "TreeSet" && !a.is_empty() && !self.is_user_declared_type_name(n) {
+                if let Some(e) =
+                    self.try_lower_treeset_method(object, &a[0], method, args, named_args)?
+                {
+                    return Ok(Some(e));
+                }
+            }
+        }
         if matches!(obj_ty, Type::Struct(n, _) if n == "CString") {
             if let Some(e) = self.try_lower_cstring_method(object, method, args, named_args)? {
                 return Ok(Some(e));
@@ -27129,7 +27327,7 @@ impl<'a> LoweringContext<'a> {
                 let cap_get = || CHIRExpr::new(CHIRExprKind::Local(cap_l), Type::Int32, ValType::I32);
                 let ent_get = || CHIRExpr::new(CHIRExprKind::Local(ent_l), Type::Int32, ValType::I32);
                 let addr_get = || CHIRExpr::new(CHIRExprKind::Local(addr_l), Type::Int32, ValType::I32);
-                let cond = CHIRExpr::new(
+                        let cond = CHIRExpr::new(
                     CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(cap_get()) },
                     Type::Bool, ValType::I32,
                 );
@@ -32574,6 +32772,2287 @@ impl<'a> LoweringContext<'a> {
         )))
     }
 
+    // ── w231a：TreeMap / TreeSet 降级（有序数组运行时）──────────────────
+
+    /// 排序键比较口径：0=i64 有符号，1=String 内容序，2=f64 数值序。
+    fn tree_cmp_kind(k_ty: &Type) -> i64 {
+        if Self::is_string_elem_ty(k_ty) {
+            1
+        } else if matches!(k_ty, Type::Float16 | Type::Float32 | Type::Float64) {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// 快照数组元素宽度：i64/f64 → 8，其余（含 String 指针）→ 4。
+    pub(crate) fn tree_slot_stride(ty: &Type) -> i64 {
+        match ty.to_wasm() {
+            ValType::I64 | ValType::F64 => 8,
+            _ => 4,
+        }
+    }
+
+    /// 键实参 → 运行时 i64 键槽（String 指针符号扩展；其余按容器键编码）。
+    fn lower_tree_key_slot(
+        &mut self,
+        e: &Expr,
+        k_ty: &Type,
+        lookup: bool,
+    ) -> Result<CHIRExpr, String> {
+        let v = self.lower_expr(e)?;
+        if Self::is_string_elem_ty(k_ty) {
+            let v = self.insert_cast_if_needed(v, ValType::I32);
+            Ok(CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(v),
+                    from_ty: ValType::I32,
+                    to_ty: ValType::I64,
+                },
+                Type::Int64,
+                ValType::I64,
+            ))
+        } else {
+            Ok(self.encode_container_key(v, k_ty, lookup))
+        }
+    }
+
+    /// 值实参 → 运行时 i64 值槽（值语义拷贝 + 浮点位型编码）。
+    fn lower_tree_val_slot(&mut self, e: &Expr, v_ty: &Type) -> Result<CHIRExpr, String> {
+        let val_wasm = match v_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let val = self.lower_expr(e)?;
+        let val = self.copy_container_payload_value(val)?;
+        Ok(self.slot_encode(val, val_wasm))
+    }
+
+    /// `__treemap_to_array(map, mode, stride)` 快照调用。
+    pub(crate) fn lower_tree_array_expr(
+        &self,
+        obj: CHIRExpr,
+        mode: i64,
+        stride: i64,
+        elem_ty: Type,
+    ) -> Option<CHIRExpr> {
+        let fi = *self.func_indices.get("__treemap_to_array")?;
+        Some(CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: fi,
+                args: vec![
+                    self.insert_cast_if_needed(obj, ValType::I32),
+                    CHIRExpr::new(CHIRExprKind::Integer(mode), Type::Int32, ValType::I32),
+                    CHIRExpr::new(CHIRExprKind::Integer(stride), Type::Int32, ValType::I32),
+                ],
+            },
+            Type::Array(Box::new(elem_ty)),
+            ValType::I32,
+        ))
+    }
+
+    /// TreeMap/TreeSet `.toString()`（按键升序）："[(k, v), ...]" / "[a, b]"。
+    fn lower_tree_to_string(
+        &mut self,
+        obj: CHIRExpr,
+        pair: bool,
+        k_ty: &Type,
+        v_ty: &Type,
+    ) -> CHIRExpr {
+        let concat_idx = match self.func_indices.get("__str_concat").copied() {
+            Some(i) => i,
+            None => return obj,
+        };
+        let (mode, stride, elem_ty) = if pair {
+            (2i64, 4i64, Type::Tuple(vec![k_ty.clone(), v_ty.clone()]))
+        } else {
+            (0i64, Self::tree_slot_stride(k_ty), k_ty.clone())
+        };
+        let arr_expr = match self.lower_tree_array_expr(obj, mode, stride, elem_ty) {
+            Some(e) => e,
+            None => return CHIRExpr::new(CHIRExprKind::Integer(0), Type::String, ValType::I32),
+        };
+        let arr_l = self.alloc_local_typed("__tms_arr".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__tms_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__tms_i".into(), ValType::I64);
+        let res_l = self.alloc_local_typed("__tms_res".into(), ValType::I32);
+        let elem_l = self.alloc_local_typed("__tms_e".into(), ValType::I32);
+        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
+        let res_get = || CHIRExpr::new(CHIRExprKind::Local(res_l), Type::String, ValType::I32);
+        let elem_get = || CHIRExpr::new(CHIRExprKind::Local(elem_l), Type::Int32, ValType::I32);
+        let ilit = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let i32_of = |e: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(e), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let add32 = |a: CHIRExpr, b: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(a), right: Box::new(b) },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let concat = |a: CHIRExpr, b: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: concat_idx, args: vec![a, b] },
+                Type::String,
+                ValType::I32,
+            )
+        };
+        let res_assign = |rhs: CHIRExpr| crate::chir::CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Local(res_l),
+            value: concat(res_get(), rhs),
+        };
+        let str_lit = |s: &str| {
+            CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, ValType::I32)
+        };
+        // 元素地址：arr + 4 + i*(pair?16:stride)
+        let elem_addr = |i: CHIRExpr| {
+            add32(
+                arr_get(),
+                add32(
+                    ilit(4),
+                    i32_of(CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Mul,
+                            left: Box::new(i),
+                            right: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(stride),
+                                Type::Int64,
+                                ValType::I64,
+                            )),
+                        },
+                        Type::Int64,
+                        ValType::I64,
+                    )),
+                ),
+            )
+        };
+        let key_slot = |p: CHIRExpr, off: u32| {
+            CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(p), offset: off, align: 3 },
+                Type::Int64,
+                ValType::I64,
+            )
+        };
+        let elem_slot = |p: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(p), offset: 0, align: if stride == 8 { 3 } else { 2 } },
+                Type::Int64,
+                ValType::I64,
+            )
+        };
+        // 体
+        let sep_if = crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Gt,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)),
+                    },
+                    Type::Bool,
+                    ValType::I32,
+                )),
+                then_block: crate::chir::CHIRBlock { stmts: vec![res_assign(str_lit(", "))], result: None },
+                else_block: None,
+            },
+            Type::Unit,
+            ValType::I32,
+        ));
+        let mut body_stmts: Vec<crate::chir::CHIRStmt> = vec![sep_if];
+        if pair {
+            body_stmts.push(crate::chir::CHIRStmt::Let {
+                local_idx: elem_l,
+                value: elem_addr(i_get()),
+            });
+            let base = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(elem_get()), offset: 0, align: 2 },
+                Type::Int32,
+                ValType::I32,
+            );
+            let kslot = key_slot(base.clone(), 0);
+            let vslot = key_slot(base, 8);
+            let k_wasm = match k_ty {
+                Type::Unit | Type::Nothing => ValType::I32,
+                t => t.to_wasm(),
+            };
+            let v_wasm = match v_ty {
+                Type::Unit | Type::Nothing => ValType::I32,
+                t => t.to_wasm(),
+            };
+            let kval = self.slot_decode(kslot, k_ty, k_wasm);
+            let vval = self.slot_decode(vslot, v_ty, v_wasm);
+            let kstr = self.lower_to_string(kval, k_ty);
+            let vstr = self.lower_to_string(vval, v_ty);
+            body_stmts.push(res_assign(str_lit("(")));
+            body_stmts.push(res_assign(kstr));
+            body_stmts.push(res_assign(str_lit(", ")));
+            body_stmts.push(res_assign(vstr));
+            body_stmts.push(res_assign(str_lit(")")));
+        } else {
+            let slot = elem_slot(elem_addr(i_get()));
+            let elem_wasm = match k_ty {
+                Type::Unit | Type::Nothing => ValType::I32,
+                t => t.to_wasm(),
+            };
+            let val = self.slot_decode(slot, k_ty, elem_wasm);
+            let s = self.lower_to_string(val, k_ty);
+            body_stmts.push(res_assign(s));
+        }
+        body_stmts.push(crate::chir::CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Add,
+                    left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                },
+                Type::Int64,
+                ValType::I64,
+            ),
+        });
+        let n_expr = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(arr_get()), offset: 0, align: 2 },
+                    Type::Int32,
+                    ValType::I32,
+                )),
+                from_ty: ValType::I32,
+                to_ty: ValType::I64,
+            },
+            Type::Int64,
+            ValType::I64,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(i_get()),
+                right: Box::new(n_get()),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: arr_l, value: arr_expr },
+            crate::chir::CHIRStmt::Let { local_idx: n_l, value: n_expr },
+            crate::chir::CHIRStmt::Let {
+                local_idx: i_l,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64),
+            },
+            crate::chir::CHIRStmt::Let { local_idx: res_l, value: str_lit("[") },
+            crate::chir::CHIRStmt::While {
+                cond,
+                body: crate::chir::CHIRBlock { stmts: body_stmts, result: None },
+            },
+            crate::chir::CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Local(res_l),
+                value: concat(res_get(), str_lit("]")),
+            },
+        ];
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts,
+                result: Some(Box::new(res_get())),
+            }),
+            Type::String,
+            ValType::I32,
+        )
+    }
+
+    /// TreeMap.first/last（Option<(K,V)>）与 TreeSet.first/last（Option<T>）。
+    fn lower_tree_first_last(
+        &mut self,
+        object: &Expr,
+        k_ty: &Type,
+        v_ty: Option<&Type>,
+        is_first: bool,
+    ) -> Result<CHIRExpr, String> {
+        let Some(&size_idx) = self.func_indices.get("__hashmap_size") else {
+            return Ok(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32));
+        };
+        let Some(&ka_idx) = self.func_indices.get("__treemap_key_at") else {
+            return Ok(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32));
+        };
+        let va_idx = self.func_indices.get("__treemap_val_at").copied();
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let obj_l = self.alloc_local_typed("__tmfl_obj".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__tmfl_n".into(), ValType::I64);
+        let idx_l = self.alloc_local_typed("__tmfl_i".into(), ValType::I64);
+        let kslot_l = self.alloc_local_typed("__tmfl_k".into(), ValType::I64);
+        let vslot_l = self.alloc_local_typed("__tmfl_v".into(), ValType::I64);
+        let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+        let idx_get = || CHIRExpr::new(CHIRExprKind::Local(idx_l), Type::Int64, ValType::I64);
+        let kslot_get = || CHIRExpr::new(CHIRExprKind::Local(kslot_l), Type::Int64, ValType::I64);
+        let vslot_get = || CHIRExpr::new(CHIRExprKind::Local(vslot_l), Type::Int64, ValType::I64);
+        let size = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: size_idx, args: vec![obj_get()] },
+            Type::Int64,
+            ValType::I64,
+        );
+        let idx_init = if is_first {
+            CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)
+        } else {
+            CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Sub,
+                    left: Box::new(n_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                },
+                Type::Int64,
+                ValType::I64,
+            )
+        };
+        let kslot = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: ka_idx, args: vec![obj_get(), idx_get()] },
+            Type::Int64,
+            ValType::I64,
+        );
+        let k_wasm = match k_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let kval = self.slot_decode(kslot_get(), k_ty, k_wasm);
+        let (payload, opt_ty) = if let Some(v_ty) = v_ty {
+            let val_wasm = match v_ty {
+                Type::Unit | Type::Nothing => ValType::I32,
+                t => t.to_wasm(),
+            };
+            if let Some(va_idx) = va_idx {
+                let vslot = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: va_idx, args: vec![obj_get(), idx_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                let vval = self.slot_decode(vslot, v_ty, val_wasm);
+                let tup = CHIRExpr::new(
+                    CHIRExprKind::TupleNew { elements: vec![kval, vval] },
+                    Type::Tuple(vec![k_ty.clone(), v_ty.clone()]),
+                    ValType::I32,
+                );
+                let tup = self.spill_tuple_elements(tup);
+                let pt = Type::Tuple(vec![k_ty.clone(), v_ty.clone()]);
+                (tup, pt)
+            } else {
+                (kval, k_ty.clone())
+            }
+        } else {
+            (kval, k_ty.clone())
+        };
+        let then_some = self.wrap_value_in_option(payload, opt_ty.clone());
+        let none = self.make_option_none(&opt_ty);
+        let opt_ty2 = opt_ty.clone();
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Eq,
+                left: Box::new(n_get()),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let ife = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(none)) },
+                else_block: Some(crate::chir::CHIRBlock {
+                    stmts: vec![
+                        crate::chir::CHIRStmt::Let { local_idx: idx_l, value: idx_init },
+                        crate::chir::CHIRStmt::Let { local_idx: kslot_l, value: kslot },
+                        if v_ty.is_some() {
+                            crate::chir::CHIRStmt::Let {
+                                local_idx: vslot_l,
+                                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64),
+                            }
+                        } else {
+                            crate::chir::CHIRStmt::Let {
+                                local_idx: vslot_l,
+                                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64),
+                            }
+                        },
+                    ],
+                    result: Some(Box::new(then_some)),
+                }),
+            },
+            Type::Option(Box::new(opt_ty2)),
+            ValType::I32,
+        );
+        let _ = vslot_get;
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                    crate::chir::CHIRStmt::Let { local_idx: n_l, value: size },
+                ],
+                result: Some(Box::new(ife)),
+            }),
+            Type::Option(Box::new(opt_ty)),
+            ValType::I32,
+        ))
+    }
+
+    /// TreeMap/TreeSet 的空构造：`__treemap_new(cmp_kind)`。
+    fn lower_tree_new_expr(
+        &mut self,
+        name: &str,
+        k_ty: &Type,
+        v_ty: Option<&Type>,
+    ) -> Option<CHIRExpr> {
+        let fi = *self.func_indices.get("__treemap_new")?;
+        let ty = if let Some(v) = v_ty {
+            Type::Struct(name.to_string(), vec![k_ty.clone(), v.clone()])
+        } else {
+            Type::Struct(name.to_string(), vec![k_ty.clone()])
+        };
+        Some(CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: fi,
+                args: vec![CHIRExpr::new(
+                    CHIRExprKind::Integer(Self::tree_cmp_kind(k_ty)),
+                    Type::Int32,
+                    ValType::I32,
+                )],
+            },
+            ty,
+            ValType::I32,
+        ))
+    }
+
+    /// TreeMap/TreeSet(n, {i => ...}) 由函数构造（镜像 lower_hashmap_from_fn）。
+    fn lower_tree_from_fn(
+        &mut self,
+        name: &str,
+        k_ty: &Type,
+        v_ty: Option<&Type>,
+        n: &Expr,
+        f: &Expr,
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRStmt};
+        let Some(&new_idx) = self.func_indices.get("__treemap_new") else {
+            return Ok(None);
+        };
+        let Some(&add_idx) = self.func_indices.get("__treemap_add") else {
+            return Ok(None);
+        };
+        let pair = v_ty.is_some();
+        if !matches!(k_ty.to_wasm(), ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64) {
+            return Ok(None);
+        }
+        if let Some(v) = v_ty {
+            if !matches!(v.to_wasm(), ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64) {
+                return Ok(None);
+            }
+        }
+        let pty = match f {
+            Expr::Lambda { params, .. } => params
+                .first()
+                .map(|(_, t)| t.clone())
+                .unwrap_or(Type::Int64),
+            _ => Type::Int64,
+        };
+        let pw = match &pty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let map_ty = if pair {
+            Type::Struct(name.to_string(), vec![k_ty.clone(), v_ty.unwrap().clone()])
+        } else {
+            Type::Struct(name.to_string(), vec![k_ty.clone()])
+        };
+        let res_ty = if pair {
+            Type::Tuple(vec![k_ty.clone(), v_ty.unwrap().clone()])
+        } else {
+            k_ty.clone()
+        };
+        let res_wasm = res_ty.to_wasm();
+        let map_l = self.alloc_local_typed("__tmff_map".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__tmff_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__tmff_i".into(), ValType::I64);
+        let lam_l = self.alloc_local_typed("__tmff_lam".into(), ValType::I32);
+        let res_l = self.alloc_local_typed("__tmff_res".into(), res_wasm);
+        let dum_l = self.alloc_local_typed("__tmff_dummy".into(), ValType::I64);
+        let kslot_l = self.alloc_local_typed("__tmff_k".into(), ValType::I64);
+        let vslot_l = self.alloc_local_typed("__tmff_v".into(), ValType::I64);
+        let map_get = || CHIRExpr::new(CHIRExprKind::Local(map_l), Type::Int32, ValType::I32);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+        let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_l), Type::Int32, ValType::I32);
+        let res_get = || CHIRExpr::new(CHIRExprKind::Local(res_l), res_ty.clone(), res_wasm);
+        let kslot_get = || CHIRExpr::new(CHIRExprKind::Local(kslot_l), Type::Int64, ValType::I64);
+        let vslot_get = || CHIRExpr::new(CHIRExprKind::Local(vslot_l), Type::Int64, ValType::I64);
+        let i_arg = self.insert_cast_if_needed(i_get(), pw);
+        let call = CHIRExpr::new(
+            CHIRExprKind::CallIndirect {
+                type_idx: 0,
+                args: vec![lam_get(), i_arg],
+                callee: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                    Type::Int32,
+                    ValType::I32,
+                )),
+            },
+            res_ty.clone(),
+            res_wasm,
+        );
+        // 键/值槽
+        let (kexpr, vexpr) = if pair {
+            let key_raw = CHIRExpr::new(
+                CHIRExprKind::TupleGet { tuple: Box::new(res_get()), index: 0 },
+                k_ty.clone(),
+                k_ty.to_wasm(),
+            );
+            let key = if Self::is_string_elem_ty(k_ty) {
+                let k32 = self.insert_cast_if_needed(key_raw, ValType::I32);
+                CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(k32), from_ty: ValType::I32, to_ty: ValType::I64 },
+                    Type::Int64,
+                    ValType::I64,
+                )
+            } else {
+                self.encode_container_key(key_raw, k_ty, false)
+            };
+            let v_ty = v_ty.unwrap();
+            let val_raw = CHIRExpr::new(
+                CHIRExprKind::TupleGet { tuple: Box::new(res_get()), index: 1 },
+                v_ty.clone(),
+                v_ty.to_wasm(),
+            );
+            let val = self.copy_container_payload_value(val_raw)?;
+            let val = self.slot_encode(val, v_ty.to_wasm());
+            (key, val)
+        } else {
+            let key = if Self::is_string_elem_ty(k_ty) {
+                let k32 = self.insert_cast_if_needed(res_get(), ValType::I32);
+                CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(k32), from_ty: ValType::I32, to_ty: ValType::I64 },
+                    Type::Int64,
+                    ValType::I64,
+                )
+            } else {
+                let k_wasm = match k_ty {
+                    Type::Unit | Type::Nothing => ValType::I32,
+                    t => t.to_wasm(),
+                };
+                self.slot_encode(res_get(), k_wasm)
+            };
+            (
+                key,
+                CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64),
+            )
+        };
+        let add_call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: add_idx, args: vec![map_get(), kslot_get(), vslot_get()] },
+            Type::Int64,
+            ValType::I64,
+        );
+        let body = CHIRBlock {
+            stmts: vec![
+                CHIRStmt::Let { local_idx: res_l, value: call },
+                CHIRStmt::Let { local_idx: kslot_l, value: kexpr },
+                CHIRStmt::Let { local_idx: vslot_l, value: vexpr },
+                CHIRStmt::Let { local_idx: dum_l, value: add_call },
+                CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                        },
+                        Type::Int64,
+                        ValType::I64,
+                    ),
+                },
+            ],
+            result: None,
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(i_get()),
+                right: Box::new(n_get()),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let n_chir = self.lower_expr_expected(n, Some(&Type::Int64))?;
+        let n_chir = self.insert_cast_if_needed(n_chir, ValType::I64);
+        let lam_chir = self.lower_expr(f)?;
+        let lam_chir = self.insert_cast_if_needed(lam_chir, ValType::I32);
+        // n<0 → IllegalArgumentException("Invalid size of TreeMap/TreeSet: n.")
+        let neg_prefix = CHIRExpr::new(
+            CHIRExprKind::String(format!("Invalid size of {}: ", name)),
+            Type::String,
+            ValType::I32,
+        );
+        let neg_nstr = self.lower_to_string(n_get(), &Type::Int64);
+        let neg_concat = self.func_indices.get("__str_concat").copied().unwrap_or(0);
+        let neg_mid = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: neg_concat, args: vec![neg_prefix, neg_nstr] },
+            Type::String,
+            ValType::I32,
+        );
+        let neg_msg = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: neg_concat,
+                args: vec![
+                    neg_mid,
+                    CHIRExpr::new(CHIRExprKind::String(".".to_string()), Type::String, ValType::I32),
+                ],
+            },
+            Type::String,
+            ValType::I32,
+        );
+        let neg_raise = self.build_raise_exc_block_dyn(neg_msg, "IllegalArgumentException");
+        let neg_cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(n_get()),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let neg_if = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(neg_cond),
+                then_block: CHIRBlock { stmts: vec![CHIRStmt::Expr(neg_raise)], result: None },
+                else_block: None,
+            },
+            Type::Unit,
+            ValType::I32,
+        );
+        Ok(Some(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let {
+                        local_idx: map_l,
+                        value: CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: new_idx, args: vec![CHIRExpr::new(
+                                CHIRExprKind::Integer(Self::tree_cmp_kind(k_ty)),
+                                Type::Int32,
+                                ValType::I32,
+                            )] },
+                            map_ty.clone(),
+                            ValType::I32,
+                        ),
+                    },
+                    CHIRStmt::Let { local_idx: n_l, value: n_chir },
+                    CHIRStmt::Expr(neg_if),
+                    CHIRStmt::Let {
+                        local_idx: i_l,
+                        value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64),
+                    },
+                    CHIRStmt::Let { local_idx: lam_l, value: lam_chir },
+                    CHIRStmt::While { cond, body },
+                ],
+                result: Some(Box::new(map_get())),
+            }),
+            map_ty,
+            ValType::I32,
+        )))
+    }
+
+    /// w231a：从「原生数组布局」的源逐项插入（接口静态类型 + 二元组元素时，
+    /// 通用 for-in 的 __iface_iter_array 只支持 4/8 字节元素，无法搬运 16 字节
+    /// 内联元组；此处按原生数组头直接迭代：`[len@0][(k,v) 16B…]`）。
+    fn lower_tree_from_native_array(
+        &mut self,
+        name: &str,
+        k_ty: &Type,
+        v_ty: &Type,
+        source: &Expr,
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRStmt};
+        let Some(&new_idx) = self.func_indices.get("__treemap_new") else {
+            return Ok(None);
+        };
+        let Some(&add_idx) = self.func_indices.get("__treemap_add") else {
+            return Ok(None);
+        };
+        let map_ty = Type::Struct(name.to_string(), vec![k_ty.clone(), v_ty.clone()]);
+        let obj = self.lower_expr(source)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let arr_l = self.alloc_local_typed("__tmna_arr".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__tmna_n".into(), ValType::I32);
+        let i_l = self.alloc_local_typed("__tmna_i".into(), ValType::I32);
+        let addr_l = self.alloc_local_typed("__tmna_addr".into(), ValType::I32);
+        let map_l = self.alloc_local_typed("__tmna_map".into(), ValType::I32);
+        let dum_l = self.alloc_local_typed("__tmna_d".into(), ValType::I64);
+        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+        let addr_get = || CHIRExpr::new(CHIRExprKind::Local(addr_l), Type::Int32, ValType::I32);
+        let map_get = || CHIRExpr::new(CHIRExprKind::Local(map_l), Type::Int32, ValType::I32);
+        let n_expr = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::BitAnd,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(arr_get()), offset: 0, align: 2 },
+                    Type::Int32,
+                    ValType::I32,
+                )),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(i32::MAX as i64), Type::Int32, ValType::I32)),
+            },
+            Type::Int32,
+            ValType::I32,
+        );
+        // 原生数组布局：[len@0][元素指针@4+4*i]；二元组对象 key@0/val@8。
+        let addr_expr = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Add,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Add,
+                        left: Box::new(arr_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32)),
+                    },
+                    Type::Int32,
+                    ValType::I32,
+                )),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Mul,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32)),
+                    },
+                    Type::Int32,
+                    ValType::I32,
+                )),
+            },
+            Type::Int32,
+            ValType::I32,
+        );
+        let ptr_l = self.alloc_local_typed("__tmna_ptr".into(), ValType::I32);
+        let ptr_get = || CHIRExpr::new(CHIRExprKind::Local(ptr_l), Type::Int32, ValType::I32);
+        let ptr_expr = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(addr_get()), offset: 0, align: 2 },
+            Type::Int32,
+            ValType::I32,
+        );
+        let key_slot = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 3 },
+            Type::Int64,
+            ValType::I64,
+        );
+        let val_slot = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 8, align: 3 },
+            Type::Int64,
+            ValType::I64,
+        );
+        let add_call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: add_idx, args: vec![map_get(), key_slot, val_slot] },
+            Type::Int64,
+            ValType::I64,
+        );
+        let body = CHIRBlock {
+            stmts: vec![
+                CHIRStmt::Let { local_idx: addr_l, value: addr_expr },
+                CHIRStmt::Let { local_idx: ptr_l, value: ptr_expr },
+                CHIRStmt::Let { local_idx: dum_l, value: add_call },
+                CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32,
+                        ValType::I32,
+                    ),
+                },
+            ],
+            result: None,
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(i_get()),
+                right: Box::new(n_get()),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        Ok(Some(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: arr_l, value: obj },
+                    CHIRStmt::Let { local_idx: n_l, value: n_expr },
+                    CHIRStmt::Let {
+                        local_idx: map_l,
+                        value: CHIRExpr::new(
+                            CHIRExprKind::Call {
+                                func_idx: new_idx,
+                                args: vec![CHIRExpr::new(
+                                    CHIRExprKind::Integer(Self::tree_cmp_kind(k_ty)),
+                                    Type::Int32,
+                                    ValType::I32,
+                                )],
+                            },
+                            map_ty.clone(),
+                            ValType::I32,
+                        ),
+                    },
+                    CHIRStmt::Let {
+                        local_idx: i_l,
+                        value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                    },
+                    CHIRStmt::While { cond, body },
+                ],
+                result: Some(Box::new(map_get())),
+            }),
+            map_ty,
+            ValType::I32,
+        )))
+    }
+
+    /// TreeMap/TreeSet(source)：合成「空容器 + for-in 逐项插入」块复用通用迭代。
+    fn lower_tree_from_source(
+        &mut self,
+        name: &str,
+        k_ty: &Type,
+        v_ty: Option<&Type>,
+        source: &Expr,
+    ) -> Result<Option<CHIRExpr>, String> {
+        // 接口静态类型的二元组源（`Collection<(K,V)> = [数组字面量]`）：运行期
+        // 为原生数组内联 16 字节元组，通用 for-in 的接口快照无法搬运，改直读。
+        if let Some(v) = v_ty {
+            let src_ty = match source {
+                Expr::Var(n) => self.var_ast_type(n),
+                _ => self.type_ctx.infer_expr(source).ok(),
+            };
+            if let Some(Type::Struct(sn, _)) = &src_ty {
+                if matches!(
+                    sn.as_str(),
+                    "Collection" | "ReadOnlyCollection" | "Iterable" | "ReadOnlyIterable"
+                        | "EquatableCollection"
+                ) {
+                    if let Some(e) = self.lower_tree_from_native_array(name, k_ty, v, source)? {
+                        return Ok(Some(e));
+                    }
+                }
+            }
+        }
+        let m = "__w231a_tree_src_m";
+        let p = "__w231a_tree_src_p";
+        let mut type_args = vec![k_ty.clone()];
+        if let Some(v) = v_ty {
+            type_args.push(v.clone());
+        }
+        let empty = Expr::ConstructorCall {
+            name: name.to_string(),
+            args: vec![],
+            named_args: vec![],
+            type_args: Some(type_args),
+        };
+        let add_args = if v_ty.is_some() {
+            vec![
+                Expr::Index {
+                    array: Box::new(Expr::Var(p.into())),
+                    index: Box::new(Expr::Integer(0)),
+                },
+                Expr::Index {
+                    array: Box::new(Expr::Var(p.into())),
+                    index: Box::new(Expr::Integer(1)),
+                },
+            ]
+        } else {
+            vec![Expr::Var(p.into())]
+        };
+        let add = Expr::MethodCall {
+            object: Box::new(Expr::Var(m.into())),
+            method: "add".into(),
+            args: add_args,
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let blk = Expr::Block(
+            vec![
+                crate::ast::Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding(m.into()),
+                    ty: None,
+                    value: empty,
+                },
+                crate::ast::Stmt::For {
+                    var: p.into(),
+                    iterable: source.clone(),
+                    body: vec![crate::ast::Stmt::Expr(add)],
+                },
+            ],
+            Some(Box::new(Expr::Var(m.into()))),
+        );
+        let mut e = self.lower_expr(&blk)?;
+        e.ty = if v_ty.is_some() {
+            Type::Struct(name.to_string(), vec![k_ty.clone(), v_ty.unwrap().clone()])
+        } else {
+            Type::Struct(name.to_string(), vec![k_ty.clone()])
+        };
+        e.wasm_ty = ValType::I32;
+        Ok(Some(e))
+    }
+
+    /// `TreeSet<T>.of(arr)` / `TreeSet<T>.of(e1, e2, ...)` 静态构造。
+    fn try_lower_tree_static_type_method(
+        &mut self,
+        object: &Expr,
+        method: &str,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) -> Result<Option<CHIRExpr>, String> {
+        if method != "of" || !named_args.is_empty() {
+            return Ok(None);
+        }
+        let (name, tas) = match object {
+            Expr::Call { name, type_args: Some(tas), args: ca, named_args: cn }
+                if ca.is_empty() && cn.is_empty() && !tas.is_empty() =>
+            {
+                (name.clone(), tas.clone())
+            }
+            Expr::ConstructorCall { name, type_args: Some(tas), args: ca, named_args: cn }
+                if ca.is_empty() && cn.is_empty() && !tas.is_empty() =>
+            {
+                (name.clone(), tas.clone())
+            }
+            // `TreeSet.of(...)`（无显式类型实参）：从实参推断元素类型。
+            // parser 把裸类型名调用记为 `Call{name:"TreeSet", type_args:None}`。
+            Expr::Call { name, type_args: None, args: ca, named_args: cn }
+                if name == "TreeSet" && ca.is_empty() && cn.is_empty() =>
+            {
+                let elem = match args.first() {
+                    Some(a) => match self.type_ctx.infer_expr(a).ok() {
+                        Some(Type::Array(e)) => (*e).clone(),
+                        Some(t) => t,
+                        None => Type::Int64,
+                    },
+                    None => Type::Int64,
+                };
+                ("TreeSet".to_string(), vec![elem])
+            }
+            Expr::Var(n) if n == "TreeSet" => {
+                let elem = match args.first() {
+                    Some(Expr::Array(_)) => Type::Int64,
+                    Some(a) => match self.type_ctx.infer_expr(a).ok() {
+                        Some(Type::Array(e)) => (*e).clone(),
+                        Some(t) => t,
+                        None => Type::Int64,
+                    },
+                    None => Type::Int64,
+                };
+                ("TreeSet".to_string(), vec![elem])
+            }
+            _ => return Ok(None),
+        };
+        if name != "TreeSet" || tas.is_empty() || self.user_declares_type("TreeSet") {
+            return Ok(None);
+        }
+        let elem = tas[0].clone();
+        if args.len() == 1 {
+            // 单个实参：数组/集合源，或单元素。
+            let is_array_src = match &args[0] {
+                Expr::Array(_) => true,
+                Expr::Var(n) => matches!(
+                    self.var_ast_type(n),
+                    Some(Type::Array(_))
+                        | Some(Type::Struct(_, _))
+                ),
+                _ => matches!(self.type_ctx.infer_expr(&args[0]).ok(), Some(Type::Array(_))),
+            };
+            if is_array_src {
+                return self.lower_tree_from_source("TreeSet", &elem, None, &args[0]);
+            }
+        }
+        let m = "__w231a_ts_of_m";
+        let mut stmts = vec![crate::ast::Stmt::Let {
+            pattern: crate::ast::Pattern::Binding(m.into()),
+            ty: None,
+            value: Expr::ConstructorCall {
+                name: "TreeSet".into(),
+                args: vec![],
+                named_args: vec![],
+                type_args: Some(vec![elem.clone()]),
+            },
+        }];
+        for a in args {
+            stmts.push(crate::ast::Stmt::Expr(Expr::MethodCall {
+                object: Box::new(Expr::Var(m.into())),
+                method: "add".into(),
+                args: vec![a.clone()],
+                named_args: vec![],
+                type_args: None,
+                optional: false,
+            }));
+        }
+        let blk = Expr::Block(stmts, Some(Box::new(Expr::Var(m.into()))));
+        let mut e = self.lower_expr(&blk)?;
+        e.ty = Type::Struct("TreeSet".into(), vec![elem]);
+        e.wasm_ty = ValType::I32;
+        Ok(Some(e))
+    }
+
+    /// TreeMap/TreeSet.removeIf(pred)：物化快照后逐项判谓词并删除。
+    fn lower_tree_remove_if(
+        &mut self,
+        object: &Expr,
+        k_ty: &Type,
+        v_ty: Option<&Type>,
+        pred: &Expr,
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::chir::{CHIRBlock, CHIRExpr, CHIRExprKind, CHIRStmt};
+        let Some(&arr_idx) = self.func_indices.get("__treemap_to_array") else {
+            return Ok(None);
+        };
+        let Some(&rem_idx) = self.func_indices.get("__treemap_remove") else {
+            return Ok(None);
+        };
+        let pair = v_ty.is_some();
+        // 谓词形参类型（无标注默认 Int64，与 λ 合成口径一致）。
+        let pred_param_tys: Vec<Type> = match pred {
+            Expr::Lambda { params, param_annotated, .. } => params
+                .iter()
+                .enumerate()
+                .map(|(i, (_, t))| {
+                    if param_annotated.get(i).copied().unwrap_or(false) {
+                        t.clone()
+                    } else {
+                        Type::Int64
+                    }
+                })
+                .collect(),
+            _ => match self.expr_static_ast_ty(pred) {
+                Some(Type::Function { params, .. }) => params,
+                _ => vec![Type::Int64, Type::Int64],
+            },
+        };
+        let kp_ty = pred_param_tys.first().cloned().unwrap_or(Type::Int64);
+        let vp_ty = pred_param_tys.get(1).cloned().unwrap_or(Type::Int64);
+        let kp_wasm = match &kp_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let vp_wasm = match &vp_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let expected = if pair {
+            Type::Function {
+                params: vec![kp_ty.clone(), vp_ty.clone()],
+                ret: Box::new(Some(Type::Bool)),
+            }
+        } else {
+            Type::Function {
+                params: vec![kp_ty.clone()],
+                ret: Box::new(Some(Type::Bool)),
+            }
+        };
+        let lam = self.lower_expr_expected(pred, Some(&expected))?;
+        let lam = self.insert_cast_if_needed(lam, ValType::I32);
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let obj_l = self.alloc_local_typed("__tmrif_obj".into(), ValType::I32);
+        let lam_l = self.alloc_local_typed("__tmrif_lam".into(), ValType::I32);
+        let arr_l = self.alloc_local_typed("__tmrif_arr".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__tmrif_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__tmrif_i".into(), ValType::I64);
+        let tup_l = self.alloc_local_typed("__tmrif_t".into(), ValType::I32);
+        let ksl_l = self.alloc_local_typed("__tmrif_k".into(), ValType::I64);
+        let vsl_l = self.alloc_local_typed("__tmrif_v".into(), ValType::I64);
+        let dum_l = self.alloc_local_typed("__tmrif_d".into(), ValType::I64);
+        let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+        let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_l), Type::Int32, ValType::I32);
+        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
+        let tup_get = || CHIRExpr::new(CHIRExprKind::Local(tup_l), Type::Int32, ValType::I32);
+        let ksl_get = || CHIRExpr::new(CHIRExprKind::Local(ksl_l), Type::Int64, ValType::I64);
+        let vsl_get = || CHIRExpr::new(CHIRExprKind::Local(vsl_l), Type::Int64, ValType::I64);
+        let i32_of = |e: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(e), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let add32 = |a: CHIRExpr, b: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(a), right: Box::new(b) },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        // tup = i32.load(arr + 4 + i*4)
+        let tup_expr = CHIRExpr::new(
+            CHIRExprKind::Load {
+                ptr: Box::new(add32(
+                    arr_get(),
+                    add32(
+                        CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32),
+                        CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Mul,
+                                left: Box::new(i32_of(i_get())),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32)),
+                            },
+                            Type::Int32,
+                            ValType::I32,
+                        ),
+                    ),
+                )),
+                offset: 0,
+                align: 2,
+            },
+            Type::Int32,
+            ValType::I32,
+        );
+        let kslot_expr = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(tup_get()), offset: 0, align: 3 },
+            Type::Int64,
+            ValType::I64,
+        );
+        let vslot_expr = if pair {
+            CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(tup_get()), offset: 8, align: 3 },
+                Type::Int64,
+                ValType::I64,
+            )
+        } else {
+            CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)
+        };
+        let k_wasm = match k_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let kdec = self.slot_decode(ksl_get(), k_ty, k_wasm);
+        let karg = self.insert_cast_if_needed(kdec, kp_wasm);
+        let mut call_args = vec![lam_get(), karg];
+        if pair {
+            let v_ty = v_ty.unwrap();
+            let v_wasm = match v_ty {
+                Type::Unit | Type::Nothing => ValType::I32,
+                t => t.to_wasm(),
+            };
+            let vdec = self.slot_decode(vsl_get(), v_ty, v_wasm);
+            let varg = self.insert_cast_if_needed(vdec, vp_wasm);
+            call_args.push(varg);
+        }
+        let pred_call = CHIRExpr::new(
+            CHIRExprKind::CallIndirect {
+                type_idx: 0,
+                args: call_args,
+                callee: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                    Type::Int32,
+                    ValType::I32,
+                )),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let rem_call = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: rem_idx, args: vec![obj_get(), ksl_get()] },
+            Type::Int64,
+            ValType::I64,
+        );
+        let rem_if = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(pred_call),
+                then_block: CHIRBlock {
+                    stmts: vec![CHIRStmt::Let { local_idx: dum_l, value: rem_call }],
+                    result: None,
+                },
+                else_block: None,
+            },
+            Type::Unit,
+            ValType::I32,
+        );
+        let body = CHIRBlock {
+            stmts: vec![
+                CHIRStmt::Let { local_idx: tup_l, value: tup_expr },
+                CHIRStmt::Let { local_idx: ksl_l, value: kslot_expr },
+                CHIRStmt::Let { local_idx: vsl_l, value: vslot_expr },
+                CHIRStmt::Expr(rem_if),
+                CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                        },
+                        Type::Int64,
+                        ValType::I64,
+                    ),
+                },
+            ],
+            result: None,
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(i_get()),
+                right: Box::new(n_get()),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let n_expr = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(arr_get()), offset: 0, align: 2 },
+                    Type::Int32,
+                    ValType::I32,
+                )),
+                from_ty: ValType::I32,
+                to_ty: ValType::I64,
+            },
+            Type::Int64,
+            ValType::I64,
+        );
+        let arr_expr = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: arr_idx,
+                args: vec![
+                    obj_get(),
+                    CHIRExpr::new(CHIRExprKind::Integer(2), Type::Int32, ValType::I32),
+                    CHIRExpr::new(CHIRExprKind::Integer(4), Type::Int32, ValType::I32),
+                ],
+            },
+            Type::Array(Box::new(Type::Tuple(vec![k_ty.clone(), Type::Int64]))),
+            ValType::I32,
+        );
+        Ok(Some(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: obj_l, value: obj },
+                    CHIRStmt::Let { local_idx: lam_l, value: lam },
+                    CHIRStmt::Let { local_idx: arr_l, value: arr_expr },
+                    CHIRStmt::Let { local_idx: n_l, value: n_expr },
+                    CHIRStmt::Let {
+                        local_idx: i_l,
+                        value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64),
+                    },
+                    CHIRStmt::While { cond, body },
+                ],
+                result: None,
+            }),
+            Type::Unit,
+            ValType::I32,
+        )))
+    }
+
+    /// w231a：TreeSet<T> 静态元素类型（同 hashset_static_elem）。
+    fn treeset_static_elem(&self, e: &Expr) -> Option<Type> {
+        let t = match e {
+            Expr::Var(n) => self
+                .var_ast_type(n)
+                .or_else(|| self.type_ctx.infer_expr(e).ok()),
+            _ => self.type_ctx.infer_expr(e).ok(),
+        };
+        match t {
+            Some(Type::Struct(n, a)) if n == "TreeSet" && a.len() == 1 => a.first().cloned(),
+            _ => None,
+        }
+    }
+
+    /// w231a：TreeSet 集合运算（`-` / `&` / `|`），合成源码块复用 add/contains。
+    fn lower_treeset_setop(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        elem_ty: &Type,
+        op: &str,
+    ) -> Result<Option<CHIRExpr>, String> {
+        let r = "__w231a_ts_op_r";
+        let x = "__w231a_ts_op_x";
+        let to_arr = |e: &Expr| Expr::MethodCall {
+            object: Box::new(e.clone()),
+            method: "toArray".into(),
+            args: vec![],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let contains = || Expr::MethodCall {
+            object: Box::new(right.clone()),
+            method: "contains".into(),
+            args: vec![Expr::Var(x.into())],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let add = || Expr::MethodCall {
+            object: Box::new(Expr::Var(r.into())),
+            method: "add".into(),
+            args: vec![Expr::Var(x.into())],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let newset = Expr::ConstructorCall {
+            name: "TreeSet".into(),
+            args: vec![],
+            named_args: vec![],
+            type_args: Some(vec![elem_ty.clone()]),
+        };
+        let mut stmts = vec![crate::ast::Stmt::Let {
+            pattern: crate::ast::Pattern::Binding(r.into()),
+            ty: None,
+            value: newset,
+        }];
+        match op {
+            "union" => {
+                for src in [left, right] {
+                    stmts.push(crate::ast::Stmt::For {
+                        var: x.into(),
+                        iterable: to_arr(src),
+                        body: vec![crate::ast::Stmt::Expr(add())],
+                    });
+                }
+            }
+            _ => {
+                let cond = if op == "intersect" {
+                    contains()
+                } else {
+                    Expr::Unary {
+                        op: crate::ast::UnaryOp::Not,
+                        expr: Box::new(contains()),
+                    }
+                };
+                let ife = Expr::If {
+                    cond: Box::new(cond),
+                    then_branch: Box::new(Expr::Block(
+                        vec![crate::ast::Stmt::Expr(add())],
+                        None,
+                    )),
+                    else_branch: None,
+                };
+                stmts.push(crate::ast::Stmt::For {
+                    var: x.into(),
+                    iterable: to_arr(left),
+                    body: vec![crate::ast::Stmt::Expr(ife)],
+                });
+            }
+        }
+        let blk = Expr::Block(stmts, Some(Box::new(Expr::Var(r.into()))));
+        let mut e = self.lower_expr(&blk)?;
+        e.ty = Type::Struct("TreeSet".into(), vec![elem_ty.clone()]);
+        e.wasm_ty = ValType::I32;
+        Ok(Some(e))
+    }
+
+    /// w231a：`TreeSet.subsetOf(other)`：本集合每个元素都在 other 中。
+    fn lower_treeset_subset(
+        &mut self,
+        object: &Expr,
+        other: &Expr,
+        elem_ty: &Type,
+    ) -> Result<Option<CHIRExpr>, String> {
+        let a = "__w231a_ts_sub_a";
+        let ok = "__w231a_ts_sub_ok";
+        let x = "__w231a_ts_sub_x";
+        let contains = Expr::MethodCall {
+            object: Box::new(Expr::Var(a.into())),
+            method: "contains".into(),
+            args: vec![Expr::Var(x.into())],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let not_contains = Expr::Unary {
+            op: crate::ast::UnaryOp::Not,
+            expr: Box::new(contains),
+        };
+        let set_false = Expr::Block(
+            vec![crate::ast::Stmt::Assign {
+                target: crate::ast::AssignTarget::Var(ok.into()),
+                value: Expr::Bool(false),
+            }],
+            None,
+        );
+        let if_body = Expr::If {
+            cond: Box::new(not_contains),
+            then_branch: Box::new(set_false),
+            else_branch: None,
+        };
+        let blk = Expr::Block(
+            vec![
+                crate::ast::Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding(a.into()),
+                    ty: None,
+                    value: other.clone(),
+                },
+                crate::ast::Stmt::Var {
+                    pattern: crate::ast::Pattern::Binding(ok.into()),
+                    ty: None,
+                    value: Expr::Bool(true),
+                },
+                crate::ast::Stmt::For {
+                    var: x.into(),
+                    iterable: Expr::MethodCall {
+                        object: Box::new(object.clone()),
+                        method: "toArray".into(),
+                        args: vec![],
+                        named_args: vec![],
+                        type_args: None,
+                        optional: false,
+                    },
+                    body: vec![crate::ast::Stmt::Expr(if_body)],
+                },
+            ],
+            Some(Box::new(Expr::Var(ok.into()))),
+        );
+        let mut e = self.lower_expr(&blk)?;
+        e.ty = Type::Bool;
+        e.wasm_ty = ValType::I32;
+        let _ = elem_ty;
+        Ok(Some(e))
+    }
+
+    /// w231a：`TreeSet.retain(all:)`：删除不在 other 中的元素（快照后删除）。
+    fn lower_treeset_retain(
+        &mut self,
+        object: &Expr,
+        other: &Expr,
+        elem_ty: &Type,
+    ) -> Result<Option<CHIRExpr>, String> {
+        let c = "__w231a_ts_ret_c";
+        let a = "__w231a_ts_ret_a";
+        let x = "__w231a_ts_ret_x";
+        let contains = Expr::MethodCall {
+            object: Box::new(Expr::Var(a.into())),
+            method: "contains".into(),
+            args: vec![Expr::Var(x.into())],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let remove = Expr::MethodCall {
+            object: Box::new(Expr::Var(c.into())),
+            method: "remove".into(),
+            args: vec![Expr::Var(x.into())],
+            named_args: vec![],
+            type_args: None,
+            optional: false,
+        };
+        let if_body = Expr::If {
+            cond: Box::new(Expr::Unary {
+                op: crate::ast::UnaryOp::Not,
+                expr: Box::new(contains),
+            }),
+            then_branch: Box::new(Expr::Block(vec![crate::ast::Stmt::Expr(remove)], None)),
+            else_branch: None,
+        };
+        let blk = Expr::Block(
+            vec![
+                crate::ast::Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding(c.into()),
+                    ty: None,
+                    value: object.clone(),
+                },
+                crate::ast::Stmt::Let {
+                    pattern: crate::ast::Pattern::Binding(a.into()),
+                    ty: None,
+                    value: other.clone(),
+                },
+                crate::ast::Stmt::For {
+                    var: x.into(),
+                    iterable: Expr::MethodCall {
+                        object: Box::new(Expr::Var(c.into())),
+                        method: "toArray".into(),
+                        args: vec![],
+                        named_args: vec![],
+                        type_args: None,
+                        optional: false,
+                    },
+                    body: vec![crate::ast::Stmt::Expr(if_body)],
+                },
+            ],
+            None,
+        );
+        let mut e = self.lower_expr(&blk)?;
+        e.ty = Type::Unit;
+        e.wasm_ty = ValType::I32;
+        let _ = elem_ty;
+        Ok(Some(e))
+    }
+
+    /// TreeMap 方法：add/get/contains/remove/clear/isEmpty/size/toString/
+    /// keys/values/toArray/iterator/clone/removeFirst/removeLast + all 变体。
+    fn try_lower_treemap_method(
+        &mut self,
+        object: &Expr,
+        k_ty: &Type,
+        v_ty: &Type,
+        method: &str,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) -> Result<Option<CHIRExpr>, String> {
+        let val_wasm = match v_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let map_ty = Type::Struct("TreeMap".to_string(), vec![k_ty.clone(), v_ty.clone()]);
+        let pair_ty = Type::Tuple(vec![k_ty.clone(), v_ty.clone()]);
+        let key_i32 = Self::is_string_elem_ty(k_ty);
+        match method {
+            "add" if args.len() == 2 => {
+                let Some(&con_idx) = self.func_indices.get("__treemap_contains") else { return Ok(None) };
+                let Some(&get_idx) = self.func_indices.get("__treemap_get") else { return Ok(None) };
+                let Some(&add_idx) = self.func_indices.get("__treemap_add") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                let key = self.lower_tree_key_slot(&args[0], k_ty, false)?;
+                let val = self.lower_tree_val_slot(&args[1], v_ty)?;
+                let obj_l = self.alloc_local_typed("__tma_obj".into(), ValType::I32);
+                let key_l = self.alloc_local_typed("__tma_key".into(), ValType::I64);
+                let val_l = self.alloc_local_typed("__tma_val".into(), ValType::I64);
+                let c_l = self.alloc_local_typed("__tma_c".into(), ValType::I32);
+                let old_l = self.alloc_local_typed("__tma_old".into(), ValType::I32);
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+                let key_get = || CHIRExpr::new(CHIRExprKind::Local(key_l), Type::Int64, ValType::I64);
+                let val_get = || CHIRExpr::new(CHIRExprKind::Local(val_l), Type::Int64, ValType::I64);
+                let contains = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: con_idx, args: vec![obj_get(), key_get()] },
+                    Type::Bool,
+                    ValType::I32,
+                );
+                let raw_old = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: get_idx, args: vec![obj_get(), key_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                let old_val = self.slot_decode(raw_old, v_ty, val_wasm);
+                let some = self.wrap_value_in_option(old_val, v_ty.clone());
+                let none = self.make_option_none(v_ty);
+                let old_if = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(CHIRExpr::new(CHIRExprKind::Local(c_l), Type::Bool, ValType::I32)),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(some)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(none)) }),
+                    },
+                    Type::Option(Box::new(v_ty.clone())),
+                    ValType::I32,
+                );
+                let add_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: add_idx, args: vec![obj_get(), key_get(), val_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            crate::chir::CHIRStmt::Let { local_idx: key_l, value: key },
+                            crate::chir::CHIRStmt::Let { local_idx: val_l, value: val },
+                            crate::chir::CHIRStmt::Let { local_idx: c_l, value: contains },
+                            crate::chir::CHIRStmt::Let { local_idx: old_l, value: old_if },
+                            crate::chir::CHIRStmt::Expr(add_call),
+                        ],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(old_l),
+                            Type::Option(Box::new(v_ty.clone())),
+                            ValType::I32,
+                        ))),
+                    }),
+                    Type::Option(Box::new(v_ty.clone())),
+                    ValType::I32,
+                )))
+            }
+            "get" if args.len() == 1 => {
+                let Some(&con_idx) = self.func_indices.get("__treemap_contains") else { return Ok(None) };
+                let Some(&get_idx) = self.func_indices.get("__treemap_get") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                let key = self.lower_tree_key_slot(&args[0], k_ty, true)?;
+                let obj_l = self.alloc_local_typed("__tmg_obj".into(), ValType::I32);
+                let key_l = self.alloc_local_typed("__tmg_key".into(), ValType::I64);
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+                let key_get = || CHIRExpr::new(CHIRExprKind::Local(key_l), Type::Int64, ValType::I64);
+                let contains = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: con_idx, args: vec![obj_get(), key_get()] },
+                    Type::Bool,
+                    ValType::I32,
+                );
+                let raw = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: get_idx, args: vec![obj_get(), key_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                let val = self.slot_decode(raw, v_ty, val_wasm);
+                let some = self.wrap_value_in_option(val, v_ty.clone());
+                let none = self.make_option_none(v_ty);
+                let ife = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(contains),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(some)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(none)) }),
+                    },
+                    Type::Option(Box::new(v_ty.clone())),
+                    ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            crate::chir::CHIRStmt::Let { local_idx: key_l, value: key },
+                        ],
+                        result: Some(Box::new(ife)),
+                    }),
+                    Type::Option(Box::new(v_ty.clone())),
+                    ValType::I32,
+                )))
+            }
+            "contains" | "containsKey" if args.len() == 1 => {
+                let Some(&con_idx) = self.func_indices.get("__treemap_contains") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                let key = self.lower_tree_key_slot(&args[0], k_ty, true)?;
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: con_idx, args: vec![obj, key] },
+                    Type::Bool,
+                    ValType::I32,
+                )))
+            }
+            "remove" if args.len() == 1 => {
+                let Some(&con_idx) = self.func_indices.get("__treemap_contains") else { return Ok(None) };
+                let Some(&get_idx) = self.func_indices.get("__treemap_get") else { return Ok(None) };
+                let Some(&rem_idx) = self.func_indices.get("__treemap_remove") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                let key = self.lower_tree_key_slot(&args[0], k_ty, true)?;
+                let obj_l = self.alloc_local_typed("__tmr_obj".into(), ValType::I32);
+                let key_l = self.alloc_local_typed("__tmr_key".into(), ValType::I64);
+                let old_l = self.alloc_local_typed("__tmr_old".into(), ValType::I32);
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+                let key_get = || CHIRExpr::new(CHIRExprKind::Local(key_l), Type::Int64, ValType::I64);
+                let contains = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: con_idx, args: vec![obj_get(), key_get()] },
+                    Type::Bool,
+                    ValType::I32,
+                );
+                let raw = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: get_idx, args: vec![obj_get(), key_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                let val = self.slot_decode(raw, v_ty, val_wasm);
+                let some = self.wrap_value_in_option(val, v_ty.clone());
+                let none = self.make_option_none(v_ty);
+                let old_if = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(contains),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(some)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(none)) }),
+                    },
+                    Type::Option(Box::new(v_ty.clone())),
+                    ValType::I32,
+                );
+                let rem_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: rem_idx, args: vec![obj_get(), key_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            crate::chir::CHIRStmt::Let { local_idx: key_l, value: key },
+                            crate::chir::CHIRStmt::Let { local_idx: old_l, value: old_if },
+                            crate::chir::CHIRStmt::Expr(rem_call),
+                        ],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(old_l),
+                            Type::Option(Box::new(v_ty.clone())),
+                            ValType::I32,
+                        ))),
+                    }),
+                    Type::Option(Box::new(v_ty.clone())),
+                    ValType::I32,
+                )))
+            }
+            "isEmpty" if args.is_empty() => {
+                let Some(&size_idx) = self.func_indices.get("__hashmap_size") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                let size = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: size_idx, args: vec![obj] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(size),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)),
+                    },
+                    Type::Bool,
+                    ValType::I32,
+                )))
+            }
+            "size" if args.is_empty() => {
+                let Some(&size_idx) = self.func_indices.get("__hashmap_size") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: size_idx, args: vec![obj] },
+                    Type::Int64,
+                    ValType::I64,
+                )))
+            }
+            "clear" if args.is_empty() => {
+                let Some(&clr_idx) = self.func_indices.get("__treemap_clear") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: clr_idx, args: vec![obj] },
+                    Type::Unit,
+                    ValType::I32,
+                )))
+            }
+            "toString" if args.is_empty() && named_args.is_empty() => {
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                Ok(Some(self.lower_tree_to_string(obj, true, k_ty, v_ty)))
+            }
+            "keys" if args.is_empty() => {
+                let obj = self.lower_expr(object)?;
+                let stride = Self::tree_slot_stride(k_ty);
+                let arr = self
+                    .lower_tree_array_expr(obj, 0, stride, k_ty.clone())
+                    .ok_or_else(|| "缺少 __treemap_to_array".to_string())?;
+                Ok(Some(arr))
+            }
+            "values" if args.is_empty() => {
+                let obj = self.lower_expr(object)?;
+                let stride = Self::tree_slot_stride(v_ty);
+                let arr = self
+                    .lower_tree_array_expr(obj, 1, stride, v_ty.clone())
+                    .ok_or_else(|| "缺少 __treemap_to_array".to_string())?;
+                Ok(Some(arr))
+            }
+            "toArray" if args.is_empty() => {
+                let obj = self.lower_expr(object)?;
+                let arr = self
+                    .lower_tree_array_expr(obj, 2, 16, pair_ty.clone())
+                    .ok_or_else(|| "缺少 __treemap_to_array".to_string())?;
+                Ok(Some(arr))
+            }
+            "iterator" if args.is_empty() => {
+                let obj = self.lower_expr(object)?;
+                let arr = self
+                    .lower_tree_array_expr(obj, 2, 16, pair_ty.clone())
+                    .ok_or_else(|| "缺少 __treemap_to_array".to_string())?;
+                Ok(Some(self.lower_iterator_new(arr, pair_ty.clone())?))
+            }
+            "clone" if args.is_empty() => {
+                let Some(&cl_idx) = self.func_indices.get("__treemap_clone") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: cl_idx, args: vec![obj] },
+                    map_ty,
+                    ValType::I32,
+                )))
+            }
+            "removeFirst" | "removeLast" if args.is_empty() => {
+                let is_first = method == "removeFirst";
+                let Some(&size_idx) = self.func_indices.get("__hashmap_size") else { return Ok(None) };
+                let Some(&ka_idx) = self.func_indices.get("__treemap_key_at") else { return Ok(None) };
+                let Some(&va_idx) = self.func_indices.get("__treemap_val_at") else { return Ok(None) };
+                let Some(&rem_idx) = self.func_indices.get("__treemap_remove") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                let obj_l = self.alloc_local_typed("__tmrf_obj".into(), ValType::I32);
+                let n_l = self.alloc_local_typed("__tmrf_n".into(), ValType::I64);
+                let idx_l = self.alloc_local_typed("__tmrf_i".into(), ValType::I64);
+                let kslot_l = self.alloc_local_typed("__tmrf_k".into(), ValType::I64);
+                let vslot_l = self.alloc_local_typed("__tmrf_v".into(), ValType::I64);
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+                let idx_get = || CHIRExpr::new(CHIRExprKind::Local(idx_l), Type::Int64, ValType::I64);
+                let kslot_get = || CHIRExpr::new(CHIRExprKind::Local(kslot_l), Type::Int64, ValType::I64);
+                let vslot_get = || CHIRExpr::new(CHIRExprKind::Local(vslot_l), Type::Int64, ValType::I64);
+                let size = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: size_idx, args: vec![obj_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                let idx_init = if is_first {
+                    CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)
+                } else {
+                    CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Sub,
+                            left: Box::new(n_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                        },
+                        Type::Int64,
+                        ValType::I64,
+                    )
+                };
+                let kslot = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: ka_idx, args: vec![obj_get(), idx_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                let vslot = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: va_idx, args: vec![obj_get(), idx_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                let rem_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: rem_idx, args: vec![obj_get(), kslot_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                // tuple = (key, val)
+                let k_wasm = match k_ty {
+                    Type::Unit | Type::Nothing => ValType::I32,
+                    t => t.to_wasm(),
+                };
+                let kval = self.slot_decode(kslot_get(), k_ty, k_wasm);
+                let vval = self.slot_decode(vslot_get(), v_ty, val_wasm);
+                let tuple_new = CHIRExpr::new(
+                    CHIRExprKind::TupleNew { elements: vec![kval, vval] },
+                    pair_ty.clone(),
+                    ValType::I32,
+                );
+                let tuple_new = self.spill_tuple_elements(tuple_new);
+                let some = self.wrap_value_in_option(tuple_new, pair_ty.clone());
+                let none = self.make_option_none(&pair_ty);
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(n_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)),
+                    },
+                    Type::Bool,
+                    ValType::I32,
+                );
+                let ife = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(none)) },
+                        else_block: Some(crate::chir::CHIRBlock {
+                            stmts: vec![
+                                crate::chir::CHIRStmt::Let { local_idx: idx_l, value: idx_init },
+                                crate::chir::CHIRStmt::Let { local_idx: kslot_l, value: kslot },
+                                crate::chir::CHIRStmt::Let { local_idx: vslot_l, value: vslot },
+                                crate::chir::CHIRStmt::Expr(rem_call),
+                            ],
+                            result: Some(Box::new(some)),
+                        }),
+                    },
+                    Type::Option(Box::new(pair_ty.clone())),
+                    ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            crate::chir::CHIRStmt::Let { local_idx: n_l, value: size },
+                        ],
+                        result: Some(Box::new(ife)),
+                    }),
+                    Type::Option(Box::new(pair_ty.clone())),
+                    ValType::I32,
+                )))
+            }
+            "removeIf" if args.len() == 1 => {
+                if let Some(e) = self.lower_tree_remove_if(object, k_ty, Some(v_ty), &args[0])? {
+                    return Ok(Some(e));
+                }
+                Ok(None)
+            }
+            // all 变体：合成源码块复用通用 for 降低。
+            "add" if args.is_empty() => {
+                if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                    let m = "__w231a_tm_addm";
+                    let p = "__w231a_tm_addp";
+                    let call = Expr::MethodCall {
+                        object: Box::new(Expr::Var(m.into())),
+                        method: "add".into(),
+                        args: vec![
+                            Expr::Index {
+                                array: Box::new(Expr::Var(p.into())),
+                                index: Box::new(Expr::Integer(0)),
+                            },
+                            Expr::Index {
+                                array: Box::new(Expr::Var(p.into())),
+                                index: Box::new(Expr::Integer(1)),
+                            },
+                        ],
+                        named_args: vec![],
+                        type_args: None,
+                        optional: false,
+                    };
+                    let blk = Expr::Block(
+                        vec![
+                            crate::ast::Stmt::Let {
+                                pattern: crate::ast::Pattern::Binding(m.into()),
+                                ty: None,
+                                value: object.clone(),
+                            },
+                            crate::ast::Stmt::For {
+                                var: p.into(),
+                                iterable: all_e.clone(),
+                                body: vec![crate::ast::Stmt::Expr(call)],
+                            },
+                        ],
+                        None,
+                    );
+                    let mut e = self.lower_expr(&blk)?;
+                    e.ty = Type::Unit;
+                    e.wasm_ty = ValType::I32;
+                    return Ok(Some(e));
+                }
+                Ok(None)
+            }
+            "remove" if args.is_empty() => {
+                if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                    return Ok(Some(self.lower_container_foreach_member_call(
+                        object, all_e, "remove", "__w231a_tm_rmk",
+                    )?));
+                }
+                Ok(None)
+            }
+            "contains" if args.is_empty() => {
+                if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                    return Ok(Some(self.lower_container_contains_all(
+                        object, all_e, "__w231a_tm_ca",
+                    )?));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// TreeSet 方法：add/contains/remove/size/isEmpty/clear/toString/toArray/
+    /// iterator/clone/removeFirst/removeLast + all 变体。
+    fn try_lower_treeset_method(
+        &mut self,
+        object: &Expr,
+        elem_ty: &Type,
+        method: &str,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) -> Result<Option<CHIRExpr>, String> {
+        let elem_wasm = match elem_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => t.to_wasm(),
+        };
+        let set_ty = Type::Struct("TreeSet".to_string(), vec![elem_ty.clone()]);
+        match method {
+            "add" if args.len() == 1 => {
+                let Some(&con_idx) = self.func_indices.get("__treemap_contains") else { return Ok(None) };
+                let Some(&add_idx) = self.func_indices.get("__treemap_add") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                let key = self.lower_tree_key_slot(&args[0], elem_ty, false)?;
+                let obj_l = self.alloc_local_typed("__tsa_obj".into(), ValType::I32);
+                let key_l = self.alloc_local_typed("__tsa_key".into(), ValType::I64);
+                let c_l = self.alloc_local_typed("__tsa_c".into(), ValType::I32);
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+                let key_get = || CHIRExpr::new(CHIRExprKind::Local(key_l), Type::Int64, ValType::I64);
+                let contains = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: con_idx, args: vec![obj_get(), key_get()] },
+                    Type::Bool,
+                    ValType::I32,
+                );
+                let add_call = CHIRExpr::new(
+                    CHIRExprKind::Call {
+                        func_idx: add_idx,
+                        args: vec![
+                            obj_get(),
+                            key_get(),
+                            CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64),
+                        ],
+                    },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                let added = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(CHIRExpr::new(CHIRExprKind::Local(c_l), Type::Int32, ValType::I32)),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                    },
+                    Type::Bool,
+                    ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            crate::chir::CHIRStmt::Let { local_idx: key_l, value: key },
+                            crate::chir::CHIRStmt::Let { local_idx: c_l, value: contains },
+                            crate::chir::CHIRStmt::Expr(add_call),
+                        ],
+                        result: Some(Box::new(added)),
+                    }),
+                    Type::Bool,
+                    ValType::I32,
+                )))
+            }
+            "contains" if args.len() == 1 => {
+                let Some(&con_idx) = self.func_indices.get("__treemap_contains") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                let key = self.lower_tree_key_slot(&args[0], elem_ty, true)?;
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: con_idx, args: vec![obj, key] },
+                    Type::Bool,
+                    ValType::I32,
+                )))
+            }
+            "remove" if args.len() == 1 => {
+                let Some(&con_idx) = self.func_indices.get("__treemap_contains") else { return Ok(None) };
+                let Some(&rem_idx) = self.func_indices.get("__treemap_remove") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                let key = self.lower_tree_key_slot(&args[0], elem_ty, true)?;
+                let obj_l = self.alloc_local_typed("__tsr_obj".into(), ValType::I32);
+                let key_l = self.alloc_local_typed("__tsr_key".into(), ValType::I64);
+                let c_l = self.alloc_local_typed("__tsr_c".into(), ValType::I32);
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+                let key_get = || CHIRExpr::new(CHIRExprKind::Local(key_l), Type::Int64, ValType::I64);
+                let contains = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: con_idx, args: vec![obj_get(), key_get()] },
+                    Type::Bool,
+                    ValType::I32,
+                );
+                let rem_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: rem_idx, args: vec![obj_get(), key_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            crate::chir::CHIRStmt::Let { local_idx: key_l, value: key },
+                            crate::chir::CHIRStmt::Let { local_idx: c_l, value: contains },
+                            crate::chir::CHIRStmt::Expr(rem_call),
+                        ],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(c_l), Type::Bool, ValType::I32,
+                        ))),
+                    }),
+                    Type::Bool,
+                    ValType::I32,
+                )))
+            }
+            "isEmpty" if args.is_empty() => {
+                let Some(&size_idx) = self.func_indices.get("__hashmap_size") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                let size = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: size_idx, args: vec![obj] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(size),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)),
+                    },
+                    Type::Bool,
+                    ValType::I32,
+                )))
+            }
+            "size" if args.is_empty() => {
+                let Some(&size_idx) = self.func_indices.get("__hashmap_size") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: size_idx, args: vec![obj] },
+                    Type::Int64,
+                    ValType::I64,
+                )))
+            }
+            "clear" if args.is_empty() => {
+                let Some(&clr_idx) = self.func_indices.get("__treemap_clear") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: clr_idx, args: vec![obj] },
+                    Type::Unit,
+                    ValType::I32,
+                )))
+            }
+            "toString" if args.is_empty() && named_args.is_empty() => {
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                Ok(Some(self.lower_tree_to_string(obj, false, elem_ty, elem_ty)))
+            }
+            "toArray" if args.is_empty() => {
+                let obj = self.lower_expr(object)?;
+                let stride = Self::tree_slot_stride(elem_ty);
+                let arr = self
+                    .lower_tree_array_expr(obj, 0, stride, elem_ty.clone())
+                    .ok_or_else(|| "缺少 __treemap_to_array".to_string())?;
+                Ok(Some(arr))
+            }
+            "iterator" if args.is_empty() => {
+                let obj = self.lower_expr(object)?;
+                let stride = Self::tree_slot_stride(elem_ty);
+                let arr = self
+                    .lower_tree_array_expr(obj, 0, stride, elem_ty.clone())
+                    .ok_or_else(|| "缺少 __treemap_to_array".to_string())?;
+                Ok(Some(self.lower_iterator_new(arr, elem_ty.clone())?))
+            }
+            "clone" if args.is_empty() => {
+                let Some(&cl_idx) = self.func_indices.get("__treemap_clone") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: cl_idx, args: vec![obj] },
+                    set_ty,
+                    ValType::I32,
+                )))
+            }
+            "removeFirst" | "removeLast" if args.is_empty() => {
+                let is_first = method == "removeFirst";
+                let Some(&size_idx) = self.func_indices.get("__hashmap_size") else { return Ok(None) };
+                let Some(&ka_idx) = self.func_indices.get("__treemap_key_at") else { return Ok(None) };
+                let Some(&rem_idx) = self.func_indices.get("__treemap_remove") else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, ValType::I32);
+                let obj_l = self.alloc_local_typed("__tsrf_obj".into(), ValType::I32);
+                let n_l = self.alloc_local_typed("__tsrf_n".into(), Type::Int64.to_wasm());
+                let idx_l = self.alloc_local_typed("__tsrf_i".into(), ValType::I64);
+                let kslot_l = self.alloc_local_typed("__tsrf_k".into(), ValType::I64);
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+                let idx_get = || CHIRExpr::new(CHIRExprKind::Local(idx_l), Type::Int64, ValType::I64);
+                let kslot_get = || CHIRExpr::new(CHIRExprKind::Local(kslot_l), Type::Int64, ValType::I64);
+                let size = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: size_idx, args: vec![obj_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                let idx_init = if is_first {
+                    CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)
+                } else {
+                    CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Sub,
+                            left: Box::new(n_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                        },
+                        Type::Int64,
+                        ValType::I64,
+                    )
+                };
+                let kslot = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: ka_idx, args: vec![obj_get(), idx_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                let rem_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: rem_idx, args: vec![obj_get(), kslot_get()] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                let kval = self.slot_decode(kslot_get(), elem_ty, elem_wasm);
+                let some = self.wrap_value_in_option(kval, elem_ty.clone());
+                let none = self.make_option_none(elem_ty);
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(n_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)),
+                    },
+                    Type::Bool,
+                    ValType::I32,
+                );
+                let ife = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(none)) },
+                        else_block: Some(crate::chir::CHIRBlock {
+                            stmts: vec![
+                                crate::chir::CHIRStmt::Let { local_idx: idx_l, value: idx_init },
+                                crate::chir::CHIRStmt::Let { local_idx: kslot_l, value: kslot },
+                                crate::chir::CHIRStmt::Expr(rem_call),
+                            ],
+                            result: Some(Box::new(some)),
+                        }),
+                    },
+                    Type::Option(Box::new(elem_ty.clone())),
+                    ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            crate::chir::CHIRStmt::Let { local_idx: n_l, value: size },
+                        ],
+                        result: Some(Box::new(ife)),
+                    }),
+                    Type::Option(Box::new(elem_ty.clone())),
+                    ValType::I32,
+                )))
+            }
+            "removeIf" if args.len() == 1 => {
+                if let Some(e) = self.lower_tree_remove_if(object, elem_ty, None, &args[0])? {
+                    return Ok(Some(e));
+                }
+                Ok(None)
+            }
+            "subsetOf" if args.len() == 1 => {
+                if let Some(e) = self.lower_treeset_subset(object, &args[0], elem_ty)? {
+                    return Ok(Some(e));
+                }
+                Ok(None)
+            }
+            "retain" if args.is_empty() => {
+                if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                    if let Some(e) = self.lower_treeset_retain(object, all_e, elem_ty)? {
+                        return Ok(Some(e));
+                    }
+                }
+                Ok(None)
+            }
+            "add" if args.is_empty() => {
+                if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                    return Ok(Some(self.lower_container_foreach_member_call(
+                        object, all_e, "add", "__w231a_ts_add",
+                    )?));
+                }
+                Ok(None)
+            }
+            "remove" if args.is_empty() => {
+                if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                    return Ok(Some(self.lower_container_foreach_member_call(
+                        object, all_e, "remove", "__w231a_ts_rm",
+                    )?));
+                }
+                Ok(None)
+            }
+            "contains" if args.is_empty() => {
+                if let Some((_, all_e)) = named_args.iter().find(|(n, _)| n == "all") {
+                    return Ok(Some(self.lower_container_contains_all(
+                        object, all_e, "__w231a_ts_ca",
+                    )?));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// w222a：`HashSet<T>(n, {i => v})` 由函数构造（cjc 1.0.5）。
     fn lower_hashset_from_fn(
         &mut self,
@@ -35237,7 +37716,7 @@ impl<'a> LoweringContext<'a> {
                     && matches!(
                         n.as_str(),
                         "ArrayList" | "LinkedList" | "ArrayStack" | "ArrayDeque"
-                            | "ArrayQueue" | "HashSet" | "HashMap"
+                            | "ArrayQueue" | "HashSet" | "HashMap" | "TreeMap" | "TreeSet"
                     ) =>
             {
                 a.clone()
@@ -35382,6 +37861,22 @@ impl<'a> LoweringContext<'a> {
                 let k = args[0].clone();
                 let v = args[1].clone();
                 self.lower_hashmap_eq(a, b, &k, &v)
+            }
+            // w231a：TreeMap/TreeSet 按内容（有序条目）比较。
+            Type::Struct(n, _) if (n == "TreeMap" || n == "TreeSet")
+                && !self.is_user_declared_type_name(n) =>
+            {
+                let fi = self.func_indices.get("__treemap_eq").copied()?;
+                Some(CHIRExpr::new(
+                    CHIRExprKind::Call {
+                        func_idx: fi,
+                        args: vec![
+                            self.insert_cast_if_needed(a, ValType::I32),
+                            self.insert_cast_if_needed(b, ValType::I32),
+                        ],
+                    },
+                    Type::Bool, ValType::I32,
+                ))
             }
             Type::Map(k, v) => {
                 let k = (**k).clone();
@@ -43312,7 +45807,7 @@ impl<'a> LoweringContext<'a> {
         matches!(t, crate::ast::Type::Struct(n, _) if matches!(
             n.as_str(),
             "ArrayList" | "LinkedList" | "ArrayStack" | "HashSet" | "HashMap"
-                | "String" | "StringBuilder"
+                | "TreeMap" | "TreeSet" | "String" | "StringBuilder"
         ))
     }
 

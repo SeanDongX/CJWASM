@@ -261,6 +261,23 @@ const RT_ARRAYLIST_SIZE: &str = "__arraylist_size";
 // reserve(additional)：按 1.5x 增长容量直到 cap - size >= additional，重分配
 // 数据区并保留元素（容量只增不减）。`(list: i32, additional: i64) -> ()`。
 const RT_ARRAYLIST_RESERVE: &str = "__arraylist_reserve";
+// w231a：TreeMap/TreeSet —— 以「键升序有序数组」实现的映射/集合运行时。
+// 头部 16 字节：[size@0][cap@4][data_ptr@8][cmp_kind@12]；条目 16 字节
+// （key i64 @0，val i64 @8）。cmp_kind：0=i64 有符号，1=String 内容序，
+// 2=f64 数值序。TreeSet 复用同一布局（val 恒 0，按元素序迭代）。
+const RT_TREEMAP_NEW: &str = "__treemap_new";
+const RT_TREEMAP_CMP: &str = "__treemap_cmp";
+const RT_TREEMAP_LOWER_BOUND: &str = "__treemap_lower_bound";
+const RT_TREEMAP_ADD: &str = "__treemap_add";
+const RT_TREEMAP_GET: &str = "__treemap_get";
+const RT_TREEMAP_CONTAINS: &str = "__treemap_contains";
+const RT_TREEMAP_REMOVE: &str = "__treemap_remove";
+const RT_TREEMAP_KEY_AT: &str = "__treemap_key_at";
+const RT_TREEMAP_VAL_AT: &str = "__treemap_val_at";
+const RT_TREEMAP_TO_ARRAY: &str = "__treemap_to_array";
+const RT_TREEMAP_CLONE: &str = "__treemap_clone";
+const RT_TREEMAP_EQ: &str = "__treemap_eq";
+const RT_TREEMAP_CLEAR: &str = "__treemap_clear";
 const RT_HASHMAP_NEW: &str = "__hashmap_new";
 const RT_HASHMAP_PUT: &str = "__hashmap_put";
 const RT_HASHMAP_GET: &str = "__hashmap_get";
@@ -486,6 +503,11 @@ const RT_NAMES: &[&str] = &[
     RT_STR_EQ_IGNORE_CASE, RT_UTF8_VALIDATE, RT_STR_TRIM_PRED,
     // w229a：顺序容器 reserve 容量增长（追加于末尾；lower.rs 镜像须同步）
     RT_ARRAYLIST_RESERVE,
+    // w231a：TreeMap/TreeSet 有序数组实现（追加于末尾；lower.rs 镜像须同步）
+    RT_TREEMAP_NEW, RT_TREEMAP_CMP, RT_TREEMAP_LOWER_BOUND,
+    RT_TREEMAP_ADD, RT_TREEMAP_GET, RT_TREEMAP_CONTAINS, RT_TREEMAP_REMOVE,
+    RT_TREEMAP_KEY_AT, RT_TREEMAP_VAL_AT, RT_TREEMAP_TO_ARRAY,
+    RT_TREEMAP_CLONE, RT_TREEMAP_EQ, RT_TREEMAP_CLEAR,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1541,6 +1563,20 @@ impl CHIRCodeGen {
             (RT_STR_EQ_IGNORE_CASE, vec![ValType::I32, ValType::I32]),
             (RT_UTF8_VALIDATE, vec![ValType::I32, ValType::I32]),
             (RT_STR_TRIM_PRED, vec![ValType::I32, ValType::I32, ValType::I32]),
+            // w231a：TreeMap/TreeSet 运行时助手
+            (RT_TREEMAP_NEW, vec![ValType::I32]),
+            (RT_TREEMAP_CMP, vec![ValType::I32, ValType::I64, ValType::I64]),
+            (RT_TREEMAP_LOWER_BOUND, vec![ValType::I32, ValType::I64]),
+            (RT_TREEMAP_ADD, vec![ValType::I32, ValType::I64, ValType::I64]),
+            (RT_TREEMAP_GET, vec![ValType::I32, ValType::I64]),
+            (RT_TREEMAP_CONTAINS, vec![ValType::I32, ValType::I64]),
+            (RT_TREEMAP_REMOVE, vec![ValType::I32, ValType::I64]),
+            (RT_TREEMAP_KEY_AT, vec![ValType::I32, ValType::I64]),
+            (RT_TREEMAP_VAL_AT, vec![ValType::I32, ValType::I64]),
+            (RT_TREEMAP_TO_ARRAY, vec![ValType::I32, ValType::I32, ValType::I32]),
+            (RT_TREEMAP_CLONE, vec![ValType::I32]),
+            (RT_TREEMAP_EQ, vec![ValType::I32, ValType::I32]),
+            (RT_TREEMAP_CLEAR, vec![ValType::I32]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -2527,6 +2563,55 @@ impl CHIRCodeGen {
         types.ty().function(vec![ValType::I32, ValType::I64], vec![]);
         functions.function(ty_reserve);
         rt_type_indices.push(ty_reserve);
+        // ── w231a：TreeMap/TreeSet（顺序须与 RT_NAMES 尾部一致）──
+        // __treemap_new (cmp: i32) -> i32
+        functions.function(ty_i32_i32);
+        rt_type_indices.push(ty_i32_i32);
+        // __treemap_cmp (map: i32, a: i64, b: i64) -> i32
+        let ty_tm_cmp = types.len();
+        types.ty().function(vec![ValType::I32, ValType::I64, ValType::I64], vec![ValType::I32]);
+        functions.function(ty_tm_cmp);
+        rt_type_indices.push(ty_tm_cmp);
+        // __treemap_lower_bound (map: i32, key: i64) -> i32
+        functions.function(ty_i32i64_i32);
+        rt_type_indices.push(ty_i32i64_i32);
+        // __treemap_add (map: i32, key: i64, val: i64) -> i64
+        let ty_tm_add = types.len();
+        types.ty().function(vec![ValType::I32, ValType::I64, ValType::I64], vec![ValType::I64]);
+        functions.function(ty_tm_add);
+        rt_type_indices.push(ty_tm_add);
+        // __treemap_get (map: i32, key: i64) -> i64
+        functions.function(ty_i32i64_i64);
+        rt_type_indices.push(ty_i32i64_i64);
+        // __treemap_contains (map: i32, key: i64) -> i32
+        functions.function(ty_i32i64_i32);
+        rt_type_indices.push(ty_i32i64_i32);
+        // __treemap_remove (map: i32, key: i64) -> i64
+        functions.function(ty_i32i64_i64);
+        rt_type_indices.push(ty_i32i64_i64);
+        // __treemap_key_at (map: i32, idx: i64) -> i64
+        functions.function(ty_i32i64_i64);
+        rt_type_indices.push(ty_i32i64_i64);
+        // __treemap_val_at (map: i32, idx: i64) -> i64
+        functions.function(ty_i32i64_i64);
+        rt_type_indices.push(ty_i32i64_i64);
+        // __treemap_to_array (map: i32, mode: i32, stride: i32) -> i32
+        let ty_tm_arr = types.len();
+        types.ty().function(
+            vec![ValType::I32, ValType::I32, ValType::I32],
+            vec![ValType::I32],
+        );
+        functions.function(ty_tm_arr);
+        rt_type_indices.push(ty_tm_arr);
+        // __treemap_clone (map: i32) -> i32
+        functions.function(ty_i32_i32);
+        rt_type_indices.push(ty_i32_i32);
+        // __treemap_eq (a: i32, b: i32) -> i32
+        functions.function(ty_i32i32_i32);
+        rt_type_indices.push(ty_i32i32_i32);
+        // __treemap_clear (map: i32) -> ()
+        functions.function(ty_i32_void);
+        rt_type_indices.push(ty_i32_void);
         rt_type_indices
     }
 
@@ -2830,6 +2915,782 @@ impl CHIRCodeGen {
         codes.function(&self.build_rt_str_trim_pred());
         // w229a：顺序容器 reserve 容量增长（顺序须与 RT_NAMES 尾部一致）
         codes.function(&self.emit_arraylist_reserve());
+        // w231a：TreeMap/TreeSet 有序数组实现（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&self.emit_treemap_new());
+        codes.function(&self.emit_treemap_cmp());
+        codes.function(&self.emit_treemap_lower_bound());
+        codes.function(&self.emit_treemap_add());
+        codes.function(&self.emit_treemap_get());
+        codes.function(&self.emit_treemap_contains());
+        codes.function(&self.emit_treemap_remove());
+        codes.function(&self.emit_treemap_key_at());
+        codes.function(&self.emit_treemap_val_at());
+        codes.function(&self.emit_treemap_to_array());
+        codes.function(&self.emit_treemap_clone());
+        codes.function(&self.emit_treemap_eq());
+        codes.function(&self.emit_treemap_clear());
+    }
+
+    // ── w231a：TreeMap/TreeSet 运行时助手 ────────────────────────────────
+
+    /// `__treemap_new(cmp: i32) -> i32`：分配 16 字节头部 + 8 条目（128 字节）。
+    fn emit_treemap_new(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let alloc_idx = self.func_indices[RT_ALLOC];
+        // 0=cmp；locals 1=obj 2=data
+        let mut f = wasm_encoder::Function::new(vec![(2, ValType::I32)]);
+        f.instruction(&I32Const(16));
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(1));
+        f.instruction(&I32Const(8 * 16));
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(0));
+        f.instruction(&I32Store(mem(0, 2)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(8));
+        f.instruction(&I32Store(mem(4, 2)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Store(mem(8, 2)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Store(mem(12, 2)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&End);
+        f
+    }
+
+    /// `__treemap_cmp(map, a, b) -> i32`：按 map 的 cmp_kind 比较两个键槽。
+    /// 返回 0=LT / 1=EQ / 2=GT（与 `__str_compare` 同编码）。
+    fn emit_treemap_cmp(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let str_cmp = self.func_indices[RT_STR_COMPARE];
+        // 0=map 1=a 2=b；locals 3=kind
+        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32)]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(12, 2)));
+        f.instruction(&LocalSet(3));
+        // kind == 1 → String 内容序
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32WrapI64);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32WrapI64);
+        f.instruction(&Call(str_cmp));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // kind == 2 → f64 数值序
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(2));
+        f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(1));
+        f.instruction(&F64ReinterpretI64);
+        f.instruction(&LocalGet(2));
+        f.instruction(&F64ReinterpretI64);
+        f.instruction(&F64Lt);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(1));
+        f.instruction(&F64ReinterpretI64);
+        f.instruction(&LocalGet(2));
+        f.instruction(&F64ReinterpretI64);
+        f.instruction(&F64Gt);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(2));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // i64 有符号
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I64LtS);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I64GtS);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(2));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&I32Const(1));
+        f.instruction(&End);
+        f
+    }
+
+    /// `__treemap_lower_bound(map, key) -> i32`：首个 key >= 给定键的条目下标。
+    fn emit_treemap_lower_bound(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let cmp_idx = self.func_indices[RT_TREEMAP_CMP];
+        // 0=map 1=key；locals 2=lo 3=hi 4=mid 5=data 6=addr 7=entrykey(i64) 8=c
+        let mut f = wasm_encoder::Function::new(vec![(5, ValType::I32), (1, ValType::I64), (1, ValType::I32)]);
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalSet(5));
+        f.instruction(&Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+        // lo >= hi → 退出
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // mid = (lo + hi) >>> 1
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(1));
+        f.instruction(&I32ShrU);
+        f.instruction(&LocalSet(4));
+        // addr = data + (mid << 4)
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(6));
+        f.instruction(&LocalGet(6));
+        f.instruction(&I64Load(mem(0, 3)));
+        f.instruction(&LocalSet(7));
+        // c = cmp(map, entry.key, key)
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(1));
+        f.instruction(&Call(cmp_idx));
+        f.instruction(&LocalSet(8));
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        // entry.key < key → lo = mid + 1
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(2));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalSet(3));
+        f.instruction(&End);
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(2));
+        f.instruction(&End);
+        f
+    }
+
+    /// `__treemap_add(map, key, val) -> i64`：有序插入/替换，返回旧值（无则 0）。
+    fn emit_treemap_add(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let alloc_idx = self.func_indices[RT_ALLOC];
+        let lb_idx = self.func_indices[RT_TREEMAP_LOWER_BOUND];
+        let cmp_idx = self.func_indices[RT_TREEMAP_CMP];
+        // 0=map 1=key 2=val；locals 3=i 4=size 5=data 6=cap 7=newcap 8=newdata
+        // 9=addr 10=old(i64)
+        let mut f = wasm_encoder::Function::new(vec![(7, ValType::I32), (1, ValType::I64)]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(&Call(lb_idx));
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalSet(5));
+        // if i < size && cmp(entry.key, key) == EQ → 替换值返回旧值
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32LtU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(9));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(9));
+        f.instruction(&I64Load(mem(0, 3)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&Call(cmp_idx));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(9));
+        f.instruction(&I64Load(mem(8, 3)));
+        f.instruction(&LocalSet(10));
+        f.instruction(&LocalGet(9));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I64Store(mem(8, 3)));
+        f.instruction(&LocalGet(10));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        // if size >= cap → 扩容（cap*2）
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&LocalSet(6));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(6));
+        f.instruction(&I32GeU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(6));
+        f.instruction(&I32Const(2));
+        f.instruction(&I32Mul);
+        f.instruction(&LocalSet(7));
+        f.instruction(&LocalGet(7));
+        f.instruction(&I32Const(16));
+        f.instruction(&I32Mul);
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(8));
+        // memory.copy(newdata, data, size*16)
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&MemoryCopy { src_mem: 0, dst_mem: 0 });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Store(mem(8, 2)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(7));
+        f.instruction(&I32Store(mem(4, 2)));
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalSet(5));
+        f.instruction(&End);
+        // 右移 [i, size) 一条
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32LtU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        // dst = data + ((i+1) << 4)
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        // src = data + (i << 4)
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        // len = (size - i) << 4
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Sub);
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&MemoryCopy { src_mem: 0, dst_mem: 0 });
+        f.instruction(&End);
+        // 写入条目
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(9));
+        f.instruction(&LocalGet(9));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Store(mem(0, 3)));
+        f.instruction(&LocalGet(9));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I64Store(mem(8, 3)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&I32Store(mem(0, 2)));
+        f.instruction(&I64Const(0));
+        f.instruction(&End);
+        f
+    }
+
+    /// `__treemap_contains(map, key) -> i32`
+    fn emit_treemap_contains(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let lb_idx = self.func_indices[RT_TREEMAP_LOWER_BOUND];
+        let cmp_idx = self.func_indices[RT_TREEMAP_CMP];
+        // 0=map 1=key；locals 2=i 3=size 4=data 5=addr
+        let mut f = wasm_encoder::Function::new(vec![(4, ValType::I32)]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(&Call(lb_idx));
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32GeU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Load(mem(0, 3)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&Call(cmp_idx));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Eq);
+        f.instruction(&End);
+        f
+    }
+
+    /// `__treemap_get(map, key) -> i64`：命中返回条目值，否则 0。
+    fn emit_treemap_get(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let lb_idx = self.func_indices[RT_TREEMAP_LOWER_BOUND];
+        let cmp_idx = self.func_indices[RT_TREEMAP_CMP];
+        // 0=map 1=key；locals 2=i 3=size 4=data 5=addr
+        let mut f = wasm_encoder::Function::new(vec![(4, ValType::I32)]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(&Call(lb_idx));
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32GeU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I64Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(4));
+        // 若键不等 → 0
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Load(mem(0, 3)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&Call(cmp_idx));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Ne);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I64Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Load(mem(8, 3)));
+        f.instruction(&End);
+        f
+    }
+
+    /// `__treemap_remove(map, key) -> i64`：删除并返回旧值（无则 0）。
+    fn emit_treemap_remove(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let lb_idx = self.func_indices[RT_TREEMAP_LOWER_BOUND];
+        let cmp_idx = self.func_indices[RT_TREEMAP_CMP];
+        // 0=map 1=key；locals 2=i 3=size 4=data 5=addr 6=old(i64)
+        let mut f = wasm_encoder::Function::new(vec![(4, ValType::I32), (1, ValType::I64)]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(&Call(lb_idx));
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32GeU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I64Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Load(mem(0, 3)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&Call(cmp_idx));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Ne);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I64Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Load(mem(8, 3)));
+        f.instruction(&LocalSet(6));
+        // 左移 [i+1, size) → [i, size-1)
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32LtU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        // local4 已是 data + (i << 4)：dst = local4，src = local4 + 16。
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(16));
+        f.instruction(&I32Add);
+        // len = (size - i - 1) << 4
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Sub);
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&MemoryCopy { src_mem: 0, dst_mem: 0 });
+        f.instruction(&End);
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&I32Store(mem(0, 2)));
+        f.instruction(&LocalGet(6));
+        f.instruction(&End);
+        f
+    }
+
+    /// `__treemap_key_at(map, idx) -> i64`
+    fn emit_treemap_key_at(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32WrapI64);
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        f.instruction(&I64Load(mem(0, 3)));
+        f.instruction(&End);
+        f
+    }
+
+    /// `__treemap_val_at(map, idx) -> i64`
+    fn emit_treemap_val_at(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32WrapI64);
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        f.instruction(&I64Load(mem(8, 3)));
+        f.instruction(&End);
+        f
+    }
+
+    /// `__treemap_to_array(map, mode, stride) -> i32`：物化快照数组。
+    /// mode 0=键、1=值、2=(键,值) 元组（16 字节元素）。
+    fn emit_treemap_to_array(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let alloc_idx = self.func_indices[RT_ALLOC];
+        // 0=map 1=mode 2=stride；locals 3=n 4=data 5=arr 6=i 7=esize 8=dst
+        // 9=addr 10=tup(i32) 11=key(i64) 12=val(i64)
+        let mut f = wasm_encoder::Function::new(vec![(8, ValType::I32), (2, ValType::I64)]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalSet(4));
+        // esize = (mode==2) ? 16 : stride
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(2));
+        f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Result(ValType::I32)));
+        f.instruction(&I32Const(4));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(2));
+        f.instruction(&End);
+        f.instruction(&LocalSet(7));
+        // arr = alloc(4 + n*esize)
+        f.instruction(&I32Const(4));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(7));
+        f.instruction(&I32Mul);
+        f.instruction(&I32Add);
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Store(mem(0, 2)));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(6));
+        f.instruction(&Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(6));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // addr = data + (i << 4)
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(6));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(9));
+        // dst = arr + 4 + i*esize
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(6));
+        f.instruction(&LocalGet(7));
+        f.instruction(&I32Mul);
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(8));
+        // mode
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(0));
+        f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        // 键
+        f.instruction(&LocalGet(9));
+        f.instruction(&I64Load(mem(0, 3)));
+        f.instruction(&LocalSet(11));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(11));
+        f.instruction(&I32WrapI64);
+        f.instruction(&I32Store(mem(0, 2)));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(11));
+        f.instruction(&I64Store(mem(0, 3)));
+        f.instruction(&End);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        // 值
+        f.instruction(&LocalGet(9));
+        f.instruction(&I64Load(mem(8, 3)));
+        f.instruction(&LocalSet(12));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Eq);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(12));
+        f.instruction(&I32WrapI64);
+        f.instruction(&I32Store(mem(0, 2)));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(12));
+        f.instruction(&I64Store(mem(0, 3)));
+        f.instruction(&End);
+        f.instruction(&Else);
+        // (k, v) 元组：分配 16 字节元组对象，数组槽存其指针（stride 4）
+        f.instruction(&I32Const(16));
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(10));
+        f.instruction(&LocalGet(10));
+        f.instruction(&LocalGet(9));
+        f.instruction(&I64Load(mem(0, 3)));
+        f.instruction(&I64Store(mem(0, 3)));
+        f.instruction(&LocalGet(10));
+        f.instruction(&LocalGet(9));
+        f.instruction(&I64Load(mem(8, 3)));
+        f.instruction(&I64Store(mem(8, 3)));
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(10));
+        f.instruction(&I32Store(mem(0, 2)));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(6));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(6));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(5));
+        f.instruction(&End);
+        f
+    }
+
+    /// `__treemap_clone(map) -> i32`：浅拷贝头部与条目（键/值槽原样复制）。
+    fn emit_treemap_clone(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let alloc_idx = self.func_indices[RT_ALLOC];
+        // 0=map；locals 1=n 2=cap 3=data 4=newdata 5=obj
+        let mut f = wasm_encoder::Function::new(vec![(5, ValType::I32)]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalSet(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(16));
+        f.instruction(&I32Mul);
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&MemoryCopy { src_mem: 0, dst_mem: 0 });
+        f.instruction(&I32Const(16));
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(16));
+        f.instruction(&MemoryCopy { src_mem: 0, dst_mem: 0 });
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Store(mem(8, 2)));
+        f.instruction(&LocalGet(5));
+        f.instruction(&End);
+        f
+    }
+
+    /// `__treemap_eq(a, b) -> i32`：条目数相同且逐条键（按 cmp）与值槽相等。
+    fn emit_treemap_eq(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let cmp_idx = self.func_indices[RT_TREEMAP_CMP];
+        // 0=a 1=b；locals 2=n 3=data_a 4=data_b 5=i 6=addr_a 7=addr_b 8=c
+        let mut f = wasm_encoder::Function::new(vec![(7, ValType::I32)]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Ne);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Load(mem(8, 2)));
+        f.instruction(&LocalSet(4));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(5));
+        f.instruction(&Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(6));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Shl);
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(7));
+        // 键比较
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(6));
+        f.instruction(&I64Load(mem(0, 3)));
+        f.instruction(&LocalGet(7));
+        f.instruction(&I64Load(mem(0, 3)));
+        f.instruction(&Call(cmp_idx));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Ne);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // 值比较（按槽位）
+        f.instruction(&LocalGet(6));
+        f.instruction(&I64Load(mem(8, 3)));
+        f.instruction(&LocalGet(7));
+        f.instruction(&I64Load(mem(8, 3)));
+        f.instruction(&I64Ne);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(5));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(1));
+        f.instruction(&End);
+        f
+    }
+
+    /// `__treemap_clear(map)`：size 归零。
+    fn emit_treemap_clear(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(0));
+        f.instruction(&I32Store(mem(0, 2)));
+        f.instruction(&End);
+        f
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────

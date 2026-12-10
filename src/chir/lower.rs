@@ -2877,6 +2877,11 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__str_eq_ignore_case", "__utf8_validate", "__str_trim_pred",
         // w229a：顺序容器 reserve 容量增长（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__arraylist_reserve",
+        // w231a：TreeMap/TreeSet（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__treemap_new", "__treemap_cmp", "__treemap_lower_bound",
+        "__treemap_add", "__treemap_get", "__treemap_contains", "__treemap_remove",
+        "__treemap_key_at", "__treemap_val_at", "__treemap_to_array",
+        "__treemap_clone", "__treemap_eq", "__treemap_clear",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);

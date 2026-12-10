@@ -936,6 +936,39 @@ impl<'a> LoweringContext<'a> {
                             let stmt = self.lower_for_hashmap(var, map_chir, k_ty, v_ty, body)?;
                             return Ok(stmt);
                         }
+                        // w231a：TreeMap/TreeSet 的 for-in —— 物化按键升序快照数组，
+                        // 再走下面的通用数组迭代（TreeMap 元素为 (K,V) 元组）。
+                        Some(crate::ast::Type::Struct(n, a))
+                            if n == "TreeMap" && a.len() >= 2
+                                && !self.is_user_declared_type_name(n) =>
+                        {
+                            let k_ty = a[0].clone();
+                            let v_ty = a[1].clone();
+                            let map_chir = self.lower_expr(iterable)?;
+                            let map_i32 = self.insert_cast_if_needed(
+                                map_chir, wasm_encoder::ValType::I32);
+                            let pair_ty = crate::ast::Type::Tuple(vec![k_ty, v_ty]);
+                            if let Some(arr) =
+                                self.lower_tree_array_expr(map_i32, 2, 16, pair_ty)
+                            {
+                                set_ord_arr = Some(arr);
+                            }
+                        }
+                        Some(crate::ast::Type::Struct(n, a))
+                            if n == "TreeSet" && !a.is_empty()
+                                && !self.is_user_declared_type_name(n) =>
+                        {
+                            let elem = a[0].clone();
+                            let set_chir = self.lower_expr(iterable)?;
+                            let set_i32 = self.insert_cast_if_needed(
+                                set_chir, wasm_encoder::ValType::I32);
+                            let stride = Self::tree_slot_stride(&elem);
+                            if let Some(arr) =
+                                self.lower_tree_array_expr(set_i32, 0, stride, elem)
+                            {
+                                set_ord_arr = Some(arr);
+                            }
+                        }
                         // w73b（项 2）：迭代器值 for-in —— 按 next() 协议循环，
                         // 元素为 Option 载荷（普通 T 或枚举元组 (Int64,T)）。
                         Some(crate::ast::Type::Struct(n, _))
