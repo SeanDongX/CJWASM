@@ -238,7 +238,7 @@ fn tk_display_text(kind: i32, text: &str) -> String {
 ///
 /// 返回 (kind, 文本) 序列；`\x` 转义输出 x 对应的单元，字符串字面量的文本为
 /// 去引号后的内容（显示时由 STRING_LITERAL 规则重新加引号）。
-fn tk_lex_quote_literal(raw: &str) -> Vec<(i32, String)> {
+pub(crate) fn tk_lex_quote_literal(raw: &str) -> Vec<(i32, String)> {
     let b = raw.as_bytes();
     let n = b.len();
     let mut out: Vec<(i32, String)> = Vec::new();
