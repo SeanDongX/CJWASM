@@ -2875,6 +2875,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // 与 UTF-8 校验（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__str_is_ascii", "__str_is_ascii_blank", "__str_ascii_title",
         "__str_eq_ignore_case", "__utf8_validate", "__str_trim_pred",
+        // w229a：顺序容器 reserve 容量增长（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__arraylist_reserve",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);

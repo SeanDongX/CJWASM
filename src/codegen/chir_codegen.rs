@@ -257,6 +257,10 @@ const RT_ARRAYLIST_GET_CHK: &str = "__arraylist_get_chk";
 const RT_ARRAYLIST_SET_CHK: &str = "__arraylist_set_chk";
 const RT_ARRAYLIST_REMOVE: &str = "__arraylist_remove";
 const RT_ARRAYLIST_SIZE: &str = "__arraylist_size";
+// w229a：顺序容器（ArrayList/ArrayStack/ArrayDeque/ArrayQueue/LinkedList）的
+// reserve(additional)：按 1.5x 增长容量直到 cap - size >= additional，重分配
+// 数据区并保留元素（容量只增不减）。`(list: i32, additional: i64) -> ()`。
+const RT_ARRAYLIST_RESERVE: &str = "__arraylist_reserve";
 const RT_HASHMAP_NEW: &str = "__hashmap_new";
 const RT_HASHMAP_PUT: &str = "__hashmap_put";
 const RT_HASHMAP_GET: &str = "__hashmap_get";
@@ -480,6 +484,8 @@ const RT_NAMES: &[&str] = &[
     //（追加于末尾；lower.rs 镜像须同步）
     RT_STR_IS_ASCII, RT_STR_IS_ASCII_BLANK, RT_STR_ASCII_TITLE,
     RT_STR_EQ_IGNORE_CASE, RT_UTF8_VALIDATE, RT_STR_TRIM_PRED,
+    // w229a：顺序容器 reserve 容量增长（追加于末尾；lower.rs 镜像须同步）
+    RT_ARRAYLIST_RESERVE,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1456,6 +1462,8 @@ impl CHIRCodeGen {
             // w86a（项 2）：checked 模式 ArrayList 越界检查读/写
             (RT_ARRAYLIST_GET_CHK, vec![ValType::I32, ValType::I64]),
             (RT_ARRAYLIST_SET_CHK, vec![ValType::I32, ValType::I64, ValType::I64]),
+            // w229a：顺序容器 reserve 容量增长
+            (RT_ARRAYLIST_RESERVE, vec![ValType::I32, ValType::I64]),
             // w94a：Option<值类型载荷> 键哈希/相等
             (RT_OPTION_HASH_I32, vec![ValType::I32]),
             (RT_OPTION_EQ_I32, vec![ValType::I32, ValType::I32]),
@@ -2513,6 +2521,12 @@ impl CHIRCodeGen {
         );
         functions.function(ty_trim_pred);
         rt_type_indices.push(ty_trim_pred);
+        // w229a：__arraylist_reserve (list: i32, additional: i64) -> ()
+        // （顺序须与 RT_NAMES 尾部一致）
+        let ty_reserve = types.len();
+        types.ty().function(vec![ValType::I32, ValType::I64], vec![]);
+        functions.function(ty_reserve);
+        rt_type_indices.push(ty_reserve);
         rt_type_indices
     }
 
@@ -2814,6 +2828,8 @@ impl CHIRCodeGen {
         codes.function(&Self::build_rt_str_eq_ignore_case());
         codes.function(&Self::build_rt_utf8_validate());
         codes.function(&self.build_rt_str_trim_pred());
+        // w229a：顺序容器 reserve 容量增长（顺序须与 RT_NAMES 尾部一致）
+        codes.function(&self.emit_arraylist_reserve());
     }
 
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
@@ -11545,6 +11561,132 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::End);
         f
     }
+
+    /// w229a：`__arraylist_reserve(list: i32, additional: i64) -> ()`。
+    /// 顺序容器（ArrayList/ArrayStack/ArrayDeque/ArrayQueue/LinkedList，均为
+    /// `[len@0][cap@4][data@8][modCount@12]` 布局）的 reserve：当
+    /// `cap - len < additional` 时按 `cap += cap/2`（至少 +1）增长，直到满足；
+    /// 扩容后分配 `newcap * 8` 字节新数据区并逐槽拷贝，写回 cap/data。容量只增
+    /// 不减（`additional <= 0` 或已满足时为 no-op）。发生实际扩容时 modCount++
+    /// —— cjc 1.0.5 实测迭代期间 reserve 扩容会使迭代器失效
+    /// （ArrayList.removeIfPredicateReserveException）。
+    fn emit_arraylist_reserve(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let alloc_idx = self.func_indices[RT_ALLOC];
+        // locals（不含参数）：2=len:i64 3=cap:i32 4=req:i64 5=newcap:i32
+        // 6=newdata:i32 7=i:i32
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I64), (1, ValType::I32), (1, ValType::I64),
+            (1, ValType::I32), (1, ValType::I32), (1, ValType::I32),
+        ]);
+        // len64 = (i64)(load(list+0) & 0x7fffffff)
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&I32Const(i32::MAX));
+        f.instruction(&I32And);
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&LocalSet(2));
+        // cap = load(list+4)
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(4, 2)));
+        f.instruction(&LocalSet(3));
+        // req = len + additional
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I64Add);
+        f.instruction(&LocalSet(4));
+        // if req <= (i64)cap → no-op
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&I64LeS);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // gcap = cap + cap/2；若未前进则 cap+1（cap>=8 时不会触发）
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32ShrU);
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32LeU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(5));
+        f.instruction(&End);
+        // if (i64)gcap < req { newcap = (i32)req }（cjc 1.0.5：max(cap*1.5, size+n)）
+        f.instruction(&LocalGet(5));
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64LtS);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32WrapI64);
+        f.instruction(&LocalSet(5));
+        f.instruction(&End);
+        // newdata = alloc(newcap * 8)
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Const(8));
+        f.instruction(&I32Mul);
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(6));
+        // copy i in 0..len: newdata[i] = olddata[i]
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(7));
+        f.instruction(&Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+        {
+            f.instruction(&LocalGet(7));
+            f.instruction(&LocalGet(2));
+            f.instruction(&I32WrapI64);
+            f.instruction(&I32GeU);
+            f.instruction(&BrIf(1));
+            // newdata + i*8
+            f.instruction(&LocalGet(6));
+            f.instruction(&LocalGet(7));
+            f.instruction(&I32Const(8));
+            f.instruction(&I32Mul);
+            f.instruction(&I32Add);
+            // olddata + i*8
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Load(mem(8, 2)));
+            f.instruction(&LocalGet(7));
+            f.instruction(&I32Const(8));
+            f.instruction(&I32Mul);
+            f.instruction(&I32Add);
+            f.instruction(&I64Load(mem(0, 3)));
+            f.instruction(&I64Store(mem(0, 3)));
+            f.instruction(&LocalGet(7));
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Add);
+            f.instruction(&LocalSet(7));
+            f.instruction(&Br(0));
+        }
+        f.instruction(&End);
+        f.instruction(&End);
+        // 写回 cap/data；modCount++
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Store(mem(4, 2)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(6));
+        f.instruction(&I32Store(mem(8, 2)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(12, 2)));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&I32Store(mem(12, 2)));
+        f.instruction(&End);
+        f
+    }
+
 
     /// w95a（NF19）：HashSet 专用扩容助手。HashSet 条目布局与 HashMap 不同：
     /// 12 字节 `[key:i64 @0][occupied:i32 @8]`（HashMap 是 state@0/key@4/value@12）。

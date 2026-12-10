@@ -2162,7 +2162,12 @@ impl TypeInferenceContext {
                 let is_opt_ret = (n == "ArrayStack"
                     && matches!(method, "peek" | "remove" | "pop"))
                     || (n == "LinkedList"
-                        && matches!(method, "removeFirst" | "removeLast"));
+                        && matches!(method, "removeFirst" | "removeLast"))
+                    // w229a：ArrayDeque 双端弹出 / ArrayQueue 队首弹出与读取。
+                    || (n == "ArrayDeque"
+                        && matches!(method, "removeFirst" | "removeLast"))
+                    || (n == "ArrayQueue"
+                        && matches!(method, "remove" | "peek"));
                 if is_opt_ret {
                     return Ok(Type::Option(Box::new(elem)));
                 }
@@ -2378,21 +2383,28 @@ impl TypeInferenceContext {
                 // w158c：LinkedList/ArrayStack 与 ArrayList 同一运行时布局，迭代器
                 // 返回类型同步（此前独立 `list.iterator()` 落通用 fallback → Int64，
                 // for-in/局部 `let it = x.iterator()` 按标量读，迭代产出垃圾 0 元素）。
-                "ArrayList" | "LinkedList" | "ArrayStack" if a.len() == 1 => match method {
-                    "clone" | "slice" => return Ok(obj_ty.clone()),
-                    // w134b：cjc 1.0.5 的 ArrayList.get 返回 Option<T>。
-                    "get" => return Ok(Type::Option(Box::new(a[0].clone()))),
-                    "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
-                    "contains" | "isEmpty" => return Ok(Type::Bool),
-                    "removeIf" | "sort" => return Ok(Type::Unit),
-                    // w158b：独立 `x.iterator()` → 迭代器值对象 `Iterator<T>`。
-                    "iterator" => {
-                        return Ok(Type::Struct(
-                            "Iterator".to_string(),
-                            vec![a[0].clone()],
-                        ))
+                "ArrayList" | "LinkedList" | "ArrayStack" | "ArrayDeque" | "ArrayQueue"
+                    if a.len() == 1 =>
+                {
+                    match method {
+                        "clone" | "slice" => return Ok(obj_ty.clone()),
+                        // w134b：cjc 1.0.5 的 ArrayList.get 返回 Option<T>。
+                        "get" => return Ok(Type::Option(Box::new(a[0].clone()))),
+                        "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
+                        "contains" | "isEmpty" => return Ok(Type::Bool),
+                        "removeIf" | "sort" => return Ok(Type::Unit),
+                        // w229a：顺序容器结构修改/容量方法返回 Unit。
+                        "add" | "addLast" | "addFirst" | "append" | "prepend"
+                        | "push" | "clear" | "reserve" => return Ok(Type::Unit),
+                        // w158b：独立 `x.iterator()` → 迭代器值对象 `Iterator<T>`。
+                        "iterator" => {
+                            return Ok(Type::Struct(
+                                "Iterator".to_string(),
+                                vec![a[0].clone()],
+                            ))
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 },
                 "HashSet" if a.len() == 1 => match method {
                     "clone" => return Ok(obj_ty.clone()),
@@ -3139,6 +3151,22 @@ impl TypeInferenceContext {
         if let Type::String = obj_ty {
             if field == "size" || field == "length" {
                 return Ok(Type::Int64);
+            }
+        }
+        // w229a：顺序容器的伪字段静态类型：first/last → Option<elem>；
+        // size/capacity → Int64。此前落到 struct_fields 查不到 → Int32，使
+        // `list.first.getOrThrow()` 等内联链的接收者按标量读取（静默空值）。
+        if let Type::Struct(n, a) = obj_ty {
+            if matches!(
+                n.as_str(),
+                "ArrayList" | "LinkedList" | "ArrayStack" | "ArrayDeque" | "ArrayQueue"
+            ) && a.len() == 1
+            {
+                match field {
+                    "first" | "last" => return Ok(Type::Option(Box::new(a[0].clone()))),
+                    "size" | "capacity" => return Ok(Type::Int64),
+                    _ => {}
+                }
             }
         }
         match obj_ty {

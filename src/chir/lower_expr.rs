@@ -521,6 +521,12 @@ pub fn std_concrete_kind(name: &str) -> Option<i32> {
 /// 残留的旧标签可能造成误判（概率极低，见 w150b 报告）。
 pub const ITER_KIND_TAG: i64 = 0xF150_0B3D;
 
+/// w229a：容器迭代器标签（与 `ITER_KIND_TAG` 区分）。布局在 4 字内建迭代器
+/// `[cursor@0][len@4][data@8][tag@12]` 之后追加 `[src@16][modCountSnapshot@20]`，
+/// `next()` 时比较 `src+12` 的 modCount 与快照，不一致即抛
+/// ConcurrentModificationException（消息为空串，与 cjc 1.0.5 一致）。
+pub const CONTAINER_ITER_TAG: i64 = 0xF150_0C44;
+
 /// w139c：无后缀浮点字面量（`1.5`，含前置负号 `-1.5`）。其浮点类型由上下文
 /// 决定：与 Float32/Float16 操作数做四则运算/比较时按该类型计算（cjc 1.0.5
 /// 实测 `let m: Float32 = …; m * 1.5` 以 f32 计算；`m == 3.4028235e38` 按 f32
@@ -12558,7 +12564,9 @@ impl<'a> LoweringContext<'a> {
                 // 布局表示（len@0、data_ptr@8、元素为 i64 槽），故经运行时助手读取。
                 if field == "first" || field == "last" {
                     if let crate::ast::Type::Struct(n, a) = &obj_ty {
-                        if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList" {
+                        if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList"
+                            || n == "ArrayDeque"
+                        {
                             let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
                             return Ok(self.lower_arraylist_first_last(object, &elem, field == "first")?);
                         }
@@ -12694,6 +12702,15 @@ impl<'a> LoweringContext<'a> {
                                 && (n != "Set" || !self.iface_has_user_impl("Set")) =>
                         {
                             Some("__hashset_size")
+                        }
+                        // w229a：顺序容器 `.size` 属性 → 读 len@0（不按字段偏移
+                        // 读取，否则宽度/偏移错误）。
+                        crate::ast::Type::Struct(n, _)
+                            if matches!(n.as_str(),
+                                "ArrayList" | "ArrayStack" | "LinkedList"
+                                    | "ArrayDeque" | "ArrayQueue") =>
+                        {
+                            Some("__arraylist_size")
                         }
                         _ => None,
                     };
@@ -13525,7 +13542,10 @@ impl<'a> LoweringContext<'a> {
                 // ArrayStack<T>() / LinkedList<T>() → backed by __arraylist_new
                 // w84b(D3/D4)：保留元素类型实参（此前丢弃，使 first/last/for-in
                 // 只能按 Int64 猜测；`LinkedList<String>` 等会按错误宽度读槽）。
-                if (name == "ArrayStack" || name == "LinkedList") && args.is_empty() {
+                if (name == "ArrayStack" || name == "LinkedList"
+                    || name == "ArrayDeque" || name == "ArrayQueue")
+                    && args.is_empty()
+                {
                     if let Some(&idx) = self.func_indices.get("__arraylist_new") {
                         let elem = type_args.as_ref()
                             .and_then(|ta| ta.first().cloned())
@@ -13540,7 +13560,9 @@ impl<'a> LoweringContext<'a> {
                 // w223a：ArrayStack<T>(n) 容量构造（cjc 1.0.5 实测 capacity = max(n, 8)；
                 // n<0 运行期抛 IllegalArgumentException(
                 // "The capacity must be greater than or equal to 0: n.")）。
-                if name == "ArrayStack" && args.len() == 1 {
+                if (name == "ArrayStack" || name == "ArrayDeque" || name == "ArrayQueue")
+                    && args.len() == 1
+                {
                     let elem = type_args.as_ref()
                         .and_then(|ta| ta.first().cloned())
                         .unwrap_or(crate::ast::Type::Int64);
@@ -13591,7 +13613,7 @@ impl<'a> LoweringContext<'a> {
                                 }),
                             },
                             crate::ast::Type::Int32, ValType::I32);
-                        let new_as = self.lower_arraylist_new_cap(elem.clone(), cap32);
+                        let new_as = self.lower_seq_new_cap(name, elem.clone(), cap32);
                         let prefix = CHIRExpr::new(
                             CHIRExprKind::String("The capacity must be greater than or equal to 0: ".to_string()),
                             crate::ast::Type::String, ValType::I32);
@@ -13638,9 +13660,34 @@ impl<'a> LoweringContext<'a> {
                                 ],
                                 result: Some(Box::new(r_get())),
                             }),
-                            crate::ast::Type::Struct("ArrayStack".to_string(), vec![elem]),
+                            crate::ast::Type::Struct(name.to_string(), vec![elem]),
                             ValType::I32,
                         ));
+                    }
+                }
+                // w229a：LinkedList<T>(collection/array) 由元素逐项构造（cjc 1.0.5）。
+                if name == "LinkedList" && args.len() == 1 {
+                    let elem = type_args.as_ref()
+                        .and_then(|ta| ta.first().cloned())
+                        .unwrap_or(crate::ast::Type::Int64);
+                    if let Some(e) =
+                        self.lower_collection_from_array("LinkedList", &elem, &args[0])?
+                    {
+                        return Ok(e);
+                    }
+                }
+                // w229a：LinkedList<T>(n, {i => v}) 由函数构造。n<0 运行期抛
+                // IllegalArgumentException("Invalid size of LinkedList: n.")。
+                if name == "LinkedList" && args.len() == 2
+                    && matches!(&args[1], Expr::Lambda { .. })
+                {
+                    let elem = type_args.as_ref()
+                        .and_then(|ta| ta.first().cloned())
+                        .unwrap_or(crate::ast::Type::Int64);
+                    if let Some(e) = self.lower_seq_from_size_init(
+                        "LinkedList", &elem, &args[0], &args[1],
+                    )? {
+                        return Ok(e);
                     }
                 }
                 // w222a：HashMap<K,V>(n, {i => (k, v)}) 由函数构造（cjc 1.0.5）。
@@ -20773,6 +20820,110 @@ impl<'a> LoweringContext<'a> {
         )
     }
 
+    /// w229a：分配「容器迭代器」对象（24 字节）：
+    /// `[cursor@0][len@4][data@8][tag@12=CONTAINER_ITER_TAG][src@16][mod@20]`。
+    /// data 为创建时的 toArray 快照（天然不可变遍历），src 指向源顺序容器，
+    /// mod@20 快照其 modCount@12；`next()` 比较二者以检测并发结构修改。
+    fn make_container_iterator_obj(
+        &mut self,
+        cursor: CHIRExpr,
+        len: CHIRExpr,
+        data: CHIRExpr,
+        src: CHIRExpr,
+        ty: Type,
+    ) -> CHIRExpr {
+        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        let p = self.alloc_local_typed("__citer_p".into(), ValType::I32);
+        let len_l = self.alloc_local_typed("__citer_len".into(), ValType::I32);
+        let src_l = self.alloc_local_typed("__citer_src".into(), ValType::I32);
+        let p_get = || CHIRExpr::new(CHIRExprKind::Local(p), Type::Int32, ValType::I32);
+        let len_get = || CHIRExpr::new(CHIRExprKind::Local(len_l), Type::Int32, ValType::I32);
+        let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_l), Type::Int32, ValType::I32);
+        let store = |off: u32, val: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Store { ptr: Box::new(p_get()), value: Box::new(val), offset: off, align: 2 },
+                Type::Unit, ValType::I32,
+            )
+        };
+        let alloc = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: alloc_idx, args: vec![
+                CHIRExpr::new(CHIRExprKind::Integer(24), Type::Int32, ValType::I32),
+            ] },
+            Type::Int32, ValType::I32,
+        );
+        let tag = CHIRExpr::new(CHIRExprKind::Integer(CONTAINER_ITER_TAG), Type::Int32, ValType::I32);
+        let src_mod = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(src_get()), offset: 12, align: 2 },
+            Type::Int32, ValType::I32,
+        );
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    crate::chir::CHIRStmt::Let { local_idx: p, value: alloc },
+                    crate::chir::CHIRStmt::Let { local_idx: len_l, value: len },
+                    crate::chir::CHIRStmt::Let { local_idx: src_l, value: src },
+                    crate::chir::CHIRStmt::Expr(store(0, cursor)),
+                    crate::chir::CHIRStmt::Expr(store(4, len_get())),
+                    crate::chir::CHIRStmt::Expr(store(8, data)),
+                    crate::chir::CHIRStmt::Expr(store(12, tag)),
+                    crate::chir::CHIRStmt::Expr(store(16, src_get())),
+                    crate::chir::CHIRStmt::Expr(store(20, src_mod)),
+                ],
+                result: Some(Box::new(p_get())),
+            }),
+            ty, ValType::I32,
+        )
+    }
+
+    /// w229a：顺序容器 `iterator()` —— 以 toArray 快照包装带 modCount 校验的
+    /// 容器迭代器。`rev=true` 时快照逆序（ArrayStack 自顶向下迭代）。
+    fn lower_container_iterator(
+        &mut self,
+        object: &Expr,
+        elem_ty: &crate::ast::Type,
+        rev: bool,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let src_l = self.alloc_local_typed("__cit_src".into(), ValType::I32);
+        let arr_l = self.alloc_local_typed("__cit_arr".into(), ValType::I32);
+        let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_l), Type::Int32, ValType::I32);
+        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), Type::Int32, ValType::I32);
+        let arr = self.lower_arraylist_to_array_chir(src_get(), elem_ty, rev)?;
+        let len = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::BitAnd,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(arr_get()), offset: 0, align: 2 },
+                    Type::Int32, ValType::I32,
+                )),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Integer(i32::MAX as i64), Type::Int32, ValType::I32,
+                )),
+            },
+            Type::Int32, ValType::I32,
+        );
+        let iter_ty = Type::Struct("Iterator".to_string(), vec![elem_ty.clone()]);
+        let obj_expr = self.make_container_iterator_obj(
+            CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+            len,
+            arr_get(),
+            src_get(),
+            iter_ty.clone(),
+        );
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    crate::chir::CHIRStmt::Let { local_idx: src_l, value: obj },
+                    crate::chir::CHIRStmt::Let { local_idx: arr_l, value: arr },
+                ],
+                result: Some(Box::new(obj_expr)),
+            }),
+            iter_ty, ValType::I32,
+        ))
+    }
+
     /// w73b（项 2）：`Iterator<T>.enumerate()` —— 新建枚举迭代器，复制源游标/长度/数据。
     fn lower_iter_enumerate(&mut self, object: &Expr, obj_ty: &Type) -> Result<CHIRExpr, String> {
         let base_elem = match obj_ty {
@@ -21016,6 +21167,70 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Load { ptr: Box::new(it_get()), offset: 8, align: 2 },
             Type::Int32, ValType::I32,
         );
+        // w229a：容器迭代器（tag@12=CONTAINER_ITER_TAG）并发修改检测——
+        // 源容器 modCount@12 与创建快照 @20 不一致 → 抛
+        // ConcurrentModificationException（消息为空串，对齐 cjc 1.0.5）。
+        let cme_guard = {
+            let tag_load = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(it_get()), offset: 12, align: 2 },
+                Type::Int32, ValType::I32,
+            );
+            let tag_eq = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(tag_load),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(CONTAINER_ITER_TAG), Type::Int32, ValType::I32,
+                    )),
+                },
+                Type::Bool, ValType::I32,
+            );
+            let src_load = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(it_get()), offset: 16, align: 2 },
+                Type::Int32, ValType::I32,
+            );
+            let cur_mod = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(src_load), offset: 12, align: 2 },
+                Type::Int32, ValType::I32,
+            );
+            let exp_mod = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(it_get()), offset: 20, align: 2 },
+                Type::Int32, ValType::I32,
+            );
+            let mismatch = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::NotEq,
+                    left: Box::new(cur_mod),
+                    right: Box::new(exp_mod),
+                },
+                Type::Bool, ValType::I32,
+            );
+            let raise = self.build_raise_exc_block_ex(
+                "", "ConcurrentModificationException", true, None,
+            );
+            let inner = CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(mismatch),
+                    then_block: crate::chir::CHIRBlock {
+                        stmts: vec![crate::chir::CHIRStmt::Expr(raise)],
+                        result: None,
+                    },
+                    else_block: None,
+                },
+                Type::Unit, ValType::I32,
+            );
+            CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(tag_eq),
+                    then_block: crate::chir::CHIRBlock {
+                        stmts: vec![crate::chir::CHIRStmt::Expr(inner)],
+                        result: None,
+                    },
+                    else_block: None,
+                },
+                Type::Unit, ValType::I32,
+            )
+        };
         let cond = CHIRExpr::new(
             CHIRExprKind::Binary {
                 op: crate::ast::BinOp::Lt,
@@ -21087,6 +21302,8 @@ impl<'a> LoweringContext<'a> {
                     crate::chir::CHIRStmt::Let { local_idx: cur_l, value: cur_init },
                     crate::chir::CHIRStmt::Let { local_idx: len_l, value: len_init },
                     crate::chir::CHIRStmt::Let { local_idx: data_l, value: data_init },
+                    // w229a：容器迭代器并发修改检测（非容器 tag 时为空操作）。
+                    crate::chir::CHIRStmt::Expr(cme_guard),
                 ],
                 result: Some(Box::new(ife)),
             }),
@@ -21115,6 +21332,26 @@ impl<'a> LoweringContext<'a> {
                 op: crate::ast::BinOp::Eq,
                 left: Box::new(load(12)),
                 right: Box::new(expect),
+            },
+            Type::Bool, ValType::I32,
+        );
+        // w229a：容器迭代器（另带 CONTAINER_ITER_TAG）同样是内建布局。
+        let cond_ct = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Eq,
+                left: Box::new(load(12)),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Integer(CONTAINER_ITER_TAG),
+                    Type::Int32, ValType::I32,
+                )),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::LogicalOr,
+                left: Box::new(cond),
+                right: Box::new(cond_ct),
             },
             Type::Bool, ValType::I32,
         );
@@ -23548,7 +23785,14 @@ impl<'a> LoweringContext<'a> {
                 // 遍历文本化（与 println 同一助手），此前落到通用方法查找得空串。
                 if method == "toString" && args.is_empty() {
                     if let Type::Struct(n, a) = &obj_ty {
-                        if (n == "ArrayList" || n == "HashSet") && a.len() == 1 {
+                        if n == "ArrayList" && a.len() == 1 {
+                            // w229a：ArrayList 改走（分块拼接的）数组文本化路径，
+                            // 避免大容器 toString 的 O(n²) 分配触发 __alloc 越界。
+                            let elem = a[0].clone();
+                            let arr = self.lower_arraylist_to_array(object, &elem)?;
+                            return Ok(Some(self.lower_array_to_string(arr, &elem)));
+                        }
+                        if n == "HashSet" && a.len() == 1 {
                             let kind = n.clone();
                             let elem = a[0].clone();
                             let obj = self.lower_expr(object)?;
@@ -23556,6 +23800,21 @@ impl<'a> LoweringContext<'a> {
                             return Ok(Some(
                                 self.lower_collection_to_string(obj, &kind, &elem),
                             ));
+                        }
+                        // w229a：LinkedList/ArrayDeque/ArrayQueue 顺序文本化；
+                        // ArrayStack 自顶向下（逆序快照）。
+                        if matches!(n.as_str(),
+                            "LinkedList" | "ArrayDeque" | "ArrayQueue" | "ArrayStack")
+                            && a.len() == 1
+                        {
+                            let elem = a[0].clone();
+                            let arr = if n == "ArrayStack" {
+                                let obj = self.lower_expr(object)?;
+                                self.lower_arraylist_to_array_chir(obj, &elem, true)?
+                            } else {
+                                self.lower_arraylist_to_array(object, &elem)?
+                            };
+                            return Ok(Some(self.lower_array_to_string(arr, &elem)));
                         }
                     }
                 }
@@ -23591,6 +23850,16 @@ impl<'a> LoweringContext<'a> {
                             self.reject_non_equatable_array_member("indexOf", &**elem)?;
                         }
                         return Ok(Some(self.lower_array_index_of_expr(object, obj_ty, &args[0])?));
+                    }
+                    // w229a：顺序容器 reserve(additional) —— 容量按 1.5x 增长直到
+                    // cap - size >= additional（只增不减；扩容时 modCount++）。
+                    "reserve" if args.len() == 1
+                        && matches!(obj_ty, Type::Struct(n, _)
+                            if matches!(n.as_str(),
+                                "ArrayList" | "ArrayStack" | "ArrayDeque"
+                                    | "ArrayQueue" | "LinkedList")) =>
+                    {
+                        return Ok(Some(self.lower_sequence_reserve(object, &args[0])?));
                     }
                     "reverse" if args.is_empty()
                         && (matches!(obj_ty, Type::Array(_))
@@ -23631,8 +23900,10 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                     // w65d: ArrayList.removeIf(pred)
+                    // w229a：LinkedList 同布局，removeIf 共用（含谓词并发修改检测）。
                     "removeIf" if args.len() == 1
-                        && matches!(obj_ty, Type::Struct(n, _) if n == "ArrayList") =>
+                        && matches!(obj_ty, Type::Struct(n, _)
+                            if n == "ArrayList" || n == "LinkedList") =>
                     {
                         let elem = if let Type::Struct(_, a) = obj_ty {
                             a.first().cloned().unwrap_or(Type::Int64)
@@ -23717,12 +23988,16 @@ impl<'a> LoweringContext<'a> {
                     // 对象 `[cursor][len][data][tag]`，与 `Array.iterator()` 同协议。
                     "iterator" if args.is_empty()
                         && matches!(obj_ty, Type::Struct(n, _)
-                            if n == "ArrayList" || n == "LinkedList" || n == "ArrayStack") =>
+                            if matches!(n.as_str(),
+                                "ArrayList" | "LinkedList" | "ArrayStack"
+                                    | "ArrayDeque" | "ArrayQueue")) =>
                     {
-                        if let Type::Struct(_, a) = obj_ty {
+                        if let Type::Struct(n, a) = obj_ty {
                             let elem = a.first().cloned().unwrap_or(Type::Int64);
-                            let arr = self.lower_arraylist_to_array(object, &elem)?;
-                            return Ok(Some(self.lower_iterator_new(arr, elem)?));
+                            // w229a：ArrayStack 自顶向下迭代（逆序快照）；其余自然序。
+                            // 容器迭代器携带源指针与 modCount 快照，next() 检测并发修改。
+                            let rev = n == "ArrayStack";
+                            return Ok(Some(self.lower_container_iterator(object, &elem, rev)?));
                         }
                     }
                     // w65d/w73b（项 2）：Array.iterator() → 带游标的独立迭代器值
@@ -23915,7 +24190,7 @@ impl<'a> LoweringContext<'a> {
                     // w84b(D4)：ArrayStack 的 `add` 即入栈（追加），与 ArrayList
                     // 共用 __arraylist_append。
                     "add" if args.len() == 1
-                        && matches!(obj_ty, Type::Struct(n, _) if n == "ArrayList" || n == "ArrayStack") =>
+                        && matches!(obj_ty, Type::Struct(n, _) if n == "ArrayList" || n == "ArrayStack" || n == "ArrayQueue") =>
                     {
                         if let Some(&func_idx) = self.func_indices.get("__arraylist_append") {
                             let elem = if let Type::Struct(_, a) = obj_ty {
@@ -23965,12 +24240,25 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                     // w65d: ArrayList.toArray() → 新原生数组。
+                    // w229a：ArrayStack/ArrayDeque/ArrayQueue/LinkedList 同布局；
+                    // ArrayStack 自顶向下（逆序）。
                     "toArray" if args.is_empty()
-                        && matches!(obj_ty, Type::Struct(n, _) if n == "ArrayList") =>
+                        && matches!(obj_ty, Type::Struct(n, _)
+                            if matches!(n.as_str(),
+                                "ArrayList" | "ArrayStack" | "ArrayDeque"
+                                    | "ArrayQueue" | "LinkedList")) =>
                     {
-                        let elem = if let Type::Struct(_, a) = obj_ty {
-                            a.first().cloned().unwrap_or(Type::Int64)
-                        } else { Type::Int64 };
+                        let (head, elem) = if let Type::Struct(n, a) = obj_ty {
+                            (n.clone(), a.first().cloned().unwrap_or(Type::Int64))
+                        } else {
+                            (String::new(), Type::Int64)
+                        };
+                        if head == "ArrayStack" {
+                            let obj = self.lower_expr(object)?;
+                            return Ok(Some(
+                                self.lower_arraylist_to_array_chir(obj, &elem, true)?,
+                            ));
+                        }
                         return Ok(Some(self.lower_arraylist_to_array(object, &elem)?));
                     }
                     // w56d: Array.toArray() 恒等（keys()/values() 已返回原生数组）
@@ -24131,7 +24419,9 @@ impl<'a> LoweringContext<'a> {
                     "size" if args.is_empty()
                         && (matches!(obj_ty, Type::Array(_))
                             || matches!(obj_ty, Type::Struct(n, _)
-                                if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList")) =>
+                                if matches!(n.as_str(),
+                                    "ArrayList" | "ArrayStack" | "LinkedList"
+                                        | "ArrayDeque" | "ArrayQueue"))) =>
                     {
                         if let Some(&func_idx) = self.func_indices.get("__arraylist_size") {
                             let obj = self.lower_expr(object)?;
@@ -24148,7 +24438,9 @@ impl<'a> LoweringContext<'a> {
                     "isEmpty" if args.is_empty()
                         && (matches!(obj_ty, Type::Array(_))
                             || matches!(obj_ty, Type::Struct(n, _)
-                                if n == "ArrayList" || n == "ArrayStack" || n == "LinkedList")) =>
+                                if matches!(n.as_str(),
+                                    "ArrayList" | "ArrayStack" | "LinkedList"
+                                        | "ArrayDeque" | "ArrayQueue"))) =>
                     {
                         let obj = self.lower_expr(object)?;
                         let len_load = CHIRExpr::new(
@@ -24434,11 +24726,31 @@ impl<'a> LoweringContext<'a> {
                                     _ => {}
                                 }
                             }
-                            if sname == "LinkedList" {
+                            if sname == "LinkedList" || sname == "ArrayDeque"
+                                || sname == "ArrayQueue"
+                            {
                                 let elem = sargs.first().cloned().unwrap_or(Type::Int64);
                                 let obj = self.lower_expr(object)?;
                                 let obj = self.insert_cast_if_needed(obj, ValType::I32);
                                 match method {
+                                    // ArrayQueue.add(v) 即入队（追加）。
+                                    "add" if args.len() == 1 => {
+                                        if let Some(&func_idx) = self.func_indices.get("__arraylist_append") {
+                                            let val = self.lower_expr(&args[0])?;
+                                            let val = self.copy_container_payload_value(val)?;
+                                            let val = self.insert_cast_if_needed(val, ValType::I64);
+                                            return Ok(Some(CHIRExpr::new(
+                                                CHIRExprKind::Call { func_idx, args: vec![obj, val] },
+                                                Type::Unit, ValType::I32,
+                                            )));
+                                        }
+                                    }
+                                    // ArrayQueue.remove()/peek() —— 队首弹出/读取（Option<T>）。
+                                    "remove" | "peek" if args.is_empty() && sname == "ArrayQueue" => {
+                                        return Ok(Some(self.lower_collection_peek_pop(
+                                            object, &elem, true, method == "remove",
+                                        )?));
+                                    }
                                     "append" | "addLast" if args.len() == 1 => {
                                         if let Some(&func_idx) = self.func_indices.get("__arraylist_append") {
                                             let val = self.lower_expr(&args[0])?;
@@ -26188,7 +26500,21 @@ impl<'a> LoweringContext<'a> {
         size_expr: &Expr,
         lambda_expr: &Expr,
     ) -> Result<Option<CHIRExpr>, String> {
+        self.lower_seq_from_size_init("ArrayList", elem_ty, size_expr, lambda_expr)
+    }
+
+    /// w229a：`<head>(size, { i => init })`（head = ArrayList/LinkedList）顺序容器
+    /// 由函数构造。与 `lower_arraylist_from_size_init` 同实现，仅负容量异常消息
+    /// （`Invalid size of <head>: n.`）与结果静态类型不同。
+    fn lower_seq_from_size_init(
+        &mut self,
+        head: &str,
+        elem_ty: &crate::ast::Type,
+        size_expr: &Expr,
+        lambda_expr: &Expr,
+    ) -> Result<Option<CHIRExpr>, String> {
         use crate::ast::Type;
+        let head = head.to_string();
         let (new_idx, append_idx) = match (
             self.func_indices.get("__arraylist_new").copied(),
             self.func_indices.get("__arraylist_append").copied(),
@@ -26274,7 +26600,7 @@ impl<'a> LoweringContext<'a> {
         let neg_msg = {
             let delim = |t: &str| CHIRExpr::new(CHIRExprKind::String(t.to_string()), Type::String, ValType::I32);
             let parts = vec![
-                delim("Invalid size of ArrayList: "),
+                delim(&format!("Invalid size of {}: ", head)),
                 self.lower_to_string(n_get(), &Type::Int64),
                 delim("."),
             ];
@@ -26320,7 +26646,7 @@ impl<'a> LoweringContext<'a> {
         ];
         Ok(Some(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(dst_get())) }),
-            Type::Struct("ArrayList".to_string(), vec![elem_ty.clone()]), ValType::I32,
+            Type::Struct(head, vec![elem_ty.clone()]), ValType::I32,
         )))
     }
 
@@ -26332,7 +26658,20 @@ impl<'a> LoweringContext<'a> {
         elem: crate::ast::Type,
         cap: CHIRExpr,
     ) -> CHIRExpr {
+        self.lower_seq_new_cap("ArrayList", elem, cap)
+    }
+
+    /// w229a：以 `head`（ArrayList/ArrayStack/ArrayDeque/ArrayQueue/LinkedList）为
+    /// 静态容器类型、按指定容量构造顺序容器头（`[len@0=0][cap@4][data@8][mod@12]`）。
+    /// 与 `lower_arraylist_new_cap` 同实现，仅结果静态类型不同，供其它顺序容器构造复用。
+    fn lower_seq_new_cap(
+        &mut self,
+        head: &str,
+        elem: crate::ast::Type,
+        cap: CHIRExpr,
+    ) -> CHIRExpr {
         use crate::ast::Type;
+        let head = head.to_string();
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let p = self.alloc_local_typed("__alnp_p".into(), ValType::I32);
         let c = self.alloc_local_typed("__alnp_cap".into(), ValType::I32);
@@ -26376,7 +26715,7 @@ impl<'a> LoweringContext<'a> {
                 ],
                 result: Some(Box::new(p_get())),
             }),
-            Type::Struct("ArrayList".to_string(), vec![elem]),
+            Type::Struct(head, vec![elem]),
             ValType::I32,
         )
     }
@@ -26464,14 +26803,18 @@ impl<'a> LoweringContext<'a> {
             }
             _ => return Ok(None),
         };
-        let new_idx = if target == "ArrayList" {
+        let seq_target = matches!(
+            target,
+            "ArrayList" | "LinkedList" | "ArrayStack" | "ArrayDeque" | "ArrayQueue"
+        );
+        let new_idx = if seq_target {
             self.func_indices.get("__arraylist_new").copied()
         } else {
             self.func_indices.get("__hashset_new").copied()
         };
         // w95a（NF20）：HashSet<String> 逐元素按内容插入。
         let str_elem = target == "HashSet" && Self::is_string_elem_ty(elem_ty);
-        let add_idx = if target == "ArrayList" {
+        let add_idx = if seq_target {
             self.func_indices.get("__arraylist_append").copied()
         } else if str_elem {
             self.func_indices.get("__hashset_add_str").copied()
@@ -27118,6 +27461,19 @@ impl<'a> LoweringContext<'a> {
 
     /// ArrayList.toArray() → 新原生 Array（[len][elems]），元素按 esize 打包。
     fn lower_arraylist_to_array(&mut self, object: &Expr, elem_ty: &crate::ast::Type) -> Result<CHIRExpr, String> {
+        let obj = self.lower_expr(object)?;
+        self.lower_arraylist_to_array_chir(obj, elem_ty, false)
+    }
+
+    /// w229a：顺序容器 → 原生数组快照（接收者已降低）。`rev=true` 时按
+    /// `len-1-i` 取源槽，产出逆序快照（ArrayStack 的 toArray/toString/iterator
+    /// 自顶向下）。
+    fn lower_arraylist_to_array_chir(
+        &mut self,
+        obj: CHIRExpr,
+        elem_ty: &crate::ast::Type,
+        rev: bool,
+    ) -> Result<CHIRExpr, String> {
         use crate::ast::Type;
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let (_, esize) = Self::array_elem_kind(elem_ty);
@@ -27125,7 +27481,6 @@ impl<'a> LoweringContext<'a> {
             Type::Unit | Type::Nothing => ValType::I32,
             t => t.to_wasm(),
         };
-        let obj = self.lower_expr(object)?;
         let obj = self.insert_cast_if_needed(obj, ValType::I32);
         let obj_l = self.alloc_local_typed("__alta_src".into(), ValType::I32);
         let arr_l = self.alloc_local_typed("__alta_dst".into(), ValType::I32);
@@ -27177,12 +27532,37 @@ impl<'a> LoweringContext<'a> {
             },
             Type::Int32, ValType::I32,
         );
+        let src_i32 = if rev {
+            CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Sub,
+                            left: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::Sub,
+                                    left: Box::new(n_get()),
+                                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                                },
+                                Type::Int64, ValType::I64,
+                            )),
+                            right: Box::new(i_get()),
+                        },
+                        Type::Int64, ValType::I64,
+                    )),
+                    from_ty: ValType::I64, to_ty: ValType::I32,
+                },
+                Type::Int32, ValType::I32,
+            )
+        } else {
+            i32_i()
+        };
         let src_slot_addr = CHIRExpr::new(
             CHIRExprKind::Binary { op: crate::ast::BinOp::Add,
                 left: Box::new(data_ptr),
                 right: Box::new(CHIRExpr::new(
                     CHIRExprKind::Binary { op: crate::ast::BinOp::Mul,
-                        left: Box::new(i32_i()),
+                        left: Box::new(src_i32),
                         right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(8), Type::Int32, ValType::I32)) },
                     Type::Int32, ValType::I32,
                 )) },
@@ -27424,6 +27804,11 @@ impl<'a> LoweringContext<'a> {
         let i_l = self.alloc_local_typed("__alrf_i".into(), ValType::I64);
         let w_l = self.alloc_local_typed("__alrf_w".into(), ValType::I64);
         let n_l = self.alloc_local_typed("__alrf_n".into(), ValType::I64);
+        // w229a：谓词调用前的 modCount 快照与谓词结果（供并发修改检测/复用）。
+        let m_l = self.alloc_local_typed("__alrf_mod".into(), ValType::I32);
+        let p_l = self.alloc_local_typed("__alrf_pred".into(), ValType::I32);
+        let m_get = || CHIRExpr::new(CHIRExprKind::Local(m_l), Type::Int32, ValType::I32);
+        let p_get = || CHIRExpr::new(CHIRExprKind::Local(p_l), Type::Int32, ValType::I32);
         let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
         let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_l), Type::Int32, ValType::I32);
         let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
@@ -27481,7 +27866,7 @@ impl<'a> LoweringContext<'a> {
         );
         let keep_cond = CHIRExpr::new(
             CHIRExprKind::Binary { op: crate::ast::BinOp::Eq,
-                left: Box::new(pred_call),
+                left: Box::new(p_get()),
                 right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)) },
             Type::Bool, ValType::I32,
         );
@@ -27511,8 +27896,47 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(n_get()) },
             Type::Bool, ValType::I32,
         );
+        let mod_snap = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(obj_get()), offset: 12, align: 2 },
+            Type::Int32, ValType::I32,
+        );
+        // w229a：谓词内修改容器（modCount 变化）→ ConcurrentModificationException
+        // （消息对齐 cjc 1.0.5），并立即跳出过滤循环。
+        let cme_raise = self.build_raise_exc_block_ex(
+            "The predicate cannot contain a modify operation.",
+            "ConcurrentModificationException",
+            true,
+            None,
+        );
+        let cme_if = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::NotEq,
+                        left: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Load { ptr: Box::new(obj_get()), offset: 12, align: 2 },
+                            Type::Int32, ValType::I32,
+                        )),
+                        right: Box::new(m_get()),
+                    },
+                    Type::Bool, ValType::I32,
+                )),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![
+                        crate::chir::CHIRStmt::Expr(cme_raise),
+                        crate::chir::CHIRStmt::Break,
+                    ],
+                    result: None,
+                },
+                else_block: None,
+            },
+            Type::Unit, ValType::I32,
+        );
         let body = crate::chir::CHIRBlock {
             stmts: vec![
+                crate::chir::CHIRStmt::Let { local_idx: m_l, value: mod_snap },
+                crate::chir::CHIRStmt::Let { local_idx: p_l, value: pred_call },
+                crate::chir::CHIRStmt::Expr(cme_if),
                 crate::chir::CHIRStmt::Expr(CHIRExpr::new(
                     CHIRExprKind::If {
                         cond: Box::new(keep_cond),
@@ -29210,6 +29634,27 @@ impl<'a> LoweringContext<'a> {
             },
             crate::chir::CHIRStmt::Let { local_idx: i_l, value: i64c(0) },
             crate::chir::CHIRStmt::While { cond, body },
+            // w229a：原地反转属结构修改，modCount@12++（迭代期间 reverse 使
+            // 迭代器失效，cjc 1.0.5）。
+            crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Store {
+                    ptr: Box::new(ptr_get()),
+                    value: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 12, align: 2 },
+                                Type::Int32, ValType::I32)),
+                            right: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    )),
+                    offset: 12,
+                    align: 2,
+                },
+                Type::Unit, ValType::I32,
+            )),
         ];
         Ok(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: None }),
@@ -33470,22 +33915,78 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
+    /// w229a：顺序容器 `reserve(additional)` —— 调用运行时助手
+    /// `__arraylist_reserve(list, additional)`，容量按 1.5x 增长到
+    /// `cap - size >= additional`（只增不减）。返回 Unit。
+    fn lower_sequence_reserve(
+        &mut self,
+        object: &Expr,
+        additional: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        let Some(&fi) = self.func_indices.get("__arraylist_reserve") else {
+            return Ok(CHIRExpr::new(CHIRExprKind::Nop, crate::ast::Type::Unit, ValType::I32));
+        };
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let add = self.lower_expr_expected(additional, Some(&crate::ast::Type::Int64))?;
+        let add = self.insert_cast_if_needed(add, ValType::I64);
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: fi, args: vec![obj, add] },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        ))
+    }
+
     /// HashSet / HashMap 的 clear()：size 归零并清空全部桶状态位。
     /// w222a：顺序容器（ArrayList/ArrayStack/LinkedList）clear：len@0 = 0。
     fn lower_sequence_clear(&mut self, object: &Expr) -> Result<CHIRExpr, String> {
         let obj = self.lower_expr(object)?;
         let obj = self.insert_cast_if_needed(obj, ValType::I32);
+        let obj_l = self.alloc_local_typed("__seqclr".into(), ValType::I32);
+        let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), crate::ast::Type::Int32, ValType::I32);
+        // len@0 = 0；modCount@12++（迭代期间 clear 使迭代器失效，cjc 1.0.5）。
         Ok(CHIRExpr::new(
-            CHIRExprKind::Store {
-                ptr: Box::new(obj),
-                value: Box::new(CHIRExpr::new(
-                    CHIRExprKind::Integer(0),
-                    crate::ast::Type::Int32,
-                    ValType::I32,
-                )),
-                offset: 0,
-                align: 2,
-            },
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts: vec![
+                    crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                    crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                        CHIRExprKind::Store {
+                            ptr: Box::new(obj_get()),
+                            value: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(0),
+                                crate::ast::Type::Int32,
+                                ValType::I32,
+                            )),
+                            offset: 0,
+                            align: 2,
+                        },
+                        crate::ast::Type::Unit,
+                        ValType::I32,
+                    )),
+                    crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                        CHIRExprKind::Store {
+                            ptr: Box::new(obj_get()),
+                            value: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::Add,
+                                    left: Box::new(CHIRExpr::new(
+                                        CHIRExprKind::Load { ptr: Box::new(obj_get()), offset: 12, align: 2 },
+                                        crate::ast::Type::Int32, ValType::I32)),
+                                    right: Box::new(CHIRExpr::new(
+                                        CHIRExprKind::Integer(1),
+                                        crate::ast::Type::Int32, ValType::I32)),
+                                },
+                                crate::ast::Type::Int32, ValType::I32,
+                            )),
+                            offset: 12,
+                            align: 2,
+                        },
+                        crate::ast::Type::Unit,
+                        ValType::I32,
+                    )),
+                ],
+                result: None,
+            }),
             crate::ast::Type::Unit,
             ValType::I32,
         ))
@@ -34716,7 +35217,11 @@ impl<'a> LoweringContext<'a> {
             // 恒判不等）。元素不可比较时 lower_*_eq 返回 None 回退旧行为。
             (a @ Type::Struct(n, _), Type::Struct(m, _))
                 if n == m
-                    && matches!(n.as_str(), "ArrayList" | "HashSet" | "HashMap") =>
+                    && matches!(
+                        n.as_str(),
+                        "ArrayList" | "LinkedList" | "ArrayStack" | "ArrayDeque"
+                            | "ArrayQueue" | "HashSet" | "HashMap"
+                    ) =>
             {
                 a.clone()
             }
@@ -34841,7 +35346,14 @@ impl<'a> LoweringContext<'a> {
             }
             Type::Struct(n, _) if n == "Range" => self.lower_range_eq(a, b),
             // w144c：ArrayList / HashSet / HashMap 按内容比较（cjc 内建实现）。
-            Type::Struct(n, args) if n == "ArrayList" && args.len() == 1 => {
+            // w229a：顺序容器族（含 LinkedList/ArrayStack/ArrayDeque/ArrayQueue）
+            // 均为元素序比较。
+            Type::Struct(n, args)
+                if matches!(
+                    n.as_str(),
+                    "ArrayList" | "LinkedList" | "ArrayStack" | "ArrayDeque" | "ArrayQueue"
+                ) && args.len() == 1 =>
+            {
                 let elem = args[0].clone();
                 self.lower_arraylist_eq(a, b, &elem)
             }
@@ -37846,6 +38358,10 @@ impl<'a> LoweringContext<'a> {
         let len_local = self.alloc_local_typed("__arrstr_len".into(), ValType::I64);
         let idx_local = self.alloc_local_typed("__arrstr_idx".into(), ValType::I64);
         let res_local = self.alloc_local_typed("__arrstr_res".into(), ValType::I32);
+        // w229a：分块拼接。逐元素直接 concat 到结果串使总拷贝量为 O(n²) 字节
+        // （33k 元素 ≈ 3.4GB 分配 → __alloc 越界 trap）。改为把最多 256 个元素
+        // 拼进小块 chunk，再并入结果（O(n²/256)），大容器 toString 可用。
+        let chunk_local = self.alloc_local_typed("__arrstr_chunk".into(), ValType::I32);
 
         let elem_wasm = match elem_ty {
             Type::Unit | Type::Nothing => ValType::I32,
@@ -37895,6 +38411,10 @@ impl<'a> LoweringContext<'a> {
             },
             crate::chir::CHIRStmt::Let {
                 local_idx: res_local,
+                value: CHIRExpr::new(CHIRExprKind::String(String::new()), Type::String, ValType::I32),
+            },
+            crate::chir::CHIRStmt::Let {
+                local_idx: chunk_local,
                 value: CHIRExpr::new(CHIRExprKind::String(open.to_string()), Type::String, ValType::I32),
             },
         ];
@@ -37915,9 +38435,9 @@ impl<'a> LoweringContext<'a> {
         };
         // if (idx > 0) { res = res + ", " }
         let sep_assign = crate::chir::CHIRStmt::Assign {
-            target: crate::chir::CHIRLValue::Local(res_local),
+            target: crate::chir::CHIRLValue::Local(chunk_local),
             value: concat(
-                str_get(res_local),
+                str_get(chunk_local),
                 CHIRExpr::new(CHIRExprKind::String(sep.to_string()), Type::String, ValType::I32),
             ),
         };
@@ -37949,9 +38469,54 @@ impl<'a> LoweringContext<'a> {
         );
         let piece = self.lower_to_string(elem_val, elem_ty);
         let append_assign = crate::chir::CHIRStmt::Assign {
-            target: crate::chir::CHIRLValue::Local(res_local),
-            value: concat(str_get(res_local), piece),
+            target: crate::chir::CHIRLValue::Local(chunk_local),
+            value: concat(str_get(chunk_local), piece),
         };
+        // if ((idx & 255) == 255) { res = res + chunk; chunk = "" }
+        let flush_if = crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::BitAnd,
+                                left: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Cast {
+                                        expr: Box::new(i64_get(idx_local)),
+                                        from_ty: ValType::I64, to_ty: ValType::I32,
+                                    },
+                                    Type::Int32, ValType::I32,
+                                )),
+                                right: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Integer(255), Type::Int32, ValType::I32,
+                                )),
+                            },
+                            Type::Int32, ValType::I32,
+                        )),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(255), Type::Int32, ValType::I32,
+                        )),
+                    },
+                    Type::Bool, ValType::I32,
+                )),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![
+                        crate::chir::CHIRStmt::Assign {
+                            target: crate::chir::CHIRLValue::Local(res_local),
+                            value: concat(str_get(res_local), str_get(chunk_local)),
+                        },
+                        crate::chir::CHIRStmt::Assign {
+                            target: crate::chir::CHIRLValue::Local(chunk_local),
+                            value: CHIRExpr::new(CHIRExprKind::String(String::new()), Type::String, ValType::I32),
+                        },
+                    ],
+                    result: None,
+                },
+                else_block: None,
+            },
+            Type::Unit, ValType::I32,
+        ));
         let incr = crate::chir::CHIRStmt::Assign {
             target: crate::chir::CHIRLValue::Local(idx_local),
             value: CHIRExpr::new(
@@ -37966,11 +38531,16 @@ impl<'a> LoweringContext<'a> {
         let while_stmt = crate::chir::CHIRStmt::While {
             cond,
             body: crate::chir::CHIRBlock {
-                stmts: vec![crate::chir::CHIRStmt::Expr(sep_if), append_assign, incr],
+                stmts: vec![crate::chir::CHIRStmt::Expr(sep_if), append_assign, flush_if, incr],
                 result: None,
             },
         };
         // result = res + "]"
+        // res = res + chunk（收尾 flush）；再 res + "]"
+        let flush_assign = crate::chir::CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Local(res_local),
+            value: concat(str_get(res_local), str_get(chunk_local)),
+        };
         let close_assign = crate::chir::CHIRStmt::Assign {
             target: crate::chir::CHIRLValue::Local(res_local),
             value: concat(
@@ -37980,6 +38550,7 @@ impl<'a> LoweringContext<'a> {
         };
         let mut stmts = init_stmts;
         stmts.push(while_stmt);
+        stmts.push(flush_assign);
         stmts.push(close_assign);
         CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock {
@@ -39742,7 +40313,10 @@ impl<'a> LoweringContext<'a> {
     /// HashMap/HashSet 接受；LinkedList/Array/String/Range 均报“不是成员”）。
     /// 这四个容器的运行时头布局均为 `[len/size@0][cap@4][data/buckets@8]`。
     fn is_capacity_collection(name: &str) -> bool {
-        matches!(name, "ArrayList" | "ArrayStack" | "HashMap" | "HashSet")
+        matches!(
+            name,
+            "ArrayList" | "ArrayStack" | "HashMap" | "HashSet" | "ArrayDeque" | "ArrayQueue"
+        )
     }
 
     /// w133b：`recv?.length` 假成员拒收文案（cjc 1.0.5 实测核心类型均无
