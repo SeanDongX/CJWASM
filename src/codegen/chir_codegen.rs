@@ -7149,6 +7149,26 @@ impl CHIRCodeGen {
         f
     }
 
+    /// w232a：--gc 下 checked 助手的异常名/消息以线性串指针写入全局。此时字面量
+    /// 数据段为被动段（未在内存中初始化），`I32Const(addr)` 会读到空串。改为
+    /// 取字面量的 GC 串全局并调用 `__gc_str_to_linear` 物化一份线性副本；线性
+    /// 模式（含 gc_string=false 回退）仍发静态地址。
+    fn emit_exc_lin_str(&self, f: &mut wasm_encoder::Function, s: &str) {
+        use wasm_encoder::Instruction::*;
+        if self.gc_types.gc_string() {
+            if let (Some(&g), Some(&conv)) = (
+                self.gc_str_globals.get(s),
+                self.func_indices.get(RT_GC_STR_TO_LINEAR),
+            ) {
+                f.instruction(&GlobalGet(g));
+                f.instruction(&Call(conv));
+                return;
+            }
+        }
+        let addr = self.string_addresses.get(s).copied().unwrap_or(0) as i32;
+        f.instruction(&I32Const(addr));
+    }
+
     fn emit_raise_exc(
         &self,
         f: &mut wasm_encoder::Function,
@@ -7187,8 +7207,6 @@ impl CHIRCodeGen {
             .or_else(|| self.class_type_ids.get("Exception"))
             .copied()
             .unwrap_or(0) as i32;
-        let msg_addr = self.string_addresses.get(msg).copied().unwrap_or(0) as i32;
-        let name_addr = self.string_addresses.get(type_name).copied().unwrap_or(0) as i32;
         // p = __alloc(8)
         // w61a：若已有待处理异常（首个异常尚未被捕获/处理），不再覆盖其状态——
         // cjc 在首个异常处立即展开调用栈，后续语句不会执行；此处以「保持首个
@@ -7210,11 +7228,11 @@ impl CHIRCodeGen {
             // 助手局部约定：local0 = 数组指针，local1 = 下标。
             let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
             let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
-            let prefix = self.string_addresses.get("The length of the array is ").copied().unwrap_or(0) as i32;
-            let mid = self.string_addresses.get(", but the index is ").copied().unwrap_or(0) as i32;
-            let dot = self.string_addresses.get(".").copied().unwrap_or(0) as i32;
+            let prefix = "The length of the array is ";
+            let mid = ", but the index is ";
+            let dot = ".";
             // prefix
-            f.instruction(&I32Const(prefix));
+            self.emit_exc_lin_str(f, prefix);
             // str(len)
             f.instruction(&LocalGet(0));
             f.instruction(&I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
@@ -7225,7 +7243,7 @@ impl CHIRCodeGen {
             f.instruction(&Call(i64s));
             f.instruction(&Call(concat));
             // mid
-            f.instruction(&I32Const(mid));
+            self.emit_exc_lin_str(f, mid);
             f.instruction(&Call(concat));
             // str(index)
             f.instruction(&LocalGet(1));
@@ -7233,17 +7251,17 @@ impl CHIRCodeGen {
             f.instruction(&Call(i64s));
             f.instruction(&Call(concat));
             // "."
-            f.instruction(&I32Const(dot));
+            self.emit_exc_lin_str(f, dot);
             f.instruction(&Call(concat));
         } else {
-            f.instruction(&I32Const(msg_addr));
+            self.emit_exc_lin_str(f, msg);
         }
         f.instruction(&I32Store(MemArg { offset: 4, align: 2, memory_index: 0 }));
         // __exc_val = p
         f.instruction(&LocalGet(exc_local));
         f.instruction(&GlobalSet(exc_val));
-        // __exc_name = 类型名字面量地址
-        f.instruction(&I32Const(name_addr));
+        // __exc_name = 类型名字面量地址（w232a：--gc 下物化为线性副本）
+        self.emit_exc_lin_str(f, type_name);
         f.instruction(&GlobalSet(exc_name));
         // __exc_msg = mem[p+4]（静态或动态消息指针）
         f.instruction(&LocalGet(exc_local));

@@ -39212,10 +39212,16 @@ impl<'a> LoweringContext<'a> {
         k_ty: &Type,
         v_ty: &Type,
     ) -> CHIRExpr {
-        let concat_idx = match self.func_indices.get("__str_concat").copied() {
+        // w232a：--gc 下 String 为 GC array i8 ref，拼接/字面量/结果槽须用
+        // GC 串助手与 GC 串类型，否则线性 __str_concat 与 ref 混用（非法 wasm：
+        // expected (ref null $type), found i32）。线性模式 svt==i32 不变。
+        let concat_name = if self.gc_string() { "__gc_str_concat" } else { "__str_concat" };
+        let concat_idx = match self.func_indices.get(concat_name).copied() {
             Some(i) => i,
             None => return obj,
         };
+        let svt = self.str_val_ty();
+        let gc = self.gc_string();
         let (mode, stride, elem_ty) = if pair {
             (2i64, 4i64, Type::Tuple(vec![k_ty.clone(), v_ty.clone()]))
         } else {
@@ -39228,12 +39234,15 @@ impl<'a> LoweringContext<'a> {
         let arr_l = self.alloc_local_typed("__tms_arr".into(), ValType::I32);
         let n_l = self.alloc_local_typed("__tms_n".into(), ValType::I64);
         let i_l = self.alloc_local_typed("__tms_i".into(), ValType::I64);
-        let res_l = self.alloc_local_typed("__tms_res".into(), ValType::I32);
+        let res_l = self.alloc_local_typed("__tms_res".into(), svt.clone());
         let elem_l = self.alloc_local_typed("__tms_e".into(), ValType::I32);
         let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), Type::Int32, ValType::I32);
         let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
         let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
-        let res_get = || CHIRExpr::new(CHIRExprKind::Local(res_l), Type::String, ValType::I32);
+        let res_get = {
+            let svt = svt.clone();
+            move || CHIRExpr::new(CHIRExprKind::Local(res_l), Type::String, svt.clone())
+        };
         let elem_get = || CHIRExpr::new(CHIRExprKind::Local(elem_l), Type::Int32, ValType::I32);
         let ilit = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
         let i32_of = |e: CHIRExpr| {
@@ -39250,19 +39259,25 @@ impl<'a> LoweringContext<'a> {
                 ValType::I32,
             )
         };
-        let concat = |a: CHIRExpr, b: CHIRExpr| {
-            CHIRExpr::new(
-                CHIRExprKind::Call { func_idx: concat_idx, args: vec![a, b] },
-                Type::String,
-                ValType::I32,
-            )
+        let concat = {
+            let svt = svt.clone();
+            move |a: CHIRExpr, b: CHIRExpr| {
+                CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: concat_idx, args: vec![a, b] },
+                    Type::String,
+                    svt.clone(),
+                )
+            }
         };
         let res_assign = |rhs: CHIRExpr| crate::chir::CHIRStmt::Assign {
             target: crate::chir::CHIRLValue::Local(res_l),
             value: concat(res_get(), rhs),
         };
-        let str_lit = |s: &str| {
-            CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, ValType::I32)
+        let str_lit = {
+            let svt = svt.clone();
+            move |s: &str| {
+                CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, svt.clone())
+            }
         };
         // 元素地址：arr + 4 + i*(pair?16:stride)
         let elem_addr = |i: CHIRExpr| {
@@ -39341,6 +39356,10 @@ impl<'a> LoweringContext<'a> {
             };
             let kval = self.slot_decode(kslot, k_ty, k_wasm);
             let vval = self.slot_decode(vslot, v_ty, v_wasm);
+            // w232a：--gc 下运行时槽以线性串指针承载 String 键/值，文本化前须经
+            // __gc_linear_to_str 转回 GC 串（否则 lower_to_string 把 i32 当 ref）。
+            let kval = if gc && Self::is_string_elem_ty(k_ty) { self.gc_wrap_str(kval) } else { kval };
+            let vval = if gc && Self::is_string_elem_ty(v_ty) { self.gc_wrap_str(vval) } else { vval };
             let kstr = self.lower_to_string(kval, k_ty);
             let vstr = self.lower_to_string(vval, v_ty);
             body_stmts.push(res_assign(str_lit("(")));
@@ -39355,6 +39374,8 @@ impl<'a> LoweringContext<'a> {
                 t => t.to_wasm(),
             };
             let val = self.slot_decode(slot, k_ty, elem_wasm);
+            // w232a：--gc 下 String 元素槽为线性串指针，转回 GC 串再文本化。
+            let val = if gc && Self::is_string_elem_ty(k_ty) { self.gc_wrap_str(val) } else { val };
             let s = self.lower_to_string(val, k_ty);
             body_stmts.push(res_assign(s));
         }
@@ -39415,7 +39436,7 @@ impl<'a> LoweringContext<'a> {
                 result: Some(Box::new(res_get())),
             }),
             Type::String,
-            ValType::I32,
+            svt,
         )
     }
 
@@ -47069,12 +47090,40 @@ impl<'a> LoweringContext<'a> {
             // w126b（GC 补齐）：标量元素集合（ArrayList<Int64> 等在 --gc 下仍是
             // 线性头布局）→ "[e0, e1]"。此前落入标量路径把 list 指针打成十进制。
             if let Type::Struct(n, a) = ty {
-                if a.len() == 1
-                    && matches!(n.as_str(), "ArrayList" | "ArrayStack" | "LinkedList")
-                {
-                    let inner = self.insert_cast_if_needed(val, ValType::I32);
+                if a.len() == 1 {
                     let elem = a[0].clone();
-                    return self.lower_collection_to_string(inner, "ArrayList", &elem);
+                    match n.as_str() {
+                        "ArrayList" => {
+                            let inner = self.insert_cast_if_needed(val, ValType::I32);
+                            return self.lower_collection_to_string(inner, "ArrayList", &elem);
+                        }
+                        // w232a：--gc 下顺序容器（ArrayStack/ArrayDeque/ArrayQueue/
+                        // LinkedList）按插入序/自顶向下文本化；此前仅 ArrayList/
+                        // ArrayStack/LinkedList 命中且 ArrayStack 未逆序、ArrayDeque/
+                        // ArrayQueue 落入标量路径把对象指针打成十进制。
+                        "ArrayStack" | "ArrayDeque" | "ArrayQueue" | "LinkedList" => {
+                            let inner = self.insert_cast_if_needed(val.clone(), ValType::I32);
+                            let rev = n == "ArrayStack";
+                            match self.lower_arraylist_to_array_chir(inner, &elem, rev) {
+                                Ok(arr) => return self.lower_array_to_string(arr, &elem),
+                                Err(_) => return self.lower_scalar_to_str(val),
+                            }
+                        }
+                        // w232a：--gc 下 TreeSet<T> 插值文本化（"[a, b]"）。此前落
+                        // 入标量路径把线性对象指针打成十进制。
+                        "TreeSet" => {
+                            let k = elem;
+                            let obj = self.insert_cast_if_needed(val, ValType::I32);
+                            return self.lower_tree_to_string(obj, false, &k, &k);
+                        }
+                        _ => {}
+                    }
+                } else if n == "TreeMap" && a.len() == 2 {
+                    // w232a：--gc 下 TreeMap<K,V> 插值文本化（"[(k, v), ...]"）。
+                    let k = a[0].clone();
+                    let v = a[1].clone();
+                    let obj = self.insert_cast_if_needed(val, ValType::I32);
+                    return self.lower_tree_to_string(obj, true, &k, &v);
                 }
             }
             // Int64/Bool/Float64 等标量：lower_scalar_to_str 在 gc 下自带 wrap。
