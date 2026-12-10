@@ -3413,6 +3413,24 @@ fn infer_static_arg_ast_type(expr: &Expr) -> Option<Type> {
             .map(|t| Type::Array(Box::new(t))),
         Expr::Some(e) => infer_static_arg_ast_type(e.as_ref()).map(|t| Type::Option(Box::new(t))),
         Expr::Cast { target_ty, .. } => Some(target_ty.clone()),
+        // w226a：静态浮点常量实参（`Float32.Max/NaN/Inf` 等）的类型，用于隐式
+        // 泛型调用的类型实参推断。此前无法定型 → 不生成特化实例，调用落到泛型
+        // 模板按 i64 处理并把 f32 值截断成 i64（整数溢出 trap）。
+        Expr::Field { object, field } => match object.as_ref() {
+            Expr::Var(tn) => match tn.as_str() {
+                "Float16" if matches!(field.as_str(), "Max" | "Min" | "NaN" | "Inf") => {
+                    Some(Type::Float16)
+                }
+                "Float32" if matches!(field.as_str(), "Max" | "Min" | "NaN" | "Inf") => {
+                    Some(Type::Float32)
+                }
+                "Float64" if matches!(field.as_str(), "Max" | "Min" | "NaN" | "Inf") => {
+                    Some(Type::Float64)
+                }
+                _ => None,
+            },
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -4612,6 +4630,21 @@ fn deep_expr_ast_ty(
         // BaseShortestPathAlgorithm 的 graph: Graph<V,E> → Graph<String,DWE>）。
         // 解析不到保持 None（保守）。
         E::Field { object, field } => {
+            // w226a：静态浮点常量（`Float32.Max` 等）。
+            if let E::Var(tn) = object.as_ref() {
+                match tn.as_str() {
+                    "Float16" if matches!(field.as_str(), "Max" | "Min" | "NaN" | "Inf") => {
+                        return Option::Some(Type::Float16)
+                    }
+                    "Float32" if matches!(field.as_str(), "Max" | "Min" | "NaN" | "Inf") => {
+                        return Option::Some(Type::Float32)
+                    }
+                    "Float64" if matches!(field.as_str(), "Max" | "Min" | "NaN" | "Inf") => {
+                        return Option::Some(Type::Float64)
+                    }
+                    _ => {}
+                }
+            }
             let ot = deep_expr_ast_ty(object, locals, program)?;
             let mut cur = match &ot {
                 Type::Struct(n, a) => (n.clone(), a.clone()),

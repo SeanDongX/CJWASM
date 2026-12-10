@@ -3381,6 +3381,10 @@ fn lower_program_with(
         // w175a：Random.nextBits / nextGaussian*
         // （必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__random_next_bits", "__random_gauss",
+        // w226a：String isAscii/isAsciiBlank/toAsciiTitle/equalsIgnoreAsciiCase
+        // 与 UTF-8 校验（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__str_is_ascii", "__str_is_ascii_blank", "__str_ascii_title",
+        "__str_eq_ignore_case", "__utf8_validate", "__str_trim_pred",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
