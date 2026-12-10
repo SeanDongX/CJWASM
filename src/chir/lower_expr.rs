@@ -11957,12 +11957,30 @@ impl<'a> LoweringContext<'a> {
                             for cls in self.static_scope_chain() {
                                 let mangled = format!("{}.{}", cls, name);
                                 let arity_mangled = format!("{}${}", mangled, args.len());
-                                if let Some(func_idx) = self
+                                // w227a：arity 键缺失时的裸名回退（`Class.name`）此前
+                                // 不校验形参数——本类方法名与导入的自由函数同名时
+                                //（如 @TestCase `gcd()` 内的 `gcd(n, m)`），会把 2 实参
+                                // 调用解析成 0 参方法，生成参数个数不符的 call，--gc 下
+                                // wasm 验证失败（expected ref but found i64）使整个模块
+                                // 无效。仅在形参数与实参数相容（实例方法含 this，
+                                // 故允许 +1）时接受该回退；否则留待特化/未知调用路径。
+                                let arity_ok = |p: &str| {
+                                    self.func_params.get(p).map_or(true, |params| {
+                                        let n = params.len();
+                                        n == args.len() || n == args.len() + 1
+                                    })
+                                };
+                                let hit = self
                                     .func_indices
                                     .get(&arity_mangled)
-                                    .or_else(|| self.func_indices.get(&mangled))
                                     .copied()
-                                {
+                                    .or_else(|| {
+                                        self.func_indices
+                                            .get(&mangled)
+                                            .copied()
+                                            .filter(|_| arity_ok(&mangled))
+                                    });
+                                if let Some(func_idx) = hit {
                                     found = Some((mangled, func_idx));
                                     break;
                                 }
@@ -14083,13 +14101,16 @@ impl<'a> LoweringContext<'a> {
                 // 即把地址 0 当空串：一旦此前发生过堆分配（如 String(ArrayList)），
                 // memory[0] 被占用 → String.empty.size 读到垃圾（test_string.createString
                 // 中 String.empty 断言失败）。返回真正的零长字符串字面量。
+                // w227a：--gc 下字符串字面量是 GC array ref（str_val_ty），此前固定按
+                // 线性 i32 发射，`String.empty` 写入 ref 槽/参与 GC 拼接时 wasm 验证
+                // 失配（expected ref but found i32）→ 模块无效。线性模式 svt==I32 不变。
                 if field == "empty" {
                     if let Expr::Var(n) = object.as_ref() {
                         if n == "String" {
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::String(String::new()),
                                 crate::ast::Type::String,
-                                ValType::I32,
+                                self.str_val_ty(),
                             ));
                         }
                     }
@@ -24532,11 +24553,13 @@ impl<'a> LoweringContext<'a> {
                 }
             }
             // w226a：Unit / 空元组 .toString() → "()"。
+            // w227a：--gc 下 "()" 必须是 GC 串（str_val_ty），固定 I32 会使模块
+            // 无效（expected ref but found i32）。线性模式 svt==I32 不变。
             Type::Unit | Type::Nothing => {
                 if method == "toString" {
                     return Ok(Some(CHIRExpr::new(
                         CHIRExprKind::String("()".to_string()),
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     )));
                 }
             }
@@ -24544,7 +24567,7 @@ impl<'a> LoweringContext<'a> {
                 if method == "toString" {
                     return Ok(Some(CHIRExpr::new(
                         CHIRExprKind::String("()".to_string()),
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     )));
                 }
             }
@@ -39527,11 +39550,26 @@ impl<'a> LoweringContext<'a> {
                     if let Some(&func_idx) = self.func_indices.get(rt) {
                         let radix = self.lower_expr(radix_expr)?;
                         let radix = self.insert_cast_if_needed(radix, ValType::I64);
-                        return Ok(Some(CHIRExpr::new(
+                        let lin = CHIRExpr::new(
                             CHIRExprKind::Call { func_idx, args: vec![val, radix] },
                             Type::String,
                             ValType::I32,
-                        )));
+                        );
+                        // w227a：--gc 下 String 是 GC array，`__*_to_str_radix` 返回
+                        // 线性串 i32；直接当 String 值使用（.size / == / 拼接）会在
+                        // GC 串消费点触发 wasm 验证失配（expected ref but found i32，
+                        // 如 BigInt 测试经 Int64.toString(radix:) 落到此处）。经
+                        // `__gc_linear_to_str` 转为 GC 串；线性模式 svt==I32 原样返回。
+                        if self.gc_string() {
+                            if let Some(&conv) = self.func_indices.get("__gc_linear_to_str") {
+                                return Ok(Some(CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx: conv, args: vec![lin] },
+                                    Type::String,
+                                    self.str_val_ty(),
+                                )));
+                            }
+                        }
+                        return Ok(Some(lin));
                     }
                 }
             }
@@ -43346,15 +43384,16 @@ impl<'a> LoweringContext<'a> {
             Type::String => val,
             // w226a：Unit / 空元组的 ToString 为 "()"（此前落 `_` 兜底按 i64
             // 处理，`().toString()` 得到垃圾/空串，test_string.toString 失败）。
+            // w227a：--gc 下须为 GC 串（str_val_ty）；线性模式 svt==I32 不变。
             Type::Unit | Type::Nothing => CHIRExpr::new(
                 CHIRExprKind::String("()".to_string()),
                 Type::String,
-                ValType::I32,
+                self.str_val_ty(),
             ),
             Type::Tuple(ts) if ts.is_empty() => CHIRExpr::new(
                 CHIRExprKind::String("()".to_string()),
                 Type::String,
-                ValType::I32,
+                self.str_val_ty(),
             ),
             Type::Bool => {
                 let inner = self.insert_cast_if_needed(val, ValType::I32);
