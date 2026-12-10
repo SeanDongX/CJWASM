@@ -1958,6 +1958,10 @@ struct Checker<'a> {
     /// Bool 参与算术、String 与非 String/Rune 的 `+`、以及返回类型可静态确定的
     /// 函数调用操作数，都可安全参与判定。非插值上下文保持原有保守行为不变。
     interp_depth: usize,
+    /// w234a：正在检查管道 `left |> right` 的右操作数。cjc 1.0.5 允许管道右侧
+    /// 直接写裸泛型函数名（`x |> f`，等价 `f(x)`，类型实参由调用推断），
+    /// 因此该上下文中不适用 4.2(9)「泛型函数作值需类型实参」的拒收。
+    pipe_rhs_depth: usize,
     /// w27b：正在检查 `[]` 索引/切片的索引表达式。开放范围（省略 start/end）
     /// 仅允许出现在此上下文（2.1.8.1(8)），例如 `x[1..]` 或用户类型
     /// `operator func [](Range)` 的 `x[n-10..]`。切片语法由 SliceExpr 单独
@@ -4045,6 +4049,7 @@ pub(crate) fn check_program_with_cross(
         local_func_names: local_func_names,
         interp_local_func_added: Vec::new(),
         interp_depth: 0,
+        pipe_rhs_depth: 0,
         in_index_ctx: false,
         bool_merge_suspect: HashSet::new(),
     };
@@ -18660,6 +18665,7 @@ impl<'a> Checker<'a> {
                     && self.generic_funcs.contains(name)
                     && !self.type_names.contains(name)
                     && !self.local_func_names.contains(name)
+                    && self.pipe_rhs_depth == 0
                 {
                     self.err(format!(
                         "泛型函数 '{}' 需指定类型实参后才能作为值使用（4.2(9)）",
@@ -18749,7 +18755,11 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 let lt = self.check_expr(left);
+                // w234a：管道右操作数允许裸泛型函数名（cjc 的 `x |> f` 视为调用）。
+                let is_pipe = matches!(op, BinOp::Pipeline);
+                if is_pipe { self.pipe_rhs_depth += 1; }
                 let rt = self.check_expr(right);
+                if is_pipe { self.pipe_rhs_depth -= 1; }
                 // w117a：Option 参与 ==/!= 的合法性（cjc 1.0.5 实测语义）。
                 // `Some(..)`/`None` 实参不在 simple_operand 门槛内，故本检查独立于
                 // 后续 gate 执行，仅依赖两侧静态类型与语法形态。
