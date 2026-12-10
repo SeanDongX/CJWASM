@@ -17147,6 +17147,11 @@ impl<'a> LoweringContext<'a> {
                                 // w126b：ArrayList<T>/HashSet<T> 需按集合布局遍历文本化
                                 //（否则落入 wasm_ty 分派把 i32 集合指针当字符串）。
                                 || matches!(&inner.ty, crate::ast::Type::Struct(n, _) if n == "ArrayList" || n == "HashSet")
+                                // w230a：顺序容器（LinkedList/ArrayDeque/ArrayQueue/
+                                // ArrayStack）按集合布局文本化，否则插值打印对象指针。
+                                || matches!(&inner.ty, crate::ast::Type::Struct(n, _)
+                                    if matches!(n.as_str(),
+                                        "LinkedList" | "ArrayDeque" | "ArrayQueue" | "ArrayStack"))
                                 // w149b：HashMap<K,V> 插值文本化（"[(k, v), ...]"）。
                                 || matches!(&inner.ty, crate::ast::Type::Map(_, _))
                                 || matches!(&inner.ty, crate::ast::Type::Struct(n, _) if n == "HashMap")
@@ -34070,9 +34075,12 @@ impl<'a> LoweringContext<'a> {
             crate::chir::CHIRStmt::While { cond, body },
         ];
         let mut stmts = stmts;
-        if !is_map {
+        {
             // w96a（NF22）：HashSet.clear() 同时把插入序表长度归零
             // （set[24]=olen），避免清空后重加同内容时旧表项残留导致迭代重复。
+            // w230a：HashMap 头部同样在 24 处存放插入序键表长度（ord_len），
+            // 此前仅对 set 归零 → map.clear() 后重插原有键，ord 表残留旧键项，
+            // size=1 但 for-in 访问到两个元素。此处对 map/set 一律归零。
             stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
                 CHIRExprKind::Store { ptr: Box::new(obj_get()),
                     value: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
@@ -34087,6 +34095,15 @@ impl<'a> LoweringContext<'a> {
                 CHIRExprKind::Store { ptr: Box::new(obj_get()),
                     value: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
                     offset: 32, align: 2 },
+                Type::Unit, ValType::I32)));
+        }
+        if is_map {
+            // w230a：HashMap.clear() 需清空空闲槽栈深度（map[36]），否则清空后
+            // 重插会弹出清空前遗留的槽号（越界/不可见），迭代内容错乱。
+            stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Store { ptr: Box::new(obj_get()),
+                    value: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                    offset: 36, align: 2 },
                 Type::Unit, ValType::I32)));
         }
         Ok(CHIRExpr::new(
@@ -37388,6 +37405,27 @@ impl<'a> LoweringContext<'a> {
                 let inner = self.insert_cast_if_needed(val, ValType::I32);
                 let elem = a[0].clone();
                 self.lower_hashset_to_string_ordered(inner, &elem)
+            }
+            // w230a：LinkedList/ArrayDeque/ArrayQueue/ArrayStack 的字符串化
+            // （插值 / println）。此前落入 `_` 兜底按 i64 打印对象指针得垃圾数字。
+            // 顺序容器按插入序；ArrayStack 自顶向下（rev 快照）。
+            Type::Struct(n, a)
+                if matches!(
+                    n.as_str(),
+                    "LinkedList" | "ArrayDeque" | "ArrayQueue" | "ArrayStack"
+                ) && a.len() == 1 =>
+            {
+                let inner = self.insert_cast_if_needed(val, ValType::I32);
+                let elem = a[0].clone();
+                let rev = n == "ArrayStack";
+                match self.lower_arraylist_to_array_chir(inner, &elem, rev) {
+                    Ok(arr) => self.lower_array_to_string(arr, &elem),
+                    Err(_) => CHIRExpr::new(
+                        CHIRExprKind::String("[]".to_string()),
+                        Type::String,
+                        ValType::I32,
+                    ),
+                }
             }
             // w149b：HashMap<K,V> 文本化 → "[(k, v), ...]"（插入序、逗号空格分隔）。
             // 此前落入 `_` 兜底按 i64 打印得空串。

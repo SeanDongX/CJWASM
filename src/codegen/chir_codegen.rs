@@ -11985,6 +11985,17 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Const(IFACE_MAGIC_MAP));
         f.instruction(&Instruction::I32Store(mem(28, 2)));
+        // w230a：32=空闲槽栈指针 / 36=空闲槽栈深度 / 40=槽存活字节表指针
+        // （插入序表「墓碑 + LIFO 复用」惰性分配）。
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Store(mem(32, 2)));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Store(mem(36, 2)));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Store(mem(40, 2)));
         // w223a：@44 写逻辑容量（cjc 默认 HashMap 容量 16）。
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Const(16));
@@ -11994,88 +12005,229 @@ impl CHIRCodeGen {
         f
     }
 
-    /// w69d：向 HashMap 头部追加新键到「插入序键表」（ord）。
-    /// 头部布局：16=ord_ptr，20=ord_cap，24=ord_len；ord 为 i64 键槽数组。
-    /// 需调用方为 put/put_str 预留 i32 局部 9..14（ord,olen,ocap,nptr,newcap）。
-    fn emit_hashmap_ord_append(&self, f: &mut wasm_encoder::Function, key_is_str: bool) {
+    /// w230a：向 HashMap 插入序键表（ord）登记新键，支持「墓碑 + LIFO 空闲槽
+    /// 复用」（与 HashSet 同构），使 remove 后重插的键回到 cjc 的插入序位置。
+    /// 头部布局：16=ord_ptr，20=ord_cap，24=ord_len（高水位），32=free_ptr，
+    /// 36=free_top，40=alive_ptr；ord 为 i64 键槽数组。`base`..`base+7` 为 8 个
+    /// 连续 i32 临时局部（0=ord 1=len 2=cap 3=free 4=top 5=alive 6=tmp 7=idx）。
+    /// 约定 local0=map、local1=key。
+    fn emit_hashmap_ord_append(&self, f: &mut wasm_encoder::Function, key_is_str: bool, base: u32) {
         use wasm_encoder::Instruction::*;
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
-        // ord = map[16]
-        f.instruction(&LocalGet(0));
-        f.instruction(&I32Load(mem(16, 2)));
-        f.instruction(&LocalSet(9));
-        // if ord == 0 → 初始分配 16 键（128 字节）
-        f.instruction(&LocalGet(9));
-        f.instruction(&I32Eqz);
+        let (t_ord, t_len, t_cap, t_free, t_top, t_alive, t_tmp, t_idx) =
+            (base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7);
+        // ord = map[16]；0 → 初始分配 ord 16 项、alive 16 字节、free 栈 16 项
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(16, 2))); f.instruction(&LocalSet(t_ord));
+        f.instruction(&LocalGet(t_ord)); f.instruction(&I32Eqz);
         f.instruction(&If(wasm_encoder::BlockType::Empty));
-        f.instruction(&I32Const(128));
-        f.instruction(&Call(alloc_idx));
-        f.instruction(&LocalSet(9));
-        f.instruction(&LocalGet(0));
-        f.instruction(&LocalGet(9));
-        f.instruction(&I32Store(mem(16, 2)));
-        f.instruction(&LocalGet(0));
-        f.instruction(&I32Const(16));
-        f.instruction(&I32Store(mem(20, 2)));
-        f.instruction(&LocalGet(0));
-        f.instruction(&I32Const(0));
-        f.instruction(&I32Store(mem(24, 2)));
+        f.instruction(&I32Const(128)); f.instruction(&Call(alloc_idx)); f.instruction(&LocalSet(t_ord));
+        f.instruction(&LocalGet(0)); f.instruction(&LocalGet(t_ord)); f.instruction(&I32Store(mem(16, 2)));
+        f.instruction(&I32Const(64)); f.instruction(&Call(alloc_idx)); f.instruction(&LocalSet(t_alive));
+        f.instruction(&LocalGet(0)); f.instruction(&LocalGet(t_alive)); f.instruction(&I32Store(mem(40, 2)));
+        f.instruction(&I32Const(64)); f.instruction(&Call(alloc_idx)); f.instruction(&LocalSet(t_free));
+        f.instruction(&LocalGet(0)); f.instruction(&LocalGet(t_free)); f.instruction(&I32Store(mem(32, 2)));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Const(16)); f.instruction(&I32Store(mem(20, 2)));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Const(0)); f.instruction(&I32Store(mem(24, 2)));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Const(0)); f.instruction(&I32Store(mem(36, 2)));
+        // 清零 alive[0..16)
+        f.instruction(&I32Const(0)); f.instruction(&LocalSet(t_idx));
+        f.instruction(&Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(t_idx)); f.instruction(&I32Const(16)); f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(t_alive)); f.instruction(&LocalGet(t_idx));
+        f.instruction(&I32Const(4)); f.instruction(&I32Mul); f.instruction(&I32Add);
+        f.instruction(&I32Const(0)); f.instruction(&I32Store(mem(0, 2)));
+        f.instruction(&LocalGet(t_idx)); f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&LocalSet(t_idx));
+        f.instruction(&Br(0));
         f.instruction(&End);
-        // olen = map[24]; ocap = map[20]
-        f.instruction(&LocalGet(0));
-        f.instruction(&I32Load(mem(24, 2)));
-        f.instruction(&LocalSet(10));
-        f.instruction(&LocalGet(0));
-        f.instruction(&I32Load(mem(20, 2)));
-        f.instruction(&LocalSet(11));
-        // if olen == ocap → 翻倍扩容
-        f.instruction(&LocalGet(10));
-        f.instruction(&LocalGet(11));
-        f.instruction(&I32Eq);
+        f.instruction(&End);
+        f.instruction(&End);
+        // len = map[24]; cap = map[20]; alive = map[40]; free = map[32]; top = map[36]
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(24, 2))); f.instruction(&LocalSet(t_len));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(20, 2))); f.instruction(&LocalSet(t_cap));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(40, 2))); f.instruction(&LocalSet(t_alive));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(32, 2))); f.instruction(&LocalSet(t_free));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(36, 2))); f.instruction(&LocalSet(t_top));
+        // if len >= cap → 翻倍扩容（ord/alive/free 一并搬迁）
+        f.instruction(&LocalGet(t_len)); f.instruction(&LocalGet(t_cap)); f.instruction(&I32GeU);
         f.instruction(&If(wasm_encoder::BlockType::Empty));
-        f.instruction(&LocalGet(11));
-        f.instruction(&I32Const(2));
-        f.instruction(&I32Mul);
-        f.instruction(&LocalSet(13));
-        f.instruction(&LocalGet(13));
-        f.instruction(&I32Const(8));
-        f.instruction(&I32Mul);
-        f.instruction(&Call(alloc_idx));
-        f.instruction(&LocalSet(12));
-        // memory.copy(nptr, ord, olen*8)
-        f.instruction(&LocalGet(12));
-        f.instruction(&LocalGet(9));
-        f.instruction(&LocalGet(10));
-        f.instruction(&I32Const(8));
-        f.instruction(&I32Mul);
+        f.instruction(&LocalGet(t_cap)); f.instruction(&I32Const(2)); f.instruction(&I32Mul); f.instruction(&LocalSet(t_cap));
+        // new ord = alloc(cap*8); memory.copy(new, ord, len*8)
+        f.instruction(&LocalGet(t_cap)); f.instruction(&I32Const(8)); f.instruction(&I32Mul);
+        f.instruction(&Call(alloc_idx)); f.instruction(&LocalSet(t_tmp));
+        f.instruction(&LocalGet(t_tmp)); f.instruction(&LocalGet(t_ord));
+        f.instruction(&LocalGet(t_len)); f.instruction(&I32Const(8)); f.instruction(&I32Mul);
         f.instruction(&MemoryCopy { src_mem: 0, dst_mem: 0 });
-        f.instruction(&LocalGet(0));
-        f.instruction(&LocalGet(12));
-        f.instruction(&I32Store(mem(16, 2)));
-        f.instruction(&LocalGet(0));
-        f.instruction(&LocalGet(13));
-        f.instruction(&I32Store(mem(20, 2)));
-        f.instruction(&LocalGet(12));
-        f.instruction(&LocalSet(9));
+        f.instruction(&LocalGet(0)); f.instruction(&LocalGet(t_tmp)); f.instruction(&I32Store(mem(16, 2)));
+        f.instruction(&LocalGet(0)); f.instruction(&LocalGet(t_cap)); f.instruction(&I32Store(mem(20, 2)));
+        f.instruction(&LocalGet(t_tmp)); f.instruction(&LocalSet(t_ord));
+        // new alive（i32/槽）= alloc(cap*4)；清零后拷贝旧槽数*4 字节
+        f.instruction(&LocalGet(t_cap)); f.instruction(&I32Const(4)); f.instruction(&I32Mul);
+        f.instruction(&Call(alloc_idx)); f.instruction(&LocalSet(t_tmp));
+        f.instruction(&I32Const(0)); f.instruction(&LocalSet(t_idx));
+        f.instruction(&Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(t_idx)); f.instruction(&LocalGet(t_cap)); f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(t_tmp)); f.instruction(&LocalGet(t_idx));
+        f.instruction(&I32Const(4)); f.instruction(&I32Mul); f.instruction(&I32Add);
+        f.instruction(&I32Const(0)); f.instruction(&I32Store(mem(0, 2)));
+        f.instruction(&LocalGet(t_idx)); f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&LocalSet(t_idx));
+        f.instruction(&Br(0));
         f.instruction(&End);
-        // ord[olen] = key
-        f.instruction(&LocalGet(9));
-        f.instruction(&LocalGet(10));
-        f.instruction(&I32Const(8));
-        f.instruction(&I32Mul);
-        f.instruction(&I32Add);
+        f.instruction(&End);
+        f.instruction(&LocalGet(t_tmp)); f.instruction(&LocalGet(t_alive));
+        f.instruction(&LocalGet(t_cap)); f.instruction(&I32Const(2)); f.instruction(&I32Mul);
+        f.instruction(&MemoryCopy { src_mem: 0, dst_mem: 0 });
+        f.instruction(&LocalGet(0)); f.instruction(&LocalGet(t_tmp)); f.instruction(&I32Store(mem(40, 2)));
+        f.instruction(&LocalGet(t_tmp)); f.instruction(&LocalSet(t_alive));
+        // new free = alloc(cap*4); memory.copy(new, free, top*4)
+        f.instruction(&LocalGet(t_cap)); f.instruction(&I32Const(4)); f.instruction(&I32Mul);
+        f.instruction(&Call(alloc_idx)); f.instruction(&LocalSet(t_tmp));
+        f.instruction(&LocalGet(t_tmp)); f.instruction(&LocalGet(t_free));
+        f.instruction(&LocalGet(t_top)); f.instruction(&I32Const(4)); f.instruction(&I32Mul);
+        f.instruction(&MemoryCopy { src_mem: 0, dst_mem: 0 });
+        f.instruction(&LocalGet(0)); f.instruction(&LocalGet(t_tmp)); f.instruction(&I32Store(mem(32, 2)));
+        f.instruction(&LocalGet(t_tmp)); f.instruction(&LocalSet(t_free));
+        f.instruction(&End);
+        // 空闲槽栈非空 → LIFO 复用；否则追加到表尾
+        f.instruction(&LocalGet(t_top)); f.instruction(&I32Const(0)); f.instruction(&I32GtU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(t_top)); f.instruction(&I32Const(1)); f.instruction(&I32Sub); f.instruction(&LocalSet(t_top));
+        f.instruction(&LocalGet(0)); f.instruction(&LocalGet(t_top)); f.instruction(&I32Store(mem(36, 2)));
+        f.instruction(&LocalGet(t_free)); f.instruction(&LocalGet(t_top)); f.instruction(&I32Const(4)); f.instruction(&I32Mul);
+        f.instruction(&I32Add); f.instruction(&I32Load(mem(0, 2))); f.instruction(&LocalSet(t_idx));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(t_len)); f.instruction(&LocalSet(t_idx));
+        f.instruction(&LocalGet(0)); f.instruction(&LocalGet(t_len));
+        f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&I32Store(mem(24, 2)));
+        f.instruction(&End);
+        // ord[idx] = key
+        f.instruction(&LocalGet(t_ord)); f.instruction(&LocalGet(t_idx));
+        f.instruction(&I32Const(8)); f.instruction(&I32Mul); f.instruction(&I32Add);
         f.instruction(&LocalGet(1));
         if key_is_str {
             f.instruction(&I64ExtendI32U);
         }
         f.instruction(&I64Store(mem(0, 3)));
-        // map[24] = olen + 1
+        // alive[idx] = 1（i32/槽）
+        f.instruction(&LocalGet(t_alive)); f.instruction(&LocalGet(t_idx));
+        f.instruction(&I32Const(4)); f.instruction(&I32Mul); f.instruction(&I32Add);
+        f.instruction(&I32Const(1)); f.instruction(&I32Store(mem(0, 2)));
+    }
+
+    /// w230a：HashMap 插入序键表删除 —— 在 [0, ord len) 中定位存活且与 key
+    /// 相等的槽，置存活字节 0 并把槽号压入空闲栈（LIFO 复用），与 cjc 的
+    /// remove 后重插位置一致。约定 local0=map、local1=key；`base`..`base+7` 为
+    /// 8 个连续 i32 临时局部（0=ord 1=len 2=i 3=alive 4=free 5=top 6=addr 7=tmp）。
+    fn emit_hashmap_ord_recycle(
+        f: &mut wasm_encoder::Function,
+        key_is_i32: bool,
+        cmp: HashsetOrdCmp,
+        base: u32,
+    ) {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let (t_ord, t_len, t_i, t_alive, t_free, t_top, t_addr, t_tmp) =
+            (base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7);
+        // ord = map[16]；未分配则无可回收槽
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(16, 2))); f.instruction(&LocalSet(t_ord));
+        f.instruction(&Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(t_ord)); f.instruction(&I32Eqz); f.instruction(&BrIf(0));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(24, 2))); f.instruction(&LocalSet(t_len));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(40, 2))); f.instruction(&LocalSet(t_alive));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(32, 2))); f.instruction(&LocalSet(t_free));
+        f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(36, 2))); f.instruction(&LocalSet(t_top));
+        f.instruction(&I32Const(0)); f.instruction(&LocalSet(t_i));
+        f.instruction(&Block(wasm_encoder::BlockType::Empty));
+        f.instruction(&Loop(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(t_i)); f.instruction(&LocalGet(t_len)); f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // if alive[i] != 0 且 eq(ord[i], key) → 回收
+        f.instruction(&LocalGet(t_alive)); f.instruction(&LocalGet(t_i));
+        f.instruction(&I32Const(4)); f.instruction(&I32Mul); f.instruction(&I32Add);
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(t_ord)); f.instruction(&LocalGet(t_i));
+        f.instruction(&I32Const(8)); f.instruction(&I32Mul); f.instruction(&I32Add);
+        f.instruction(&LocalSet(t_addr));
+        f.instruction(&LocalGet(t_addr)); f.instruction(&I64Load(mem(0, 3)));
+        match cmp {
+            HashsetOrdCmp::I64 => {
+                f.instruction(&LocalGet(1));
+                f.instruction(&I64Eq);
+            }
+            HashsetOrdCmp::Str(str_eq_idx) => {
+                f.instruction(&I32WrapI64);
+                f.instruction(&LocalGet(1));
+                if key_is_i32 {
+                } else {
+                    f.instruction(&I32WrapI64);
+                }
+                f.instruction(&Call(str_eq_idx));
+            }
+            HashsetOrdCmp::Struct { eq_ty, eq_local } => {
+                f.instruction(&I32WrapI64);
+                f.instruction(&LocalGet(1));
+                if key_is_i32 {
+                } else {
+                    f.instruction(&I32WrapI64);
+                }
+                f.instruction(&LocalGet(eq_local));
+                f.instruction(&CallIndirect { type_index: eq_ty, table_index: 0 });
+            }
+        }
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        {
+            // alive[i] = 0（i32/槽）；free[top] = i；top++；map[36] = top
+            f.instruction(&LocalGet(t_alive)); f.instruction(&LocalGet(t_i));
+            f.instruction(&I32Const(4)); f.instruction(&I32Mul); f.instruction(&I32Add);
+            f.instruction(&I32Const(0)); f.instruction(&I32Store(mem(0, 2)));
+            f.instruction(&LocalGet(t_free)); f.instruction(&LocalGet(t_top));
+            f.instruction(&I32Const(4)); f.instruction(&I32Mul); f.instruction(&I32Add);
+            f.instruction(&LocalGet(t_i)); f.instruction(&I32Store(mem(0, 2)));
+            f.instruction(&LocalGet(t_top)); f.instruction(&I32Const(1)); f.instruction(&I32Add);
+            f.instruction(&LocalSet(t_top));
+            f.instruction(&LocalGet(0)); f.instruction(&LocalGet(t_top)); f.instruction(&I32Store(mem(36, 2)));
+            f.instruction(&Br(3));
+        }
+        f.instruction(&End);
+        f.instruction(&End);
+        // i++
+        f.instruction(&LocalGet(t_i)); f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&LocalSet(t_i));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+    }
+
+    /// w230a：新键/新元素插入后按 cjc 1.0.5 规则增长集合的**逻辑容量**
+    /// （头部 offset 44）。cjc 实测 HashMap/HashSet 在元素数超过当前容量时
+    /// 容量按 1.5x 增长（16→24→36→54→81→121→181→271…，即 cap += cap/2，
+    /// 整数下取整），与内部桶数（offset 4）解耦。调用方须保证 local 0 为对象
+    /// 指针，且仅在真正新增元素后调用（更新已有键不触发增长）。
+    fn emit_logical_cap_grow(&self, f: &mut wasm_encoder::Function) {
+        use wasm_encoder::Instruction::*;
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        // if size(u32) > cap(u32) { cap = cap + cap/2 }
         f.instruction(&LocalGet(0));
-        f.instruction(&LocalGet(10));
+        f.instruction(&I32Load(mem(0, 2)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(44, 2)));
+        f.instruction(&I32GtU);
+        f.instruction(&If(wasm_encoder::BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(44, 2)));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(mem(44, 2)));
         f.instruction(&I32Const(1));
+        f.instruction(&I32ShrU);
         f.instruction(&I32Add);
-        f.instruction(&I32Store(mem(24, 2)));
+        f.instruction(&I32Store(mem(44, 2)));
+        f.instruction(&End);
     }
 
     fn emit_hashmap_put(&self) -> wasm_encoder::Function {
@@ -12086,6 +12238,7 @@ impl CHIRCodeGen {
             (1, ValType::I32), (1, ValType::I32), (1, ValType::I32),
             (1, ValType::I32), (1, ValType::I32), (1, ValType::I32),
             (1, ValType::I32), (1, ValType::I32), (1, ValType::I32),
+            (1, ValType::I32), (1, ValType::I32),
         ]);
         // w59b：插入前按需扩容（负载因子 ≥ 0.75 时桶数翻倍 + rehash）。
         f.instruction(&Instruction::LocalGet(0));
@@ -12148,7 +12301,9 @@ impl CHIRCodeGen {
                 f.instruction(&Instruction::I32Add);
                 f.instruction(&Instruction::I32Store(mem(12, 2)));
                 // w69d：新键 → 记录插入序
-                self.emit_hashmap_ord_append(&mut f, false);
+                self.emit_hashmap_ord_append(&mut f, false, 9);
+                // w230a：新键使 size 超过逻辑容量时按 1.5x 增长（对齐 cjc）。
+                self.emit_logical_cap_grow(&mut f);
                 f.instruction(&Instruction::Br(2));
             }
             f.instruction(&Instruction::End);
@@ -12341,9 +12496,9 @@ impl CHIRCodeGen {
         // 直到遇到原本就空的桶为止，从而闭合探测链。put/get/contains 无需改动。
         // params 0=map(i32),1=key(i64)；locals:
         //   2=cap 3=buckets 4=idx 5=probes 6=addr/kaddr 7=k 8=p 9=tmpidx (i32)
-        //   10=res 11=key2 12=val2 (i64)
+        //   10=res 11=key2 12=val2 (i64)；13..20=插入序槽回收助手临时局部。
         let mut f = wasm_encoder::Function::new(vec![
-            (8, ValType::I32), (3, ValType::I64),
+            (8, ValType::I32), (3, ValType::I64), (8, ValType::I32),
         ]);
         // cap / buckets
         emit(&mut f, &[
@@ -12397,6 +12552,8 @@ impl CHIRCodeGen {
                     // k = (idx+1) % cap
                     LocalGet(4), I32Const(1), I32Add, LocalGet(2), I32RemU, LocalSet(7),
                 ]);
+                // w230a：把被删键的插入序槽压入空闲栈（LIFO 复用，对齐 cjc）。
+                Self::emit_hashmap_ord_recycle(&mut f, false, HashsetOrdCmp::I64, 13);
                 // 回填扫描
                 emit(&mut f, &[Block(wasm_encoder::BlockType::Empty)]); // SHIFT_OUT
                 emit(&mut f, &[Loop(wasm_encoder::BlockType::Empty)]);  // SHIFT_LOOP
@@ -12629,6 +12786,8 @@ impl CHIRCodeGen {
                 f.instruction(&Instruction::I32Store(mem(0, 2)));
                 // w99b（NFC5）：新增元素记入插入序表（空闲槽 LIFO 复用）。
                 self.emit_hashset_ord_append(&mut f, false, 8);
+                // w230a：新增元素使 size 超过逻辑容量时按 1.5x 增长（对齐 cjc）。
+                self.emit_logical_cap_grow(&mut f);
                 f.instruction(&Instruction::Br(2));
             }
             f.instruction(&Instruction::End);
@@ -13116,6 +13275,8 @@ impl CHIRCodeGen {
                 f.instruction(&I32Store(mem(0, 2)));
                 // w96a（NF22）：新元素追加到插入序表（cjc 迭代/ toArray/ clone 顺序）。
                 self.emit_hashset_ord_append(&mut f, true, 11);
+                // w230a：新增元素使 size 超过逻辑容量时按 1.5x 增长（对齐 cjc）。
+                self.emit_logical_cap_grow(&mut f);
                 f.instruction(&Br(2));
             }
             f.instruction(&End);
@@ -13890,9 +14051,9 @@ impl CHIRCodeGen {
         // String 键探测链被留洞截断。删除后把后续桶按 home 重新落位直到链尾空桶。
         // params 0=map(i32),1=key(i32)；locals:
         //   2=cap 3=buckets 4=idx 5=probes 6=addr/kaddr 7=k 8=p 9=tmpidx (i32)
-        //   10=res 11=key2 12=val2 13=h (i64)
+        //   10=res 11=key2 12=val2 13=h (i64)；14..21=插入序槽回收助手临时局部。
         let mut f = wasm_encoder::Function::new(vec![
-            (8, ValType::I32), (4, ValType::I64),
+            (8, ValType::I32), (4, ValType::I64), (8, ValType::I32),
         ]);
         emit(&mut f, &[
             LocalGet(0), I32Load(mem(4, 2)), LocalSet(2),
@@ -13937,6 +14098,8 @@ impl CHIRCodeGen {
                     I32Const(1), I32Add, I32Store(mem(12, 2)),
                     LocalGet(4), I32Const(1), I32Add, LocalGet(2), I32RemU, LocalSet(7),
                 ]);
+                // w230a：把被删键的插入序槽压入空闲栈（LIFO 复用，对齐 cjc）。
+                Self::emit_hashmap_ord_recycle(&mut f, true, HashsetOrdCmp::Str(str_eq_idx), 14);
                 emit(&mut f, &[Block(wasm_encoder::BlockType::Empty)]); // SHIFT_OUT
                 emit(&mut f, &[Loop(wasm_encoder::BlockType::Empty)]);  // SHIFT_LOOP
                 {
@@ -14408,7 +14571,7 @@ impl CHIRCodeGen {
         // params 0=map,1=key,2=val; locals 3=cap,4=buckets,5=hash,6=idx,7=addr (i32); 8=h(i64)
         // w69d 追加 i32 局部 9..14 供插入序键表使用。
         let mut f = wasm_encoder::Function::new(vec![
-            (5, ValType::I32), (1, ValType::I64), (6, ValType::I32),
+            (5, ValType::I32), (1, ValType::I64), (8, ValType::I32),
         ]);
         // w59b：插入前按需扩容（负载因子 ≥ 0.75 时桶数翻倍并按内容哈希 rehash）。
         f.instruction(&LocalGet(0));
@@ -14479,7 +14642,9 @@ impl CHIRCodeGen {
                 f.instruction(&I32Add);
                 f.instruction(&I32Store(mem(12, 2)));
                 // w69d：新键 → 记录插入序（键为 i32 指针）
-                self.emit_hashmap_ord_append(&mut f, true);
+                self.emit_hashmap_ord_append(&mut f, true, 9);
+                // w230a：新键使 size 超过逻辑容量时按 1.5x 增长（对齐 cjc）。
+                self.emit_logical_cap_grow(&mut f);
                 f.instruction(&Br(2)); // break
             }
             f.instruction(&End);
@@ -18993,6 +19158,8 @@ impl CHIRCodeGen {
                 f.instruction(&I32Store(mem(0, 2)));
                 // w94a：新元素追加到插入序表（cjc 迭代顺序）
                 self.emit_hashset_ord_append(&mut f, false, 14);
+                // w230a：新增元素使 size 超过逻辑容量时按 1.5x 增长（对齐 cjc）。
+                self.emit_logical_cap_grow(&mut f);
                 f.instruction(&I32Const(1));
                 f.instruction(&Return);
             }
@@ -19108,6 +19275,7 @@ impl CHIRCodeGen {
         // 形参槽 5 承载以保持 6..14 不变；15=桶内存键哈希(i64)；16=hash_fn 拷贝(i32)。
         let mut f = wasm_encoder::Function::new(vec![
             (9, ValType::I32), (1, ValType::I64), (1, ValType::I32),
+            (8, ValType::I32),
         ]);
         f.instruction(&LocalGet(5)); f.instruction(&LocalSet(16));
         // 负载因子扩容
@@ -19178,7 +19346,9 @@ impl CHIRCodeGen {
                 f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&I32Store(mem(0, 2)));
                 f.instruction(&LocalGet(0)); f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(12, 2)));
                 f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&I32Store(mem(12, 2)));
-                self.emit_hashmap_ord_append(&mut f, false);
+                self.emit_hashmap_ord_append(&mut f, false, 17);
+                // w230a：新键使 size 超过逻辑容量时按 1.5x 增长（对齐 cjc）。
+                self.emit_logical_cap_grow(&mut f);
                 f.instruction(&Return);
             }
             f.instruction(&End);
@@ -19200,7 +19370,10 @@ impl CHIRCodeGen {
         let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
         let eq_ty = self.find_or_create_func_type_idx(&[ValType::I32, ValType::I32], &[ValType::I32]);
         // params 0=map,1=key,2=eq；locals 3=cap,4=buckets,5=i,6=entry (i32)，7=res (i64)
-        let mut f = wasm_encoder::Function::new(vec![(4, ValType::I32), (1, ValType::I64)]);
+        // w230a：8..15=插入序槽回收助手临时局部（追加于 i64 之后以保持既有编号）。
+        let mut f = wasm_encoder::Function::new(vec![
+            (4, ValType::I32), (1, ValType::I64), (8, ValType::I32),
+        ]);
         f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(4, 2))); f.instruction(&LocalSet(3));
         f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(8, 2))); f.instruction(&LocalSet(4));
         f.instruction(&I32Const(0)); f.instruction(&LocalSet(5));
@@ -19229,6 +19402,11 @@ impl CHIRCodeGen {
                         f.instruction(&I32Const(1)); f.instruction(&I32Sub); f.instruction(&I32Store(mem(0, 2)));
                         f.instruction(&LocalGet(0)); f.instruction(&LocalGet(0)); f.instruction(&I32Load(mem(12, 2)));
                         f.instruction(&I32Const(1)); f.instruction(&I32Add); f.instruction(&I32Store(mem(12, 2)));
+                        // w230a：回收被删键的插入序槽（LIFO，对齐 cjc）。
+                        Self::emit_hashmap_ord_recycle(
+                            &mut f, false,
+                            HashsetOrdCmp::Struct { eq_ty, eq_local: 2 }, 8,
+                        );
                         f.instruction(&LocalGet(7));
                         f.instruction(&Return);
                     } else {

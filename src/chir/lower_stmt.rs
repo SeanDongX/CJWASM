@@ -1111,12 +1111,19 @@ impl<'a> LoweringContext<'a> {
                         // w84b(D3/D4)：LinkedList/ArrayStack 以 ArrayList 运行时布局
                         // 表示（len@0、data_ptr@8、i64 槽），按同一路径迭代；此前
                         // 落入原生数组迭代，把头部/指针字段当作元素读出垃圾。
+                        // w230a：ArrayDeque/ArrayQueue 同样以 ArrayList 布局表示
+                        // （len@0/cap@4/data@8）。此前未纳入本分支 → 落默认数组
+                        // 迭代，把头部/指针字段当元素读出垃圾值（for-in 得垃圾）。
+                        // ArrayStack 的 for-in 语义为栈顶→栈底（对齐其 iterator()/
+                        // toArray），故 rev=true。
                         Some(crate::ast::Type::Struct(n, a))
-                            if n == "ArrayList" || n == "LinkedList" || n == "ArrayStack" =>
+                            if n == "ArrayList" || n == "LinkedList" || n == "ArrayStack"
+                                || n == "ArrayDeque" || n == "ArrayQueue" =>
                         {
                             let elem = a.first().cloned().unwrap_or(crate::ast::Type::Int64);
+                            let rev = n == "ArrayStack";
                             let list_chir = self.lower_expr(iterable)?;
-                            let stmt = self.lower_for_arraylist(var, list_chir, elem, body)?;
+                            let stmt = self.lower_for_arraylist(var, list_chir, elem, body, rev)?;
                             return Ok(stmt);
                         }
                         _ => {}
@@ -3853,6 +3860,10 @@ impl<'a> LoweringContext<'a> {
         let map_local = self.alloc_local_typed(format!("__for_map_{}", var), ValType::I32);
         let ord_local = self.alloc_local_typed(format!("__for_ord_{}", var), ValType::I32);
         let len_local = self.alloc_local_typed(format!("__for_olen_{}", var), ValType::I32);
+        // w230a：插入序槽存活表指针（map[40]，i32/槽）。for-in 以存活位而非
+        // 键存在性判定是否访问该槽 —— remove 后重插可能落入不同空闲槽，旧槽
+        // 仍保存相同键值，按 contains 判定会把同一个键访问两次。
+        let alive_local = self.alloc_local_typed(format!("__for_alive_{}", var), ValType::I32);
         let idx_local = self.alloc_local_typed(format!("__for_bidx_{}", var), ValType::I32);
         let tuple_local = self.alloc_local_typed(var.to_string(), ValType::I32);
         let line_local = self.alloc_local_typed(format!("__for_line_{}", var), ValType::I32);
@@ -3989,9 +4000,22 @@ impl<'a> LoweringContext<'a> {
         let tuple_let = CHIRStmt::Let { local_idx: tuple_local, value: tuple_new };
 
         body_block.stmts.insert(0, tuple_let);
+        // w230a：以槽存活位（alive[idx]!=0）判定是否访问该插入序槽。
+        let alive_cond = {
+            let addr = add32(l32(alive_local), mul32(l32(idx_local), i32c(4)));
+            let v = load32(addr, 0);
+            CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::NotEq,
+                    left: Box::new(v),
+                    right: Box::new(i32c(0)),
+                },
+                crate::ast::Type::Bool, ValType::I32,
+            )
+        };
         let if_expr = CHIRExpr::new(
             CHIRExprKind::If {
-                cond: Box::new(contains_call),
+                cond: Box::new(alive_cond),
                 then_block: body_block,
                 else_block: Some(CHIRBlock { stmts: vec![], result: None }),
             },
@@ -4018,6 +4042,7 @@ impl<'a> LoweringContext<'a> {
             },
             CHIRStmt::Let { local_idx: ord_local, value: load32(l32(map_local), 16) },
             CHIRStmt::Let { local_idx: len_local, value: load32(l32(map_local), 24) },
+            CHIRStmt::Let { local_idx: alive_local, value: load32(l32(map_local), 40) },
             CHIRStmt::Let { local_idx: mod_local, value: load32(l32(map_local), 12) },
             CHIRStmt::Let { local_idx: idx_local, value: i32c(0) },
             CHIRStmt::While { cond, body: while_body },
@@ -5015,6 +5040,7 @@ impl<'a> LoweringContext<'a> {
         list_chir: crate::chir::CHIRExpr,
         elem_ty: crate::ast::Type,
         body: &[Stmt],
+        rev: bool,
     ) -> Result<CHIRStmt, String> {
         use crate::chir::{CHIRExpr, CHIRExprKind, CHIRStmt, CHIRLValue, CHIRBlock};
         use wasm_encoder::ValType;
@@ -5058,6 +5084,10 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Binary { op: crate::ast::BinOp::Mul, left: Box::new(a), right: Box::new(b) },
             crate::ast::Type::Int32, ValType::I32,
         );
+        let sub32 = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Sub, left: Box::new(a), right: Box::new(b) },
+            crate::ast::Type::Int32, ValType::I32,
+        );
         let load32 = |p: CHIRExpr, off: u32| CHIRExpr::new(
             CHIRExprKind::Load { ptr: Box::new(p), offset: off, align: 2 },
             crate::ast::Type::Int32, ValType::I32,
@@ -5066,7 +5096,14 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Load { ptr: Box::new(p), offset: off, align: 3 },
             crate::ast::Type::Int64, ValType::I64,
         );
-        let elem_addr = add32(l32(data_local), mul32(l32(idx_local), i32c(8)));
+        // w230a：rev（ArrayStack 自顶向下）时物理槽位 = len-1-idx，循环下标仍
+        // 从 0 递增，保持自增/continue 的既有语义。
+        let slot_idx = if rev {
+            sub32(sub32(l32(len_local), i32c(1)), l32(idx_local))
+        } else {
+            l32(idx_local)
+        };
+        let elem_addr = add32(l32(data_local), mul32(slot_idx, i32c(8)));
         let slot = load64(elem_addr, 0);
         let elem_val = self.collection_slot_to_value(slot, &elem_ty);
         let elem_let = CHIRStmt::Let { local_idx: elem_local, value: elem_val };
@@ -5968,7 +6005,7 @@ mod tests {
     #[test]
     fn test_lower_for_hashmap_iteration() {
         // w61a：Map 迭代降级为桶扫描循环 + modCount 校验
-        // （map/line/cap/buckets/mod/idx/while/if，共 8 条语句）。
+        // （map/line/ord/len/alive/mod/idx/while/if，共 9 条语句；w230a 新增 alive 指针载入）。
         let type_ctx = TypeInferenceContext::new();
         let fi = HashMap::new(); let fp = HashMap::new();
         let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
@@ -5985,7 +6022,7 @@ mod tests {
         let chir = ctx.lower_stmt(&stmt).unwrap();
         let CHIRStmt::Expr(block_expr) = chir else { panic!("期望 Block 语句") };
         let crate::chir::CHIRExprKind::Block(block) = block_expr.kind else { panic!("期望 Block") };
-        assert_eq!(block.stmts.len(), 8);
+        assert_eq!(block.stmts.len(), 9);
         assert!(block.stmts.iter().any(|s| matches!(s, CHIRStmt::While { .. })));
         assert!(matches!(block.stmts.last(), Some(CHIRStmt::Expr(_))));
     }
