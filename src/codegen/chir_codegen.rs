@@ -278,6 +278,8 @@ const RT_TREEMAP_TO_ARRAY: &str = "__treemap_to_array";
 const RT_TREEMAP_CLONE: &str = "__treemap_clone";
 const RT_TREEMAP_EQ: &str = "__treemap_eq";
 const RT_TREEMAP_CLEAR: &str = "__treemap_clear";
+// w234a：ArrayQueue/ArrayDeque 追加——cjc 在 size 达到容量时即扩容（1.5x）。
+const RT_ARRAYQUEUE_APPEND: &str = "__arrayqueue_append";
 const RT_HASHMAP_NEW: &str = "__hashmap_new";
 const RT_HASHMAP_PUT: &str = "__hashmap_put";
 const RT_HASHMAP_GET: &str = "__hashmap_get";
@@ -508,6 +510,8 @@ const RT_NAMES: &[&str] = &[
     RT_TREEMAP_ADD, RT_TREEMAP_GET, RT_TREEMAP_CONTAINS, RT_TREEMAP_REMOVE,
     RT_TREEMAP_KEY_AT, RT_TREEMAP_VAL_AT, RT_TREEMAP_TO_ARRAY,
     RT_TREEMAP_CLONE, RT_TREEMAP_EQ, RT_TREEMAP_CLEAR,
+    // w234a：ArrayQueue/ArrayDeque 追加（size 达到容量即扩容；追加于末尾；lower.rs 镜像须同步）
+    RT_ARRAYQUEUE_APPEND,
 ];
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
@@ -1577,6 +1581,8 @@ impl CHIRCodeGen {
             (RT_TREEMAP_CLONE, vec![ValType::I32]),
             (RT_TREEMAP_EQ, vec![ValType::I32, ValType::I32]),
             (RT_TREEMAP_CLEAR, vec![ValType::I32]),
+            // w234a：ArrayQueue/ArrayDeque 追加 (map, val) → ()
+            (RT_ARRAYQUEUE_APPEND, vec![ValType::I32, ValType::I64]),
         ] {
             if let Some(&idx) = self.func_indices.get(name) {
                 self.func_param_types.insert(idx, params);
@@ -2612,6 +2618,10 @@ impl CHIRCodeGen {
         // __treemap_clear (map: i32) -> ()
         functions.function(ty_i32_void);
         rt_type_indices.push(ty_i32_void);
+        // ── w234a：ArrayQueue/ArrayDeque 追加（顺序须与 RT_NAMES 尾部一致）──
+        // __arrayqueue_append (list: i32, val: i64) -> ()（复用 ty_reserve 的签名）
+        functions.function(ty_reserve);
+        rt_type_indices.push(ty_reserve);
         rt_type_indices
     }
 
@@ -2929,6 +2939,8 @@ impl CHIRCodeGen {
         codes.function(&self.emit_treemap_clone());
         codes.function(&self.emit_treemap_eq());
         codes.function(&self.emit_treemap_clear());
+        // ── w234a：ArrayQueue/ArrayDeque 追加（顺序须与 RT_NAMES 尾部一致）──
+        codes.function(&self.emit_arrayqueue_append());
     }
 
     // ── w231a：TreeMap/TreeSet 运行时助手 ────────────────────────────────
@@ -12165,6 +12177,124 @@ impl CHIRCodeGen {
         f.instruction(&Instruction::I32Add);
         f.instruction(&Instruction::I32Store(mem(0, 2)));
         // w76c（D9）：结构修改 modCount++（迭代期间并发修改检测）。
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Load(mem(12, 2)));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I32Store(mem(12, 2)));
+        f.instruction(&Instruction::End);
+        f
+    }
+
+    /// w234a：`__arrayqueue_append(list: i32, val: i64) -> ()`。
+    /// 与 `__arraylist_append` 相同布局，但扩容时机对齐 cjc 1.0.5 的
+    /// ArrayQueue/ArrayDeque：在「追加后 size 达到容量」时立即扩容
+    /// （条件 len+1 >= cap，1.5x：8→12→18→27），而 ArrayList/ArrayStack 是
+    /// 下一次插入前才扩容。其余（写槽、len++、modCount++）保持一致。
+    fn emit_arrayqueue_append(&self) -> wasm_encoder::Function {
+        let mem = |o: u64, a: u32| MemArg { offset: o, align: a, memory_index: 0 };
+        let alloc_idx = self.func_indices[RT_ALLOC];
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32), (1, ValType::I32), (1, ValType::I32),
+            (1, ValType::I32), (1, ValType::I32), (1, ValType::I32),
+        ]);
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Load(mem(0, 2)));
+        f.instruction(&Instruction::LocalSet(2)); // len
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Load(mem(4, 2)));
+        f.instruction(&Instruction::LocalSet(3)); // cap
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Load(mem(8, 2)));
+        f.instruction(&Instruction::LocalSet(4)); // data
+        // if (len + 1) >= cap { grow }
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::I32GeU);
+        f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+        {
+            // newcap = cap + cap/2
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32ShrU);
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(5));
+            // if newcap < len+1 { newcap = len+1 }
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::I32LtU);
+            f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(5));
+            f.instruction(&Instruction::End);
+            // newdata = alloc(newcap * 8)
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::I32Mul);
+            f.instruction(&Instruction::Call(alloc_idx));
+            f.instruction(&Instruction::LocalSet(6));
+            // copy i in 0..len
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::LocalSet(7));
+            f.instruction(&Instruction::Block(wasm_encoder::BlockType::Empty));
+            f.instruction(&Instruction::Loop(wasm_encoder::BlockType::Empty));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32GeU);
+            f.instruction(&Instruction::BrIf(1));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::I32Mul);
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalGet(4));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I32Const(8));
+            f.instruction(&Instruction::I32Mul);
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::I64Load(mem(0, 3)));
+            f.instruction(&Instruction::I64Store(mem(0, 3)));
+            f.instruction(&Instruction::LocalGet(7));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Add);
+            f.instruction(&Instruction::LocalSet(7));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
+            // header.cap = newcap; header.data = newdata
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::LocalGet(5));
+            f.instruction(&Instruction::I32Store(mem(4, 2)));
+            f.instruction(&Instruction::LocalGet(0));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::I32Store(mem(8, 2)));
+            f.instruction(&Instruction::LocalGet(6));
+            f.instruction(&Instruction::LocalSet(4));
+        }
+        f.instruction(&Instruction::End);
+        // data[len] = val
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(8));
+        f.instruction(&Instruction::I32Mul);
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I64Store(mem(0, 3)));
+        // header.len = len + 1
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Const(1));
+        f.instruction(&Instruction::I32Add);
+        f.instruction(&Instruction::I32Store(mem(0, 2)));
+        // modCount++
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::LocalGet(0));
         f.instruction(&Instruction::I32Load(mem(12, 2)));

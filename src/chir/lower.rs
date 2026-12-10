@@ -2882,6 +2882,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__treemap_add", "__treemap_get", "__treemap_contains", "__treemap_remove",
         "__treemap_key_at", "__treemap_val_at", "__treemap_to_array",
         "__treemap_clone", "__treemap_eq", "__treemap_clear",
+        // w234a：ArrayQueue/ArrayDeque 追加（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__arrayqueue_append",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
@@ -6129,6 +6131,9 @@ fn builtin_hof_lambda_elem_ty(
         {
             a.first().cloned()
         }
+        // w234a：TreeMap/TreeSet 的 removeIf 谓词首形参为键类型（TreeMap<String,_>
+        // 的谓词 `k` 须按 String 生成闭包签名，否则 call_indirect 失配）。
+        Type::Struct(n, a) if n == "TreeMap" || n == "TreeSet" => a.first().cloned(),
         _ => None,
     }
 }
