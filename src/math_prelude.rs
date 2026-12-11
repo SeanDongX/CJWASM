@@ -33,9 +33,18 @@ fn is_entry(prog: &crate::ast::Program) -> bool {
 
 /// 把选出的前奏函数与扩展并入 `prog`，并在 `attr_meta` 里登记本次注入的名字
 /// （多文件合并时据此去重，见 `dedupe_injected_into`）。
-fn splice_in(prog: &mut crate::ast::Program, mut fns: Vec<crate::ast::Function>, extends: Vec<crate::ast::ExtendDef>) {
+fn splice_in(
+    prog: &mut crate::ast::Program,
+    mut fns: Vec<crate::ast::Function>,
+    extends: Vec<crate::ast::ExtendDef>,
+    classes: Vec<crate::ast::ClassDef>,
+    enums: Vec<crate::ast::EnumDef>,
+) {
     for f in &fns {
         prog.attr_meta.math_prelude_fns.insert(f.name.clone());
+        prog.attr_meta
+            .math_prelude_fn_sigs
+            .insert(fn_signature(f.name.as_str(), f));
     }
     for e in &extends {
         for m in &e.methods {
@@ -45,8 +54,22 @@ fn splice_in(prog: &mut crate::ast::Program, mut fns: Vec<crate::ast::Function>,
                 .insert((e.target_type.clone(), short));
         }
     }
+    // w244a：注入的类型（BigInt 类 / OverflowStrategy 枚举）同样登记一个标记，
+    // 多文件合并时每个类型只保留首次出现的一份（见 dedupe_injected_into）。
+    for c in &classes {
+        prog.attr_meta
+            .math_prelude_members
+            .insert((c.name.clone(), "__class".to_string()));
+    }
+    for e in &enums {
+        prog.attr_meta
+            .math_prelude_members
+            .insert((e.name.clone(), "__enum".to_string()));
+    }
     prog.functions.splice(0..0, std::mem::take(&mut fns));
     prog.extends.extend(extends);
+    prog.classes.extend(classes);
+    prog.enums.extend(enums);
 }
 
 /// 去掉重复注入的数学前奏：只处理本程序登记为「注入过」的函数与扩展成员，
@@ -61,13 +84,37 @@ pub fn dedupe_injected_into(
     // 与用户自己的同名函数。
     let injected_fns = program.attr_meta.math_prelude_fns.clone();
     let injected_members = program.attr_meta.math_prelude_members.clone();
+    // 按完整签名去重：同一文件里同名不同形参的重载（gcd、countOnes 等）各是一份，
+    // 只有「另一个文件注入的同一签名」才是重复。
     program.functions.retain(|f| {
         if injected_fns.contains(&f.name) {
-            seen_fns.insert(f.name.clone())
+            seen_fns.insert(fn_signature(f.name.as_str(), f))
         } else {
             true
         }
     });
+    // w244a：注入的类/枚举（BigInt / OverflowStrategy）每份只保留首次出现。
+    let injected_bigint = injected_members.contains(&("BigInt".to_string(), "__class".to_string()));
+    if injected_bigint {
+        program.classes.retain(|c| {
+            if c.name == "BigInt" {
+                seen_members.insert(("BigInt".to_string(), "__class".to_string()))
+            } else {
+                true
+            }
+        });
+    }
+    let injected_os = injected_members
+        .contains(&("OverflowStrategy".to_string(), "__enum".to_string()));
+    if injected_os {
+        program.enums.retain(|e| {
+            if e.name == "OverflowStrategy" {
+                seen_members.insert(("OverflowStrategy".to_string(), "__enum".to_string()))
+            } else {
+                true
+            }
+        });
+    }
     let mut drop_ext: Vec<bool> = Vec::with_capacity(program.extends.len());
     for e in program.extends.iter_mut() {
         let had_methods = !e.methods.is_empty();
@@ -93,13 +140,36 @@ pub fn dedupe_injected_into(
     program.extends.retain(|_| !di.next().unwrap_or(false));
 }
 
+/// 函数的完整签名：函数名加各形参类型的调试表示（仅用于区分重载）。
+fn fn_signature(name: &str, f: &crate::ast::Function) -> String {
+    let params: Vec<String> = f.params.iter().map(|p| format!("{:?}", p.ty)).collect();
+    format!("{}({})", name, params.join(","))
+}
+
 /// 注入式前奏带进来的顶层函数：std.regex 与 std.time 的助手以批次前缀命名，
 /// std.math 的函数（含公开名字的 acos、gcd 等）按注入登记表判断。
 pub fn is_injected_fn(program: &crate::ast::Program, name: &str) -> bool {
     name.starts_with("__w236a_")
         || name.starts_with("__w241a_")
         || name.starts_with("__w242_")
+        || name.starts_with("__w244a_")
         || program.attr_meta.math_prelude_fns.contains(name)
+}
+
+/// w244a：函数形参类型是否引用了注入的 BigInt 类型（用于用户已声明 BigInt 时
+/// 跳过依赖它的注入函数，避免与用户类型冲突）。
+fn mentions_bigint(ty: &crate::ast::Type) -> bool {
+    use crate::ast::Type as T;
+    match ty {
+        T::Struct(n, args) => n == "BigInt" || args.iter().any(mentions_bigint),
+        T::Array(e) | T::Option(e) | T::VArray(e, _) => mentions_bigint(e),
+        T::Tuple(ts) => ts.iter().any(mentions_bigint),
+        T::Function { params, ret } => {
+            params.iter().any(mentions_bigint)
+                || ret.as_ref().as_ref().map_or(false, mentions_bigint)
+        }
+        _ => false,
+    }
 }
 
 pub fn dedupe_injected(program: &mut crate::ast::Program) {
@@ -117,14 +187,40 @@ pub fn install(prog: &mut crate::ast::Program) {
         Some(x) => x,
         None => return,
     };
-    // 用户自定义同名函数优先：从注入集中剔除同名项（内部 __w242_ 助手总是保留）。
+    // 用户已声明同名类型时不注入注入式的 BigInt（连同其助手、BigInt 重载与
+    // OverflowStrategy 枚举），避免同一编译单元出现重复类型/冲突重载。
+    let user_has_bigint = prog.classes.iter().any(|c| c.name == "BigInt")
+        || prog.structs.iter().any(|s| s.name == "BigInt")
+        || prog.enums.iter().any(|e| e.name == "BigInt");
+    let user_has_os = prog.enums.iter().any(|e| e.name == "OverflowStrategy");
+    // 用户自定义同名函数优先：从注入集中剔除同名项（内部 __w242_/__w244a_
+    // 助手总是保留）。
     let user_fns: HashSet<String> = prog.functions.iter().map(|f| f.name.clone()).collect();
     let fns: Vec<_> = pre
         .functions
         .into_iter()
-        .filter(|f| f.name.starts_with("__w242_") || !user_fns.contains(&f.name))
+        .filter(|f| {
+            f.name.starts_with("__w242_")
+                || f.name.starts_with("__w244a_")
+                || !user_fns.contains(&f.name)
+        })
+        .filter(|f| {
+            !user_has_bigint
+                || !(f.name.starts_with("__w244a_")
+                    || f.params.iter().any(|p| mentions_bigint(&p.ty)))
+        })
         .collect();
-    splice_in(prog, fns, pre.extends);
+    let classes: Vec<_> = pre
+        .classes
+        .into_iter()
+        .filter(|c| !(user_has_bigint && c.name == "BigInt"))
+        .collect();
+    let enums: Vec<_> = pre
+        .enums
+        .into_iter()
+        .filter(|e| !(user_has_os && e.name == "OverflowStrategy"))
+        .collect();
+    splice_in(prog, fns, pre.extends, classes, enums);
 }
 
 /// 仅注入浮点数 format 的精度助手。程序没有导入 std.math 但使用了 format 时，
@@ -147,5 +243,35 @@ pub fn install_format(prog: &mut crate::ast::Program) {
             )
         })
         .collect();
-    splice_in(prog, fns, Vec::new());
+    splice_in(prog, fns, Vec::new(), Vec::new(), Vec::new());
+}
+
+#[cfg(test)]
+mod dedupe_tests {
+    use super::*;
+
+    /// 多文件合并不删同一文件里的同名重载：gcd 有多组同名不同形参的版本，
+    /// 只按名字去重会只剩第一组（batch-244 复测时发现，多文件程序里调用
+    /// gcd(Int64, Int64) 因此报「实参类型与任何重载的形参类型都不匹配」）。
+    #[test]
+    fn merge_keeps_same_name_overloads_from_first_file() {
+        let src = "import std.math.*\nmain() {\n    println(gcd(Int64(12), Int64(18)))\n}\n";
+        let other = "import std.math.*\nfunc h(x: Int64): Int64 { return x }\n";
+        let mut a = crate::pipeline::parse_source_ast(src).expect("parse a");
+        let mut b = crate::pipeline::parse_source_ast(other).expect("parse b");
+        install(&mut a);
+        install(&mut b);
+        let before: usize = a.functions.iter().filter(|f| f.name == "gcd").count();
+        assert!(before >= 8, "gcd overloads in one file: {}", before);
+        let merged = crate::pipeline::merge_programs(vec![a, b]);
+        let after: Vec<String> = merged
+            .functions
+            .iter()
+            .filter(|f| f.name == "gcd")
+            .map(|f| fn_signature(&f.name, f))
+            .collect();
+        let distinct: HashSet<&String> = after.iter().collect();
+        assert_eq!(after.len(), distinct.len(), "duplicates after merge: {:?}", after);
+        assert_eq!(after.len(), before, "overloads lost in merge: {:?}", after);
+    }
 }

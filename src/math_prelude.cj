@@ -1119,3 +1119,1489 @@ extend UIntNative {
     public static func getMin(): UIntNative { return UIntNative.Min }
     public static func isSigned(): Bool { return false }
 }
+
+// ═══════════════════════════════════════════════════════════════════════
+// w244a: std.math.numeric.BigInt（任意精度整数）的注入式实现。
+//
+// 表示：符号 + 幅值（32 位小端 limb，mag 为空表示 0）。与官方 stdlib 的
+// 语义一致（cjc 1.0.5 实测）：除法向零截断、% 符号随被除数、>> 为算术右移
+// （向 -inf 取整）、位运算按无限位二补码、toString(radix:) 大写字母、
+// toBytes 为最小二补码大端字节序列、转换越界按 OverflowStrategy 处理。
+// ═══════════════════════════════════════════════════════════════════════
+
+enum OverflowStrategy {
+    | Throwing
+    | Wrapping
+    | Saturating
+
+    func toString(): String {
+        match (this) {
+            case Throwing => return "Throwing"
+            case Wrapping => return "Wrapping"
+            case Saturating => return "Saturating"
+        }
+    }
+}
+
+// ── 幅值（Array<UInt32> 小端）基础运算 ─────────────────────────────────
+
+func __w244a_norm(a: Array<UInt32>): Array<UInt32> {
+    var n = a.size
+    while (n > 0 && a[n - 1] == 0) { n = n - 1 }
+    if (n == a.size) { return a }
+    let r = Array<UInt32>(n, repeat: 0)
+    for (i in 0..n) { r[i] = a[i] }
+    return r
+}
+
+func __w244a_cmp(a: Array<UInt32>, b: Array<UInt32>): Int64 {
+    if (a.size != b.size) {
+        if (a.size < b.size) { return -1 }
+        return 1
+    }
+    var i = a.size - 1
+    while (i >= 0) {
+        if (a[i] != b[i]) {
+            if (a[i] < b[i]) { return -1 }
+            return 1
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+func __w244a_add(a: Array<UInt32>, b: Array<UInt32>): Array<UInt32> {
+    let n = if (a.size > b.size) { a.size } else { b.size }
+    let r = Array<UInt32>(n + 1, repeat: 0)
+    var carry: UInt64 = 0
+    for (i in 0..n) {
+        let av: UInt64 = if (i < a.size) { UInt64(a[i]) } else { 0 }
+        let bv: UInt64 = if (i < b.size) { UInt64(b[i]) } else { 0 }
+        let t = av + bv + carry
+        r[i] = UInt32(t & 0xFFFFFFFF)
+        carry = t >> 32
+    }
+    r[n] = UInt32(carry)
+    return __w244a_norm(r)
+}
+
+// a >= b 前提
+func __w244a_sub(a: Array<UInt32>, b: Array<UInt32>): Array<UInt32> {
+    let r = Array<UInt32>(a.size, repeat: 0)
+    var borrow: UInt64 = 0
+    for (i in 0..a.size) {
+        let av = UInt64(a[i])
+        let bv: UInt64 = if (i < b.size) { UInt64(b[i]) } else { 0 }
+        if (av < bv + borrow) {
+            r[i] = UInt32(av + 0x100000000 - bv - borrow)
+            borrow = 1
+        } else {
+            r[i] = UInt32(av - bv - borrow)
+            borrow = 0
+        }
+    }
+    return __w244a_norm(r)
+}
+
+func __w244a_mul(a: Array<UInt32>, b: Array<UInt32>): Array<UInt32> {
+    if (a.size == 0 || b.size == 0) { return Array<UInt32>() }
+    let r = Array<UInt32>(a.size + b.size, repeat: 0)
+    for (i in 0..a.size) {
+        var carry: UInt64 = 0
+        let ai = UInt64(a[i])
+        for (j in 0..b.size) {
+            let t = ai * UInt64(b[j]) + UInt64(r[i + j]) + carry
+            r[i + j] = UInt32(t & 0xFFFFFFFF)
+            carry = t >> 32
+        }
+        var k = i + b.size
+        while (carry != 0) {
+            let t = UInt64(r[k]) + carry
+            r[k] = UInt32(t & 0xFFFFFFFF)
+            carry = t >> 32
+            k = k + 1
+        }
+    }
+    return __w244a_norm(r)
+}
+
+func __w244a_mul_small(a: Array<UInt32>, k: UInt64): Array<UInt32> {
+    if (a.size == 0 || k == 0) { return Array<UInt32>() }
+    let r = Array<UInt32>(a.size + 1, repeat: 0)
+    var carry: UInt64 = 0
+    for (i in 0..a.size) {
+        let t = UInt64(a[i]) * k + carry
+        r[i] = UInt32(t & 0xFFFFFFFF)
+        carry = t >> 32
+    }
+    r[a.size] = UInt32(carry)
+    return __w244a_norm(r)
+}
+
+func __w244a_divmod_small(a: Array<UInt32>, d: UInt64): (Array<UInt32>, UInt64) {
+    let r = Array<UInt32>(a.size, repeat: 0)
+    var rem: UInt64 = 0
+    var i = a.size - 1
+    while (i >= 0) {
+        let cur = (rem << 32) | UInt64(a[i])
+        r[i] = UInt32(cur / d)
+        rem = cur % d
+        i = i - 1
+    }
+    return (__w244a_norm(r), rem)
+}
+
+func __w244a_shl1(a: Array<UInt32>): Array<UInt32> {
+    if (a.size == 0) { return a }
+    let r = Array<UInt32>(a.size + 1, repeat: 0)
+    var carry: UInt32 = 0
+    for (i in 0..a.size) {
+        r[i] = (a[i] << 1) | carry
+        carry = a[i] >> 31
+    }
+    r[a.size] = carry
+    return __w244a_norm(r)
+}
+
+func __w244a_shl(a: Array<UInt32>, n: Int64): Array<UInt32> {
+    if (a.size == 0 || n == 0) { return a }
+    let limbShift = n / 32
+    let bitShift = n % 32
+    let r = Array<UInt32>(a.size + limbShift + 1, repeat: 0)
+    for (i in 0..a.size) {
+        let t = UInt64(a[i]) << bitShift
+        r[i + limbShift] = r[i + limbShift] | UInt32(t & 0xFFFFFFFF)
+        r[i + limbShift + 1] = r[i + limbShift + 1] | UInt32(t >> 32)
+    }
+    return __w244a_norm(r)
+}
+
+func __w244a_shr(a: Array<UInt32>, n: Int64): Array<UInt32> {
+    if (a.size == 0 || n == 0) { return a }
+    let limbShift = n / 32
+    if (limbShift >= a.size) { return Array<UInt32>() }
+    let bitShift = n % 32
+    let size = a.size - limbShift
+    let r = Array<UInt32>(size, repeat: 0)
+    for (i in 0..size) {
+        let lo = UInt64(a[i + limbShift]) >> bitShift
+        var hi: UInt64 = 0
+        if (bitShift > 0 && i + limbShift + 1 < a.size) {
+            hi = UInt64(a[i + limbShift + 1]) << (32 - bitShift)
+        }
+        r[i] = UInt32((lo | hi) & 0xFFFFFFFF)
+    }
+    return __w244a_norm(r)
+}
+
+func __w244a_cmp_len(rem: Array<UInt32>, remLen: Int64, b: Array<UInt32>): Int64 {
+    if (remLen != b.size) {
+        if (remLen < b.size) { return -1 }
+        return 1
+    }
+    var i = remLen - 1
+    while (i >= 0) {
+        if (rem[i] != b[i]) {
+            if (rem[i] < b[i]) { return -1 }
+            return 1
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+// 原地 : rem[0..remLen) -= b（要求 rem >= b），返回修剪后的 remLen。
+func __w244a_sub_in_place(rem: Array<UInt32>, remLen0: Int64, b: Array<UInt32>): Int64 {
+    var remLen = remLen0
+    var borrow: UInt64 = 0
+    var i = 0
+    while (i < remLen) {
+        let bv: UInt64 = if (i < b.size) { UInt64(b[i]) } else { 0 }
+        let av = UInt64(rem[i])
+        if (av < bv + borrow) {
+            rem[i] = UInt32(av + 0x100000000 - bv - borrow)
+            borrow = 1
+        } else {
+            rem[i] = UInt32(av - bv - borrow)
+            borrow = 0
+        }
+        i = i + 1
+    }
+    while (remLen > 0 && rem[remLen - 1] == 0) { remLen = remLen - 1 }
+    return remLen
+}
+
+// 二进制长除法（原地余数，避免每个比特分配数组：大数模幂在无 GC 的线性堆上
+// 需要保持低分配量）。
+func __w244a_divmod(a: Array<UInt32>, b: Array<UInt32>): (Array<UInt32>, Array<UInt32>) {
+    if (__w244a_cmp(a, b) < 0) { return (Array<UInt32>(), a) }
+    let q = Array<UInt32>(a.size, repeat: 0)
+    let rem = Array<UInt32>(b.size + 1, repeat: 0)
+    var remLen: Int64 = 0
+    var bit = a.size * 32 - 1
+    while (bit >= 0) {
+        var carry: UInt32 = 0
+        var k = 0
+        while (k < remLen) {
+            let nv = (rem[k] << 1) | carry
+            carry = rem[k] >> 31
+            rem[k] = nv
+            k = k + 1
+        }
+        if (carry != 0) {
+            rem[remLen] = carry
+            remLen = remLen + 1
+        }
+        let limb = bit / 32
+        let off = bit % 32
+        if (((a[limb] >> off) & 1) == 1) {
+            if (remLen == 0) {
+                rem[0] = 1
+                remLen = 1
+            } else {
+                rem[0] = rem[0] | 1
+            }
+        }
+        if (__w244a_cmp_len(rem, remLen, b) >= 0) {
+            remLen = __w244a_sub_in_place(rem, remLen, b)
+            q[limb] = q[limb] | (UInt32(1) << off)
+        }
+        bit = bit - 1
+    }
+    let r = Array<UInt32>(remLen, repeat: 0)
+    for (i in 0..remLen) { r[i] = rem[i] }
+    return (__w244a_norm(q), r)
+}
+
+func __w244a_bitlen(a: Array<UInt32>): Int64 {
+    if (a.size == 0) { return 0 }
+    var w: Int64 = 0
+    var u = a[a.size - 1]
+    while (u != 0) {
+        w = w + 1
+        u = u >> 1
+    }
+    return (a.size - 1) * 32 + w
+}
+
+func __w244a_popcount(a: Array<UInt32>): Int64 {
+    var c: Int64 = 0
+    for (i in 0..a.size) {
+        var u = a[i]
+        while (u != 0) {
+            c = c + 1
+            u = u & (u - 1)
+        }
+    }
+    return c
+}
+
+func __w244a_ctz_mag(a: Array<UInt32>): Int64 {
+    var i = 0
+    while (i < a.size) {
+        if (a[i] != 0) {
+            var c: Int64 = 0
+            var u = a[i]
+            while ((u & 1) == 0) {
+                c = c + 1
+                u = u >> 1
+            }
+            return i * 32 + c
+        }
+        i = i + 1
+    }
+    return a.size * 32
+}
+
+func __w244a_is_pow2(a: Array<UInt32>): Bool {
+    return __w244a_popcount(a) == 1
+}
+
+func __w244a_u64_limbs(x: UInt64): Array<UInt32> {
+    let lo = UInt32(x & 0xFFFFFFFF)
+    let hi = UInt32(x >> 32)
+    if (hi == 0) {
+        if (lo == 0) { return Array<UInt32>() }
+        return [lo]
+    }
+    return [lo, hi]
+}
+
+func __w244a_to_u64(a: Array<UInt32>): UInt64 {
+    var r: UInt64 = 0
+    if (a.size > 0) { r = UInt64(a[0]) }
+    if (a.size > 1) { r = r | (UInt64(a[1]) << 32) }
+    return r
+}
+
+func __w244a_to_twos(neg: Bool, mag: Array<UInt32>, ln: Int64): Array<UInt32> {
+    let r = Array<UInt32>(ln, repeat: 0)
+    let n = if (mag.size < ln) { mag.size } else { ln }
+    for (i in 0..n) { r[i] = mag[i] }
+    if (neg) {
+        var carry: UInt64 = 1
+        for (i in 0..ln) {
+            let v = UInt64(!r[i]) + carry
+            r[i] = UInt32(v & 0xFFFFFFFF)
+            carry = v >> 32
+        }
+    }
+    return r
+}
+
+func __w244a_from_twos(a: Array<UInt32>): (Bool, Array<UInt32>) {
+    if (a.size == 0) { return (false, a) }
+    if ((a[a.size - 1] >> 31) == 0) { return (false, __w244a_norm(a)) }
+    let r = Array<UInt32>(a.size, repeat: 0)
+    var carry: UInt64 = 1
+    for (i in 0..a.size) {
+        let v = UInt64(!a[i]) + carry
+        r[i] = UInt32(v & 0xFFFFFFFF)
+        carry = v >> 32
+    }
+    return (true, __w244a_norm(r))
+}
+
+func __w244a_mk(neg: Bool, mag0: Array<UInt32>): BigInt {
+    let mag = __w244a_norm(mag0)
+    if (mag.size == 0) { return BigInt(0, Array<UInt32>(), false) }
+    let lo = __w244a_to_u64(mag)
+    let hn: Int64 = if (mag.size > 2) { mag.size - 2 } else { 0 }
+    let hi = Array<UInt32>(hn, repeat: 0)
+    for (i in 0..hn) { hi[i] = mag[i + 2] }
+    return BigInt(lo, hi, neg)
+}
+
+func __w244a_zero(): BigInt { return BigInt(0, Array<UInt32>(), false) }
+func __w244a_one(): BigInt { return BigInt(1, Array<UInt32>(), false) }
+
+func __w244a_mod_mag(a: Array<UInt32>, b: Array<UInt32>): Array<UInt32> {
+    if (__w244a_cmp(a, b) < 0) { return a }
+    let (_, r) = __w244a_divmod(a, b)
+    return r
+}
+
+func __w244a_digit_value(c: Int64): Int64 {
+    if (c >= 48 && c <= 57) { return c - 48 }
+    if (c >= 65 && c <= 90) { return c - 65 + 10 }
+    if (c >= 97 && c <= 122) { return c - 97 + 10 }
+    return -1
+}
+
+func __w244a_parse_core(s: String, radix0: Int64, prefix_ok: Bool): BigInt {
+    let n = s.size
+    var i = 0
+    var negative = false
+    if (i < n) {
+        let c = Int64(s[i])
+        if (c == 45) {
+            negative = true
+            i = i + 1
+        } else if (c == 43) {
+            i = i + 1
+        }
+    }
+    var radix = radix0
+    if (prefix_ok && i + 2 <= n && Int64(s[i]) == 48) {
+        let c2 = Int64(s[i + 1])
+        if (c2 == 98 || c2 == 66) {
+            radix = 2
+            i = i + 2
+        } else if (c2 == 111 || c2 == 79) {
+            radix = 8
+            i = i + 2
+        } else if (c2 == 120 || c2 == 88) {
+            radix = 16
+            i = i + 2
+        }
+    }
+    if (i >= n) { throw IllegalArgumentException("Invalid string.") }
+    var mag: Array<UInt32> = Array<UInt32>()
+    while (i < n) {
+        let d = __w244a_digit_value(Int64(s[i]))
+        if (d < 0 || d >= radix) { throw IllegalArgumentException("Invalid string.") }
+        mag = __w244a_mul_small(mag, UInt64(radix))
+        mag = __w244a_add(mag, __w244a_u64_limbs(UInt64(d)))
+        i = i + 1
+    }
+    return __w244a_mk(negative, mag)
+}
+
+func __w244a_to_string_core(mag: Array<UInt32>, radix: Int64): String {
+    if (mag.size == 0) { return "0" }
+    let digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let cap = mag.size * 32 + 1
+    let buf = Array<Int64>(cap, repeat: 0)
+    var cur = mag
+    var pos = cap
+    while (cur.size != 0) {
+        let (q, rem) = __w244a_divmod_small(cur, UInt64(radix))
+        pos = pos - 1
+        buf[pos] = Int64(rem)
+        cur = q
+    }
+    let sb = StringBuilder()
+    var i = pos
+    while (i < cap) {
+        let d = buf[i]
+        sb.append(digits[d..d + 1])
+        i = i + 1
+    }
+    return sb.toString()
+}
+
+func __w244a_divmod_trunc(a: BigInt, b: BigInt): (BigInt, BigInt) {
+    if (b.mag.size == 0) { throw ArithmeticException("Divided by zero!") }
+    if (a.mag.size == 0) { return (__w244a_zero(), __w244a_zero()) }
+    let (q, r) = __w244a_divmod(a.mag, b.mag)
+    return (__w244a_mk(a.neg != b.neg, q), __w244a_mk(a.neg, r))
+}
+
+func __w244a_quo_rem_euclid(a: BigInt, b: BigInt): (BigInt, BigInt) {
+    let (q0, r0) = __w244a_divmod_trunc(a, b)
+    if (!r0.neg) { return (q0, r0) }
+    // r0 < 0: q = q0 - sign(b), r = r0 + |b|
+    let q1 = if (b.neg) { q0 + __w244a_one() } else { q0 - __w244a_one() }
+    let r1 = r0 + __w244a_mk(false, b.mag)
+    return (q1, r1)
+}
+
+func __w244a_egcd(n: BigInt, m: BigInt): (BigInt, BigInt) {
+    if (m.mag.size == 0) {
+        if (!(n.mag.size == 1 && n.mag[0] == 1)) {
+            throw IllegalArgumentException("The BigInt is not relatively prime with the input.")
+        }
+        return (__w244a_one(), __w244a_zero())
+    }
+    let (q, r) = __w244a_quo_rem_euclid(n, m)
+    let (x, y) = __w244a_egcd(m, r)
+    return (y, x - q * y)
+}
+
+func __w244a_hash_mul31(h: UInt64): UInt64 {
+    let mask = UInt64(0xFFFFFFFF)
+    let lo = h & mask
+    let hi = h >> 32
+    let lo31 = lo * UInt64(31)
+    let hi31 = hi * UInt64(31) + (lo31 >> 32)
+    return (lo31 & mask) + (hi31 << 32)
+}
+
+func __w244a_hash_add(h: UInt64, limb: UInt64): UInt64 {
+    if (limb == 0) { return h }
+    let rem = (!limb) + UInt64(1)
+    if (h >= rem) { return h - rem }
+    return h + limb
+}
+
+func __w244a_neg_u64(u: UInt64): UInt64 {
+    if (u == 0) { return 0 }
+    return (!u) + UInt64(1)
+}
+
+func __w244a_get_bits(mag: Array<UInt32>, start: Int64, nbits: Int64): UInt64 {
+    var res: UInt64 = 0
+    var i: Int64 = 0
+    while (i < nbits) {
+        let bit = start + i
+        let limb = bit / 32
+        let off = bit % 32
+        var v: UInt64 = 0
+        if (limb >= 0 && limb < mag.size) {
+            v = (UInt64(mag[limb]) >> off) & UInt64(1)
+        }
+        res = res | (v << i)
+        i = i + 1
+    }
+    return res
+}
+
+func __w244a_any_bits_below(mag: Array<UInt32>, nbits: Int64): Bool {
+    if (nbits <= 0) { return false }
+    let fullLimbs = nbits / 32
+    var i: Int64 = 0
+    while (i < fullLimbs) {
+        if (i < mag.size && mag[i] != 0) { return true }
+        i = i + 1
+    }
+    let rem = nbits % 32
+    if (rem > 0 && fullLimbs < mag.size) {
+        let mask = (UInt64(1) << rem) - 1
+        if ((UInt64(mag[fullLimbs]) & mask) != 0) { return true }
+    }
+    return false
+}
+
+func __w244a_to_f64_mag(mag: Array<UInt32>): Float64 {
+    if (mag.size == 0) { return 0.0 }
+    let l = __w244a_bitlen(mag)
+    if (l <= 53) {
+        var v: Float64 = 0.0
+        var i = mag.size - 1
+        while (i >= 0) {
+            let limb = mag[i]
+            v = v * 4294967296.0 + Float64(Int64(limb >> 16)) * 65536.0 + Float64(Int64(limb & 0xFFFF))
+            i = i - 1
+        }
+        return v
+    }
+    var m = __w244a_get_bits(mag, l - 53, 53)
+    var e = l - 53
+    let roundIdx = l - 54
+    if (roundIdx >= 0 && __w244a_get_bits(mag, roundIdx, 1) == 1) {
+        if (((m & 1) == 1) || __w244a_any_bits_below(mag, roundIdx)) {
+            m = m + 1
+            if (m == (UInt64(1) << 53)) {
+                m = m >> 1
+                e = e + 1
+            }
+        }
+    }
+    var v = Float64(Int64(m))
+    var k: Int64 = 0
+    while (k < e) {
+        v = v * 2.0
+        k = k + 1
+    }
+    return v
+}
+
+func __w244a_abs(i: BigInt): BigInt {
+    return __w244a_mk(false, i.mag)
+}
+
+func __w244a_sqrt_mag(i: BigInt): BigInt {
+    if (i.mag.size == 0) { return __w244a_zero() }
+    if (i.neg) {
+        throw IllegalArgumentException("The BigInt be used to calculate the square root must >= 0.")
+    }
+    let b = __w244a_bitlen(i.mag)
+    var x = __w244a_mk(false, __w244a_shl([UInt32(1)], (b + 1) / 2))
+    let two = __w244a_mk(false, [UInt32(2)])
+    while (true) {
+        let y = (x + i / x) / two
+        if (__w244a_cmp(y.mag, x.mag) >= 0) { return x }
+        x = y
+    }
+}
+
+func __w244a_bytes_of_mag(mag: Array<UInt32>, nb: Int64): Array<Byte> {
+    let b = Array<Byte>(nb, repeat: 0)
+    var k = 0
+    while (k < nb) {
+        let limbIdx = k / 4
+        let byteInLimb = k % 4
+        var v: UInt32 = 0
+        if (limbIdx < mag.size) { v = mag[limbIdx] }
+        b[k] = UInt8((v >> (byteInLimb * 8)) & 0xFF)
+        k = k + 1
+    }
+    return b
+}
+
+func __w244a_from_bytes(b: Array<Byte>): BigInt {
+    if (b.size == 0) { throw IllegalArgumentException("The size of bytes cannot be zero!") }
+    let neg = (Int64(b[0]) & 0x80) != 0
+    let nb = b.size
+    let lb = Array<Byte>(nb, repeat: 0)
+    for (k in 0..nb) { lb[k] = b[nb - 1 - k] }
+    if (neg) {
+        var carry: Int64 = 1
+        for (k in 0..nb) {
+            let v = (255 - Int64(lb[k])) + carry
+            lb[k] = UInt8(v & 0xFF)
+            carry = v >> 8
+        }
+    }
+    let nlimbs = (nb + 3) / 4
+    let mag = Array<UInt32>(nlimbs, repeat: 0)
+    for (k in 0..nb) {
+        mag[k / 4] = mag[k / 4] | (UInt32(Int64(lb[k])) << ((k % 4) * 8))
+    }
+    return __w244a_mk(neg, mag)
+}
+
+func __w244a_from_signmag(sign: Bool, b: Array<Byte>): BigInt {
+    var any = false
+    for (k in 0..b.size) {
+        if (b[k] != 0) { any = true }
+    }
+    if (!any) {
+        if (!sign) {
+            throw IllegalArgumentException("The size or the value of magnitude cannot be zero if sign is true!")
+        }
+        return __w244a_zero()
+    }
+    let nb = b.size
+    let nlimbs = (nb + 3) / 4
+    let mag = Array<UInt32>(nlimbs, repeat: 0)
+    for (k in 0..nb) {
+        let pos = nb - 1 - k
+        mag[pos / 4] = mag[pos / 4] | (UInt32(Int64(b[k])) << ((pos % 4) * 8))
+    }
+    return __w244a_mk(!sign, mag)
+}
+
+func __w244a_from_i64(x: Int64): BigInt {
+    if (x >= 0) { return __w244a_mk(false, __w244a_u64_limbs(UInt64(x))) }
+    let u = UInt64(-(x + 1)) + UInt64(1)
+    return __w244a_mk(true, __w244a_u64_limbs(u))
+}
+
+func __w244a_from_u64(x: UInt64): BigInt {
+    return __w244a_mk(false, __w244a_u64_limbs(x))
+}
+
+func __w244a_from_f64(x: Float64): BigInt {
+    if (x != x || x == 1.0e308 * 10.0 || x == -1.0e308 * 10.0) {
+        throw IllegalArgumentException("Float value cannot be Inf or NaN.")
+    }
+    var v = x
+    var negative = false
+    if (v < 0.0) {
+        negative = true
+        v = -v
+    }
+    let cap: Int64 = 40
+    let limbs = Array<UInt32>(cap, repeat: 0)
+    var n: Int64 = 0
+    while (v >= 4294967296.0 && n < cap - 1) {
+        let q = floor(v / 4294967296.0)
+        let rem = v - q * 4294967296.0
+        limbs[n] = UInt32(Int64(rem))
+        v = q
+        n = n + 1
+    }
+    if (n < cap) {
+        limbs[n] = UInt32(Int64(v))
+        n = n + 1
+    }
+    return __w244a_mk(negative, limbs[0..n])
+}
+
+func __w244a_random(sign: Bool, bitLen: Int64, rand: Random): BigInt {
+    if (bitLen <= 0) {
+        throw IllegalArgumentException("The bitLen of the BigInt must > 0.")
+    }
+    if (bitLen <= 64) {
+        let m = __w244a_u64_limbs(rand.nextBits(UInt64(bitLen)))
+        return __w244a_mk(!sign, m)
+    }
+    let hiCount = (bitLen - 64 + 31) / 32
+    let hiBits = bitLen - 64 - (hiCount - 1) * 32
+    let lo = rand.nextUInt64()
+    let full = Array<UInt32>(hiCount + 2, repeat: 0)
+    full[0] = UInt32(lo & 0xFFFFFFFF)
+    full[1] = UInt32(lo >> 32)
+    let top = rand.nextBits(UInt64(hiBits))
+    full[hiCount + 1] = UInt32(top & 0xFFFFFFFF)
+    for (k in 0..(hiCount - 1)) {
+        full[k + 2] = rand.nextUInt32()
+    }
+    return __w244a_mk(!sign, full)
+}
+
+func __w244a_random0(sign: Bool, bitLen: Int64): BigInt {
+    return __w244a_random(sign, bitLen, Random())
+}
+
+func __w244a_powmod(base: Array<UInt32>, exp: Array<UInt32>, modulus: Array<UInt32>): Array<UInt32> {
+    var e = exp
+    var p = __w244a_mod_mag(base, modulus)
+    var r = __w244a_u64_limbs(1)
+    while (e.size != 0) {
+        if ((e[0] & 1) == 1) {
+            r = __w244a_mod_mag(__w244a_mul(r, p), modulus)
+        }
+        e = __w244a_shr(e, 1)
+        if (e.size != 0) {
+            p = __w244a_mod_mag(__w244a_mul(p, p), modulus)
+        }
+    }
+    return r
+}
+
+func __w244a_pow_mag(base: Array<UInt32>, exp: Array<UInt32>): Array<UInt32> {
+    var e = exp
+    var p = base
+    var r = __w244a_u64_limbs(1)
+    while (e.size != 0) {
+        if ((e[0] & 1) == 1) { r = __w244a_mul(r, p) }
+        e = __w244a_shr(e, 1)
+        if (e.size != 0) { p = __w244a_mul(p, p) }
+    }
+    return r
+}
+
+// ── BigInt 类 ──────────────────────────────────────────────────────────
+
+class BigInt {
+    public let neg: Bool
+    public let mag: Array<UInt32>
+
+    // 内部构造（lo 为低 64 位，hi 为更高位 limb），供 __w244a_mk 使用。
+    init(lo: UInt64, hi: Array<UInt32>, negative: Bool) {
+        let hn = hi.size
+        let full = Array<UInt32>(hn + 2, repeat: 0)
+        full[0] = UInt32(lo & 0xFFFFFFFF)
+        full[1] = UInt32(lo >> 32)
+        for (i in 0..hn) { full[i + 2] = hi[i] }
+        let m = __w244a_norm(full)
+        if (m.size == 0) {
+            this.neg = false
+            this.mag = m
+        } else {
+            this.neg = negative
+            this.mag = m
+        }
+    }
+
+    init(bytes: Array<Byte>) {
+        let b = __w244a_from_bytes(bytes)
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+
+    init(sign: Bool, magnitude: Array<Byte>) {
+        let b = __w244a_from_signmag(sign, magnitude)
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+
+    init(n: Int8) {
+        let b = __w244a_from_i64(Int64(n))
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+    init(n: Int16) {
+        let b = __w244a_from_i64(Int64(n))
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+    init(n: Int32) {
+        let b = __w244a_from_i64(Int64(n))
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+    init(n: Int64) {
+        let b = __w244a_from_i64(n)
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+    init(n: IntNative) {
+        let b = __w244a_from_i64(Int64(n))
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+    init(n: UInt8) {
+        let b = __w244a_from_u64(UInt64(n))
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+    init(n: UInt16) {
+        let b = __w244a_from_u64(UInt64(n))
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+    init(n: UInt32) {
+        let b = __w244a_from_u64(UInt64(n))
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+    init(n: UInt64) {
+        let b = __w244a_from_u64(n)
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+    init(n: UIntNative) {
+        let b = __w244a_from_u64(UInt64(n))
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+
+    init(n: Float16) {
+        let b = __w244a_from_f64(Float64(n))
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+    init(n: Float32) {
+        let b = __w244a_from_f64(Float64(n))
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+    init(n: Float64) {
+        let b = __w244a_from_f64(n)
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+
+    init(s: String, base!: Int64 = 10) {
+        if (base < 2 || base > 36) {
+            throw IllegalArgumentException("The radix should in the range of [2, 36].")
+        }
+        let b = __w244a_parse_core(s, base, false)
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+
+    init(sign: Bool, bitLen: Int64, rand!: Random = Random()) {
+        let b = __w244a_random(sign, bitLen, rand)
+        this.neg = b.neg
+        this.mag = b.mag
+    }
+
+    public prop sign: Int64 {
+        get() {
+            if (this.mag.size == 0) { return 0 }
+            if (this.neg) { return -1 }
+            return 1
+        }
+    }
+
+    public prop bitLen: Int64 {
+        get() {
+            if (this.mag.size == 0) { return 1 }
+            let b = __w244a_bitlen(this.mag)
+            if (!this.neg) { return b }
+            if (this.mag.size == 1 && this.mag[0] == 1) { return 2 }
+            if (__w244a_is_pow2(this.mag)) { return b }
+            return b + 1
+        }
+    }
+
+    // JSON 序列化（stdx.encoding.json.stream 的 JsonSerializable）在当前编译器
+    // 无可用的 stdx 包，仅为保持源码可编译而声明；不做实际写入/读取。
+    public func toJson(writer: Any): Unit {}
+
+    public static func fromJson(reader: Any): BigInt { return __w244a_zero() }
+
+    public static func isSigned(): Bool { return true }
+
+    public static func parse(value: String): BigInt {
+        return __w244a_parse_core(value, 10, true)
+    }
+
+    public static func parse(value: String, radix!: Int64): BigInt {
+        if (radix < 2 || radix > 36) {
+            throw IllegalArgumentException("The radix should in the range of [2, 36].")
+        }
+        return __w244a_parse_core(value, radix, false)
+    }
+
+    public static func tryParse(value: String): ?BigInt {
+        try {
+            return Some(BigInt.parse(value))
+        } catch (e: Exception) {
+            return None
+        }
+    }
+
+    public static func tryParse(value: String, radix!: Int64): ?BigInt {
+        try {
+            return Some(BigInt.parse(value, radix: radix))
+        } catch (e: Exception) {
+            return None
+        }
+    }
+
+    public static func randomProbablePrime(bitLen: Int64, certainty: UInt64, rand!: Random = Random()): BigInt {
+        if (bitLen <= 1) {
+            throw IllegalArgumentException("The bitLen of the BigInt must > 1.")
+        }
+        while (true) {
+            let cand = __w244a_random(true, bitLen, rand)
+            if (cand.isProbablePrime(certainty)) { return cand }
+        }
+    }
+
+    public func testBit(index: Int64): Bool {
+        if (index < 0) { throw IllegalArgumentException("The index must >= 0.") }
+        if (this.mag.size == 0) { return false }
+        let ln0 = index / 32 + 1
+        let ln = (if (this.mag.size > ln0) { this.mag.size } else { ln0 }) + 1
+        let a = __w244a_to_twos(this.neg, this.mag, ln)
+        return ((a[index / 32] >> (index % 32)) & 1) == 1
+    }
+
+    public func lowestOneBit(): Int64 {
+        return trailingZeros(this)
+    }
+
+    public func setBit(index: Int64): BigInt {
+        if (index < 0) { throw IllegalArgumentException("The index must >= 0.") }
+        let ln0 = index / 32 + 1
+        let ln = (if (this.mag.size > ln0) { this.mag.size } else { ln0 }) + 1
+        let a = __w244a_to_twos(this.neg, this.mag, ln)
+        a[index / 32] = a[index / 32] | (UInt32(1) << (index % 32))
+        let (n2, m2) = __w244a_from_twos(a)
+        return __w244a_mk(n2, m2)
+    }
+
+    public func clearBit(index: Int64): BigInt {
+        if (index < 0) { throw IllegalArgumentException("The index must >= 0.") }
+        let ln0 = index / 32 + 1
+        let ln = (if (this.mag.size > ln0) { this.mag.size } else { ln0 }) + 1
+        let a = __w244a_to_twos(this.neg, this.mag, ln)
+        a[index / 32] = a[index / 32] & !(UInt32(1) << (index % 32))
+        let (n2, m2) = __w244a_from_twos(a)
+        return __w244a_mk(n2, m2)
+    }
+
+    public func flipBit(index: Int64): BigInt {
+        if (index < 0) { throw IllegalArgumentException("The index must >= 0.") }
+        let ln0 = index / 32 + 1
+        let ln = (if (this.mag.size > ln0) { this.mag.size } else { ln0 }) + 1
+        let a = __w244a_to_twos(this.neg, this.mag, ln)
+        a[index / 32] = a[index / 32] ^ (UInt32(1) << (index % 32))
+        let (n2, m2) = __w244a_from_twos(a)
+        return __w244a_mk(n2, m2)
+    }
+
+    public func isProbablePrime(certainty: UInt64): Bool {
+        if (certainty == 0) { return true }
+        if (this.mag.size == 0) { return false }
+        if (this.neg) { return false }
+        if (this.mag.size == 1 && this.mag[0] == 1) { return false }
+        if (this.mag.size == 1 && this.mag[0] == 2) { return true }
+        if ((this.mag[0] & 1) == 0) { return false }
+        let nm1 = __w244a_sub(this.mag, [UInt32(1)])
+        let s = __w244a_ctz_mag(nm1)
+        let d = __w244a_shr(nm1, s)
+        let bases: Array<UInt64> = [2, 3, 5, 7, 11, 13, 17, 19]
+        for (bi in 0..bases.size) {
+            let bm = __w244a_u64_limbs(bases[bi])
+            if (__w244a_cmp(bm, this.mag) >= 0) { continue }
+            var x = __w244a_powmod(bm, d, this.mag)
+            if (x.size == 1 && x[0] == 1) { continue }
+            if (__w244a_cmp(x, nm1) == 0) { continue }
+            var ok = false
+            var j: Int64 = 1
+            while (j < s) {
+                x = __w244a_mod_mag(__w244a_mul(x, x), this.mag)
+                if (__w244a_cmp(x, nm1) == 0) {
+                    ok = true
+                    break
+                }
+                j = j + 1
+            }
+            if (!ok) { return false }
+        }
+        return true
+    }
+
+    public operator func +(other: BigInt): BigInt {
+        if (this.mag.size == 0) { return other }
+        if (other.mag.size == 0) { return this }
+        if (this.neg == other.neg) {
+            return __w244a_mk(this.neg, __w244a_add(this.mag, other.mag))
+        }
+        let c = __w244a_cmp(this.mag, other.mag)
+        if (c == 0) { return __w244a_zero() }
+        if (c > 0) { return __w244a_mk(this.neg, __w244a_sub(this.mag, other.mag)) }
+        return __w244a_mk(other.neg, __w244a_sub(other.mag, this.mag))
+    }
+
+    public operator func -(other: BigInt): BigInt {
+        return this + (-other)
+    }
+
+    public operator func *(other: BigInt): BigInt {
+        if (this.mag.size == 0 || other.mag.size == 0) { return __w244a_zero() }
+        return __w244a_mk(this.neg != other.neg, __w244a_mul(this.mag, other.mag))
+    }
+
+    public operator func /(other: BigInt): BigInt {
+        if (other.mag.size == 0) { throw ArithmeticException("Divided by zero!") }
+        if (this.mag.size == 0) { return __w244a_zero() }
+        let (q, _) = __w244a_divmod(this.mag, other.mag)
+        return __w244a_mk(this.neg != other.neg, q)
+    }
+
+    public operator func %(other: BigInt): BigInt {
+        if (other.mag.size == 0) { throw ArithmeticException("Divided by zero!") }
+        if (this.mag.size == 0) { return __w244a_zero() }
+        let (_, r) = __w244a_divmod(this.mag, other.mag)
+        return __w244a_mk(this.neg, r)
+    }
+
+    public func divAndMod(other: BigInt): (BigInt, BigInt) {
+        let q = this / other
+        let r = this % other
+        return (q, r)
+    }
+
+    public func quo(other: BigInt): BigInt {
+        let (q, _) = __w244a_quo_rem_euclid(this, other)
+        return q
+    }
+
+    public func rem(other: BigInt): BigInt {
+        let (_, r) = __w244a_quo_rem_euclid(this, other)
+        return r
+    }
+
+    public func quoAndRem(other: BigInt): (BigInt, BigInt) {
+        return __w244a_quo_rem_euclid(this, other)
+    }
+
+    public func modInverse(other: BigInt): BigInt {
+        if (other.mag.size == 1 && other.mag[0] == 1) { return __w244a_zero() }
+        if (this.mag.size == 0 || other.mag.size == 0) {
+            throw IllegalArgumentException("The BigInt is not relatively prime with the input.")
+        }
+        let (x, _) = __w244a_egcd(this, other)
+        if (this.neg != x.neg) {
+            let diff = if (__w244a_cmp(other.mag, x.mag) >= 0) {
+                __w244a_mk(false, __w244a_sub(other.mag, x.mag))
+            } else {
+                __w244a_mk(true, __w244a_sub(x.mag, other.mag))
+            }
+            if (this.neg) { return -diff }
+            return diff
+        }
+        return x
+    }
+
+    public operator func -(): BigInt {
+        if (this.mag.size == 0) { return __w244a_zero() }
+        return __w244a_mk(!this.neg, this.mag)
+    }
+
+    public operator func **(n: UInt64): BigInt {
+        if (n == 0) { return __w244a_one() }
+        if (this.mag.size == 0) { return __w244a_zero() }
+        let isNeg = (n & 1) == 1 && this.neg
+        if (this.mag.size == 1 && this.mag[0] == 1) {
+            return __w244a_mk(isNeg, [UInt32(1)])
+        }
+        return __w244a_mk(isNeg, __w244a_pow_mag(this.mag, __w244a_u64_limbs(n)))
+    }
+
+    public func modPow(n: BigInt, m!: ?BigInt = None): BigInt {
+        if (n.neg) {
+            throw IllegalArgumentException("The exponent can not be negative.")
+        }
+        var modMag: Array<UInt32> = Array<UInt32>()
+        var hasMod = false
+        if (let Some(mm) <- m) {
+            if (mm.mag.size == 0) { throw ArithmeticException("Divided by zero!") }
+            if (mm.mag.size == 1 && mm.mag[0] == 1) { return __w244a_zero() }
+            modMag = mm.mag
+            hasMod = true
+        }
+        if (n.mag.size == 0) { return __w244a_one() }
+        if (this.mag.size == 0) { return __w244a_zero() }
+        let isNeg = ((n.mag[0] & 1) == 1) && this.neg
+        if (this.mag.size == 1 && this.mag[0] == 1) {
+            return __w244a_mk(isNeg, [UInt32(1)])
+        }
+        let rm = if (hasMod) {
+            __w244a_powmod(this.mag, n.mag, modMag)
+        } else {
+            __w244a_pow_mag(this.mag, n.mag)
+        }
+        return __w244a_mk(isNeg, rm)
+    }
+
+    public operator func &(other: BigInt): BigInt {
+        if (this.mag.size == 0 || other.mag.size == 0) { return __w244a_zero() }
+        let ln = (if (this.mag.size > other.mag.size) { this.mag.size } else { other.mag.size }) + 1
+        let a = __w244a_to_twos(this.neg, this.mag, ln)
+        let b = __w244a_to_twos(other.neg, other.mag, ln)
+        let r = Array<UInt32>(ln, repeat: 0)
+        for (i in 0..ln) { r[i] = a[i] & b[i] }
+        let (n2, m2) = __w244a_from_twos(r)
+        return __w244a_mk(n2, m2)
+    }
+
+    public operator func |(other: BigInt): BigInt {
+        if (this.mag.size == 0) { return other }
+        if (other.mag.size == 0) { return this }
+        let ln = (if (this.mag.size > other.mag.size) { this.mag.size } else { other.mag.size }) + 1
+        let a = __w244a_to_twos(this.neg, this.mag, ln)
+        let b = __w244a_to_twos(other.neg, other.mag, ln)
+        let r = Array<UInt32>(ln, repeat: 0)
+        for (i in 0..ln) { r[i] = a[i] | b[i] }
+        let (n2, m2) = __w244a_from_twos(r)
+        return __w244a_mk(n2, m2)
+    }
+
+    public operator func ^(other: BigInt): BigInt {
+        if (this.mag.size == 0) { return other }
+        if (other.mag.size == 0) { return this }
+        let ln = (if (this.mag.size > other.mag.size) { this.mag.size } else { other.mag.size }) + 1
+        let a = __w244a_to_twos(this.neg, this.mag, ln)
+        let b = __w244a_to_twos(other.neg, other.mag, ln)
+        let r = Array<UInt32>(ln, repeat: 0)
+        for (i in 0..ln) { r[i] = a[i] ^ b[i] }
+        let (n2, m2) = __w244a_from_twos(r)
+        return __w244a_mk(n2, m2)
+    }
+
+    public operator func !(): BigInt {
+        if (this.mag.size == 0) { return __w244a_mk(true, [UInt32(1)]) }
+        if (this.neg) {
+            return __w244a_mk(false, __w244a_sub(this.mag, [UInt32(1)]))
+        }
+        return __w244a_mk(true, __w244a_add(this.mag, [UInt32(1)]))
+    }
+
+    public operator func >>(n: Int64): BigInt {
+        if (n < 0) { throw ArithmeticException("The parameter n must >= 0.") }
+        if (this.mag.size == 0) { return __w244a_zero() }
+        if (!this.neg) {
+            return __w244a_mk(false, __w244a_shr(this.mag, n))
+        }
+        let t = __w244a_sub(this.mag, [UInt32(1)])
+        return __w244a_mk(true, __w244a_add(__w244a_shr(t, n), [UInt32(1)]))
+    }
+
+    public operator func <<(n: Int64): BigInt {
+        if (n < 0) { throw ArithmeticException("The parameter n must >= 0.") }
+        if (this.mag.size == 0) { return __w244a_zero() }
+        return __w244a_mk(this.neg, __w244a_shl(this.mag, n))
+    }
+
+    public operator func ==(other: BigInt): Bool {
+        if (this.neg != other.neg) { return false }
+        return __w244a_cmp(this.mag, other.mag) == 0
+    }
+
+    public operator func !=(other: BigInt): Bool {
+        return !(this == other)
+    }
+
+    public operator func >(other: BigInt): Bool {
+        if (this.neg != other.neg) { return !this.neg }
+        let c = __w244a_cmp(this.mag, other.mag)
+        if (c == 0) { return false }
+        if (this.neg) { return c < 0 }
+        return c > 0
+    }
+
+    public operator func >=(other: BigInt): Bool {
+        if (this.neg != other.neg) { return !this.neg }
+        let c = __w244a_cmp(this.mag, other.mag)
+        if (this.neg) { return c <= 0 }
+        return c >= 0
+    }
+
+    public operator func <(other: BigInt): Bool {
+        return !(this >= other)
+    }
+
+    public operator func <=(other: BigInt): Bool {
+        return !(this > other)
+    }
+
+    public func compare(other: BigInt): Ordering {
+        if (this < other) { return Ordering.LT }
+        if (this > other) { return Ordering.GT }
+        return Ordering.EQ
+    }
+
+    public func hashCode(): Int64 {
+        var h: UInt64 = 0
+        var i = this.mag.size - 1
+        while (i >= 0) {
+            h = __w244a_hash_mul31(h)
+            h = __w244a_hash_add(h, UInt64(this.mag[i]))
+            i = i - 1
+        }
+        if (h <= 0x7FFFFFFFFFFFFFFF) { return Int64(h) }
+        return -Int64((UInt64(1) << 63) - (h - (UInt64(1) << 63)))
+    }
+
+    public func toString(): String {
+        if (this.neg) {
+            return "-" + __w244a_to_string_core(this.mag, 10)
+        }
+        return __w244a_to_string_core(this.mag, 10)
+    }
+
+    public func toString(radix!: Int64): String {
+        if (radix < 2 || radix > 36) {
+            throw IllegalArgumentException("The radix should in the range of [2, 36].")
+        }
+        if (this.neg) {
+            return "-" + __w244a_to_string_core(this.mag, radix)
+        }
+        return __w244a_to_string_core(this.mag, radix)
+    }
+
+    public func toBytes(): Array<Byte> {
+        if (this.mag.size == 0) {
+            let z = Array<Byte>(1, repeat: 0)
+            return z
+        }
+        let bl = __w244a_bitlen(this.mag)
+        var nb: Int64 = 0
+        if (!this.neg) {
+            nb = bl / 8 + 1
+        } else if (__w244a_is_pow2(this.mag) && bl % 8 == 0) {
+            nb = bl / 8
+        } else {
+            nb = bl / 8 + 1
+        }
+        let tmp = __w244a_bytes_of_mag(this.mag, nb)
+        if (this.neg) {
+            var carry: Int64 = 1
+            for (k in 0..nb) {
+                let v = (255 - Int64(tmp[k])) + carry
+                tmp[k] = UInt8(v & 0xFF)
+                carry = v >> 8
+            }
+        }
+        let out = Array<Byte>(nb, repeat: 0)
+        for (k in 0..nb) { out[k] = tmp[nb - 1 - k] }
+        return out
+    }
+
+    func __w244a_range_check(bits: Int64, signed: Bool): Bool {
+        if (this.mag.size == 0) { return true }
+        if (this.mag.size > 2) { return false }
+        let u = __w244a_to_u64(this.mag)
+        if (!signed) {
+            if (this.neg) { return false }
+            if (bits >= 64) { return true }
+            return u < (UInt64(1) << bits)
+        }
+        if (!this.neg) {
+            if (bits >= 64) { return u <= 0x7FFFFFFFFFFFFFFF }
+            return u < (UInt64(1) << (bits - 1))
+        }
+        if (bits >= 64) { return u <= 0x8000000000000000 }
+        return u <= (UInt64(1) << (bits - 1))
+    }
+
+    func __w244a_conv_i64(bits: Int64, overflowHandling: OverflowStrategy): Int64 {
+        if (this.__w244a_range_check(bits, true)) {
+            if (!this.neg) { return Int64(__w244a_to_u64(this.mag)) }
+            let u = __w244a_to_u64(this.mag)
+            if (u == 0x8000000000000000) { return -9223372036854775807 - 1 }
+            return -Int64(u)
+        }
+        match (overflowHandling) {
+            case Throwing => { throw OverflowException("Out of range of the Int" + bits.toString() + ".") }
+            case Wrapping => {
+                let u0 = __w244a_to_u64(this.mag)
+                var u = if (this.neg) { __w244a_neg_u64(u0) } else { u0 }
+                if (bits < 64) {
+                    let mask = (UInt64(1) << bits) - 1
+                    u = u & mask
+                    let halff = UInt64(1) << (bits - 1)
+                    if (u >= halff) {
+                        return -Int64((UInt64(1) << bits) - u)
+                    }
+                    return Int64(u)
+                }
+                if (u <= 0x7FFFFFFFFFFFFFFF) { return Int64(u) }
+                if (u == 0x8000000000000000) { return -9223372036854775807 - 1 }
+                return -Int64((UInt64(1) << 63) - (u - (UInt64(1) << 63)))
+            }
+            case Saturating => {
+                if (this.neg) {
+                    if (bits >= 64) { return -9223372036854775807 - 1 }
+                    return -Int64(UInt64(1) << (bits - 1))
+                }
+                if (bits >= 64) { return 9223372036854775807 }
+                return Int64((UInt64(1) << (bits - 1)) - 1)
+            }
+        }
+    }
+
+    func __w244a_conv_u64(bits: Int64, overflowHandling: OverflowStrategy): UInt64 {
+        if (this.__w244a_range_check(bits, false)) {
+            return __w244a_to_u64(this.mag)
+        }
+        match (overflowHandling) {
+            case Throwing => { throw OverflowException("Out of range of the UInt" + bits.toString() + ".") }
+            case Wrapping => {
+                let u0 = __w244a_to_u64(this.mag)
+                var u = if (this.neg) { __w244a_neg_u64(u0) } else { u0 }
+                if (bits < 64) {
+                    u = u & ((UInt64(1) << bits) - 1)
+                }
+                return u
+            }
+            case Saturating => {
+                if (this.neg) { return 0 }
+                if (bits >= 64) { return 0xFFFFFFFFFFFFFFFF }
+                return (UInt64(1) << bits) - 1
+            }
+        }
+    }
+
+    public func toInt8(overflowHandling!: OverflowStrategy = Throwing): Int8 {
+        return Int8(this.__w244a_conv_i64(8, overflowHandling))
+    }
+    public func toInt16(overflowHandling!: OverflowStrategy = Throwing): Int16 {
+        return Int16(this.__w244a_conv_i64(16, overflowHandling))
+    }
+    public func toInt32(overflowHandling!: OverflowStrategy = Throwing): Int32 {
+        return Int32(this.__w244a_conv_i64(32, overflowHandling))
+    }
+    public func toInt64(overflowHandling!: OverflowStrategy = Throwing): Int64 {
+        return this.__w244a_conv_i64(64, overflowHandling)
+    }
+    public func toIntNative(overflowHandling!: OverflowStrategy = Throwing): IntNative {
+        return IntNative(this.__w244a_conv_i64(64, overflowHandling))
+    }
+
+    public func toUInt8(overflowHandling!: OverflowStrategy = Throwing): UInt8 {
+        return UInt8(this.__w244a_conv_u64(8, overflowHandling))
+    }
+    public func toUInt16(overflowHandling!: OverflowStrategy = Throwing): UInt16 {
+        return UInt16(this.__w244a_conv_u64(16, overflowHandling))
+    }
+    public func toUInt32(overflowHandling!: OverflowStrategy = Throwing): UInt32 {
+        return UInt32(this.__w244a_conv_u64(32, overflowHandling))
+    }
+    public func toUInt64(overflowHandling!: OverflowStrategy = Throwing): UInt64 {
+        return this.__w244a_conv_u64(64, overflowHandling)
+    }
+    public func toUIntNative(overflowHandling!: OverflowStrategy = Throwing): UIntNative {
+        return UIntNative(this.__w244a_conv_u64(64, overflowHandling))
+    }
+
+    func __w244a_to_f64(): Float64 {
+        let v = __w244a_to_f64_mag(this.mag)
+        if (this.neg) { return -v }
+        return v
+    }
+
+    public func toFloat16(): Float16 {
+        return Float16(this.__w244a_to_f64())
+    }
+    public func toFloat32(): Float32 {
+        return Float32(this.__w244a_to_f64())
+    }
+    public func toFloat64(): Float64 {
+        return this.__w244a_to_f64()
+    }
+
+    public func format(fmt: String): String {
+        let n = fmt.size
+        var i = 0
+        var flag: Int64 = 0
+        if (i < n) {
+            let c = Int64(fmt[i])
+            if (c == 45) { flag = 1; i = i + 1 }
+            else if (c == 43) { flag = 2; i = i + 1 }
+            else if (c == 35) { flag = 3; i = i + 1 }
+            else if (c == 48) { flag = 4; i = i + 1 }
+        }
+        var width: Int64 = -1
+        var hasWidth = false
+        while (i < n && Int64(fmt[i]) >= 48 && Int64(fmt[i]) <= 57) {
+            if (!hasWidth) {
+                width = Int64(fmt[i]) - 48
+                hasWidth = true
+            } else {
+                width = width * 10 + (Int64(fmt[i]) - 48)
+            }
+            i = i + 1
+        }
+        var precision: Int64 = -1
+        if (i < n && Int64(fmt[i]) == 46) {
+            i = i + 1
+            precision = 0
+            while (i < n && Int64(fmt[i]) >= 48 && Int64(fmt[i]) <= 57) {
+                precision = precision * 10 + (Int64(fmt[i]) - 48)
+                i = i + 1
+            }
+        }
+        var spec: Int64 = 0
+        if (i < n) {
+            let c = Int64(fmt[i])
+            if (c == 98 || c == 66 || c == 111 || c == 79 || c == 120 || c == 88) {
+                spec = c
+            } else {
+                throw IllegalArgumentException("Wrong format string '" + fmt + "' for 'UInt' type.")
+            }
+            i = i + 1
+        }
+        if (i != n) {
+            throw IllegalArgumentException("Wrong format string '" + fmt + "' for 'UInt' type.")
+        }
+        var base: Int64 = 10
+        var upper = false
+        if (spec == 98 || spec == 66) { base = 2 }
+        else if (spec == 111 || spec == 79) { base = 8 }
+        else if (spec == 120 || spec == 88) { base = 16 }
+        if (spec == 66 || spec == 79 || spec == 88) { upper = true }
+        var digitsStr = __w244a_to_string_core(this.mag, base)
+        if (upper) { digitsStr = digitsStr.toAsciiUpper() } else { digitsStr = digitsStr.toAsciiLower() }
+        if (precision > digitsStr.size) {
+            var pad = ""
+            var k = digitsStr.size
+            while (k < precision) {
+                pad = pad + "0"
+                k = k + 1
+            }
+            digitsStr = pad + digitsStr
+        }
+        var prefix = ""
+        if (this.neg) {
+            prefix = "-"
+        } else if (flag == 2) {
+            prefix = "+"
+        }
+        if (flag == 3) {
+            if (spec == 98) { prefix = prefix + "0b" }
+            else if (spec == 66) { prefix = prefix + "0B" }
+            else if (spec == 111) { prefix = prefix + "0o" }
+            else if (spec == 79) { prefix = prefix + "0O" }
+            else if (spec == 120) { prefix = prefix + "0x" }
+            else if (spec == 88) { prefix = prefix + "0X" }
+        }
+        let total = prefix.size + digitsStr.size
+        if (width < 0 || total >= width) { return prefix + digitsStr }
+        let padSize = width - total
+        var padStr = ""
+        var k = 0
+        while (k < padSize) {
+            if (flag == 4) { padStr = padStr + "0" } else { padStr = padStr + " " }
+            k = k + 1
+        }
+        if (flag == 1) { return prefix + digitsStr + padStr }
+        if (flag == 4) { return prefix + padStr + digitsStr }
+        return padStr + prefix + digitsStr
+    }
+}
+
+func trailingZeros(x: BigInt): Int64 {
+    if (x.mag.size == 0) { return -1 }
+    return __w244a_ctz_mag(x.mag)
+}
+
+func countOnes(i: BigInt): Int64 {
+    if (i.mag.size == 0) { return 0 }
+    if (!i.neg) { return __w244a_popcount(i.mag) }
+    let b = __w244a_bitlen(i.mag)
+    let l = if (__w244a_is_pow2(i.mag)) { b } else { b + 1 }
+    let m1 = __w244a_sub(i.mag, [UInt32(1)])
+    return l - __w244a_popcount(m1)
+}
+
+func countOne(i: BigInt): Int64 {
+    return countOnes(i)
+}
+
+func gcd(i1: BigInt, i2: BigInt): BigInt {
+    var a = i1
+    var b = i2
+    while (b.mag.size != 0) {
+        let (_, r) = __w244a_divmod(a.mag, b.mag)
+        a = b
+        b = __w244a_mk(false, r)
+    }
+    return __w244a_mk(false, a.mag)
+}
+
+func lcm(i1: BigInt, i2: BigInt): BigInt {
+    if (i1.mag.size == 0 || i2.mag.size == 0) { return __w244a_zero() }
+    let g = gcd(i1, i2)
+    let q = i1 / g
+    return __w244a_mk(false, __w244a_mul(q.mag, i2.mag))
+}
