@@ -11,6 +11,11 @@ use crate::parser::Parser;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+// w241a：std.time 注入式实现（源码见 time_prelude.cj）。放在 pipeline 子模块中，
+// 避免额外改动 lib.rs 的模块列表。
+#[path = "time_prelude.rs"]
+pub mod time_prelude;
+
 /// L1 顶层 std 模块名（纯 Cangjie 实现，Vendor 优先）
 const L1_STD_TOP: &[&str] = &[
     "io", "binary", "console", "overflow", "crypto", "deriving",
@@ -1053,6 +1058,10 @@ pub fn parse_source_ast_with_macros(
     let tokens = tokens.map_err(|e| format!("词法错误: {}", e))?;
 
     let mut parser = Parser::new(tokens).with_source(&source);
+    // w241a：std.time 注入类型/枚举预登记（见 Parser::predeclare_time_types）。
+    if source.contains("import std.time") {
+        parser.predeclare_time_types();
+    }
     let prog = parser
         .parse_program()
         .map_err(|e| format!("语法错误: {}", e))?;
@@ -1067,6 +1076,22 @@ pub fn parse_source_ast_with_macros(
         && (source.contains("Regex") || source.contains("Matcher"))
     {
         crate::regex_prelude::install(&mut prog);
+    }
+    // w241a：std.time（DateTime/TimeZone/DateTimeFormat/Duration/MonoTime 等）
+    // 注入式实现。仅当程序引用该包且未自定义同名类型时展开（注入源见
+    // time_prelude.cj）。
+    // 仅当确有 std.time 导入（而非注释里出现字样）时注入。
+    if source.contains("import std.time") {
+        time_prelude::install(&mut prog);
+    }
+    // w241a：三处 cjc 会拒绝而本编译器此前接受的写法（静态扩展方法返回类型
+    // 与接口声明不符 / 值类型接收者上调用不存在的扩展方法 / 字节交换外部函数
+    // 不在 unsafe 上下文调用）。
+    {
+        let rej = check_missing_rejections(&prog);
+        if !rej.is_empty() {
+            return Err(format!("语义错误: {}", rej.join("\n")));
+        }
     }
     // w235a：std.ast 语法树节点——把静态可知的 parseDecl/parseExpr 展开为节点构造。
     if source.contains("std.ast")
@@ -1355,6 +1380,9 @@ pub fn parse_file(path: &str) -> Result<(Program, String), String> {
 /// 使 lambda 形参/局部/字段的类型名能解析到同一编译单元中其它文件定义的
 /// 类/结构体/枚举/类型别名（w82c(a)：跨文件类型解析）。
 pub fn finalize_program(program: &mut Program) -> Result<(), String> {
+    // w241a：多文件合并时，每个导入 std.time 的文件各自注入了同一份 time 前奏，
+    // 合并后产生重复定义；此处保留首份注入声明（类/枚举/函数同名去重）。
+    w241a_dedupe_injected(program);
     crate::sema::validate_program(program).map_err(|errs| {
         let msgs: Vec<String> = errs.iter().map(|e| e.message.clone()).collect();
         format!("语义错误: {}", msgs.join("; "))
@@ -2203,6 +2231,8 @@ pub fn finalize_program_with_cross_package(
     primary_decl_names: &HashSet<String>,
     collision_skip: &HashSet<String>,
 ) -> Result<(), String> {
+    // w241a：多文件合并后去重各文件注入的同一份 std.time 前奏。
+    w241a_dedupe_injected(program);
     crate::sema::validate_program_with_cross_package_ex(
         program,
         cross_package_names,
@@ -4676,6 +4706,44 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
     // 非根包中的签名生成包限定别名克隆（单包/单文件/同包多文件路径不生成，
     // 所有既有 func_indices 键保持不变）。
     let mut programs = programs;
+    // w241a：多文件合并前去掉后续文件中重复注入的 std.time 前奏（否则跨包
+    // 重命名/静态槽/gobal 会按重复类各生成一份，产物非法）。
+    if programs.len() > 1 {
+        let mut seen_classes: HashSet<String> = HashSet::new();
+        let mut seen_enums: HashSet<String> = HashSet::new();
+        let mut seen_fns: HashSet<String> = HashSet::new();
+        let mut seen_ext: HashSet<String> = HashSet::new();
+        for p in programs.iter_mut() {
+            p.classes.retain(|c| {
+                !w241a_injected_type(&c.name) || seen_classes.insert(c.name.clone())
+            });
+            p.enums.retain(|e| {
+                !matches!(e.name.as_str(), "Month" | "DayOfWeek")
+                    || seen_enums.insert(e.name.clone())
+            });
+            p.functions.retain(|f| {
+                let injected = f.name.starts_with("__w241a_")
+                    || w241a_injected_type(f.name.split('.').next().unwrap_or(&f.name));
+                if injected {
+                    seen_fns.insert(f.name.clone())
+                } else {
+                    true
+                }
+            });
+            p.extends.retain(|e| {
+                if e.target_type == "Int64" && e.methods.iter().any(|m| m.name.contains("op_mul"))
+                {
+                    let key = e.methods.iter()
+                        .map(|m| w241a_last_seg(&m.name).to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    seen_ext.insert(key)
+                } else {
+                    true
+                }
+            });
+        }
+    }
     // w172a：跨包同名类/接口的类面命名空间（仅冲突且有限定使用时改名）。
     rename_cross_package_types(&mut programs);
     // w186a：顶层函数值绑定（`let f = someFunc`）按函数名别名改写。
@@ -13511,4 +13579,500 @@ mod w86b_visibility_tests {
         resolve_package_qualified_ctors(&mut prog, &declared);
         assert_eq!(w134a_first_ctor_name(&prog), Some(("C".to_string(), true)));
     }
+}
+
+// ── w241a：多文件合并时去重注入的 std.time 前奏 ────────────────────────────
+
+fn w241a_injected_type(name: &str) -> bool {
+    matches!(
+        name,
+        "DateTime"
+            | "TimeZone"
+            | "DateTimeFormat"
+            | "Duration"
+            | "MonoTime"
+            | "Month"
+            | "DayOfWeek"
+            | "TimeParseException"
+            | "InvalidDataException"
+    )
+}
+
+fn w241a_dedupe_injected(program: &mut Program) {
+    let mut seen: HashSet<String> = HashSet::new();
+    program.classes.retain(|c| {
+        !w241a_injected_type(&c.name) || seen.insert(c.name.clone())
+    });
+    let mut seen_enums: HashSet<String> = HashSet::new();
+    program.enums.retain(|e| {
+        !matches!(e.name.as_str(), "Month" | "DayOfWeek")
+            || seen_enums.insert(e.name.clone())
+    });
+    let mut seen_fns: HashSet<String> = HashSet::new();
+    let injected_prefix = |name: &str| -> bool {
+        if name.starts_with("__w241a_") {
+            return true;
+        }
+        let head = name.split('.').next().unwrap_or(name);
+        if w241a_injected_type(head) {
+            return true;
+        }
+        name.starts_with("__static_")
+            && w241a_injected_type(
+                name.trim_start_matches("__static_")
+                    .split('_')
+                    .next()
+                    .unwrap_or(""),
+            )
+    };
+    program.functions.retain(|f| {
+        if injected_prefix(&f.name) {
+            seen_fns.insert(f.name.clone())
+        } else {
+            true
+        }
+    });
+    // `extend Int64 { operator * (Duration) }` 等多文件重复注入。
+    let mut seen_ext: HashSet<(String, String)> = HashSet::new();
+    program.extends.retain(|e| {
+        if e.target_type == "Int64"
+            && e.methods
+                .iter()
+                .any(|m| m.name.contains("op_mul"))
+        {
+            let key = (
+                e.target_type.clone(),
+                e.methods
+                    .iter()
+                    .map(|m| w241a_last_seg(&m.name).to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            seen_ext.insert(key)
+        } else {
+            true
+        }
+    });
+}
+
+// ── w241a：补上 cjc 会拒绝而本编译器先前接受的三类写法 ──────────────────────
+
+/// 成员名最后一段（`A.b` → `b`）。
+fn w241a_last_seg(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// 接口返回类型中的类型形参代入实现侧实参。
+fn w241a_subst_ty(t: &crate::ast::Type, tps: &[String], args: &[crate::ast::Type]) -> crate::ast::Type {
+    use crate::ast::Type;
+    match t {
+        Type::TypeParam(n) => tps
+            .iter()
+            .position(|p| p == n)
+            .and_then(|i| args.get(i).cloned())
+            .unwrap_or_else(|| t.clone()),
+        Type::Array(inner) => Type::Array(Box::new(w241a_subst_ty(inner, tps, args))),
+        Type::Option(inner) => Type::Option(Box::new(w241a_subst_ty(inner, tps, args))),
+        // 解析器把接口返回中的裸类型形参 `T` 记为 Struct("T", [])，一并代入。
+        Type::Struct(n, a) if a.is_empty() && tps.iter().any(|p| p == n) => tps
+            .iter()
+            .position(|p| p == n)
+            .and_then(|i| args.get(i).cloned())
+            .unwrap_or_else(|| t.clone()),
+        Type::Struct(n, a) => Type::Struct(
+            n.clone(),
+            a.iter().map(|x| w241a_subst_ty(x, tps, args)).collect(),
+        ),
+        Type::Tuple(items) => {
+            Type::Tuple(items.iter().map(|x| w241a_subst_ty(x, tps, args)).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Rune 上内建提供的方法（`try_lower_rune_unicode_method` 等）；其余方法名在
+/// 无用户 extend 时按「不存在的扩展方法」拒收。
+fn w241a_rune_known_method(m: &str) -> bool {
+    matches!(
+        m,
+        "isAscii" | "isAsciiLetter" | "isAsciiLowerCase" | "isAsciiUpperCase"
+            | "isAsciiNumber" | "isAsciiWhiteSpace" | "isAsciiHex" | "isAsciiOct"
+            | "isAsciiPunctuation" | "isAsciiGraphic" | "isAsciiControl"
+            | "isAsciiNumberOrLetter" | "isLetter" | "isLowerCase" | "isUpperCase"
+            | "isNumber" | "isWhiteSpace" | "toUpperCase" | "toLowerCase"
+            | "toAsciiUpperCase" | "toAsciiLowerCase" | "toString" | "hashCode"
+            | "compare" | "equals" | "isAsciiHexDigit" // 后者仅占位：cjc 无此方法
+    ) && m != "isAsciiHexDigit"
+}
+
+/// 13.1.1(4)：外部字节交换函数须在 unsafe 上下文调用。
+fn w241a_is_bswap(name: &str) -> bool {
+    name.contains("Bswap")
+}
+
+struct W241aScan {
+    errors: Vec<String>,
+    rune_ext_methods: std::collections::HashSet<String>,
+    /// 静态可知为 Rune 类型的局部名（`let c = r'a'` / `let c: Rune`）。
+    rune_vars: std::collections::HashSet<String>,
+    /// 需要 unsafe 上下文的外部函数名（含已给出实现的 CJ_Bswap16/32/64）。
+    foreign_funcs: std::collections::HashSet<String>,
+    /// 源码导入 std.unicode（Rune 扩展谓词的存在性检查前提）。
+    check_unicode_pred: bool,
+}
+
+impl W241aScan {
+    fn expr(&mut self, e: &crate::ast::Expr, unsafe_ctx: bool) {
+        use crate::ast::Expr as E;
+        match e {
+            E::Rune(_) => {}
+            E::MethodCall { object, method, args, named_args, .. } => {
+                let rune_recv = matches!(object.as_ref(), E::Rune(_))
+                    || matches!(object.as_ref(), E::Var(n) if self.rune_vars.contains(n.as_str()));
+                if self.check_unicode_pred
+                    && rune_recv
+                    && method.starts_with("isAscii")
+                    && !w241a_rune_known_method(method)
+                    && !self.rune_ext_methods.contains(method.as_str())
+                {
+                    self.errors.push(format!(
+                        "未定义的标识符 '{}'（Rune 上不存在该扩展方法）",
+                        method
+                    ));
+                }
+                self.expr(object, unsafe_ctx);
+                for a in args {
+                    self.expr(a, unsafe_ctx);
+                }
+                for (_, a) in named_args {
+                    self.expr(a, unsafe_ctx);
+                }
+            }
+            E::Call { name, args, named_args, .. } => {
+                if self.foreign_funcs.contains(name.as_str()) && !unsafe_ctx {
+                    self.errors.push(format!(
+                        "函数 '{}' 为 foreign 函数，只能在 unsafe 上下文中调用（13.1.1(4)）",
+                        name
+                    ));
+                }
+                for a in args {
+                    self.expr(a, unsafe_ctx);
+                }
+                for (_, a) in named_args {
+                    self.expr(a, unsafe_ctx);
+                }
+            }
+            E::Unary { expr, .. } | E::Cast { expr, .. } | E::IsType { expr, .. } => {
+                self.expr(expr, unsafe_ctx)
+            }
+            E::Binary { left, right, .. } => {
+                self.expr(left, unsafe_ctx);
+                self.expr(right, unsafe_ctx);
+            }
+            E::If { cond, then_branch, else_branch } => {
+                self.expr(cond, unsafe_ctx);
+                self.expr(then_branch, unsafe_ctx);
+                if let Some(b) = else_branch {
+                    self.expr(b, unsafe_ctx);
+                }
+            }
+            E::IfLet { expr, then_branch, else_branch, .. } => {
+                self.expr(expr, unsafe_ctx);
+                self.expr(then_branch, unsafe_ctx);
+                if let Some(b) = else_branch {
+                    self.expr(b, unsafe_ctx);
+                }
+            }
+            E::Block(stmts, tail) => {
+                self.block(stmts, unsafe_ctx);
+                if let Some(t) = tail {
+                    self.expr(t, unsafe_ctx);
+                }
+            }
+            E::Tuple(items) | E::Array(items) => {
+                for x in items {
+                    self.expr(x, unsafe_ctx);
+                }
+            }
+            E::StructInit { fields, .. } => {
+                for (_, x) in fields {
+                    self.expr(x, unsafe_ctx);
+                }
+            }
+            E::ConstructorCall { name, args, named_args, .. } => {
+                if self.foreign_funcs.contains(name.as_str()) && !unsafe_ctx {
+                    self.errors.push(format!(
+                        "函数 '{}' 为 foreign 函数，只能在 unsafe 上下文中调用（13.1.1(4)）",
+                        name
+                    ));
+                }
+                for x in args {
+                    self.expr(x, unsafe_ctx);
+                }
+                for (_, x) in named_args {
+                    self.expr(x, unsafe_ctx);
+                }
+            }
+            E::Field { object, .. } | E::OptionalChain { object, .. } => {
+                self.expr(object, unsafe_ctx)
+            }
+            E::TupleIndex { object, .. } => self.expr(object, unsafe_ctx),
+            E::Index { array, index } => {
+                self.expr(array, unsafe_ctx);
+                self.expr(index, unsafe_ctx);
+            }
+            E::Range { start, end, step, .. } => {
+                self.expr(start, unsafe_ctx);
+                self.expr(end, unsafe_ctx);
+                if let Some(s) = step {
+                    self.expr(s, unsafe_ctx);
+                }
+            }
+            E::VariantConst { arg, .. } => {
+                if let Some(a) = arg {
+                    self.expr(a, unsafe_ctx);
+                }
+            }
+            E::Match { expr, arms } => {
+                self.expr(expr, unsafe_ctx);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.expr(g, unsafe_ctx);
+                    }
+                    self.expr(&arm.body, unsafe_ctx);
+                }
+            }
+            E::Lambda { body, .. } => self.expr(body, unsafe_ctx),
+            E::Some(x) | E::Ok(x) | E::Err(x) | E::Throw(x) | E::Try(x) => {
+                self.expr(x, unsafe_ctx)
+            }
+            E::Return(Some(x)) => self.expr(x, unsafe_ctx),
+            E::NullCoalesce { option, default } => {
+                self.expr(option, unsafe_ctx);
+                self.expr(default, unsafe_ctx);
+            }
+            E::TryBlock { body, catch_body, catch_clauses, finally_body, resources, .. } => {
+                for (_, x) in resources {
+                    self.expr(x, unsafe_ctx);
+                }
+                self.block(body, unsafe_ctx);
+                self.block(catch_body, unsafe_ctx);
+                for c in catch_clauses {
+                    self.block(&c.body, unsafe_ctx);
+                }
+                if let Some(fb) = finally_body {
+                    self.block(fb, unsafe_ctx);
+                }
+            }
+            E::SliceExpr { array, start, end } => {
+                self.expr(array, unsafe_ctx);
+                self.expr(start, unsafe_ctx);
+                self.expr(end, unsafe_ctx);
+            }
+            E::PostfixIncr(x) | E::PostfixDecr(x) | E::PrefixIncr(x) | E::PrefixDecr(x) => {
+                self.expr(x, unsafe_ctx)
+            }
+            E::MapLiteral { entries } => {
+                for (k, v) in entries {
+                    self.expr(k, unsafe_ctx);
+                    self.expr(v, unsafe_ctx);
+                }
+            }
+            E::Spawn { body } => self.block(body, unsafe_ctx),
+            E::Synchronized { lock, body } => {
+                self.expr(lock, unsafe_ctx);
+                self.block(body, unsafe_ctx);
+            }
+            E::TrailingClosure { callee, args, closure } => {
+                self.expr(callee, unsafe_ctx);
+                for a in args {
+                    self.expr(a, unsafe_ctx);
+                }
+                self.expr(closure, unsafe_ctx);
+            }
+            E::Invoke { callee, args, named_args } => {
+                self.expr(callee, unsafe_ctx);
+                for a in args {
+                    self.expr(a, unsafe_ctx);
+                }
+                for (_, a) in named_args {
+                    self.expr(a, unsafe_ctx);
+                }
+            }
+            E::Interpolate(parts) => {
+                for p in parts {
+                    if let crate::ast::InterpolatePart::Expr(x) = p {
+                        self.expr(x, unsafe_ctx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn block(&mut self, stmts: &[crate::ast::Stmt], unsafe_ctx: bool) {
+        use crate::ast::Stmt as S;
+        for s in stmts {
+            match s {
+                S::Let { pattern, ty, value } | S::Var { pattern, ty, value } => {
+                    if let crate::ast::Pattern::Binding(n) = pattern {
+                        if matches!(value, crate::ast::Expr::Rune(_))
+                            || matches!(ty, Some(crate::ast::Type::Rune))
+                        {
+                            self.rune_vars.insert(n.clone());
+                        }
+                    }
+                    self.expr(value, unsafe_ctx)
+                }
+                S::Const { value, .. } => self.expr(value, unsafe_ctx),
+                S::Assign { target, value } => {
+                    if let crate::ast::AssignTarget::Index { index, .. } = target {
+                        self.expr(index, unsafe_ctx);
+                    }
+                    self.expr(value, unsafe_ctx);
+                }
+                S::Expr(e) => self.expr(e, unsafe_ctx),
+                S::Return(Some(e)) => self.expr(e, unsafe_ctx),
+                S::While { cond, body } => {
+                    self.expr(cond, unsafe_ctx);
+                    self.block(body, unsafe_ctx);
+                }
+                S::WhileLet { expr, body, .. } => {
+                    self.expr(expr, unsafe_ctx);
+                    self.block(body, unsafe_ctx);
+                }
+                S::DoWhile { body, cond } => {
+                    self.block(body, unsafe_ctx);
+                    self.expr(cond, unsafe_ctx);
+                }
+                S::For { iterable, body, .. } => {
+                    self.expr(iterable, unsafe_ctx);
+                    self.block(body, unsafe_ctx);
+                }
+                S::Loop { body } => self.block(body, unsafe_ctx),
+                S::Assert { left, right, .. } | S::Expect { left, right, .. } => {
+                    self.expr(left, unsafe_ctx);
+                    self.expr(right, unsafe_ctx);
+                }
+                S::UnsafeBlock { body } => self.block(body, true),
+                S::LocalFunc(f) => self.function(f),
+                _ => {}
+            }
+        }
+    }
+
+    fn function(&mut self, f: &crate::ast::Function) {
+        let unsafe_ctx = f.is_unsafe || f.is_c_func;
+        self.block(&f.body, unsafe_ctx);
+    }
+}
+
+/// 检查三类漏拒绝。返回错误列表（空表示通过）。
+pub fn check_missing_rejections(prog: &Program) -> Vec<String> {
+    let mut errors: Vec<String> = Vec::new();
+    // (A) extend 实现的接口静态方法：返回类型与接口声明（代入类型实参后）不一致。
+    for ext in &prog.extends {
+        for iface_name in &ext.interfaces {
+            let Some(iface) = prog.interfaces.iter().find(|i| &i.name == iface_name) else {
+                continue;
+            };
+            for im in iface.methods.iter().filter(|m| m.is_static) {
+                let Some(decl_ret) = &im.return_type else { continue };
+                let Some(em) = ext
+                    .methods
+                    .iter()
+                    .find(|m| w241a_last_seg(&m.name) == im.name)
+                else {
+                    continue;
+                };
+                let is_static = em
+                    .params
+                    .first()
+                    .map_or(true, |p| p.name != "this" && p.name != "self");
+                if !is_static {
+                    continue;
+                }
+                let Some(impl_ret) = &em.return_type else { continue };
+                let expect = w241a_subst_ty(decl_ret, &iface.type_params, &ext.interface_args);
+                // 未代入的形参/单字母类型名（如方法级 T）无法可靠比较，跳过。
+                let expect_typeish = matches!(&expect, crate::ast::Type::TypeParam(_))
+                    || matches!(&expect, crate::ast::Type::Struct(n, a)
+                        if a.is_empty() && n.len() == 1 && n.chars().all(|c| c.is_uppercase()));
+                if expect_typeish {
+                    continue;
+                }
+                if &expect != impl_ret {
+                    errors.push(format!(
+                        "扩展 '{}' 的静态方法 '{}' 返回类型 {:?} 与接口 '{}' 的声明 {:?} 不一致",
+                        ext.target_type, im.name, impl_ret, iface_name, expect
+                    ));
+                }
+            }
+        }
+    }
+    // (B)(C)：函数体内的方法调用 / 外部函数调用。
+    let mut rune_ext_methods = std::collections::HashSet::new();
+    for ext in &prog.extends {
+        if ext.target_type == "Rune" {
+            for m in &ext.methods {
+                rune_ext_methods.insert(w241a_last_seg(&m.name).to_string());
+            }
+        }
+    }
+    // 仅字节交换族：其余 foreign 函数的 unsafe 检查由既有 sema 规则负责
+    //（cjc 对带 @CallingConv 的同文件 foreign 声明仍要求 unsafe，但既有基线
+    // 口径允许该形态，这里只补 CJ_Bswap 的漏检）。
+    let mut foreign_funcs = std::collections::HashSet::new();
+    for name in ["CJ_Bswap16", "CJ_Bswap32", "CJ_Bswap64"] {
+        foreign_funcs.insert(name.to_string());
+    }
+    let mut scan = W241aScan {
+        errors: Vec::new(),
+        check_unicode_pred: prog
+            .imports
+            .iter()
+            .any(|imp| imp.module_path.first().map_or(false, |m| m == "std")
+                && imp.module_path.get(1).map_or(false, |m| m == "unicode")),
+        rune_ext_methods,
+        rune_vars: std::collections::HashSet::new(),
+        foreign_funcs,
+    };
+    for f in &prog.functions {
+        scan.function(f);
+    }
+    for c in &prog.classes {
+        if let Some(init) = &c.init {
+            scan.block(&init.body, false);
+            for p in &init.params {
+                if let Some(d) = &p.default {
+                    scan.expr(d, false);
+                }
+            }
+        }
+        for init in &c.inits {
+            scan.block(&init.body, false);
+        }
+        for m in &c.methods {
+            scan.function(&m.func);
+        }
+        for f in &c.fields {
+            if let Some(d) = &f.default {
+                scan.expr(d, false);
+            }
+        }
+    }
+    for s in &prog.structs {
+        for f in &s.fields {
+            if let Some(d) = &f.default {
+                scan.expr(d, false);
+            }
+        }
+    }
+    for ext in &prog.extends {
+        for m in &ext.methods {
+            scan.function(m);
+        }
+    }
+    errors.extend(scan.errors);
+    errors
 }

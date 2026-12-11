@@ -12,6 +12,7 @@ pub fn optimize_program(program: &mut crate::ast::Program) {
     // 按默认值表达式推断字段类型，供后续布局（class_field_info）与类型推断
     // （TypeInferenceContext）统一使用。
     infer_untyped_field_types(program);
+    annotate_user_op_binary_lets(program);
     // w211a：按名统计重载数量——尾递归优化按**函数名**匹配尾调用，同名不同
     // 签名的重载（`getBit(Int8,…)` 体内调用 `getBit(UInt8,…)`）会被误判为
     // 自递归并改写成循环 → 运行时无限循环。重载名仅在尾调用实参静态类型可
@@ -90,10 +91,63 @@ fn infer_untyped_field_types(program: &mut crate::ast::Program) {
         );
     }
     // 字段默认值推断：先识别函数值引用/Some(函数) 形态，其余交给 sema::infer_expr。
+    // w241a：`known` 只含字段名，无法解析 `ClassName.staticField` 与
+    // `ClassName.staticFunc(...)`（注入的 DateTime/TimeZone 等类型的字段初始化器
+    // 因此退化为占位 → 布局按 i32，读到垃圾）。补充「类型名.成员」的静态字段类型
+    // 与函数/方法返回类型表。
+    let mut static_field_tys: HashMap<(String, String), crate::ast::Type> = HashMap::new();
+    let mut fn_ret_tys: HashMap<String, crate::ast::Type> = HashMap::new();
+    for c in &program.classes {
+        for f in &c.fields {
+            if f.is_static {
+                static_field_tys.insert((c.name.clone(), f.name.clone()), f.ty.clone());
+            }
+        }
+        for m in &c.methods {
+            if let Some(rt) = &m.func.return_type {
+                fn_ret_tys.insert(m.func.name.clone(), rt.clone());
+            }
+        }
+    }
+    for s in &program.structs {
+        for f in &s.fields {
+            if f.is_static {
+                static_field_tys.insert((s.name.clone(), f.name.clone()), f.ty.clone());
+            }
+        }
+    }
+    for ext in &program.extends {
+        for m in &ext.methods {
+            if let Some(rt) = &m.return_type {
+                let key = if m.name.contains('.') {
+                    m.name.clone()
+                } else {
+                    format!("{}.{}", ext.target_type, m.name)
+                };
+                fn_ret_tys.insert(key, rt.clone());
+            }
+        }
+    }
+    for f in &program.functions {
+        if let Some(rt) = &f.return_type {
+            fn_ret_tys.insert(f.name.clone(), rt.clone());
+        }
+    }
+    let usable_ret = |t: &crate::ast::Type| -> bool {
+        !matches!(
+            t,
+            crate::ast::Type::Unit
+                | crate::ast::Type::Nothing
+                | crate::ast::Type::TypeParam(_)
+        )
+    };
     fn infer_default(
         e: &crate::ast::Expr,
         known: &HashMap<String, crate::ast::Type>,
         fn_types: &HashMap<String, crate::ast::Type>,
+        static_field_tys: &HashMap<(String, String), crate::ast::Type>,
+        fn_ret_tys: &HashMap<String, crate::ast::Type>,
+        usable_ret: &dyn Fn(&crate::ast::Type) -> bool,
     ) -> Option<crate::ast::Type> {
         match e {
             crate::ast::Expr::Var(n) => fn_types
@@ -101,8 +155,50 @@ fn infer_untyped_field_types(program: &mut crate::ast::Program) {
                 .cloned()
                 .or_else(|| known.get(n).cloned()),
             crate::ast::Expr::Some(inner) => {
-                infer_default(inner, known, fn_types)
+                infer_default(inner, known, fn_types, static_field_tys, fn_ret_tys, usable_ret)
                     .map(|t| crate::ast::Type::Option(Box::new(t)))
+            }
+            // `ClassName.staticField`
+            crate::ast::Expr::Field { object, field } => {
+                if let crate::ast::Expr::Var(cls) = object.as_ref() {
+                    if let Some(t) =
+                        static_field_tys.get(&(cls.clone(), field.clone())).cloned()
+                    {
+                        return Some(t);
+                    }
+                }
+                crate::sema::infer_expr(e, known)
+            }
+            // `ClassName.staticFunc(args)`（parser 记为对象为类型名的方法调用）
+            crate::ast::Expr::MethodCall { object, method, args, .. } => {
+                if let crate::ast::Expr::Var(cls) = object.as_ref() {
+                    let k1 = format!("{}.{}${}", cls, method, args.len());
+                    let k2 = format!("{}.{}", cls, method);
+                    if let Some(t) = fn_ret_tys
+                        .get(&k1)
+                        .or_else(|| fn_ret_tys.get(&k2))
+                        .cloned()
+                    {
+                        if usable_ret(&t) {
+                            return Some(t);
+                        }
+                    }
+                }
+                crate::sema::infer_expr(e, known)
+            }
+            // 顶层函数调用
+            crate::ast::Expr::Call { name, args, .. } => {
+                let k1 = format!("{}${}", name, args.len());
+                if let Some(t) = fn_ret_tys
+                    .get(&k1)
+                    .or_else(|| fn_ret_tys.get(name))
+                    .cloned()
+                {
+                    if usable_ret(&t) {
+                        return Some(t);
+                    }
+                }
+                crate::sema::infer_expr(e, known)
             }
             _ => crate::sema::infer_expr(e, known),
         }
@@ -137,7 +233,14 @@ fn infer_untyped_field_types(program: &mut crate::ast::Program) {
                     continue;
                 }
                 let Some(default) = &f.default else { continue };
-                if let Some(t) = infer_default(default, known, &fn_types) {
+                if let Some(t) = infer_default(
+                    default,
+                    known,
+                    &fn_types,
+                    &static_field_tys,
+                    &fn_ret_tys,
+                    &usable_ret,
+                ) {
                     if !is_untyped_field_placeholder(&t)
                         && !matches!(t, crate::ast::Type::Unit | crate::ast::Type::Nothing)
                     {
@@ -156,6 +259,202 @@ fn infer_untyped_field_types(program: &mut crate::ast::Program) {
         }
         if !changed {
             break;
+        }
+    }
+}
+
+/// w241a：给「二元用户运算符结果」的无标注局部绑定补类型标注。
+///
+/// `var d = dateTime - DateTime.UnixEpoch`（DateTime.op_sub 返回 Duration）此前
+/// 由 `infer_binary_result` 按「算术返回左操作数类型」推断为 DateTime，后续
+/// `d.toSeconds()` 派发到不存在的成员 → 空值/0。这里在优化期按类/扩展的
+/// operator 返回类型给 Let/Var 加注解，使类型推断与 lowering 使用真实类型。
+fn annotate_user_op_binary_lets(program: &mut crate::ast::Program) {
+    // 仅在注入了 std.time 实现的程序上启用：该 pass 是为注入类型的 operator
+    // 返回类型（DateTime - DateTime → Duration 等）服务，对其他程序的更宽
+    // 推断可能改变既有运行行为（conformance 曾出现 run trap）。
+    if !program.classes.iter().any(|c| c.name == "DateTime") {
+        return;
+    }
+    use crate::ast::{Type, Expr, Stmt};
+    use std::collections::HashMap;
+    let mut class_ret: HashMap<(String, String), Type> = HashMap::new();
+    let mut fn_ret: HashMap<String, Type> = HashMap::new();
+    let mut static_fields: HashMap<(String, String), Type> = HashMap::new();
+    for c in &program.classes {
+        for f in &c.fields {
+            if f.is_static {
+                static_fields.insert((c.name.clone(), f.name.clone()), f.ty.clone());
+            }
+        }
+        for m in &c.methods {
+            if let Some(rt) = &m.func.return_type {
+                fn_ret.insert(m.func.name.clone(), rt.clone());
+                if let Some((recv, meth)) = m.func.name.rsplit_once('.') {
+                    class_ret.insert((recv.to_string(), meth.to_string()), rt.clone());
+                }
+            }
+        }
+    }
+    for e in &program.extends {
+        for m in &e.methods {
+            if let Some(rt) = &m.return_type {
+                let key = if m.name.contains('.') {
+                    m.name.clone()
+                } else {
+                    format!("{}.{}", e.target_type, m.name)
+                };
+                fn_ret.insert(key.clone(), rt.clone());
+                if let Some((recv, meth)) = key.rsplit_once('.') {
+                    class_ret.insert((recv.to_string(), meth.to_string()), rt.clone());
+                }
+            }
+        }
+    }
+    for f in &program.functions {
+        if let Some(rt) = &f.return_type {
+            fn_ret.insert(f.name.clone(), rt.clone());
+        }
+    }
+    fn op_name(op: &crate::ast::BinOp) -> Option<&'static str> {
+        use crate::ast::BinOp::*;
+        Some(match op {
+            Add => "op_add", Sub => "op_sub", Mul => "op_mul", Div => "op_div",
+            Mod => "op_mod", Pow => "op_pow", Eq => "op_eq", NotEq => "op_ne",
+            Lt => "op_lt", LtEq => "op_le", Gt => "op_gt", GtEq => "op_ge",
+            BitAnd => "op_bitand", BitOr => "op_bitor", BitXor => "op_bitxor",
+            Shl => "op_shl", Shr => "op_shr", _ => return None,
+        })
+    }
+    fn resolve(
+        e: &Expr,
+        env: &HashMap<String, Type>,
+        class_ret: &HashMap<(String, String), Type>,
+        fn_ret: &HashMap<String, Type>,
+        static_fields: &HashMap<(String, String), Type>,
+    ) -> Option<Type> {
+        match e {
+            Expr::Var(n) => env.get(n).cloned(),
+            Expr::Integer(_) | Expr::IntegerSuffixed(..) => Some(Type::Int64),
+            Expr::Float(_) | Expr::FloatSuffixed(..) => Some(Type::Float64),
+            Expr::Bool(_) => Some(Type::Bool),
+            Expr::Rune(_) => Some(Type::Rune),
+            Expr::String(_) | Expr::Interpolate(_) => Some(Type::String),
+            Expr::ConstructorCall { name, type_args, .. } => {
+                Some(Type::Struct(name.clone(), type_args.clone().unwrap_or_default()))
+            }
+            Expr::Call { name, args, .. } => fn_ret
+                .get(&format!("{}${}", name, args.len()))
+                .or_else(|| fn_ret.get(name))
+                .cloned(),
+            Expr::MethodCall { object, method, args, .. } => {
+                if let Expr::Var(cls) = object.as_ref() {
+                    fn_ret
+                        .get(&format!("{}.{}${}", cls, method, args.len()))
+                        .or_else(|| fn_ret.get(&format!("{}.{}", cls, method)))
+                        .cloned()
+                } else {
+                    let rt = resolve(object, env, class_ret, fn_ret, static_fields)?;
+                    if let Type::Struct(n, _) = &rt {
+                        class_ret.get(&(n.clone(), method.clone())).cloned()
+                    } else {
+                        None
+                    }
+                }
+            }
+            Expr::Field { object, field } => {
+                if let Expr::Var(cls) = object.as_ref() {
+                    static_fields
+                        .get(&(cls.clone(), field.clone()))
+                        .cloned()
+                } else {
+                    None
+                }
+            }
+            Expr::Cast { target_ty, .. } => Some(target_ty.clone()),
+            Expr::Binary { op, left, .. } => {
+                let lt = resolve(left, env, class_ret, fn_ret, static_fields)?;
+                let opname = op_name(op)?;
+                if let Type::Struct(n, _) = &lt {
+                    class_ret.get(&(n.clone(), opname.to_string())).cloned()
+                } else {
+                    None
+                }
+            }
+            Expr::Unary { expr, .. } => resolve(expr, env, class_ret, fn_ret, static_fields),
+            Expr::Block(_, tail) => tail
+                .as_ref()
+                .and_then(|t| resolve(t, env, class_ret, fn_ret, static_fields)),
+            _ => None,
+        }
+    }
+    fn annotate_block(
+        stmts: &mut Vec<Stmt>,
+        env: &mut HashMap<String, Type>,
+        class_ret: &HashMap<(String, String), Type>,
+        fn_ret: &HashMap<String, Type>,
+        static_fields: &HashMap<(String, String), Type>,
+    ) {
+        use crate::ast::Pattern;
+        for st in stmts.iter_mut() {
+            match st {
+                Stmt::Let { pattern, ty, value } | Stmt::Var { pattern, ty, value } => {
+                    // 仅给「用户运算符二元表达式」的结果补注解：`let d = a - b`。
+                    // 其它形态（构造调用/普通调用等）保持无注解，避免把
+                    // Array/集合等原生表示改写成 Struct 形态。
+                    if ty.is_none() && matches!(value, Expr::Binary { .. }) {
+                        if let Some(t) =
+                            resolve(value, env, class_ret, fn_ret, static_fields)
+                        {
+                            if matches!(t, Type::Struct(..)) {
+                                *ty = Some(t);
+                            }
+                        }
+                    }
+                    if let Pattern::Binding(n) = pattern {
+                        if let Some(t) = ty.clone() {
+                            env.insert(n.clone(), t);
+                        } else if let Some(t) =
+                            resolve(value, env, class_ret, fn_ret, static_fields)
+                        {
+                            // 不写回 AST，仅供本遍追踪局部类型（如 DateTime.of(...) 结果）。
+                            env.insert(n.clone(), t);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut env0: HashMap<String, Type> = HashMap::new();
+    for f in &mut program.functions {
+        let mut env = env0.clone();
+        for p in &f.params {
+            env.insert(p.name.clone(), p.ty.clone());
+        }
+        annotate_block(&mut f.body, &mut env, &class_ret, &fn_ret, &static_fields);
+    }
+    for c in &mut program.classes {
+        if let Some(init) = &mut c.init {
+            let mut env = env0.clone();
+            for p in &init.params {
+                env.insert(p.name.clone(), p.ty.clone());
+            }
+            annotate_block(&mut init.body, &mut env, &class_ret, &fn_ret, &static_fields);
+        }
+        for init in &mut c.inits {
+            let mut env = env0.clone();
+            for p in &init.params {
+                env.insert(p.name.clone(), p.ty.clone());
+            }
+            annotate_block(&mut init.body, &mut env, &class_ret, &fn_ret, &static_fields);
+        }
+        for m in &mut c.methods {
+            let mut env = env0.clone();
+            for p in &m.func.params {
+                env.insert(p.name.clone(), p.ty.clone());
+            }
+            annotate_block(&mut m.func.body, &mut env, &class_ret, &fn_ret, &static_fields);
         }
     }
 }
