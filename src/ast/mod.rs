@@ -1047,6 +1047,9 @@ pub struct AttrMeta {
     pub math_prelude_fns: std::collections::HashSet<String>,
     /// w242a：本文件注入的数学前奏的扩展成员「目标类型, 方法名」，用途同上。
     pub math_prelude_members: std::collections::HashSet<(String, String)>,
+    /// 注入的数学前奏函数的完整签名（函数名加各形参类型）。去重必须按签名：
+    /// gcd 这类函数有多组同名重载，只按名字去重会把同一文件里的其余重载误删。
+    pub math_prelude_fn_sigs: std::collections::HashSet<String>,
 }
 
 impl AttrMeta {
@@ -1063,6 +1066,7 @@ impl AttrMeta {
         self.test_functions.extend(other.test_functions);
         self.math_prelude_fns.extend(other.math_prelude_fns);
         self.math_prelude_members.extend(other.math_prelude_members);
+        self.math_prelude_fn_sigs.extend(other.math_prelude_fn_sigs);
     }
 }
 

@@ -5063,6 +5063,34 @@ impl<'a> LoweringContext<'a> {
     /// 本函数对 Var/Field/Index 链递归使用 `local_ast_types`，其余退回类型推断。
     pub(crate) fn expr_static_ast_ty(&self, e: &Expr) -> Option<Type> {
         match e {
+            // w244a：`sqrt(BigInt)` / `abs(BigInt)` / `min|max(BigInt, ..)` 的静态
+            // 类型是 BigInt。内建数值表把这些名字记为标量返回，链式 `.toString()`
+            // 会把 BigInt 指针按 f64 文本化（得到一堆无意义的浮点值）。
+            Expr::Call { name, args, named_args, .. }
+                if (name == "sqrt" || name == "abs" || name == "min" || name == "max")
+                    && !args.is_empty()
+                    && named_args.is_empty()
+                    && self.bigint_prelude_present() =>
+            {
+                if name == "sqrt" || name == "abs" {
+                    if args.len() == 1 {
+                        if let Some(Type::Struct(n, _)) = self.w244a_arg_ty(&args[0]) {
+                            if n == "BigInt" {
+                                return Some(Type::Struct("BigInt".to_string(), vec![]));
+                            }
+                        }
+                    }
+                } else {
+                    for a in args {
+                        if let Some(Type::Struct(n, _)) = self.w244a_arg_ty(a) {
+                            if n == "BigInt" {
+                                return Some(Type::Struct("BigInt".to_string(), vec![]));
+                            }
+                        }
+                    }
+                }
+                self.type_ctx.infer_expr(e).ok()
+            }
             Expr::Var(n) => {
                 // w89b：`super` 的静态类型为父类（`super[i]` / `super.f` 需按父类
                 // 的 op_index 布局与字段派发，而非当作原生数组基址）。
@@ -9328,6 +9356,40 @@ impl<'a> LoweringContext<'a> {
 
             // 函数调用
             Expr::Call { name, type_args, args, named_args } => {
+                // w244a：std.math.numeric.BigInt 构造调用按实参静态类型精确分派。
+                if name == "BigInt" {
+                    if let Some(e) = self.try_lower_bigint_ctor(args, named_args)? {
+                        return Ok(e);
+                    }
+                }
+                // w244a：`sqrt(BigInt)` / `abs(BigInt)` 走注入助手（这两个名字
+                // 的其它重载由下方内建数值分派处理，故仅在名字未被用户声明时接管）。
+                if (name == "sqrt" || name == "abs")
+                    && args.len() == 1
+                    && named_args.is_empty()
+                    && !self.func_indices.contains_key(name.as_str())
+                    && !self.func_indices.contains_key(&format!("{}$1", name))
+                    && self.bigint_prelude_present()
+                {
+                    if let Some(crate::ast::Type::Struct(n, _)) = self.w244a_arg_ty(&args[0]) {
+                        if n == "BigInt" {
+                            let helper = if name == "sqrt" {
+                                "__w244a_sqrt_mag"
+                            } else {
+                                "__w244a_abs"
+                            };
+                            if let Some(&fi) = self.func_indices.get(helper) {
+                                let a = self.lower_expr(&args[0])?;
+                                let a = self.insert_cast_if_needed(a, ValType::I32);
+                                return Ok(CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx: fi, args: vec![a] },
+                                    crate::ast::Type::Struct("BigInt".to_string(), vec![]),
+                                    ValType::I32,
+                                ));
+                            }
+                        }
+                    }
+                }
                 // w242a：sin/cos/tan/exp/log 是 RT 助手名，通用调用路径会直接
                 // Call RT 助手并保持 f64 结果——Float16/Float32 实参的结果因此
                 // 没有按窄精度舍回（LLT：exp(Float16(-2.0)) 等）。窄浮点实参
@@ -9774,6 +9836,37 @@ impl<'a> LoweringContext<'a> {
                             crate::ast::Type::Bool,
                             ValType::I32,
                         ));
+                    }
+                    // w244a：BigInt 的 min/max 走 AST 级条件表达式，复用源级
+                    // 二元运算的运算符方法派发（下方 raw CHIR Binary 直接按指针
+                    // 比较用户类对象，负数会选错）。其它类型保持既有路径——注意
+                    // 该守卫必须包含 BigInt 判定：match 守卫一旦命中就不会再落到
+                    // 后面的通用 min/max 臂。
+                    "min" | "max" if args.len() >= 2
+                        && self.bigint_prelude_present()
+                        && matches!(
+                            self.w244a_arg_ty(&args[0]),
+                            Some(crate::ast::Type::Struct(ref n, _)) if n == "BigInt"
+                        ) => {
+                        let cmp_op = if name == "min" {
+                            crate::ast::BinOp::Lt
+                        } else {
+                            crate::ast::BinOp::Gt
+                        };
+                        let mut acc = args[0].clone();
+                        for a in &args[1..] {
+                            let cond = Expr::Binary {
+                                op: cmp_op.clone(),
+                                left: Box::new(acc.clone()),
+                                right: Box::new(a.clone()),
+                            };
+                            acc = Expr::If {
+                                cond: Box::new(cond),
+                                then_branch: Box::new(acc.clone()),
+                                else_branch: Some(Box::new(a.clone())),
+                            };
+                        }
+                        return self.lower_expr(&acc);
                     }
                     // w126b：min/max 多值行为——cjc 1.0.5 支持 2 个及以上实参
                     //（`max(a, b, c)` → 7；`max(5, 5, 2)` → 5）。按从左到右对
@@ -11111,6 +11204,17 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                 }
+                // w244a：`Option<T>.toString()` → "Some(...)"/"None"（cjc 语义；
+                // 此前落到泛型方法派发得到空串。与 println/插值的 Option 文本化
+                // 路径统一，BigInt.tryParse(...).toString() 等依赖于此）。
+                if method == "toString" && args.is_empty() && named_args.is_empty() && !*optional {
+                    if let Some(t) = self.expr_static_ast_ty(object) {
+                        if let Some(inner) = Self::option_payload_type(&t) {
+                            let v = self.lower_expr(object)?;
+                            return Ok(self.lower_option_to_string(v, inner));
+                        }
+                    }
+                }
                 // w242a：std.math.numeric 的 `BigInt.isSigned()` 静态谓词（cjc 为 true）。
                 if method == "isSigned" && args.is_empty() && named_args.is_empty() {
                     if let Expr::Var(n) = object.as_ref() {
@@ -11912,7 +12016,15 @@ impl<'a> LoweringContext<'a> {
                     // w79c（T1）：`f()` 其中 f 是函数类型的局部变量（闭包值）——
                     // type_ctx 不认识该局部，按默认标量推断会把 `f().toString()`
                     // 误走整数路径（打印指针而非字符串内容）。按闭包返回类型修正。
-                    if let Some(crate::ast::Type::Function { ret, .. }) =
+                    // w244a：优先按重载决议得到调用返回类型（自由函数重载的
+                    // `name$arity` last-wins 签名可能把 gcd/lcm 等推断成其它
+                    // 重载的返回类型），再按 lowering 感知的静态类型
+                    // （`sqrt(BigInt)` 等注入助手调用返回 BigInt）。
+                    if let Some(t) = self.overload_call_return_ty(object) {
+                        t
+                    } else if let Some(t) = self.expr_static_ast_ty(object) {
+                        t
+                    } else if let Some(crate::ast::Type::Function { ret, .. }) =
                         self.local_ast_types.get(cname).cloned()
                     {
                         ret.as_ref().as_ref().cloned().unwrap_or(crate::ast::Type::Unit)
@@ -13922,6 +14034,13 @@ impl<'a> LoweringContext<'a> {
 
             // 构造函数调用
             Expr::ConstructorCall { name, args, named_args, type_args } => {
+                // w244a：BigInt 构造调用（parser 在类型已声明时归为构造调用）
+                // 同样按实参静态类型精确分派。
+                if name == "BigInt" {
+                    if let Some(e) = self.try_lower_bigint_ctor(args, named_args)? {
+                        return Ok(e);
+                    }
+                }
                 // w67a：导入别名解析回真实类型名（`AL<Int64>()` → ArrayList），
                 // 使容器别名实例按真实容器布局构造（D17）。无别名原样返回。
                 let name_canon = self.type_ctx.canon_name(name).to_string();
@@ -49020,6 +49139,38 @@ impl<'a> LoweringContext<'a> {
         self.resolve_overload_with_lead(key, &[], args, named_args)
     }
 
+    /// w244a：自由函数调用表达式的返回类型——按实参静态类型走重载决议，
+    /// 避免链式调用（`gcd(intVars...).toString()`）按 `name$arity` 的
+    /// last-wins 签名把返回类型推断成后声明的重载（如 BigInt），从而把
+    /// Int64 结果当 BigInt 指针文本化（内存越界 trap）。
+    fn overload_call_return_ty(&self, e: &Expr) -> Option<crate::ast::Type> {
+        if let Expr::Call { name, args, named_args, .. } = e {
+            // 仅在注入的 BigInt 重载与同名整型重载共存的名字上启用（这是本批
+            // 引入 last-wins 返回类型歧义的唯一来源）；其它调用保持既有推断，
+            // 避免改变无关程序的 lowering。
+            if self.bigint_prelude_present()
+                && matches!(
+                    name.as_str(),
+                    "gcd" | "lcm" | "countOnes" | "countOne" | "trailingZeros"
+                )
+                && !name.contains('.')
+            {
+                let key = format!("{}${}", name, args.len());
+                if let Some((_, _, ret)) =
+                    self.resolve_function_overload(&key, args, named_args)
+                {
+                    return Some(ret);
+                }
+                if let Some((_, _, ret)) =
+                    self.resolve_overload_by_name(name, &[], args, named_args, None)
+                {
+                    return Some(ret);
+                }
+            }
+        }
+        None
+    }
+
     /// w82f：`resolve_function_overload` 的通用形态。`lead` 为实参前导静态类型
     /// （实例方法重载时传入接收者类型，与候选形参表中的首参 `this` 对齐）。
     fn resolve_overload_with_lead(
@@ -50155,6 +50306,174 @@ impl<'a> LoweringContext<'a> {
     fn math_prelude_present(&self) -> bool {
         self.func_indices.contains_key("__w242_pi")
             || self.func_indices.contains_key("__w242_pi$0")
+    }
+
+    /// w244a：BigInt 注入是否生效（以其内部构造助手存在为准）。
+    fn bigint_prelude_present(&self) -> bool {
+        self.func_indices.contains_key("__w244a_mk")
+    }
+
+    /// w244a：实参的静态类型（字面量按默认类型，变量查绑定表，其余走推断）。
+    fn w244a_arg_ty(&self, e: &Expr) -> Option<crate::ast::Type> {
+        use crate::ast::{Expr as E, FloatSuffix, IntSuffix, Type as T};
+        match e {
+            E::Integer(_) | E::IntegerOverflow(_, _) => Some(T::Int64),
+            E::IntegerSuffixed(_, s) => Some(match s {
+                IntSuffix::I8 => T::Int8,
+                IntSuffix::I16 => T::Int16,
+                IntSuffix::I32 => T::Int32,
+                IntSuffix::I64 => T::Int64,
+                IntSuffix::U8 => T::UInt8,
+                IntSuffix::U16 => T::UInt16,
+                IntSuffix::U32 => T::UInt32,
+                IntSuffix::U64 => T::UInt64,
+            }),
+            E::Float(_) => Some(T::Float64),
+            E::Float32(_) => Some(T::Float32),
+            E::FloatSuffixed(_, s) => Some(match s {
+                FloatSuffix::F16 => T::Float16,
+                FloatSuffix::F32 => T::Float32,
+                FloatSuffix::F64 => T::Float64,
+            }),
+            E::Bool(_) => Some(T::Bool),
+            E::String(_) => Some(T::String),
+            E::Var(n) => self
+                .var_ast_type(n)
+                .or_else(|| self.type_ctx.infer_expr(e).ok()),
+            _ => self.type_ctx.infer_expr(e).ok(),
+        }
+    }
+
+    /// w244a：cjc 的 `Array<Byte>` 元素类型（解析层可能是 `Byte` 或 `UInt8`）。
+    fn w244a_is_byte_array(t: &crate::ast::Type) -> bool {
+        use crate::ast::Type as T;
+        match t {
+            T::Array(e) | T::VArray(e, _) => {
+                matches!(**e, T::UInt8) || matches!(&**e, T::Struct(n, a) if n == "Byte" && a.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    /// w244a：BigInt 构造调用（`BigInt(x)` / `BigInt(sign, mag)` /
+    /// `BigInt(sign, bitLen, rand: r)` / `BigInt(s, base: b)`）按实参静态类型
+    /// 精确分派到注入助手。构造重载的通用决议只按「整型族相容」选择首个
+    /// 候选，无法区分 Int32/UInt32 等位型相同的重载，且命名实参缺省路径
+    /// 不可靠，故在此按静态类型确定性分派。返回 None 表示交回通用路径
+    /// （如只带命名实参的形态）。
+    fn try_lower_bigint_ctor(
+        &mut self,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::Type as T;
+        if !self.bigint_prelude_present() || args.is_empty() {
+            return Ok(None);
+        }
+        let ret_ty = T::Struct("BigInt".to_string(), vec![]);
+        let call_helper = |slf: &mut Self, fname: &str, cargs: Vec<CHIRExpr>| -> Option<CHIRExpr> {
+            let fi = slf.func_indices.get(fname).copied()?;
+            Some(CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: fi, args: cargs },
+                ret_ty.clone(),
+                ValType::I32,
+            ))
+        };
+        let as_i32 = |slf: &mut Self, e: &Expr, want: &T| -> Result<CHIRExpr, String> {
+            let v = slf.lower_expr_expected(e, Some(want))?;
+            Ok(slf.insert_cast_if_needed(v, ValType::I32))
+        };
+        if named_args.is_empty() {
+            if args.len() == 1 {
+                let t = self.w244a_arg_ty(&args[0]);
+                match t {
+                    Some(ref tt) if Self::w244a_is_byte_array(tt) => {
+                        let a = as_i32(self, &args[0], &T::Array(Box::new(T::UInt8)))?;
+                        return Ok(call_helper(self, "__w244a_from_bytes", vec![a]));
+                    }
+                    Some(T::String) => {
+                        let a = as_i32(self, &args[0], &T::String)?;
+                        let base = CHIRExpr::new(CHIRExprKind::Integer(10), T::Int64, ValType::I64);
+                        let pf = CHIRExpr::new(CHIRExprKind::Bool(false), T::Bool, ValType::I32);
+                        return Ok(call_helper(self, "__w244a_parse_core", vec![a, base, pf]));
+                    }
+                    Some(T::Float16) | Some(T::Float32) | Some(T::Float64) => {
+                        let a = self.lower_expr_expected(&args[0], Some(&T::Float64))?;
+                        let a = self.insert_cast_if_needed(a, ValType::F64);
+                        return Ok(call_helper(self, "__w244a_from_f64", vec![a]));
+                    }
+                    Some(
+                        T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::IntNative,
+                    ) => {
+                        let a = self.lower_expr_expected(&args[0], Some(&T::Int64))?;
+                        let a = self.insert_cast_if_needed(a, ValType::I64);
+                        return Ok(call_helper(self, "__w244a_from_i64", vec![a]));
+                    }
+                    Some(
+                        T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 | T::UIntNative,
+                    ) => {
+                        let a = self.lower_expr_expected(&args[0], Some(&T::UInt64))?;
+                        let a = self.insert_cast_if_needed(a, ValType::I64);
+                        return Ok(call_helper(self, "__w244a_from_u64", vec![a]));
+                    }
+                    _ => {}
+                }
+                return Ok(None);
+            }
+            if args.len() == 2 {
+                let t0 = self.w244a_arg_ty(&args[0]);
+                let t1 = self.w244a_arg_ty(&args[1]);
+                if matches!(t0, Some(T::Bool)) {
+                    if let Some(ref t1t) = t1 {
+                        if Self::w244a_is_byte_array(t1t) {
+                            let s = as_i32(self, &args[0], &T::Bool)?;
+                            let m = as_i32(self, &args[1], &T::Array(Box::new(T::UInt8)))?;
+                            return Ok(call_helper(self, "__w244a_from_signmag", vec![s, m]));
+                        }
+                        if matches!(
+                            t1t,
+                            T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::IntNative
+                                | T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 | T::UIntNative
+                        ) {
+                            let s = as_i32(self, &args[0], &T::Bool)?;
+                            let b = self.lower_expr_expected(&args[1], Some(&T::Int64))?;
+                            let b = self.insert_cast_if_needed(b, ValType::I64);
+                            return Ok(call_helper(self, "__w244a_random0", vec![s, b]));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            return Ok(None);
+        }
+        // 命名实参：`BigInt(s, base: b)` 与 `BigInt(sign, bitLen, rand: r)`。
+        if args.len() == 1 && named_args.len() == 1 && named_args[0].0 == "base" {
+            if let Some(T::String) = self.w244a_arg_ty(&args[0]) {
+                let a = as_i32(self, &args[0], &T::String)?;
+                let b = self.lower_expr_expected(&named_args[0].1, Some(&T::Int64))?;
+                let b = self.insert_cast_if_needed(b, ValType::I64);
+                let pf = CHIRExpr::new(CHIRExprKind::Bool(false), T::Bool, ValType::I32);
+                return Ok(call_helper(self, "__w244a_parse_core", vec![a, b, pf]));
+            }
+        }
+        if args.len() == 2 && named_args.len() == 1 && named_args[0].0 == "rand" {
+            if matches!(self.w244a_arg_ty(&args[0]), Some(T::Bool)) {
+                if let Some(t1t) = self.w244a_arg_ty(&args[1]) {
+                    if matches!(
+                        t1t,
+                        T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::IntNative
+                            | T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 | T::UIntNative
+                    ) {
+                        let s = as_i32(self, &args[0], &T::Bool)?;
+                        let b = self.lower_expr_expected(&args[1], Some(&T::Int64))?;
+                        let b = self.insert_cast_if_needed(b, ValType::I64);
+                        let r = as_i32(self, &named_args[0].1, &T::Struct("Random".to_string(), vec![]))?;
+                        return Ok(call_helper(self, "__w244a_random", vec![s, b, r]));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// w242a：std.math 数值接口对基础类型/BigInt/Decimal 的成员关系（cjc 语义）。
