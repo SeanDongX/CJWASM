@@ -25,7 +25,7 @@ use super::{
     last_name_segment, local_var_types_full, member_base_name, primitive_ty_by_name, walk_expr,
     walk_stmts, SemanticError,
 };
-use crate::ast::{Expr, Program, Type};
+use crate::ast::{BinOp, Expr, Param, Program, Stmt, Type, UnaryOp};
 
 /// 内建类型基名（可启用检查的类型）。返回 None 表示该静态类型不归本检查管。
 fn builtin_base(t: &Type) -> Option<&'static str> {
@@ -716,4 +716,1479 @@ fn collect_skipped_expr(e: &Expr, skip: &mut HashSet<usize>) {
             });
         }
     });
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// w245a：四类「cjc 拒绝、本编译器接受」写法的编译期检查
+//   1. 二元运算符两侧操作数类型与全部重载都不匹配；
+//   2. println/print 输出没有实现 ToString 的类型（用户类/元组/Any）；
+//   3. 前缀运算符 `~`（仓颉没有按位取反前缀运算符，按位取反用 `!`）；
+//   4. 把属性当方法调用（`C().x()` 而 x 是字段/属性）。
+// 设计原则同 w243a：只在静态类型明确、且能认定「重载清单封闭」时判定；
+// 宁可漏判不可误报。注入式前奏（regex/time/math）自身的函数体不做检查。
+// ════════════════════════════════════════════════════════════════════════
+
+/// 按需注入的前奏类型：其方法体不做本批检查（其声明仍计入运算符重载清单）。
+const PRELUDE_TYPE_NAMES: &[&str] = &[
+    "BigInt", "OverflowStrategy", "DateTime", "TimeZone", "DateTimeFormat", "Duration",
+    "MonoTime", "Month", "DayOfWeek", "TimeParseException", "InvalidDataException", "Regex",
+    "Matcher", "MatchData", "RegexOption", "Position", "RegexException",
+];
+
+fn is_prelude_type_name(name: &str) -> bool {
+    name.starts_with("__W") || PRELUDE_TYPE_NAMES.contains(&name)
+}
+
+fn is_prelude_fn_name(program: &Program, name: &str) -> bool {
+    name.starts_with("__w2")
+        || name.starts_with("__W")
+        || crate::pipeline::math_prelude::is_injected_fn(program, name)
+}
+
+/// 只遍历「用户代码」的函数体：跳过注入式前奏的函数/类型/扩展。
+///
+/// 扩展方法体一律跳过：扩展（含注入前奏的数值/时间实现）不是用户程序的一部分，
+/// 其运算符形态依赖真实 stdlib 的完整重载集合，本地清单未必封闭；而对扩展体
+/// 做检查没有收益。用户自定义扩展里的错误由其它既有检查覆盖。
+fn for_each_user_body<'a>(
+    program: &'a Program,
+    f: &mut dyn FnMut(&'a [Param], &'a [Stmt]),
+) {
+    for func in &program.functions {
+        if is_prelude_fn_name(program, &func.name) {
+            continue;
+        }
+        f(&func.params, &func.body);
+    }
+    for cls in &program.classes {
+        if is_prelude_type_name(&cls.name) {
+            continue;
+        }
+        for m in &cls.methods {
+            f(&m.func.params, &m.func.body);
+        }
+        for init in &cls.inits {
+            f(&init.params, &init.body);
+        }
+    }
+    for st in &program.structs {
+        if is_prelude_type_name(&st.name) {
+            continue;
+        }
+        for init in &st.inits {
+            f(&init.params, &init.body);
+        }
+    }
+}
+
+/// 字面量类别：无后缀整数/浮点字面量可按上下文适配为任意整型/浮点型。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LitKind {
+    None,
+    Int,
+    Float,
+}
+
+/// 程序中可判定的类型与声明信息。
+struct TypeLookup<'a> {
+    classes: HashMap<&'a str, &'a crate::ast::ClassDef>,
+    structs: HashMap<&'a str, &'a crate::ast::StructDef>,
+    enums: HashSet<&'a str>,
+    top_fns: HashSet<&'a str>,
+    aliases: HashMap<String, Type>,
+}
+
+fn type_has_type_param(t: &Type) -> bool {
+    match t {
+        Type::TypeParam(_) | Type::This | Type::Qualified(_) => true,
+        Type::Array(e) | Type::VArray(e, _) | Type::Slice(e) | Type::Option(e) => {
+            type_has_type_param(e)
+        }
+        Type::Map(k, v) | Type::Result(k, v) => type_has_type_param(k) || type_has_type_param(v),
+        Type::Tuple(ts) => ts.iter().any(type_has_type_param),
+        Type::Function { params, ret } => {
+            params.iter().any(type_has_type_param)
+                || ret.as_ref().as_ref().map_or(false, type_has_type_param)
+        }
+        Type::Struct(_, args) => args.iter().any(type_has_type_param),
+        _ => false,
+    }
+}
+
+impl<'a> TypeLookup<'a> {
+    fn new(program: &'a Program) -> Self {
+        let mut top_fns: HashSet<&'a str> = HashSet::new();
+        for f in &program.functions {
+            if let Some((owner, _)) = f.name.rsplit_once('.') {
+                if !program.classes.iter().any(|c| c.name == owner)
+                    && !program.structs.iter().any(|s| s.name == owner)
+                {
+                    // 顶层函数（可能大写开头，如 `func Twice(...)`）。
+                    top_fns.insert(f.name.as_str());
+                }
+            } else {
+                top_fns.insert(f.name.as_str());
+            }
+        }
+        TypeLookup {
+            classes: program.classes.iter().map(|c| (c.name.as_str(), c)).collect(),
+            structs: program.structs.iter().map(|s| (s.name.as_str(), s)).collect(),
+            enums: program.enums.iter().map(|e| e.name.as_str()).collect(),
+            top_fns,
+            aliases: program.type_aliases.iter().cloned().collect(),
+        }
+    }
+
+    /// 名义类型名 → 静态类型（内建类型归一，本地 class/struct/enum → Struct）。
+    fn named(&self, name: &str) -> Option<Type> {
+        let base = name.split('<').next().unwrap_or(name).trim();
+        if let Some(p) = primitive_ty_by_name(base) {
+            return Some(p);
+        }
+        if self.classes.contains_key(base)
+            || self.structs.contains_key(base)
+            || self.enums.contains(base)
+        {
+            return Some(Type::Struct(base.to_string(), vec![]));
+        }
+        None
+    }
+
+    fn is_named_type(&self, name: &str) -> bool {
+        self.classes.contains_key(name) || self.structs.contains_key(name) || self.enums.contains(name)
+    }
+
+    /// 访问 `owner.field` / `owner.__get_field` 得到的静态类型。无法确定 → None。
+    fn field_type(&self, owner: &str, field: &str) -> Option<Type> {
+        if let Some(cls) = self.classes.get(owner) {
+            return self.class_field_type(cls, field, &mut HashSet::new());
+        }
+        if let Some(st) = self.structs.get(owner) {
+            return self.struct_field_type(st, field);
+        }
+        None
+    }
+
+    fn class_field_type(
+        &self,
+        cls: &'a crate::ast::ClassDef,
+        field: &str,
+        seen: &mut HashSet<String>,
+    ) -> Option<Type> {
+        if !seen.insert(cls.name.clone()) {
+            return None;
+        }
+        for f in &cls.fields {
+            if f.name == field {
+                return Some(f.ty.clone());
+            }
+        }
+        for p in &cls.primary_ctor_params {
+            if p.name == field {
+                return Some(p.ty.clone());
+            }
+        }
+        for init in &cls.inits {
+            for (i, p) in init.params.iter().enumerate() {
+                if p.name == field && init.member_param_flags.get(i).copied().unwrap_or(false) {
+                    return Some(p.ty.clone());
+                }
+            }
+        }
+        // 属性脱糖为 __get_<name> 方法，其返回类型即属性类型。
+        for m in &cls.methods {
+            let seg = last_name_segment(&m.func.name);
+            if seg == format!("__get_{}", field) {
+                if let Some(rt) = &m.func.return_type {
+                    return Some(rt.clone());
+                }
+            }
+        }
+        if let Some(parent) = &cls.extends {
+            let base = parent.split('<').next().unwrap_or(parent).trim();
+            if let Some(pc) = self.classes.get(base) {
+                return self.class_field_type(pc, field, seen);
+            }
+        }
+        None
+    }
+
+    fn struct_field_type(
+        &self,
+        st: &'a crate::ast::StructDef,
+        field: &str,
+    ) -> Option<Type> {
+        for f in &st.fields {
+            if f.name == field {
+                return Some(f.ty.clone());
+            }
+        }
+        for p in &st.primary_ctor_params {
+            if p.name == field {
+                return Some(p.ty.clone());
+            }
+        }
+        for init in &st.inits {
+            for (i, p) in init.params.iter().enumerate() {
+                if p.name == field && init.member_param_flags.get(i).copied().unwrap_or(false) {
+                    return Some(p.ty.clone());
+                }
+            }
+        }
+        None
+    }
+}
+
+fn is_int_prim(t: &Type) -> bool {
+    matches!(
+        t,
+        Type::Int8
+            | Type::Int16
+            | Type::Int32
+            | Type::Int64
+            | Type::IntNative
+            | Type::UInt8
+            | Type::UInt16
+            | Type::UInt32
+            | Type::UInt64
+            | Type::UIntNative
+    )
+}
+
+fn is_float_prim(t: &Type) -> bool {
+    matches!(t, Type::Float16 | Type::Float32 | Type::Float64)
+}
+
+/// 表达式（在给定局部类型表下）的静态类型与字面量类别。无法可靠确定 → None。
+fn operand_static_type(
+    e: &Expr,
+    vars: &HashMap<String, Type>,
+    bound: &HashSet<String>,
+    model: &TypeLookup<'_>,
+) -> Option<(Type, LitKind)> {
+    match e {
+        Expr::Integer(_) | Expr::IntegerOverflow(_, None) => Some((Type::Int64, LitKind::Int)),
+        Expr::IntegerSuffixed(_, s) | Expr::IntegerOverflow(_, Some(s)) => {
+            Some((s.ty(), LitKind::None))
+        }
+        Expr::Float(_) => Some((Type::Float64, LitKind::Float)),
+        Expr::Float32(_) => Some((Type::Float32, LitKind::None)),
+        Expr::FloatSuffixed(_, s) => Some((s.ty(), LitKind::None)),
+        Expr::Bool(_) => Some((Type::Bool, LitKind::None)),
+        Expr::Rune(_) => Some((Type::Rune, LitKind::None)),
+        Expr::String(_) | Expr::Interpolate(_) => Some((Type::String, LitKind::None)),
+        // 类型转换表达式的静态类型虽然明确，但 `as`/`T(...)` 与二元运算符的优先级
+        // 形态在本编译器中与 cjc 存在差异（如 `x ** y as Rune`），作为操作数时
+        // 保守放行，避免把解析差异误判为类型不匹配。
+        Expr::Cast { .. } => None,
+        Expr::ConstructorCall { name, type_args, .. } | Expr::StructInit { name, type_args, .. } => {
+            let base = name.split('<').next().unwrap_or(name).trim();
+            let ta = type_args.clone().unwrap_or_default();
+            if !ta.is_empty() || model.top_fns.contains(base) {
+                return None;
+            }
+            model.named(base).map(|t| (t, LitKind::None))
+        }
+        Expr::Var(n) => {
+            if bound.contains(n) && !vars.contains_key(n) {
+                return None;
+            }
+            vars.get(n).cloned().map(|t| (t, LitKind::None))
+        }
+        Expr::Field { object, field } => {
+            let Expr::Var(n) = &**object else {
+                return None;
+            };
+            if let Some(t) = vars.get(n) {
+                match t {
+                    Type::Struct(name, args) if args.is_empty() => {
+                        model.field_type(name, field).map(|t| (t, LitKind::None))
+                    }
+                    _ => None,
+                }
+            } else if model.is_named_type(n) {
+                // 静态访问 `Type.member`（如 Duration.second）。
+                model.field_type(n, field).map(|t| (t, LitKind::None))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 把二元运算符映射到内部重载名（`+` → `op_add`）。
+fn binop_overload_name(op: &BinOp) -> Option<&'static str> {
+    use crate::ast::BinOp::*;
+    Some(match op {
+        Add => "op_add",
+        Sub => "op_sub",
+        Mul => "op_mul",
+        Div => "op_div",
+        Mod => "op_mod",
+        Pow => "op_pow",
+        Eq => "op_eq",
+        NotEq => "op_ne",
+        Lt => "op_lt",
+        Gt => "op_gt",
+        LtEq => "op_le",
+        GtEq => "op_ge",
+        BitAnd => "op_bitand",
+        BitOr => "op_bitor",
+        BitXor => "op_bitxor",
+        Shl => "op_shl",
+        Shr => "op_shr",
+        LogicalAnd => "op_and",
+        LogicalOr => "op_or",
+        Pipeline | NotIn => return None,
+    })
+}
+
+fn op_name_from_seg(seg: &str) -> Option<&'static str> {
+    const NAMES: &[&str] = &[
+        "op_add", "op_sub", "op_mul", "op_div", "op_mod", "op_pow", "op_eq", "op_ne", "op_lt",
+        "op_gt", "op_le", "op_ge", "op_bitand", "op_bitor", "op_bitxor", "op_shl", "op_shr",
+        "op_and", "op_or",
+    ];
+    NAMES.iter().copied().find(|n| *n == seg)
+}
+
+/// (op 名, this 类型基名) → 各重载的形参类型（不含 this）。
+type OverloadMap = HashMap<(&'static str, String), Vec<Vec<Type>>>;
+
+fn overload_owner_key(program: &Program, owner: &str) -> String {
+    let t = match primitive_ty_by_name(owner) {
+        Some(p) => p,
+        None => Type::Struct(owner.to_string(), vec![]),
+    };
+    let aliases: HashMap<String, Type> = program.type_aliases.iter().cloned().collect();
+    let resolved = resolve_alias_type(normalize_type(t), &aliases);
+    type_base_key(&resolved)
+}
+
+fn type_base_key(t: &Type) -> String {
+    match t {
+        Type::Struct(n, _) => n.clone(),
+        Type::String => "String".to_string(),
+        Type::Rune => "Rune".to_string(),
+        Type::Bool => "Bool".to_string(),
+        other => builtin_base(other).unwrap_or("").to_string(),
+    }
+}
+
+fn collect_overloads(program: &Program) -> OverloadMap {
+    let mut map: OverloadMap = HashMap::new();
+    let mut add = |name: &str, params: &[Param]| {
+        let seg = last_name_segment(name);
+        let Some(op) = op_name_from_seg(&seg) else {
+            return;
+        };
+        let Some((owner, _)) = name.rsplit_once('.') else {
+            return; // 无法确定 this 类型（接口默认实现等），保守跳过
+        };
+        if params.len() < 2 {
+            return;
+        }
+        if params[0].name != "this" && params[0].name != "self" {
+            return; // static/无接收者重载
+        }
+        if type_has_type_param(&params[0].ty) {
+            return; // 泛型接收者：无法精确匹配
+        }
+        let mut ops: Vec<Type> = Vec::new();
+        for p in &params[1..] {
+            if p.is_named || p.variadic || type_has_type_param(&p.ty) {
+                return;
+            }
+            ops.push(p.ty.clone());
+        }
+        let key = (op, overload_owner_key(program, owner));
+        map.entry(key).or_default().push(ops);
+    };
+    for f in &program.functions {
+        add(&f.name, &f.params);
+    }
+    for c in &program.classes {
+        for m in &c.methods {
+            add(&m.func.name, &m.func.params);
+        }
+    }
+    for e in &program.extends {
+        for m in &e.methods {
+            add(&m.name, &m.params);
+        }
+    }
+    // 官方 std.core 中始终可见、但不在本程序 AST 里的少量内建扩展重载
+    // （cjc 无条件接受）：
+    //   extend Int64   { operator func -(UInt32): Int64 }
+    //   extend UInt64  { *(UInt32), /(UInt32), %(UInt32) }
+    //   extend UInt32  { *(UInt64) }
+    //   extend Float64 { *(Duration) }（随 std.time 注入的 Duration 类型出现）
+    let mut extra = |op: &'static str, this: &str, param: Type| {
+        map.entry((op, this.to_string()))
+            .or_default()
+            .push(vec![param]);
+    };
+    extra("op_sub", "Int64", Type::UInt32);
+    extra("op_mul", "UInt64", Type::UInt32);
+    extra("op_div", "UInt64", Type::UInt32);
+    extra("op_mod", "UInt64", Type::UInt32);
+    extra("op_mul", "UInt32", Type::UInt64);
+    if program.classes.iter().any(|c| c.name == "Duration") {
+        extra(
+            "op_mul",
+            "Float64",
+            Type::Struct("Duration".to_string(), vec![]),
+        );
+    }
+    map
+}
+
+/// 形参与实参在字面量适配与子类型关系下是否兼容。
+fn base_name_of(name: &str) -> String {
+    name.split('<')
+        .next()
+        .unwrap_or(name)
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_string()
+}
+
+fn iface_is_subtype(
+    program: &Program,
+    name: &str,
+    target: &str,
+    seen: &mut HashSet<String>,
+) -> bool {
+    let b = base_name_of(name);
+    if b == target {
+        return true;
+    }
+    if !seen.insert(b.clone()) {
+        return false;
+    }
+    match program.interfaces.iter().find(|i| i.name == b) {
+        Some(i) => i
+            .parents
+            .iter()
+            .any(|p| iface_is_subtype(program, p, target, seen)),
+        None => false,
+    }
+}
+
+fn class_is_subtype(program: &Program, start: &str, target: &str, depth: u32) -> bool {
+    if start == target {
+        return true;
+    }
+    if depth > 32 {
+        return false;
+    }
+    let Some(c) = program.classes.iter().find(|c| c.name == start) else {
+        return false;
+    };
+    if let Some(parent) = &c.extends {
+        let pb = base_name_of(parent);
+        if pb == target {
+            return true;
+        }
+        if program.interfaces.iter().any(|i| i.name == pb) {
+            if iface_is_subtype(program, &pb, target, &mut HashSet::new()) {
+                return true;
+            }
+        } else if class_is_subtype(program, &pb, target, depth + 1) {
+            return true;
+        }
+    }
+    for i in &c.implements {
+        if iface_is_subtype(program, i, target, &mut HashSet::new()) {
+            return true;
+        }
+    }
+    // `extend C <: I {}` 形式的接口实现同样让 C 成为 I 的子类型。
+    for e in &program.extends {
+        if base_name_of(&e.target_type) == start {
+            let mut ifaces: Vec<&String> = Vec::new();
+            if let Some(i) = &e.interface {
+                ifaces.push(i);
+            }
+            for i in &e.interfaces {
+                ifaces.push(i);
+            }
+            if ifaces
+                .iter()
+                .any(|i| iface_is_subtype(program, i, target, &mut HashSet::new()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 名义类型 `type_name` 是否实现（或就是）接口/父类型 `target`。
+fn type_implements(program: &Program, type_name: &str, target: &str) -> bool {
+    if program.classes.iter().any(|c| c.name == type_name) {
+        return class_is_subtype(program, type_name, target, 0);
+    }
+    if let Some(st) = program.structs.iter().find(|s| s.name == type_name) {
+        // `struct S <: I1 & I2` 的接口记录在 constraints（param = 结构体名）。
+        if st.constraints.iter().any(|c| {
+            c.param == type_name
+                && c.bounds
+                    .iter()
+                    .any(|b| iface_is_subtype(program, b, target, &mut HashSet::new()))
+        }) {
+            return true;
+        }
+        for e in &program.extends {
+            if base_name_of(&e.target_type) == type_name {
+                let mut ifaces: Vec<&String> = Vec::new();
+                if let Some(i) = &e.interface {
+                    ifaces.push(i);
+                }
+                for i in &e.interfaces {
+                    ifaces.push(i);
+                }
+                if ifaces
+                    .iter()
+                    .any(|i| iface_is_subtype(program, i, target, &mut HashSet::new()))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if let Some(en) = program.enums.iter().find(|e| e.name == type_name) {
+        return en.constraints.iter().any(|c| {
+            c.param == type_name
+                && c.bounds
+                    .iter()
+                    .any(|b| iface_is_subtype(program, b, target, &mut HashSet::new()))
+        });
+    }
+    false
+}
+
+/// 实参类型是否是形参类型的子类型（类继承链 / 本地接口实现链）。
+fn is_subtype(program: &Program, arg: &Type, param: &Type) -> bool {
+    match (arg, param) {
+        (Type::Struct(a, _), Type::Struct(p, _)) => {
+            a == p || p == "Any" || p == "Object" || type_implements(program, a, p)
+        }
+        _ => false,
+    }
+}
+
+fn arg_matches_param(
+    param: &Type,
+    arg: &Type,
+    lit: LitKind,
+    aliases: &HashMap<String, Type>,
+    program: &Program,
+) -> bool {
+    let p = resolve_alias_type(normalize_type(param.clone()), aliases);
+    let a = resolve_alias_type(normalize_type(arg.clone()), aliases);
+    if p == a {
+        return true;
+    }
+    match lit {
+        LitKind::Int => is_int_prim(&p),
+        LitKind::Float => is_float_prim(&p),
+        LitKind::None => is_subtype(program, &a, &p),
+    }
+}
+
+/// 内建运算符规则（两侧同型，或无后缀字面量按上下文适配）。
+fn builtin_binary_ok(op: &BinOp, lt: &Type, ll: LitKind, rt: &Type, rl: LitKind) -> bool {
+    use crate::ast::BinOp::*;
+    let num_same = if is_int_prim(lt) && is_int_prim(rt) {
+        lt == rt || ll == LitKind::Int || rl == LitKind::Int
+    } else if is_float_prim(lt) && is_float_prim(rt) {
+        lt == rt || ll == LitKind::Float || rl == LitKind::Float
+    } else {
+        false
+    };
+    match op {
+        Add => (lt == &Type::String && rt == &Type::String) || num_same,
+        Sub | Div => num_same,
+        // String * Int64 是官方内建的字符串重复运算（无后缀整数字面量可适配）。
+        Mul => {
+            num_same
+                || (lt == &Type::String && (rt == &Type::Int64 || rl == LitKind::Int))
+        }
+        // 浮点没有 % 运算。
+        Mod => is_int_prim(lt) && is_int_prim(rt) && num_same,
+        // 整数幂只有 Int64（右操作数 UInt64 或可适配的整数字面量）；
+        // 浮点幂只有 Float64（右操作数 Float64 / Int64 或整数字面量）。
+        // 其它数值类型没有内建 `**`（cjc：invalid binary operator）。
+        Pow => {
+            (lt == &Type::Int64 && (rt == &Type::UInt64 || rl == LitKind::Int))
+                || (lt == &Type::Float64
+                    && (rt == &Type::Float64 || rt == &Type::Int64 || rl == LitKind::Int || rl == LitKind::Float))
+        }
+        Eq | NotEq => {
+            num_same
+                || (lt == &Type::Bool && rt == &Type::Bool)
+                || (lt == &Type::String && rt == &Type::String)
+                || (lt == &Type::Rune && rt == &Type::Rune)
+        }
+        Lt | Gt | LtEq | GtEq => {
+            num_same
+                || (lt == &Type::String && rt == &Type::String)
+                || (lt == &Type::Rune && rt == &Type::Rune)
+        }
+        BitAnd | BitOr | BitXor => is_int_prim(lt) && is_int_prim(rt) && num_same,
+        // 移位：左操作数为整型，右操作数任意整型（不同整型允许混用）。
+        Shl | Shr => is_int_prim(lt) && is_int_prim(rt),
+        LogicalAnd | LogicalOr => lt == &Type::Bool && rt == &Type::Bool,
+        Pipeline | NotIn => true,
+    }
+}
+
+/// 静态类型是否进入第 1 类检查的判定范围。
+fn enabled_operand_type(t: &Type, model: &TypeLookup<'_>) -> bool {
+    match t {
+        Type::Int8
+        | Type::Int16
+        | Type::Int32
+        | Type::Int64
+        | Type::IntNative
+        | Type::UInt8
+        | Type::UInt16
+        | Type::UInt32
+        | Type::UInt64
+        | Type::UIntNative
+        | Type::Float16
+        | Type::Float32
+        | Type::Float64
+        | Type::Bool
+        | Type::Rune
+        | Type::String => true,
+        Type::Struct(name, args) if args.is_empty() => model.is_named_type(name),
+        _ => false,
+    }
+}
+
+/// 用户类没有任何声明/扩展可能提供 ToString 的类名集合（第 2 类检查）。
+fn classes_without_tostring(program: &Program) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::new();
+    for c in &program.classes {
+        if is_prelude_type_name(&c.name) || !c.type_params.is_empty() || c.has_decl_attr {
+            continue;
+        }
+        // 有任何父类/接口（含 ToString / 可能间接实现 ToString 的接口）都无法认定。
+        if c.extends.is_some() || !c.implements.is_empty() {
+            continue;
+        }
+        // 程序内任何 extend（含注入前奏）都可能补 toString / 实现 ToString。
+        if program
+            .extends
+            .iter()
+            .any(|e| e.target_type.split('<').next().unwrap_or(&e.target_type).trim() == c.name)
+        {
+            continue;
+        }
+        // 类内已声明 toString 方法时同样视为可输出。
+        let has_to_string = c.methods.iter().any(|m| {
+            let seg = last_name_segment(&m.func.name);
+            member_base_name(&seg) == "toString"
+        });
+        if has_to_string {
+            continue;
+        }
+        out.insert(c.name.clone());
+    }
+    out
+}
+
+/// 属性/方法名清单（第 4 类检查）。
+struct PropInfo {
+    props: HashMap<String, HashSet<String>>,
+    methods: HashMap<String, HashSet<String>>,
+    /// 类型名 → 属性/字段名 → 声明的静态类型（用于判定它是否是可调用的值）。
+    prop_types: HashMap<String, HashMap<String, Type>>,
+    open: HashSet<String>,
+}
+
+fn iface_member_sets(
+    name: &str,
+    program: &Program,
+    visited: &mut HashSet<String>,
+) -> Option<(HashSet<String>, HashSet<String>)> {
+    let base = name.split('<').next().unwrap_or(name).trim();
+    if !visited.insert(base.to_string()) {
+        return Some((HashSet::new(), HashSet::new()));
+    }
+    let iface = program.interfaces.iter().find(|i| i.name == base)?;
+    let mut props: HashSet<String> = HashSet::new();
+    let mut methods: HashSet<String> = HashSet::new();
+    for m in &iface.methods {
+        let seg = last_name_segment(&m.name);
+        if seg.starts_with("__get_") || seg.starts_with("__set_") {
+            props.insert(member_base_name(&seg).to_string());
+        } else {
+            methods.insert(member_base_name(&seg).to_string());
+        }
+    }
+    for p in &iface.parents {
+        let (pp, mm) = iface_member_sets(p, program, visited)?;
+        props.extend(pp);
+        methods.extend(mm);
+    }
+    Some((props, methods))
+}
+
+fn build_prop_info(program: &Program) -> PropInfo {
+    let mut info = PropInfo {
+        props: HashMap::new(),
+        methods: HashMap::new(),
+        prop_types: HashMap::new(),
+        open: HashSet::new(),
+    };
+    for cls in &program.classes {
+        if is_prelude_type_name(&cls.name) {
+            continue;
+        }
+        let mut props: HashSet<String> = HashSet::new();
+        let mut methods: HashSet<String> = HashSet::new();
+        let mut ptypes: HashMap<String, Type> = HashMap::new();
+        let mut open = !cls.type_params.is_empty() || cls.has_decl_attr;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut cur: Option<&crate::ast::ClassDef> = Some(cls);
+        while let Some(c) = cur {
+            if !seen.insert(c.name.clone()) {
+                break;
+            }
+            for f in &c.fields {
+                if !f.is_static {
+                    props.insert(f.name.clone());
+                    ptypes.entry(f.name.clone()).or_insert(f.ty.clone());
+                }
+            }
+            for m in &c.methods {
+                let seg = last_name_segment(&m.func.name);
+                if seg.starts_with("__get_") || seg.starts_with("__set_") {
+                    let pname = member_base_name(&seg).to_string();
+                    props.insert(pname.clone());
+                    if let Some(rt) = &m.func.return_type {
+                        ptypes.entry(pname).or_insert(rt.clone());
+                    }
+                } else {
+                    methods.insert(member_base_name(&seg).to_string());
+                }
+            }
+            for p in &c.primary_ctor_params {
+                props.insert(p.name.clone());
+                ptypes.entry(p.name.clone()).or_insert(p.ty.clone());
+            }
+            for init in &c.inits {
+                for (i, p) in init.params.iter().enumerate() {
+                    if init.member_param_flags.get(i).copied().unwrap_or(false) {
+                        props.insert(p.name.clone());
+                        ptypes.entry(p.name.clone()).or_insert(p.ty.clone());
+                    }
+                }
+            }
+            for iname in &c.implements {
+                let mut v = HashSet::new();
+                match iface_member_sets(iname, program, &mut v) {
+                    Some((pp, mm)) => {
+                        props.extend(pp);
+                        methods.extend(mm);
+                    }
+                    None => open = true,
+                }
+            }
+            match &c.extends {
+                Some(parent) => {
+                    let base = parent.split('<').next().unwrap_or(parent).trim();
+                    if let Some(pc) = program.classes.iter().find(|x| x.name == base) {
+                        cur = Some(pc);
+                    } else if program.interfaces.iter().any(|i| i.name == base) {
+                        let mut v = HashSet::new();
+                        match iface_member_sets(base, program, &mut v) {
+                            Some((pp, mm)) => {
+                                props.extend(pp);
+                                methods.extend(mm);
+                            }
+                            None => open = true,
+                        }
+                        cur = None;
+                    } else {
+                        open = true;
+                        cur = None;
+                    }
+                }
+                None => cur = None,
+            }
+        }
+        if program
+            .extends
+            .iter()
+            .any(|e| e.target_type.split('<').next().unwrap_or(&e.target_type).trim() == cls.name)
+        {
+            open = true;
+        }
+        if open {
+            info.open.insert(cls.name.clone());
+        }
+        info.props.insert(cls.name.clone(), props);
+        info.methods.insert(cls.name.clone(), methods);
+        info.prop_types.insert(cls.name.clone(), ptypes);
+    }
+    for st in &program.structs {
+        if is_prelude_type_name(&st.name) {
+            continue;
+        }
+        let mut props: HashSet<String> = HashSet::new();
+        let mut methods: HashSet<String> = HashSet::new();
+        let mut ptypes: HashMap<String, Type> = HashMap::new();
+        let mut open = !st.type_params.is_empty();
+        for f in &st.fields {
+            if !f.is_static {
+                props.insert(f.name.clone());
+                ptypes.entry(f.name.clone()).or_insert(f.ty.clone());
+            }
+        }
+        for p in &st.primary_ctor_params {
+            props.insert(p.name.clone());
+            ptypes.entry(p.name.clone()).or_insert(p.ty.clone());
+        }
+        for init in &st.inits {
+            for (i, p) in init.params.iter().enumerate() {
+                if init.member_param_flags.get(i).copied().unwrap_or(false) {
+                    props.insert(p.name.clone());
+                    ptypes.entry(p.name.clone()).or_insert(p.ty.clone());
+                }
+            }
+        }
+        for f in &program.functions {
+            if let Some((owner, _)) = f.name.rsplit_once('.') {
+                if owner == st.name {
+                    let seg = last_name_segment(&f.name);
+                    if seg.starts_with("__get_") || seg.starts_with("__set_") {
+                        let pname = member_base_name(&seg).to_string();
+                        props.insert(pname.clone());
+                        if let Some(rt) = &f.return_type {
+                            ptypes.entry(pname).or_insert(rt.clone());
+                        }
+                    } else {
+                        methods.insert(member_base_name(&seg).to_string());
+                    }
+                }
+            }
+        }
+        if program
+            .extends
+            .iter()
+            .any(|e| e.target_type.split('<').next().unwrap_or(&e.target_type).trim() == st.name)
+        {
+            open = true;
+        }
+        if open {
+            info.open.insert(st.name.clone());
+        }
+        info.props.insert(st.name.clone(), props);
+        info.methods.insert(st.name.clone(), methods);
+        info.prop_types.insert(st.name.clone(), ptypes);
+    }
+    info
+}
+
+/// 内建类型上的已知属性（官方 stdlib 中只读成员；够第 4 类检查用）。
+fn builtin_properties(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "Range" => &["start", "end", "step", "hasStart", "hasEnd", "isClosed"],
+        "BigInt" => &["sign", "bitLen"],
+        _ => return None,
+    })
+}
+
+/// 声明了 `operator func ()`（可调用值）的类型集合。
+fn collect_callable_types(program: &Program) -> HashSet<String> {
+    let mut set: HashSet<String> = HashSet::new();
+    let mut add = |name: &str| {
+        if last_name_segment(name) == "op_call" {
+            if let Some((owner, _)) = name.rsplit_once('.') {
+                set.insert(owner.to_string());
+            }
+        }
+    };
+    for f in &program.functions {
+        add(&f.name);
+    }
+    for c in &program.classes {
+        for m in &c.methods {
+            add(&m.func.name);
+        }
+    }
+    for e in &program.extends {
+        for m in &e.methods {
+            add(&m.name);
+        }
+    }
+    // 实现「声明了 op_call 的接口」的类型同样可调用。
+    let ifaces: HashSet<String> = program
+        .interfaces
+        .iter()
+        .filter(|i| {
+            i.methods
+                .iter()
+                .any(|m| last_name_segment(&m.name) == "op_call")
+        })
+        .map(|i| i.name.clone())
+        .collect();
+    if !ifaces.is_empty() {
+        for c in &program.classes {
+            let mut names: Vec<&String> = c.implements.iter().collect();
+            if let Some(p) = &c.extends {
+                names.push(p);
+            }
+            if names.iter().any(|n| ifaces.contains(&base_name_of(n))) {
+                set.insert(c.name.clone());
+            }
+        }
+        for e in &program.extends {
+            let mut names: Vec<&String> = Vec::new();
+            if let Some(i) = &e.interface {
+                names.push(i);
+            }
+            names.extend(e.interfaces.iter());
+            if names.iter().any(|n| ifaces.contains(&base_name_of(n))) {
+                set.insert(base_name_of(&e.target_type));
+            }
+        }
+    }
+    set
+}
+
+/// 该静态类型是否**确定不可调用**（既不是函数类型，也不带 `operator func ()`）。
+/// 无法确定的类型返回 false（保守放行）。
+fn definitely_not_callable(
+    t: &Type,
+    model: &TypeLookup<'_>,
+    callable: &HashSet<String>,
+    program: &Program,
+) -> bool {
+    match t {
+        Type::Int8
+        | Type::Int16
+        | Type::Int32
+        | Type::Int64
+        | Type::IntNative
+        | Type::UInt8
+        | Type::UInt16
+        | Type::UInt32
+        | Type::UInt64
+        | Type::UIntNative
+        | Type::Float16
+        | Type::Float32
+        | Type::Float64
+        | Type::Bool
+        | Type::Rune
+        | Type::String
+        | Type::Unit
+        | Type::Nothing
+        | Type::Array(_)
+        | Type::VArray(_, _)
+        | Type::Slice(_)
+        | Type::Tuple(_)
+        | Type::Range
+        | Type::Option(_)
+        | Type::Result(_, _)
+        | Type::Map(_, _) => true,
+        Type::Struct(name, args) if args.is_empty() => {
+            let has_ext = program
+                .extends
+                .iter()
+                .any(|e| base_name_of(&e.target_type) == *name);
+            if let Some(c) = model.classes.get(name.as_str()) {
+                !callable.contains(name)
+                    && c.type_params.is_empty()
+                    && !c.has_decl_attr
+                    && c.extends.is_none()
+                    && c.implements.is_empty()
+                    && !has_ext
+            } else if let Some(s) = model.structs.get(name.as_str()) {
+                !callable.contains(name) && s.type_params.is_empty() && !has_ext
+            } else {
+                // 枚举/接口/导入类型：可能有 operator ()，保守放行。
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// 方法调用接收者的名义类型（`C()` / 局部变量 / Range 表达式），保守判定。
+fn receiver_named_type(
+    e: &Expr,
+    vars: &HashMap<String, Type>,
+    bound: &HashSet<String>,
+    model: &TypeLookup<'_>,
+) -> Option<(String, Vec<Type>)> {
+    let t = match e {
+        Expr::ConstructorCall { name, type_args, .. } | Expr::StructInit { name, type_args, .. } => {
+            let base = name.split('<').next().unwrap_or(name).trim();
+            let ta = type_args.clone().unwrap_or_default();
+            if !ta.is_empty() || model.top_fns.contains(base) {
+                return None;
+            }
+            model.named(base)?
+        }
+        Expr::Var(n) => {
+            if bound.contains(n) && !vars.contains_key(n) {
+                return None;
+            }
+            vars.get(n)?.clone()
+        }
+        Expr::Range { .. } => Type::Range,
+        _ => return None,
+    };
+    let t = resolve_alias_type(normalize_type(t), &model.aliases);
+    match t {
+        Type::Struct(name, args) => Some((name, args)),
+        Type::Range => Some(("Range".to_string(), vec![])),
+        _ => None,
+    }
+}
+
+/// println/print 实参的静态类型（只接受可 100% 确定的形态）。
+fn print_arg_static_type(
+    e: &Expr,
+    vars: &HashMap<String, Type>,
+    bound: &HashSet<String>,
+    model: &TypeLookup<'_>,
+) -> Option<Type> {
+    match e {
+        Expr::Tuple(_) => Some(Type::Tuple(vec![])),
+        Expr::Var(n) => {
+            if bound.contains(n) && !vars.contains_key(n) {
+                return None;
+            }
+            vars.get(n).cloned()
+        }
+        Expr::ConstructorCall { name, type_args, .. } | Expr::StructInit { name, type_args, .. } => {
+            let base = name.split('<').next().unwrap_or(name).trim();
+            let ta = type_args.clone().unwrap_or_default();
+            if !ta.is_empty() || model.top_fns.contains(base) {
+                return None;
+            }
+            model.named(base)
+        }
+        _ => None,
+    }
+}
+
+/// w245a：按源码顺序、带作用域地登记无标注绑定的静态类型。
+///
+/// `local_var_types_full` 只登记显式标注与构造调用；`scrub_shadowed_bindings`
+/// 删除无标注非构造绑定（含模式绑定）的名字。这里重新按顺序补登记可精确推断的
+/// 绑定（字面量、Range、构造、静态成员访问、变量传递），无法推断的绑定在该
+/// 作用域内删除同名名字；进入嵌套语句块时使用独立子作用域，避免内层遮蔽把
+/// 类型泄漏到外层。
+fn infer_binding_type(
+    value: &Expr,
+    vars: &HashMap<String, Type>,
+    model: &TypeLookup<'_>,
+) -> Option<Type> {
+    match value {
+        Expr::Integer(_) | Expr::IntegerOverflow(_, None) => Some(Type::Int64),
+        Expr::IntegerSuffixed(_, s) | Expr::IntegerOverflow(_, Some(s)) => Some(s.ty()),
+        Expr::Float(_) => Some(Type::Float64),
+        Expr::Float32(_) => Some(Type::Float32),
+        Expr::FloatSuffixed(_, s) => Some(s.ty()),
+        Expr::Bool(_) => Some(Type::Bool),
+        Expr::Rune(_) => Some(Type::Rune),
+        Expr::String(_) | Expr::Interpolate(_) => Some(Type::String),
+        Expr::Cast { target_ty, .. } => Some(target_ty.clone()),
+        Expr::Range { .. } => Some(Type::Range),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => infer_binding_type(expr, vars, model),
+        Expr::ConstructorCall { name, type_args, .. } | Expr::StructInit { name, type_args, .. } => {
+            let base = name.split('<').next().unwrap_or(name).trim();
+            let ta = type_args.clone().unwrap_or_default();
+            if !ta.is_empty() || model.top_fns.contains(base) {
+                return None;
+            }
+            model.named(base)
+        }
+        Expr::Var(n) => vars.get(n).cloned(),
+        Expr::Field { .. } => {
+            operand_static_type(value, vars, &HashSet::new(), model).map(|(t, _)| t)
+        }
+        _ => None,
+    }
+}
+
+fn pattern_bound_names(p: &crate::ast::Pattern, out: &mut Vec<String>) {
+    use crate::ast::Pattern;
+    match p {
+        Pattern::Binding(n) => out.push(n.clone()),
+        Pattern::Tuple(items) | Pattern::Or(items) => {
+            for i in items {
+                pattern_bound_names(i, out);
+            }
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, sub) in fields {
+                pattern_bound_names(sub, out);
+            }
+        }
+        Pattern::Variant { payload, .. } => {
+            if let Some(sub) = payload {
+                pattern_bound_names(sub, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn augment_scoped_vars(
+    stmts: &[Stmt],
+    vars: &mut HashMap<String, Type>,
+    model: &TypeLookup<'_>,
+) {
+    use crate::ast::{Pattern, Stmt as S};
+    // 统计每个名字被绑定的次数（含嵌套作用域与模式绑定）。绑定多次的名字
+    // 在不同作用域可能是不同类型；表达式遍历使用函数级的单一类型表，无法
+    // 区分作用域，故对这类名字整体删除（保守放行）。
+    fn counts_of(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
+        use crate::ast::Stmt as S;
+        fn bump(names: &[String], counts: &mut HashMap<String, usize>) {
+            for n in names {
+                *counts.entry(n.clone()).or_insert(0) += 1;
+            }
+        }
+        for s in stmts {
+            match s {
+                S::Let { pattern, .. } | S::Var { pattern, .. } => {
+                    let mut names = Vec::new();
+                    pattern_bound_names(pattern, &mut names);
+                    bump(&names, counts);
+                }
+                S::Const { name, .. } => bump(&[name.clone()], counts),
+                S::For { var, body, .. } => {
+                    bump(&[var.clone()], counts);
+                    counts_of(body, counts);
+                }
+                S::WhileLet { pattern, body, .. } => {
+                    let mut names = Vec::new();
+                    pattern_bound_names(pattern, &mut names);
+                    bump(&names, counts);
+                    counts_of(body, counts);
+                }
+                S::While { body, .. }
+                | S::Loop { body }
+                | S::UnsafeBlock { body }
+                | S::DoWhile { body, .. } => counts_of(body, counts),
+                _ => {}
+            }
+        }
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    counts_of(stmts, &mut counts);
+    let banned: HashSet<String> = counts
+        .iter()
+        .filter(|(_, c)| **c > 1)
+        .map(|(n, _)| n.clone())
+        .collect();
+    for s in stmts {
+        match s {
+            S::Let { pattern, ty, value, .. } | S::Var { pattern, ty, value, .. } => {
+                if let Pattern::Binding(n) = pattern {
+                    if banned.contains(n) {
+                        vars.remove(n);
+                        continue;
+                    }
+                    let t = ty.clone().or_else(|| infer_binding_type(value, vars, model));
+                    match t {
+                        Some(t) => {
+                            vars.insert(n.clone(), t);
+                        }
+                        None => {
+                            vars.remove(n);
+                        }
+                    }
+                } else {
+                    let mut names = Vec::new();
+                    pattern_bound_names(pattern, &mut names);
+                    for n in names {
+                        vars.remove(&n);
+                    }
+                }
+            }
+            S::Const { name, ty, .. } => {
+                if let Some(t) = ty {
+                    vars.insert(name.clone(), t.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// w245a 主检查入口：一次遍历处理四类写法。
+pub(crate) fn check_w245a(program: &Program, errors: &mut Vec<SemanticError>) {
+    let model = TypeLookup::new(program);
+    let overloads = collect_overloads(program);
+    let no_tostring = classes_without_tostring(program);
+    let prop_info = build_prop_info(program);
+    let callable = collect_callable_types(program);
+    // 用户自定义了 println/print 时无法判断实参约束，整类检查放行。
+    let print_shadowed = program.functions.iter().any(|f| {
+        (f.name == "println" || f.name == "print") && !is_prelude_fn_name(program, &f.name)
+    });
+    let mut reported: HashSet<String> = HashSet::new();
+    let mut report = |msg: String, errors: &mut Vec<SemanticError>| {
+        if reported.insert(msg.clone()) {
+            errors.push(SemanticError { message: msg });
+        }
+    };
+    let mut scan = |params: &[Param], body: &[Stmt]| {
+        let mut vars = local_var_types_full(params, body);
+        // 先清除遮蔽（scrub 丢弃无标注、非构造初始化的绑定），再按作用域补充
+        // 可精确确定的绑定类型（字面量/Range/静态成员等）。
+        scrub_shadowed_bindings(body, &mut vars);
+        augment_scoped_vars(body, &mut vars, &model);
+        let bound = collect_body_bound_names(params, body);
+        let mut skip: HashSet<usize> = HashSet::new();
+        walk_stmts(body, &mut |e| {
+            if let Expr::Macro { args, .. } = e {
+                for a in args {
+                    walk_expr(a, &mut |x| {
+                        skip.insert(x as *const Expr as usize);
+                    });
+                }
+            }
+        });
+        collect_skipped_stmts(body, &mut skip);
+        walk_stmts(body, &mut |e| {
+            if skip.contains(&(e as *const Expr as usize)) {
+                return;
+            }
+            match e {
+                // ── 3. 前缀 `~` ──
+                Expr::Unary {
+                    op: UnaryOp::BitNot,
+                    ..
+                } => {
+                    report(
+                        "仓颉没有按位取反前缀运算符 '~'（按位取反写作 '!'）（w245a）".to_string(),
+                        errors,
+                    );
+                }
+                // ── 1. 二元运算符操作数 ──
+                Expr::Binary { op, left, right } => {
+                    let Some(op_name) = binop_overload_name(op) else {
+                        return;
+                    };
+                    let (Some((l, ll)), Some((r, rl))) = (
+                        operand_static_type(left, &vars, &bound, &model),
+                        operand_static_type(right, &vars, &bound, &model),
+                    ) else {
+                        return;
+                    };
+                    let l = resolve_alias_type(normalize_type(l), &model.aliases);
+                    let r = resolve_alias_type(normalize_type(r), &model.aliases);
+                    if !enabled_operand_type(&l, &model) || !enabled_operand_type(&r, &model) {
+                        return;
+                    }
+                    // 内建规则优先：合法的内建组合直接放行（如 Int64 * Duration 的
+                    // 声明重载之外还有 Int64 * Int64）。
+                    if builtin_binary_ok(op, &l, ll, &r, rl) {
+                        return;
+                    }
+                    let key = (op_name, type_base_key(&l));
+                    let mut lhs_declared = false;
+                    if let Some(list) = overloads.get(&key) {
+                        lhs_declared = true;
+                        for ops in list {
+                            if ops.len() == 1
+                                && arg_matches_param(
+                                    &ops[0],
+                                    &r,
+                                    rl,
+                                    &model.aliases,
+                                    program,
+                                )
+                            {
+                                return; // 命中声明重载
+                            }
+                        }
+                    }
+                    let is_user_class = match &l {
+                        Type::Struct(name, args) if args.is_empty() => {
+                            model.classes.get(name.as_str()).copied()
+                        }
+                        _ => None,
+                    };
+                    if !lhs_declared {
+                        match is_user_class {
+                            Some(cls) => {
+                                // 类上没有任何可提供该运算符的声明：只有「无父类型、
+                                // 无宏属性、无扩展」的类才能认定清单封闭。
+                                if cls.has_decl_attr
+                                    || !cls.type_params.is_empty()
+                                    || cls.extends.is_some()
+                                    || !cls.implements.is_empty()
+                                {
+                                    return;
+                                }
+                                if program.extends.iter().any(|x| {
+                                    x.target_type
+                                        .split('<')
+                                        .next()
+                                        .unwrap_or(&x.target_type)
+                                        .trim()
+                                        == cls.name
+                                }) {
+                                    return;
+                                }
+                            }
+                            None => {
+                                // 结构体/枚举/导入类型：没有声明重载时保守放行。
+                                if matches!(&l, Type::Struct(..)) {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    report(
+                        format!(
+                            "二元运算符 '{}' 的操作数类型 '{}' 与 '{}' 不匹配（无匹配的运算符重载）（w245a）",
+                            binop_display(op),
+                            type_label(&l),
+                            type_label(&r)
+                        ),
+                        errors,
+                    );
+                }
+                // ── 2. println / print 实参 ──
+                Expr::Call { name, args, .. }
+                    if !print_shadowed && (name == "println" || name == "print") =>
+                {
+                    if args.len() != 1 || vars.contains_key(name.as_str()) {
+                        return;
+                    }
+                    let Some(t) = print_arg_static_type(&args[0], &vars, &bound, &model) else {
+                        return;
+                    };
+                    let t = resolve_alias_type(normalize_type(t), &model.aliases);
+                    // 直接元组字面量（非空）与 `()`（Unit）区分：Unit 可输出。
+                    let direct_tuple =
+                        matches!(&args[0], Expr::Tuple(items) if !items.is_empty());
+                    let bad = direct_tuple
+                        || match &t {
+                            Type::Tuple(items) if !items.is_empty() => true,
+                            Type::Struct(n, args) if args.is_empty() => {
+                                n == "Any" || no_tostring.contains(n.as_str())
+                            }
+                            _ => false,
+                        };
+                    if bad {
+                        report(
+                            format!(
+                                "{} 的实参类型 '{}' 没有实现 ToString 接口（w245a）",
+                                name,
+                                type_label(&t)
+                            ),
+                            errors,
+                        );
+                    }
+                }
+                // ── 4. 属性当方法调用 ──
+                Expr::MethodCall {
+                    object,
+                    method,
+                    optional,
+                    ..
+                } => {
+                    if *optional || is_self_like(object) || method.starts_with("__") {
+                        return;
+                    }
+                    let Some((name, args)) =
+                        receiver_named_type(object, &vars, &bound, &model)
+                    else {
+                        return;
+                    };
+                    if !args.is_empty() || prop_info.open.contains(&name) {
+                        return;
+                    }
+                    let is_prop = prop_info
+                        .props
+                        .get(&name)
+                        .map_or(false, |s| s.contains(method))
+                        || builtin_properties(&name)
+                            .map_or(false, |ps| ps.contains(&method.as_str()));
+                    if !is_prop {
+                        return;
+                    }
+                    let is_method = prop_info
+                        .methods
+                        .get(&name)
+                        .map_or(false, |s| s.contains(method));
+                    if is_method {
+                        return;
+                    }
+                    // 函数类型的字段/属性可以合法地以 `f()` 调用（调用函数值），
+                    // 只有确定不可调用的属性才是「属性当方法调用」。
+                    let known_non_callable = prop_info
+                        .prop_types
+                        .get(&name)
+                        .and_then(|m| m.get(method))
+                        .map_or(false, |t| {
+                            let t = resolve_alias_type(normalize_type(t.clone()), &model.aliases);
+                            definitely_not_callable(&t, &model, &callable, program)
+                        })
+                        || builtin_properties(&name)
+                            .map_or(false, |ps| ps.contains(&method.as_str()));
+                    if !known_non_callable {
+                        return;
+                    }
+                    report(
+                        format!(
+                            "类型 '{}' 的 '{}' 是属性/字段，不能以 '{}()' 形式调用（w245a）",
+                            name, method, method
+                        ),
+                        errors,
+                    );
+                }
+                _ => {}
+            }
+        });
+    };
+    for_each_user_body(program, &mut scan);
+}
+
+fn binop_display(op: &BinOp) -> &'static str {
+    use crate::ast::BinOp::*;
+    match op {
+        Add => "+",
+        Sub => "-",
+        Mul => "*",
+        Div => "/",
+        Mod => "%",
+        Pow => "**",
+        Eq => "==",
+        NotEq => "!=",
+        Lt => "<",
+        Gt => ">",
+        LtEq => "<=",
+        GtEq => ">=",
+        BitAnd => "&",
+        BitOr => "|",
+        BitXor => "^",
+        Shl => "<<",
+        Shr => ">>",
+        LogicalAnd => "&&",
+        LogicalOr => "||",
+        Pipeline => "|>",
+        NotIn => "!in",
+    }
 }

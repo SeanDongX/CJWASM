@@ -11,6 +11,8 @@ use crate::ast::{BinOp, Expr, Program, Stmt, Type, TypeConstraint, UnaryOp};
 #[cfg(test)]
 mod w243a_tests;
 #[cfg(test)]
+mod w245a_tests;
+#[cfg(test)]
 mod w82c_tests;
 #[cfg(test)]
 mod w94b_tests;
@@ -1145,6 +1147,9 @@ pub fn validate_program_with_cross_package_ex(
     // w243a：内建类型（数值/Bool/Rune/String/Array/Range/Option/Result/元组/枚举）
     // 接收者上访问不存在的成员。
     builtin_check::check_builtin_member_existence(program, &mut errors);
+    // w245a：四类 cjc 拒绝而本编译器此前接受的写法——二元运算符操作数类型不匹配、
+    // println/print 输出未实现 ToString 的类型、前缀 `~`、把属性当方法调用。
+    builtin_check::check_w245a(program, &mut errors);
     // w107b：显式实现 ToString 时手写 toString 的返回类型核验。
     check_tostring_impl_signature(program, &index, &mut errors);
 
