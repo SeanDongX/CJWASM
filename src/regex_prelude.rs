@@ -25,7 +25,7 @@ pub fn install(prog: &mut crate::ast::Program) {
     for (n, _) in &prog.type_aliases {
         declared.insert(n.clone());
     }
-    for name in ["Regex", "Matcher", "MatchData", "RegexOption", "Position"] {
+    for name in ["Regex", "Matcher", "MatchData", "RegexOption", "Position", "RegexException"] {
         if declared.contains(name) {
             return;
         }
