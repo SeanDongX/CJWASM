@@ -20741,6 +20741,17 @@ impl<'a> Checker<'a> {
                     }
                     // 4.4.1.1(2)：常量模式字面量类型须与选择子类型一致。
                     self.check_literal_pattern(&arm.pattern, &sel_ty);
+                    // w239a：无选择子 match 的布尔表达式分支（Pattern::Guard）必须
+                    // 为 Bool 类型（cjc：`case x + 1 =>` 报 mismatched types）。
+                    if let Pattern::Guard(g) = &arm.pattern {
+                        let gt = self.check_expr(g);
+                        if gt.is_definite() && gt.is_prim() && gt != Ty::Bool {
+                            self.err(format!(
+                                "case 后的布尔表达式必须为 Bool 类型，实际为 {}（4.4(17)）",
+                                gt.name()
+                            ));
+                        }
+                    }
                     // 4.4.1.6(3)：枚举模式的实参个数须与构造器一致。
                     self.check_enum_pattern_arity(&arm.pattern);
                     let mut scope = HashMap::new();
