@@ -9,6 +9,8 @@
 use crate::ast::{BinOp, Expr, Program, Stmt, Type, TypeConstraint, UnaryOp};
 
 #[cfg(test)]
+mod w243a_tests;
+#[cfg(test)]
 mod w82c_tests;
 #[cfg(test)]
 mod w94b_tests;
@@ -739,6 +741,8 @@ use crate::ast::{
 };
 use std::collections::HashSet;
 
+mod builtin_check;
+mod builtin_members;
 mod expr_check;
 
 /// 一条语义校验错误。
@@ -1138,6 +1142,9 @@ pub fn validate_program_with_cross_package_ex(
     check_struct_member_existence(program, &index, &mut errors);
     // 2.1.10.4/6.1.2(1)：以值类型字段名做函数调用。
     check_call_on_value_field(program, &index, &mut errors);
+    // w243a：内建类型（数值/Bool/Rune/String/Array/Range/Option/Result/元组/枚举）
+    // 接收者上访问不存在的成员。
+    builtin_check::check_builtin_member_existence(program, &mut errors);
     // w107b：显式实现 ToString 时手写 toString 的返回类型核验。
     check_tostring_impl_signature(program, &index, &mut errors);
 
