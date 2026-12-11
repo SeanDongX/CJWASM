@@ -3046,6 +3046,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__arrayqueue_append",
         // w240a：Rune.fromUtf8 解码（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__rune_from_utf8",
+        // w242a：浮点位型重解释（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__f64_bits", "__f64_from_bits", "__f32_bits", "__f32_from_bits",
+        "__f16_bits", "__f16_from_bits",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);

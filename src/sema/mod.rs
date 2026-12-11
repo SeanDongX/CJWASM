@@ -5559,6 +5559,12 @@ fn check_unqualified_member_refs_in_free_fns(
         if f.name.contains('.') || f.name.contains("::") || f.body.is_empty() {
             continue;
         }
+        // 注入式前奏（std.regex / std.time / std.math）的实现代码不是用户写的
+        // 自由函数：其中对内建函数（如 sqrt）的调用可能恰与用户类型的成员同名，
+        // 不能按 3.2.3.3(1) 报错。
+        if crate::pipeline::math_prelude::is_injected_fn(program, &f.name) {
+            continue;
+        }
         let mut declared: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
         declared.extend(globals.iter().cloned());
         for s in &f.body {

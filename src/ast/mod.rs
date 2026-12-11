@@ -1042,6 +1042,11 @@ pub struct AttrMeta {
     /// w221a：顶层 `@Test` 标注的函数名（按声明顺序）。每个函数视为一个用例，
     /// cjc 将其归入名为 `TestCase_<func>` 的测试类。
     pub test_functions: Vec<String>,
+    /// w242a：本文件注入的数学前奏的顶层函数名。多文件合并时只对这些确实注入过
+    /// 的函数去重（不同包里用户自定义的同名函数不受影响）。
+    pub math_prelude_fns: std::collections::HashSet<String>,
+    /// w242a：本文件注入的数学前奏的扩展成员「目标类型, 方法名」，用途同上。
+    pub math_prelude_members: std::collections::HashSet<(String, String)>,
 }
 
 impl AttrMeta {
@@ -1056,6 +1061,8 @@ impl AttrMeta {
         self.public_type_aliases.extend(other.public_type_aliases);
         self.test_classes.extend(other.test_classes);
         self.test_functions.extend(other.test_functions);
+        self.math_prelude_fns.extend(other.math_prelude_fns);
+        self.math_prelude_members.extend(other.math_prelude_members);
     }
 }
 

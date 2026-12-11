@@ -4909,6 +4909,68 @@ impl<'a> LoweringContext<'a> {
             .or_else(|| self.type_ctx.globals.get(name).cloned())
     }
 
+    /// w242a：数学内建实参的静态类型（用于把结果舍回 Float16/Float32）。
+    fn math_arg_float_ty(&self, arg: &Expr) -> Option<Type> {
+        // 构造式 `Float16(x)` / `Float32(x)` / `Float64(x)` 直接按名字定型
+        //（类型推断对构造调用可能返回提升后的类型）。
+        let ctor_name = match arg {
+            Expr::Call { name, .. } | Expr::ConstructorCall { name, .. } => Some(name.as_str()),
+            _ => None,
+        };
+        if let Some(n) = ctor_name {
+            match n {
+                "Float16" => return Some(Type::Float16),
+                "Float32" => return Some(Type::Float32),
+                "Float64" => return Some(Type::Float64),
+                _ => {}
+            }
+        }
+        if let Some(t) = self.expr_static_ast_ty(arg) {
+            return Some(t);
+        }
+        match arg {
+            Expr::Var(n) => self.var_ast_type(n),
+            _ => self.type_ctx.infer_expr(arg).ok(),
+        }
+    }
+
+    /// w242a：把 f64 数学结果按实参类型舍回：Float32 → f32；Float16 → f32 再
+    /// half 舍入（cjc：Float16 的数学函数结果按 binary16 舍入）。
+    fn wrap_float_math(&self, e: CHIRExpr, ty: Option<&Type>) -> CHIRExpr {
+        match ty {
+            Some(Type::Float32) => CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(e),
+                    from_ty: ValType::F64,
+                    to_ty: ValType::F32,
+                },
+                Type::Float32,
+                ValType::F32,
+            ),
+            Some(Type::Float16) => {
+                let f32e = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(e),
+                        from_ty: ValType::F64,
+                        to_ty: ValType::F32,
+                    },
+                    Type::Float16,
+                    ValType::F32,
+                );
+                if let Some(&fi) = self.func_indices.get("__f16_round") {
+                    CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: fi, args: vec![f32e] },
+                        Type::Float16,
+                        ValType::F32,
+                    )
+                } else {
+                    f32e
+                }
+            }
+            _ => e,
+        }
+    }
+
     /// w216a：λ 占位形参（`TypeParam("_")`，由组合运算符 `~>` 脱糖产生）的真实
     /// 类型推断——与 `emit_lambda_function` 调用 `infer_lambda_param_ty_from_body`
     /// 使用同一数据源（`type_ctx.functions` 的顶层函数签名）。调用点据此按合成
@@ -9266,6 +9328,25 @@ impl<'a> LoweringContext<'a> {
 
             // 函数调用
             Expr::Call { name, type_args, args, named_args } => {
+                // w242a：sin/cos/tan/exp/log 是 RT 助手名，通用调用路径会直接
+                // Call RT 助手并保持 f64 结果——Float16/Float32 实参的结果因此
+                // 没有按窄精度舍回（LLT：exp(Float16(-2.0)) 等）。窄浮点实参
+                // 在此提前构造 MathUnary 并按实参类型 wrap；Float64 仍走原路径。
+                if matches!(name.as_str(), "sin" | "cos" | "tan" | "exp" | "log")
+                    && args.len() == 1
+                    && named_args.is_empty()
+                {
+                    let arg_ty = self.math_arg_float_ty(&args[0]);
+                    if matches!(arg_ty, Some(crate::ast::Type::Float16) | Some(crate::ast::Type::Float32)) {
+                        let a = self.lower_expr(&args[0])?;
+                        let a = self.insert_cast_if_needed(a, ValType::F64);
+                        let r = CHIRExpr::new(
+                            CHIRExprKind::MathUnary { op: name.clone(), arg: Box::new(a) },
+                            crate::ast::Type::Float64, ValType::F64,
+                        );
+                        return Ok(self.wrap_float_math(r, arg_ty.as_ref()));
+                    }
+                }
                 // w222a：绑定方法 thunk（lower.rs 合成 `__bound_<Cls>_<m>`）的
                 // 接收者装载：`__bound_this(__env)` → load i32 @env+8。
                 if name == "__bound_this" && args.len() == 1 && named_args.is_empty() {
@@ -9745,6 +9826,14 @@ impl<'a> LoweringContext<'a> {
                             let x_l = self.alloc_local_typed("__abs_x".into(), ValType::I64);
                             let r_l = self.alloc_local_typed("__abs_r".into(), ValType::I64);
                             let local = self.alloc_local_typed("__abs_tmp".into(), ValType::I64);
+                            // w242a：按实参类型选择最小值与消息（cjc：Int8/Int16/Int32/Int64
+                            // 分别报告 "...minimum IntN value..."）。此前一律按 Int64 报。
+                            let (min_v, ty_name) = match arg_ty {
+                                Some(crate::ast::Type::Int8) => (-128i64, "Int8"),
+                                Some(crate::ast::Type::Int16) => (-32768i64, "Int16"),
+                                Some(crate::ast::Type::Int32) => (-2147483648i64, "Int32"),
+                                _ => (i64::MIN, "Int64"),
+                            };
                             let x_get = || CHIRExpr::new(CHIRExprKind::Local(x_l), crate::ast::Type::Int64, ValType::I64);
                             let r_get = || CHIRExpr::new(CHIRExprKind::Local(r_l), crate::ast::Type::Int64, ValType::I64);
                             let cond = CHIRExpr::new(
@@ -9752,7 +9841,7 @@ impl<'a> LoweringContext<'a> {
                                     op: crate::ast::BinOp::Eq,
                                     left: Box::new(x_get()),
                                     right: Box::new(CHIRExpr::new(
-                                        CHIRExprKind::Integer(i64::MIN),
+                                        CHIRExprKind::Integer(min_v),
                                         crate::ast::Type::Int64,
                                         ValType::I64,
                                     )),
@@ -9760,8 +9849,12 @@ impl<'a> LoweringContext<'a> {
                                 crate::ast::Type::Bool,
                                 ValType::I32,
                             );
+                            let raise_msg = format!(
+                                "The absolute value of the minimum {} value is out of range.",
+                                ty_name
+                            );
                             let raise = self.build_raise_exc_block(
-                                "The absolute value of the minimum Int64 value is out of range.",
+                                &raise_msg,
                                 "OverflowException",
                             );
                             let abs_expr = CHIRExpr::new(
@@ -9800,10 +9893,12 @@ impl<'a> LoweringContext<'a> {
                         }
                         let a = self.lower_expr(&args[0])?;
                         let a = self.insert_cast_if_needed(a, ValType::F64);
-                        return Ok(CHIRExpr::new(
+                        let arg_ty = self.math_arg_float_ty(&args[0]);
+                        let r = CHIRExpr::new(
                             CHIRExprKind::MathUnary { op: name.clone(), arg: Box::new(a) },
                             crate::ast::Type::Float64, ValType::F64,
-                        ));
+                        );
+                        return Ok(self.wrap_float_math(r, arg_ty.as_ref()));
                     }
                     // w129c：cjc 的 std.math.sqrt 对负数实参抛 IllegalArgumentException
                     //（"The input parameter must be greater than or equal to 0.0. Please
@@ -9856,16 +9951,19 @@ impl<'a> LoweringContext<'a> {
                             crate::ast::Type::Unit,
                             ValType::I32,
                         );
-                        return Ok(CHIRExpr::new(
-                            CHIRExprKind::Block(crate::chir::CHIRBlock {
-                                stmts: vec![
-                                    CHIRStmt::Let { local_idx: x_l, value: a },
-                                    CHIRStmt::Expr(if_expr),
-                                ],
-                                result: Some(Box::new(r_get())),
-                            }),
-                            crate::ast::Type::Float64,
-                            ValType::F64,
+                        return Ok(self.wrap_float_math(
+                            CHIRExpr::new(
+                                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                    stmts: vec![
+                                        CHIRStmt::Let { local_idx: x_l, value: a },
+                                        CHIRStmt::Expr(if_expr),
+                                    ],
+                                    result: Some(Box::new(r_get())),
+                                }),
+                                crate::ast::Type::Float64,
+                                ValType::F64,
+                            ),
+                            self.math_arg_float_ty(&args[0]).as_ref(),
                         ));
                     }
                     // WASM 原生数学内置函数（f64 → f64），仅当无用户自定义函数时
@@ -9878,10 +9976,12 @@ impl<'a> LoweringContext<'a> {
                         && !self.func_indices.contains_key(&format!("{}$1", name)) => {
                         let a = self.lower_expr(&args[0])?;
                         let a = self.insert_cast_if_needed(a, ValType::F64);
-                        return Ok(CHIRExpr::new(
+                        let arg_ty = self.math_arg_float_ty(&args[0]);
+                        let r = CHIRExpr::new(
                             CHIRExprKind::MathUnary { op: name.clone(), arg: Box::new(a) },
                             crate::ast::Type::Float64, ValType::F64,
-                        ));
+                        );
+                        return Ok(self.wrap_float_math(r, arg_ty.as_ref()));
                     }
                     "pow" if args.len() == 2
                         && !self.func_indices.contains_key("pow")
@@ -10994,6 +11094,36 @@ impl<'a> LoweringContext<'a> {
 
             // 方法调用：解析为 ClassName.methodName 的直接调用
             Expr::MethodCall { object, method, type_args, args, named_args, optional, .. } => {
+                // w242a：枚举变体常量 `.toString()` → 变体名（cjc：RoundingMode.Ceiling
+                // .toString() == "Ceiling"）。此前未知/外部枚举的变体常量无 toString
+                // 降级 → 空串（LLT test_enum 的 toString 两例）。
+                if method == "toString" && args.is_empty() && named_args.is_empty() {
+                    if let Expr::VariantConst { enum_name, variant_name, arg: None, .. } = object.as_ref() {
+                        // 仅外部（未在本程序声明的）枚举，如 std.math.numeric 的
+                        // RoundingMode/OverflowStrategy：无枚举定义可查，cjc 的变体
+                        // toString 为变体名。用户声明的枚举保持既有路径（"E.E1" 等）。
+                        if self.enum_disc_info(enum_name).is_none() {
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::String(variant_name.clone()),
+                                crate::ast::Type::String,
+                                ValType::I32,
+                            ));
+                        }
+                    }
+                }
+                // w242a：std.math.numeric 的 `BigInt.isSigned()` 静态谓词（cjc 为 true）。
+                if method == "isSigned" && args.is_empty() && named_args.is_empty() {
+                    if let Expr::Var(n) = object.as_ref() {
+                        if n == "BigInt" && !self.is_user_declared_type_name("BigInt")
+                            && self.math_prelude_present() {
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Bool(true),
+                                crate::ast::Type::Bool,
+                                ValType::I32,
+                            ));
+                        }
+                    }
+                }
                 // w226a：布尔谓词方法链式 `.toString()` —— 类型推断把
                 // `"ab".isAscii()` 等返回类型记为 Int32（C 侧未登记），使
                 // toString 走整数路径输出 "1"/"0"。按内层 CHIR 的 Bool 值
@@ -11099,6 +11229,30 @@ impl<'a> LoweringContext<'a> {
                     if let Expr::Var(n) = object.as_ref() {
                         if n == "String" {
                             return self.lower_string_join(args, &named_args);
+                        }
+                    }
+                }
+                // w242a：`Float64.fromBits(UInt64)` / `Float32.fromBits(UInt32)` /
+                // `Float16.fromBits(UInt16)` 静态构造（wasm 位型重解释。
+                if method == "fromBits" && args.len() == 1 && named_args.is_empty() {
+                    if let Expr::Var(n) = object.as_ref() {
+                        let (name, arg_w, arg_ty, out_ty, out_w) = match n.as_str() {
+                            "Float64" => ("__f64_from_bits", ValType::I64, Type::UInt64, Type::Float64, ValType::F64),
+                            "Float32" => ("__f32_from_bits", ValType::I32, Type::UInt32, Type::Float32, ValType::F32),
+                            "Float16" => ("__f16_from_bits", ValType::I32, Type::UInt16, Type::Float16, ValType::F32),
+                            _ => ("", ValType::I32, Type::Int32, Type::Int32, ValType::I32),
+                        };
+                        if !name.is_empty() {
+                            if let Some(&fi) = self.func_indices.get(name) {
+                                let a = self.lower_expr(&args[0])?;
+                                let a = self.insert_cast_if_needed(a, arg_w);
+                                let a_ty = if a.wasm_ty == arg_w { arg_ty } else { a.ty.clone() };
+                                let a = CHIRExpr::new(a.kind, a_ty, arg_w);
+                                return Ok(CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx: fi, args: vec![a] },
+                                    out_ty, out_w,
+                                ));
+                            }
                         }
                     }
                 }
@@ -23260,6 +23414,107 @@ impl<'a> LoweringContext<'a> {
                         let e = self.lower_float_compare(object, &args[0])?;
                         return Ok(Some(e));
                     }
+                    // w242a：Float64/Float32/Float16.toBits()（位型整数）。
+                    // 接收者类型以 lowering 实际产出的静态类型为准（类型推断对
+                    // 预注入重载调用的返回类型可能 last-wins 失真）。
+                    "toBits" if args.is_empty() => {
+                        let inner = self.lower_expr(object)?;
+                        let recv_ty = match &inner.ty {
+                            Type::Float64 => Type::Float64,
+                            Type::Float32 => Type::Float32,
+                            Type::Float16 => Type::Float16,
+                            _ => obj_ty.clone(),
+                        };
+                        let (name, src_w, out_ty, out_w) = match recv_ty {
+                            Type::Float64 => ("__f64_bits", ValType::F64, Type::UInt64, ValType::I64),
+                            Type::Float32 => ("__f32_bits", ValType::F32, Type::UInt32, ValType::I32),
+                            _ => ("__f16_bits", ValType::F32, Type::UInt16, ValType::I32),
+                        };
+                        let inner = self.insert_cast_if_needed(inner, src_w);
+                        if let Some(&fi) = self.func_indices.get(name) {
+                            return Ok(Some(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx: fi, args: vec![inner] },
+                                out_ty, out_w,
+                            )));
+                        }
+                    }
+                    // w242a：Float64/Float32/Float16.isNormal()。
+                    "isNormal" if args.is_empty() => {
+                        let inner = self.lower_expr(object)?;
+                        let (name, src_w, mant_bits, max_exp, min_exp) = match obj_ty {
+                            Type::Float64 => ("__f64_bits", ValType::F64, 52, 0x7FFi64, 1i64),
+                            Type::Float32 => ("__f32_bits", ValType::F32, 23, 0xFFi64, 1i64),
+                            // Float16 值以 f32 存储：half 正规 ⇔ f32 指数 ∈ [113, 254]。
+                            _ => ("__f32_bits", ValType::F32, 23, 0xFFi64, 113i64),
+                        };
+                        let Some(&fi) = self.func_indices.get(name) else {
+                            return Ok(None);
+                        };
+                        let inner = self.insert_cast_if_needed(inner, src_w);
+                        let bits_w = if src_w == ValType::F64 { ValType::I64 } else { ValType::I32 };
+                        let bits_ty = if src_w == ValType::F64 { Type::UInt64 } else { Type::UInt32 };
+                        let bits_l = self.alloc_local_typed("__f_isnorm".into(), bits_w);
+                        let bits_get = || CHIRExpr::new(CHIRExprKind::Local(bits_l), bits_ty.clone(), bits_w);
+                        let int_c = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), bits_ty.clone(), bits_w);
+                        let shift = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Shr,
+                                left: Box::new(bits_get()),
+                                right: Box::new(int_c(mant_bits)),
+                            },
+                            bits_ty.clone(), bits_w,
+                        );
+                        let e = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::BitAnd,
+                                left: Box::new(shift),
+                                right: Box::new(int_c(max_exp)),
+                            },
+                            bits_ty.clone(), bits_w,
+                        );
+                        let e_l = self.alloc_local_typed("__f_exp".into(), bits_w);
+                        let eg = || CHIRExpr::new(CHIRExprKind::Local(e_l), bits_ty.clone(), bits_w);
+                        let ge_min = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::GtEq,
+                                left: Box::new(eg()),
+                                right: Box::new(int_c(min_exp)),
+                            },
+                            Type::Bool, ValType::I32,
+                        );
+                        let le_max = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::LtEq,
+                                left: Box::new(eg()),
+                                right: Box::new(int_c(max_exp - 1)),
+                            },
+                            Type::Bool, ValType::I32,
+                        );
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::LogicalAnd,
+                                left: Box::new(ge_min),
+                                right: Box::new(le_max),
+                            },
+                            Type::Bool, ValType::I32,
+                        );
+                        return Ok(Some(CHIRExpr::new(
+                            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                stmts: vec![
+                                    CHIRStmt::Let {
+                                        local_idx: bits_l,
+                                        value: CHIRExpr::new(
+                                            CHIRExprKind::Call { func_idx: fi, args: vec![inner] },
+                                            bits_ty, bits_w,
+                                        ),
+                                    },
+                                    CHIRStmt::Let { local_idx: e_l, value: e },
+                                ],
+                                result: Some(Box::new(cond)),
+                            }),
+                            Type::Bool, ValType::I32,
+                        )));
+                    }
                     "format" if args.len() == 1 => {
                         // w195a：`format("w.p")` 的精度需生效（cjc：33.3.format('2.1')
                         // → "33.3"）。仅处理纯 `<digits>.<digits>` 规格；其它规格
@@ -23271,16 +23526,43 @@ impl<'a> LoweringContext<'a> {
                         };
                         let parsed = spec.as_deref().and_then(|sp| {
                             let (w, p) = sp.split_once('.')?;
+                            // w242a：cjc 的规格允许省略宽度（`.15` 表示精度 15）。
                             if !w.chars().all(|c| c.is_ascii_digit())
-                                || w.is_empty()
                                 || !p.chars().all(|c| c.is_ascii_digit())
                                 || p.is_empty()
                             {
                                 return None;
                             }
-                            Some((w.parse::<i64>().ok()?, p.parse::<i64>().ok()?))
+                            let wi = if w.is_empty() {
+                                0
+                            } else {
+                                w.parse::<i64>().ok()?
+                            };
+                            Some((wi, p.parse::<i64>().ok()?))
                         });
                         if let Some((_width, prec)) = parsed {
+                            // w242a：精度 > 6 时需要更多小数位（__f64_to_str 固定 6 位）。
+                            // std.math 注入的 __w242_f64_format 提供任意精度（≤17）格式化；
+                            // 存在时优先调用（cjc：33.3.format(".15") 等）。
+                            let fmt_idx = self
+                                .func_indices
+                                .get("__w242_f64_format$2")
+                                .or_else(|| self.func_indices.get("__w242_f64_format"))
+                                .copied();
+                            if let Some(fi) = fmt_idx {
+                                let inner = self.lower_expr(object)?;
+                                let inner = self.insert_cast_if_needed(inner, ValType::F64);
+                                let p = CHIRExpr::new(
+                                    CHIRExprKind::Integer(prec),
+                                    Type::Int64,
+                                    ValType::I64,
+                                );
+                                return Ok(Some(CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx: fi, args: vec![inner, p] },
+                                    Type::String,
+                                    ValType::I32,
+                                )));
+                            }
                             let inner = self.lower_expr(object)?;
                             let inner = self.insert_cast_if_needed(inner, ValType::F64);
                             let full = self.tk_rt_call("__f64_to_str", vec![inner], ValType::I32)?;
@@ -23349,9 +23631,53 @@ impl<'a> LoweringContext<'a> {
                                 ValType::I64,
                             );
                             let cut_l = self.alloc_local_typed("__fmt_c".into(), ValType::I64);
+                            // 截取位置不得超过字符串长度：精度大于默认 toString 给出的
+                            // 小数位、且没有精确格式化助手可调用时，保留已有的全部数位。
+                            let str_len = || {
+                                Self::tk_cast_e(
+                                    CHIRExpr::new(
+                                        CHIRExprKind::Load {
+                                            ptr: Box::new(fg()),
+                                            offset: 0,
+                                            align: 2,
+                                        },
+                                        Type::Int32,
+                                        ValType::I32,
+                                    ),
+                                    ValType::I32,
+                                    ValType::I64,
+                                    Type::Int64,
+                                )
+                            };
+                            let cut_min_l = self.alloc_local_typed("__fmt_m".into(), ValType::I64);
+                            let cut_min = CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(Self::tk_bin_e(
+                                        BinOp::Lt,
+                                        Self::tk_local_e(cut_l, ValType::I64),
+                                        str_len(),
+                                        Type::Bool,
+                                        ValType::I32,
+                                    )),
+                                    then_block: CHIRBlock {
+                                        stmts: vec![],
+                                        result: Some(Box::new(Self::tk_local_e(cut_l, ValType::I64))),
+                                    },
+                                    else_block: Some(CHIRBlock {
+                                        stmts: vec![],
+                                        result: Some(Box::new(str_len())),
+                                    }),
+                                },
+                                Type::Int64,
+                                ValType::I64,
+                            );
                             let sub = self.tk_rt_call(
                                 "__str_substring",
-                                vec![fg(), Self::tk_i64_c(0), Self::tk_local_e(cut_l, ValType::I64)],
+                                vec![
+                                    fg(),
+                                    Self::tk_i64_c(0),
+                                    Self::tk_local_e(cut_min_l, ValType::I64),
+                                ],
                                 ValType::I32,
                             )?;
                             return Ok(Some(CHIRExpr::new(
@@ -23360,6 +23686,7 @@ impl<'a> LoweringContext<'a> {
                                         CHIRStmt::Let { local_idx: full_l, value: full },
                                         CHIRStmt::Let { local_idx: opt_l, value: opt },
                                         CHIRStmt::Let { local_idx: cut_l, value: cut },
+                                        CHIRStmt::Let { local_idx: cut_min_l, value: cut_min },
                                     ],
                                     result: Some(Box::new(sub)),
                                 }),
@@ -41059,6 +41386,16 @@ impl<'a> LoweringContext<'a> {
     fn lower_int_to_str(&mut self, object: &Expr, obj_ty: &crate::ast::Type) -> Result<CHIRExpr, String> {
         use crate::ast::Type;
         let inner = self.lower_expr(object)?;
+        // w242a：以 lowering 实际产出的数值类型为准（类型推断对预注入重载调用
+        // 的返回类型可能 last-wins 失真，UInt32 会被当作 UInt64 走有符号路径）。
+        let eff_ty = match &inner.ty {
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntNative
+            | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::UIntNative => {
+                inner.ty.clone()
+            }
+            _ => obj_ty.clone(),
+        };
+        let obj_ty = &eff_ty;
         match obj_ty {
             Type::UInt8 | Type::UInt16 | Type::UInt32 => {
                 let mask = match obj_ty {
@@ -44825,6 +45162,9 @@ impl<'a> LoweringContext<'a> {
                 "Inf" => f32::INFINITY,
                 "Max" => 65504.0,
                 "Min" => -65504.0,
+                // w242a：Float16.MinDenormal = 2^-24、MinNormal = 2^-14。
+                "MinDenormal" => 5.960464477539063e-8,
+                "MinNormal" => 6.103515625e-5,
                 _ => return None,
             };
             return Some(CHIRExpr::new(
@@ -44834,6 +45174,23 @@ impl<'a> LoweringContext<'a> {
             ));
         }
         if type_name == "Float64" || type_name == "Float32" {
+            // w242a：Float64/Float32.MinDenormal / MinNormal（cjc 编译期常量）。
+            if field == "MinDenormal" || field == "MinNormal" {
+                if type_name == "Float64" {
+                    let bits: u64 = if field == "MinDenormal" { 1 } else { 1u64 << 52 };
+                    return Some(CHIRExpr::new(
+                        CHIRExprKind::Float(f64::from_bits(bits)),
+                        Type::Float64,
+                        ValType::F64,
+                    ));
+                }
+                let bits: u32 = if field == "MinDenormal" { 1 } else { 1u32 << 23 };
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Float32(f32::from_bits(bits)),
+                    Type::Float32,
+                    ValType::F32,
+                ));
+            }
             if field == "NaN" {
                 if type_name == "Float64" {
                     return Some(CHIRExpr::new(CHIRExprKind::Float(f64::NAN), Type::Float64, ValType::F64));
@@ -49794,6 +50151,32 @@ impl<'a> LoweringContext<'a> {
         sargs.iter().zip(targs.iter()).all(|(a, b)| Self::types_compatible(a, b))
     }
 
+    /// w242a：std.math 注入是否生效（以其内部标记函数存在为准）。
+    fn math_prelude_present(&self) -> bool {
+        self.func_indices.contains_key("__w242_pi")
+            || self.func_indices.contains_key("__w242_pi$0")
+    }
+
+    /// w242a：std.math 数值接口对基础类型/BigInt/Decimal 的成员关系（cjc 语义）。
+    fn math_iface_is(subj: &crate::ast::Type, iface: &str) -> Option<bool> {
+        use crate::ast::Type;
+        let is_int = matches!(
+            subj,
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntNative
+                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::UIntNative
+        );
+        let is_float = matches!(subj, Type::Float16 | Type::Float32 | Type::Float64);
+        let is_big = matches!(subj, Type::Struct(n, _) if n == "BigInt");
+        let is_dec = matches!(subj, Type::Struct(n, _) if n == "Decimal" || n == "BigDecimal");
+        match iface {
+            "MaxMinValue" => Some(is_int || is_float),
+            "Number" => Some(is_int || is_float || is_big || is_dec),
+            "Integer" => Some(is_int || is_big),
+            "FloatingPoint" => Some(is_float),
+            _ => None,
+        }
+    }
+
     fn lower_is_type(&mut self, subject: &Expr, target: &crate::ast::Type) -> Option<CHIRExpr> {
         // w75b（项 2）：静态类型为 Any（运行期盒 `[tag][payload]`）的值，`is`
         // 必须读盒 tag/载荷判别，而不是按静态类型编译期等值。复用 match 类型
@@ -49831,6 +50214,28 @@ impl<'a> LoweringContext<'a> {
                 crate::ast::Type::Bool,
                 ValType::I32,
             ));
+        }
+        // w242a：std.math 的数值接口（MaxMinValue/Number/Integer/FloatingPoint）
+        // 对基础数值类型与 BigInt/Decimal 的 is 判定（cjc 语义固定）。此前落
+        // None → 恒 false（LLT math/test_interface 全部用例）。
+        if let crate::ast::Type::Struct(tn, _) = target {
+            if self.math_prelude_present() {
+                if let Some(v) = Self::math_iface_is(&subj.ty, tn) {
+                let bit = CHIRExpr::new(
+                    CHIRExprKind::Integer(if v { 1 } else { 0 }),
+                    crate::ast::Type::Bool,
+                    ValType::I32,
+                );
+                    return Some(CHIRExpr::new(
+                        CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Expr(subj)],
+                            result: Some(Box::new(bit)),
+                        }),
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    ));
+                }
+            }
         }
         let target_cls = match target {
             crate::ast::Type::Struct(n, _) => n.clone(),
