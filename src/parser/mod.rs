@@ -117,6 +117,42 @@ pub struct Parser {
 }
 
 impl Parser {
+    /// w241a：std.time 注入实现里的类型/枚举（解析用户源时尚未注入，预先登记
+    /// 以便 `TimeZone.UTC`、`DateTime.UnixEpoch` 等「类型.大写静态成员」按静态
+    /// 字段访问解析，而不是被猜成枚举变体构造（VariantConst）。
+    pub fn predeclare_time_types(&mut self) {
+        for n in [
+            "DateTime",
+            "TimeZone",
+            "DateTimeFormat",
+            "Duration",
+            "MonoTime",
+            "TimeParseException",
+            "InvalidDataException",
+        ] {
+            self.declared_type_names.insert(n.to_string());
+        }
+        for n in ["Month", "DayOfWeek"] {
+            self.enum_names.insert(n.to_string());
+            self.declared_type_names.insert(n.to_string());
+        }
+        let month: std::collections::HashSet<String> = [
+            "January", "February", "March", "April", "May", "June", "July",
+            "August", "September", "October", "November", "December",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let weekday: std::collections::HashSet<String> = [
+            "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        self.enum_variants.insert("Month".to_string(), month);
+        self.enum_variants.insert("DayOfWeek".to_string(), weekday);
+    }
+
     pub fn new(tokens: Vec<(usize, Token, usize)>) -> Self {
         Self {
             tokens,

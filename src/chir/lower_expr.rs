@@ -5036,6 +5036,29 @@ impl<'a> LoweringContext<'a> {
                 Some(Type::Option(Box::new(ret)))
             }
             Expr::MethodCall { object, method, args, .. } => {
+                // w241a：类型名上的静态方法调用（`Month.of(1)`、`DayOfWeek.of(0)`）
+                // 的返回类型。此前的实例方法键是 `{cls}.{m}${1+args}`，静态方法
+                // 无隐式 this（键为 `{cls}.{m}${args}`），枚举又没有 class_method_returns
+                // 条目 → 结果退化 Int64，链式 `.toString()` 按整数打印。按静态
+                // arity 键查注入/用户函数的真实返回类型。
+                if let Expr::Var(cls) = object.as_ref() {
+                    if !self.local_ast_types.contains_key(cls)
+                        && !self.type_ctx.locals.contains_key(cls.as_str())
+                    {
+                        let key_static = format!("{}.{}${}", cls, method, args.len());
+                        let key_bare = format!("{}.{}", cls, method);
+                        if let Some(t) = self
+                            .func_return_types
+                            .get(&key_static)
+                            .or_else(|| self.func_return_types.get(&key_bare))
+                            .cloned()
+                        {
+                            if !matches!(t, Type::Unit) {
+                                return Some(t);
+                            }
+                        }
+                    }
+                }
                 // w122a：显式泛型 owner 静态调用 `I<Int64>.m(...)` 的返回类型。
                 // `I<Int64>` 在 AST 中是空实参的类型前缀 `Call{name:"I",type_args}`，
                 // 既不是局部变量也不是类型名，此处直接按单态实例名查返回类型
@@ -5089,6 +5112,48 @@ impl<'a> LoweringContext<'a> {
                     .infer_method_return(&recv, method, args)
                     .ok()
                     .map(|t| subst_this_type(&t, &recv))
+            }
+            // w241a：用户类型二元运算的静态结果类型（`dateTime - dateTime` →
+            // Duration、`mono + Duration` → MonoTime、`6 * Duration` → Duration）。
+            // 此前落到 type_ctx.infer_binary_result 的「算术返回左操作数类型」，
+            // 使 `(m2 - m1).toSeconds()` 按 MonoTime/Int64 派发到不存在的成员
+            // （静默空值）。按左（必要时右）操作数类型查用户 operator 返回类型。
+            Expr::Binary { op, left, right } => {
+                if let Some(opname) = Self::binop_operator_name(op) {
+                    let left_ty = self.expr_static_ast_ty(left);
+                    let right_ty = self.expr_static_ast_ty(right);
+                    let recv = match (&left_ty, &right_ty) {
+                        // 左操作数为用户类型：按其 operator 返回类型
+                        (Some(t @ Type::Struct(..)), _) => Some(t.clone()),
+                        // 内建左操作数 + 用户右操作数（`6 * Duration.hour`）：
+                        // 仅当右侧确为用户类型时才查内建类型上的扩展 operator，
+                        // 避免把 `25 * 10` 等内建算术误判为 Duration 等扩展返回。
+                        (Some(t), Some(Type::Struct(..))) => Some(t.clone()),
+                        _ => None,
+                    };
+                    if let Some(recv) = recv {
+                        let owner = match &recv {
+                            Type::Struct(n, _) => Some(n.clone()),
+                            Type::Int8 => Some("Int8".to_string()),
+                            Type::Int16 => Some("Int16".to_string()),
+                            Type::Int32 => Some("Int32".to_string()),
+                            Type::Int64 => Some("Int64".to_string()),
+                            Type::UInt8 => Some("UInt8".to_string()),
+                            Type::UInt16 => Some("UInt16".to_string()),
+                            Type::UInt32 => Some("UInt32".to_string()),
+                            Type::UInt64 => Some("UInt64".to_string()),
+                            _ => None,
+                        };
+                        if let Some(owner) = owner {
+                            if let Some(methods) = self.type_ctx.class_method_returns.get(&owner) {
+                                if let Some(t) = methods.get(opname) {
+                                    return Some(t.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                self.type_ctx.infer_expr(e).ok()
             }
             Expr::Call { name, .. } => self
                 .func_return_types
@@ -5146,6 +5211,19 @@ impl<'a> LoweringContext<'a> {
                 self.chain_static_cur_ty(e).map(|t| Type::Option(Box::new(t)))
             }
             Expr::Field { object, field } => {
+                // w241a：`类名.静态字段` 的静态类型（如 DateTimeFormat.RFC1123: String）。
+                // 此前该形态解析不到类型，使同 arity 重载决议把实参当通配，可能选中
+                // 形参为引用类型的候选（String 常量按类对象解码 → 越界）。
+                if let Expr::Var(cls) = object.as_ref() {
+                    if let Some(t) = self
+                        .type_ctx
+                        .static_fields
+                        .get(cls)
+                        .and_then(|m| m.get(field))
+                    {
+                        return Some(t.clone());
+                    }
+                }
                 // w228a：`Option<T>.None` 的静态类型 = Option<T>（此前 base 解析
                 // 成 Int32 → 无注解 `let f = Option<Option<Int64>>.None` 的局部类型
                 // 丢失外层载荷，`.flatten()` 退化为 Option<Nothing>，与
@@ -49365,6 +49443,59 @@ impl<'a> LoweringContext<'a> {
         _fallback_wasm: ValType,
     ) -> Option<CHIRExpr> {
         let arity = 1 + args.len();
+        // w241a：同名同 arity 的运算符重载（如 MonoTime 的 `-(Duration)` 与
+        // `-(MonoTime)`、Duration 的 `*(Int64)`/`*(Float64)`）以 `name$arity`
+        // 单键登记时 last-wins，按实参类型误派发（Duration 被当成 MonoTime 值，
+        // 既不抛范围错误也不做减法）。按实参静态类型在重载表中选精确候选。
+        let keyname = format!("{}.{}${}", cls, opname, arity);
+        let mut chosen: Option<(u32, Vec<crate::ast::Type>, crate::ast::Type)> = None;
+        if args.len() == 1 {
+            if let Some(cands) = self.type_ctx.function_overloads.get(&keyname) {
+                let aty = args[0].ty.clone();
+                for (pts, ret, idx) in cands {
+                    if pts.len() != arity {
+                        continue;
+                    }
+                    if let Some(p1) = pts.get(1) {
+                        if !matches!(p1, crate::ast::Type::TypeParam(_))
+                            && Self::types_compatible(p1, &aty)
+                        {
+                            chosen = Some((*idx, pts.clone(), ret.clone()));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((fi, pts, ret)) = chosen {
+            let mut recv2 = recv;
+            let mut args2 = args;
+            let wasm_of = |t: &crate::ast::Type| match t {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                t => t.to_wasm(),
+            };
+            if let Some(p0) = pts.first() {
+                recv2 = self.insert_cast_if_needed(recv2, wasm_of(p0));
+            }
+            for (i, a) in args2.iter_mut().enumerate() {
+                if let Some(p) = pts.get(i + 1) {
+                    *a = self.insert_cast_if_needed(a.clone(), wasm_of(p));
+                }
+            }
+            let ret_wasm = wasm_of(&ret);
+            let ret_ty = if matches!(ret, crate::ast::Type::Unit | crate::ast::Type::Nothing) {
+                crate::ast::Type::Unit
+            } else {
+                ret
+            };
+            let mut call_args = vec![recv2];
+            call_args.extend(args2);
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: fi, args: call_args },
+                ret_ty,
+                ret_wasm,
+            ));
+        }
         let (_, key) = self.resolve_class_method(cls, opname, arity)?;
         let mut recv = recv;
         let mut args = args;
