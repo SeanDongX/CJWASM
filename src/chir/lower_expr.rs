@@ -10503,6 +10503,77 @@ impl<'a> LoweringContext<'a> {
                                 }
                             }
                         }
+                        // w240a：extend 实例方法体内的无前缀同类型成员方法调用。
+                        // `extend String <: UnicodeStringExtension { func toUpper() {
+                        //   toCaseInternal(Upper) } }` 中的 toCaseInternal 实为
+                        // `String.toCaseInternal`（extend 成员 lift 后的顶层名），而扩展
+                        // 方法没有 current_class 上下文，裸名查找落空 → 未知调用静默
+                        // 返回零值（官方 unicode 包的字符串大小写转换因此得空串）。
+                        // 此处按当前函数名前缀（扩展目标类型）与首参 this 解析同名实例
+                        // 成员：`Owner.name(this, args...)`。
+                        if self.current_class.is_none() {
+                            if let Some(this_idx) = self.local_map.get("this").copied() {
+                                if let Some(cur) = self.current_func_name.clone() {
+                                    if let Some(dot) = cur.find('.') {
+                                        let owner = cur[..dot].to_string();
+                                        let mkey = format!("{}.{}", owner, name);
+                                        let mkeya = format!("{}${}", mkey, args.len() + 1);
+                                        let (fi, sig_key) =
+                                            if let Some(&fi) = self.func_indices.get(&mkeya) {
+                                                (Some(fi), mkeya.clone())
+                                            } else if let Some(&fi) = self.func_indices.get(&mkey) {
+                                                (Some(fi), mkey.clone())
+                                            } else {
+                                                (None, mkey.clone())
+                                            };
+                                        let is_inst = self
+                                            .func_params
+                                            .get(&sig_key)
+                                            .map(|ps| {
+                                                ps.first()
+                                                    .map(|p| p.name == "this")
+                                                    .unwrap_or(false)
+                                            })
+                                            .unwrap_or(false);
+                                        if let (Some(fi), true) = (fi, is_inst) {
+                                            let (this_ty, this_w) = self
+                                                .func_params
+                                                .get(&sig_key)
+                                                .and_then(|ps| ps.first())
+                                                .map(|p| {
+                                                    let w = match &p.ty {
+                                                        crate::ast::Type::Unit
+                                                        | crate::ast::Type::Nothing => ValType::I32,
+                                                        t => t.to_wasm(),
+                                                    };
+                                                    (p.ty.clone(), w)
+                                                })
+                                                .unwrap_or((crate::ast::Type::Int32, ValType::I32));
+                                            let recv = CHIRExpr::new(
+                                                CHIRExprKind::Local(this_idx), this_ty, this_w);
+                                            let mut call_args = vec![recv];
+                                            for a in args {
+                                                call_args.push(self.lower_expr(a)?);
+                                            }
+                                            let ret_ty = self
+                                                .func_return_types
+                                                .get(&sig_key)
+                                                .cloned()
+                                                .unwrap_or_else(|| ty.clone());
+                                            let ret_wasm = match &ret_ty {
+                                                crate::ast::Type::Unit
+                                                | crate::ast::Type::Nothing => ValType::I32,
+                                                t => t.to_wasm(),
+                                            };
+                                            return Ok(CHIRExpr::new(
+                                                CHIRExprKind::Call { func_idx: fi, args: call_args },
+                                                ret_ty, ret_wasm,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // w62a：静态上下文中的无前缀静态方法调用（如
                         // `static var x = initX()` 位于 A.__static_fields_init 中）。
                         // 方法 lift 后命名为 `Class.name`，此处按当前静态类补全前缀。
@@ -11258,7 +11329,24 @@ impl<'a> LoweringContext<'a> {
                     {
                         return self.lower_float_static_minmax(cls_name, method, args);
                     }
-                    let is_class = self.class_field_info.contains_key(cls_name.as_str())
+                    // w240a：内建值型（Int32/UInt8/Rune/String 等）上的静态扩展方法
+                    // 同样 lift 为顶层函数 `Type.method`（parser 对 static 成员不插入
+                    // 隐式 this）。此前 `Int32.read(...)` 未命中此静态分支，落到下方
+                    // 「内建接收者 extend」按实例 ABI 处理：receiver（类型名本身）被当作
+                    // 首个 this 实参、按缺省 Int32 推断，且调用实参被签名截断，结果固定
+                    // 派发到首个同名类型实现。这里把「存在 `Type.method` 且形参数等于
+                    // 调用 arity（无隐式 this）」的内建类型接收者纳入静态调用解析。
+                    let builtin_static_arity = args.len() + named_args.len();
+                    let builtin_static_ext = Self::primitive_type_from_name(cls_name).is_some() && {
+                        let nm = format!("{}.{}", cls_name, method);
+                        let na = format!("{}${}", nm, builtin_static_arity);
+                        match self.func_params.get(&na).or_else(|| self.func_params.get(&nm)) {
+                            Some(ps) => ps.len() == builtin_static_arity,
+                            None => false,
+                        }
+                    };
+                    let is_class = builtin_static_ext
+                        || self.class_field_info.contains_key(cls_name.as_str())
                         || self.struct_field_offsets.contains_key(cls_name.as_str())
                         // w58c：枚举 static func（enum E { static func f() {...} }）
                         // 的声明被 lift 为顶级函数 "E.f"，需要把枚举名纳入静态调用解析。
@@ -19199,6 +19287,27 @@ impl<'a> LoweringContext<'a> {
                 crate::ast::Type::String,
                 ValType::I32,
             )));
+        }
+        // w240a：`Rune.fromUtf8(Array<UInt8>, index): (Rune, Int64)` —— 从字节数组
+        // index 处解码一个 UTF-8 标量。运行时助手 `__rune_from_utf8(arr, idx)` 返回
+        // 16 字节元组指针 [rune:i32 @0][字节数:i64 @8]，非法序列/标量置
+        // IllegalArgumentException（消息对齐 cjc）。此前无降级 → 未知静态调用
+        // 返回 0，解构得 (r=0, n=0)，unicode 包字符串大小写转换连锁失败。
+        if cls == "Rune" && method == "fromUtf8" && args.len() == 2 && named_args.is_empty() {
+            if let Some(&fi) = self.func_indices.get("__rune_from_utf8") {
+                let a = self.lower_expr(&args[0])?;
+                let a = self.insert_cast_if_needed(a, ValType::I32);
+                let idx = self.lower_expr(&args[1])?;
+                let idx = self.insert_cast_if_needed(idx, ValType::I64);
+                return Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![a, idx] },
+                    crate::ast::Type::Tuple(vec![
+                        crate::ast::Type::Rune,
+                        crate::ast::Type::Int64,
+                    ]),
+                    ValType::I32,
+                )));
+            }
         }
         // w226a：`String.fromUtf8Unchecked(Array<UInt8>)` —— 与 fromUtf8 相同的
         // 字节拷贝，但不校验 UTF-8（cjc：非 unsafe 下不可调用）。此前未实现 →
@@ -51005,6 +51114,56 @@ impl<'a> LoweringContext<'a> {
             },
             Type::Bool, ValType::I32);
         let (tname, twasm) = target_wasm;
+        // w240a：`@OverflowWrapping` / `@OverflowSaturating` 上下文下不再抛越界异常。
+        // 回绕（Wrapping）按位重解释：i64→i64 转换即保留原 64 位模式，`UInt64(-2)`
+        // 得 18446744073709551614；饱和（Saturating）：负数转 UInt64 钳到 0，
+        // 位模式为负的 UInt64 转 Int64 钳到 Int64.Max。此前一律走 Normal 的范围
+        // 检查（当作 checked），在带标注函数里仍抛 OverflowException。
+        if self.overflow_mode != OverflowMode::Normal {
+            let v_l = self.alloc_local_typed("__s64_w".into(), ValType::I64);
+            let v_get = || CHIRExpr::new(CHIRExprKind::Local(v_l), crate::ast::Type::Int64, ValType::I64);
+            let v_val = self.insert_cast_if_needed(inner.clone(), ValType::I64);
+            let i64c = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), crate::ast::Type::Int64, ValType::I64);
+            let result: CHIRExpr = match self.overflow_mode {
+                OverflowMode::Wrapping => CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(v_get()), from_ty: ValType::I64, to_ty: twasm },
+                    target_ty.clone(), twasm,
+                ),
+                OverflowMode::Saturating => {
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Lt,
+                            left: Box::new(v_get()),
+                            right: Box::new(i64c(0)),
+                        },
+                        Type::Bool, ValType::I32,
+                    );
+                    let clamp = if tname == "UInt64" { 0i64 } else { i64::MAX };
+                    let sel = CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(cond),
+                            then_block: crate::chir::CHIRBlock {
+                                stmts: vec![], result: Some(Box::new(i64c(clamp))) },
+                            else_block: Some(crate::chir::CHIRBlock {
+                                stmts: vec![], result: Some(Box::new(v_get())) }),
+                        },
+                        crate::ast::Type::Int64, ValType::I64,
+                    );
+                    CHIRExpr::new(
+                        CHIRExprKind::Cast { expr: Box::new(sel), from_ty: ValType::I64, to_ty: twasm },
+                        target_ty.clone(), twasm,
+                    )
+                }
+                OverflowMode::Normal => unreachable!(),
+            };
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Let { local_idx: v_l, value: v_val }],
+                    result: Some(Box::new(result)),
+                }),
+                target_ty.clone(), twasm,
+            ));
+        }
         let msg = if tname == "UInt64" {
             "The result would be less than UInt64.Min."
         } else {

@@ -475,6 +475,78 @@ fn struct_ctor_expand_body(
     (true, out)
 }
 
+/// w240a：识别外来字节交换函数（`foreign func CJ_Bswap16/32/64`），返回位宽。
+fn foreign_bswap_width(name: &str) -> Option<usize> {
+    if name.ends_with("Bswap64") {
+        Some(64)
+    } else if name.ends_with("Bswap32") {
+        Some(32)
+    } else if name.ends_with("Bswap16") {
+        Some(16)
+    } else {
+        None
+    }
+}
+
+/// w240a：构造字节交换表达式：`bswap_w(x)` 按字节反转位模式（纯位运算，无平台
+/// 依赖）。右移用无符号类型（UInt64/UInt32）以确保发射逻辑右移。
+fn build_bswap_expr(
+    ctx: &LoweringContext,
+    x: crate::chir::CHIRExpr,
+    width: usize,
+    ret_ty: &Type,
+    ret_wasm: wasm_encoder::ValType,
+) -> crate::chir::CHIRExpr {
+    use crate::ast::BinOp;
+    use crate::chir::{CHIRExpr, CHIRExprKind};
+    let (uty, wt) = if width == 64 {
+        (Type::UInt64, wasm_encoder::ValType::I64)
+    } else {
+        (Type::UInt32, wasm_encoder::ValType::I32)
+    };
+    let x = ctx.insert_cast_if_needed(x, wt);
+    let n = width / 8;
+    let konst = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), uty.clone(), wt);
+    let mut acc: Option<CHIRExpr> = None;
+    for i in 0..n {
+        let sh = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: BinOp::Shr,
+                left: Box::new(x.clone()),
+                right: Box::new(konst((i * 8) as i64)),
+            },
+            uty.clone(), wt);
+        let masked = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: BinOp::BitAnd,
+                left: Box::new(sh),
+                right: Box::new(konst(0xFF)),
+            },
+            uty.clone(), wt);
+        let term = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: BinOp::Shl,
+                left: Box::new(masked),
+                right: Box::new(konst(((n - 1 - i) * 8) as i64)),
+            },
+            uty.clone(), wt);
+        acc = Some(match acc {
+            None => term,
+            Some(a) => CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: BinOp::BitOr,
+                    left: Box::new(a),
+                    right: Box::new(term),
+                },
+                uty.clone(), wt),
+        });
+    }
+    let mut out = acc.expect("bswap width > 0");
+    out.ty = ret_ty.clone();
+    out.wasm_ty = ret_wasm;
+    out
+}
+
 /// 降低函数
 pub fn lower_function(
     func: &Function,
@@ -824,6 +896,94 @@ pub fn lower_function(
         ctx.pending_tail_ret_expect = Some(return_ty.clone());
     }
     let mut body = ctx.lower_stmts_to_block(&func.body)?;
+    // w240a：外来函数（foreign func）在本编译器中无法链接真实实现（cjc 侧由
+    // 链接器解析 libc/平台符号，cjwasm 无此能力）。此前它们被当作空体函数降低，
+    // 调用时静默返回 0，用户程序得到错误结果且无任何提示。这里分两类处理：
+    //   1) 语义简单且与平台无关的字节交换 `CJ_Bswap16/32/64`：直接给出按位
+    //      重排的正确实现；
+    //   2) 其余：调用时以明确的异常信息终止（不再静默返回默认值）。
+    if func.extern_import.is_some() {
+        body.stmts.clear();
+        body.result = None;
+        let ext_arity_key = format!("{}${}", func.name, func.params.len());
+        let ext_ret_ty = func
+            .return_type
+            .clone()
+            .or_else(|| func_return_types.get(&ext_arity_key).cloned())
+            .or_else(|| func_return_types.get(&func.name).cloned())
+            .unwrap_or(Type::Unit);
+        let ext_ret_wasm = match &ext_ret_ty {
+            Type::Unit | Type::Nothing => None,
+            t => Some(t.to_wasm()),
+        };
+        // w240a：`strlen(CString)` —— 本实现把 CString 表示为字符串值
+        // （LibC.mallocCString(s) 取 s 本身，布局 [len:i32 @0][utf8 bytes]），
+        // 因此 strlen 即字符串字节长度（平台无关，直接给出正确实现）。
+        let strlen_str_arg = func.name == "strlen"
+            && params
+                .first()
+                .map(|p| {
+                    p.wasm_ty == wasm_encoder::ValType::I32
+                        && (matches!(&p.ty, Type::String)
+                            || matches!(&p.ty, Type::Struct(n, _) if n == "CString"))
+                })
+                .unwrap_or(false);
+        if let Some(width) = foreign_bswap_width(&func.name) {
+            if let Some(p) = params.first() {
+                let x = crate::chir::CHIRExpr::new(
+                    crate::chir::CHIRExprKind::Local(p.local_idx),
+                    p.ty.clone(),
+                    p.wasm_ty,
+                );
+                let e = build_bswap_expr(
+                    &ctx, x, width, &ext_ret_ty, ext_ret_wasm.unwrap_or(wasm_encoder::ValType::I64));
+                body.result = Some(Box::new(e));
+            }
+        } else if strlen_str_arg {
+            let p = &params[0];
+            let len32 = crate::chir::CHIRExpr::new(
+                crate::chir::CHIRExprKind::Load {
+                    ptr: Box::new(crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Local(p.local_idx),
+                        p.ty.clone(),
+                        p.wasm_ty,
+                    )),
+                    offset: 0,
+                    align: 2,
+                },
+                Type::Int32,
+                wasm_encoder::ValType::I32,
+            );
+            let ret_w = ext_ret_wasm.unwrap_or(wasm_encoder::ValType::I64);
+            let len_ret = crate::chir::CHIRExpr::new(
+                crate::chir::CHIRExprKind::Cast {
+                    expr: Box::new(len32),
+                    from_ty: wasm_encoder::ValType::I32,
+                    to_ty: ret_w,
+                },
+                ext_ret_ty.clone(),
+                ret_w,
+            );
+            body.result = Some(Box::new(len_ret));
+        } else {
+            let msg = format!("foreign function '{}' is not implemented", func.name);
+            let raise = ctx.build_raise_exc_block_ex(&msg, "Exception", false, None);
+            body.stmts.push(crate::chir::CHIRStmt::Expr(raise));
+            if let Some(w) = ext_ret_wasm {
+                let zero = match w {
+                    wasm_encoder::ValType::I64 => crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Integer(0), Type::Int64, wasm_encoder::ValType::I64),
+                    wasm_encoder::ValType::F64 => crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Float(0.0), Type::Float64, wasm_encoder::ValType::F64),
+                    wasm_encoder::ValType::F32 => crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Float32(0.0), Type::Float32, wasm_encoder::ValType::F32),
+                    _ => crate::chir::CHIRExpr::new(
+                        crate::chir::CHIRExprKind::Integer(0), Type::Int32, wasm_encoder::ValType::I32),
+                };
+                body.result = Some(Box::new(zero));
+            }
+        }
+    }
     // w125c：隐式返回（尾表达式）按声明返回类型做 T→?T 提升。
     ctx.coerce_tail_implicit_option(&mut body, &return_ty)?;
     if !prologue.is_empty() {
@@ -2884,6 +3044,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         "__treemap_clone", "__treemap_eq", "__treemap_clear",
         // w234a：ArrayQueue/ArrayDeque 追加（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
         "__arrayqueue_append",
+        // w240a：Rune.fromUtf8 解码（必须与 chir_codegen.rs 的 RT_NAMES 尾部一致）
+        "__rune_from_utf8",
     ];
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);

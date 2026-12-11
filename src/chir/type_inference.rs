@@ -1110,6 +1110,21 @@ impl TypeInferenceContext {
                 {
                     return Ok(sig.return_ty.clone());
                 }
+                // w240a：extend 实例方法体内的无前缀同类型成员方法调用——
+                // `extend String { func toUpper() { toCaseInternal(Upper) } }` 中
+                // toCaseInternal 实为 `String.toCaseInternal`。裸名在顶层函数表查不到
+                // 时，按局部 `this` 的静态类型补前缀解析返回类型。此前推断为默认
+                // Int64，使 `let arr = getUInt32Arr(...)` 的元素宽度按 8 字节读取，
+                // 迭代出 228|(垃圾<<32) 之类非法码点（Rune 构造抛 OverflowException）。
+                if let Some(t) = self.locals.get("this") {
+                    if let Some(owner) = Self::receiver_owner_type_name(t) {
+                        let k = format!("{}.{}${}", owner, canon, args.len() + 1);
+                        let kb = format!("{}.{}", owner, canon);
+                        if let Some(sig) = self.functions.get(&k).or_else(|| self.functions.get(&kb)) {
+                            return Ok(sig.return_ty.clone());
+                        }
+                    }
+                }
                 // w58c：隐式泛型调用（无 type_args，原泛型定义已被单态化移除）。
                 // 按实参类型匹配 `name$Type$arity` 特化签名，取其返回类型。
                 if let Some(ret) = self.infer_specialized_call_return(&canon, args) {
@@ -1292,6 +1307,15 @@ impl TypeInferenceContext {
                         .map_or(false, |vs| vs.contains(method))
                     {
                         return Ok(Type::Struct(en.clone(), vec![]));
+                    }
+                }
+                // w240a：`Rune.fromUtf8(Array<UInt8>, index): (Rune, Int64)` ——
+                // 内建静态解码助手（无声明签名）。按元组类型返回，使解构绑定
+                // `let (r, n) = Rune.fromUtf8(..)` 的 r 静态类型为 Rune（println
+                // 按字符输出），n 为 Int64。此前推断 Int64 → r 打印码点数字。
+                if let Expr::Var(n) = object.as_ref() {
+                    if n == "Rune" && method == "fromUtf8" && args.len() == 2 {
+                        return Ok(Type::Tuple(vec![Type::Rune, Type::Int64]));
                     }
                 }
                 // w71b(D7)：静态方法链式调用 `Type.method(...)`（如
@@ -2828,6 +2852,31 @@ impl TypeInferenceContext {
 
     /// w77a：收集类型中出现的类型参数名（首次出现顺序，去重）。用于接口方法级
     /// 泛型返回（`func map<U>(f: (T) -> U): Box<U>`）的类型实参推断。
+    /// w240a：接收者静态类型 → 扩展目标类型名（用于 extend 实例方法体内裸名
+    /// 成员调用的返回类型解析）。内建值型按 `TypeName`，struct/class 取类型名。
+    fn receiver_owner_type_name(t: &Type) -> Option<String> {
+        Some(match t {
+            Type::Struct(n, _) => n.clone(),
+            Type::Int8 => "Int8".to_string(),
+            Type::Int16 => "Int16".to_string(),
+            Type::Int32 => "Int32".to_string(),
+            Type::Int64 => "Int64".to_string(),
+            Type::IntNative => "IntNative".to_string(),
+            Type::UInt8 => "UInt8".to_string(),
+            Type::UInt16 => "UInt16".to_string(),
+            Type::UInt32 => "UInt32".to_string(),
+            Type::UInt64 => "UInt64".to_string(),
+            Type::UIntNative => "UIntNative".to_string(),
+            Type::Float16 => "Float16".to_string(),
+            Type::Float32 => "Float32".to_string(),
+            Type::Float64 => "Float64".to_string(),
+            Type::Rune => "Rune".to_string(),
+            Type::Bool => "Bool".to_string(),
+            Type::String => "String".to_string(),
+            _ => return None,
+        })
+    }
+
     fn collect_type_param_names_into(ty: &Type, out: &mut Vec<String>) {
         match ty {
             Type::TypeParam(n) => {
