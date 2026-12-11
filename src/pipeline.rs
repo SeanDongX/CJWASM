@@ -1061,6 +1061,13 @@ pub fn parse_source_ast_with_macros(
     // 在 AST 上为这类局部绑定补 `Tokens` 标注（下游 CHIR lowering 据此识别
     // toString/索引/相加）。集中在此处理避免扩散到类型推断器。
     let mut prog = prog;
+    // w236a：std.regex（Regex/Matcher/MatchData/RegexOption）注入式实现。
+    // 仅当程序引用该包且未自定义同名类型时展开（注入源见 regex_prelude.cj）。
+    if source.contains("std.regex")
+        && (source.contains("Regex") || source.contains("Matcher"))
+    {
+        crate::regex_prelude::install(&mut prog);
+    }
     // w235a：std.ast 语法树节点——把静态可知的 parseDecl/parseExpr 展开为节点构造。
     if source.contains("std.ast")
         && (source.contains("parseDecl")

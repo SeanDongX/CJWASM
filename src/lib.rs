@@ -12,6 +12,7 @@ pub mod monomorph;
 pub mod optimizer;
 pub mod parser;
 pub mod pipeline;
+pub mod regex_prelude;
 pub mod sema;
 pub mod typeck;
 
