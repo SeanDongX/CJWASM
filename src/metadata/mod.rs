@@ -117,6 +117,11 @@ pub fn stdlib_method_return_type(type_name: &str, type_args: &[Type], method: &s
             "year" | "month" | "day" | "hour" | "minute" | "second" | "nanosecond",
         ) => Some(Type::Int64),
 
+        // ── 浮点位型（w242a）────────────────────────────────────────────────
+        ("Float64", "toBits" | "fromBits") => Some(Type::UInt64),
+        ("Float32", "toBits" | "fromBits") => Some(Type::UInt32),
+        ("Float16", "toBits" | "fromBits") => Some(Type::UInt16),
+
         // ── Thread ───────────────────────────────────────────────────────────
         ("Thread", "join" | "start" | "sleep") => None,
         ("Thread", "id") => Some(Type::Int64),

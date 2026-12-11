@@ -16,6 +16,10 @@ use std::path::{Path, PathBuf};
 #[path = "time_prelude.rs"]
 pub mod time_prelude;
 
+// w242a：std.math 注入式数值函数（源码见 math_prelude.cj）。
+#[path = "math_prelude.rs"]
+pub mod math_prelude;
+
 /// L1 顶层 std 模块名（纯 Cangjie 实现，Vendor 优先）
 const L1_STD_TOP: &[&str] = &[
     "io", "binary", "console", "overflow", "crypto", "deriving",
@@ -1084,6 +1088,16 @@ pub fn parse_source_ast_with_macros(
     if source.contains("import std.time") {
         time_prelude::install(&mut prog);
     }
+    // w242a：std.math（gcd/lcm/countOnes/…/asin/acos/atan/sinh/…/pow/exp2 等）注入式实现。
+    // 仅当确有 std.math 导入时注入（含 std.math.numeric 前缀）。
+    if source.contains("import std.math") {
+        math_prelude::install(&mut prog);
+    } else if source.contains("format(") {
+        // 没有导入 std.math 的程序也会用 format 的精度说明；此时只注入精度助手，
+        // 让 `x.format(".17")` 得到正确的小数位（不注入其余数学函数，避免把
+        // 未导入的名字变成可调用的标识符）。
+        math_prelude::install_format(&mut prog);
+    }
     // w241a：三处 cjc 会拒绝而本编译器此前接受的写法（静态扩展方法返回类型
     // 与接口声明不符 / 值类型接收者上调用不存在的扩展方法 / 字节交换外部函数
     // 不在 unsafe 上下文调用）。
@@ -1383,6 +1397,7 @@ pub fn finalize_program(program: &mut Program) -> Result<(), String> {
     // w241a：多文件合并时，每个导入 std.time 的文件各自注入了同一份 time 前奏，
     // 合并后产生重复定义；此处保留首份注入声明（类/枚举/函数同名去重）。
     w241a_dedupe_injected(program);
+    math_prelude::dedupe_injected(program);
     crate::sema::validate_program(program).map_err(|errs| {
         let msgs: Vec<String> = errs.iter().map(|e| e.message.clone()).collect();
         format!("语义错误: {}", msgs.join("; "))
@@ -2233,6 +2248,7 @@ pub fn finalize_program_with_cross_package(
 ) -> Result<(), String> {
     // w241a：多文件合并后去重各文件注入的同一份 std.time 前奏。
     w241a_dedupe_injected(program);
+    math_prelude::dedupe_injected(program);
     crate::sema::validate_program_with_cross_package_ex(
         program,
         cross_package_names,
@@ -4742,6 +4758,13 @@ pub fn merge_programs(programs: Vec<Program>) -> Program {
                     true
                 }
             });
+        }
+        // w242a：多个文件各自导入了 std.math 时，合并后同一份数学前奏只保留一份
+        // （否则语义检查报「成员函数被重复定义」）。
+        let mut seen_math_fns: HashSet<String> = HashSet::new();
+        let mut seen_math_members: HashSet<(String, String)> = HashSet::new();
+        for p in programs.iter_mut() {
+            math_prelude::dedupe_injected_into(p, &mut seen_math_fns, &mut seen_math_members);
         }
     }
     // w172a：跨包同名类/接口的类面命名空间（仅冲突且有限定使用时改名）。
