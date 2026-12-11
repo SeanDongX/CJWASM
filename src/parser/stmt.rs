@@ -419,28 +419,41 @@ impl Parser {
                 self.advance();
                 let is_paren_let =
                     self.check(&Token::LParen) && matches!(self.peek_next(), Some(Token::Let));
+                let is_paren_chain = self.check(&Token::LParen) && self.paren_cond_has_let_pattern();
                 let is_let = self.check(&Token::Let);
-                if is_paren_let {
-                    self.advance();
-                    self.advance();
-                    let pattern = self.parse_pattern()?;
-                    if !self.check(&Token::Assign) && !self.check(&Token::LeftArrow) {
-                        return self.bail(ParseError::UnexpectedToken(
-                            self.peek().cloned().unwrap_or(Token::Assign),
-                            "`=` 或 `<-`".to_string(),
-                        ));
-                    }
-                    self.advance();
-                    // 括号内是完整表达式上下文，可用 parse_expr 支持二元表达式
-                    let expr = Box::new(self.parse_expr()?);
-                    self.expect(Token::RParen)?;
+                if is_paren_let || is_paren_chain {
+                    // w239a：cjc 允许 `while (let p <- e && let q <- f)`（官方
+                    // collection/linked_list.cj）以及布尔项位于 let 项之前的混合形态。
+                    // 按 if-let 同样的方式收集条件项；多项时脱糖为
+                    // `loop { if <链> { body } else { break } }`，短路语义与作用域由
+                    // 嵌套 IfLet/If 自然保证。
+                    let mut terms = self.parse_cond_terms()?;
                     self.expect(Token::LBrace)?;
                     let body = self.parse_stmts()?;
                     self.expect(Token::RBrace)?;
-                    Ok(Stmt::WhileLet {
-                        pattern,
-                        expr,
-                        body,
+                    if terms.len() == 1 {
+                        match terms.pop() {
+                            Some((_, Some(pattern), expr)) => {
+                                return Ok(Stmt::WhileLet {
+                                    pattern,
+                                    expr: Box::new(expr),
+                                    body,
+                                });
+                            }
+                            Some((_, None, cond)) => {
+                                return Ok(Stmt::While {
+                                    cond,
+                                    body,
+                                });
+                            }
+                            None => unreachable!(),
+                        }
+                    }
+                    let then_b = Box::new(Expr::Block(body, None));
+                    let else_b = Some(Box::new(Expr::Block(vec![Stmt::Break], None)));
+                    let cond = Self::build_if_let_chain(&terms, then_b, else_b);
+                    Ok(Stmt::Loop {
+                        body: vec![Stmt::Expr(cond)],
                     })
                 } else if is_let {
                     self.advance();

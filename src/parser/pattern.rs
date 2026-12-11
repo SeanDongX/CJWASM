@@ -468,6 +468,14 @@ impl Parser {
                 }
             }
             Some(Token::LParen) => {
+                // w239a：无选择器 match 的布尔表达式分支，条件以括号开头，如
+                // `case (a == b && c == d) || (e) =>`（官方 math/math_funcs.cj）。
+                // 模式语法中括号内不会出现比较/逻辑运算符，故先做 token 扫描，
+                // 判定为布尔表达式时整体按表达式解析并落为 Guard。
+                if self.paren_case_is_bool_expr() {
+                    let expr = self.parse_expr()?;
+                    return Ok(Pattern::Guard(Box::new(expr)));
+                }
                 self.advance();
                 let mut patterns = Vec::new();
                 self.pattern_tuple_depth += 1;
@@ -490,6 +498,98 @@ impl Parser {
             ),
             None => self.bail_at(ParseError::UnexpectedEof, self.at_prev()),
         }
+    }
+
+    /// w239a：判断以 `(` 开头的 match case 是布尔表达式而非元组/构造模式。
+    /// 无选择器 match 允许 `case <布尔表达式> =>`（官方 math/math_funcs.cj 的
+    /// `case (y == Int8.Min && x == 0) || ... =>`）。模式语法里括号内不会出现
+    /// 比较/逻辑运算符，因此扫描第一个括号组：组内 depth==1 处出现比较/逻辑
+    /// 运算符，或组后紧跟 `&&`/`||`/比较运算，即判定为表达式。
+    /// 泛型实参 `<T>`（如 `Foo<Int64>(x)`）通过「`>` 后紧跟 `(`」排除。
+    fn paren_case_is_bool_expr(&self) -> bool {
+        debug_assert!(matches!(self.peek(), Some(Token::LParen)));
+        let mut depth = 0i32;
+        let mut angle = 0i32;
+        let mut close_off: Option<usize> = None;
+        for i in 0..self.tokens.len().saturating_sub(self.pos) {
+            let Some(tok) = self.peek_at(i) else { break };
+            match tok {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_off = Some(i);
+                        break;
+                    }
+                }
+                Token::Lt if depth == 1 => {
+                    // 泛型实参序列 `Foo<...>(`：找到配对的 `>` 且其后为 `(` 时按泛型
+                    // 跳过；否则视为小于号（布尔比较）。
+                    let mut j = i + 1;
+                    let mut adepth = 1i32;
+                    let mut generic = false;
+                    while let Some(inner) = self.peek_at(j) {
+                        match inner {
+                            Token::Lt => adepth += 1,
+                            Token::Gt => {
+                                adepth -= 1;
+                                if adepth == 0 {
+                                    generic = matches!(self.peek_at(j + 1), Some(Token::LParen));
+                                    break;
+                                }
+                            }
+                            Token::RParen | Token::Semicolon => break,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    if generic {
+                        angle += 1;
+                    } else {
+                        return true;
+                    }
+                }
+                Token::Gt if depth == 1 => {
+                    if angle > 0 {
+                        angle -= 1;
+                    } else {
+                        return true;
+                    }
+                }
+                Token::Eq
+                | Token::NotEq
+                | Token::LtEq
+                | Token::GtEq
+                | Token::AndAnd
+                | Token::OrOr
+                    if depth == 1 =>
+                {
+                    return true
+                }
+                _ => {}
+            }
+        }
+        // 括号组后仍可继续布尔运算：`case (x) && y =>`、`case (x) == y =>` 等。
+        if let Some(off) = close_off {
+            if matches!(
+                self.peek_at(off + 1),
+                Some(
+                    Token::AndAnd
+                        | Token::OrOr
+                        | Token::Eq
+                        | Token::NotEq
+                        | Token::Lt
+                        | Token::Gt
+                        | Token::LtEq
+                        | Token::GtEq
+                        | Token::QuestionQuestion
+                        | Token::Pipeline
+                )
+            ) {
+                return true;
+            }
+        }
+        false
     }
 
     /// 解析结构体解构字段

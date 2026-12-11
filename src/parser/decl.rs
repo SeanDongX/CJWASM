@@ -2615,7 +2615,20 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
                 }
                 derive_order = Some(member_order);
             }
-            // cjc 兼容: struct 主构造函数 StructName(var a: T, var b: U) { } — 参数即字段
+            // w239a：struct 成员位注解（@Frozen/@Deprecated[...]/@Intrinsic 等）。
+            // cjc 允许在 init/字段/func 前标注；此前会落到「字段名」分支报语法错。
+            // 跳过属性后重新进入循环，由下一轮解析真正的成员声明。
+            if self.check(&Token::At) {
+                self.skip_optional_attributes()?;
+                // 13.1.2.1(3)：`@C` 不能修饰结构体成员（官方 13 章 a03_13 负例）。
+                if self.last_attr_c {
+                    return self.bail(ParseError::UnexpectedToken(
+                        Token::At,
+                        "@C 不能修饰结构体成员（13.1.2.1(3)）".to_string(),
+                    ));
+                }
+                continue;
+            }
             if matches!(self.peek(), Some(Token::Ident(ref n)) if n == &name)
                 && matches!(self.peek_next(), Some(Token::LParen))
             {
@@ -3569,6 +3582,20 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
             // w124a：成员位溢出策略属性。
             let member_overflow_attrs = self.parse_member_overflow_attrs();
             let mods = self.parse_member_modifiers();
+            // w239a：enum 成员位注解（@Frozen/@Deprecated[...]/@Intrinsic 等）。
+            // cjc 允许在变体之后的方法/prop/init 前标注（如官方 core/option.cj 的
+            // `@Frozen public func getOrThrow()`）。跳过属性后由下一轮解析实际成员。
+            if self.check(&Token::At) {
+                self.skip_optional_attributes()?;
+                // 13.1.2.1(3)：`@C` 不能修饰枚举成员。
+                if self.last_attr_c {
+                    return self.bail(ParseError::UnexpectedToken(
+                        Token::At,
+                        "@C 不能修饰枚举成员（13.1.2.1(3)）".to_string(),
+                    ));
+                }
+                continue;
+            }
             // cjc 兼容: enum 内部 prop 声明，保留声明并脱糖为 __get_/__set_ 方法，
             // 以便语义检查（接口属性规则 6.2.4.1(6)/(7)）与代码生成。
             if self.check(&Token::Prop) {
@@ -5241,7 +5268,15 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
                     ));
                 }
                 self.expect(Token::LBrace)?;
+                // w239a：finalizer 体内 `this` 可用（cjc 1.0.5 实测，如官方
+                // regex/regex.cj、process/current_process.cj 均通过 this 访问成员）。
+                let prev_receiver = self.receiver_name.clone();
+                let prev_static = self.in_static_method;
+                self.receiver_name = Some("this".to_string());
+                self.in_static_method = false;
                 let body = self.parse_stmts()?;
+                self.receiver_name = prev_receiver;
+                self.in_static_method = prev_static;
                 self.expect(Token::RBrace)?;
                 deinit = Some(body);
             } else if self.check(&Token::Prop) {

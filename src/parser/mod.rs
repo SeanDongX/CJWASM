@@ -402,6 +402,12 @@ impl Parser {
                 self.advance();
                 Some("loop".to_string())
             }
+            // w239a：cjc 1.0.5 实测 `internal` 可作普通标识符（变量名、函数名、结构体名、
+            // 包路径段，如官方 `protected package std.unittest.mock.internal`）。
+            Some(Token::Internal) => {
+                self.advance();
+                Some("internal".to_string())
+            }
             _ => None,
         }
     }

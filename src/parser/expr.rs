@@ -254,11 +254,87 @@ impl Parser {
         Ok(left)
     }
 
+    /// w239a：当前 token 为 `(` 的 if/while 条件中是否含顶层 `let` 模式项
+    /// （如 `if (a && let Some(x) <- e)`，布尔项可位于 let 项之前/之后任意位置）。
+    /// 官方源码：unittest/bench_executor.cj、reflect/type_info_cjnative.cj。
+    pub(crate) fn paren_cond_has_let_pattern(&self) -> bool {
+        if !self.check(&Token::LParen) {
+            return false;
+        }
+        let mut depth = 0i32;
+        for i in 0..self.tokens.len().saturating_sub(self.pos) {
+            let Some(tok) = self.peek_at(i) else { break };
+            match tok {
+                Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+                Token::RParen | Token::RBracket | Token::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Token::Let if depth == 1 => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// w239a：解析 if/while 的括号条件（当前 token 为 `(`），返回按 `&&`/`||`
+    /// 连接的条件项：`let pat <- expr` 为模式项（`Some(pattern)`），其余为布尔
+    /// 表达式项（`None`）。主体表达式统一按 `parse_bitwise_or` 解析（低于
+    /// `&&`/`||` 优先级），以免把后续 `&& let` 当作二元表达式右操作数。
+    pub(crate) fn parse_cond_terms(
+        &mut self,
+    ) -> Result<Vec<(crate::ast::BinOp, Option<crate::ast::Pattern>, Expr)>, ParseErrorAt> {
+        self.expect(Token::LParen)?;
+        let mut terms: Vec<(crate::ast::BinOp, Option<crate::ast::Pattern>, Expr)> = Vec::new();
+        let mut push_term = |this: &mut Self,
+                             op: crate::ast::BinOp,
+                             terms: &mut Vec<(
+            crate::ast::BinOp,
+            Option<crate::ast::Pattern>,
+            Expr,
+        )>|
+         -> Result<(), ParseErrorAt> {
+            if this.check(&Token::Let) {
+                this.advance();
+                let p = this.parse_pattern()?;
+                if !this.check(&Token::Assign) && !this.check(&Token::LeftArrow) {
+                    return this.bail(ParseError::UnexpectedToken(
+                        this.peek().cloned().unwrap_or(Token::Assign),
+                        "`=` 或 `<-`".to_string(),
+                    ));
+                }
+                this.advance();
+                let e = this.parse_bitwise_or()?;
+                terms.push((op, Some(p), e));
+            } else {
+                let e = this.parse_bitwise_or()?;
+                terms.push((op, None, e));
+            }
+            Ok(())
+        };
+        push_term(self, crate::ast::BinOp::LogicalAnd, &mut terms)?;
+        loop {
+            let op = if self.check(&Token::AndAnd) {
+                crate::ast::BinOp::LogicalAnd
+            } else if self.check(&Token::OrOr) {
+                crate::ast::BinOp::LogicalOr
+            } else {
+                break;
+            };
+            self.advance();
+            push_term(self, op, &mut terms)?;
+        }
+        self.expect(Token::RParen)?;
+        Ok(terms)
+    }
+
     /// w214a：把 `if (let p <- e && let q <- f || guard)` 的条件项脱糖为嵌套
     /// `IfLet`/`If`。`&&` 结合更紧：同组按 `&&` 自左向右嵌套，失败落到本组的
     /// else（对于 `||` 即下一组，末组则为整体 else）；`||` 失败继续下一组，
     /// 成功则执行 then 分支。
-    fn build_if_let_chain(
+    pub(crate) fn build_if_let_chain(
         terms: &[(crate::ast::BinOp, Option<crate::ast::Pattern>, Expr)],
         then_b: Box<Expr>,
         else_b: Option<Box<Expr>>,
@@ -1501,6 +1577,9 @@ impl Parser {
                                 | Expr::Invoke { .. }
                                 // super(..) { λ } — super 构造调用的尾随 Lambda
                                 | Expr::SuperCall { .. }
+                                // w239a：`Enum.Variant { ... }` 限定变体构造的尾随闭包
+                                // （官方 unittest/mock：`Action.Throw { exception }`）。
+                                | Expr::VariantConst { .. }
                         ) =>
                 {
                     // Peek ahead to check if this looks like a lambda: { ident => ... } or { => ... }
@@ -1709,6 +1788,28 @@ impl Parser {
                                 method,
                                 args: all_args,
                                 named_args,
+                            }
+                        }
+                        // w239a：`Enum.Variant { body }` → 变体载荷为尾随闭包。
+                        // 已有载荷时按元组追加（`E.V(a) { ... }` 极少见，保守合并）。
+                        Expr::VariantConst {
+                            enum_name,
+                            variant_name,
+                            arg,
+                            type_args,
+                        } => {
+                            let new_arg = match arg {
+                                None => Some(Box::new(closure)),
+                                Some(existing) => {
+                                    let prev = *existing;
+                                    Some(Box::new(Expr::Tuple(vec![prev, closure])))
+                                }
+                            };
+                            Expr::VariantConst {
+                                enum_name,
+                                variant_name,
+                                arg: new_arg,
+                                type_args,
                             }
                         }
                         _ => unreachable!(),
@@ -3371,15 +3472,14 @@ impl Parser {
                 })
             }
             Some(Token::LBracket) => {
-                // 数组字面量 [1, 2, 3]
+                // 数组字面量 [1, 2, 3]；w239a：cjc 允许尾逗号 `[1, 2, 3,]`。
                 let mut elements = Vec::new();
-                if !self.check(&Token::RBracket) {
-                    loop {
-                        elements.push(self.parse_expr()?);
-                        if !self.check(&Token::Comma) {
-                            break;
-                        }
+                while !self.check(&Token::RBracket) {
+                    elements.push(self.parse_expr()?);
+                    if self.check(&Token::Comma) {
                         self.advance();
+                    } else {
+                        break;
                     }
                 }
                 self.expect(Token::RBracket)?;
@@ -3389,53 +3489,15 @@ impl Parser {
                 // cjc 兼容: if (let pattern <- expr) 或 if let pattern = expr
                 let is_paren_let =
                     self.check(&Token::LParen) && matches!(self.peek_next(), Some(Token::Let));
+                // w239a：布尔项可位于 let 项之前（`if (a && let Some(x) <- e)`）。
+                let is_paren_chain = self.check(&Token::LParen) && self.paren_cond_has_let_pattern();
                 let is_let = self.check(&Token::Let);
-                if is_paren_let {
-                    self.advance(); // consume (
-                    self.advance(); // consume let
-                    let pattern = self.parse_pattern()?;
-                    if !self.check(&Token::Assign) && !self.check(&Token::LeftArrow) {
-                        return self.bail(ParseError::UnexpectedToken(
-                            self.peek().cloned().unwrap_or(Token::Assign),
-                            "`=` 或 `<-`".to_string(),
-                        ));
-                    }
-                    self.advance();
-                    // w214a：cjc 允许 `if (let p <- e && let q <- f || g > 1)` 形态——
-                    // 条件由若干 let 模式项与布尔项按 && / || 组合。主体表达式按
-                    // `parse_bitwise_or` 解析（低于 &&/|| 的优先级），以免把后续
-                    // `&& let` 当作二元表达式右操作数。先收集条件项，再在解析完
-                    // then/else 块后脱糖为嵌套 IfLet/If。
-                    let first_subject = self.parse_bitwise_or()?;
-                    let mut terms: Vec<(crate::ast::BinOp, Option<crate::ast::Pattern>, Expr)> =
-                        vec![(crate::ast::BinOp::LogicalAnd, Some(pattern), first_subject)];
-                    loop {
-                        let op = if self.check(&Token::AndAnd) {
-                            crate::ast::BinOp::LogicalAnd
-                        } else if self.check(&Token::OrOr) {
-                            crate::ast::BinOp::LogicalOr
-                        } else {
-                            break;
-                        };
-                        self.advance();
-                        if self.check(&Token::Let) {
-                            self.advance();
-                            let p = self.parse_pattern()?;
-                            if !self.check(&Token::Assign) && !self.check(&Token::LeftArrow) {
-                                return self.bail(ParseError::UnexpectedToken(
-                                    self.peek().cloned().unwrap_or(Token::Assign),
-                                    "`=` 或 `<-`".to_string(),
-                                ));
-                            }
-                            self.advance();
-                            let e = self.parse_bitwise_or()?;
-                            terms.push((op, Some(p), e));
-                        } else {
-                            let e = self.parse_bitwise_or()?;
-                            terms.push((op, None, e));
-                        }
-                    }
-                    self.expect(Token::RParen)?;
+                if is_paren_let || is_paren_chain {
+                    // w214a/w239a：cjc 允许 `if (let p <- e && let q <- f || g > 1)` 与
+                    // `if (g && let p <- e)` 形态——条件由若干 let 模式项与布尔项按
+                    // && / || 组合。先收集条件项，再在解析完 then/else 块后脱糖为
+                    // 嵌套 IfLet/If。
+                    let terms = self.parse_cond_terms()?;
                     self.expect(Token::LBrace)?;
                     let then_stmts = self.parse_stmts()?;
                     // P3: 将所有语句包装为 Block 表达式，保留副作用
@@ -4198,7 +4260,59 @@ impl Parser {
                 self.advance();
             }
             self.pattern_int_suffixes.clear();
-            let pattern = self.parse_pattern()?;
+            // w239a：无选择器 match 允许 `case <布尔表达式> =>`（官方 core/box.cj
+            // `case this.value < other.value`、math/math_funcs.cj `case Int64(x) % 2 == 0`、
+            // unittest/report_unittest_xml.cj `case !s.isEmpty()`）。模式解析失败、
+            // 或模式后仍跟着二元运算符时，回退/重解析为表达式并落为 Guard。
+            let pat_start = self.pos;
+            self.pushback = None;
+            let mut pattern = match self.parse_pattern() {
+                Ok(p) => p,
+                Err(pat_err) => {
+                    // 仅在“此处不是模式形态”时回退为表达式（如 `case this < other`、
+                    // `case !flag`、`case Int64(x) % 2 == 0`）。定义性模式错误
+                    // （如嵌套 `|` 的 `'|' is not allowed here`）必须原样返回。
+                    let shape_err = match &pat_err.error {
+                        ParseError::UnexpectedToken(_, m) => m.contains("模式"),
+                        ParseError::UnexpectedEof => true,
+                        _ => false,
+                    };
+                    if !shape_err {
+                        return Err(pat_err);
+                    }
+                    self.pos = pat_start;
+                    self.pushback = None;
+                    match self.parse_expr() {
+                        Ok(expr) => Pattern::Guard(Box::new(expr)),
+                        Err(_) => return Err(pat_err),
+                    }
+                }
+            };
+            if matches!(
+                self.peek(),
+                Some(
+                    Token::AndAnd
+                        | Token::OrOr
+                        | Token::Eq
+                        | Token::NotEq
+                        | Token::Lt
+                        | Token::Gt
+                        | Token::LtEq
+                        | Token::GtEq
+                        | Token::Plus
+                        | Token::Minus
+                        | Token::Star
+                        | Token::Slash
+                        | Token::Percent
+                        | Token::QuestionQuestion
+                        | Token::Pipeline
+                )
+            ) {
+                self.pos = pat_start;
+                self.pushback = None;
+                let expr = self.parse_expr()?;
+                pattern = Pattern::Guard(Box::new(expr));
+            }
             // b139b：cjc 1.0.5 无范围模式语法（`case 1..3` 报
             // `expected '=>' in case, found '..'`）。
             if Self::pattern_contains_range(&pattern) {
@@ -4526,7 +4640,10 @@ impl Parser {
         {
             return false;
         }
-        // 内置类型关键字（非 Ident）在表达式中不能作为比较右值，肯定是类型实参
+        // 内置类型关键字（非 Ident）在表达式中不能作为比较右值，肯定是类型实参。
+        // w239a：但 `obj.field < Int64(x)` 里的 `Int64(x)` 是类型转换调用而非
+        // 类型实参列表——`<` 后紧跟的 `(` 说明这是比较右侧的调用表达式
+        // （官方 time/zone_info_read.cj: `buffer.position < Int64(dataOffset)`）。
         if matches!(
             next,
             Token::TypeInt8
@@ -4558,6 +4675,14 @@ impl Parser {
                 | Token::LParen
                 | Token::LBracket
         ) {
+            // w239a：`obj.field < Int64(x)` — 关键字类型后紧跟 `(` 是类型转换调用，
+            // `<` 为比较运算符而非泛型方法调用。（`obj.m<(A,B)>(x)` 的 next 本身
+            // 是 `(`，其 peek_at(2) 不作为判据。）
+            if !matches!(next, Token::LParen | Token::LBracket)
+                && matches!(self.peek_at(2), Some(Token::LParen))
+            {
+                return false;
+            }
             return true;
         }
         // 对于标识符，只有当 <Ident> 后面紧跟 > 或 , 时才认为是泛型类型实参
