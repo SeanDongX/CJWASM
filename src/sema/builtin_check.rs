@@ -417,6 +417,17 @@ const REGEX_PRELUDE_TYPES: &[&str] = &[
 
 fn build_prelude_info(program: &Program) -> PreludeInfo {
     let mut info = PreludeInfo::empty();
+    // w248a：导入了 std 之外的包（stdx / 用户包）时，这些包的扩展可能给前奏
+    // 类型增加成员（实测 `stdx.encoding.json.stream` 为 Decimal/BigInt 增加
+    // toJson/fromJson），本地无法建模其成员面。此时整个前奏类型面暂不启用
+    // 检查（保守放行），避免把合法成员误判为不存在。
+    if program.imports.iter().any(|imp| {
+        imp.module_path
+            .first()
+            .map_or(false, |root| root != "std")
+    }) {
+        return info;
+    }
     let math_on = program
         .attr_meta
         .math_prelude_members
@@ -802,6 +813,180 @@ fn infer_prelude_chain(
 }
 
 
+/// w248a：把「无类型标注的局部绑定」的初始化式可推断为前奏/枚举类型的情形
+/// 记入成员检查的局部类型表。覆盖精度：
+///   * 构造调用 / 结构体初始化（`local_var_types_full` 已登记，跳过）；
+///   * 注入式前奏类型的静态方法调用（`DateTime.now()`、`Decimal.parse(..)`）；
+///   * 注入式前奏类型的静态字段（`Duration.second`）；
+///   * 枚举变体（本地枚举的 `E.A`、前奏枚举的 `Month.January`）；
+///   * 以上形态继续链式访问（`Regex(..).matcher(..)`、`let b = a;`）。
+/// 只登记可归一为 Struct/Option/Result 的链式结果（标量结果交给其它推断），
+/// 类型无法确定时保持不登记（保守放行）。
+fn augment_chain_binding_vars(
+    stmts: &[Stmt],
+    vars: &mut HashMap<String, Type>,
+    bound: &HashSet<String>,
+    program: &Program,
+    aliases: &HashMap<String, Type>,
+    prelude: &PreludeInfo,
+) {
+    use crate::ast::{Pattern, Stmt as S};
+    // 同名被绑定多次（含模式/for 绑定）时不做本推断：表达式遍历使用函数级
+    // 单一类型表，无法区分作用域，登记任意一侧都可能误判（保守放行）。
+    fn count_bindings(stmts: &[Stmt], counts: &mut HashMap<String, usize>) {
+        for s in stmts {
+            match s {
+                S::Let { pattern, .. } | S::Var { pattern, .. } => {
+                    let mut names = Vec::new();
+                    pattern_bound_names(pattern, &mut names);
+                    for n in names {
+                        *counts.entry(n).or_insert(0) += 1;
+                    }
+                }
+                S::Const { name, .. } => {
+                    *counts.entry(name.clone()).or_insert(0) += 1;
+                }
+                S::For { var, body, .. } => {
+                    *counts.entry(var.clone()).or_insert(0) += 1;
+                    count_bindings(body, counts);
+                }
+                S::WhileLet { pattern, body, .. } => {
+                    let mut names = Vec::new();
+                    pattern_bound_names(pattern, &mut names);
+                    for n in names {
+                        *counts.entry(n).or_insert(0) += 1;
+                    }
+                    count_bindings(body, counts);
+                }
+                S::While { body, .. }
+                | S::Loop { body }
+                | S::UnsafeBlock { body }
+                | S::DoWhile { body, .. } => count_bindings(body, counts),
+                S::Expr(Expr::Block(body, _)) => count_bindings(body, counts),
+                _ => {}
+            }
+        }
+        // 表达式内的绑定（catch 变量、if-let/match 模式）同样计入：与 let/var
+        // 同名时视为多次绑定（如 `var e = ..` 与 `catch (e: T)` 共名），保守放行。
+        walk_stmts(stmts, &mut |e| match e {
+            Expr::TryBlock {
+                catch_var: Some(n), ..
+            } => {
+                *counts.entry(n.clone()).or_insert(0) += 1;
+            }
+            Expr::IfLet { pattern, .. } => {
+                let mut names = Vec::new();
+                pattern_bound_names(pattern, &mut names);
+                for n in names {
+                    *counts.entry(n).or_insert(0) += 1;
+                }
+            }
+            Expr::Match { arms, .. } => {
+                for arm in arms {
+                    let mut names = Vec::new();
+                    pattern_bound_names(&arm.pattern, &mut names);
+                    for n in names {
+                        *counts.entry(n).or_insert(0) += 1;
+                    }
+                }
+            }
+            _ => {}
+        });
+    }
+    fn walk(
+        stmts: &[Stmt],
+        vars: &mut HashMap<String, Type>,
+        bound: &HashSet<String>,
+        program: &Program,
+        aliases: &HashMap<String, Type>,
+        prelude: &PreludeInfo,
+        inserted: &mut HashSet<String>,
+        conflicts: &mut HashSet<String>,
+        banned: &HashSet<String>,
+    ) {
+        for s in stmts {
+            match s {
+                S::Let {
+                    pattern: Pattern::Binding(n),
+                    ty: None,
+                    value,
+                    ..
+                }
+                | S::Var {
+                    pattern: Pattern::Binding(n),
+                    ty: None,
+                    value,
+                    ..
+                } => {
+                    if banned.contains(n) || vars.contains_key(n) || inserted.contains(n) {
+                        continue;
+                    }
+                    let t = match value {
+                        // 本地枚举变体 `E.A` 解析为 VariantConst（前奏枚举因解析期
+                        // 不可见多为 Field，由 recv_static_type 的链式推断覆盖）。
+                        Expr::VariantConst {
+                            enum_name,
+                            type_args,
+                            ..
+                        } => Some(Type::Struct(
+                            enum_name.clone(),
+                            type_args.clone().unwrap_or_default(),
+                        )),
+                        _ => recv_static_type(value, vars, bound, program, aliases, prelude),
+                    };
+                    let Some(t) = t else { continue };
+                    if !matches!(t, Type::Struct(..) | Type::Option(_) | Type::Result(_, _)) {
+                        continue;
+                    }
+                    if let Some(old) = vars.get(n) {
+                        if *old != t {
+                            conflicts.insert(n.clone());
+                        }
+                    } else {
+                        vars.insert(n.clone(), t);
+                        inserted.insert(n.clone());
+                    }
+                }
+                S::While { body, .. }
+                | S::Loop { body }
+                | S::UnsafeBlock { body }
+                | S::For { body, .. }
+                | S::DoWhile { body, .. }
+                | S::WhileLet { body, .. } => walk(
+                    body, vars, bound, program, aliases, prelude, inserted, conflicts, banned,
+                ),
+                S::Expr(Expr::Block(body, _)) => walk(
+                    body, vars, bound, program, aliases, prelude, inserted, conflicts, banned,
+                ),
+                _ => {}
+            }
+        }
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    count_bindings(stmts, &mut counts);
+    let banned: HashSet<String> = counts
+        .into_iter()
+        .filter(|(_, c)| *c > 1)
+        .map(|(n, _)| n)
+        .collect();
+    let mut inserted: HashSet<String> = HashSet::new();
+    let mut conflicts: HashSet<String> = HashSet::new();
+    walk(
+        stmts,
+        vars,
+        bound,
+        program,
+        aliases,
+        prelude,
+        &mut inserted,
+        &mut conflicts,
+        &banned,
+    );
+    for c in conflicts {
+        vars.remove(&c);
+    }
+}
+
 fn official_prelude_members(name: &str) -> &'static [&'static str] {
     match name {
         "Decimal" => &["add", "checkPrecisionOverFlow", "compare", "compareAbsolute", "compareBySamePrecision", "div", "divAndMod", "divAndRem", "divForRem", "divWithContext", "divWithPrecision", "divideAndRound", "format", "hashCode", "isInteger", "mul", "needIncrement", "neg", "parse", "pow", "powWithPrecision", "precision", "reScale", "removeExtraZero", "removeTrailingZeros", "roundWithPrecision", "saturateI32", "scale", "scaleUnit", "shiftPoint", "sign", "sqrtWithPrecision", "sub", "toBigInt", "toEngString", "toFloat16", "toFloat32", "toFloat64", "toInt16", "toInt32", "toInt64", "toInt8", "toIntNative", "toSciString", "toString", "toUInt16", "toUInt32", "toUInt64", "toUInt8", "toUIntNative", "tryParse", "value"],
@@ -993,6 +1178,26 @@ fn check_member(
     }
 }
 
+/// w248a：静态侧接收者判定——裸标识符是注入式前奏类型名（且不是同名的局部
+/// 绑定/形参）时返回该类型名。`Decimal.notAStatic` / `DateTime.now()` 等
+/// 「类型名.成员」形态据此走静态成员存在性检查。
+fn prelude_static_owner(
+    object: &Expr,
+    vars: &HashMap<String, Type>,
+    bound: &HashSet<String>,
+    prelude: &PreludeInfo,
+) -> Option<String> {
+    let Expr::Var(n) = object else { return None };
+    if vars.contains_key(n) || bound.contains(n) {
+        return None;
+    }
+    if prelude.types.contains(n.as_str()) {
+        Some(n.clone())
+    } else {
+        None
+    }
+}
+
 pub(crate) fn check_builtin_member_existence(program: &Program, errors: &mut Vec<SemanticError>) {
     let model = build_model(program);
     if model.allowed.is_empty() && model.enums.is_empty() && model.prelude.is_empty() {
@@ -1004,6 +1209,15 @@ pub(crate) fn check_builtin_member_existence(program: &Program, errors: &mut Vec
         augment_literal_binding_vars(body, &mut vars);
         scrub_shadowed_bindings(body, &mut vars);
         let bound = collect_body_bound_names(params, body);
+        // w248a：补登记无标注局部绑定经链式推断得到的前奏/枚举类型。
+        augment_chain_binding_vars(
+            body,
+            &mut vars,
+            &bound,
+            program,
+            &model.aliases,
+            &model.prelude,
+        );
         // 宏实参、局部函数体、lambda 体内的表达式一律跳过：这些位置的接收者
         // 静态类型可能被形参遮蔽（局部函数/lambda 形参不在 vars 中），且宏实参
         // 里的 mock 方法名不在成员清单内。
@@ -1037,6 +1251,21 @@ pub(crate) fn check_builtin_member_existence(program: &Program, errors: &mut Vec
                     if *optional || is_self_like(object) {
                         return;
                     }
+                    // w248a：静态侧的未知成员（`Decimal.notAStatic()`）。
+                    if let Some(owner) =
+                        prelude_static_owner(object, &vars, &bound, &model.prelude)
+                    {
+                        if let Some(set) = model.prelude.members.get(owner.as_str()) {
+                            let base_member = member_base_name(method);
+                            if !set.contains(method.as_str()) && !set.contains(base_member) {
+                                report(format!(
+                                    "类型 '{}' 不存在静态成员函数 '{}'（w248a）",
+                                    owner, method
+                                ));
+                            }
+                        }
+                        return;
+                    }
                     let Some(ty) = recv_static_type(object, &vars, &bound, program, &model.aliases, &model.prelude)
                     else {
                         return;
@@ -1045,6 +1274,21 @@ pub(crate) fn check_builtin_member_existence(program: &Program, errors: &mut Vec
                 }
                 Expr::Field { object, field } => {
                     if is_self_like(object) || is_variant_access(object, field, &model) {
+                        return;
+                    }
+                    // w248a：静态侧的未知成员（`Decimal.notAStatic`）。
+                    if let Some(owner) =
+                        prelude_static_owner(object, &vars, &bound, &model.prelude)
+                    {
+                        if let Some(set) = model.prelude.members.get(owner.as_str()) {
+                            let base_member = member_base_name(field);
+                            if !set.contains(field.as_str()) && !set.contains(base_member) {
+                                report(format!(
+                                    "类型 '{}' 不存在静态成员 '{}'（w248a）",
+                                    owner, field
+                                ));
+                            }
+                        }
                         return;
                     }
                     let Some(ty) = recv_static_type(object, &vars, &bound, program, &model.aliases, &model.prelude)
@@ -1096,6 +1340,10 @@ fn scrub_shadowed_bindings(stmts: &[crate::ast::Stmt], vars: &mut HashMap<String
                     pattern_names(&arm.pattern, out);
                 }
             }
+            // try/catch 的捕获变量遮蔽同名外层绑定（w248a 收官时发现的误报：
+            // var e = BigInt(3) 与 catch (e: ArithmeticException) 共名时，
+            // e.message 被按外层 BigInt 类型检查）。
+            Expr::TryBlock { catch_var: Some(n), .. } => out.push(n.clone()),
             _ => {}
         });
     }
@@ -2432,6 +2680,84 @@ fn augment_scoped_vars(
     }
 }
 
+/// w248a：`format(fmt: String)` 的已知接收者——内建 Formattable 类型
+/// （Int8..UInt64、Float16/32/64、Rune，官方 std.convert 逐个实现）与
+/// format 首参为 String 的前奏类型。用户类型/未知类型不在此列（保守放行）。
+fn format_receiver_takes_string(t: &Type) -> bool {
+    matches!(
+        t,
+        Type::Int8
+            | Type::Int16
+            | Type::Int32
+            | Type::Int64
+            | Type::IntNative
+            | Type::UInt8
+            | Type::UInt16
+            | Type::UInt32
+            | Type::UInt64
+            | Type::UIntNative
+            | Type::Float16
+            | Type::Float32
+            | Type::Float64
+            | Type::Rune
+    ) || matches!(t, Type::Struct(n, args) if args.is_empty()
+        && matches!(n.as_str(), "Decimal" | "BigInt" | "DateTime"))
+}
+
+/// 接收者类型的基名（用于查用户扩展的 format 重载）。
+fn format_receiver_base(t: &Type) -> Option<String> {
+    if let Some(b) = builtin_base(t) {
+        return Some(b.to_string());
+    }
+    if let Type::Struct(n, _) = t {
+        return Some(n.clone());
+    }
+    None
+}
+
+/// w248a：程序是否为 `base` 类型声明了首参非 String 的 `format` 重载
+/// （含 extend 成员与脱糖的 `Type.format` 成员函数）。存在时放弃该类型的
+/// format 实参检查，避免误伤用户自定义重载。
+fn has_nonstring_format_decl(program: &Program, base: &str) -> bool {
+    fn bad_first_param(params: &[Param]) -> bool {
+        match params.iter().find(|p| p.name != "this") {
+            Some(p) => !matches!(normalize_type(p.ty.clone()), Type::String),
+            None => true,
+        }
+    }
+    for e in &program.extends {
+        if base_name(&e.target_type) != base {
+            continue;
+        }
+        for m in &e.methods {
+            if last_name_segment(&m.name) == "format" && bad_first_param(&m.params) {
+                return true;
+            }
+        }
+    }
+    for f in &program.functions {
+        if let Some((owner, _)) = f.name.rsplit_once('.') {
+            if base_name(owner) == base
+                && last_name_segment(&f.name) == "format"
+                && bad_first_param(&f.params)
+            {
+                return true;
+            }
+        }
+    }
+    for cls in &program.classes {
+        if cls.name != base {
+            continue;
+        }
+        for m in &cls.methods {
+            if last_name_segment(&m.func.name) == "format" && bad_first_param(&m.func.params) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// w245a 主检查入口：一次遍历处理四类写法。
 pub(crate) fn check_w245a(program: &Program, errors: &mut Vec<SemanticError>) {
     let model = TypeLookup::new(program);
@@ -2606,11 +2932,52 @@ pub(crate) fn check_w245a(program: &Program, errors: &mut Vec<SemanticError>) {
                 Expr::MethodCall {
                     object,
                     method,
+                    args: margs,
+                    named_args,
                     optional,
                     ..
                 } => {
                     if *optional || is_self_like(object) || method.starts_with("__") {
                         return;
+                    }
+                    // ── 0. w248a：format 的非 String 实参 ──
+                    // cjc：`Float64(3.14).format(1)` 报 cannot convert an integer
+                    // literal to type String（与是否导入 std.math 无关）。实参静态
+                    // 类型明确且不是 String 时拒绝；无法确定时放行。
+                    if method == "format" && margs.len() == 1 && named_args.is_empty() {
+                        if let Some(recv) = recv_static_type(
+                            object,
+                            &vars,
+                            &bound,
+                            program,
+                            &model.aliases,
+                            &pinfo,
+                        ) {
+                            if format_receiver_takes_string(&recv) {
+                                let user_overload = format_receiver_base(&recv)
+                                    .map_or(false, |b| has_nonstring_format_decl(program, &b));
+                                if !user_overload {
+                                    if let Some(arg_ty) = recv_static_type(
+                                        &margs[0],
+                                        &vars,
+                                        &bound,
+                                        program,
+                                        &model.aliases,
+                                        &pinfo,
+                                    ) {
+                                        if !matches!(arg_ty, Type::String) {
+                                            report(
+                                                format!(
+                                                    "format 的实参类型 '{}' 不能转换为 String（w248a）",
+                                                    type_label(&arg_ty)
+                                                ),
+                                                errors,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     let Some((name, args)) =
                         receiver_named_type(object, &vars, &bound, &model, &pinfo)
