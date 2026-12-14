@@ -7577,7 +7577,14 @@ impl<'a> LoweringContext<'a> {
                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
                     x => x.to_wasm(),
                 };
-                let slot_matches = self.local_map.get(name)
+                // w249a：被局部函数按引用捕获的变量以堆 cell 表示，局部槽是
+                // I32 的 cell 指针而非逻辑值类型本身；此时槽类型必然与逻辑类型
+                // 不符，但 boxed 读路径会按逻辑类型从 cell Load。若此处退回
+                // type_ctx 推断，会在「catch 捕获变量与外层同名」等场合误用
+                // 函数级 last-wins 的类型（如捕获的 Exception），把外层值按
+                // 错误类型的动态分派打印。故 boxed 名字直接采信 local_ast_types。
+                let is_boxed_name = self.boxed_vars.contains(name.as_str());
+                let slot_matches = is_boxed_name || self.local_map.get(name)
                     .and_then(|&i| self.get_local_ty(i))
                     .map(|slot| slot == t_wasm)
                     .unwrap_or(false);
@@ -16469,6 +16476,11 @@ impl<'a> LoweringContext<'a> {
                             });
                         }
                     }
+                    // w249a：catch 体的独立作用域快照必须在绑定捕获变量「之前」拍下。
+                    // 此前快照在 alloc_local_typed(cv) 之后，块结束恢复时把 cv 映射回
+                    // 捕获变量的新槽（而非外层同名变量的槽），导致 catch 之后同名外层
+                    // 变量永久解析到捕获槽（异常对象残留），即「块结束后外层变量被破坏」。
+                    let catch_scope = self.begin_block_scope();
                     let mut bound_var: Option<(String, Option<Type>)> = None;
                     if let Some(cv) = var {
                         let cv_local = self.alloc_local_typed(cv.clone(), ValType::I32);
@@ -16482,6 +16494,16 @@ impl<'a> LoweringContext<'a> {
                             .or_else(|| Some(Type::Struct("Exception".into(), vec![])));
                         let prev = ast_ty.as_ref().map(|t| self.local_ast_types.insert(cv.clone(), t.clone())).flatten();
                         bound_var = Some((cv.clone(), prev));
+                        // w249a：捕获变量是 catch 块内的全新值绑定，须完全遮蔽外层同名
+                        // 名字在所有「按名映射」中的旧含义（被局部函数按引用捕获而装箱的
+                        // var / 局部函数 / 用户迭代器 / 匹配绑定类型覆盖）。否则 catch 体内
+                        // 读 `cv` 会错走装箱 Load、错按迭代器或局部函数解析。作用域结束
+                        // 由 catch_scope 快照一并恢复。
+                        self.boxed_vars.remove(cv.as_str());
+                        self.user_iter_locals.remove(cv.as_str());
+                        self.match_binding_ty_overlay.remove(cv.as_str());
+                        self.local_funcs.remove(cv.as_str());
+                        self.local_fn_bindings.remove(cv.as_str());
                     }
                     let cb_len = cbody.len();
                     // w59b：catch 体内 return 同样延迟到 finally 之后执行。
@@ -16505,8 +16527,7 @@ impl<'a> LoweringContext<'a> {
                     if catch_protected_by_finally {
                         self.try_body_depth += 1;
                     }
-                    // w119b：catch 体为独立作用域。
-                    let catch_scope = self.begin_block_scope();
+                    // w119b：catch 体为独立作用域（快照已在本子句绑定捕获变量之前拍下）。
                     for (ci, stmt) in cbody.iter().enumerate() {
                         let is_last = ci + 1 == cb_len;
                         let s = self.lower_one_body_stmt(stmt, is_last, &result_local)?;
@@ -56944,6 +56965,46 @@ mod tests {
         assert!(matches!(chir.kind, CHIRExprKind::Block(..)));
         assert_eq!(chir.wasm_ty, ValType::I32);
         assert!(matches!(chir.ty, Type::Bool));
+    }
+
+    #[test]
+    fn test_w249a_catch_var_uses_fresh_slot_and_restores_outer_scope() {
+        // w249a：catch 捕获变量与外层同名时必须分配独立槽，且 catch 体结束后
+        // 外层名字仍解析回外层槽（此前作用域快照在绑定捕获变量之后拍下，恢复时
+        // 把外层名字永久指到捕获槽，异常对象残留）。
+        let type_ctx = TypeInferenceContext::new();
+        let fi = HashMap::new(); let fp = HashMap::new();
+        let so = HashMap::new(); let co = HashMap::new(); let ci = HashMap::new();
+        let mut ctx = make_ctx(&type_ctx, &fi, &fp, &so, &co, &ci);
+        ctx.local_ast_types.insert("e".into(), Type::Int64);
+        let outer_idx = ctx.alloc_local_typed("e".into(), ValType::I64);
+
+        let expr = Expr::TryBlock {
+            resources: vec![],
+            body: vec![Stmt::Expr(Expr::Integer(1))],
+            catch_var: Some("e".into()),
+            catch_type: Some(Type::Struct("Exception".into(), vec![])),
+            catch_types: vec![],
+            catch_body: vec![Stmt::Expr(Expr::Integer(2))],
+            catch_clauses: vec![],
+            finally_body: None,
+        };
+        let _ = ctx.lower_expr(&expr).unwrap();
+
+        assert_eq!(
+            ctx.get_local("e"),
+            Some(outer_idx),
+            "catch 捕获变量不得把其槽泄漏给外层同名变量"
+        );
+        assert_eq!(
+            ctx.local_ast_types.get("e"),
+            Some(&Type::Int64),
+            "catch 体结束后外层变量的静态类型应恢复"
+        );
+        assert!(
+            ctx.next_local > outer_idx + 1,
+            "捕获变量必须分配独立的新局部槽"
+        );
     }
 
     #[test]
