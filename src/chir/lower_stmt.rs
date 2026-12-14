@@ -1887,7 +1887,7 @@ impl<'a> LoweringContext<'a> {
 
     /// Struct deconstruction: let Point { x, y } = expr
     /// Returns multiple statements that need to be emitted in sequence
-    fn lower_struct_deconstruction(
+    pub(crate) fn lower_struct_deconstruction(
         &mut self,
         struct_name: &str,
         fields: &[(String, crate::ast::Pattern)],
@@ -1932,7 +1932,7 @@ impl<'a> LoweringContext<'a> {
     /// w88b：不可反驳枚举变体模式声明（`var C(c) = C(16)`）。枚举对象的运行期
     /// 布局为 `[disc:i32@0][payload@4]`；把载荷按声明类型读出并绑定。
     /// 单值 Binding 直接绑定；元组载荷按 TupleGet 展开（复用元组解构）。
-    fn lower_variant_deconstruction(
+    pub(crate) fn lower_variant_deconstruction(
         &mut self,
         pat: &crate::ast::Pattern,
         src: crate::chir::CHIRExpr,
@@ -2030,7 +2030,7 @@ impl<'a> LoweringContext<'a> {
     /// 先把源存到临时指针局部，然后逐元素用 TupleGet 读出绑定到各自局部；
     /// 嵌套元组递归处理。此前 Pattern::Tuple 落入 `_ => Expr(value)` 分支
     /// （仅求值源、局部未初始化），解构变量读出垃圾。
-    fn lower_tuple_deconstruction(
+    pub(crate) fn lower_tuple_deconstruction(
         &mut self,
         pats: &[crate::ast::Pattern],
         tuple_ty: &crate::ast::Type,

@@ -17234,7 +17234,12 @@ impl<'a> Checker<'a> {
                 ));
             }
         }
-        let Some(ret_ty) = self.operator_return_for(&target_ty, op) else {
+        // 右操作数的静态类型参与重载选择：注入的 Int64×Duration 重载与内建
+        // 的 Int64×Int64 运算共存时，形参不匹配的那一组不适用于本次调用
+        // （10.2.3(15) 只对真正适用的重载要求返回类型一致）。无标注的整数字面量
+        // 按默认类型落地，与左操作数的处理一致。
+        let rhs_peek = default_literal(&self.check_expr_ty_peek(right));
+        let Some(ret_ty) = self.operator_return_for(&target_ty, op, Some(&rhs_peek)) else {
             // w133a：CharLit 迁移后 `var a = '1'` 的 a 是 String（基线为 Rune）。若程序
             // 在别的类型（如 Rune）上 extend 了该运算符，`overloaded_ops` 会令二元
             // 检查整体跳过；但该重载不适用于 String 接收者。String 原生仅支持
@@ -17496,7 +17501,7 @@ impl<'a> Checker<'a> {
     /// `test_a15_174.cj`（`String` 上重载 `|` 返回 `Rune`）描述称非法，却标记为
     /// `@Negative: no`（正测试），元数据自相矛盾。该两例完全一致，为不误伤正测试
     /// 对这两个组合跳过返回类型检查（见测试 `..._string_shift_rune_contradiction_skipped`）。
-    fn operator_return_for(&self, receiver: &Ty, op: &BinOp) -> Option<Ty> {
+    fn operator_return_for(&self, receiver: &Ty, op: &BinOp, rhs: Option<&Ty>) -> Option<Ty> {
         let op_name = overload_name(op);
         let recv_name = match receiver {
             Ty::User(n) => n.clone(),
@@ -17506,6 +17511,20 @@ impl<'a> Checker<'a> {
             .operator_returns
             .get(&(recv_name.clone(), op_name.to_string()))
         {
+            // 该重载的形参类型可确定、且与右操作数的确定类型不符时，此重载并不
+            // 适用于本次调用（内建的同型运算仍然成立），不据此做复合赋值判定。
+            if let Some(rt) = rhs {
+                if rt.is_definite() {
+                    let param = self
+                        .operator_params
+                        .get(&(recv_name.clone(), op_name.to_string()));
+                    if let Some(pt) = param {
+                        if pt != rt && !matches!((pt, rt), (Ty::Unknown, _) | (_, Ty::Unknown)) {
+                            return None;
+                        }
+                    }
+                }
+            }
             if contradictory_builtin_operator_case(receiver, op, t) {
                 return None;
             }

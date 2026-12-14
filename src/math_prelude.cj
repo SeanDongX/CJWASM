@@ -2605,3 +2605,1671 @@ func lcm(i1: BigInt, i2: BigInt): BigInt {
     let q = i1 / g
     return __w244a_mk(false, __w244a_mul(q.mag, i2.mag))
 }
+
+// ═══════════════════════════════════════════════════════════════════════
+// w246a: std.math.numeric.Decimal（十进制高精度小数）的注入式实现。
+//
+// 表示与官方 stdlib 一致：数值 = value × 10^(-scale)，precision 为 value 的
+// 十进制位数（parse 时保留书写的前导零之外的位数），sign 为 value 的符号。
+// 运算（加减乘、上下文精度除法、divAndMod、幂、开方、reScale、舍入）按
+// cjc 1.0.5 的实测语义实现，参考官方 decimal.cj。
+// ═══════════════════════════════════════════════════════════════════════
+
+enum RoundingMode {
+    | Ceiling
+    | Down
+    | Floor
+    | HalfEven
+    | HalfUp
+    | Up
+
+    func toString(): String {
+        match (this) {
+            case RoundingMode.Ceiling => return "Ceiling"
+            case RoundingMode.Down => return "Down"
+            case RoundingMode.Floor => return "Floor"
+            case RoundingMode.HalfEven => return "HalfEven"
+            case RoundingMode.HalfUp => return "HalfUp"
+            case RoundingMode.Up => return "Up"
+        }
+    }
+}
+
+func __w246a_chk_i32(x: Int64): Int32 {
+    if (x < -2147483647 - 1 || x > 2147483647) {
+        throw OverflowException("Scale overflow during calculation.")
+    }
+    return Int32(x)
+}
+
+func __w246a_chk_rtn(scale: Int32, adjust: Int64): Int32 {
+    let newScale = Int64(scale) - adjust
+    if (newScale < -2147483647 - 1 || newScale > 2147483647) {
+        throw OverflowException("Scale overflow.")
+    }
+    return Int32(newScale)
+}
+
+func __w246a_sat_i32(x: Int64): Int32 {
+    if (x < -2147483647 - 1) { return Int32-2147483647 - 1 }
+    if (x > 2147483647) { return Int32(2147483647) }
+    return Int32(x)
+}
+
+func __w246a_abs_i64(x: Int64): Int64 {
+    if (x < 0) { return -x }
+    return x
+}
+
+func __w246a_half(s: Int32): Int32 {
+    if (s >= 0) { return Int32(Int64(s) / 2) }
+    return Int32((Int64(s) - 1) / 2)
+}
+
+
+// 截断除法（与官方 `scale / 2` 一致，负数向零取整）。
+func __w246a_div2(s: Int32): Int32 {
+    return Int32(Int64(s) / 2)
+}
+
+func __w246a_ten_pow(n: Int64): BigInt {
+    if (n <= 0) { return __w244a_one() }
+    var r = __w244a_one()
+    var k: Int64 = 0
+    while (k < n) {
+        r = __w244a_mk(false, __w244a_mul_small(r.mag, UInt64(10)))
+        k = k + 1
+    }
+    return r
+}
+
+func __w246a_num_digits(v: BigInt): Int64 {
+    if (v.mag.size == 0) { return 1 }
+    let bl = __w244a_bitlen(v.mag)
+    var d = Int64(Float64(bl) * 0.30102999566398120) + 1
+    if (d < 1) { d = 1 }
+    while (d > 1) {
+        let p = __w246a_ten_pow(d - 1)
+        if (__w244a_cmp(v.mag, p.mag) < 0) { d = d - 1 } else { break }
+    }
+    while (true) {
+        let p = __w246a_ten_pow(d)
+        if (__w244a_cmp(v.mag, p.mag) >= 0) { d = d + 1 } else { break }
+    }
+    return d
+}
+
+func __w246a_abs_str(v: BigInt): String {
+    return __w244a_to_string_core(v.mag, 10)
+}
+
+func __w246a_align(v: BigInt, n: Int64): BigInt {
+    if (n <= 0) { return v }
+    return v * __w246a_ten_pow(n)
+}
+
+func __w246a_is_odd(v: BigInt): Bool {
+    if (v.mag.size == 0) { return false }
+    return (v.mag[0] & UInt32(1)) == UInt32(1)
+}
+
+// ── 解析 ──────────────────────────────────────────────────────────────
+
+func __w246a_parse_exp(s: String, offset: Int64): Int64 {
+    let n = s.size
+    var i = offset + 1
+    if (i >= n) {
+        throw IllegalArgumentException("String value not allow without digits after e.")
+    }
+    var positive = true
+    let c1 = Int64(s[i])
+    if (c1 == 45) { positive = false; i = i + 1 }
+    else if (c1 == 43) { i = i + 1 }
+    if (i >= n) {
+        throw IllegalArgumentException("String value not allow without digits after e.")
+    }
+    var exponent: Int64 = 0
+    while (i < n && Int64(s[i]) == 48) { i = i + 1 }
+    if (n - i > 10) {
+        throw OverflowException("Exponent overflow.")
+    }
+    while (i < n) {
+        let c = Int64(s[i])
+        if (c >= 48 && c <= 57) {
+            exponent = exponent * 10 + (c - 48)
+            i = i + 1
+        } else {
+            throw IllegalArgumentException("String exponent value not allow contains other character beyond [digit, sign].")
+        }
+    }
+    if (!positive) { exponent = -exponent }
+    if (exponent < -2147483647 - 1) {
+        throw OverflowException("The result would be less than Int32.Min.")
+    }
+    if (exponent > 2147483647) {
+        throw OverflowException("The result would be greater than Int32.Max.")
+    }
+    return exponent
+}
+
+func __w246a_parse(s: String): Decimal {
+    let n = s.size
+    if (n == 0) { throw IllegalArgumentException("String value cannot be empty.") }
+    var i: Int64 = 0
+    var negative = false
+    if (Int64(s[i]) == 45) { negative = true; i = i + 1 }
+    else if (Int64(s[i]) == 43) { i = i + 1 }
+    let sb = StringBuilder()
+    var precision: Int64 = 0
+    var scale: Int32 = 0
+    var hasDot = false
+    var hasHeadZero = false
+    var exponent: Int64 = 0
+    while (i < n) {
+        let c = Int64(s[i])
+        if (c >= 48 && c <= 57) {
+            if (c == 48) {
+                if (precision == 0) { hasHeadZero = true }
+                else { sb.append("0"); precision = precision + 1 }
+            } else {
+                sb.append(s[i..i + 1])
+                precision = precision + 1
+            }
+            if (hasDot) { scale = __w246a_chk_i32(Int64(scale) + 1) }
+            i = i + 1
+        } else if (c == 46) {
+            if (hasDot) {
+                throw IllegalArgumentException("String value not allow contains more than one dot.")
+            }
+            hasDot = true
+            i = i + 1
+        } else if (c == 101 || c == 69) {
+            exponent = __w246a_parse_exp(s, i)
+            break
+        } else {
+            throw IllegalArgumentException("String value not allow contains other character beyond [digit, '.', e, sign].")
+        }
+    }
+    if (precision == 0 && hasHeadZero) { sb.append("0"); precision = 1 }
+    if (precision == 0) {
+        throw IllegalArgumentException("String value not allow without digits.")
+    }
+    if (exponent != 0) { scale = __w246a_chk_rtn(scale, exponent) }
+    let digits = sb.toString()
+    var text = digits
+    if (negative) { text = "-" + digits }
+    let val = BigInt.parse(text)
+    return Decimal(val, scale, precision)
+}
+
+// ── 构造助手 ──────────────────────────────────────────────────────────
+
+func __w246a_dec_from_bigint(v: BigInt): Decimal {
+    return Decimal(v, 0, __w246a_num_digits(v))
+}
+
+func __w246a_dec_from_bigint_scale(v: BigInt, s: Int32): Decimal {
+    return Decimal(v, s, __w246a_num_digits(v))
+}
+
+func __w246a_dec_from_i64(n: Int64): Decimal {
+    let b = __w244a_from_i64(n)
+    return Decimal(b, 0, __w246a_num_digits(b))
+}
+
+func __w246a_dec_from_u64(n: UInt64): Decimal {
+    let b = __w244a_from_u64(n)
+    return Decimal(b, 0, __w246a_num_digits(b))
+}
+
+func __w246a_dec_from_string(s: String): Decimal {
+    return __w246a_parse(s)
+}
+
+func __w246a_dec_from_f64(x: Float64): Decimal {
+    if (__w242_isnan(x) || __w242_isinf(x)) {
+        throw IllegalArgumentException("Float value cannot be Inf or NaN.")
+    }
+    let bits = x.toBits()
+    var sign: Int64 = 1
+    if ((bits >> 63) != 0) { sign = -1 }
+    let e = (bits >> 52) & 0x7FF
+    var fraction: Int64 = 0
+    if (e == 0) {
+        fraction = (bits & 0xFFFFFFFFFFFFF) << 1
+    } else {
+        fraction = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    }
+    if (fraction == 0) {
+        return Decimal(__w244a_zero(), 0, 1)
+    }
+    var exponent: Int64 = e - 1075
+    while ((fraction & 1) == 0) {
+        fraction = fraction >> 1
+        exponent = exponent + 1
+    }
+    var val = __w244a_from_i64(sign * fraction)
+    var scl: Int32 = 0
+    if (exponent > 0) {
+        val = __w244a_mk(val.neg, __w244a_mul(val.mag, __w246a_pow_mag(UInt64(2), exponent).mag))
+    } else {
+        val = __w244a_mk(val.neg, __w244a_mul(val.mag, __w246a_pow_mag(UInt64(5), 0 - exponent).mag))
+        scl = __w246a_chk_i32(0 - exponent)
+    }
+    return Decimal(val, scl, __w246a_num_digits(val))
+}
+
+func __w246a_pow_mag(base: UInt64, n: Int64): BigInt {
+    var e = n
+    var p = __w244a_from_u64(base)
+    var r = __w244a_one()
+    while (e > 0) {
+        if ((e & 1) == 1) {
+            r = __w244a_mk(false, __w244a_mul(r.mag, p.mag))
+        }
+        e = e >> 1
+        if (e > 0) {
+            p = __w244a_mk(false, __w244a_mul(p.mag, p.mag))
+        }
+    }
+    return r
+}
+
+// ── 比较 ──────────────────────────────────────────────────────────────
+
+func __w246a_compare(a: Decimal, d: Decimal): Int64 {
+    if (a.sign == 0 && a.sign == d.sign) { return 0 }
+    if (a.sign * d.sign <= 0) {
+        if (a.sign > d.sign) { return 1 }
+        return -1
+    }
+    let pd1 = a.precision - Int64(a.scale)
+    let pd2 = d.precision - Int64(d.scale)
+    if (pd1 > pd2) {
+        if (a.sign > 0) { return 1 }
+        return -1
+    }
+    if (pd1 < pd2) {
+        if (a.sign > 0) { return -1 }
+        return 1
+    }
+    let diffScale = Int64(a.scale) - Int64(d.scale)
+    __w246a_chk_i32(diffScale)
+    if (diffScale == 0) {
+        return __w244a_cmp(a.value.mag, d.value.mag)
+    }
+    if (diffScale > 0) {
+        return __w244a_cmp(a.value.mag, __w246a_align(d.value, diffScale).mag)
+    }
+    return __w244a_cmp(__w246a_align(a.value, 0 - diffScale).mag, d.value.mag)
+}
+
+func __w246a_cmp_abs(a: Decimal, d: Decimal): Int64 {
+    if (a.sign == 0 && a.sign == d.sign) { return 0 }
+    if (a.sign * d.sign == 0) {
+        if (d.sign == 0) { return 1 }
+        return -1
+    }
+    let pd1 = a.precision - Int64(a.scale)
+    let pd2 = d.precision - Int64(d.scale)
+    if (pd1 > pd2) { return 1 }
+    if (pd1 < pd2) { return -1 }
+    let diffScale = Int64(a.scale) - Int64(d.scale)
+    __w246a_chk_i32(diffScale)
+    if (diffScale == 0) {
+        return __w244a_cmp(a.value.mag, d.value.mag)
+    }
+    if (diffScale > 0) {
+        return __w244a_cmp(a.value.mag, __w246a_align(d.value, diffScale).mag)
+    }
+    return __w244a_cmp(__w246a_align(a.value, 0 - diffScale).mag, d.value.mag)
+}
+
+// ── 加减乘 ────────────────────────────────────────────────────────────
+
+func __w246a_neg(d: Decimal): Decimal {
+    return Decimal(-(d.value), d.scale, d.precision)
+}
+
+func __w246a_dec_abs(d: Decimal): Decimal {
+    return Decimal(__w244a_abs(d.value), d.scale, d.precision)
+}
+
+func __w246a_add(a: Decimal, b: Decimal): Decimal {
+    var valScale = a.scale
+    if (a.scale == b.scale) {
+        let rv = a.value + b.value
+        return Decimal(rv, valScale, __w246a_num_digits(rv))
+    }
+    let diffScale = Int64(a.scale) - Int64(b.scale)
+    __w246a_chk_i32(diffScale)
+    var rv: BigInt
+    if (diffScale > 0) {
+        rv = a.value + __w246a_align(b.value, diffScale)
+    } else {
+        rv = b.value + __w246a_align(a.value, 0 - diffScale)
+        valScale = b.scale
+    }
+    return Decimal(rv, valScale, __w246a_num_digits(rv))
+}
+
+func __w246a_sub(a: Decimal, b: Decimal): Decimal {
+    return __w246a_add(a, __w246a_neg(b))
+}
+
+func __w246a_mul(a: Decimal, b: Decimal): Decimal {
+    let resScale = __w246a_chk_i32(Int64(a.scale) + Int64(b.scale))
+    if (a.sign == 0 || b.sign == 0) {
+        return Decimal(__w244a_zero(), resScale, 1)
+    }
+    let rv = a.value * b.value
+    return Decimal(rv, resScale, __w246a_num_digits(rv))
+}
+
+func __w246a_need_carry(rm: RoundingMode, sgn: Int64, halfFlag: Int64, odd: Bool): Bool {
+    if (rm == RoundingMode.Up) { return true }
+    if (rm == RoundingMode.Down) { return false }
+    if (rm == RoundingMode.Ceiling) { return sgn > 0 }
+    if (rm == RoundingMode.Floor) { return sgn < 0 }
+    if (rm == RoundingMode.HalfUp) { return halfFlag >= 0 }
+    if (halfFlag > 0) { return true }
+    if (halfFlag < 0) { return false }
+    return odd
+}
+
+func __w246a_round_bigint(v: BigInt, roundPrecision: Int64, rm: RoundingMode): BigInt {
+    let ten = __w246a_ten_pow(roundPrecision)
+    let (qu, re) = v.divAndMod(ten)
+    if (re.sign != 0) {
+        let cmp = __w244a_cmp((re << 1).mag, ten.mag)
+        if (__w246a_need_carry(rm, v.sign, cmp, __w246a_is_odd(qu))) {
+            if (qu.sign >= 0) { return qu + __w244a_one() }
+            return qu - __w244a_one()
+        }
+    }
+    return qu
+}
+
+func __w246a_mul_prec(a: Decimal, b: Decimal, precision: Int64, rm: RoundingMode): Decimal {
+    var resScale = __w246a_chk_i32(Int64(a.scale) + Int64(b.scale))
+    if (a.sign == 0 || b.sign == 0) {
+        return Decimal(__w244a_zero(), resScale, 1)
+    }
+    var rv = a.value * b.value
+    var rp = __w246a_num_digits(rv)
+    if (precision != 0 && rp > precision) {
+        var roundPrecision = rp - precision
+        while (roundPrecision > 0) {
+            resScale = __w246a_chk_i32(Int64(resScale) - roundPrecision)
+            rv = __w246a_round_bigint(rv, roundPrecision, rm)
+            rp = __w246a_num_digits(rv)
+            roundPrecision = rp - precision
+        }
+    }
+    return Decimal(rv, resScale, rp)
+}
+
+// ── 除法与舍入 ────────────────────────────────────────────────────────
+
+func __w246a_round_dec(d: Decimal, precision: Int64, rm: RoundingMode): Decimal {
+    if (precision == 0 || precision >= d.precision) { return d }
+    var v = d.value
+    var roundPrecision = d.precision - precision
+    var reScale = d.scale
+    var rePrecision = d.precision
+    while (roundPrecision > 0) {
+        reScale = __w246a_chk_i32(Int64(reScale) - roundPrecision)
+        v = __w246a_round_bigint(v, roundPrecision, rm)
+        rePrecision = __w246a_num_digits(v)
+        roundPrecision = rePrecision - precision
+    }
+    return Decimal(v, reScale, rePrecision)
+}
+
+func __w246a_remove_extra_zero(v: BigInt, scale: Int32, expectedScale: Int32): Decimal {
+    var bd = v
+    var scl = scale
+    let ten = __w246a_ten_pow(1)
+    while (__w244a_cmp(bd.mag, ten.mag) >= 0 && scl > expectedScale) {
+        if (__w246a_is_odd(bd)) { break }
+        let (qu, re) = bd.quoAndRem(ten)
+        if (re.sign != 0) { break }
+        bd = qu
+        scl = __w246a_chk_i32(Int64(scl) - 1)
+    }
+    return Decimal(bd, scl, __w246a_num_digits(bd))
+}
+
+func __w246a_need_increment(divisor: BigInt, rm: RoundingMode, qsign: Int64, qu: BigInt, re: BigInt): Bool {
+    let cmpDouble = 0 - __w244a_cmp(divisor.mag, (re << 1).mag)
+    return __w246a_need_carry(rm, qsign, cmpDouble, __w246a_is_odd(qu))
+}
+
+func __w246a_div_round(dividend: BigInt, divisor: BigInt, scale: Int32, rm: RoundingMode, expectedScale: Int32, needDegenerate: Bool): (Bool, Decimal) {
+    let (qu, re) = dividend.divAndMod(divisor)
+    if (re.sign != 0) {
+        if (needDegenerate) {
+            return (false, Decimal(__w244a_zero(), 0, 1))
+        }
+        var resSign: Int64 = 1
+        if (dividend.sign != divisor.sign) { resSign = -1 }
+        if (__w246a_need_increment(divisor, rm, resSign, qu, re)) {
+            var q2 = qu
+            if (resSign > 0) { q2 = qu + __w244a_one() } else { q2 = qu - __w244a_one() }
+            return (true, Decimal(q2, scale, __w246a_num_digits(q2)))
+        }
+    } else {
+        if (expectedScale != scale) {
+            return (true, __w246a_remove_extra_zero(qu, scale, expectedScale))
+        }
+    }
+    return (true, Decimal(qu, scale, __w246a_num_digits(qu)))
+}
+
+func __w246a_cmp_same_prec(x: BigInt, xscale: Int64, y: BigInt, yscale: Int64): Int64 {
+    let diff = xscale - yscale
+    if (diff < 0) {
+        return __w244a_cmp(__w246a_align(x, 0 - diff).mag, y.mag)
+    }
+    return __w244a_cmp(x.mag, __w246a_align(y, diff).mag)
+}
+
+func __w246a_div_impl(dividend: Decimal, divisor: Decimal, expectedScale: Int64, cpn: Int64, rm: RoundingMode, needDegenerate: Bool): (Bool, Decimal) {
+    let eScl = __w246a_chk_i32(expectedScale)
+    let bdividend = dividend.value
+    let bdivisor = divisor.value
+    let dScl = dividend.precision
+    var sScl = divisor.precision
+    if (__w246a_cmp_same_prec(bdividend, dScl, bdivisor, sScl) > 0) {
+        sScl = sScl - 1
+    }
+    let scl = __w246a_chk_i32(expectedScale + sScl - dScl + cpn)
+    var ok = true
+    var res = Decimal(__w244a_zero(), 0, 1)
+    let diff2 = cpn + sScl - dScl
+    if (__w246a_chk_i32(diff2) > 0) {
+        let raise = __w246a_chk_i32(diff2)
+        let bd = __w246a_align(bdividend, Int64(raise))
+        let (o, r) = __w246a_div_round(bd, bdivisor, scl, rm, eScl, needDegenerate)
+        ok = o
+        res = r
+    } else {
+        let newScale = __w246a_chk_i32(dScl - cpn)
+        let raise = __w246a_chk_i32(Int64(newScale) - sScl)
+        let bd = __w246a_align(bdivisor, Int64(raise))
+        let (o, r) = __w246a_div_round(bdividend, bd, scl, rm, eScl, needDegenerate)
+        ok = o
+        res = r
+    }
+    if (!ok) { return (false, res) }
+    return (true, __w246a_round_dec(res, cpn, rm))
+}
+
+func __w246a_prec_overflow2(p0: Int64, p1: Int64): Int64 {
+    if (p0 > 922337203685477579) { return 9223372036854775807 }
+    let s = (p0 * 10 + 2) / 3
+    if (p1 > 9223372036854775807 - s) { return 9223372036854775807 }
+    return s + p1
+}
+
+func __w246a_prec_overflow4(p0: Int64, p1: Int64, p2: Int64, p3: Int64): Int64 {
+    if (p0 > 922337203685477579) { return 9223372036854775807 }
+    var s = (p0 * 10 + 2) / 3
+    if (p1 > 9223372036854775807 - s) { return 9223372036854775807 }
+    s = s + p1
+    if (p2 > 9223372036854775807 - s) { return 9223372036854775807 }
+    s = s + p2
+    if (p3 > 9223372036854775807 - s) { return 9223372036854775807 }
+    return s + p3
+}
+
+func __w246a_rescale(d: Decimal, newScale: Int32, rm: RoundingMode): Decimal {
+    let oldScale = d.scale
+    if (newScale == oldScale) { return d }
+    if (d.sign == 0) { return Decimal(__w244a_zero(), newScale, 1) }
+    if (newScale > oldScale) {
+        let raise = __w246a_chk_i32(Int64(newScale) - Int64(oldScale))
+        let bd = __w246a_align(d.value, Int64(raise))
+        return Decimal(bd, newScale, __w246a_num_digits(bd))
+    }
+    let drop = __w246a_chk_i32(Int64(oldScale) - Int64(newScale))
+    let (_, r) = __w246a_div_round(d.value, __w246a_ten_pow(Int64(drop)), newScale, rm, newScale, false)
+    return r
+}
+
+func __w246a_div_ctx(a: Decimal, d: Decimal, rm: RoundingMode): Decimal {
+    if (d.sign == 0) { throw ArithmeticException("Divided by zero!") }
+    let expectedScale = __w246a_sat_i32(Int64(a.scale) - Int64(d.scale))
+    if (a.sign == 0) {
+        return Decimal(__w244a_zero(), expectedScale, 1)
+    }
+    let cpn = __w246a_prec_overflow2(d.precision, a.precision)
+    let (ok, r0) = __w246a_div_impl(a, d, Int64(expectedScale), cpn, rm, true)
+    if (!ok) {
+        let (_, r1) = __w246a_div_impl(a, d, Int64(expectedScale), 34, rm, false)
+        return r1
+    }
+    var res = r0
+    if (expectedScale > res.scale) {
+        res = __w246a_rescale(res, expectedScale, rm)
+    }
+    return res
+}
+
+func __w246a_div_prec(a: Decimal, d: Decimal, precision: Int64, rm: RoundingMode): Decimal {
+    if (precision == 0) { return __w246a_div_ctx(a, d, rm) }
+    if (d.sign == 0) { throw ArithmeticException("Divided by zero!") }
+    let expectedScale = Int64(a.scale) - Int64(d.scale)
+    if (a.sign == 0) {
+        return Decimal(__w244a_zero(), __w246a_sat_i32(expectedScale), 1)
+    }
+    let (_, r) = __w246a_div_impl(a, d, expectedScale, precision, rm, false)
+    return r
+}
+
+func __w246a_div_for_rem(a: Decimal, d: Decimal): Decimal {
+    let expectedScale = __w246a_sat_i32(Int64(a.scale) - Int64(d.scale))
+    if (__w246a_cmp_abs(a, d) < 0) {
+        return Decimal(__w244a_zero(), expectedScale, 1)
+    }
+    let tempPre = __w246a_prec_overflow4(d.precision, a.precision, __w246a_abs_i64(Int64(a.scale) - Int64(d.scale)), 2)
+    var res = __w246a_div_prec(a, d, tempPre, RoundingMode.Down)
+    if (res.scale > 0) {
+        res = __w246a_rescale(res, 0, RoundingMode.Down)
+        res = __w246a_remove_extra_zero(res.value, 0, expectedScale)
+    }
+    if (res.scale < expectedScale) {
+        res = __w246a_rescale(res, expectedScale, RoundingMode.HalfEven)
+    }
+    return res
+}
+
+func __w246a_div_and_mod(a: Decimal, d: Decimal): (BigInt, Decimal) {
+    var qu = __w246a_div_for_rem(a, d)
+    let re = __w246a_sub(a, __w246a_mul(qu, d))
+    if (qu.scale == 0) { return (qu.value, re) }
+    qu = __w246a_rescale(qu, 0, RoundingMode.HalfEven)
+    return (qu.value, re)
+}
+
+// ── 幂与开方 ──────────────────────────────────────────────────────────
+
+func __w246a_to_u64(n: Int64): UInt64 {
+    if (n == -9223372036854775807 - 1) { return UInt64(1) << 63 }
+    if (n < 0) { return UInt64(0 - n) }
+    return UInt64(n)
+}
+
+func __w246a_pow(a: Decimal, n: Int64): Decimal {
+    if (n == 0) { return Decimal(__w244a_one(), 0, 1) }
+    if ((-2147483647 - 1 > n || 2147483648 < n) && a.scale != 0) {
+        throw OverflowException("Scale overflow during calculation.")
+    }
+    var newScl: Int32 = 0
+    if (a.scale != 0 && n != -9223372036854775807 - 1) {
+        newScl = __w246a_chk_i32(Int64(a.scale) * __w246a_abs_i64(n))
+    }
+    let bi = a.value ** __w246a_to_u64(n)
+    if (n >= 0) {
+        return Decimal(bi, newScl, __w246a_num_digits(bi))
+    }
+    return __w246a_div_ctx(Decimal(__w244a_one(), 0, 1), Decimal(bi, newScl, __w246a_num_digits(bi)), RoundingMode.HalfEven)
+}
+
+func __w246a_pow_prec(a: Decimal, n: Int64, precision: Int64, rm: RoundingMode): Decimal {
+    if (n == 0) { return Decimal(__w244a_one(), 0, 1) }
+    if (precision == 0) { return __w246a_pow(a, n) }
+    var exponent = __w246a_to_u64(n)
+    var newPre = precision
+    if (precision > 0) {
+        newPre = precision + __w246a_num_digits(__w244a_from_u64(exponent)) + 1
+    }
+    var y = Decimal(__w244a_one(), 0, 1)
+    var z = a
+    while (exponent != 0) {
+        if ((exponent & UInt64(1)) == UInt64(1)) {
+            y = __w246a_mul_prec(z, y, newPre, rm)
+        }
+        z = __w246a_mul_prec(z, z, newPre, rm)
+        exponent = exponent >> 1
+    }
+    if (n >= 0) {
+        return __w246a_round_dec(y, precision, rm)
+    }
+    return __w246a_div_prec(Decimal(__w244a_one(), 0, 1), y, precision, rm)
+}
+
+func __w246a_sqrt_iter(format: Decimal, expectedPre: Int64): Decimal {
+    let fmPre = format.precision
+    var x = __w246a_dec_from_f64(sqrt(Float64.parse(__w246a_to_string(format))))
+    var xPre: Int64 = 10
+    while (true) {
+        var temPre = xPre
+        if (expectedPre + 2 > temPre) { temPre = expectedPre + 2 }
+        if (fmPre > temPre) { temPre = fmPre }
+        let xs = __w246a_div_prec(format, x, temPre, RoundingMode.HalfEven)
+        let xa = __w246a_add(x, xs)
+        let half = Decimal(__w244a_from_i64(5), 1, 1)
+        x = __w246a_mul_prec(half, xa, temPre, RoundingMode.HalfEven)
+        xPre = 2 * xPre
+        if (!(xPre < expectedPre + 2)) { break }
+    }
+    return x
+}
+
+func __w246a_sqrt_shift(x: Decimal, formattedScale: Int32): Decimal {
+    let t: Int64 = 0 - Int64(formattedScale)
+    let q = t / 2
+    return Decimal(x.value, __w246a_chk_i32(Int64(x.scale) - q), x.precision)
+}
+
+func __w246a_sqrt0(d: Decimal): Decimal {
+    if (d.sign == 0) { return Decimal(__w244a_zero(), __w246a_half(d.scale), 1) }
+    if (d.sign < 0) {
+        throw IllegalArgumentException("Negative decimal cannot be squared.")
+    }
+    let expectedScale = __w246a_div2(d.scale)
+    var formattedScale = __w246a_chk_i32(Int64(d.scale) - d.precision + 1)
+    if (formattedScale % 2 != 0) {
+        formattedScale = __w246a_chk_i32(Int64(formattedScale) - 1)
+    }
+    let format = Decimal(d.value, __w246a_chk_i32(Int64(d.scale) - Int64(formattedScale)), d.precision)
+    let expectedPre = d.precision / 2 + 1
+    let x = __w246a_sqrt_iter(format, expectedPre)
+    var res = __w246a_sqrt_shift(x, formattedScale)
+    if (expectedPre != 0) {
+        res = __w246a_round_dec(res, expectedPre, RoundingMode.HalfEven)
+    }
+    let diff = __w246a_sub(d, __w246a_pow(res, 2))
+    if (__w246a_compare(diff, Decimal(__w244a_zero(), 0, 1)) != 0) {
+        return __w246a_sqrt_prec(d, 34, RoundingMode.HalfEven)
+    }
+    if (res.scale != expectedScale) {
+        res = __w246a_add(__w246a_remove_extra_zero(res.value, res.scale, expectedScale),
+            Decimal(__w244a_zero(), expectedScale, 1))
+    }
+    return res
+}
+
+func __w246a_sqrt_prec(d: Decimal, precision: Int64, rm: RoundingMode): Decimal {
+    if (d.sign == 0) { return Decimal(__w244a_zero(), __w246a_half(d.scale), 1) }
+    if (d.sign < 0) {
+        throw IllegalArgumentException("Negative decimal cannot be squared.")
+    }
+    let expectedScale = __w246a_div2(d.scale)
+    var formattedScale = __w246a_chk_i32(Int64(d.scale) - d.precision + 1)
+    if (formattedScale % 2 != 0) {
+        formattedScale = __w246a_chk_i32(Int64(formattedScale) - 1)
+    }
+    let format = Decimal(d.value, __w246a_chk_i32(Int64(d.scale) - Int64(formattedScale)), d.precision)
+    let ctxPre = precision
+    var expectedPre = ctxPre
+    if (ctxPre == 0) {
+        expectedPre = d.precision / 2 + 1
+    } else if (rm == RoundingMode.HalfUp || rm == RoundingMode.HalfEven) {
+        if (ctxPre <= (9223372036854775807 >> 1)) {
+            expectedPre = ctxPre * 2
+        } else {
+            expectedPre = 9223372036854775807 - 2
+        }
+    }
+    let x = __w246a_sqrt_iter(format, expectedPre)
+    var res = __w246a_sqrt_shift(x, formattedScale)
+    if (ctxPre == 0) {
+        if (expectedPre != 0) {
+            res = __w246a_round_dec(res, expectedPre, rm)
+        }
+        let diff = __w246a_sub(d, __w246a_pow(res, 2))
+        if (__w246a_compare(diff, Decimal(__w244a_zero(), 0, 1)) != 0) {
+            return __w246a_sqrt_prec(d, 34, RoundingMode.HalfEven)
+        }
+    } else {
+        if (expectedPre != 0) {
+            res = __w246a_round_dec(res, precision, rm)
+        }
+    }
+    if (res.scale != expectedScale) {
+        res = __w246a_round_dec(
+            __w246a_add(__w246a_remove_extra_zero(res.value, res.scale, expectedScale),
+                Decimal(__w244a_zero(), expectedScale, 1)),
+            precision, rm)
+    }
+    return res
+}
+
+func __w246a_round_fn(d: Decimal, rm: RoundingMode): Decimal {
+    if (Int64(d.scale) >= d.precision) {
+        return __w246a_rescale(d, 0, rm)
+    }
+    let roundingPre = d.precision - Int64(d.scale)
+    return __w246a_round_dec(d, roundingPre, rm)
+}
+
+// ── 转换 ──────────────────────────────────────────────────────────────
+
+func __w246a_to_bigint(d: Decimal): BigInt {
+    if (d.sign == 0 || Int64(d.scale) >= d.precision) { return __w244a_zero() }
+    return __w246a_rescale(d, 0, RoundingMode.Down).value
+}
+
+func __w246a_round_ratio(a: BigInt, s: Int64, prec: Int64): (BigInt, Int64) {
+    let qbits = prec + 1
+    let denom = __w246a_ten_pow(s)
+    let bl = __w244a_bitlen(a.mag)
+    var u = qbits - bl + Int64(ceil(Float64(s) * 3.32192809488736234787))
+    var qmag: Array<UInt32> = Array<UInt32>()
+    var rmag: Array<UInt32> = Array<UInt32>()
+    while (true) {
+        if (u >= 0) {
+            let num = __w244a_mk(false, __w244a_shl(a.mag, u))
+            let (q, r) = __w244a_divmod(num.mag, denom.mag)
+            let qb = if (q.size == 0) { 0 } else { __w244a_bitlen(q) }
+            if (qb > qbits) { u = u - (qb - qbits); continue }
+            if (qb < qbits) { u = u + (qbits - qb); continue }
+            qmag = q
+            rmag = r
+            break
+        } else {
+            let den = __w244a_mk(false, __w244a_shl(denom.mag, 0 - u))
+            let (q, r) = __w244a_divmod(a.mag, den.mag)
+            let qb = if (q.size == 0) { 0 } else { __w244a_bitlen(q) }
+            if (qb > qbits) { u = u - (qb - qbits); continue }
+            if (qb < qbits) { u = u + (qbits - qb); continue }
+            qmag = q
+            rmag = r
+            break
+        }
+    }
+    var q1 = __w244a_shr(qmag, 1)
+    let low = (qmag[0] & UInt32(1)) == UInt32(1)
+    let sticky = rmag.size != 0
+    let qodd = (q1[0] & UInt32(1)) == UInt32(1)
+    var t = 0 - u + 1
+    if (low && (sticky || qodd)) {
+        q1 = __w244a_add(q1, [UInt32(1)])
+        if (__w244a_bitlen(q1) > prec) {
+            q1 = __w244a_shr(q1, 1)
+            t = t + 1
+        }
+    }
+    return (__w244a_mk(false, q1), t)
+}
+
+func __w246a_u64_of_mag(m: BigInt): UInt64 {
+    return __w244a_to_u64(m.mag)
+}
+
+func __w246a_to_f64(d: Decimal): Float64 {
+    if (d.sign == 0) { return 0.0 }
+    let neg = d.value.neg
+    let s = Int64(d.scale)
+    let nd = __w246a_num_digits(d.value)
+    let de = nd - 1 - s
+    if (de >= 309) {
+        if (neg) { return -Float64.Inf }
+        return Float64.Inf
+    }
+    if (de <= -400) {
+        if (neg) { return -Float64(0) }
+        return Float64(0)
+    }
+    if (s <= 0) {
+        let m = __w244a_mk(false, __w244a_mul(d.value.mag, __w246a_ten_pow(0 - s).mag))
+        let f = m.toFloat64()
+        if (neg) { return -f }
+        return f
+    }
+    let (m53, t53) = __w246a_round_ratio(d.value, s, 53)
+    let ex = t53 + 52
+    var bits: UInt64 = 0
+    if (ex > 1023) {
+        bits = 0x7FF0000000000000
+    } else if (ex >= -1022) {
+        let mi = __w246a_u64_of_mag(m53)
+        let mant = mi - (UInt64(1) << 52)
+        let expf = UInt64(ex + 1023)
+        bits = (expf << 52) | mant
+    } else {
+        let prec = ex + 1075
+        if (prec <= 0) {
+            bits = 0
+        } else {
+            let (msub, tsub) = __w246a_round_ratio(d.value, s, prec)
+            if (tsub != -1074) {
+                bits = UInt64(1) << 52
+            } else {
+                bits = __w246a_u64_of_mag(msub)
+            }
+        }
+    }
+    if (neg) { bits = bits | (UInt64(1) << 63) }
+    return Float64.fromBits(bits)
+}
+
+func __w246a_hash(d: Decimal): Int64 {
+    let r = __w246a_remove_trailing_zeros(d)
+    let hc = r.value.hashCode()
+    let hu = __w242_u64_of_i64(hc)
+    let mixed = __w244a_hash_mul31(hu)
+    let added = __w244a_hash_add(mixed, __w242_u64_of_i64(Int64(r.scale)))
+    return __w242_i64_of_bits(added)
+}
+
+// ── 字符串 ────────────────────────────────────────────────────────────
+
+func __w246a_zeros(n: Int64): String {
+    let sb = StringBuilder()
+    var k: Int64 = 0
+    while (k < n) { sb.append("0"); k = k + 1 }
+    return sb.toString()
+}
+
+// ── 浮点 format（Decimal.format 经 toFloat64 委托 Float64.format） ──────
+// 官方 std.convert.formattable 的 fmtFloat 语义：规格语法为
+// [-+#0][1-9][0-9]*(\.[0-9]+)?([eEgG])?，其余值用固定 6 位小数；
+// g/G 按有效数字取舍并去掉尾随零，e/E 以至少两位指数输出；
+// 舍入为「就近、恰好一半取偶」。此处按 Float64 的精确二进制值展开十进制
+// 数字后再舍入，确保与 cjc 的 printf 口径一致。
+
+/// |x| 的精确十进制展开：返回 (数字串, scale)，值 = 数字串 × 10^(-scale)。
+func __w246a_f64_exact(x: Float64): (String, Int64) {
+    let bits = x.toBits()
+    let e = (bits >> 52) & 0x7FF
+    var fraction: Int64 = 0
+    if (e == 0) {
+        fraction = (bits & 0xFFFFFFFFFFFFF) << 1
+    } else {
+        fraction = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    }
+    if (fraction == 0) { return ("0", 0) }
+    var exp2: Int64 = e - 1075
+    while ((fraction & 1) == 0) {
+        fraction = fraction >> 1
+        exp2 = exp2 + 1
+    }
+    if (exp2 >= 0) {
+        let mag = __w244a_shl(__w244a_u64_limbs(UInt64(fraction)), exp2)
+        return (__w244a_to_string_core(mag, 10), 0)
+    }
+    let k = 0 - exp2
+    let b0 = __w244a_from_u64(UInt64(fraction))
+    let b = __w244a_mk(false, __w244a_mul(b0.mag, __w246a_pow_mag(UInt64(5), k).mag))
+    return (__w244a_to_string_core(b.mag, 10), k)
+}
+
+func __w246a_all_zero(s: String): Bool {
+    var i: Int64 = 0
+    while (i < s.size) {
+        if (Int64(s[i]) != 48) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+/// 十进制数字串加一（保留前导零位数）。输入为纯数字串。
+func __w246a_inc_str(s: String): String {
+    var i = Int64(s.size) - 1
+    while (i >= 0 && Int64(s[i]) == 57) { i = i - 1 }
+    if (i < 0) {
+        var r = "1"
+        var j: Int64 = 0
+        while (j < s.size) { r = r + "0"; j = j + 1 }
+        return r
+    }
+    let d = Int64(s[i]) - 48 + 1
+    var mid = s[0..i] + d.toString()
+    var j = i + 1
+    while (j < s.size) { mid = mid + "0"; j = j + 1 }
+    return mid
+}
+
+/// 把数字串 s（值 = s × 10^-drop）舍入为整数串，就近、一半取偶。
+func __w246a_round_kept(s: String, drop: Int64): String {
+    if (drop <= 0) {
+        var r = s
+        var i: Int64 = 0
+        while (i < 0 - drop) { r = r + "0"; i = i + 1 }
+        return r
+    }
+    let n = Int64(s.size)
+    var kept = "0"
+    var rem = ""
+    if (n > drop) {
+        kept = s[0..n - drop]
+        rem = s[n - drop..n]
+    } else {
+        var z = ""
+        var i: Int64 = 0
+        while (i < drop - n) { z = z + "0"; i = i + 1 }
+        rem = z + s
+    }
+    var up = false
+    let f = Int64(rem[0])
+    if (f > 53) {
+        up = true
+    } else if (f == 53) {
+        var any = false
+        var i: Int64 = 1
+        while (i < rem.size) {
+            if (Int64(rem[i]) != 48) { any = true; break }
+            i = i + 1
+        }
+        if (any) {
+            up = true
+        } else {
+            let last = Int64(kept[kept.size - 1]) - 48
+            if (last % 2 == 1) { up = true }
+        }
+    }
+    if (up) { kept = __w246a_inc_str(kept) }
+    return kept
+}
+
+/// 固定小数格式（p 位小数），数字串值 = digits × 10^-scale。
+func __w246a_fixed(digits: String, scale: Int64, p: Int64): String {
+    if (__w246a_all_zero(digits)) {
+        if (p <= 0) { return "0" }
+        return "0." + __w246a_zeros(p)
+    }
+    var d = digits
+    var s = scale
+    if (s < p) {
+        d = d + __w246a_zeros(p - s)
+        s = p
+    } else if (s > p) {
+        d = __w246a_round_kept(d, s - p)
+        s = p
+    }
+    if (p <= 0) { return d }
+    let n = Int64(d.size)
+    if (n <= p) {
+        return "0." + __w246a_zeros(p - n) + d
+    }
+    return d[0..n - p] + "." + d[n - p..n]
+}
+
+/// 把数字串舍入到 target 位有效数字，返回 (有效数字串, 十进制指数)。
+func __w246a_sig_round(digits: String, scale: Int64, target0: Int64): (String, Int64) {
+    var target = target0
+    if (target < 1) { target = 1 }
+    let n = Int64(digits.size)
+    var exp10 = n - scale - 1
+    var d = digits
+    if (n > target) {
+        let nd = __w246a_round_kept(d, n - target)
+        if (Int64(nd.size) > target) {
+            d = nd[0..target]
+            exp10 = exp10 + 1
+        } else {
+            d = nd
+        }
+    } else if (n < target) {
+        d = d + __w246a_zeros(target - n)
+    }
+    return (d, exp10)
+}
+
+/// 科学计数法：sig 为有效数字串，exp10 为十进制指数，p 为小数点后位数。
+func __w246a_sci_from(sig: String, exp10: Int64, p: Int64, upper: Bool): String {
+    let sb = StringBuilder()
+    sb.append(sig[0..1])
+    if (p > 0) {
+        sb.append(".")
+        if (Int64(sig.size) > 1) {
+            sb.append(sig[1..sig.size])
+        } else {
+            sb.append(__w246a_zeros(p))
+        }
+    }
+    if (upper) { sb.append("E") } else { sb.append("e") }
+    if (exp10 < 0) { sb.append("-") } else { sb.append("+") }
+    let ae = __w246a_abs_i64(exp10)
+    if (ae < 10) { sb.append("0") }
+    sb.append(ae.toString())
+    return sb.toString()
+}
+
+func __w246a_strip_frac(s: String): String {
+    // 去掉小数部分的尾随 0，再去掉孤立的小数点。
+    var dot: Int64 = -1
+    var i: Int64 = 0
+    while (i < s.size) {
+        if (Int64(s[i]) == 46) { dot = i; break }
+        i = i + 1
+    }
+    if (dot < 0) { return s }
+    var e = Int64(s.size)
+    while (e > dot + 1 && Int64(s[e - 1]) == 48) { e = e - 1 }
+    if (e == dot + 1) { e = dot }
+    return s[0..e]
+}
+
+func __w246a_strip_sci(s: String): String {
+    // 科学计数法：尾随零只出现在尾数与 'e' 之间。
+    var epos: Int64 = -1
+    var i: Int64 = 0
+    while (i < s.size) {
+        let c = Int64(s[i])
+        if (c == 101 || c == 69) { epos = i; break }
+        i = i + 1
+    }
+    if (epos < 0) { return s }
+    let mant = __w246a_strip_frac(s[0..epos])
+    return mant + s[epos..s.size]
+}
+
+/// g/G：按有效数字取舍；指数 < -4 或 >= 有效位数时用科学计数法。
+func __w246a_general(digits: String, scale: Int64, p: Int64, upper: Bool): String {
+    var prec = p
+    if (prec <= 0) { prec = 1 }
+    if (__w246a_all_zero(digits)) {
+        return __w246a_strip_frac(__w246a_fixed("0", scale, prec - 1))
+    }
+    let (sig, exp10) = __w246a_sig_round(digits, scale, prec)
+    if (exp10 < -4 || exp10 >= prec) {
+        return __w246a_strip_sci(__w246a_sci_from(sig, exp10, prec - 1, upper))
+    }
+    let q = prec - 1 - exp10
+    return __w246a_strip_frac(__w246a_fixed(digits, scale, q))
+}
+
+/// 解析格式串，返回 (flag, width, precision, spec)，flag/spec 为字符码，
+/// width/precision 缺省 -1。非法格式抛 IllegalArgumentException（与官方同消息）。
+func __w246a_parse_float_fmt(fmt: String): (Int64, Int64, Int64, Int64) {
+    let n = Int64(fmt.size)
+    if (n == 0) { return (0, -1, -1, 0) }
+    var flag: Int64 = 0
+    let c0 = Int64(fmt[0])
+    if (c0 == 45 || c0 == 43 || c0 == 35 || c0 == 48) { flag = c0 }
+    var i: Int64 = 0
+    if (flag != 0) {
+        if (n == 1) { return (flag, -1, -1, 0) }
+        i = 1
+    }
+    var width: Int64 = -1
+    let c1 = Int64(fmt[i])
+    if (c1 >= 49 && c1 <= 57) {
+        var w: Int64 = 0
+        while (i < n) {
+            let c = Int64(fmt[i])
+            if (c < 48 || c > 57) { break }
+            w = w * 10 + (c - 48)
+            i = i + 1
+        }
+        width = w
+        if (width > 100000) {
+            throw IllegalArgumentException("Format width " + width.toString() +
+                " exceeds maximum allowed value 100000.")
+        }
+    }
+    var precision: Int64 = -1
+    if (i < n && Int64(fmt[i]) == 46) {
+        i = i + 1
+        var p: Int64 = 0
+        var cnt: Int64 = 0
+        while (i < n) {
+            let c = Int64(fmt[i])
+            if (c < 48 || c > 57) { break }
+            p = p * 10 + (c - 48)
+            cnt = cnt + 1
+            i = i + 1
+        }
+        if (cnt == 0) { __w246a_bad_fmt(fmt) }
+        precision = p
+    }
+    var spec: Int64 = 0
+    if (i < n) {
+        let c = Int64(fmt[i])
+        if (c == 101 || c == 69 || c == 103 || c == 71) {
+            spec = c
+            i = i + 1
+        }
+    }
+    if (i != n) { __w246a_bad_fmt(fmt) }
+    return (flag, width, precision, spec)
+}
+
+func __w246a_bad_fmt(fmt: String): Unit {
+    throw IllegalArgumentException("Wrong format string '" + __w246a_escape_fmt(fmt) + "' for 'float' type.")
+}
+
+func __w246a_escape_fmt(fmt: String): String {
+    var out = ""
+    var i: Int64 = 0
+    while (i < fmt.size) {
+        let c = Int64(fmt[i])
+        if (c == 9) { out = out + "\\t" }
+        else if (c == 8) { out = out + "\\b" }
+        else if (c == 13) { out = out + "\\r" }
+        else if (c == 10) { out = out + "\\n" }
+        else if (c == 12) { out = out + "\\f" }
+        else if (c == 11) { out = out + "\\v" }
+        else if (c == 0) { out = out + "\\0" }
+        else { out = out + fmt[i..i + 1] }
+        i = i + 1
+    }
+    return out
+}
+
+func __w246a_pad(s: String, width: Int64, minus: Bool): String {
+    let sp = width - Int64(s.size)
+    if (sp <= 0) { return s }
+    // 填充用空格。
+    var spaces = ""
+    var i: Int64 = 0
+    while (i < sp) { spaces = spaces + " "; i = i + 1 }
+    if (minus) { return s + spaces }
+    return spaces + s
+}
+
+/// 完整浮点格式化（对应官方 FormatSpecifier.fmtFloat）。
+func __w246a_float_fmt(x: Float64, fmt: String): String {
+    let (flag, width, precision, spec) = __w246a_parse_float_fmt(fmt)
+    if (precision > 350) {
+        throw IllegalArgumentException("Format precision " + precision.toString() +
+            " exceeds maximum allowed value 350.")
+    }
+    if (__w242_isnan(x)) {
+        var s = "nan"
+        if (flag == 43) { s = "+" + s }
+        return __w246a_pad(s, width, flag == 45)
+    }
+    var negative = ((x.toBits() >> 63) != 0)
+    var body = ""
+    if (__w242_isinf(x)) {
+        body = "inf"
+    } else {
+        let (digits, scale) = __w246a_f64_exact(x)
+        var prec = precision
+        if (precision < 0) { prec = 6 }
+        if (spec == 103) {
+            body = __w246a_general(digits, scale, prec, false)
+        } else if (spec == 71) {
+            body = __w246a_general(digits, scale, prec, true)
+        } else if (spec == 101) {
+            let (sig, exp10) = __w246a_sig_round(digits, scale, prec + 1)
+            body = __w246a_sci_from(sig, exp10, prec, false)
+        } else if (spec == 69) {
+            let (sig, exp10) = __w246a_sig_round(digits, scale, prec + 1)
+            body = __w246a_sci_from(sig, exp10, prec, true)
+        } else {
+            body = __w246a_fixed(digits, scale, prec)
+        }
+    }
+    var prefix = ""
+    if (flag == 43 && !negative) { prefix = "+" }
+    if (flag == 48) {
+        var sp = width - Int64(body.size)
+        if (negative) { sp = sp - 1 }
+        if (sp > 0) {
+            var z = ""
+            var i: Int64 = 0
+            while (i < sp) { z = z + "0"; i = i + 1 }
+            prefix = z
+        }
+    }
+    var val = prefix + body
+    if (negative) { val = "-" + val }
+    return __w246a_pad(val, width, flag == 45)
+}
+
+func __w246a_to_string(d: Decimal): String {
+    if (d.scale == 0) { return d.value.toString() }
+    let u = d.value.toString()
+    if (d.scale < 0) {
+        if (d.sign == 0) { return "0" }
+        return u + __w246a_zeros(0 - Int64(d.scale))
+    }
+    let dpi = d.precision - Int64(d.scale)
+    if (dpi == 0) {
+        if (Int64(u[0]) == 45) {
+            return "-0." + u[1..u.size]
+        }
+        return "0." + u
+    }
+    if (dpi > 0) {
+        if (Int64(u[0]) == 45) {
+            return u[0..dpi + 1] + "." + u[dpi + 1..u.size]
+        }
+        return u[0..dpi] + "." + u[dpi..u.size]
+    }
+    let zc = 0 - dpi
+    if (Int64(u[0]) == 45) {
+        return "-0." + __w246a_zeros(zc) + u[1..u.size]
+    }
+    return "0." + __w246a_zeros(zc) + u
+}
+
+func __w246a_sci(d: Decimal): String {
+    let dig = __w246a_abs_str(d.value)
+    let exponent = d.precision - 1 - Int64(d.scale)
+    let sb = StringBuilder()
+    if (d.sign < 0) { sb.append("-") }
+    sb.append(dig[0..1])
+    if (d.precision > 1) {
+        sb.append(".")
+        sb.append(dig[1..dig.size])
+    }
+    sb.append("E")
+    sb.append(exponent.toString())
+    return sb.toString()
+}
+
+func __w246a_eng(d: Decimal): String {
+    let dig = __w246a_abs_str(d.value)
+    var resultExponent = d.precision - 1 - Int64(d.scale)
+    var sd = resultExponent % 3
+    if (sd < 0) { sd = sd + 3 }
+    resultExponent = resultExponent - sd
+    sd = sd + 1
+    let sb = StringBuilder()
+    if (d.sign < 0) { sb.append("-") }
+    if (d.sign == 0) {
+        if (sd == 1) {
+            sb.append("0")
+        } else if (sd == 2) {
+            sb.append("0.00")
+            resultExponent = resultExponent + 3
+        } else if (sd == 3) {
+            sb.append("0.0")
+            resultExponent = resultExponent + 3
+        } else {
+            throw IllegalArgumentException("Unexpected significant digit value: " + sd.toString() + ".")
+        }
+    } else if (sd > d.precision) {
+        sb.append(dig)
+        var k: Int64 = 0
+        while (k < sd - d.precision) { sb.append("0"); k = k + 1 }
+    } else {
+        sb.append(dig[0..sd])
+        if (d.precision > sd) {
+            sb.append(".")
+            sb.append(dig[sd..dig.size])
+        }
+    }
+    sb.append("E")
+    sb.append(resultExponent.toString())
+    return sb.toString()
+}
+
+func __w246a_fmt(d: Decimal, fmt: String): String {
+    return __w246a_float_fmt(__w246a_to_f64(d), fmt)
+}
+
+func __w246a_remove_trailing_zeros(d: Decimal): Decimal {
+    if (d.sign == 0) { return Decimal(__w244a_zero(), 0, 1) }
+    var v = d.value
+    var scl = d.scale
+    let ten = __w246a_ten_pow(1)
+    while (__w244a_cmp(v.mag, ten.mag) >= 0) {
+        if (__w246a_is_odd(v)) { break }
+        let (q, r) = v.quoAndRem(ten)
+        if (r.sign != 0) { break }
+        v = q
+        scl = __w246a_chk_i32(Int64(scl) - 1)
+    }
+    return Decimal(v, scl, __w246a_num_digits(v))
+}
+
+func __w246a_scale_unit(d: Decimal): Decimal {
+    return Decimal(__w244a_one(), d.scale, 1)
+}
+
+func __w246a_is_integer(d: Decimal): Bool {
+    if (d.sign == 0 || d.scale <= 0) { return true }
+    var unscaledValue = d.value
+    var scl = d.scale
+    let ten = __w246a_ten_pow(1)
+    while (scl > 0) {
+        if (d.value.testBit(0)) { return false }
+        let (q, r) = unscaledValue.quoAndRem(ten)
+        if (r.sign != 0) { return false }
+        unscaledValue = q
+        scl = scl - 1
+    }
+    return true
+}
+
+// ── Decimal 类 ────────────────────────────────────────────────────────
+
+class Decimal <: Comparable<Decimal> & Equatable<Decimal> & Hashable & ToString {
+    public let value: BigInt
+    public let scale: Int32
+    public let precision: Int64
+    public let sign: Int64
+
+    init(v: BigInt, sc: Int32, pr: Int64) {
+        this.value = v
+        this.scale = sc
+        this.precision = pr
+        this.sign = v.sign
+    }
+
+    init(val: BigInt) {
+        this.value = val
+        this.scale = 0
+        this.precision = __w246a_num_digits(val)
+        this.sign = val.sign
+    }
+
+    init(val: BigInt, scale: Int32) {
+        this.value = val
+        this.scale = scale
+        this.precision = __w246a_num_digits(val)
+        this.sign = val.sign
+    }
+
+    init(val: String) {
+        let d = __w246a_parse(val)
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: Int8) {
+        let d = __w246a_dec_from_i64(Int64(val))
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: Int16) {
+        let d = __w246a_dec_from_i64(Int64(val))
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: Int32) {
+        let d = __w246a_dec_from_i64(Int64(val))
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: Int64) {
+        let d = __w246a_dec_from_i64(val)
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: IntNative) {
+        let d = __w246a_dec_from_i64(Int64(val))
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: UInt8) {
+        let d = __w246a_dec_from_u64(UInt64(val))
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: UInt16) {
+        let d = __w246a_dec_from_u64(UInt64(val))
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: UInt32) {
+        let d = __w246a_dec_from_u64(UInt64(val))
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: UInt64) {
+        let d = __w246a_dec_from_u64(val)
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: UIntNative) {
+        let d = __w246a_dec_from_u64(UInt64(val))
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: Float16) {
+        let d = __w246a_dec_from_f64(Float64(val))
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: Float32) {
+        let d = __w246a_dec_from_f64(Float64(val))
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    init(val: Float64) {
+        let d = __w246a_dec_from_f64(val)
+        this.value = d.value
+        this.scale = d.scale
+        this.precision = d.precision
+        this.sign = d.sign
+    }
+
+    public static func parse(value: String): Decimal {
+        return __w246a_parse(value)
+    }
+
+    public static func tryParse(value: String): ?Decimal {
+        try {
+            return Some(__w246a_parse(value))
+        } catch (e: Exception) {
+            return None
+        }
+    }
+
+    public func toString(): String {
+        return __w246a_to_string(this)
+    }
+
+    public func hashCode(): Int64 {
+        return __w246a_hash(this)
+    }
+
+    public func compare(d: Decimal): Ordering {
+        let c = __w246a_compare(this, d)
+        if (c < 0) { return Ordering.LT }
+        if (c > 0) { return Ordering.GT }
+        return Ordering.EQ
+    }
+
+    public operator func ==(d: Decimal): Bool {
+        return __w246a_compare(this, d) == 0
+    }
+
+    public operator func !=(d: Decimal): Bool {
+        return __w246a_compare(this, d) != 0
+    }
+
+    public operator func <(d: Decimal): Bool {
+        return __w246a_compare(this, d) < 0
+    }
+
+    public operator func <=(d: Decimal): Bool {
+        return __w246a_compare(this, d) <= 0
+    }
+
+    public operator func >(d: Decimal): Bool {
+        return __w246a_compare(this, d) > 0
+    }
+
+    public operator func >=(d: Decimal): Bool {
+        return __w246a_compare(this, d) >= 0
+    }
+
+    public operator func +(d: Decimal): Decimal {
+        return __w246a_add(this, d)
+    }
+
+    public operator func -(d: Decimal): Decimal {
+        return __w246a_sub(this, d)
+    }
+
+    public operator func *(d: Decimal): Decimal {
+        return __w246a_mul(this, d)
+    }
+
+    public operator func /(d: Decimal): Decimal {
+        return __w246a_div_ctx(this, d, RoundingMode.HalfEven)
+    }
+
+    public operator func -(): Decimal {
+        return __w246a_neg(this)
+    }
+
+    public operator func **(n: Int64): Decimal {
+        return __w246a_pow(this, n)
+    }
+
+    public func divWithPrecision(d: Decimal, precision: Int64, roundingMode!: RoundingMode = RoundingMode.HalfEven): Decimal {
+        return __w246a_div_prec(this, d, precision, roundingMode)
+    }
+
+    public func divAndMod(d: Decimal): (BigInt, Decimal) {
+        return __w246a_div_and_mod(this, d)
+    }
+
+    public func divAndRem(d: Decimal): (BigInt, Decimal) {
+        return __w246a_div_and_mod(this, d)
+    }
+
+    public func shiftPoint(n: Int32): Decimal {
+        if (n == 0) { return this }
+        let reScale = __w246a_chk_i32(Int64(this.scale) + Int64(n))
+        if (this.sign == 0 && reScale <= 0) {
+            return Decimal(BigInt.parse("0"), 0, 1)
+        }
+        return Decimal(this.value, reScale, this.precision)
+    }
+
+    public func roundWithPrecision(precision: Int64, roundingMode!: RoundingMode = RoundingMode.HalfEven): Decimal {
+        return __w246a_round_dec(this, precision, roundingMode)
+    }
+
+    public func powWithPrecision(n: Int64, precision: Int64, roundingMode!: RoundingMode = RoundingMode.HalfEven): Decimal {
+        return __w246a_pow_prec(this, n, precision, roundingMode)
+    }
+
+    public func sqrtWithPrecision(precision: Int64, roundingMode!: RoundingMode = RoundingMode.HalfEven): Decimal {
+        return __w246a_sqrt_prec(this, precision, roundingMode)
+    }
+
+    public func reScale(newScale: Int32, roundingMode!: RoundingMode = RoundingMode.HalfEven): Decimal {
+        return __w246a_rescale(this, newScale, roundingMode)
+    }
+
+    public func removeTrailingZeros(): Decimal {
+        return __w246a_remove_trailing_zeros(this)
+    }
+
+    public func scaleUnit(): Decimal {
+        return __w246a_scale_unit(this)
+    }
+
+    public func isInteger(): Bool {
+        return __w246a_is_integer(this)
+    }
+
+    public func toBigInt(): BigInt {
+        return __w246a_to_bigint(this)
+    }
+
+    public func toInt8(overflowHandling!: OverflowStrategy = OverflowStrategy.Throwing): Int8 {
+        if (this.sign == 0 || Int64(this.scale) >= this.precision || this.scale <= -8) { return 0 }
+        return __w246a_to_bigint(this).toInt8(overflowHandling: overflowHandling)
+    }
+
+    public func toInt16(overflowHandling!: OverflowStrategy = OverflowStrategy.Throwing): Int16 {
+        if (this.sign == 0 || Int64(this.scale) >= this.precision || this.scale <= -16) { return 0 }
+        return __w246a_to_bigint(this).toInt16(overflowHandling: overflowHandling)
+    }
+
+    public func toInt32(overflowHandling!: OverflowStrategy = OverflowStrategy.Throwing): Int32 {
+        if (this.sign == 0 || Int64(this.scale) >= this.precision || this.scale <= -32) { return 0 }
+        return __w246a_to_bigint(this).toInt32(overflowHandling: overflowHandling)
+    }
+
+    public func toInt64(overflowHandling!: OverflowStrategy = OverflowStrategy.Throwing): Int64 {
+        if (this.sign == 0 || Int64(this.scale) >= this.precision || this.scale <= -64) { return 0 }
+        return __w246a_to_bigint(this).toInt64(overflowHandling: overflowHandling)
+    }
+
+    public func toIntNative(overflowHandling!: OverflowStrategy = OverflowStrategy.Throwing): IntNative {
+        if (this.sign == 0 || Int64(this.scale) >= this.precision || this.scale <= -64) { return 0 }
+        return __w246a_to_bigint(this).toIntNative(overflowHandling: overflowHandling)
+    }
+
+    public func toUInt8(overflowHandling!: OverflowStrategy = OverflowStrategy.Throwing): UInt8 {
+        if (this.sign == 0 || Int64(this.scale) >= this.precision || this.scale <= -8) { return 0 }
+        return __w246a_to_bigint(this).toUInt8(overflowHandling: overflowHandling)
+    }
+
+    public func toUInt16(overflowHandling!: OverflowStrategy = OverflowStrategy.Throwing): UInt16 {
+        if (this.sign == 0 || Int64(this.scale) >= this.precision || this.scale <= -16) { return 0 }
+        return __w246a_to_bigint(this).toUInt16(overflowHandling: overflowHandling)
+    }
+
+    public func toUInt32(overflowHandling!: OverflowStrategy = OverflowStrategy.Throwing): UInt32 {
+        if (this.sign == 0 || Int64(this.scale) >= this.precision || this.scale <= -32) { return 0 }
+        return __w246a_to_bigint(this).toUInt32(overflowHandling: overflowHandling)
+    }
+
+    public func toUInt64(overflowHandling!: OverflowStrategy = OverflowStrategy.Throwing): UInt64 {
+        if (this.sign == 0 || Int64(this.scale) >= this.precision || this.scale <= -64) { return 0 }
+        return __w246a_to_bigint(this).toUInt64(overflowHandling: overflowHandling)
+    }
+
+    public func toUIntNative(overflowHandling!: OverflowStrategy = OverflowStrategy.Throwing): UIntNative {
+        if (this.sign == 0 || Int64(this.scale) >= this.precision || this.scale <= -64) { return 0 }
+        return __w246a_to_bigint(this).toUIntNative(overflowHandling: overflowHandling)
+    }
+
+    public func toFloat16(): Float16 {
+        return Float16(__w246a_to_f64(this))
+    }
+
+    public func toFloat32(): Float32 {
+        return Float32(__w246a_to_f64(this))
+    }
+
+    public func toFloat64(): Float64 {
+        return __w246a_to_f64(this)
+    }
+
+    public func toEngString(): String {
+        return __w246a_eng(this)
+    }
+
+    public func toSciString(): String {
+        return __w246a_sci(this)
+    }
+
+    public func format(fmt: String): String {
+        return __w246a_fmt(this, fmt)
+    }
+}

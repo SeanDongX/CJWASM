@@ -6432,20 +6432,32 @@ impl<'a> LoweringContext<'a> {
     pub(crate) fn expr_static_ast_ty(&self, e: &Expr) -> Option<Type> {
         match e {
             // w244a：`sqrt(BigInt)` / `abs(BigInt)` / `min|max(BigInt, ..)` 的静态
-            // 类型是 BigInt。内建数值表把这些名字记为标量返回，链式 `.toString()`
-            // 会把 BigInt 指针按 f64 文本化（得到一堆无意义的浮点值）。
+            // 类型是 BigInt。w246a：`sqrt/abs/round(Decimal, ..)` 同理是 Decimal。
+            // 内建数值表把这些名字记为标量返回，链式 `.toString()` 会把类指针
+            // 按 f64 文本化（得到一堆无意义的浮点值）。
             Expr::Call { name, args, named_args, .. }
-                if (name == "sqrt" || name == "abs" || name == "min" || name == "max")
+                if (name == "sqrt" || name == "abs" || name == "min" || name == "max"
+                    || name == "round")
                     && !args.is_empty()
-                    && named_args.is_empty()
-                    && self.bigint_prelude_present() =>
+                    && (named_args.is_empty() || name == "round")
+                    && (self.bigint_prelude_present() || self.decimal_prelude_present()) =>
             {
                 if name == "sqrt" || name == "abs" {
                     if args.len() == 1 {
-                        if let Some(Type::Struct(n, _)) = self.w244a_arg_ty(&args[0]) {
-                            if n == "BigInt" {
-                                return Some(Type::Struct("BigInt".to_string(), vec![]));
+                        if let Some(Type::Struct(n, _)) =
+                            self.w246a_expr_static_ty(&args[0]).map(Self::w246a_deref_opt)
+                        {
+                            if n == "BigInt" || n == "Decimal" {
+                                return Some(Type::Struct(n, vec![]));
                             }
+                        }
+                    }
+                } else if name == "round" {
+                    if let Some(Type::Struct(n, _)) =
+                        self.w246a_expr_static_ty(&args[0]).map(Self::w246a_deref_opt)
+                    {
+                        if n == "Decimal" {
+                            return Some(Type::Struct("Decimal".to_string(), vec![]));
                         }
                     }
                 } else {
@@ -10849,6 +10861,58 @@ impl<'a> LoweringContext<'a> {
                         return Ok(e);
                     }
                 }
+                // w246a：std.math.numeric.Decimal 构造调用按实参静态类型精确分派。
+                if name == "Decimal" {
+                    if let Some(e) = self.try_lower_decimal_ctor(args, named_args)? {
+                        return Ok(e);
+                    }
+                }
+                // w246a：`sqrt(Decimal)` / `abs(Decimal)` / `round(Decimal, roundingMode:)`
+                // 走注入助手（内建同名数值分派不识别 Decimal 接收者）。
+                {
+                    use crate::ast::Type as T;
+                    let dec_arg = args
+                        .first()
+                        .and_then(|a| self.w246a_expr_static_ty(a))
+                        .map(Self::w246a_deref_opt)
+                        .map_or(false, |t| matches!(t, T::Struct(n, _) if n == "Decimal"));
+                    if dec_arg && self.decimal_prelude_present() {
+                        if (name == "sqrt" || name == "abs") && args.len() == 1 && named_args.is_empty() {
+                            let helper = if name == "sqrt" { "__w246a_sqrt0" } else { "__w246a_dec_abs" };
+                            if let Some(&fi) = self.func_indices.get(helper) {
+                                let a = self.lower_expr(&args[0])?;
+                                let a = self.insert_cast_if_needed(a, ValType::I32);
+                                return Ok(CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx: fi, args: vec![a] },
+                                    crate::ast::Type::Struct("Decimal".to_string(), vec![]),
+                                    ValType::I32,
+                                ));
+                            }
+                        }
+                        if name == "round" && args.len() == 1 {
+                            if let Some(&fi) = self.func_indices.get("__w246a_round_fn") {
+                                let a = self.lower_expr(&args[0])?;
+                                let a = self.insert_cast_if_needed(a, ValType::I32);
+                                let rm = if named_args.len() == 1 && named_args[0].0 == "roundingMode" {
+                                    let v = self.lower_expr(&named_args[0].1)?;
+                                    self.insert_cast_if_needed(v, ValType::I32)
+                                } else {
+                                    // RoundingMode.HalfEven 的判别值
+                                    CHIRExpr::new(
+                                        CHIRExprKind::Integer(3),
+                                        crate::ast::Type::Int32,
+                                        ValType::I32,
+                                    )
+                                };
+                                return Ok(CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx: fi, args: vec![a, rm] },
+                                    crate::ast::Type::Struct("Decimal".to_string(), vec![]),
+                                    ValType::I32,
+                                ));
+                            }
+                        }
+                    }
+                }
                 // w244a：`sqrt(BigInt)` / `abs(BigInt)` 走注入助手（这两个名字
                 // 的其它重载由下方内建数值分派处理，故仅在名字未被用户声明时接管）。
                 if (name == "sqrt" || name == "abs")
@@ -14062,32 +14126,113 @@ impl<'a> LoweringContext<'a> {
                         };
                         let mut call_args = vec![receiver_chir];
 
-                        // 普通参数（带类型对齐）
-                        for (i, arg) in args.iter().enumerate() {
-                            let mut arg_chir =
-                                self.lower_expr_expected(arg, param_ast_tys.get(i + 1))?;
-                            // w66b：形参为 Any 且实参非 Any 时装箱。
-                            if let Some(pt) = param_ast_tys.get(i + 1) {
-                                arg_chir = self.coerce_value_to_any(arg_chir, Some(pt));
+                        // w246a：按形参声明序组装实例方法实参——命名实参按名绑定、
+                        // 省略的默认值形参在调用点求值。此前命名实参一律按调用
+                        // 顺序追加、默认值形参未补全（`d.sqrtWithPrecision(1)` 的
+                        // `roundingMode!: HalfEven` 取到 wasm 零值 Ceiling）。
+                        // 仅当形参表可确认（首参 this）且确实存在命名实参或
+                        // 缺省补全时走该路径，其余保持原有位置求值。
+                        let mdefs_opt = {
+                            let mut d = self.func_params.get(mangled_method.as_str()).cloned();
+                            let need = d
+                                .as_ref()
+                                .map_or(true, |dd| dd.first().map_or(true, |p| p.name != "this"));
+                            if need {
+                                d = self
+                                    .func_params
+                                    .get(&format!("{}${}", mangled_method, arity))
+                                    .cloned();
                             }
-                            // param_tys[0] 是 this，所以偏移 1
-                            if let Some(&target_wasm) = param_tys.get(i + 1) {
-                                arg_chir = self.insert_cast_if_needed(arg_chir, target_wasm);
+                            d.filter(|dd| {
+                                dd.first().map_or(false, |p| p.name == "this")
+                                    && (param_ast_tys.is_empty() || dd.len() == param_ast_tys.len())
+                                    && named_args
+                                        .iter()
+                                        .all(|(n, _)| dd.iter().any(|p| &p.name == n))
+                            })
+                        };
+                        let ordered_params = match mdefs_opt {
+                            Some(dd) if !named_args.is_empty() || dd.len() > 1 + args.len() => {
+                                Some(dd)
                             }
-                            call_args.push(arg_chir);
-                        }
-                        // 命名参数
-                        for (j, (_, val)) in named_args.iter().enumerate() {
-                            let param_idx = 1 + args.len() + j;
-                            let mut val_chir =
-                                self.lower_expr_expected(val, param_ast_tys.get(param_idx))?;
-                            if let Some(pt) = param_ast_tys.get(param_idx) {
-                                val_chir = self.coerce_value_to_any(val_chir, Some(pt));
+                            _ => None,
+                        };
+                        if let Some(defs) = ordered_params {
+                            let mut pos = 0usize;
+                            for (idx, p) in defs.iter().enumerate().skip(1) {
+                                let expected = param_ast_tys
+                                    .get(idx)
+                                    .cloned()
+                                    .unwrap_or_else(|| p.ty.clone());
+                                let target_wasm = param_tys.get(idx).copied().unwrap_or_else(|| {
+                                    match &expected {
+                                        crate::ast::Type::Unit | crate::ast::Type::Nothing => {
+                                            ValType::I32
+                                        }
+                                        t => t.to_wasm(),
+                                    }
+                                });
+                                let mut a = if let Some((_, e)) =
+                                    named_args.iter().find(|(n, _)| n == &p.name)
+                                {
+                                    self.lower_expr_expected(e, Some(&expected))?
+                                } else if !p.is_named && pos < args.len() {
+                                    let ac =
+                                        self.lower_expr_expected(&args[pos], Some(&expected))?;
+                                    pos += 1;
+                                    ac
+                                } else if let Some(def_expr) = &p.default {
+                                    self.lower_default_param_expr(
+                                        def_expr,
+                                        &defs,
+                                        &mut call_args,
+                                        matches!(expected, crate::ast::Type::Float16)
+                                            .then_some(&expected),
+                                    )?
+                                } else {
+                                    CHIRExpr::new(
+                                        CHIRExprKind::Nop,
+                                        expected.clone(),
+                                        target_wasm,
+                                    )
+                                };
+                                a = self.coerce_value_to_any(a, Some(&expected));
+                                a = self.insert_cast_if_needed(a, target_wasm);
+                                call_args.push(a);
                             }
-                            if let Some(&target_wasm) = param_tys.get(param_idx) {
-                                val_chir = self.insert_cast_if_needed(val_chir, target_wasm);
+                            // 多余位置实参（重载决议异常时保守保留）。
+                            while pos < args.len() {
+                                call_args.push(self.lower_expr(&args[pos])?);
+                                pos += 1;
                             }
-                            call_args.push(val_chir);
+                        } else {
+                            // 普通参数（带类型对齐）
+                            for (i, arg) in args.iter().enumerate() {
+                                let mut arg_chir =
+                                    self.lower_expr_expected(arg, param_ast_tys.get(i + 1))?;
+                                // w66b：形参为 Any 且实参非 Any 时装箱。
+                                if let Some(pt) = param_ast_tys.get(i + 1) {
+                                    arg_chir = self.coerce_value_to_any(arg_chir, Some(pt));
+                                }
+                                // param_tys[0] 是 this，所以偏移 1
+                                if let Some(&target_wasm) = param_tys.get(i + 1) {
+                                    arg_chir = self.insert_cast_if_needed(arg_chir, target_wasm);
+                                }
+                                call_args.push(arg_chir);
+                            }
+                            // 命名参数
+                            for (j, (_, val)) in named_args.iter().enumerate() {
+                                let param_idx = 1 + args.len() + j;
+                                let mut val_chir =
+                                    self.lower_expr_expected(val, param_ast_tys.get(param_idx))?;
+                                if let Some(pt) = param_ast_tys.get(param_idx) {
+                                    val_chir = self.coerce_value_to_any(val_chir, Some(pt));
+                                }
+                                if let Some(&target_wasm) = param_tys.get(param_idx) {
+                                    val_chir = self.insert_cast_if_needed(val_chir, target_wasm);
+                                }
+                                call_args.push(val_chir);
+                            }
                         }
 
                         let (ret_ty, ret_wasm) = match &resolved_method_ret {
@@ -16057,6 +16202,12 @@ impl<'a> LoweringContext<'a> {
                 // 同样按实参静态类型精确分派。
                 if name == "BigInt" {
                     if let Some(e) = self.try_lower_bigint_ctor(args, named_args)? {
+                        return Ok(e);
+                    }
+                }
+                // w246a：Decimal 构造调用同 BigInt，按实参静态类型精确分派。
+                if name == "Decimal" {
+                    if let Some(e) = self.try_lower_decimal_ctor(args, named_args)? {
                         return Ok(e);
                     }
                 }
@@ -59272,6 +59423,136 @@ impl<'a> LoweringContext<'a> {
         Ok(None)
     }
 
+    /// w246a：Decimal 注入是否生效（以其位数助手存在为准）。
+    fn decimal_prelude_present(&self) -> bool {
+        self.func_indices.contains_key("__w246a_num_digits")
+            || self.func_indices.contains_key("__w246a_num_digits$1")
+    }
+
+    /// w246a：Decimal 构造调用（`Decimal(s)` / `Decimal(i)` / `Decimal(f)` /
+    /// `Decimal(bigint)` / `Decimal(bigint, scale)`）按实参静态类型精确分派到
+    /// 注入助手。构造重载决议只按整型族相容选择候选，无法区分 Int8/Int64 等
+    /// 同名 1 参构造，故在此确定性分派。3 参形态是内部构造，交回通用路径。
+    fn try_lower_decimal_ctor(
+        &mut self,
+        args: &[Expr],
+        named_args: &[(String, Expr)],
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::Type as T;
+        if !self.decimal_prelude_present() || !named_args.is_empty() {
+            return Ok(None);
+        }
+        let ret_ty = T::Struct("Decimal".to_string(), vec![]);
+        let call_helper = |slf: &mut Self, fname: &str, cargs: Vec<CHIRExpr>| -> Option<CHIRExpr> {
+            let fi = slf.func_indices.get(fname).copied()?;
+            Some(CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: fi, args: cargs },
+                ret_ty.clone(),
+                ValType::I32,
+            ))
+        };
+        if args.len() == 1 {
+            let t = self
+                .w246a_expr_static_ty(&args[0])
+                .map(Self::w246a_deref_opt);
+            match t {
+                Some(T::String) => {
+                    let a = self.lower_expr_expected(&args[0], Some(&T::String))?;
+                    let a = self.insert_cast_if_needed(a, ValType::I32);
+                    return Ok(call_helper(self, "__w246a_dec_from_string", vec![a]));
+                }
+                Some(T::Float16) | Some(T::Float32) | Some(T::Float64) => {
+                    let a = self.lower_expr_expected(&args[0], Some(&T::Float64))?;
+                    let a = self.insert_cast_if_needed(a, ValType::F64);
+                    return Ok(call_helper(self, "__w246a_dec_from_f64", vec![a]));
+                }
+                Some(T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::IntNative) => {
+                    let a = self.lower_expr_expected(&args[0], Some(&T::Int64))?;
+                    let a = self.insert_cast_if_needed(a, ValType::I64);
+                    return Ok(call_helper(self, "__w246a_dec_from_i64", vec![a]));
+                }
+                Some(
+                    T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 | T::UIntNative,
+                ) => {
+                    let a = self.lower_expr_expected(&args[0], Some(&T::UInt64))?;
+                    let a = self.insert_cast_if_needed(a, ValType::I64);
+                    return Ok(call_helper(self, "__w246a_dec_from_u64", vec![a]));
+                }
+                Some(T::Struct(ref n, _)) if n == "BigInt" => {
+                    let a = self.lower_expr(&args[0])?;
+                    let a = self.insert_cast_if_needed(a, ValType::I32);
+                    return Ok(call_helper(self, "__w246a_dec_from_bigint", vec![a]));
+                }
+                _ => {}
+            }
+            return Ok(None);
+        }
+        if args.len() == 2 {
+            if let Some(T::Struct(ref n, _)) = self
+                .w246a_expr_static_ty(&args[0])
+                .map(Self::w246a_deref_opt)
+            {
+                if n == "BigInt" {
+                    let a = self.lower_expr(&args[0])?;
+                    let a = self.insert_cast_if_needed(a, ValType::I32);
+                    let s = self.lower_expr_expected(&args[1], Some(&T::Int32))?;
+                    let s = self.insert_cast_if_needed(s, ValType::I32);
+                    return Ok(call_helper(self, "__w246a_dec_from_bigint_scale", vec![a, s]));
+                }
+            }
+            return Ok(None);
+        }
+        Ok(None)
+    }
+
+    /// w246a：表达式静态类型（增强版），用于识别 Decimal 实参的构造形态
+    /// （`Decimal(...)` 构造调用、`Decimal.parse(...)`、结构体/类字段），供
+    /// abs/sqrt/round 自由函数分派与构造重载分派使用。
+    fn w246a_expr_static_ty(&self, e: &Expr) -> Option<crate::ast::Type> {
+        use crate::ast::{Expr as E, Type as T};
+        match e {
+            E::Call { name, .. } | E::ConstructorCall { name, .. } if name == "Decimal" => {
+                return Some(T::Struct("Decimal".to_string(), vec![]));
+            }
+            E::MethodCall { object, method, args, .. } => {
+                if method == "parse" && args.len() == 1 {
+                    if let E::Var(n) = object.as_ref() {
+                        if n == "Decimal" {
+                            return Some(T::Struct("Decimal".to_string(), vec![]));
+                        }
+                    }
+                }
+            }
+            E::Field { object, field } => {
+                if let Some(T::Struct(cn, _)) = self.w246a_expr_static_ty(object) {
+                    if let Some(fs) = self.class_field_info.get(&cn) {
+                        if let Some((_, ft)) = fs.get(field) {
+                            return Some(ft.clone());
+                        }
+                    }
+                    if let Some(fs) = self.type_ctx.struct_fields.get(&cn) {
+                        if let Some(ft) = fs.get(field) {
+                            return Some(ft.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.w244a_arg_ty(e)
+    }
+
+    /// w246a：`(e as T) ?? throw ...` 等表达式的静态类型可能被推断成 Option<T>；
+    /// 构造分派按解包后的载荷类型判断。
+    fn w246a_deref_opt(t: crate::ast::Type) -> crate::ast::Type {
+        use crate::ast::Type as T;
+        match t {
+            T::Option(inner) => *inner,
+            T::Struct(n, mut a) if n == "Option" && a.len() == 1 => a.remove(0),
+            other => other,
+        }
+    }
+
     /// w242a：std.math 数值接口对基础类型/BigInt/Decimal 的成员关系（cjc 语义）。
     fn math_iface_is(subj: &crate::ast::Type, iface: &str) -> Option<bool> {
         use crate::ast::Type;
@@ -62795,6 +63076,48 @@ impl<'a> LoweringContext<'a> {
         is_last: bool,
         result_local: &Option<(u32, Type, ValType)>,
     ) -> Result<Vec<crate::chir::CHIRStmt>, String> {
+        // w246a：try 体逐语句降低时绕过 lower_stmts_to_block 的解构展开，
+        // `let (a,b)=f()` / struct/enum 模式声明此前整体丢弃（绑定既是 0 值，
+        // 源表达式的副作用也丢失）。LLT decimal test_init 的
+        // `try { let (decimal, _) = getDecimalAndInputStr(...) }` 因此得到空串。
+        match stmt {
+            crate::ast::Stmt::Let { pattern: crate::ast::Pattern::Tuple(pats), value, .. }
+            | crate::ast::Stmt::Var { pattern: crate::ast::Pattern::Tuple(pats), value, .. } => {
+                let value_chir = self.lower_expr(value)?;
+                let tuple_ty = self
+                    .type_ctx
+                    .infer_expr(value)
+                    .unwrap_or_else(|_| value_chir.ty.clone());
+                return self.lower_tuple_deconstruction(pats, &tuple_ty, value_chir);
+            }
+            crate::ast::Stmt::Let {
+                pattern: crate::ast::Pattern::Struct { name, fields },
+                value,
+                ..
+            }
+            | crate::ast::Stmt::Var {
+                pattern: crate::ast::Pattern::Struct { name, fields },
+                value,
+                ..
+            } => {
+                let value_chir = self.lower_expr(value)?;
+                return self.lower_struct_deconstruction(name, fields, value_chir);
+            }
+            crate::ast::Stmt::Let {
+                pattern: pat @ crate::ast::Pattern::Variant { .. },
+                value,
+                ..
+            }
+            | crate::ast::Stmt::Var {
+                pattern: pat @ crate::ast::Pattern::Variant { .. },
+                value,
+                ..
+            } => {
+                let value_chir = self.lower_expr(value)?;
+                return self.lower_variant_deconstruction(pat, value_chir);
+            }
+            _ => {}
+        }
         if is_last && result_local.is_some() && stmt_value_ty(self.type_ctx, stmt).is_some() {
             if let (Some((rl, _, rw)), crate::ast::Stmt::Expr(e)) = (result_local, stmt) {
                 let raw = self.lower_expr(e)?;
