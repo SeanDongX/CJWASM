@@ -26378,14 +26378,19 @@ impl<'a> LoweringContext<'a> {
                             let inner = self.lower_expr(object)?;
                             let inner = self.insert_cast_if_needed(inner, ValType::F64);
                             let fmt_arg = self.lower_expr(&args[0])?;
-                            let fmt_arg = self.insert_cast_if_needed(fmt_arg, ValType::I32);
+                            // G8：String 实参与结果的 wasm 类型随 GC 串表示
+                            //（GC=ref，线性/经典=i32）。此前硬编码 i32，在 GC
+                            // String 开启的程序里把返回的 ref 当线性指针 i32.store
+                            // → wasmtime "expected i32, found (ref null $type)"。
+                            let str_w = self.str_val_ty();
+                            let fmt_arg = self.insert_cast_if_needed(fmt_arg, str_w);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call {
                                     func_idx: fi,
                                     args: vec![inner, fmt_arg],
                                 },
                                 Type::String,
-                                ValType::I32,
+                                str_w,
                             )));
                         }
                         }
@@ -26430,10 +26435,11 @@ impl<'a> LoweringContext<'a> {
                                     Type::Int64,
                                     ValType::I64,
                                 );
+                                // G8：结果 wasm 类型随 GC 串表示（见上方 w246a 分支注记）。
                                 return Ok(Some(CHIRExpr::new(
                                     CHIRExprKind::Call { func_idx: fi, args: vec![inner, p] },
                                     Type::String,
-                                    ValType::I32,
+                                    self.str_val_ty(),
                                 )));
                             }
                             let inner = self.lower_expr(object)?;
