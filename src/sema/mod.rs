@@ -19917,6 +19917,13 @@ fn local_var_types_full(params: &[Param], body: &[Stmt]) -> HashMap<String, Type
                 | Stmt::For { body, .. }
                 | Stmt::DoWhile { body, .. }
                 | Stmt::WhileLet { body, .. } => walk(body, map, conflicts),
+                Stmt::Expr(e) => {
+                    // try/catch 的捕获变量与同名局部绑定类型不同：记入冲突，
+                    // 该名字从表里移除（保守放行，避免按外层类型误判）。
+                    if let Expr::TryBlock { catch_var: Some(n), .. } = e {
+                        conflicts.insert(n.clone());
+                    }
+                }
                 _ => {}
             }
         }
