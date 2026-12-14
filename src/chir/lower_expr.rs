@@ -23786,6 +23786,42 @@ impl<'a> LoweringContext<'a> {
                         )));
                     }
                     "format" if args.len() == 1 => {
+                        // w247a：导入 std.math（注入 Decimal 格式化引擎）时，把
+                        // Float64/Float32/Float16 的 format 交给前奏的完整格式化
+                        // 引擎（宽度、+、0、-、e/E、g/G 与非法规格消息均与 cjc
+                        // 一致）。Float32/Float16 先提升到 Float64 —— 官方
+                        // Float32/Float16.format 的实现即 `Float64(this).format(fmt)`。
+                        // 未导入 std.math 时引擎不存在，保持下方旧的精度说明口径。
+                        // 仅当规格实参确为 String（字面量/插值/可解析为 String 的
+                        // 表达式）时交给引擎，避免把非 String 实参当指针传入。
+                        let spec_is_string = match &args[0] {
+                            Expr::String(_) | Expr::Interpolate(_) => true,
+                            other => matches!(
+                                self.expr_static_ast_ty(other),
+                                Some(crate::ast::Type::String)
+                            ),
+                        };
+                        if spec_is_string {
+                        if let Some(fi) = self
+                            .func_indices
+                            .get("__w246a_float_fmt$2")
+                            .or_else(|| self.func_indices.get("__w246a_float_fmt"))
+                            .copied()
+                        {
+                            let inner = self.lower_expr(object)?;
+                            let inner = self.insert_cast_if_needed(inner, ValType::F64);
+                            let fmt_arg = self.lower_expr(&args[0])?;
+                            let fmt_arg = self.insert_cast_if_needed(fmt_arg, ValType::I32);
+                            return Ok(Some(CHIRExpr::new(
+                                CHIRExprKind::Call {
+                                    func_idx: fi,
+                                    args: vec![inner, fmt_arg],
+                                },
+                                Type::String,
+                                ValType::I32,
+                            )));
+                        }
+                        }
                         // w195a：`format("w.p")` 的精度需生效（cjc：33.3.format('2.1')
                         // → "33.3"）。仅处理纯 `<digits>.<digits>` 规格；其它规格
                         // 保持旧的 toString 口径（不猜测复杂格式语法）。宽度在不
