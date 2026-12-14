@@ -2785,13 +2785,19 @@ fn encode_grouped_aliases(pairs: &[(String, String)]) -> Option<String> {
                             "非命名参数不能有默认值".to_string(),
                         ));
                     }
-                    fields.push(FieldDef { is_const: false, is_static: false, visibility: param_vis,
-                        name: param_name.clone(),
-                        ty,
-                        default,
-                        is_mut: field_is_mut,
-                        decl_kw: true,
-                    });
+                    // w246a：主构造的普通参数（无 let/var）不是成员变量，不生成字段。
+                    // 此前无条件 push 使 `struct S { let a: Int64; S(a: Int64) {...} }`
+                    // 生成重复字段（布局翻倍；LLT decimal 的 InitStruct/RoundStruct
+                    // 全字段读出垃圾），也给无同名字段的普通参数虚增实例字段。
+                    if is_member {
+                        fields.push(FieldDef { is_const: false, is_static: false, visibility: param_vis,
+                            name: param_name.clone(),
+                            ty,
+                            default,
+                            is_mut: field_is_mut,
+                            decl_kw: true,
+                        });
+                    }
                     if param_derive_exclude && is_member {
                         derive_excluded.insert(param_name);
                     }

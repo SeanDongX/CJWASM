@@ -93,6 +93,28 @@ pub fn dedupe_injected_into(
             true
         }
     });
+    // w246a：注入的 Decimal 类同样每份只保留首次出现。
+    let injected_decimal = injected_members.contains(&("Decimal".to_string(), "__class".to_string()));
+    if injected_decimal {
+        program.classes.retain(|c| {
+            if c.name == "Decimal" {
+                seen_members.insert(("Decimal".to_string(), "__class".to_string()))
+            } else {
+                true
+            }
+        });
+    }
+    let injected_rm = injected_members
+        .contains(&("RoundingMode".to_string(), "__enum".to_string()));
+    if injected_rm {
+        program.enums.retain(|e| {
+            if e.name == "RoundingMode" {
+                seen_members.insert(("RoundingMode".to_string(), "__enum".to_string()))
+            } else {
+                true
+            }
+        });
+    }
     // w244a：注入的类/枚举（BigInt / OverflowStrategy）每份只保留首次出现。
     let injected_bigint = injected_members.contains(&("BigInt".to_string(), "__class".to_string()));
     if injected_bigint {
@@ -153,6 +175,7 @@ pub fn is_injected_fn(program: &crate::ast::Program, name: &str) -> bool {
         || name.starts_with("__w241a_")
         || name.starts_with("__w242_")
         || name.starts_with("__w244a_")
+        || name.starts_with("__w246a_")
         || program.attr_meta.math_prelude_fns.contains(name)
 }
 
@@ -167,6 +190,22 @@ fn mentions_bigint(ty: &crate::ast::Type) -> bool {
         T::Function { params, ret } => {
             params.iter().any(mentions_bigint)
                 || ret.as_ref().as_ref().map_or(false, mentions_bigint)
+        }
+        _ => false,
+    }
+}
+
+/// w246a：函数形参类型是否引用了注入的 Decimal 类型（用于用户已声明
+/// Decimal/RoundingMode 时跳过依赖它的注入内容）。
+fn mentions_decimal(ty: &crate::ast::Type) -> bool {
+    use crate::ast::Type as T;
+    match ty {
+        T::Struct(n, args) => n == "Decimal" || args.iter().any(mentions_decimal),
+        T::Array(e) | T::Option(e) | T::VArray(e, _) => mentions_decimal(e),
+        T::Tuple(ts) => ts.iter().any(mentions_decimal),
+        T::Function { params, ret } => {
+            params.iter().any(mentions_decimal)
+                || ret.as_ref().as_ref().map_or(false, mentions_decimal)
         }
         _ => false,
     }
@@ -193,8 +232,14 @@ pub fn install(prog: &mut crate::ast::Program) {
         || prog.structs.iter().any(|s| s.name == "BigInt")
         || prog.enums.iter().any(|e| e.name == "BigInt");
     let user_has_os = prog.enums.iter().any(|e| e.name == "OverflowStrategy");
-    // 用户自定义同名函数优先：从注入集中剔除同名项（内部 __w242_/__w244a_
-    // 助手总是保留）。
+    // w246a：用户自定义 Decimal 或 RoundingMode 时同样跳过注入的 Decimal 实现
+    // （Decimal 的接口签名依赖 RoundingMode，二者任一被占用都跳过整组）。
+    let user_has_decimal = prog.classes.iter().any(|c| c.name == "Decimal")
+        || prog.structs.iter().any(|s| s.name == "Decimal")
+        || prog.enums.iter().any(|e| e.name == "Decimal")
+        || prog.enums.iter().any(|e| e.name == "RoundingMode");
+    // 用户自定义同名函数优先：从注入集中剔除同名项（内部 __w242_/__w244a_/
+    // __w246a_ 助手总是保留）。
     let user_fns: HashSet<String> = prog.functions.iter().map(|f| f.name.clone()).collect();
     let fns: Vec<_> = pre
         .functions
@@ -202,6 +247,7 @@ pub fn install(prog: &mut crate::ast::Program) {
         .filter(|f| {
             f.name.starts_with("__w242_")
                 || f.name.starts_with("__w244a_")
+                || f.name.starts_with("__w246a_")
                 || !user_fns.contains(&f.name)
         })
         .filter(|f| {
@@ -209,16 +255,23 @@ pub fn install(prog: &mut crate::ast::Program) {
                 || !(f.name.starts_with("__w244a_")
                     || f.params.iter().any(|p| mentions_bigint(&p.ty)))
         })
+        .filter(|f| {
+            !user_has_decimal
+                || !(f.name.starts_with("__w246a_")
+                    || f.params.iter().any(|p| mentions_decimal(&p.ty)))
+        })
         .collect();
     let classes: Vec<_> = pre
         .classes
         .into_iter()
         .filter(|c| !(user_has_bigint && c.name == "BigInt"))
+        .filter(|c| !(user_has_decimal && c.name == "Decimal"))
         .collect();
     let enums: Vec<_> = pre
         .enums
         .into_iter()
         .filter(|e| !(user_has_os && e.name == "OverflowStrategy"))
+        .filter(|e| !(user_has_decimal && e.name == "RoundingMode"))
         .collect();
     splice_in(prog, fns, pre.extends, classes, enums);
 }

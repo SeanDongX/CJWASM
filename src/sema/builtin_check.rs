@@ -730,7 +730,8 @@ fn collect_skipped_expr(e: &Expr, skip: &mut HashSet<usize>) {
 
 /// 按需注入的前奏类型：其方法体不做本批检查（其声明仍计入运算符重载清单）。
 const PRELUDE_TYPE_NAMES: &[&str] = &[
-    "BigInt", "OverflowStrategy", "DateTime", "TimeZone", "DateTimeFormat", "Duration",
+    "BigInt", "OverflowStrategy", "Decimal", "RoundingMode",
+    "DateTime", "TimeZone", "DateTimeFormat", "Duration",
     "MonoTime", "Month", "DayOfWeek", "TimeParseException", "InvalidDataException", "Regex",
     "Matcher", "MatchData", "RegexOption", "Position", "RegexException",
 ];
@@ -1603,6 +1604,7 @@ fn builtin_properties(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "Range" => &["start", "end", "step", "hasStart", "hasEnd", "isClosed"],
         "BigInt" => &["sign", "bitLen"],
+        "Decimal" => &["sign", "scale", "precision", "value"],
         _ => return None,
     })
 }
