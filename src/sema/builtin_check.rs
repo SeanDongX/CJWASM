@@ -134,6 +134,44 @@ fn type_label(t: &Type) -> String {
     }
 }
 
+/// w247a：注入式前奏类型的成员信息（统一供成员存在性检查、属性当方法调用
+/// 检查与链式接收者类型推断使用）。
+///
+/// 成员集取「前奏声明本身（program 里的注入类/枚举，封闭）+ 程序对该类型的
+/// extend + 官方源码里的扩展声明（超集，见 `official_prelude_members`）+
+/// 通用成员 + 编译器派发名」。据此既覆盖官方全部公开成员（避免把合法调用误判
+/// 为不存在），又能拒绝 `foo` 这类真正不存在的成员。
+struct PreludeInfo {
+    /// 已启用检查的前奏类型名。
+    types: HashSet<String>,
+    /// 类型名 → 允许成员名集合（方法/属性/字段/枚举变体）。
+    members: HashMap<String, HashSet<String>>,
+    /// 类型名 → 实例属性/字段名 → 声明类型（用于「属性当方法调用」判定）。
+    prop_types: HashMap<String, HashMap<String, Type>>,
+    /// 类型名 → 实例成员（方法/属性/字段）名 → 返回/字段类型（链式推断）。
+    member_types: HashMap<String, HashMap<String, Type>>,
+    /// 类型名 → static 成员（方法/字段/枚举变体）名 → 类型（链式推断）。
+    static_types: HashMap<String, HashMap<String, Type>>,
+    /// 类型名 → 声明的实例方法名集合（区分属性与同名方法，避免误报）。
+    methods: HashMap<String, HashSet<String>>,
+}
+
+impl PreludeInfo {
+    fn empty() -> Self {
+        PreludeInfo {
+            types: HashSet::new(),
+            members: HashMap::new(),
+            prop_types: HashMap::new(),
+            member_types: HashMap::new(),
+            static_types: HashMap::new(),
+            methods: HashMap::new(),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.types.is_empty()
+    }
+}
+
 /// 程序内 `extend` / 枚举成员模型。
 struct MemberModel {
     /// 每个内建基名的完整允许成员集（None = 该类型暂不启用检查）。
@@ -144,6 +182,8 @@ struct MemberModel {
     enum_names: HashSet<String>,
     /// 类型别名表（`type X = Y`）。
     aliases: HashMap<String, Type>,
+    /// w247a：注入式前奏类型的成员信息。
+    prelude: PreludeInfo,
 }
 
 const ALL_BASES: &[&str] = &[
@@ -347,6 +387,443 @@ fn build_model(program: &Program) -> MemberModel {
         enums,
         enum_names,
         aliases,
+        prelude: build_prelude_info(program),
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// w247a：注入式前奏类型的成员信息（成员存在性检查 / 属性当方法调用 / 链式推断）
+//
+// 设计：成员集 = 前奏声明（program 中注入的类型，封闭）∪ 程序对该类型的
+// extend ∪ 官方源码里的扩展/声明成员（超集，`official_prelude_members`）∪
+// 通用成员 ∪ 编译器派发名。官方超集保证官方合法成员不会被误判为不存在
+// （否则会把「当前能编译、只是运行结果不对」的官方测试变成编译失败）；而
+// 前奏/官方都未声明的名字（如 `foo`）会被编译期拒绝。
+//
+// 仅当对应前奏确实被注入时启用：math 以 attr_meta 的 Decimal/BigInt 类标记
+// 判断；time/regex 以注入的 `__W241a` / `__W236a` 助手类为哨兵。用户自行
+// 声明同名类型时前奏整体不注入，哨兵缺失 → 不启用（交由既有用户类检查）。
+// ════════════════════════════════════════════════════════════════════════
+
+const MATH_PRELUDE_TYPES: &[&str] =
+    &["BigInt", "OverflowStrategy", "Decimal", "RoundingMode"];
+const TIME_PRELUDE_TYPES: &[&str] = &[
+    "DateTime", "TimeZone", "DateTimeFormat", "Duration", "MonoTime", "Month", "DayOfWeek",
+    "TimeParseException", "InvalidDataException",
+];
+const REGEX_PRELUDE_TYPES: &[&str] = &[
+    "Regex", "Matcher", "MatchData", "RegexOption", "Position", "RegexException",
+];
+
+fn build_prelude_info(program: &Program) -> PreludeInfo {
+    let mut info = PreludeInfo::empty();
+    let math_on = program
+        .attr_meta
+        .math_prelude_members
+        .iter()
+        .any(|(t, m)| m == "__class" && (t == "Decimal" || t == "BigInt"));
+    let time_on = program.classes.iter().any(|c| c.name.starts_with("__W241a"));
+    let regex_on = program.classes.iter().any(|c| c.name.starts_with("__W236a"));
+
+    for name in PRELUDE_TYPE_NAMES {
+        let on = if MATH_PRELUDE_TYPES.contains(name) {
+            math_on
+        } else if TIME_PRELUDE_TYPES.contains(name) {
+            time_on
+        } else if REGEX_PRELUDE_TYPES.contains(name) {
+            regex_on
+        } else {
+            false
+        };
+        if !on {
+            continue;
+        }
+        let present = program.classes.iter().any(|c| &c.name == name)
+            || program.structs.iter().any(|s| &s.name == name)
+            || program.enums.iter().any(|e| &e.name == name);
+        if !present {
+            continue;
+        }
+        let mut members: HashSet<String> = HashSet::new();
+        for &n in UNIVERSAL_MEMBERS {
+            members.insert(n.to_string());
+        }
+        for &n in COMPILER_MEMBER_NAMES {
+            members.insert(n.to_string());
+        }
+        let mut prop_types: HashMap<String, Type> = HashMap::new();
+        let mut member_types: HashMap<String, Type> = HashMap::new();
+        let mut static_types: HashMap<String, Type> = HashMap::new();
+        let mut methods: HashSet<String> = HashSet::new();
+
+        if let Some(cls) = program.classes.iter().find(|c| &c.name == name) {
+            collect_class_prelude_members(
+                cls,
+                program,
+                &mut members,
+                &mut prop_types,
+                &mut member_types,
+                &mut static_types,
+                &mut methods,
+            );
+        } else if let Some(st) = program.structs.iter().find(|s| &s.name == name) {
+            collect_struct_prelude_members(
+                st,
+                program,
+                &mut members,
+                &mut prop_types,
+                &mut member_types,
+                &mut static_types,
+                &mut methods,
+            );
+        } else if let Some(en) = program.enums.iter().find(|e| &e.name == name) {
+            collect_enum_prelude_members(
+                en,
+                program,
+                &mut members,
+                &mut prop_types,
+                &mut member_types,
+                &mut static_types,
+                &mut methods,
+            );
+        }
+
+        for e in &program.extends {
+            if base_name(&e.target_type) == *name {
+                for m in &e.methods {
+                    let seg = last_name_segment(&m.name).to_string();
+                    members.insert(seg.clone());
+                    members.insert(member_base_name(&seg).to_string());
+                }
+            }
+        }
+        for m in official_prelude_members(name) {
+            members.insert((*m).to_string());
+        }
+
+        info.types.insert(name.to_string());
+        info.members.insert(name.to_string(), members);
+        info.prop_types.insert(name.to_string(), prop_types);
+        info.member_types.insert(name.to_string(), member_types);
+        info.static_types.insert(name.to_string(), static_types);
+        info.methods.insert(name.to_string(), methods);
+    }
+    info
+}
+
+fn concrete_member_type(t: Option<&Type>) -> Option<Type> {
+    match t {
+        Some(t) if !type_has_type_param(t) => Some(t.clone()),
+        _ => None,
+    }
+}
+
+/// 登记一个方法/访问器成员。`seg` 为成员全名末段（可能带 `__get_`/`__set_`）。
+#[allow(clippy::too_many_arguments)]
+fn record_prelude_method(
+    seg: &str,
+    is_static: bool,
+    ret: Option<&Type>,
+    members: &mut HashSet<String>,
+    prop_types: &mut HashMap<String, Type>,
+    member_types: &mut HashMap<String, Type>,
+    static_types: &mut HashMap<String, Type>,
+    methods: &mut HashSet<String>,
+) {
+    let base = member_base_name(seg).to_string();
+    members.insert(seg.to_string());
+    members.insert(base.clone());
+    let ty = concrete_member_type(ret);
+    if seg.starts_with("__get_") {
+        if let Some(t) = ty {
+            prop_types.entry(base.clone()).or_insert(t.clone());
+            member_types.entry(base).or_insert(t);
+        }
+    } else if seg.starts_with("__set_") {
+        // setter 的返回类型为 Unit，属性类型由对应 getter 提供。
+    } else {
+        if !is_static {
+            methods.insert(base.clone());
+        }
+        if let Some(t) = ty {
+            if is_static {
+                static_types.entry(base).or_insert(t);
+            } else {
+                member_types.entry(base).or_insert(t);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_prelude_field(
+    name: &str,
+    ty: &Type,
+    is_static: bool,
+    members: &mut HashSet<String>,
+    prop_types: &mut HashMap<String, Type>,
+    member_types: &mut HashMap<String, Type>,
+    static_types: &mut HashMap<String, Type>,
+) {
+    members.insert(name.to_string());
+    let ct = concrete_member_type(Some(ty));
+    if is_static {
+        if let Some(t) = ct {
+            static_types.entry(name.to_string()).or_insert(t);
+        }
+    } else if let Some(t) = ct {
+        prop_types.entry(name.to_string()).or_insert(t.clone());
+        member_types.entry(name.to_string()).or_insert(t);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_class_prelude_members(
+    cls: &crate::ast::ClassDef,
+    program: &Program,
+    members: &mut HashSet<String>,
+    prop_types: &mut HashMap<String, Type>,
+    member_types: &mut HashMap<String, Type>,
+    static_types: &mut HashMap<String, Type>,
+    methods: &mut HashSet<String>,
+) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut cur: Option<&crate::ast::ClassDef> = Some(cls);
+    while let Some(c) = cur {
+        if !seen.insert(c.name.clone()) {
+            break;
+        }
+        for f in &c.fields {
+            record_prelude_field(
+                &f.name, &f.ty, f.is_static, members, prop_types, member_types, static_types,
+            );
+        }
+        for m in &c.methods {
+            let seg = last_name_segment(&m.func.name);
+            record_prelude_method(
+                &seg,
+                m.is_static,
+                m.func.return_type.as_ref(),
+                members,
+                prop_types,
+                member_types,
+                static_types,
+                methods,
+            );
+        }
+        for p in &c.primary_ctor_params {
+            record_prelude_field(
+                &p.name, &p.ty, false, members, prop_types, member_types, static_types,
+            );
+        }
+        for init in &c.inits {
+            for (i, p) in init.params.iter().enumerate() {
+                if init.member_param_flags.get(i).copied().unwrap_or(false) {
+                    record_prelude_field(
+                        &p.name, &p.ty, false, members, prop_types, member_types, static_types,
+                    );
+                }
+            }
+        }
+        cur = match &c.extends {
+            Some(parent) => {
+                let base = base_name(parent);
+                program.classes.iter().find(|x| x.name == base)
+            }
+            None => None,
+        };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_struct_prelude_members(
+    st: &crate::ast::StructDef,
+    program: &Program,
+    members: &mut HashSet<String>,
+    prop_types: &mut HashMap<String, Type>,
+    member_types: &mut HashMap<String, Type>,
+    static_types: &mut HashMap<String, Type>,
+    methods: &mut HashSet<String>,
+) {
+    for f in &st.fields {
+        record_prelude_field(
+            &f.name, &f.ty, f.is_static, members, prop_types, member_types, static_types,
+        );
+    }
+    for p in &st.primary_ctor_params {
+        record_prelude_field(
+            &p.name, &p.ty, false, members, prop_types, member_types, static_types,
+        );
+    }
+    for init in &st.inits {
+        for (i, p) in init.params.iter().enumerate() {
+            if init.member_param_flags.get(i).copied().unwrap_or(false) {
+                record_prelude_field(
+                    &p.name, &p.ty, false, members, prop_types, member_types, static_types,
+                );
+            }
+        }
+    }
+    for f in &program.functions {
+        if let Some((owner, _)) = f.name.rsplit_once('.') {
+            if owner == st.name {
+                let seg = last_name_segment(&f.name);
+                record_prelude_method(
+                    &seg,
+                    false,
+                    f.return_type.as_ref(),
+                    members,
+                    prop_types,
+                    member_types,
+                    static_types,
+                    methods,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_enum_prelude_members(
+    en: &crate::ast::EnumDef,
+    program: &Program,
+    members: &mut HashSet<String>,
+    prop_types: &mut HashMap<String, Type>,
+    member_types: &mut HashMap<String, Type>,
+    static_types: &mut HashMap<String, Type>,
+    methods: &mut HashSet<String>,
+) {
+    for p in &en.props {
+        members.insert(p.name.clone());
+        let ct = concrete_member_type(Some(&p.ty));
+        if let Some(t) = ct {
+            prop_types.entry(p.name.clone()).or_insert(t.clone());
+            member_types.entry(p.name.clone()).or_insert(t);
+        }
+    }
+    for v in &en.variants {
+        members.insert(v.name.clone());
+        static_types
+            .entry(v.name.clone())
+            .or_insert(Type::Struct(en.name.clone(), vec![]));
+    }
+    for f in &program.functions {
+        if let Some((owner, _)) = f.name.rsplit_once('.') {
+            if owner == en.name {
+                let seg = last_name_segment(&f.name);
+                record_prelude_method(
+                    &seg,
+                    false,
+                    f.return_type.as_ref(),
+                    members,
+                    prop_types,
+                    member_types,
+                    static_types,
+                    methods,
+                );
+            }
+        }
+    }
+}
+
+/// 链式接收者推断（仅前奏类型）：`DateTime.now()`、`Duration.second`、
+/// `Regex("a").matcher("a")` 这类调用/访问链的静态类型。只在前奏类型上回答，
+/// 不影响内建类型的既有推断范围，避免扩大误报面。
+fn infer_prelude_chain(
+    e: &Expr,
+    known: &HashMap<String, Type>,
+    bound: &HashSet<String>,
+    prelude: &PreludeInfo,
+) -> Option<Type> {
+    use crate::ast::Expr as E;
+    let as_prelude_struct = |t: Type| match t {
+        Type::Struct(n, a) if prelude.types.contains(&n) => Some(Type::Struct(n, a)),
+        _ => None,
+    };
+    match e {
+        E::ConstructorCall { name, type_args, .. } | E::StructInit { name, type_args, .. } => {
+            let base = name.split('<').next().unwrap_or(name).trim().to_string();
+            if prelude.types.contains(&base) {
+                Some(Type::Struct(base, type_args.clone().unwrap_or_default()))
+            } else {
+                None
+            }
+        }
+        E::VariantConst { enum_name, type_args, .. } => {
+            if prelude.types.contains(enum_name.as_str()) {
+                Some(Type::Struct(
+                    enum_name.clone(),
+                    type_args.clone().unwrap_or_default(),
+                ))
+            } else {
+                None
+            }
+        }
+        E::Var(n) => {
+            if bound.contains(n) && !known.contains_key(n) {
+                return None;
+            }
+            known.get(n).cloned().and_then(as_prelude_struct)
+        }
+        E::MethodCall { object, method, .. } => {
+            if let E::Var(n) = &**object {
+                if prelude.types.contains(n.as_str()) {
+                    if let Some(t) = prelude.static_types.get(n).and_then(|m| m.get(method)) {
+                        return Some(t.clone());
+                    }
+                }
+            }
+            let recv = infer_prelude_chain(object, known, bound, prelude)?;
+            if let Type::Struct(cls, _) = recv {
+                if let Some(t) = prelude.member_types.get(&cls).and_then(|m| m.get(method)) {
+                    return Some(t.clone());
+                }
+            }
+            None
+        }
+        E::Field { object, field } => {
+            if let E::Var(n) = &**object {
+                if prelude.types.contains(n.as_str()) {
+                    if let Some(t) = prelude.static_types.get(n).and_then(|m| m.get(field)) {
+                        return Some(t.clone());
+                    }
+                }
+            }
+            let recv = infer_prelude_chain(object, known, bound, prelude)?;
+            if let Type::Struct(cls, _) = recv {
+                if let Some(t) = prelude.member_types.get(&cls).and_then(|m| m.get(field)) {
+                    return Some(t.clone());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+
+fn official_prelude_members(name: &str) -> &'static [&'static str] {
+    match name {
+        "Decimal" => &["add", "checkPrecisionOverFlow", "compare", "compareAbsolute", "compareBySamePrecision", "div", "divAndMod", "divAndRem", "divForRem", "divWithContext", "divWithPrecision", "divideAndRound", "format", "hashCode", "isInteger", "mul", "needIncrement", "neg", "parse", "pow", "powWithPrecision", "precision", "reScale", "removeExtraZero", "removeTrailingZeros", "roundWithPrecision", "saturateI32", "scale", "scaleUnit", "shiftPoint", "sign", "sqrtWithPrecision", "sub", "toBigInt", "toEngString", "toFloat16", "toFloat32", "toFloat64", "toInt16", "toInt32", "toInt64", "toInt8", "toIntNative", "toSciString", "toString", "toUInt16", "toUInt32", "toUInt64", "toUInt8", "toUIntNative", "tryParse", "value"],
+        "BigInt" => &["bitLen", "cacultePrefix", "calculateBaseStrSize", "calculateStrArrSize", "checkCertaintyTimes", "clearBit", "compare", "compareDouble", "compareMagnitude", "convertToString", "div", "divAndMod", "fillZeroByPrecision", "flipBit", "format", "hashCode", "intNativeLen", "isOdd", "isPowerOfTwo", "isProbablePrime", "isSigned", "knuthDivAndMod", "lowestOneBit", "modInverse", "modPow", "paddingString", "parse", "privateDivAndMod", "quo", "quoAndRem", "randomProbablePrime", "rem", "setBit", "sign", "testBit", "toBinary", "toBytes", "toDecimal", "toFloat16", "toFloat32", "toFloat64", "toHex", "toInt16", "toInt16Wrapping", "toInt32", "toInt32Wrapping", "toInt64", "toInt64Wrapping", "toInt8", "toInt8Wrapping", "toIntNative", "toNumberString", "toOctal", "toString", "toStringByBits", "toUInt16", "toUInt16Wrapping", "toUInt32", "toUInt32Wrapping", "toUInt64", "toUInt64Wrapping", "toUInt8", "toUInt8Wrapping", "toUIntNative", "tryParse", "uintNativeLen"],
+        "RoundingMode" => &["toString"],
+        "OverflowStrategy" => &["toString"],
+        "DateTime" => &["UnixEpoch", "addDays", "addHours", "addMinutes", "addMonths", "addNanoseconds", "addSeconds", "addWeeks", "addYears", "checkExtraInfo", "compare", "date", "dayOfMonth", "dayOfWeek", "dayOfYear", "format", "fromUnixTimeStamp", "genDateTime", "getDate", "getMonthAndDay", "getOffset", "getYearAndSecond", "hashCode", "hour", "inLocal", "inTimeZone", "inUTC", "isoWeek", "minute", "month", "monthValue", "nanosecond", "now", "nowUTC", "of", "ofEpoch", "ofUTC", "ofUTCUnchecked", "ofUnchecked", "parse", "second", "time", "toDayOfWeekString", "toDayOfYearString", "toEraString", "toGMTOffsetString", "toHourIn12String", "toMonthString", "toOffsetString", "toSecondFractionString", "toString", "toStringEx", "toUTC", "toUnixTimeStamp", "toYearString", "toZoneInfoString", "tryParse", "year", "zone", "zoneId", "zoneOffset"],
+        "TimeZone" => &["Local", "UTC", "binarySearch", "id", "inferZoneIndex", "load", "loadFromPaths", "loadFromTZData", "lookup", "lookupName", "toString"],
+        "DateTimeFormat" => &["format", "of"],
+        "Duration" => &["abs", "bumpAtLeast", "compare", "getDurationByFloat64", "getRealSecond", "getResult", "hashCode", "ns", "of", "sec", "throwIfNegative", "toDays", "toFloat64Nanoseconds", "toHours", "toMicroseconds", "toMilliseconds", "toMinutes", "toNanosecondGranularity", "toNanoseconds", "toSameSign", "toSeconds", "toString", "toStringFormatted", "toUnsignedNum"],
+        "MonoTime" => &["compare", "hashCode", "now"],
+        "Month" => &["of", "toInteger", "toString", "value"],
+        "DayOfWeek" => &["of", "toInteger", "toString", "value"],
+        "TimeParseException" => &["getClassName"],
+        "InvalidDataException" => &["getClassName"],
+        "Regex" => &["allCount", "createInputCString", "createMatchData", "find", "findAll", "getNamedGroups", "lazyFindAll", "matcher", "matches", "nameToIndex", "namedGroups", "replace", "replaceAll", "split", "string", "throwIfMatchError"],
+        "Matcher" => &["allCount", "begin", "checkBounds", "end", "find", "findAll", "findFromBegin", "fullMatch", "getString", "input", "iterator", "matchStart", "regex", "region", "replace", "replaceAll", "replaceIteraorOption", "replaceOffsetOption", "replaceRegexOption", "replacedOption", "resetRegion", "resetString", "setRegion", "split"],
+        "MatchData" => &["groupCount", "groupNumber", "matchPosition", "matchString"],
+        "RegexOption" => &["ignoreCase", "multiLine", "option", "toFlags", "toString"],
+        "Position" => &["column", "dump", "empty", "fileID", "getSize", "isEmpty", "line", "toBytes"],
+        "RegexException" => &["getClassName"],
+        _ => &[],
     }
 }
 
@@ -381,6 +858,7 @@ fn recv_static_type(
     bound: &HashSet<String>,
     program: &Program,
     aliases: &HashMap<String, Type>,
+    prelude: &PreludeInfo,
 ) -> Option<Type> {
     use crate::ast::Expr as E;
     // 运算表达式（`(!c1).s`、`(a + b).foo()`）的结果类型由重载决定，静态推断
@@ -446,7 +924,8 @@ fn recv_static_type(
                 return None;
             }
         }
-        _ => infer_expr(e, known)?,
+        _ => infer_expr(e, known)
+            .or_else(|| infer_prelude_chain(e, known, bound, prelude))?,
     };
     let ty = resolve_alias_type(normalize_type(ty), aliases);
     // `()` 字面量被推断为 `Tuple([])`（Unit）；Unit 接收者的成员集不在本检查
@@ -481,6 +960,22 @@ fn check_member(
         }
         return;
     }
+    // w247a：注入式前奏类型（Decimal/DateTime/Regex/…）的成员存在性检查。
+    // 成员集已含前奏声明 ∪ 程序 extend ∪ 官方源码扩展（超集），在此之外的
+    // 成员方法调用/字段访问拒绝。
+    if let Type::Struct(name, _) = ty {
+        if let Some(set) = model.prelude.members.get(name) {
+            let base_member = member_base_name(member);
+            if !set.contains(member) && !set.contains(base_member) {
+                let kind = if is_call { "成员函数" } else { "成员" };
+                report(format!(
+                    "类型 '{}' 不存在{} '{}'（w247a）",
+                    name, kind, member
+                ));
+            }
+            return;
+        }
+    }
     // 本地用户枚举。
     if let Type::Struct(name, args) = ty {
         if args.is_empty() {
@@ -500,7 +995,7 @@ fn check_member(
 
 pub(crate) fn check_builtin_member_existence(program: &Program, errors: &mut Vec<SemanticError>) {
     let model = build_model(program);
-    if model.allowed.is_empty() && model.enums.is_empty() {
+    if model.allowed.is_empty() && model.enums.is_empty() && model.prelude.is_empty() {
         return;
     }
     let mut reported: HashSet<String> = HashSet::new();
@@ -542,7 +1037,7 @@ pub(crate) fn check_builtin_member_existence(program: &Program, errors: &mut Vec
                     if *optional || is_self_like(object) {
                         return;
                     }
-                    let Some(ty) = recv_static_type(object, &vars, &bound, program, &model.aliases)
+                    let Some(ty) = recv_static_type(object, &vars, &bound, program, &model.aliases, &model.prelude)
                     else {
                         return;
                     };
@@ -552,7 +1047,7 @@ pub(crate) fn check_builtin_member_existence(program: &Program, errors: &mut Vec
                     if is_self_like(object) || is_variant_access(object, field, &model) {
                         return;
                     }
-                    let Some(ty) = recv_static_type(object, &vars, &bound, program, &model.aliases)
+                    let Some(ty) = recv_static_type(object, &vars, &bound, program, &model.aliases, &model.prelude)
                     else {
                         return;
                     };
@@ -1731,6 +2226,7 @@ fn receiver_named_type(
     vars: &HashMap<String, Type>,
     bound: &HashSet<String>,
     model: &TypeLookup<'_>,
+    prelude: &PreludeInfo,
 ) -> Option<(String, Vec<Type>)> {
     let t = match e {
         Expr::ConstructorCall { name, type_args, .. } | Expr::StructInit { name, type_args, .. } => {
@@ -1748,7 +2244,8 @@ fn receiver_named_type(
             vars.get(n)?.clone()
         }
         Expr::Range { .. } => Type::Range,
-        _ => return None,
+        // w247a：前奏类型的链式接收者（`DateTime.now()` 等）。
+        _ => infer_prelude_chain(e, vars, bound, prelude)?,
     };
     let t = resolve_alias_type(normalize_type(t), &model.aliases);
     match t {
@@ -1941,6 +2438,7 @@ pub(crate) fn check_w245a(program: &Program, errors: &mut Vec<SemanticError>) {
     let overloads = collect_overloads(program);
     let no_tostring = classes_without_tostring(program);
     let prop_info = build_prop_info(program);
+    let pinfo = build_prelude_info(program);
     let callable = collect_callable_types(program);
     // 用户自定义了 println/print 时无法判断实参约束，整类检查放行。
     let print_shadowed = program.functions.iter().any(|f| {
@@ -2115,26 +2613,35 @@ pub(crate) fn check_w245a(program: &Program, errors: &mut Vec<SemanticError>) {
                         return;
                     }
                     let Some((name, args)) =
-                        receiver_named_type(object, &vars, &bound, &model)
+                        receiver_named_type(object, &vars, &bound, &model, &pinfo)
                     else {
                         return;
                     };
                     if !args.is_empty() || prop_info.open.contains(&name) {
                         return;
                     }
+                    let prelude_prop_ty = pinfo
+                        .prop_types
+                        .get(&name)
+                        .and_then(|m| m.get(method));
                     let is_prop = prop_info
                         .props
                         .get(&name)
                         .map_or(false, |s| s.contains(method))
                         || builtin_properties(&name)
-                            .map_or(false, |ps| ps.contains(&method.as_str()));
+                            .map_or(false, |ps| ps.contains(&method.as_str()))
+                        || prelude_prop_ty.is_some();
                     if !is_prop {
                         return;
                     }
                     let is_method = prop_info
                         .methods
                         .get(&name)
-                        .map_or(false, |s| s.contains(method));
+                        .map_or(false, |s| s.contains(method))
+                        || pinfo
+                            .methods
+                            .get(&name)
+                            .map_or(false, |s| s.contains(method));
                     if is_method {
                         return;
                     }
@@ -2149,7 +2656,11 @@ pub(crate) fn check_w245a(program: &Program, errors: &mut Vec<SemanticError>) {
                             definitely_not_callable(&t, &model, &callable, program)
                         })
                         || builtin_properties(&name)
-                            .map_or(false, |ps| ps.contains(&method.as_str()));
+                            .map_or(false, |ps| ps.contains(&method.as_str()))
+                        // 前奏类型的属性/字段（前奏里没有函数类型的属性），
+                        // 以其值调用 `p()` 在 cjc 中非法。
+                        || prelude_prop_ty
+                            .map_or(false, |t| !matches!(t, Type::Function { .. }));
                     if !known_non_callable {
                         return;
                     }
