@@ -9468,6 +9468,7 @@ impl<'a> LoweringContext<'a> {
                 if matches!(name.as_str(), "sin" | "cos" | "tan" | "exp" | "log")
                     && args.len() == 1
                     && named_args.is_empty()
+                    && !self.func_indices.contains_key(&format!("{}${}", name, 1))
                 {
                     let arg_ty = self.math_arg_float_ty(&args[0]);
                     if matches!(arg_ty, Some(crate::ast::Type::Float16) | Some(crate::ast::Type::Float32)) {
