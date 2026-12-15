@@ -85,6 +85,13 @@ func __w241a_day_of_days(z0: Int64): Int64 {
     return doy - (153 * mp + 2) / 5 + 1
 }
 
+func __w241a_rune_len(b: Int64): Int64 {
+    if (b < 128) { return 1 }
+    if (b < 224) { return 2 }
+    if (b < 240) { return 3 }
+    return 4
+}
+
 func __w241a_is_leap(y: Int64): Bool {
     return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
 }
@@ -1334,48 +1341,18 @@ class DateTime <: ToString {
     }
 
     public static func parse(str: String, format: DateTimeFormat): DateTime {
-        return DateTime.parseFmt(str, format.format)
+        return DateTime.parseFmt(str, format.format, false)
     }
 
     public static func parse(str: String, format: String): DateTime {
-        return DateTime.parseFmt(str, format)
+        return DateTime.parseFmt(str, format, false)
     }
 
     static func parseRfc3339(str: String): DateTime {
-        let p = __W241aParser(str)
-        let year = p.parseYear4()
-        p.expectChar("-")
-        let month = p.twoDigits()
-        p.expectChar("-")
-        let day = p.twoDigits()
-        p.expectChar("T")
-        let hour = p.twoDigits()
-        p.expectChar(":")
-        let minute = p.twoDigits()
-        p.expectChar(":")
-        let second = p.twoDigits()
-        var nanosecond = 0
-        if (p.peek() == 46) {
-            p.advance()
-            nanosecond = p.parseFraction(9)
-        }
-        var off = 0
-        if (p.peek() == 90) {
-            p.advance()
-            off = 0
-        } else if (p.remaining() >= 9 && p.byteAt(p.index + 6) == 58 &&
-            __w241a_is_digit(p.byteAt(p.index + 7)) && __w241a_is_digit(p.byteAt(p.index + 8))) {
-            off = p.parseOffsetDate(3)
-        } else {
-            off = p.parseOffsetDate(2)
-        }
-        p.checkEnd()
-        let local = __w241a_days_from_civil(year, month, day) * 86400 +
-            hour * 3600 + minute * 60 + second
-        return DateTime.buildParsed(local, nanosecond, "", off)
+        return DateTime.parseFmt(str, "yyyy-MM-ddTHH:mm:ssOOOO", true)
     }
 
-    static func parseFmt(str: String, format: String): DateTime {
+    static func parseFmt(str: String, format: String, isRFC3339: Bool): DateTime {
         __w241a_fmt_validate(format)
         let p = __W241aParser(str)
         var year = 1000000000
@@ -1399,8 +1376,9 @@ class DateTime <: ToString {
             let b = Int64(format[i])
             let m = __w241a_spec_max(b)
             if (m < 0) {
-                p.expectChar(format[i..i + 1])
-                i = i + 1
+                let rl = __w241a_rune_len(b)
+                p.expectChar(format[i..i + rl])
+                i = i + rl
                 continue
             }
             var j = i + 1
@@ -1415,7 +1393,7 @@ class DateTime <: ToString {
             else if (b == 72) { hour = p.parseHour24(hour, len) }
             else if (b == 104) { hour = p.parseHour12(hour, len); is24 = false }
             else if (b == 109) { minute = p.parseMinute(minute, len) }
-            else if (b == 115) { second = p.parseSecond(second, len); nanosecond = p.lastNs }
+            else if (b == 115) { second = p.parseSecond(second, len, isRFC3339); nanosecond = p.lastNs }
             else if (b == 83) { nanosecond = p.parseNano(nanosecond, len) }
             else if (b == 79) { zoneOffset = p.parseOffsetLen(zoneOffset, len) }
             else if (b == 90) { zoneOffset = p.parseGmtOffset(zoneOffset, len) }
@@ -1466,9 +1444,14 @@ class DateTime <: ToString {
                 if (hour == 12) { hour = 0 }
             }
         }
-        let utc = DateTime.ofUTC(
-            year: year, month: month, dayOfMonth: day, hour: hour,
-            minute: minute, second: second, nanosecond: nanosecond)
+        var utc = DateTime.ofUTC(year: 1970, month: 1, dayOfMonth: 1)
+        try {
+            utc = DateTime.ofUTC(
+                year: year, month: month, dayOfMonth: day, hour: hour,
+                minute: minute, second: second, nanosecond: nanosecond)
+        } catch (e: IllegalArgumentException) {
+            throw TimeParseException(e.message)
+        }
         if (isoYear != 1000000000) {
             if (isoYear != utc.isoWeek[0]) {
                 throw TimeParseException("The year based on ISO8601 does not match.")
@@ -1581,17 +1564,30 @@ class __W241aParser {
         this.index = this.index + 1
     }
 
+    func runeIndex(bytePos: Int64): Int64 {
+        var n = 0
+        var i = 0
+        while (i < bytePos && i < this.s.size) {
+            let b = this.byteAt(i)
+            if (b < 128 || b >= 192) { n = n + 1 }
+            i = i + 1
+        }
+        return n
+    }
+
     func charAt(i: Int64): String {
-        return this.s[i..i + 1]
+        let b = this.byteAt(i)
+        let n = __w241a_rune_len(b)
+        return this.s[i..i + n]
     }
 
     func expectChar(ch: String): Unit {
         if (this.index >= this.s.size) {
             throw TimeParseException("No value to match \"" + ch + "\".")
         }
-        if (this.s[this.index..this.index + ch.size] != ch) {
+        if (this.index + ch.size > this.s.size || this.s[this.index..this.index + ch.size] != ch) {
             throw TimeParseException(
-                "Fail to parse at index " + this.index.toString() + ": \"" +
+                "Fail to parse at index " + this.runeIndex(this.index).toString() + ": \"" +
                 this.charAt(this.index) + "\" should be \"" + ch + "\".")
         }
         this.index = this.index + ch.size
@@ -1601,7 +1597,7 @@ class __W241aParser {
         this.parseLen = 2
         if (this.remaining() < 2) {
             throw TimeParseException(
-                "Fail to parse at index " + this.index.toString() + ": insufficient remaining length.")
+                "Fail to parse at index " + this.runeIndex(this.index).toString() + ": insufficient remaining length.")
         }
         let v = this.getInteger()
         this.index = this.index + 2
@@ -1617,7 +1613,7 @@ class __W241aParser {
                 res = res * 10 + (c - 48)
             } else {
                 throw TimeParseException(
-                    "Fail to parse at index " + i.toString() + ": \"" +
+                    "Fail to parse at index " + this.runeIndex(i).toString() + ": \"" +
                     this.charAt(i) + "\" should be integer.")
             }
             i = i + 1
@@ -1629,7 +1625,7 @@ class __W241aParser {
         this.parseLen = length
         if (this.remaining() < length) {
             throw TimeParseException(
-                "Fail to parse at index " + this.index.toString() + ": insufficient remaining length.")
+                "Fail to parse at index " + this.runeIndex(this.index).toString() + ": insufficient remaining length.")
         }
         return this.getInteger()
     }
@@ -1652,7 +1648,7 @@ class __W241aParser {
         }
         if (this.remaining() < 4) {
             throw TimeParseException(
-                "Fail to parse at index " + this.index.toString() + ": year value is not correct.")
+                "Fail to parse at index " + this.runeIndex(this.index).toString() + ": year value is not correct.")
         }
         this.parseLen = 4
         let v = this.getInteger()
@@ -1681,7 +1677,7 @@ class __W241aParser {
             return positive * v
         }
         throw TimeParseException(
-            "Fail to parse at index " + this.index.toString() + ": year value is not correct.")
+            "Fail to parse at index " + this.runeIndex(this.index).toString() + ": year value is not correct.")
     }
 
     func matchValue(names: Array<String>): Int64 {
@@ -1764,7 +1760,7 @@ class __W241aParser {
         return v
     }
 
-    func parseSecond(value: Int64, length: Int64): Int64 {
+    func parseSecond(value: Int64, length: Int64, isRFC3339: Bool): Int64 {
         if (value != -1) {
             throw TimeParseException("Extra second format.")
         }
@@ -1773,7 +1769,7 @@ class __W241aParser {
             throw TimeParseException("Second value must be in [0, 59].")
         }
         this.index = this.index + this.parseLen
-        if (this.remaining() > 2 && this.peek() == 46) {
+        if (isRFC3339 && this.remaining() > 2 && this.peek() == 46) {
             this.advance()
             this.lastNs = this.parseFraction(9)
         } else {
@@ -1879,7 +1875,7 @@ class __W241aParser {
             if (times == 0) { break }
             if (this.peek() != 58) {
                 throw TimeParseException(
-                    "Fail to parse at index " + this.index.toString() + ": \"" +
+                    "Fail to parse at index " + this.runeIndex(this.index).toString() + ": \"" +
                     this.charAt(this.index) + "\" should be \":\".")
             }
             this.advance()
@@ -1890,6 +1886,9 @@ class __W241aParser {
     func parseGmtOffset(value: Int64, length: Int64): Int64 {
         if (value != 1000000000) {
             throw TimeParseException("Extra zone offset format.")
+        }
+        if (this.remaining() < 5) {
+            throw TimeParseException("Illegal zone offset value.")
         }
         if (!__w241a_starts(this.s, this.index, "GMT")) {
             throw TimeParseException("Illegal offset form.")
@@ -2033,7 +2032,7 @@ class __W241aParser {
             } else {
                 if (pos == -1) {
                     throw TimeParseException(
-                        "Fail to parse at index " + i.toString() + ": dayOfYear value should be integer.")
+                        "Fail to parse at index " + this.runeIndex(i).toString() + ": dayOfYear value should be integer.")
                 }
                 break
             }
@@ -2048,7 +2047,7 @@ class __W241aParser {
 
     func checkEnd(): Unit {
         if (this.index < this.s.size) {
-            throw TimeParseException("Extar value, start at index " + this.index.toString() + ".")
+            throw TimeParseException("Extar value, start at index " + this.runeIndex(this.index).toString() + ".")
         }
     }
 }
