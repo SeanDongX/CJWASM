@@ -4,6 +4,8 @@ use crate::ast::{Function, Param, Program, Type};
 use crate::chir::{CHIRFunction, CHIRProgram, CHIRParam};
 use crate::chir::type_inference::{ty_has_type_param, TypeInferenceContext};
 use crate::chir::lower_expr::{ClassDispatchInfo, LocalFuncInfo, LoweringContext};
+use crate::chir::gc::GcTypeMap;
+use wasm_encoder::ValType;
 use std::collections::{HashMap, HashSet};
 
 /// w123a：按函数名解析声明级溢出策略（`@OverflowSaturating`/`@OverflowWrapping`）。
@@ -551,6 +553,7 @@ fn build_bswap_expr(
 pub fn lower_function(
     func: &Function,
     base_type_ctx: &TypeInferenceContext,
+    gc_types: &GcTypeMap,
     func_indices: &HashMap<String, u32>,
     func_params: &HashMap<String, Vec<Param>>,
     struct_field_offsets: &HashMap<String, HashMap<String, u32>>,
@@ -576,6 +579,7 @@ pub fn lower_function(
     // w118b：局部函数声明节点地址 → 自身合成信息（同名声明互不覆盖）。
     localfn_by_decl: &HashMap<usize, LocalFuncInfo>,
     class_dispatch: &ClassDispatchInfo,
+    static_prop_getters: &HashSet<String>,
     // w122b：`@OverflowSaturating`/`@OverflowWrapping` 上下文下的运行期溢出策略。
     overflow_mode: crate::chir::lower_expr::OverflowMode,
     // w202a：扁平合并后「函数索引 → 声明包」与「包 → 被导入包」表，以及当前
@@ -660,7 +664,7 @@ pub fn lower_function(
         .unwrap_or(crate::ast::Type::Unit);
     let return_wasm = match &return_ty {
         crate::ast::Type::Unit | crate::ast::Type::Nothing => None,
-        t => Some(t.to_wasm()),
+        t => Some(gc_types.gc_wasm_ty(t)),
     };
 
     let mut ctx = LoweringContext::new(
@@ -679,6 +683,7 @@ pub fn lower_function(
     ctx.func_ret_by_idx = func_ret_by_idx.clone();
     ctx.enum_defs = enum_defs.to_vec();
     ctx.lambda_counter = lambda_base;
+    ctx.gc_types = gc_types.clone();
     ctx.static_field_types = static_field_types.clone();
     ctx.class_names = class_names.clone();
     ctx.current_static_class = current_static_class.map(|s| s.to_string());
@@ -699,10 +704,20 @@ pub fn lower_function(
     // 处理参数（分配局部变量索引，同时记录类型供赋值时强制类型转换）
     let mut params = Vec::new();
     for param in &func.params {
-        let wasm_ty = match &param.ty {
-            crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-            t => t.to_wasm(),
-        };
+        let mut wasm_ty = gc_types.gc_wasm_ty(&param.ty);
+        // w69b（D16）：类静态属性 getter 的 `this` 占位形参——此类 getter 由
+        // parser 无条件附加 `this`（类型为类 Struct）。--gc 下其默认 wasm 类型
+        // 为非空 GC ref，但类名调用 `Cls.prop` 无真实接收者。将静态 getter 的
+        // this 放宽为可空 ref，使调用方传 `ref.null $Cls` 占位（getter 体内不读
+        // this）。实例 getter 不受影响（保持非空；实例调用传真实对象仍可上调）。
+        if param.name == "this" && static_prop_getters.contains(&func.name) {
+            if let wasm_encoder::ValType::Ref(rt) = wasm_ty {
+                wasm_ty = wasm_encoder::ValType::Ref(wasm_encoder::RefType {
+                    nullable: true,
+                    heap_type: rt.heap_type,
+                });
+            }
+        }
         // 使用 alloc_local_typed 记录参数 WASM 类型，
         // 使 Stmt::Assign 对参数赋值时能正确插入类型强制转换（如 TCO 生成的 param = tmp）
         let local_idx = ctx.alloc_local_typed(param.name.clone(), wasm_ty);
@@ -732,7 +747,8 @@ pub fn lower_function(
         let is_init = func.name.starts_with("__") && func.name.ends_with("_init");
         if is_init {
             // init 函数：allocate this local after params（由 chir_codegen prologue 赋值）
-            let this_idx = ctx.alloc_local_typed("this".to_string(), wasm_encoder::ValType::I32);
+            let this_wasm = gc_types.gc_wasm_ty(&crate::ast::Type::Struct(class_name.to_string(), vec![]));
+            let this_idx = ctx.alloc_local_typed("this".to_string(), this_wasm);
             ctx.current_class = Some((class_name.to_string(), this_idx));
         } else if let Some(this_param) = params.first() {
             if this_param.name == "this" {
@@ -895,7 +911,7 @@ pub fn lower_function(
     if LoweringContext::is_option_ast_type(&return_ty) {
         ctx.pending_tail_ret_expect = Some(return_ty.clone());
     }
-    let mut body = ctx.lower_stmts_to_block(&func.body)?;
+    let mut body = ctx.lower_stmts_to_block(&func.body, Some(&return_ty))?;
     // w240a：外来函数（foreign func）在本编译器中无法链接真实实现（cjc 侧由
     // 链接器解析 libc/平台符号，cjwasm 无此能力）。此前它们被当作空体函数降低，
     // 调用时静默返回 0，用户程序得到错误结果且无任何提示。这里分两类处理：
@@ -1031,7 +1047,7 @@ pub fn lower_function(
 
     let return_wasm_ty = match &return_ty {
         Type::Unit | Type::Nothing => wasm_encoder::ValType::I32, // 占位，Unit 函数无返回值
-        t => t.to_wasm(),
+        t => gc_types.gc_wasm_ty(t),
     };
 
     Ok(CHIRFunction {
@@ -1388,7 +1404,501 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         &synthesized
     };
     // 构建类型推断上下文
-    let mut type_ctx = TypeInferenceContext::from_program(program);
+    let type_ctx = TypeInferenceContext::from_program(program);
+    // G1：WasmGC 类型映射（仅 --gc 下登记叶子类；否则为空表，行为不变）
+    let mut gc_types = GcTypeMap::build(program);
+
+    // G1 安全网：线性侧容器（Array/Option/...）仍存 i32 指针，不得承载 ref。
+    // 降落后扫描 CHIR，若某已登记类出现在容器类型中（包括推断出的
+    // `[C(...)]` / `Array<C>(...)`，无显式注解的场合），将其移出映射并重降。
+    for _ in 0..8 {
+        let chir = match lower_program_with(program, &type_ctx, &gc_types) {
+            Ok(c) => c,
+            Err(e) => {
+                // G8b：GC String 是受限子集。若 lowering 报错（典型为使用了非核心
+                // String 方法或 String 进入未预见的线性位置），整程序回退线性
+                // String 后重降一次——回退后 `gc_string()` 为 false，同样的错误
+                // 若仍出现则向上返回，不会死循环。
+                if gc_types.gc_string() {
+                    if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+                        eprintln!("[gc] lowering 失败 → GC String 回退线性: {}", e);
+                    }
+                    gc_types.disable_string();
+                    continue;
+                }
+                return Err(e);
+            }
+        };
+        if gc_types.structs.is_empty() && gc_types.any_box_index().is_none()
+            && !gc_types.gc_string()
+        {
+            return Ok(chir);
+        }
+        let mut bad: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for f in &chir.functions {
+            collect_chir_unsafe(&f.body, &gc_types, &mut bad);
+        }
+        if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+            eprintln!("[gc] safety scan bad={:?}", bad);
+        }
+        // 调试：安全网命中时转储本轮 CHIR（定位泄漏源，输出量大，按需开启）。
+        if !bad.is_empty() && std::env::var("CJWASM_GC_DUMP_CHIR_BAD").is_ok() {
+            eprintln!("{:#?}", chir);
+        }
+        if bad.is_empty() {
+            if std::env::var("CJWASM_DUMP_CHIR").is_ok() {
+                eprintln!("{:#?}", chir);
+            }
+            return Ok(chir);
+        }
+        // G6：整体回退该类及其子类，并紧凑重排剩余类型索引。
+        // G8/--gc 补强：String ref 被写入线性槽（典型：`Any` 线性盒
+        // `[tag][payload]` 装载 String）时，wasm 会因 ref→i32 存储类型不符而
+        // 非法。此处与类安全网同构：整程序 String 回退线性后重降一次。
+        if bad.remove(STRING_REF_LEAK) {
+            if gc_types.gc_string() {
+                gc_types.disable_string();
+                continue;
+            }
+        }
+        // 任务包 #4（2.2-1）：`ArrayList<T_ref>` 的 GC struct ref 泄漏进线性槽 →
+        // **按载荷族回退**：只把该元素族的 ArrayList 退回线性，保留元素类/String/
+        // Any 的全局 GC 表示。多个族逐一回退后重降。
+        {
+            let al_keys: Vec<String> = bad
+                .iter()
+                .filter_map(|s| s.strip_prefix(ARRAYLIST_REF_LEAK_PREFIX).map(str::to_string))
+                .collect();
+            if !al_keys.is_empty() {
+                let mut changed = false;
+                for k in &al_keys {
+                    bad.remove(&format!("{}{}", ARRAYLIST_REF_LEAK_PREFIX, k));
+                    if gc_types.fallback_arraylist_family(k) {
+                        changed = true;
+                        if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+                            eprintln!("[gc] ArrayList ref leak → 回退载荷族 {}", k);
+                        }
+                    }
+                }
+                if changed {
+                    continue;
+                }
+            }
+        }
+        // §10（A4）：Any GC 盒 ref 泄漏进线性槽 → 回退线性 Any 盒。
+        // 注：ArrayList<Any> 的 ref 泄漏已在上方按载荷族单独回退；能走到这里的
+        // 是「裸 Any 值」进入线性槽（如泛型单态化 linear struct 字段），无法按
+        // 容器切分，只能整程序回退 Any 盒。
+        if bad.remove(ANY_REF_LEAK) {
+            if gc_types.any_box_index().is_some() {
+                gc_types.disable_any_box();
+                continue;
+            }
+        }
+        let excluded = bad.clone();
+        gc_types.exclude(&bad);
+        // 阶段 24a：若刚移出 GC 的类实现接口而接口原型仍开着，ref/线性混用 →
+        // 关闭原型并整体重降（b110a_big 的 Array<Any> 回退级联）。
+        if gc_types.retreat_proto_if_impl_excluded(program, &excluded) {
+            continue;
+        }
+    }
+    lower_program_with(program, &type_ctx, &gc_types)
+}
+
+/// 收集 CHIR 中「出现在线性容器类型里的已登记类」。
+/// 哨兵：某 String ref 被写入线性槽（`Any` 线性盒等）。非类名，触发 String 回退。
+const STRING_REF_LEAK: &str = "\u{0}__gc_string_ref_leak";
+/// §10（A4）：`Any` GC 盒 ref 被写入线性槽（线性内存 Store/全局/字段/数组、ref→i32
+/// 强转）→ 整程序 `Any` 回退为线性盒。
+const ANY_REF_LEAK: &str = "\u{0}__gc_any_ref_leak";
+/// 任务包 #4（2.2-1）：某个 `ArrayList<T_ref>` 的 GC struct ref 被写入线性槽。
+/// 后缀为元素族的 mangle 名；安全网据此**只回退该载荷族**（ArrayList<T> 退回线性），
+/// 而不牵连元素类/String/Any 的整体表示。前缀 + key 构成集合元素。
+const ARRAYLIST_REF_LEAK_PREFIX: &str = "\u{0}__gc_arraylist_ref_leak:";
+
+fn collect_chir_unsafe(
+    block: &crate::chir::CHIRBlock,
+    map: &GcTypeMap,
+    out: &mut std::collections::HashSet<String>,
+) {
+    let mut scan_expr = |e: &crate::chir::CHIRExpr,
+                         out: &mut std::collections::HashSet<String>| {
+        fn inner_ty(ty: &Type, map: &GcTypeMap, out: &mut std::collections::HashSet<String>) {
+            match ty {
+                Type::Array(t) | Type::VArray(t, _) => {
+                    // G3：Array 仍是线性容器 → 其中类必须回退；G4 起 Array<类> 迁移。
+                    if !crate::chir::gc::GC4_ARRAYS {
+                        mark_inner(t, map, out)
+                    }
+                }
+                Type::Slice(t) => mark_inner(t, map, out),
+                Type::Option(t) => {
+                    // G3：Option<类> 是可空 ref；但 Option<线性容器> 仍要检查其内部。
+                    if !matches!(t.as_ref(), Type::Struct(_, _)) {
+                        inner_ty(t, map, out)
+                    }
+                }
+                Type::Result(a, b) | Type::Map(a, b) => {
+                    mark_inner(a, map, out);
+                    mark_inner(b, map, out);
+                }
+                Type::Tuple(ts) => {
+                    for t in ts {
+                        mark_inner(t, map, out);
+                    }
+                }
+                // 函数/lambda 值不是线性容器：其参数/返回类型不占据线性槽位。
+                // （compat 闭包降低会为 lambda 产出 Function 类型表达式；若按
+                //  线性容器处理，会把 lambda 返回的类误判为 unsafe 从而整体禁用
+                //  该类 GC——例如 `Array<C>(n, {i => C(i)})`。与 G6 基线一致。）
+                Type::Function { .. } => {}
+                _ => {}
+            }
+        }
+        fn mark_inner(ty: &Type, map: &GcTypeMap, out: &mut std::collections::HashSet<String>) {
+            match ty {
+                Type::Struct(name, _) => {
+                    if map.structs.contains_key(name) {
+                        out.insert(name.clone());
+                    }
+                }
+                _ => inner_ty(ty, map, out),
+            }
+        }
+        inner_ty(&e.ty, map, out);
+        collect_chir_expr(e, map, out);
+    };
+    for st in &block.stmts {
+        match st {
+            crate::chir::CHIRStmt::Let { value, .. } => scan_expr(value, out),
+            crate::chir::CHIRStmt::Assign { target, value } => {
+                scan_expr(value, out);
+                match target {
+                    crate::chir::CHIRLValue::Global(_) => {
+                        // 全局（static 字段 / __exc_val 等）是线性 i32 槽：ref 不得写入。
+                        // 仅当值本身是 ref 才会写入 ref；由 GC 读出的标量（如
+                        // `FieldGet` 的 I64 结果）其接收者 ref 只是被消费，非泄漏。
+                        if matches!(value.wasm_ty, ValType::Ref(_)) {
+                            collect_ref_class_in_expr(value, map, out);
+                        }
+                    }
+                    crate::chir::CHIRLValue::Field { object, .. } => {
+                        scan_expr(object, out);
+                        if !matches!(object.wasm_ty, ValType::Ref(_))
+                            && matches!(value.wasm_ty, ValType::Ref(_))
+                        {
+                            collect_ref_class_in_expr(value, map, out);
+                        }
+                    }
+                    crate::chir::CHIRLValue::Index { array, index } => {
+                        scan_expr(array, out);
+                        scan_expr(index, out);
+                        if !matches!(array.wasm_ty, ValType::Ref(_))
+                            && matches!(value.wasm_ty, ValType::Ref(_))
+                        {
+                            collect_ref_class_in_expr(value, map, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            crate::chir::CHIRStmt::Expr(e) => scan_expr(e, out),
+            crate::chir::CHIRStmt::Return(Some(e)) => scan_expr(e, out),
+            crate::chir::CHIRStmt::While { cond, body } => {
+                scan_expr(cond, out);
+                collect_chir_unsafe(body, map, out);
+            }
+            crate::chir::CHIRStmt::Loop { body } => collect_chir_unsafe(body, map, out),
+            _ => {}
+        }
+    }
+    if let Some(r) = &block.result {
+        scan_expr(r, out);
+    }
+}
+
+fn collect_chir_expr(
+    e: &crate::chir::CHIRExpr,
+    map: &GcTypeMap,
+    out: &mut std::collections::HashSet<String>,
+) {
+    use crate::chir::CHIRExprKind as K;
+    let scan = |x: &crate::chir::CHIRExpr, out: &mut std::collections::HashSet<String>| {
+        if let Type::Struct(name, _) = &x.ty {
+            // 直接裸露的类值不构成问题（GC 路径）；仅容器型有问题
+        }
+        let mut tmp: std::collections::HashSet<String> = std::collections::HashSet::new();
+        collect_chir_expr(x, map, &mut tmp);
+        out.extend(tmp);
+        // 容器类型检查
+        fn check(
+            ty: &Type,
+            map: &GcTypeMap,
+            out: &mut std::collections::HashSet<String>,
+        ) {
+            fn walk(
+                ty: &Type,
+                map: &GcTypeMap,
+                out: &mut std::collections::HashSet<String>,
+            ) {
+                match ty {
+                    Type::Struct(name, _) => {
+                        if map.structs.contains_key(name) {
+                            out.insert(name.clone());
+                        }
+                    }
+                    Type::Array(t) | Type::VArray(t, _) => {
+                        if !crate::chir::gc::GC4_ARRAYS {
+                            walk(t, map, out)
+                        }
+                    }
+                    Type::Slice(t) => walk(t, map, out),
+                    Type::Option(t) => {
+                        if !matches!(t.as_ref(), Type::Struct(_, _)) {
+                            walk(t, map, out)
+                        }
+                    }
+                    Type::Result(a, b) | Type::Map(a, b) => {
+                        walk(a, map, out);
+                        walk(b, map, out);
+                    }
+                    Type::Tuple(ts) => {
+                        for t in ts {
+                            walk(t, map, out);
+                        }
+                    }
+                    // 函数/lambda 值不是线性容器（见上方 inner_ty 同名说明）。
+                    Type::Function { .. } => {}
+                    _ => {}
+                }
+            }
+            match ty {
+                Type::Array(_) | Type::VArray(_, _) | Type::Option(_) | Type::Slice(_)
+                | Type::Result(_, _) | Type::Map(_, _) | Type::Tuple(_) => walk(ty, map, out),
+                _ => {}
+            }
+        }
+        check(&x.ty, map, out);
+    };
+    match &e.kind {
+        K::Binary { left, right, .. } => { scan(left, out); scan(right, out); }
+        K::Unary { expr, .. } => scan(expr, out),
+        K::Call { args, .. } => { for a in args { scan(a, out); } }
+        K::MethodCall { receiver, args, .. } => { scan(receiver, out); for a in args { scan(a, out); } }
+        K::Load { ptr, .. } => scan(ptr, out),
+        K::Store { ptr, value, .. } => {
+            scan(ptr, out); scan(value, out);
+            // Store 恒写线性内存：仅当值本身是 ref 才构成 R2 泄漏；由 GC 读
+            // （FieldGet/ArrayGet 等）得出的标量，其接收者 ref 只是被消费。
+            if matches!(value.wasm_ty, ValType::Ref(_)) {
+                collect_ref_class_in_expr(value, map, out);
+            }
+            // String ref 写入线性槽（如 Any 线性盒 payload）→ String 回退。
+            if matches!(value.wasm_ty, ValType::Ref(_))
+                && matches!(value.ty, Type::String)
+            {
+                out.insert(STRING_REF_LEAK.to_string());
+            }
+        }
+        K::If { cond, then_block, else_block } => {
+            scan(cond, out);
+            collect_chir_unsafe(then_block, map, out);
+            if let Some(b) = else_block { collect_chir_unsafe(b, map, out); }
+        }
+        K::Match { subject, arms } => {
+            scan(subject, out);
+            for arm in arms { collect_chir_unsafe(&arm.body, map, out); }
+        }
+        K::Block(b) => collect_chir_unsafe(b, map, out),
+        K::Cast { expr, from_ty, to_ty } => {
+            scan(expr, out);
+            // ref → 非 ref 的强制转换（emit_cast 对 Ref 无指令）必然把 ref 塞进
+            // 线性槽；回溯内层 ref 类并回退。
+            if matches!(from_ty, ValType::Ref(_)) && !matches!(to_ty, ValType::Ref(_)) {
+                collect_ref_class_in_expr(expr, map, out);
+                // String ref 被强转为线性 i32（Any 盒）→ String 回退。
+                if matches!(expr.ty, Type::String) {
+                    out.insert(STRING_REF_LEAK.to_string());
+                }
+            }
+        }
+        K::ArrayNew { len, init } => { scan(len, out); scan(init, out); }
+        K::ArrayLiteral { elements } => { for el in elements { scan(el, out); } }
+        K::ArrayGet { array, index } => { scan(array, out); scan(index, out); }
+        K::ArraySet { array, index, value } => {
+            scan(array, out); scan(index, out); scan(value, out);
+            // 线性数组（非 GC array ref）的元素是线性槽：ref 值不得写入。
+            if !matches!(array.wasm_ty, ValType::Ref(_))
+                && matches!(value.wasm_ty, ValType::Ref(_))
+            {
+                collect_ref_class_in_expr(value, map, out);
+            }
+        }
+        K::TupleNew { elements } => { for el in elements { scan(el, out); } }
+        K::TupleGet { tuple, .. } => scan(tuple, out),
+        K::StructNew { fields, .. } => { for (_, f) in fields { scan(f, out); } }
+        K::FieldGet { object, .. } => scan(object, out),
+        K::FieldSet { object, value, .. } => {
+            scan(object, out); scan(value, out);
+            // 非 ref 对象（线性布局类）的字段是线性槽：ref 值不得写入。
+            if !matches!(object.wasm_ty, ValType::Ref(_))
+                && matches!(value.wasm_ty, ValType::Ref(_))
+            {
+                collect_ref_class_in_expr(value, map, out);
+            }
+        }
+        K::Print { arg, .. } => { if let Some(a) = arg { scan(a, out); } }
+        K::MathUnary { arg, .. } => scan(arg, out),
+        K::MathBinary { left, right, .. } => { scan(left, out); scan(right, out); }
+        K::BuiltinAbs { val, .. } => scan(val, out),
+        K::BuiltinCompareTo { left, right } => { scan(left, out); scan(right, out); }
+        K::BuiltinStringIsEmpty { val } => scan(val, out),
+        K::CallIndirect { args, callee, .. } => { for a in args { scan(a, out); } scan(callee, out); }
+        // G7：is/as 的 GC 路径节点——递归扫描其主体。
+        K::RefTest { expr, .. } | K::RefCast { expr, .. } => scan(expr, out),
+        _ => {}
+    }
+}
+
+/// 把一个「Ref 类型」的 AST 类型展开为其中可能映射为 GC ref 的类名集合。
+/// 覆盖裸类 `Struct`、可空 `Option<类>`、以及 `Array<类>`（GC array ref）。
+fn ref_class_names(ty: &Type, map: &GcTypeMap, out: &mut std::collections::HashSet<String>) {
+    match ty {
+        Type::Struct(name, args) => {
+            // §10（A4）：Any GC 盒 ref 进入线性槽 → 触发线性回退。
+            if name == "Any" && args.is_empty() && map.any_box_index().is_some() {
+                out.insert(ANY_REF_LEAK.to_string());
+            } else if map.structs.contains_key(name) {
+                out.insert(name.clone());
+            } else if name == "ArrayList" && args.len() == 1 {
+                // 任务包 #4（2.2-1）：`ArrayList<T_ref>` GC struct ref 进入线性槽
+                // → 只回退该元素族（把该 ArrayList 退回线性），不牵连元素类/
+                // String/Any 的全局表示。键经 GcTypeMap 单源派生。
+                let key = GcTypeMap::arraylist_elem_key(&args[0]);
+                if map.arraylists.contains_key(&key) {
+                    out.insert(format!("{}{}", ARRAYLIST_REF_LEAK_PREFIX, key));
+                    // 元素为 Any 时同时是 Any 盒泄漏语境：交由族回退处理，
+                    // 不额外置 ANY_REF_LEAK（否则会整程序禁用 Any 盒）。
+                } else {
+                    ref_class_names(&args[0], map, out);
+                }
+            } else if name == "Option" && args.len() == 1 {
+                ref_class_names(&args[0], map, out);
+            }
+        }
+        Type::Option(t) => ref_class_names(t, map, out),
+        Type::Array(t) | Type::VArray(t, _) => ref_class_names(t, map, out),
+        _ => {}
+    }
+}
+
+/// 收集子树中「Ref 类型且映射为 GC 类」的类名。用于检测 ref 被写入线性槽
+/// （线性内存 Store、i32 全局/静态字段、非 ref 对象的字段、线性数组元素）——
+/// 这违反「ref 不得进线性内存」（PLAN 红线 R2），必须把该类移出 GC 候选。
+/// 仅递归求值位置（block/if/match 的结果），语句位置由 `collect_chir_unsafe` 另行扫描。
+fn collect_ref_class_in_expr(
+    e: &crate::chir::CHIRExpr,
+    map: &GcTypeMap,
+    out: &mut std::collections::HashSet<String>,
+) {
+    use crate::chir::CHIRExprKind as K;
+    if matches!(e.wasm_ty, ValType::Ref(_)) {
+        ref_class_names(&e.ty, map, out);
+    }
+    fn block_result(
+        b: &crate::chir::CHIRBlock,
+        map: &GcTypeMap,
+        out: &mut std::collections::HashSet<String>,
+    ) {
+        if let Some(r) = &b.result {
+            collect_ref_class_in_expr(r, map, out);
+        }
+    }
+    match &e.kind {
+        K::Binary { left, right, .. } => {
+            collect_ref_class_in_expr(left, map, out);
+            collect_ref_class_in_expr(right, map, out);
+        }
+        K::Unary { expr, .. } => collect_ref_class_in_expr(expr, map, out),
+        K::Call { args, .. } => { for a in args { collect_ref_class_in_expr(a, map, out); } }
+        K::MethodCall { receiver, args, .. } => {
+            collect_ref_class_in_expr(receiver, map, out);
+            for a in args { collect_ref_class_in_expr(a, map, out); }
+        }
+        K::Load { ptr, .. } => collect_ref_class_in_expr(ptr, map, out),
+        K::Store { ptr, value, .. } => {
+            collect_ref_class_in_expr(ptr, map, out);
+            collect_ref_class_in_expr(value, map, out);
+        }
+        K::If { cond, then_block, else_block } => {
+            collect_ref_class_in_expr(cond, map, out);
+            block_result(then_block, map, out);
+            if let Some(b) = else_block { block_result(b, map, out); }
+        }
+        K::Match { subject, arms } => {
+            collect_ref_class_in_expr(subject, map, out);
+            for arm in arms { block_result(&arm.body, map, out); }
+        }
+        K::Block(b) => block_result(b, map, out),
+        K::Cast { expr, .. } => collect_ref_class_in_expr(expr, map, out),
+        K::RefIsNull(x) | K::RefAsNonNull(x) => collect_ref_class_in_expr(x, map, out),
+        K::RefEq(a, b) => {
+            collect_ref_class_in_expr(a, map, out);
+            collect_ref_class_in_expr(b, map, out);
+        }
+        K::RefTest { expr, .. } | K::RefCast { expr, .. } => collect_ref_class_in_expr(expr, map, out),
+        K::ArrayNewDefault(l) | K::ArrayLen(l) => collect_ref_class_in_expr(l, map, out),
+        K::ArrayNew { len, init } => {
+            collect_ref_class_in_expr(len, map, out);
+            collect_ref_class_in_expr(init, map, out);
+        }
+        K::ArrayLiteral { elements } => { for el in elements { collect_ref_class_in_expr(el, map, out); } }
+        K::ArrayGet { array, index } => {
+            collect_ref_class_in_expr(array, map, out);
+            collect_ref_class_in_expr(index, map, out);
+        }
+        K::ArraySet { array, index, value } => {
+            collect_ref_class_in_expr(array, map, out);
+            collect_ref_class_in_expr(index, map, out);
+            collect_ref_class_in_expr(value, map, out);
+        }
+        K::TupleNew { elements } => { for el in elements { collect_ref_class_in_expr(el, map, out); } }
+        K::TupleGet { tuple, .. } => collect_ref_class_in_expr(tuple, map, out),
+        K::StructNew { fields, .. } => { for (_, f) in fields { collect_ref_class_in_expr(f, map, out); } }
+        K::FieldGet { object, .. } => collect_ref_class_in_expr(object, map, out),
+        K::FieldSet { object, value, .. } => {
+            collect_ref_class_in_expr(object, map, out);
+            collect_ref_class_in_expr(value, map, out);
+        }
+        K::Print { arg, .. } => { if let Some(a) = arg { collect_ref_class_in_expr(a, map, out); } }
+        K::MathUnary { arg, .. } => collect_ref_class_in_expr(arg, map, out),
+        K::MathBinary { left, right, .. } => {
+            collect_ref_class_in_expr(left, map, out);
+            collect_ref_class_in_expr(right, map, out);
+        }
+        K::BuiltinAbs { val, .. } => collect_ref_class_in_expr(val, map, out),
+        K::BuiltinCompareTo { left, right } => {
+            collect_ref_class_in_expr(left, map, out);
+            collect_ref_class_in_expr(right, map, out);
+        }
+        K::BuiltinStringIsEmpty { val } => collect_ref_class_in_expr(val, map, out),
+        K::CallIndirect { args, callee, .. } => {
+            for a in args { collect_ref_class_in_expr(a, map, out); }
+            collect_ref_class_in_expr(callee, map, out);
+        }
+        _ => {}
+    }
+}
+
+fn lower_program_with(
+    program: &Program,
+    type_ctx: &TypeInferenceContext,
+    gc_types: &GcTypeMap,
+) -> Result<CHIRProgram, String> {
+    // compat（w76b）：泛型接口默认方法特化需向推断表写入方法签名/返回类型，
+    // 故在函数内持有可变的 type_ctx 副本（GC 侧 wrapper 按引用传共享上下文）。
+    let mut type_ctx = type_ctx.clone();
 
     // w123a：`@OverflowSaturating`/`@OverflowWrapping` 按**声明粒度**生效——
     // 每个函数按其自身属性选择策略（未标注函数保持 Normal 抛异常），
@@ -3053,6 +3563,52 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     for (i, name) in rt_names.iter().enumerate() {
         func_indices.insert(name.to_string(), rt_base + i as u32);
     }
+    // G8: --gc String 助手（仅在启用 GC 时追加，索引与 codegen 一致）。
+    // 名单长度即条数（与 chir_codegen 的 GC_STRING_RT 同序，避免硬编码漂移）。
+    const GC_STRING_HELPERS: &[&str] = &[
+        "__gc_linear_to_str", "__gc_str_concat", "__gc_str_eq", "__gc_str_compare",
+        "__gc_str_contains", "__gc_str_starts_with", "__gc_str_ends_with",
+        "__gc_print_str", "__gc_println_str",
+        "__gc_eprint_str", "__gc_eprintln_str",
+        // §pkg3(d)：String.hashCode() 的 GC array-i8 内容哈希（须与 codegen 同序末尾）
+        "__gc_str_wyhash",
+        // 阶段 6（6b-2）：GC 串→线性串桥（须与 codegen GC_STRING_RT 同序末尾）
+        "__gc_str_to_linear",
+    ];
+    if gc_types.gc_string() {
+        let gc_base = rt_base + rt_names.len() as u32;
+        for (k, name) in GC_STRING_HELPERS.iter().enumerate() {
+            func_indices.insert(name.to_string(), gc_base + k as u32);
+        }
+    }
+    // 任务包 #4（2.1a）: --gc ArrayList<ref> 助手（GC String 助手之后，与 codegen
+    // 的 GcTypeMap::gc_arraylist_rt_names 同序）。
+    if !gc_types.arraylists.is_empty() {
+        let al_base = rt_base
+            + rt_names.len() as u32
+            + if gc_types.gc_string() { GC_STRING_HELPERS.len() as u32 } else { 0 };
+        for (k, name) in gc_types.gc_arraylist_rt_names().iter().enumerate() {
+            func_indices.insert(name.clone(), al_base + k as u32);
+            if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+                eprintln!("[gc] al-helper {} idx={}", name, al_base + k as u32);
+            }
+        }
+    }
+
+    // 任务包 #5（阶段 4a）: --gc HashMap/HashSet 助手（ArrayList 助手之后，与
+    // codegen 的 GcTypeMap::gc_hash_rt_names 同序）。
+    if !gc_types.hashmaps.is_empty() || !gc_types.hashsets.is_empty() {
+        let hash_base = rt_base
+            + rt_names.len() as u32
+            + if gc_types.gc_string() { GC_STRING_HELPERS.len() as u32 } else { 0 }
+            + gc_types.gc_arraylist_rt_names().len() as u32;
+        for (k, name) in gc_types.gc_hash_rt_names().iter().enumerate() {
+            func_indices.insert(name.clone(), hash_base + k as u32);
+            if std::env::var("CJWASM_GC_DEBUG").is_ok() {
+                eprintln!("[gc] hash-helper {} idx={}", name, hash_base + k as u32);
+            }
+        }
+    }
 
     // w74d：直接实现接口的结构体实例带 4B RTTI 头，字段偏移整体 +4。
     let struct_rtti_names = struct_rtti_names(&program.structs);
@@ -3927,6 +4483,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         // 中 f1 定义于所实现接口）可经 `resolve_class_method` 沿 supers 解析；
         // 此前结构体接口只在 struct_impls 中，`resolve_class_method(S, …)` 从
         // 空 supers 出发查不到接口默认体 → 裸调用降为零值。
+        // （GC 树注：阶段 16a 的接口 GC 原型此前只在 proto_iface 下做同样的并入，
+        // 现由这段通用逻辑覆盖，原型模式的行为不变。）
         for (s, iface) in &struct_impls {
             let ss = class_dispatch.supers.entry(s.clone()).or_insert_with(Vec::new);
             if !ss.iter().any(|x| x == iface) {
@@ -4035,6 +4593,17 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
     }
 
     // 转换所有函数（包含类方法）
+    // w69b（D16）：类静态属性 getter 集合（`Cls.__get_<prop>`）——其 `this`
+    // 形参在 --gc 下放宽为可空 ref（调用方传 ref.null 占位）。
+    // w211a：静态属性 setter（`Cls.__set_<prop>`）同样由 parser 无条件附加
+    // `this`（静态调用无真实接收者），一并放宽，否则 GC 下非空 ref 形参收到
+    // 调用点的 i32 占位 → "expected (ref $type), found i32"。
+    let static_prop_getters: HashSet<String> = program.classes.iter()
+        .flat_map(|c| c.methods.iter())
+        .filter(|m| m.is_static
+            && (m.func.name.contains(".__get_") || m.func.name.contains(".__set_")))
+        .map(|m| m.func.name.clone())
+        .collect();
     let mut chir_functions = Vec::new();
     let mut global_lambda_offset = 0u32;
     // w202a：函数索引 → 声明包（仅前段 program.functions；合成函数视为未追踪，
@@ -4076,6 +4645,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         match lower_function(
             func,
             &type_ctx,
+            gc_types,
             &func_indices,
             &func_params,
             &struct_field_offsets,
@@ -4112,6 +4682,7 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
             &localfn_cap_infos,
             &localfn_by_decl,
             &class_dispatch,
+            &static_prop_getters,
             // w123a：逐函数按声明属性选择溢出策略。
             func_overflow_mode,
             // w202a：扁平合并后的包身份（裸调用重载可见性过滤）。
@@ -4132,7 +4703,9 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                 // w88b：checked 模式下 lowering 失败必须如实上报，不能静默降为空
                 // 函数体（那会掩盖真正的 lowering 缺口，让非法生成的 wasm 通过）。
                 // unchecked 模式保留空占位以维持索引对齐（仅供容忍性场景）。
-                if crate::checked_mode() {
+                // G8b：--gc 下始终上抛（w53a 的空函数占位会让"暂不支持 --gc"的
+                // bail 变成静默的错误数据），与 checked 上报统一。
+                if crate::checked_mode() || gc_types.enabled {
                     return Err(format!(
                         "lower_function({}) 失败: {}",
                         func.name, e
@@ -4147,10 +4720,10 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
                     .unwrap_or(Type::Unit);
                 let return_wasm_ty = match &return_ty {
                     Type::Unit | Type::Nothing => wasm_encoder::ValType::I32,
-                    t => t.to_wasm(),
+                    t => gc_types.gc_wasm_ty(t),
                 };
                 let params: Vec<CHIRParam> = func.params.iter().enumerate().map(|(i, p)| {
-                    let wt = match &p.ty { Type::Unit | Type::Nothing => wasm_encoder::ValType::I32, t => t.to_wasm() };
+                    let wt = gc_types.gc_wasm_ty(&p.ty);
                     CHIRParam { name: p.name.clone(), ty: p.ty.clone(), wasm_ty: wt, local_idx: i as u32 }
                 }).collect();
                 chir_functions.push(CHIRFunction {
@@ -4180,9 +4753,11 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         .map(|cd| {
             // 类型以 type_ctx 为准（无注解时已按初始化表达式推断）。
             let gty = type_ctx.globals.get(&cd.name).cloned().unwrap_or_else(|| cd.ty.clone());
+            // fix#4：全局槽的 wasm 类型随 GC 映射（String 等托管类型为 ref；
+            // 此前 to_wasm 把 GC String 全局声明为 i32，读写与 ref 助手失配）。
             let wt = match &gty {
                 Type::Unit | Type::Nothing => wasm_encoder::ValType::I32,
-                t => t.to_wasm(),
+                t => gc_types.gc_wasm_ty(t),
             };
             crate::chir::CHIRGlobal {
                 name: cd.name.clone(),
@@ -4200,6 +4775,8 @@ pub fn lower_program(program: &Program) -> Result<CHIRProgram, String> {
         classes,
         enums,
         globals,
+        gc: gc_types.enabled,
+        gc_types: gc_types.clone(),
         class_ids: class_dispatch.type_ids.iter()
             .map(|(k, v)| (k.clone(), *v as u32))
             .collect(),
@@ -6316,6 +6893,63 @@ fn resolve_method_param_ast_tys(
 ) -> Option<Vec<Type>> {
     let arity = args.len() + 1;
     let obj_ty = ctx.infer_expr(object).ok()?;
+    // 任务包 #4（2.2-3）：Option/ArrayList/Array 的 HOF（map/filter/flatMap/
+    // removeIf/forEach）——元素为 GC ref（String/类）时，未标注 λ 形参默认是
+    // Int64，而调用点会把元素 ref 直接传入 → λ 合成函数签名失配，运行期
+    // "indirect call type mismatch"。此处把 λ 形参注入为元素类型（返回类型留空
+    // 由 λ 体推断）。--gc 下全部 HOF 生效；默认路径仅对「`map` 且元素为引用
+    // （String/类/容器）」生效（任务包 #4 阶段 3 新实现的 ArrayList.map，示例库
+    // 无既有调用，不改变默认路径产物字节）。
+    fn map_elem_non_scalar(t: &Type) -> bool {
+        matches!(
+            t,
+            Type::String
+                | Type::Struct(_, _)
+                | Type::Option(_)
+                | Type::Array(_)
+                | Type::VArray(_, _)
+                | Type::Slice(_)
+                | Type::Result(_, _)
+                | Type::Map(_, _)
+                | Type::Tuple(_)
+                | Type::Function { .. }
+        )
+    }
+    let map_needs_inject = args.len() == 1
+        && method == "map"
+        && match &obj_ty {
+            Type::Array(t) | Type::VArray(t, _) => map_elem_non_scalar(t),
+            Type::Struct(n, a) if n == "ArrayList" && a.len() == 1 => map_elem_non_scalar(&a[0]),
+            _ => false,
+        };
+    if crate::chir::gc::gc_mode() || map_needs_inject {
+        if args.len() == 1 {
+            let elem = match &obj_ty {
+                Type::Option(t) => Some((**t).clone()),
+                Type::Struct(n, a) if n == "Option" && a.len() == 1 => Some(a[0].clone()),
+                Type::Struct(n, a)
+                    if (n == "ArrayList" || n == "ArrayStack" || n == "LinkedList")
+                        && a.len() == 1 =>
+                {
+                    Some(a[0].clone())
+                }
+                Type::Array(t) | Type::VArray(t, _) => Some((**t).clone()),
+                _ => None,
+            };
+            if let Some(elem) = elem {
+                if matches!(
+                    method,
+                    "map" | "filter" | "flatMap" | "removeIf" | "forEach"
+                ) {
+                    let lam_ty = Type::Function {
+                        params: vec![elem.clone()],
+                        ret: Box::new(None),
+                    };
+                    return Some(vec![Type::Option(Box::new(elem)), lam_ty]);
+                }
+            }
+        }
+    }
     let (base, tas) = match &obj_ty {
         Type::Struct(n, a) => (n.clone(), a.clone()),
         _ => return None,
@@ -7337,6 +7971,7 @@ mod tests {
         let chir_func = lower_function(
             &func,
             &type_ctx,
+            &GcTypeMap::default(),
             &func_indices,
             &func_params,
             &struct_offsets,
@@ -7359,6 +7994,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &ClassDispatchInfo::default(),
+            &std::collections::HashSet::new(),
             crate::chir::lower_expr::OverflowMode::Normal,
             &HashMap::new(),
             &HashMap::new(),
@@ -7394,6 +8030,7 @@ mod tests {
         let chir_func = lower_function(
             &func,
             &type_ctx,
+            &GcTypeMap::default(),
             &func_indices,
             &func_params,
             &struct_offsets,
@@ -7416,6 +8053,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &ClassDispatchInfo::default(),
+            &std::collections::HashSet::new(),
             crate::chir::lower_expr::OverflowMode::Normal,
             &HashMap::new(),
             &HashMap::new(),
@@ -7505,6 +8143,7 @@ mod tests {
         let chir_func = lower_function(
             &func,
             &type_ctx,
+            &GcTypeMap::default(),
             &func_indices,
             &func_params,
             &struct_offsets,
@@ -7527,6 +8166,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &ClassDispatchInfo::default(),
+            &std::collections::HashSet::new(),
             crate::chir::lower_expr::OverflowMode::Normal,
             &HashMap::new(),
             &HashMap::new(),

@@ -212,6 +212,15 @@ run_wasmtime() {
   run_output=$(wasmtime run -W timeout=10s --invoke main "$wasm_file" 2>"$stderr_file") || exit_code=$?
   local run_stderr
   run_stderr=$(cat "$stderr_file")
+
+  # w218a：main 带形参（main(args: Array<String>)）时 --invoke main 无法补实参，
+  # 退化为 WASI 直接运行（执行 _start 入口包装，argv 为空数组）。这样带参主函数
+  # 的入口包装在 --gc 与默认路径下都能被系统测试长期覆盖。
+  if echo "$run_stderr" | grep -qi "not enough arguments"; then
+    exit_code=0
+    run_output=$(wasmtime run -W timeout=10s "$wasm_file" 2>"$stderr_file") || exit_code=$?
+    run_stderr=$(cat "$stderr_file")
+  fi
   rm -f "$stderr_file"
 
   if [[ $exit_code -ne 0 ]] || echo "$run_stderr" | grep -qi "trap\|unreachable\|timed out\|failed to"; then

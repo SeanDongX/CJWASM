@@ -2,13 +2,15 @@
 
 use crate::chir::{
     CHIRExpr, CHIRExprKind, CHIRStmt, CHIRBlock, CHIRFunction, CHIRProgram,
-    CHIRLValue,
+    CHIRLValue, AL_FIELD_LEN, AL_FIELD_CAP, AL_FIELD_DATA, AL_FIELD_MODCOUNT,
 };
 use crate::ast::{BinOp, UnaryOp, Type};
 use wasm_encoder::{
     BlockType, CodeSection, EntityType, ExportKind, ExportSection, FunctionSection,
     GlobalSection, GlobalType, ImportSection, Instruction, MemArg, MemorySection,
-    MemoryType, Module, TypeSection, ValType, ConstExpr,
+    MemoryType, Module, TypeSection, ValType, ConstExpr, StartSection,
+    CompositeInnerType, CompositeType, FieldType, StorageType, StructType, SubType,
+    ArrayType, HeapType, RefType,
 };
 use std::collections::HashMap;
 
@@ -341,6 +343,41 @@ const RT_CHK_ARR_GET_F64: &str = "__arr_get_f64";
 const RT_CHK_ARR_SET_I32: &str = "__arr_set_i32";
 const RT_CHK_ARR_SET_I64: &str = "__arr_set_i64";
 const RT_CHK_ARR_SET_F64: &str = "__arr_set_f64";
+// G8: --gc String → wasm array i8 运行时助手（追加于末尾，保持既有助手索引稳定）
+const RT_GC_LINEAR_TO_STR: &str = "__gc_linear_to_str"; // (linear str i32) -> ref str
+const RT_GC_STR_CONCAT: &str = "__gc_str_concat";       // (ref, ref) -> ref
+const RT_GC_STR_EQ: &str = "__gc_str_eq";               // (ref, ref) -> i32
+const RT_GC_STR_COMPARE: &str = "__gc_str_compare";     // (ref, ref) -> i32
+const RT_GC_STR_CONTAINS: &str = "__gc_str_contains";   // (ref, ref) -> i32
+const RT_GC_STR_STARTS_WITH: &str = "__gc_str_starts_with";
+const RT_GC_STR_ENDS_WITH: &str = "__gc_str_ends_with";
+const RT_GC_PRINT_STR: &str = "__gc_print_str";         // (ref) -> ()
+const RT_GC_PRINTLN_STR: &str = "__gc_println_str";     // (ref) -> ()
+const RT_GC_EPRINT_STR: &str = "__gc_eprint_str";       // (ref) -> ()  fd=2
+const RT_GC_EPRINTLN_STR: &str = "__gc_eprintln_str";   // (ref) -> ()  fd=2
+// §pkg3(d)：String.hashCode() 在 --gc 下的内容哈希——把 GC array-i8 拷到线性
+// scratch 后复用 `__str_wyhash`，保证与默认路径逐位一致（(ref) -> i64）。
+const RT_GC_STR_WYHASH: &str = "__gc_str_wyhash";       // (ref) -> i64
+/// 阶段 6（6b-2）：GC 串 → 线性串桥（`(ref null $Str) -> i32`，返回
+/// `[len][utf8]` 线性串指针，供异常消息/系统调用边界）。null 视为空串。
+const RT_GC_STR_TO_LINEAR: &str = "__gc_str_to_linear"; // (ref) -> i32
+/// G8：`--gc` String 助手名字列表（顺序即登记/发射顺序）。长度即 `extra_gc_rt`
+/// 中 String 部分的条数——**不再硬编码 12**，避免名字/计数漂移（同步 #11 教训）。
+const GC_STRING_RT: &[&str] = &[
+    RT_GC_LINEAR_TO_STR,
+    RT_GC_STR_CONCAT,
+    RT_GC_STR_EQ,
+    RT_GC_STR_COMPARE,
+    RT_GC_STR_CONTAINS,
+    RT_GC_STR_STARTS_WITH,
+    RT_GC_STR_ENDS_WITH,
+    RT_GC_PRINT_STR,
+    RT_GC_PRINTLN_STR,
+    RT_GC_EPRINT_STR,
+    RT_GC_EPRINTLN_STR,
+    RT_GC_STR_WYHASH,
+    RT_GC_STR_TO_LINEAR,
+];
 /// w61a：异常抛出时的调用栈快照复制（无参，读写模块级全局）。
 const RT_EXC_SNAPSHOT: &str = "__exc_snapshot";
 /// w61a：stdout 行缓冲写入/刷新（对齐 cjc 重定向输出的缓冲语义）。
@@ -531,6 +568,41 @@ const RT_NAMES: &[&str] = &[
 
 // ─── CHIRCodeGen ──────────────────────────────────────────────────────────────
 
+/// G8：返回 i32 0 的占位函数体（gc 关闭时用于 GC 字符串助手签名对齐）。
+fn dummy_i32_ret() -> wasm_encoder::Function {
+    use wasm_encoder::Instruction::*;
+    let mut f = wasm_encoder::Function::new(vec![]);
+    f.instruction(&I32Const(0));
+    f.instruction(&End);
+    f
+}
+
+/// G8：空占位函数体。
+fn dummy_void() -> wasm_encoder::Function {
+    use wasm_encoder::Instruction::*;
+    let mut f = wasm_encoder::Function::new(vec![]);
+    f.instruction(&End);
+    f
+}
+
+/// 阶段 13a：单个 (类, 槽) itable thunk 计划。
+#[derive(Debug, Clone)]
+struct ItableThunk {
+    slot: u32,
+    /// 实现方法函数索引；None = 该类未实现该槽（发 unreachable 占位）。
+    impl_idx: Option<u32>,
+    /// ref.cast 目标 heap 类型（实现方法声明类）。
+    cast_heap: u32,
+    /// 阶段 14a：统一 thunk 签名的显式参数 wasm 类型（不含接收者）。
+    params: Vec<ValType>,
+    /// 阶段 14a：槽返回 wasm 类型；None = void。
+    ret: Option<ValType>,
+    /// 阶段 16a：实现者是 struct/枚举装箱时，装箱 GC struct 的类型索引
+    /// （thunk 先 `ref.cast` 到该类型、`struct.get` 取 payload 再调用实现方法）。
+    /// None = 普通 class 实现者（按 `cast_heap` ref.cast）。
+    box_idx: Option<u32>,
+}
+
 /// CHIR 代码生成器
 pub struct CHIRCodeGen {
     /// 用户函数名 → WASM 函数索引（已加 IMPORT_COUNT 偏移）
@@ -544,6 +616,11 @@ pub struct CHIRCodeGen {
     string_data: Vec<(String, u32)>,
     /// 字符串内容 → 内存地址快速查找
     string_addresses: HashMap<String, u32>,
+    /// G8：字符串内容 → 数据段索引（--gc 下 `array.new_data` 用）
+    string_seg_index: HashMap<String, u32>,
+    /// G9：--gc 下字符串字面量去重——内容 → 模块级 `(ref null $Str)` 全局索引，
+    /// 由 start 段一次性 `array.new_data` 填充；字面量发射改为 `global.get`。
+    gc_str_globals: HashMap<String, u32>,
     /// 数据段当前写入位置
     data_offset: u32,
     /// 结构体字段偏移表
@@ -570,6 +647,14 @@ pub struct CHIRCodeGen {
     current_local_types: std::cell::RefCell<HashMap<u32, ValType>>,
     /// 函数索引 → 参数 WASM 类型列表（用于 call 指令前的参数类型修正）
     func_param_types: HashMap<u32, Vec<ValType>>,
+    /// 阶段 13a（itable O(1) 派发）：类名 → thunk 块基址（写入对象 field 0）。
+    itable_base_by_class: HashMap<String, u32>,
+    /// 阶段 13a：按 (块序, 槽序) 排列的 thunk 计划；函数索引 = itable_thunk_base + 位置。
+    itable_thunks: Vec<ItableThunk>,
+    /// 阶段 13a：槽 → 统一 `call_indirect` 函数类型索引。
+    itable_slot_type_idx: HashMap<u32, u32>,
+    /// 阶段 13a：thunk 函数索引空间起点。
+    itable_thunk_base: u32,
 
     /// w31a：运行时检查模式（`--checked`）。开启后整数算术/数组下标经检查
     /// 版运行时助手（溢出/越界 trap），`_start` 按 main 返回值退出。
@@ -581,6 +666,14 @@ pub struct CHIRCodeGen {
     /// （见 `expr_scratch_enter`）。
     expr_scratch_depth: std::cell::Cell<u32>,
 
+    /// G1：WasmGC 类型映射（`--gc` 下登记叶子类 → GC struct）。
+    gc_types: crate::chir::GcTypeMap,
+    /// G1：WasmGC 模式总开关（CHIRProgram.gc）。
+    gc: bool,
+    /// G3：`TypeSection::rec()` 只把 rec group 计为 1 个类型项，但组内 N 个子类型
+    /// 各占一个类型索引。此处记录 `N-1`，后续所有函数类型索引按
+    /// `types.len() + gc_type_extra` 计算（不依赖 TypeSection::len 的真实索引）。
+    gc_type_extra: u32,
     /// w61a：多帧调用栈缓冲（数据区保留，不进入字符串表）。
     /// `frame_buf_addr` 存活动帧，`exc_frames_addr` 存异常快照。
     frame_buf_addr: u32,
@@ -621,6 +714,8 @@ impl CHIRCodeGen {
             loop_break_depth: std::cell::Cell::new(0),
             string_data: Vec::new(),
             string_addresses: HashMap::new(),
+            string_seg_index: HashMap::new(),
+            gc_str_globals: HashMap::new(),
             data_offset: DATA_SECTION_BASE,
             struct_field_offsets: HashMap::new(),
             class_field_offsets: HashMap::new(),
@@ -632,8 +727,15 @@ impl CHIRCodeGen {
             func_type_by_sig: std::cell::RefCell::new(HashMap::new()),
             current_local_types: std::cell::RefCell::new(HashMap::new()),
             func_param_types: HashMap::new(),
+            itable_base_by_class: HashMap::new(),
+            itable_thunks: Vec::new(),
+            itable_slot_type_idx: HashMap::new(),
+            itable_thunk_base: 0,
             checked: crate::checked_mode(),
             expr_scratch_depth: std::cell::Cell::new(0),
+            gc_types: crate::chir::GcTypeMap::default(),
+            gc: false,
+            gc_type_extra: 0,
             frame_buf_addr: 0,
             exc_frames_addr: 0,
             frame_name_addrs: HashMap::new(),
@@ -645,6 +747,20 @@ impl CHIRCodeGen {
                 crate::chir::lower_expr::OverflowMode::Normal,
             ),
         }
+    }
+
+    /// 类型索引：`TypeSection::len()` 加上 rec group 的内部子类型补偿。
+    fn type_index(&self, types: &TypeSection) -> u32 {
+        types.len() + self.gc_type_extra
+    }
+
+    /// G8/任务包 #4：`--gc` 专属运行时助手总数（GC String 12 助手 + 每个
+    /// `ArrayList<T_ref>` 9 助手）。名字列表长度派生，杜绝硬编码漂移。
+    fn extra_gc_rt(&self) -> u32 {
+        let string_rt = if self.gc_types.gc_string() { GC_STRING_RT.len() as u32 } else { 0 };
+        string_rt
+            + self.gc_types.gc_arraylist_rt_names().len() as u32
+            + self.gc_types.gc_hash_rt_names().len() as u32
     }
 
     /// 取得一个 4 字节临时内存槽（供复合字面量在求值子表达式期间暂存指针）。
@@ -802,10 +918,9 @@ impl CHIRCodeGen {
                 if !f.is_static {
                     continue;
                 }
-                let wt = match &f.ty {
-                    Type::Unit | Type::Nothing => ValType::I32,
-                    t => t.to_wasm(),
-                };
+                // G8b：--gc 下 static String 字段的全局槽声明为 `(ref null $Str)`，
+                // 其余类型沿用 gc_wasm_ty（未迁移类型回落到 to_wasm()）。
+                let wt = self.gc_types.gc_wasm_ty(&f.ty);
                 self.static_global_indices
                     .insert(format!("__static_{}_{}", cd.name, f.name), (idx, wt));
                 idx += 1;
@@ -945,6 +1060,8 @@ impl CHIRCodeGen {
         }
         let addr = self.data_offset;
         self.string_addresses.insert(s.to_string(), addr);
+        let seg_idx = self.string_data.len() as u32;
+        self.string_seg_index.insert(s.to_string(), seg_idx);
         self.string_data.push((s.to_string(), addr));
         // 格式：[length: 4 bytes][utf8 bytes]，8字节对齐
         let total = 4 + s.len() as u32;
@@ -1048,6 +1165,12 @@ impl CHIRCodeGen {
             CHIRExprKind::StructNew { fields, .. } => {
                 for (_, v) in fields { self.collect_strings_from_expr(v); }
             }
+            // §10：Any 盒载荷中的字符串字面量也需 intern（否则读数据段偏移 0）。
+            CHIRExprKind::AnyBoxNew { value, .. } => {
+                if let Some(v) = value { self.collect_strings_from_expr(v); }
+            }
+            CHIRExprKind::AnyBoxTag(b) => self.collect_strings_from_expr(b),
+            CHIRExprKind::AnyBoxGet { box_ref, .. } => self.collect_strings_from_expr(box_ref),
             CHIRExprKind::Store { ptr, value, .. } => {
                 self.collect_strings_from_expr(ptr);
                 self.collect_strings_from_expr(value);
@@ -1073,6 +1196,24 @@ impl CHIRCodeGen {
                 for a in args { self.collect_strings_from_expr(a); }
                 self.collect_strings_from_expr(callee);
             }
+            // 探针环 fix#5：以下内置/GC 节点此前落入 `_ => {}`，内部字符串字面量
+            // 未在 collect 阶段 intern——G9 下该字面量没有模块级全局，发射时回退
+            // `array.new_data(seg=0)`，读出别的串/越界（如 `let n = "abcdef".size`
+            // 的 ArrayLen(String) 触发 out-of-bounds memory access）。补齐递归。
+            CHIRExprKind::ArrayLen(a)
+            | CHIRExprKind::ArrayNewDefault(a)
+            | CHIRExprKind::RefIsNull(a)
+            | CHIRExprKind::RefAsNonNull(a)
+            | CHIRExprKind::ItableBase(a) => self.collect_strings_from_expr(a),
+            CHIRExprKind::RefEq(a, b) => {
+                self.collect_strings_from_expr(a);
+                self.collect_strings_from_expr(b);
+            }
+            CHIRExprKind::RefTest { expr: a, .. } | CHIRExprKind::RefCast { expr: a, .. } => {
+                self.collect_strings_from_expr(a)
+            }
+            CHIRExprKind::StructBoxNew { value, .. } => self.collect_strings_from_expr(value),
+            CHIRExprKind::StructBoxGet { box_ref, .. } => self.collect_strings_from_expr(box_ref),
             _ => {}
         }
     }
@@ -1168,7 +1309,7 @@ impl CHIRCodeGen {
                 let key = (params.clone(), results.clone());
                 let mut map = self.func_type_by_sig.borrow_mut();
                 if !map.contains_key(&key) {
-                    let idx = types.len();
+                    let idx = self.type_index(types);
                     types.ty().function(params, results);
                     map.insert(key, idx);
                 }
@@ -1311,10 +1452,33 @@ impl CHIRCodeGen {
             self.intern_string(m);
         }
 
-        // ── 0b. 构建结构体/类字段偏移表 ────────────────────────────────
+        // ── 0b. G1：WasmGC 类型表（仅 --gc；与 lowering 同序构建，索引一致）──
+        // 必须先于 build_static_globals：static String 槽的 wasm 类型依赖 gc_types。
+        self.gc = program.gc;
+        self.gc_types = program.gc_types.clone();
+
+        // ── 0c. 构建结构体/类字段偏移表 ────────────────────────────────
         self.build_type_layout_info(program);
         // w56a：static 字段全局槽（跨实例/跨方法共享）。
         self.build_static_globals(program);
+        // G9：--gc 下为每个唯一字符串字面量分配一个模块级 `(ref null $Str)` 全局，
+        // 索引紧接 static 槽之后（全局段按 idx 升序发射）。start 段一次性填充，
+        // 字面量发射改为 `global.get`（省掉每轮 `array.new_data` 分配）。
+        self.gc_str_globals.clear();
+        if self.gc_types.gc_string() {
+            let next = self
+                .static_global_indices
+                .values()
+                .map(|(i, _)| *i + 1)
+                .max()
+                .unwrap_or(2);
+            for (k, (s, _)) in self.string_data.iter().enumerate() {
+                self.gc_str_globals.insert(s.clone(), next + k as u32);
+            }
+        }
+        // G8/任务包 #4：--gc 专属助手（GC String 助手 + ArrayList<ref> 助手）
+        // 仅在启用 GC 时追加到 RT 函数末尾；默认路径完全不引入。
+        let extra_gc_rt: u32 = self.extra_gc_rt();
 
         // ── 用户函数索引 = 导入数量 + 用户序号 ─────────────────────────
         // 支持重载：用 "name$arity" 修饰名精确匹配；原名作为 fallback
@@ -1483,6 +1647,100 @@ impl CHIRCodeGen {
                 self.func_param_types.insert(idx, params.to_vec());
             }
         }
+        // G8：--gc String 助手（追加在 RT_NAMES 之后，索引与 lowering 镜像一致）。
+        let gc_str_count = if self.gc_types.gc_string() { GC_STRING_RT.len() as u32 } else { 0 };
+        if self.gc_types.gc_string() {
+            let base = IMPORT_COUNT + user_count + RT_NAMES.len() as u32;
+            for (k, name) in GC_STRING_RT.iter().enumerate() {
+                self.func_indices.insert(name.to_string(), base + k as u32);
+            }
+        }
+        // 任务包 #4（2.1a）：`--gc` ArrayList<ref> 助手（GC String 助手之后，
+        // 每个已登记元素族 9 个，名字/顺序由 GcTypeMap 单源派生）。
+        {
+            let names = self.gc_types.gc_arraylist_rt_names();
+            let base = IMPORT_COUNT + user_count + RT_NAMES.len() as u32 + gc_str_count;
+            for (k, name) in names.iter().enumerate() {
+                self.func_indices.insert(name.clone(), base + k as u32);
+            }
+            let mut k = 0u32;
+            for l in self.gc_types.arraylist_layouts_sorted() {
+                let anyref = ValType::Ref(RefType { nullable: true, heap_type: HeapType::ANY });
+                let list_ref = ValType::Ref(RefType {
+                    nullable: false,
+                    heap_type: HeapType::Concrete(l.type_index),
+                });
+                for params in [
+                    vec![],                                                   // new
+                    vec![list_ref.clone(), anyref.clone()],                   // append
+                    vec![list_ref.clone(), ValType::I32],                     // get
+                    vec![list_ref.clone(), ValType::I32, anyref.clone()],     // set
+                    vec![list_ref.clone(), ValType::I32, anyref.clone()],     // insert
+                    vec![list_ref.clone(), ValType::I32],                     // remove
+                    vec![list_ref.clone()],                                   // size
+                    vec![list_ref.clone()],                                   // clone
+                    vec![list_ref.clone(), ValType::I32],                     // grow
+                ] {
+                    self.func_param_types
+                        .insert(base + k, params);
+                    k += 1;
+                }
+            }
+        }
+        // 任务包 #5（阶段 4a）：HashMap/HashSet 助手（ArrayList 助手之后）。
+        {
+            let names = self.gc_types.gc_hash_rt_names();
+            let al_count = self.gc_types.gc_arraylist_rt_names().len() as u32;
+            let base =
+                IMPORT_COUNT + user_count + RT_NAMES.len() as u32 + gc_str_count + al_count;
+            for (k, name) in names.iter().enumerate() {
+                self.func_indices.insert(name.clone(), base + k as u32);
+            }
+            let mut k = 0u32;
+            for l in self.gc_types.hashmap_layouts_sorted() {
+                let map_ref = ValType::Ref(RefType {
+                    nullable: true,
+                    heap_type: HeapType::Concrete(l.type_index),
+                });
+                let ks = self.gc_types.hashmap_key_storage(l);
+                let vs = self.gc_types.hashmap_val_storage(l);
+                for params in [
+                    vec![],
+                    vec![map_ref.clone(), ValType::I32],
+                    vec![map_ref.clone(), ks.clone(), vs.clone()],
+                    vec![map_ref.clone(), ks.clone()],
+                    vec![map_ref.clone(), ks.clone()],
+                    vec![map_ref.clone(), ks.clone()],
+                    vec![map_ref.clone()],
+                    vec![map_ref.clone()],
+                    vec![map_ref.clone(), ValType::I32],
+                    vec![map_ref.clone(), ValType::I32],
+                ] {
+                    self.func_param_types.insert(base + k, params);
+                    k += 1;
+                }
+            }
+            for l in self.gc_types.hashset_layouts_sorted() {
+                let set_ref = ValType::Ref(RefType {
+                    nullable: true,
+                    heap_type: HeapType::Concrete(l.type_index),
+                });
+                let ks = self.gc_types.hashset_elem_storage(l);
+                for params in [
+                    vec![],
+                    vec![set_ref.clone(), ValType::I32],
+                    vec![set_ref.clone(), ks.clone()],
+                    vec![set_ref.clone(), ks.clone()],
+                    vec![set_ref.clone(), ks.clone()],
+                    vec![set_ref.clone()],
+                    vec![set_ref.clone()],
+                    vec![set_ref.clone(), ValType::I32],
+                ] {
+                    self.func_param_types.insert(base + k, params);
+                    k += 1;
+                }
+            }
+        }
         // w67d：新增助手（追加在 RT_PARAM_TYPES 历史长度之外）按名字显式登记
         // 形参类型，避免依赖位置数组的对齐（该数组历史上短于 RT_NAMES）。
         for (name, params) in [
@@ -1615,6 +1873,22 @@ impl CHIRCodeGen {
             }
         }
 
+        // 阶段 13a：构建 itable thunk 计划（需在用户函数发射前就绪，供 StructNew/init
+        // 写 itable 基址）。thunk 追加在全部既有函数（含 checked_start / gc_str_init）之后。
+        {
+            let has_user_start = program.functions.iter().any(|f| f.name == "_start");
+            let has_main = program.functions.iter().any(|f| f.name == "main");
+            let has_checked_start = self.checked && !has_user_start && has_main;
+            let has_str_init = !self.gc_str_globals.is_empty();
+            let thunk_base = IMPORT_COUNT
+                + user_count
+                + RT_NAMES.len() as u32
+                + extra_gc_rt
+                + has_checked_start as u32
+                + has_str_init as u32;
+            self.build_itable_plan(program, thunk_base);
+        }
+
         let mut types = TypeSection::new();
         let mut imports = ImportSection::new();
         let mut functions = FunctionSection::new();
@@ -1629,11 +1903,363 @@ impl CHIRCodeGen {
         // ty 1: proc_exit
         types.ty().function(WASI_PROC_EXIT_PARAMS.to_vec(), WASI_PROC_EXIT_RESULTS.to_vec());
         // ty 2: clock_time_get (i32, i64, i32) -> i32
-        let ty_clock = types.len();
+        let ty_clock = self.type_index(&types);
         types.ty().function(vec![ValType::I32, ValType::I64, ValType::I32], vec![ValType::I32]);
         // ty 3: random_get (i32, i32) -> i32
-        let ty_random = types.len();
+        let ty_random = self.type_index(&types);
         types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
+        // G1/G3：GC rec group 紧随 4 个 WASI 类型之后，索引 GC_TYPE_BASE (4) 起。
+        // 整个组放进一个 rec group，使自引用/互引用（Option<Self>/Self 字段、
+        // Array<Self>）合法。`rec()` 只把组计为 1 个类型项，组内 N 个子类型各占
+        // 一个索引 → 记录 gc_type_extra=N-1，后续索引统一用 type_index()。
+        self.gc_type_extra = 0;
+        if self.gc
+            && (!self.gc_types.structs.is_empty()
+                || self.gc_types.string_type_index.is_some()
+                || self.gc_types.any_box_type_index.is_some()
+                || !self.gc_types.arraylists.is_empty()
+                || !self.gc_types.hashmaps.is_empty()
+                || !self.gc_types.hashsets.is_empty()
+                || self.gc_types.iface_array_type_index.is_some()
+                || self.gc_types.str_i64_tuple_type_index.is_some())
+        {
+            let mut layouts: Vec<&crate::chir::GcStructLayout> =
+                self.gc_types.structs.values().collect();
+            layouts.sort_by_key(|l| l.type_index);
+            let mut subtypes: Vec<SubType> = Vec::with_capacity(
+                self.gc_types.structs.len() + self.gc_types.arrays.len() + 1,
+            );
+            // 阶段 7a：公共根 `$GObject`（空非 final struct）必须排在 rec group 首位
+            // （wasm 要求 supertype 先于 subtype 定义）。全部 class struct 的根类
+            // （无 extends）以它为 supertype；接口静态类型（7c）将映射到此 ref。
+            if let Some(obj_idx) = self.gc_types.object_type_index {
+                debug_assert_eq!(obj_idx, crate::chir::GC_TYPE_BASE);
+                subtypes.push(SubType {
+                    is_final: false,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Struct(StructType {
+                            // 阶段 11a：`$GObject` 头新增 itable 槽（i32，默认 0 =
+                            // 未登记 → 虚调用仍走 ref.test 链兜底）。全部 class/struct
+                            // GC 类型均以它为（传递）supertype，故自动继承该字段。
+                            fields: [FieldType {
+                                element_type: StorageType::Val(ValType::I32),
+                                mutable: true,
+                            }]
+                            .into(),
+                        }),
+                        shared: false,
+                    },
+                });
+            }
+            for layout in &layouts {
+                // 阶段 11a：class struct 必须在其字段前**重声明**继承自 `$GObject`
+                // 的 itable 槽（wasm struct subtyping 要求 subtype 字段以 supertype
+                // 字段为前缀）。故布局字段下标相对 wasm 字段下标统一 +1。
+                let mut fields: Vec<FieldType> = Vec::with_capacity(layout.fields.len() + 1);
+                fields.push(FieldType {
+                    element_type: StorageType::Val(ValType::I32),
+                    mutable: true,
+                });
+                fields.extend(layout.fields.iter().map(|f| FieldType {
+                    element_type: StorageType::Val(self.gc_types.gc_field_storage_ty(f)),
+                    mutable: true,
+                }));
+                subtypes.push(SubType {
+                    // 被继承的 supertype 不能声明 final；叶子类型保持 final（性能）。
+                    is_final: !layout.has_subtype,
+                    supertype_idx: match layout.super_type.as_ref() {
+                        // 有父类：指向父 class struct（候选集内父类必已登记）。
+                        // 阶段 7b：父是接口（原型）时按根类挂到 `$GObject`。
+                        Some(p) => self
+                            .gc_types
+                            .layout(p)
+                            .map(|pl| pl.type_index)
+                            .or_else(|| {
+                                if self.gc_types.is_iface(p) {
+                                    self.gc_types.object_type_index
+                                } else {
+                                    None
+                                }
+                            }),
+                        // 根类（无 extends）：以公共根 `$GObject` 为 supertype，
+                        // 使 `(ref $Root)` <: `(ref null $GObject)` 成立（7b/7c 依赖）。
+                        None => self.gc_types.object_type_index,
+                    },
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Struct(StructType {
+                            fields: fields.into(),
+                        }),
+                        shared: false,
+                    },
+                });
+            }
+            // §10：`Any` 盒 GC struct（排在 class struct 之后、array 之前）。
+            if self.gc_types.any_box_type_index.is_some() {
+                let fields: Vec<FieldType> = self
+                    .gc_types
+                    .any_box_fields()
+                    .iter()
+                    .map(|f| FieldType {
+                        element_type: StorageType::Val(self.gc_types.gc_field_storage_ty(f)),
+                        mutable: true,
+                    })
+                    .collect();
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Struct(StructType {
+                            fields: fields.into(),
+                        }),
+                        shared: false,
+                    },
+                });
+            }
+            let mut arrays: Vec<&crate::chir::GcArrayLayout> =
+                self.gc_types.arrays.values().collect();
+            arrays.sort_by_key(|a| a.type_index);
+            for arr in arrays {
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            // 元素一律可空 ref，使 array.new_default 合法（R7）。
+                            element_type: StorageType::Val(ValType::Ref(RefType {
+                                nullable: true,
+                                heap_type: HeapType::Concrete(arr.elem_index),
+                            })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
+            // §10（item3）：`Array<Any>` 的 `(array (mut (ref null $AnyBox)))`，
+            // 排在 class array 之后、String 之前。
+            if let Some(aidx) = self.gc_types.any_array_type_index {
+                let _ = aidx;
+                let box_idx = self.gc_types.any_box_type_index.unwrap_or(u32::MAX);
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            element_type: StorageType::Val(ValType::Ref(RefType {
+                                nullable: true,
+                                heap_type: HeapType::Concrete(box_idx),
+                            })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
+            // G8：String 的 `(array (mut i8))`，排在全部 struct/array 之后。
+            // 元素可变以支持 concat（array.new_default + array.copy）；语义上 String
+            // 仍不可变（构造后不再 array.set）。
+            if self.gc_types.string_type_index.is_some() {
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            element_type: StorageType::I8,
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+                // 阶段 6（6b-1）：`$GArr$Str = (array (mut (ref null $Str)))`，
+                // 紧跟 String 类型之后（与 GcTypeMap 的索引分配同序）。
+                if let Some(si) = self.gc_types.string_type_index {
+                    let _ = si;
+                    subtypes.push(SubType {
+                        is_final: true,
+                        supertype_idx: None,
+                        composite_type: CompositeType {
+                            inner: CompositeInnerType::Array(ArrayType(FieldType {
+                                element_type: StorageType::Val(ValType::Ref(RefType {
+                                    nullable: true,
+                                    heap_type: HeapType::Concrete(si),
+                                })),
+                                mutable: true,
+                            })),
+                            shared: false,
+                        },
+                    });
+                }
+            }
+            // 任务包 #4（2.1a）：ArrayList<ref> 的类型，排在既有 GC 类型（含
+            // String）之后，顺序与 GcTypeMap::reindex_arraylists 的索引分配一致：
+            // 先 `$GArr$Iface`（原型开启时）、再 `$RefArr = (array (mut anyref))`
+            // （存在非 Any 元素族时），再按类型索引升序排列各 `$GArrayList$T` struct。
+            // 阶段 8a：`$GArr$Iface = (array (mut (ref null $GObject)))` —— 全部
+            // 接口静态类型均为 `(ref null $GObject)`，单一 array 族承载任意接口数组。
+            if self.gc_types.iface_array_type_index.is_some() {
+                let obj_idx = self.gc_types.object_type_index.unwrap_or(u32::MAX);
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            element_type: StorageType::Val(ValType::Ref(RefType {
+                                nullable: true,
+                                heap_type: HeapType::Concrete(obj_idx),
+                            })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
+            if self.gc_types.ref_array_type_index.is_some() {
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            // anyref 本身可空、可默认化 → array.new_default 合法。
+                            element_type: StorageType::Val(ValType::Ref(RefType {
+                                nullable: true,
+                                heap_type: HeapType::ANY,
+                            })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
+            for l in self.gc_types.arraylist_layouts_sorted() {
+                let fields: Vec<FieldType> = self
+                    .gc_types
+                    .arraylist_fields(l)
+                    .iter()
+                    .map(|f| FieldType {
+                        element_type: StorageType::Val(self.gc_types.gc_field_storage_ty(f)),
+                        mutable: true,
+                    })
+                    .collect();
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Struct(StructType {
+                            fields: fields.into(),
+                        }),
+                        shared: false,
+                    },
+                });
+            }
+            // 任务包 #5（阶段 4a）：Hash 容器类型，排在数组列表之后，顺序与
+            // GcTypeMap::reindex_maps 一致：$GHashRefArr →（entry,map）×K$V →
+            // （entry,set）×T。
+            if self.gc_types.hash_ref_array_index().is_some() {
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            element_type: StorageType::Val(ValType::Ref(RefType {
+                                nullable: true,
+                                heap_type: HeapType::ANY,
+                            })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
+            let emit_struct = |subtypes: &mut Vec<SubType>,
+                               fields: Vec<crate::chir::GcField>| {
+                let fields: Vec<FieldType> = fields
+                    .iter()
+                    .map(|f| FieldType {
+                        element_type: StorageType::Val(self.gc_types.gc_field_storage_ty(f)),
+                        mutable: true,
+                    })
+                    .collect();
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Struct(StructType {
+                            fields: fields.into(),
+                        }),
+                        shared: false,
+                    },
+                });
+            };
+            for l in self.gc_types.hashmap_layouts_sorted() {
+                emit_struct(
+                    &mut subtypes,
+                    self.gc_types.hashmap_entry_fields(&l.key_ty, Some(&l.val_ty)),
+                );
+                emit_struct(&mut subtypes, self.gc_types.hashmap_fields());
+            }
+            for l in self.gc_types.hashset_layouts_sorted() {
+                emit_struct(&mut subtypes, self.gc_types.hashmap_entry_fields(&l.elem_ty, None));
+                emit_struct(&mut subtypes, self.gc_types.hashmap_fields());
+            }
+            // 阶段 14b：GC 元组原型 `$GTuple$Str$I64`（rec group 末项，与
+            // GcTypeMap::reindex_arraylists 的追加顺序一致）。
+            if self.gc_types.str_i64_tuple_type_index.is_some() {
+                let str_rt = ValType::Ref(wasm_encoder::RefType {
+                    nullable: true,
+                    heap_type: wasm_encoder::HeapType::Concrete(
+                        self.gc_types.string_type_index.unwrap_or(u32::MAX),
+                    ),
+                });
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Struct(StructType {
+                            fields: [
+                                FieldType {
+                                    element_type: StorageType::Val(str_rt),
+                                    mutable: true,
+                                },
+                                FieldType {
+                                    element_type: StorageType::Val(ValType::I64),
+                                    mutable: true,
+                                },
+                            ]
+                            .into(),
+                        }),
+                        shared: false,
+                    },
+                });
+            }
+            // 阶段 15b：`$GArr$GTuple$Str$I64 = (array (mut (ref null $GTuple$Str$I64)))`
+            // —— 紧跟元组 struct 之后（与 reindex_arraylists 的索引分配同序）。
+            if let (Some(ai), Some(ti)) = (
+                self.gc_types.str_i64_tuple_array_type_index,
+                self.gc_types.str_i64_tuple_type_index,
+            ) {
+                let _ = ai;
+                subtypes.push(SubType {
+                    is_final: true,
+                    supertype_idx: None,
+                    composite_type: CompositeType {
+                        inner: CompositeInnerType::Array(ArrayType(FieldType {
+                            element_type: StorageType::Val(ValType::Ref(wasm_encoder::RefType {
+                                nullable: true,
+                                heap_type: wasm_encoder::HeapType::Concrete(ti),
+                            })),
+                            mutable: true,
+                        })),
+                        shared: false,
+                    },
+                });
+            }
+            if !subtypes.is_empty() {
+                let n = subtypes.len() as u32;
+                types.ty().rec(subtypes);
+                self.gc_type_extra = n - 1;
+            }
+        }
         // ty 4+: 用户函数
         let mut user_type_indices: Vec<u32> = Vec::new();
         // w154c：按签名结构去重。此前每函数无条件新建 type 条目，同签名的多个
@@ -1649,7 +2275,7 @@ impl CHIRCodeGen {
             let type_idx = match sig_dedup.get(&(param_tys.clone(), result_tys.clone())) {
                 Some(&idx) => idx,
                 None => {
-                    let idx = types.len();
+                    let idx = self.type_index(&types);
                     types.ty().function(param_tys.clone(), result_tys.clone());
                     sig_dedup.insert((param_tys.clone(), result_tys.clone()), idx);
                     idx
@@ -1696,24 +2322,107 @@ impl CHIRCodeGen {
         // w31a：检查模式下生成 WASI `_start` 包装函数——调用 main，然后把
         // main 的返回值作为进程退出码（仓颉运行期语义：main(): Int64 的返回
         // 值为退出码；Unit 为 0）。默认模式下沿用 `_start = main` 别名。
-        let checked_start: Option<(u32, u32, ValType, bool, Vec<ValType>)> = {
+        // w218a：GC 模式下 `main(args: Array<String>)` 的 argv 形参是 GC 数组
+        // ref，包装函数须用 `array.new_fixed` 造一个空 GC 数组（普通模式的
+        // 线性 `[len][elems]` 布局在 GC 模式下类型不匹配，模块无效）。这里预先
+        // 解析出该数组类型索引；非 GC 或非数组形参时为 None。
+        let checked_start: Option<(u32, u32, ValType, bool, Vec<ValType>, Option<u32>)> = {
             let has_user_start = program.functions.iter().any(|f| f.name == "_start");
             if self.checked && !has_user_start {
                 program.functions.iter().find(|f| f.name == "main").map(|main_func| {
-                    let ty_start = types.len();
+                    let ty_start = self.type_index(&types);
                     types.ty().function(vec![], vec![]);
                     functions.function(ty_start);
-                    let start_idx = IMPORT_COUNT + user_count + RT_NAMES.len() as u32;
+                    let start_idx = IMPORT_COUNT + user_count + RT_NAMES.len() as u32 + extra_gc_rt;
                     let main_idx = self.func_indices["main"];
                     let is_void = matches!(main_func.return_ty, Type::Unit | Type::Nothing);
                     let param_tys: Vec<ValType> =
                         main_func.params.iter().map(|p| p.wasm_ty).collect();
-                    (main_idx, start_idx, main_func.return_wasm_ty, is_void, param_tys)
+                    let gc_argv_array_idx = if self.gc_types.enabled && param_tys.len() == 1 {
+                        self.gc_types.array_index_of(&main_func.params[0].ty)
+                    } else {
+                        None
+                    };
+                    (main_idx, start_idx, main_func.return_wasm_ty, is_void, param_tys, gc_argv_array_idx)
                 })
             } else {
                 None
             }
         };
+
+        // ── 3b. G9：--gc 字符串字面量全局的 start 初始化函数 ──────────
+        // 类型 ()->()，函数索引紧接 checked_start 之后（若有）；代码段按同一
+        // 顺序追加，start 段在实例化时跑一次，填充 `gc_str_globals`。
+        let gc_str_init_idx: Option<u32> = if !self.gc_str_globals.is_empty() {
+            let ty_init = self.type_index(&types);
+            types.ty().function(vec![], vec![]);
+            functions.function(ty_init);
+            Some(
+                IMPORT_COUNT + user_count + RT_NAMES.len() as u32 + extra_gc_rt
+                    + if checked_start.is_some() { 1 } else { 0 },
+            )
+        } else {
+            None
+        };
+
+        // ── 3c. 阶段 13a：itable thunk 声明（追加在 checked_start/gc_str_init 之后）──
+        // 仅在计划非空（--gc + 原型 + 存在接口方法槽）时引入类型/函数，保证默认与
+        // 非原型 --gc 产物零改动。
+        if !self.itable_thunks.is_empty() {
+            let gobject = ValType::Ref(wasm_encoder::RefType {
+                nullable: true,
+                heap_type: wasm_encoder::HeapType::Concrete(
+                    self.gc_types.object_type_index.unwrap_or(crate::chir::GC_TYPE_BASE),
+                ),
+            });
+            let mut slot_ty: HashMap<u32, u32> = HashMap::new();
+            for th in &self.itable_thunks {
+                if th.impl_idx.is_some() {
+                    let slot = th.slot;
+                    if slot_ty.contains_key(&slot) {
+                        continue;
+                    }
+                    // 阶段 14a：thunk 签名 = (ref null $GObject, 显式参数...) -> 槽返回。
+                    let mut params = vec![gobject.clone()];
+                    params.extend(th.params.iter().copied());
+                    let results: Vec<ValType> = th.ret.map(|v| vec![v]).unwrap_or_default();
+                    let key = (params.clone(), results.clone());
+                    let existing = self.func_type_by_sig.borrow().get(&key).copied();
+                    let idx = if let Some(ix) = existing {
+                        ix
+                    } else {
+                        let ix = self.type_index(&types);
+                        types.ty().function(params, results);
+                        self.func_type_by_sig.borrow_mut().insert(key, ix);
+                        ix
+                    };
+                    slot_ty.insert(slot, idx);
+                }
+            }
+            let placeholder_ty = {
+                let params = vec![gobject.clone()];
+                let results: Vec<ValType> = vec![];
+                let key = (params.clone(), results.clone());
+                let existing = self.func_type_by_sig.borrow().get(&key).copied();
+                if let Some(ix) = existing {
+                    ix
+                } else {
+                    let ix = self.type_index(&types);
+                    types.ty().function(params, results);
+                    self.func_type_by_sig.borrow_mut().insert(key, ix);
+                    ix
+                }
+            };
+            for th in &self.itable_thunks {
+                let ty = if th.impl_idx.is_some() {
+                    *slot_ty.get(&th.slot).unwrap_or(&placeholder_ty)
+                } else {
+                    placeholder_ty
+                };
+                functions.function(ty);
+            }
+            self.itable_slot_type_idx = slot_ty;
+        }
 
         // ── 4. 内存段 ─────────────────────────────────────────────────
         // w154：初始页数按数据段末端（heap_start）缩放——特化类很多时数据段
@@ -1750,11 +2459,33 @@ impl CHIRCodeGen {
                     ValType::I64 => ConstExpr::i64_const(0),
                     ValType::F32 => ConstExpr::f32_const(0.0),
                     ValType::F64 => ConstExpr::f64_const(0.0),
+                    // G8b：ref 槽（如 static String）初值为 ref.null。
+                    ValType::Ref(rt) => ConstExpr::ref_null(rt.heap_type),
                     _ => ConstExpr::i32_const(*self.global_init_values.get(gi).unwrap_or(&0) as i32),
                 };
                 globals.global(
                     GlobalType { val_type: *wt, mutable: true, shared: false },
                     &init,
+                );
+            }
+        }
+
+        // G9：--gc 字符串字面量全局槽（`(ref null $Str)`，start 段填充）。
+        if !self.gc_str_globals.is_empty() {
+            let gty = self.gc_types.string_val_ty();
+            let heap = match gty {
+                ValType::Ref(rt) => rt.heap_type,
+                _ => HeapType::Abstract {
+                    shared: false,
+                    ty: wasm_encoder::AbstractHeapType::Any,
+                },
+            };
+            let mut lits: Vec<(&String, &u32)> = self.gc_str_globals.iter().collect();
+            lits.sort_by_key(|(_, i)| **i);
+            for _ in lits {
+                globals.global(
+                    GlobalType { val_type: gty, mutable: true, shared: false },
+                    &ConstExpr::ref_null(heap),
                 );
             }
         }
@@ -1770,7 +2501,7 @@ impl CHIRCodeGen {
             }
         }
         // 兼容 WASI: _start = main（仅在用户未定义 _start 时添加）
-        if let Some((_, start_idx, _, _, _)) = checked_start {
+        if let Some((_, start_idx, _, _, _, _)) = checked_start {
             // w31a：检查模式下的 _start 包装函数（带退出码传播）
             if exported_names.insert("_start".to_string()) {
                 exports.export("_start", ExportKind::Func, start_idx);
@@ -1799,17 +2530,31 @@ impl CHIRCodeGen {
         self.emit_rt_functions(&rt_type_indices, &mut codes);
 
         // w31a：检查模式下的 _start 包装函数代码（main 返回值 → proc_exit）
-        if let Some((main_idx, _, ret_wasm, is_void, ref param_tys)) = checked_start {
+        if let Some((main_idx, _, ret_wasm, is_void, ref param_tys, gc_argv_array_idx)) = checked_start {
             // w216a：`main(args: Array<String>)` —— 包装函数以空 argv 数组调用
             // main，否则零参调用带参函数生成非法 wasm（entry.md）。数组表示与
             // ArrayLiteral 一致：[len@0][元素...]（元素槽 i32）；空数组长度 0。
-            let needs_argv = param_tys.len() == 1 && param_tys[0] == ValType::I32;
-            let mut f = if needs_argv {
+            // w218a：GC 模式下 argv 形参是 GC 数组 ref，改用 `array.new_fixed`
+            // 造空 GC 数组（线性布局在 GC 模式下类型不匹配）。
+            let needs_argv_gc = param_tys.len() == 1
+                && gc_argv_array_idx.is_some()
+                && matches!(param_tys[0], ValType::Ref(_));
+            let needs_argv = !needs_argv_gc && param_tys.len() == 1 && param_tys[0] == ValType::I32;
+            let mut f = if needs_argv_gc {
+                wasm_encoder::Function::new(vec![(1, param_tys[0])])
+            } else if needs_argv {
                 wasm_encoder::Function::new(vec![(1, ValType::I32)])
             } else {
                 wasm_encoder::Function::new(vec![])
             };
-            if needs_argv {
+            if needs_argv_gc {
+                f.instruction(&Instruction::ArrayNewFixed {
+                    array_type_index: gc_argv_array_idx.unwrap(),
+                    array_size: 0,
+                });
+                f.instruction(&Instruction::LocalSet(0));
+                f.instruction(&Instruction::LocalGet(0));
+            } else if needs_argv {
                 let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
                 f.instruction(&Instruction::I32Const(8));
                 f.instruction(&Instruction::Call(alloc_idx));
@@ -1838,6 +2583,65 @@ impl CHIRCodeGen {
             codes.function(&f);
         }
 
+        // G9：--gc 字符串字面量全局初始化（start 段调用一次）。
+        if gc_str_init_idx.is_some() {
+            let mut f = wasm_encoder::Function::new(vec![]);
+            let str_idx = self.gc_str_idx();
+            let mut lits: Vec<(&String, &u32, &u32)> = self
+                .gc_str_globals
+                .iter()
+                .map(|(s, g)| (s, g, self.string_seg_index.get(s).unwrap_or(&0)))
+                .collect();
+            lits.sort_by_key(|(_, g, _)| **g);
+            for (s, g, seg) in lits {
+                // array.new_data(offset=4, len) → global.set
+                f.instruction(&Instruction::I32Const(4));
+                f.instruction(&Instruction::I32Const(s.len() as i32));
+                f.instruction(&Instruction::ArrayNewData {
+                    array_type_index: str_idx,
+                    array_data_index: *seg,
+                });
+                f.instruction(&Instruction::GlobalSet(*g));
+            }
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+
+        // ── 7b. 阶段 13a：itable thunk 函数体（顺序与 3c 声明一致）──────────
+        for th in &self.itable_thunks {
+            let mut f = wasm_encoder::Function::new(vec![]);
+            match th.impl_idx {
+                Some(fi) => {
+                    f.instruction(&Instruction::LocalGet(0));
+                    if let Some(idx) = th.box_idx {
+                        // 阶段 16a：装箱块 → ref.cast 到 `$IBox$<T>`，取 payload
+                        // （wasm field 2，线性值指针）作为实现方法的 this。
+                        f.instruction(&Instruction::RefCastNonNull(
+                            wasm_encoder::HeapType::Concrete(idx),
+                        ));
+                        f.instruction(&Instruction::StructGet {
+                            struct_type_index: idx,
+                            field_index: 2,
+                        });
+                    } else {
+                        f.instruction(&Instruction::RefCastNonNull(
+                            wasm_encoder::HeapType::Concrete(th.cast_heap),
+                        ));
+                    }
+                    // 阶段 14a：按统一签名转发显式参数（local 1..=n）。
+                    for i in 0..th.params.len() {
+                        f.instruction(&Instruction::LocalGet(i as u32 + 1));
+                    }
+                    f.instruction(&Instruction::Call(fi));
+                }
+                None => {
+                    f.instruction(&Instruction::Unreachable);
+                }
+            }
+            f.instruction(&Instruction::End);
+            codes.function(&f);
+        }
+
         // ── 8. 数据段：字符串常量 ─────────────────────────────────────
         let data_section = if !self.string_data.is_empty() {
             let mut data = wasm_encoder::DataSection::new();
@@ -1845,7 +2649,16 @@ impl CHIRCodeGen {
                 let mut bytes = Vec::new();
                 bytes.extend_from_slice(&(s.len() as i32).to_le_bytes());
                 bytes.extend_from_slice(s.as_bytes());
-                data.active(0, &ConstExpr::i32_const(*addr as i32), bytes);
+                if self.gc_types.gc_string() {
+                    // G8：--gc 下字符串字面量仅由 `array.new_data` 读取。活动
+                    // 数据段在实例化后即被丢弃，无法再用作 array.new_data 的源，
+                    // 故必须发为被动段（passive）。
+                    // G8c：String 回退线性（gc_string=false）时仍须发活动段，否则
+                    // 线性路径读到的地址未被初始化（表现为字面量全 0/空）。
+                    data.passive(bytes);
+                } else {
+                    data.active(0, &ConstExpr::i32_const(*addr as i32), bytes);
+                }
             }
             Some(data)
         } else {
@@ -1854,8 +2667,10 @@ impl CHIRCodeGen {
 
         // ── 函数表 (Table + Element) ──────────────────────────────────
         // total WASM functions = imports + user funcs + RT funcs
-        let total_funcs = (IMPORT_COUNT + user_count + RT_NAMES.len() as u32
-            + if checked_start.is_some() { 1 } else { 0 }) as u64;
+        let total_funcs = (IMPORT_COUNT + user_count + RT_NAMES.len() as u32 + extra_gc_rt
+            + if checked_start.is_some() { 1 } else { 0 }
+            + if gc_str_init_idx.is_some() { 1 } else { 0 }
+            + self.itable_thunks.len() as u32) as u64;
         let table_size = if total_funcs > 0 { total_funcs } else { 1 };
         let mut tables = wasm_encoder::TableSection::new();
         tables.table(wasm_encoder::TableType {
@@ -1883,7 +2698,18 @@ impl CHIRCodeGen {
         module.section(&memories);
         module.section(&globals);
         module.section(&exports);
+        // G9：start 段（字符串字面量全局初始化）须在 Element 段之前。
+        if let Some(init_idx) = gc_str_init_idx {
+            let start = StartSection { function_index: init_idx };
+            module.section(&start);
+        }
         module.section(&elements);
+        // G8：--gc 下 `array.new_data` 引用数据段索引，需在 code 段之前声明
+        // DataCount 段（否则验证器认为数据段数为 0）。
+        if self.gc_types.gc_string() && !self.string_data.is_empty() {
+            let mut dc = wasm_encoder::DataCountSection { count: self.string_data.len() as u32 };
+            module.section(&dc);
+        }
         module.section(&codes);
         if let Some(ds) = &data_section {
             module.section(ds);
@@ -1901,14 +2727,14 @@ impl CHIRCodeGen {
     ) -> Vec<u32> {
         let mut rt_type_indices = Vec::new();
         // i64 → void: __rt_println_i64, __rt_print_i64
-        let ty_i64_void = types.len();
+        let ty_i64_void = self.type_index(types);
         types.ty().function(vec![ValType::I64], vec![]);
         functions.function(ty_i64_void);
         rt_type_indices.push(ty_i64_void); // println_i64
         functions.function(ty_i64_void);
         rt_type_indices.push(ty_i64_void); // print_i64
         // i32 → void: __rt_println_str, __rt_print_str, __rt_println_bool, __rt_print_bool
-        let ty_i32_void = types.len();
+        let ty_i32_void = self.type_index(types);
         types.ty().function(vec![ValType::I32], vec![]);
         functions.function(ty_i32_void);
         rt_type_indices.push(ty_i32_void); // println_str
@@ -1919,29 +2745,29 @@ impl CHIRCodeGen {
         functions.function(ty_i32_void);
         rt_type_indices.push(ty_i32_void); // print_bool
         // () → void: __rt_println_empty
-        let ty_void_void = types.len();
+        let ty_void_void = self.type_index(types);
         types.ty().function(vec![], vec![]);
         functions.function(ty_void_void);
         rt_type_indices.push(ty_void_void); // println_empty
         // i32 → i32: __alloc
-        let ty_i32_i32 = types.len();
+        let ty_i32_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32], vec![ValType::I32]);
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32); // __alloc
         // f64 → f64: sin, cos, tan, exp, log
-        let ty_f64_f64 = types.len();
+        let ty_f64_f64 = self.type_index(types);
         types.ty().function(vec![ValType::F64], vec![ValType::F64]);
         for _ in 0..5 {
             functions.function(ty_f64_f64);
             rt_type_indices.push(ty_f64_f64);
         }
         // (f64, f64) → f64: pow
-        let ty_f64f64_f64 = types.len();
+        let ty_f64f64_f64 = self.type_index(types);
         types.ty().function(vec![ValType::F64, ValType::F64], vec![ValType::F64]);
         functions.function(ty_f64f64_f64);
         rt_type_indices.push(ty_f64f64_f64);
         // i64 → i32: __i64_to_str (returns string pointer)
-        let ty_i64_i32 = types.len();
+        let ty_i64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I64], vec![ValType::I32]);
         functions.function(ty_i64_i32);
         rt_type_indices.push(ty_i64_i32);
@@ -1949,7 +2775,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32);
         // i32 → i64: __str_to_i64 (string pointer → i64)
-        let ty_i32_i64 = types.len();
+        let ty_i32_i64 = self.type_index(types);
         types.ty().function(vec![ValType::I32], vec![ValType::I64]);
         // w146b：登记到 CallIndirect 签名表——用户键桶查找助手的 hashCode
         // call_indirect 依赖该签名索引；此前未登记会回退 type 0（fd_write）非法。
@@ -1960,7 +2786,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
         // (i32, i32) → i32: __str_concat (str_ptr, str_ptr → str_ptr)
-        let ty_i32i32_i32 = types.len();
+        let ty_i32i32_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
         // w67d：登记到 CallIndirect 签名表，供 HashSet<struct> 的 operator ==
         // call_indirect 在无同名用户函数签名时也能取到该类型索引。
@@ -1971,12 +2797,12 @@ impl CHIRCodeGen {
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
         // f64 → i32: __f64_to_str (float → string pointer)
-        let ty_f64_i32 = types.len();
+        let ty_f64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::F64], vec![ValType::I32]);
         functions.function(ty_f64_i32);
         rt_type_indices.push(ty_f64_i32);
         // () → i64: now (returns nanosecond timestamp)
-        let ty_void_i64 = types.len();
+        let ty_void_i64 = self.type_index(types);
         types.ty().function(vec![], vec![ValType::I64]);
         functions.function(ty_void_i64);
         rt_type_indices.push(ty_void_i64);
@@ -1984,7 +2810,7 @@ impl CHIRCodeGen {
         functions.function(ty_void_i64);
         rt_type_indices.push(ty_void_i64);
         // () → f64: randomFloat64
-        let ty_void_f64 = types.len();
+        let ty_void_f64 = self.type_index(types);
         types.ty().function(vec![], vec![ValType::F64]);
         functions.function(ty_void_f64);
         rt_type_indices.push(ty_void_f64);
@@ -1996,7 +2822,9 @@ impl CHIRCodeGen {
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
         // (i32, i32, i32) → i32: __str_trim (str, mode, chars)
-        let ty_trim3_i32 = types.len();
+        // --gc 下须用 self.type_index（= types.len()+gc_type_extra），裸 types.len()
+        // 会指向 GC rec group 内的类型导致函数声明非法（sync #37b func[30] 教训）。
+        let ty_trim3_i32 = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I32],
@@ -2007,33 +2835,33 @@ impl CHIRCodeGen {
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32);
         // (i32, i32, i64) → i32: __str_index_of (haystack, needle, fromIndex → Option 盒指针)
-        let ty_i32i32i64_i32 = types.len();
+        let ty_i32i32i64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::I64], vec![ValType::I32]);
         functions.function(ty_i32i32i64_i32);
         rt_type_indices.push(ty_i32i32i64_i32);
         // (i32, i32, i32) → i32: __str_replace (str, old, new → new_str)
-        let ty_i32i32i32_i32 = types.len();
+        let ty_i32i32i32_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::I32], vec![ValType::I32]);
         functions.function(ty_i32i32i32_i32 as u32);
         rt_type_indices.push(ty_i32i32i32_i32 as u32);
         // Collections (order must match RT_NAMES)
         // () → i32: __arraylist_new
-        let ty_void_i32 = types.len();
+        let ty_void_i32 = self.type_index(types);
         types.ty().function(vec![], vec![ValType::I32]);
         functions.function(ty_void_i32);
         rt_type_indices.push(ty_void_i32);
         // (i32, i64) → void: __arraylist_append
-        let ty_i32i64_void = types.len();
+        let ty_i32i64_void = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64], vec![]);
         functions.function(ty_i32i64_void);
         rt_type_indices.push(ty_i32i64_void);
         // (i32, i64) → i64: __arraylist_get
-        let ty_i32i64_i64 = types.len();
+        let ty_i32i64_i64 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64], vec![ValType::I64]);
         functions.function(ty_i32i64_i64);
         rt_type_indices.push(ty_i32i64_i64);
         // (i32, i64, i64) → void: __arraylist_set
-        let ty_i32i64i64_void = types.len();
+        let ty_i32i64i64_void = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64, ValType::I64], vec![]);
         functions.function(ty_i32i64i64_void);
         rt_type_indices.push(ty_i32i64i64_void);
@@ -2041,7 +2869,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32i64_i64);
         rt_type_indices.push(ty_i32i64_i64);
         // (i32) → i64: __arraylist_size
-        let ty_i32_i64 = types.len();
+        let ty_i32_i64 = self.type_index(types);
         types.ty().function(vec![ValType::I32], vec![ValType::I64]);
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
@@ -2055,7 +2883,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32i64_i64);
         rt_type_indices.push(ty_i32i64_i64);
         // (i32, i64) → i32: __hashmap_contains
-        let ty_i32i64_i32 = types.len();
+        let ty_i32i64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64], vec![ValType::I32]);
         functions.function(ty_i32i64_i32);
         rt_type_indices.push(ty_i32i64_i32);
@@ -2078,12 +2906,12 @@ impl CHIRCodeGen {
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
         // (i64, i64) → i64: __pow_i64
-        let ty_i64i64_i64 = types.len();
+        let ty_i64i64_i64 = self.type_index(types);
         types.ty().function(vec![ValType::I64, ValType::I64], vec![ValType::I64]);
         functions.function(ty_i64i64_i64);
         rt_type_indices.push(ty_i64i64_i64);
         // (f64, f64) → f64: __pow_f64
-        let ty_f64f64_f64 = types.len();
+        let ty_f64f64_f64 = self.type_index(types);
         types.ty().function(vec![ValType::F64, ValType::F64], vec![ValType::F64]);
         functions.function(ty_f64f64_f64);
         rt_type_indices.push(ty_f64f64_f64);
@@ -2118,27 +2946,27 @@ impl CHIRCodeGen {
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
         // __arr_get_i64: (i32, i32) → i64
-        let ty_i32i32_i64 = types.len();
+        let ty_i32i32_i64 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::I64]);
         functions.function(ty_i32i32_i64);
         rt_type_indices.push(ty_i32i32_i64);
         // __arr_get_f64: (i32, i32) → f64
-        let ty_i32i32_f64 = types.len();
+        let ty_i32i32_f64 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::F64]);
         functions.function(ty_i32i32_f64);
         rt_type_indices.push(ty_i32i32_f64);
         // __arr_set_i32: (i32, i32, i32) → ()
-        let ty_i32i32i32_void = types.len();
+        let ty_i32i32i32_void = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::I32], vec![]);
         functions.function(ty_i32i32i32_void);
         rt_type_indices.push(ty_i32i32i32_void);
         // __arr_set_i64: (i32, i32, i64) → ()
-        let ty_i32i32i64_void = types.len();
+        let ty_i32i32i64_void = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::I64], vec![]);
         functions.function(ty_i32i32i64_void);
         rt_type_indices.push(ty_i32i32i64_void);
         // __arr_set_f64: (i32, i32, f64) → ()
-        let ty_i32i32f64_void = types.len();
+        let ty_i32i32f64_void = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::F64], vec![]);
         functions.function(ty_i32i32f64_void);
         rt_type_indices.push(ty_i32i32f64_void);
@@ -2149,7 +2977,7 @@ impl CHIRCodeGen {
         }
         // ── w54a: Array API 余项（顺序须与 RT_NAMES 一致）──
         // __arr_index_of: (i32, i64, i32, i32) → i32
-        let ty_i32i64i32i32_i32 = types.len();
+        let ty_i32i64i32i32_i32 = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I32, ValType::I32],
             vec![ValType::I32],
@@ -2157,7 +2985,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32i64i32i32_i32);
         rt_type_indices.push(ty_i32i64i32i32_i32);
         // __arr_index_of_f: (i32, f64, i32, i32) → i32
-        let ty_i32f64i32i32_i32 = types.len();
+        let ty_i32f64i32i32_i32 = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::F64, ValType::I32, ValType::I32],
             vec![ValType::I32],
@@ -2165,7 +2993,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32f64i32i32_i32);
         rt_type_indices.push(ty_i32f64i32i32_i32);
         // __arr_slice: (i32, i64, i64, i32) → i32
-        let ty_i32i64i64i32_i32 = types.len();
+        let ty_i32i64i64i32_i32 = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32],
             vec![ValType::I32],
@@ -2183,12 +3011,12 @@ impl CHIRCodeGen {
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
         // __str_substring: (i32, i64, i64) → i32
-        let ty_i32i64i64_i32 = types.len();
+        let ty_i32i64i64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64, ValType::I64], vec![ValType::I32]);
         functions.function(ty_i32i64i64_i32);
         rt_type_indices.push(ty_i32i64i64_i32);
         // __str_pad_start / __str_pad_end: (i32, i64, i32) → i32
-        let ty_i32i64i32_i32 = types.len();
+        let ty_i32i64i32_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64, ValType::I32], vec![ValType::I32]);
         functions.function(ty_i32i64i32_i32);
         rt_type_indices.push(ty_i32i64i32_i32);
@@ -2200,7 +3028,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32);
         // __str_count: (i32, i32) → i64
-        let ty_i32i32_i64 = types.len();
+        let ty_i32i32_i64 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::I64]);
         functions.function(ty_i32i32_i64);
         rt_type_indices.push(ty_i32i32_i64);
@@ -2211,7 +3039,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32);
         // __str_byte_at: (i32, i64) → i32
-        let ty_i32i64_i32 = types.len();
+        let ty_i32i64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64], vec![ValType::I32]);
         functions.function(ty_i32i64_i32);
         rt_type_indices.push(ty_i32i64_i32);
@@ -2223,7 +3051,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
         // __hashmap_put_str: (i32, i32, i64) → ()
-        let ty_i32i32i64_void = types.len();
+        let ty_i32i32i64_void = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::I64], vec![]);
         functions.function(ty_i32i32i64_void);
         rt_type_indices.push(ty_i32i32i64_void);
@@ -2244,13 +3072,16 @@ impl CHIRCodeGen {
         functions.function(ty_i32i64_void);
         rt_type_indices.push(ty_i32i64_void);
         // __f64_int_str: (f64) → i32
-        let ty_f64_i32 = types.len();
+        let ty_f64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::F64], vec![ValType::I32]);
         functions.function(ty_f64_i32);
         rt_type_indices.push(ty_f64_i32);
         // __hashmap_keys: (i32, i32, i32, i32, i32) → i32
+        // w94a: 追加 eq_fn 第 4 参（用户 Hashable 键按插入序快照时提供相等函数）。
         // w147b：末位追加 hash_fn（用户键的 hashCode），供内部迭代按 hash+eq 取值。
-        let ty_hm_keys_i32 = types.len();
+        // --gc 下须用 self.type_index（= types.len()+gc_type_extra），裸 types.len()
+        // 会指向 GC rec group 内的类型导致函数声明非法。
+        let ty_hm_keys_i32 = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I32],
@@ -2276,7 +3107,7 @@ impl CHIRCodeGen {
         functions.function(ty_void_void);
         rt_type_indices.push(ty_void_void);
         // w61a: __out_write: (i32, i32) → ()
-        let ty_i32i32_void2 = types.len();
+        let ty_i32i32_void2 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32], vec![]);
         functions.function(ty_i32i32_void2);
         rt_type_indices.push(ty_i32i32_void2);
@@ -2284,22 +3115,23 @@ impl CHIRCodeGen {
         functions.function(ty_void_void);
         rt_type_indices.push(ty_void_void);
         // w62b: __str_rune_at: (i32, i64) → i32（str_ptr, byte_idx → Rune 码点）
-        let ty_i32i64_i32_rune = types.len();
+        let ty_i32i64_i32_rune = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64], vec![ValType::I32]);
         functions.function(ty_i32i64_i32_rune);
         rt_type_indices.push(ty_i32i64_i32_rune);
         // w62c: __parse_i64: (i32) → i64
-        let ty_i32_i64p = types.len();
+        let ty_i32_i64p = self.type_index(types);
         types.ty().function(vec![ValType::I32], vec![ValType::I64]);
         functions.function(ty_i32_i64p);
         rt_type_indices.push(ty_i32_i64p);
         // w62c: __parse_f64: (i32) → f64
-        let ty_i32_f64p = types.len();
+        let ty_i32_f64p = self.type_index(types);
         types.ty().function(vec![ValType::I32], vec![ValType::F64]);
         functions.function(ty_i32_f64p);
         rt_type_indices.push(ty_i32_f64p);
         // w67d: __arr_slice_guard: (i32, i64, i64, i32) → ()
-        let ty_guard = types.len();
+        // G8 教训：GC 模式下 gc_type_extra>0，类型索引须经 type_index()（含偏移）。
+        let ty_guard = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32],
             vec![],
@@ -2308,7 +3140,8 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_guard);
         // w67d: __hashset_add_struct: (i32, i64, i64, i32, i32) → i32
         // w147b：末位追加 hash_fn，插入前按 hashCode + == 判重（cjc：hash 不同的等值键新建入口）。
-        let ty_hs_add_struct = types.len();
+        // --gc 下须用 self.type_index（同 __hashmap_keys 教训）。
+        let ty_hs_add_struct = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32, ValType::I32],
             vec![ValType::I32],
@@ -2316,7 +3149,7 @@ impl CHIRCodeGen {
         functions.function(ty_hs_add_struct);
         rt_type_indices.push(ty_hs_add_struct);
         // w67d: __hashset_contains_struct: (i32, i64, i32) → i32
-        let ty_hs_find_struct = types.len();
+        let ty_hs_find_struct = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I32],
             vec![ValType::I32],
@@ -2330,7 +3163,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
         // w67c: __arr_zip: (i32, i32, i32, i32) → i32
-        let ty_i32x4_i32 = types.len();
+        let ty_i32x4_i32 = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I32],
@@ -2351,7 +3184,8 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_i32i32_i32);
         // w70b（项 3）: __hashmap_to_array: (i32, i32, i32, i32) → i32
         // w147b：末位追加 hash_fn（用户键 hashCode），内部迭代按 hash+eq 取键/值。
-        let ty_hm_to_array_i32 = types.len();
+        // --gc 下用 self.type_index（裸 types.len() 会短 gc_type_extra）。
+        let ty_hm_to_array_i32 = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I32],
@@ -2360,7 +3194,8 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_hm_to_array_i32);
         // w72a（D5）: __hashmap_put_struct: (i32, i64, i64, i64, i32, i32) → ()
         // w147b：末位追加 hash_fn，扫描先按 hashCode 预筛再 `operator ==`。
-        let ty_hm_put_struct = types.len();
+        // --gc 下须用 self.type_index（同上）。
+        let ty_hm_put_struct = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I32, ValType::I32],
             vec![],
@@ -2368,7 +3203,7 @@ impl CHIRCodeGen {
         functions.function(ty_hm_put_struct);
         rt_type_indices.push(ty_hm_put_struct);
         // w72a（D5）: __hashmap_get_struct: (i32, i64, i32) → i64
-        let ty_hm_find_struct_i64 = types.len();
+        let ty_hm_find_struct_i64 = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I32],
             vec![ValType::I64],
@@ -2376,7 +3211,7 @@ impl CHIRCodeGen {
         functions.function(ty_hm_find_struct_i64);
         rt_type_indices.push(ty_hm_find_struct_i64);
         // w72a（D5）: __hashmap_contains_struct: (i32, i64, i32) → i32
-        let ty_hm_find_struct_i32 = types.len();
+        let ty_hm_find_struct_i32 = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I32],
             vec![ValType::I32],
@@ -2394,6 +3229,7 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_i32i32_i32);
         // w75b（项 3）: __option_hash_str/__option_hash_ptr: (i32) → i64；
         // __option_eq_str/__option_eq_ptr: (i32, i32) → i32（复用同一类型索引）
+        // —— 属 RT_NAMES 成员，须在 GC 额外助手之前推入以保持位置对齐。
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
         functions.function(ty_i32i32_i32);
@@ -2402,11 +3238,16 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_i32_i64);
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
-        // w78b（项 2）: __str_wyhash: (i32) → i64（复用 ty_i32_i64）
+        // w78b（项 2）: __str_wyhash: (i32) → i64（复用 ty_i32_i64）。
+        // wyhash 是 RT_NAMES 末尾成员（index 127），须在 GC 额外助手之前推入，
+        // 保持与 RT_NAMES / 发射顺序一致。
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
         // w85b（D10）: atan2: (f64, f64) → f64
-        let ty_atan2 = types.len();
+        // 同步 #14：--gc 下类型段前置 gc_type_extra 个 GC 类型，须用
+        // self.type_index(types)（= types.len()+gc_type_extra）；裸 types.len()
+        // 会让 atan2 签名索引错位（hello 等所有 --gc 模块 wasmtime 拒绝）。
+        let ty_atan2 = self.type_index(types);
         types.ty().function(vec![ValType::F64, ValType::F64], vec![ValType::F64]);
         functions.function(ty_atan2);
         rt_type_indices.push(ty_atan2);
@@ -2417,6 +3258,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32i64i64_void);
         rt_type_indices.push(ty_i32i64i64_void);
         // w94a: Option<值类型载荷> 键助手（hash: i32→i64；eq: (i32,i32)→i32）
+        // 顺序须与 RT_NAMES 尾部及 emit_rt_functions 发射顺序一致。
         functions.function(ty_i32_i64);
         rt_type_indices.push(ty_i32_i64);
         functions.function(ty_i32i32_i32);
@@ -2430,7 +3272,8 @@ impl CHIRCodeGen {
         functions.function(ty_i32i32_i32);
         rt_type_indices.push(ty_i32i32_i32);
         // w94a: __hashset_iter_array: (i32, i32, i32) → i32
-        let ty_i32x3_i32 = types.len();
+        // --gc 下须用 self.type_index（同 __str_trim 教训）。
+        let ty_i32x3_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32, ValType::I32], vec![ValType::I32]);
         functions.function(ty_i32x3_i32);
         rt_type_indices.push(ty_i32x3_i32);
@@ -2446,8 +3289,9 @@ impl CHIRCodeGen {
         // w95a: __hashset_remove_str: (i32, i32) → ()
         functions.function(ty_i32i32_void2);
         rt_type_indices.push(ty_i32i32_void2);
-        // w104b: __f16_round: (f32) → f32
-        let ty_f32_f32 = types.len();
+        // w104b: __f16_round: (f32) → f32 —— RT_NAMES 末位成员，须在 GC 额外助手
+        // 之前推入以保持位置对齐；--gc 下用 self.type_index 计入 gc_type_extra。
+        let ty_f32_f32 = self.type_index(types);
         types.ty().function(vec![ValType::F32], vec![ValType::F32]);
         functions.function(ty_f32_f32);
         rt_type_indices.push(ty_f32_f32);
@@ -2470,14 +3314,18 @@ impl CHIRCodeGen {
             rt_type_indices.push(ty_i64i64_i64);
         }
         // w127c: toString(radix:) 进制文本化 (val: i64, radix: i64) → i32（×2）
-        let ty_i64i64_i32 = types.len();
+        // sync #37a fixup：--gc 下类型段前置 gc_type_extra 个 GC 类型，必须用
+        // self.type_index（= types.len()+gc_type_extra）；compat 合并时沿用的裸
+        // types.len() 会让 radix/parse 签名索引低 gc_type_extra 位（func[161]
+        // 即 __i64_to_str_radix 拿到错误的 (i32,...) 签名 → wasm 验证失败）。
+        let ty_i64i64_i32 = self.type_index(types);
         types.ty().function(vec![ValType::I64, ValType::I64], vec![ValType::I32]);
         for _ in 0..2 {
             functions.function(ty_i64i64_i32);
             rt_type_indices.push(ty_i64i64_i32);
         }
         // w128c: 修订版整数 parse (str: i32, radix: i64, flags: i32) → i64（×8）
-        let ty_i32i64i32_i64 = types.len();
+        let ty_i32i64i32_i64 = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I32],
             vec![ValType::I64],
@@ -2490,7 +3338,8 @@ impl CHIRCodeGen {
         functions.function(ty_i64_void);
         rt_type_indices.push(ty_i64_void);
         // w143a: __arr_copy_to_range (i32,i32,i64,i64,i64,i32) → ()
-        let ty_copy_range = types.len();
+        // --gc 下须用 self.type_index（同 __hashmap_keys 教训）。
+        let ty_copy_range = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I32],
             vec![],
@@ -2498,7 +3347,7 @@ impl CHIRCodeGen {
         functions.function(ty_copy_range);
         rt_type_indices.push(ty_copy_range);
         // w143a: __arr_range_count (i32,i64,i64,i64,i64) → i64
-        let ty_range_count = types.len();
+        let ty_range_count = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I64, ValType::I64, ValType::I64],
             vec![ValType::I64],
@@ -2507,7 +3356,7 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_range_count);
         // w146b：__hashmap_struct_hashop / __hashset_struct_hashop
         // (i32,i64,i64,i32,i32,i32) → i64（顺序须与 RT_NAMES 尾部一致）
-        let ty_struct_hashop = types.len();
+        let ty_struct_hashop = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I64, ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I64],
@@ -2518,7 +3367,7 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_struct_hashop);
         // w156: __iface_iter_array (obj: i32, esize: i32, eq_fn: i32) → i32
         // （顺序须与 RT_NAMES 尾部一致）
-        let ty_iface_iter = types.len();
+        let ty_iface_iter = self.type_index(&types);
         types.ty().function(
             vec![ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I32],
@@ -2529,7 +3378,11 @@ impl CHIRCodeGen {
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32);
         // w168a: __random_new (seed: i64) → i32（状态块指针）
-        let ty_i64_i32 = types.len();
+        // sync #47 fixup：--gc 下类型段前置 gc_type_extra 个 rec-group 子类型，
+        // 必须用 self.type_index（= types.len()+gc_type_extra）；裸 types.len()
+        // 会让 __random_new 的签名索引落进 rec group（struct/array 类型），
+        // wasmtime/wasm-validate 在 function[178]/[210] 处拒绝模块。
+        let ty_i64_i32 = self.type_index(&types);
         types.ty().function(vec![ValType::I64], vec![ValType::I32]);
         functions.function(ty_i64_i32);
         rt_type_indices.push(ty_i64_i32);
@@ -2540,7 +3393,7 @@ impl CHIRCodeGen {
         functions.function(ty_i64i64_i64);
         rt_type_indices.push(ty_i64i64_i64);
         // w169a: __random_next_upper (ptr: i32, upper/mask/signbit: i64) → i64
-        let ty_rnd_upper = types.len();
+        let ty_rnd_upper = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I64, ValType::I64, ValType::I64],
             vec![ValType::I64],
@@ -2549,13 +3402,13 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_rnd_upper);
         // w175a: __random_next_bits (ptr: i32, bits: i64) → i64
         // （顺序须与 RT_NAMES 尾部一致）
-        let ty_i32i64_i64 = types.len();
+        let ty_i32i64_i64 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64], vec![ValType::I64]);
         functions.function(ty_i32i64_i64);
         rt_type_indices.push(ty_i32i64_i64);
         // w175a: __random_gauss (ptr: i32, mean: f64, sigma: f64) → f64
         // （顺序须与 RT_NAMES 尾部一致）
-        let ty_i32f64f64_f64 = types.len();
+        let ty_i32f64f64_f64 = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::F64, ValType::F64],
             vec![ValType::F64],
@@ -2569,7 +3422,7 @@ impl CHIRCodeGen {
             rt_type_indices.push(ty_i32_i32);
         }
         // __str_eq_ignore_case (a, b) -> i32
-        let ty_i32i32_i32_2 = types.len();
+        let ty_i32i32_i32_2 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I32], vec![ValType::I32]);
         functions.function(ty_i32i32_i32_2);
         rt_type_indices.push(ty_i32i32_i32_2);
@@ -2578,7 +3431,7 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_i32i32_i32_2);
         // __str_trim_pred (str, closure, from_end) -> i32；内部 call_indirect 复用
         // (i32,i32)->i32 的闭包签名（__env + rune）。
-        let ty_trim_pred = types.len();
+        let ty_trim_pred = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I32],
@@ -2590,17 +3443,17 @@ impl CHIRCodeGen {
         functions.function(ty_trim_pred);
         rt_type_indices.push(ty_trim_pred);
         // w229a：__arraylist_reserve (list: i32, additional: i64) -> ()
-        // （顺序须与 RT_NAMES 尾部一致）
-        let ty_reserve = types.len();
+        // （顺序须与 RT_NAMES 尾部一致；GC 模式下类型索引须经 type_index 取得）
+        let ty_reserve = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64], vec![]);
         functions.function(ty_reserve);
         rt_type_indices.push(ty_reserve);
-        // ── w231a：TreeMap/TreeSet（顺序须与 RT_NAMES 尾部一致）──
+        // ── w231a：TreeMap/TreeSet（顺序须与 RT_NAMES 尾部一致；GC 模式下类型索引须经 type_index 取得）──
         // __treemap_new (cmp: i32) -> i32
         functions.function(ty_i32_i32);
         rt_type_indices.push(ty_i32_i32);
         // __treemap_cmp (map: i32, a: i64, b: i64) -> i32
-        let ty_tm_cmp = types.len();
+        let ty_tm_cmp = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64, ValType::I64], vec![ValType::I32]);
         functions.function(ty_tm_cmp);
         rt_type_indices.push(ty_tm_cmp);
@@ -2608,7 +3461,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32i64_i32);
         rt_type_indices.push(ty_i32i64_i32);
         // __treemap_add (map: i32, key: i64, val: i64) -> i64
-        let ty_tm_add = types.len();
+        let ty_tm_add = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64, ValType::I64], vec![ValType::I64]);
         functions.function(ty_tm_add);
         rt_type_indices.push(ty_tm_add);
@@ -2628,7 +3481,7 @@ impl CHIRCodeGen {
         functions.function(ty_i32i64_i64);
         rt_type_indices.push(ty_i32i64_i64);
         // __treemap_to_array (map: i32, mode: i32, stride: i32) -> i32
-        let ty_tm_arr = types.len();
+        let ty_tm_arr = self.type_index(types);
         types.ty().function(
             vec![ValType::I32, ValType::I32, ValType::I32],
             vec![ValType::I32],
@@ -2650,35 +3503,169 @@ impl CHIRCodeGen {
         rt_type_indices.push(ty_reserve);
         // ── w240a：Rune.fromUtf8 解码（顺序须与 RT_NAMES 尾部一致）──
         // __rune_from_utf8 (arr: i32, index: i64) -> i32（元组指针）
-        let ty_rune_from_utf8 = types.len();
+        let ty_rune_from_utf8 = self.type_index(types);
         types.ty().function(vec![ValType::I32, ValType::I64], vec![ValType::I32]);
         functions.function(ty_rune_from_utf8);
         rt_type_indices.push(ty_rune_from_utf8);
         // ── w242a：浮点位型重解释（顺序须与 RT_NAMES 尾部一致）──
-        let ty_f64_bits = types.len();
+        let ty_f64_bits = self.type_index(types);
         types.ty().function(vec![ValType::F64], vec![ValType::I64]);
         functions.function(ty_f64_bits);
         rt_type_indices.push(ty_f64_bits);
-        let ty_f64_from_bits = types.len();
+        let ty_f64_from_bits = self.type_index(types);
         types.ty().function(vec![ValType::I64], vec![ValType::F64]);
         functions.function(ty_f64_from_bits);
         rt_type_indices.push(ty_f64_from_bits);
-        let ty_f32_bits = types.len();
+        let ty_f32_bits = self.type_index(types);
         types.ty().function(vec![ValType::F32], vec![ValType::I32]);
         functions.function(ty_f32_bits);
         rt_type_indices.push(ty_f32_bits);
-        let ty_f32_from_bits = types.len();
+        let ty_f32_from_bits = self.type_index(types);
         types.ty().function(vec![ValType::I32], vec![ValType::F32]);
         functions.function(ty_f32_from_bits);
         rt_type_indices.push(ty_f32_from_bits);
-        let ty_f16_bits = types.len();
+        let ty_f16_bits = self.type_index(types);
         types.ty().function(vec![ValType::F32], vec![ValType::I32]);
         functions.function(ty_f16_bits);
         rt_type_indices.push(ty_f16_bits);
-        let ty_f16_from_bits = types.len();
+        let ty_f16_from_bits = self.type_index(types);
         types.ty().function(vec![ValType::I32], vec![ValType::F32]);
         functions.function(ty_f16_from_bits);
         rt_type_indices.push(ty_f16_from_bits);
+        // sync #37a fixup：不变量 B —— RT 注册区必须逐位覆盖 RT_NAMES（GC 仅在
+        // 其之后追加助手，不位移 RT 条目）。若将来在 RT_NAMES 尾部新增助手却漏
+        // 在此登记类型，函数签名将整体错位（GC 模式 module 验证失败）。此处
+        // 在 release/debug 均生效，可在编译期立即暴露该漂移。
+        assert_eq!(
+            rt_type_indices.len(),
+            RT_NAMES.len(),
+            "RT 类型登记条目数须等于 RT_NAMES（RT_NAMES={}, registered={}）",
+            RT_NAMES.len(),
+            rt_type_indices.len()
+        );
+        // ── G8: --gc String → wasm array i8 运行时助手（追加在 RT_NAMES 之后、
+        // 即 w72a/w74b/w75b/w78b 之后；顺序须与 lowering 镜像一致）。仅启用 GC 时
+        // 注册；默认路径完全不引入。──
+        if self.gc_types.gc_string() {
+            let s: ValType = self.gc_types.string_val_ty();
+            let pair = ValType::I32;
+            let ty_i32_s = self.type_index(types);
+            types.ty().function(vec![ValType::I32], vec![s.clone()]);
+            functions.function(ty_i32_s);
+            rt_type_indices.push(ty_i32_s);
+            // concat: [s, s] -> s
+            let ty_ss_s = self.type_index(types);
+            types.ty().function(vec![s.clone(), s.clone()], vec![s.clone()]);
+            functions.function(ty_ss_s);
+            rt_type_indices.push(ty_ss_s);
+            // eq / compare / contains / starts / ends: [s, s] -> i32
+            let ty_ss_i32 = self.type_index(types);
+            types.ty().function(vec![s.clone(), s.clone()], vec![pair]);
+            for _ in 0..5 {
+                functions.function(ty_ss_i32);
+                rt_type_indices.push(ty_ss_i32);
+            }
+            // print / println / eprint / eprintln: [s] -> ()
+            let ty_s_void = self.type_index(types);
+            types.ty().function(vec![s], vec![]);
+            for _ in 0..4 {
+                functions.function(ty_s_void);
+                rt_type_indices.push(ty_s_void);
+            }
+            // §pkg3(d): __gc_str_wyhash: [s] -> i64（追加于 GC 助手末尾，与名字
+            // 注册列表/发射顺序一致）。
+            let s2: ValType = self.gc_types.string_val_ty();
+            let ty_s_i64 = self.type_index(types);
+            types.ty().function(vec![s2], vec![ValType::I64]);
+            functions.function(ty_s_i64);
+            rt_type_indices.push(ty_s_i64);
+            // 阶段 6（6b-2）：__gc_str_to_linear: [s] -> i32（GC 串→线性串桥）。
+            let s3: ValType = self.gc_types.string_val_ty();
+            let ty_s_i32 = self.type_index(types);
+            types.ty().function(vec![s3], vec![ValType::I32]);
+            functions.function(ty_s_i32);
+            rt_type_indices.push(ty_s_i32);
+        }
+        // 任务包 #4（2.1a）：ArrayList<ref> 助手函数类型。每个已登记元素族按
+        // GC_ARRAYLIST_RT_OPS 顺序发射 9 个，须与名字登记/函数体发射同序。
+        for l in self.gc_types.arraylist_layouts_sorted() {
+            let anyref = ValType::Ref(RefType { nullable: true, heap_type: HeapType::ANY });
+            let list_ref = ValType::Ref(RefType {
+                nullable: false,
+                heap_type: HeapType::Concrete(l.type_index),
+            });
+            let ret = self.gc_types.arraylist_elem_ret_ty(l);
+            for op in crate::chir::gc::GC_ARRAYLIST_RT_OPS {
+                let (params, results): (Vec<ValType>, Vec<ValType>) = match *op {
+                    "new" => (vec![], vec![list_ref.clone()]),
+                    "append" => (vec![list_ref.clone(), anyref.clone()], vec![]),
+                    "get" => (vec![list_ref.clone(), ValType::I32], vec![ret.clone()]),
+                    "set" => (vec![list_ref.clone(), ValType::I32, anyref.clone()], vec![]),
+                    "insert" => (vec![list_ref.clone(), ValType::I32, anyref.clone()], vec![]),
+                    "remove" => (vec![list_ref.clone(), ValType::I32], vec![ret.clone()]),
+                    "size" => (vec![list_ref.clone()], vec![ValType::I32]),
+                    "clone" => (vec![list_ref.clone()], vec![list_ref.clone()]),
+                    "grow" => (vec![list_ref.clone(), ValType::I32], vec![]),
+                    _ => unreachable!("unknown ArrayList helper op"),
+                };
+                let ty = self.type_index(types);
+                types.ty().function(params, results);
+                functions.function(ty);
+                rt_type_indices.push(ty);
+            }
+        }
+        // 任务包 #5（阶段 4a）：HashMap/HashSet 助手函数类型（与名字登记同序）。
+        for l in self.gc_types.hashmap_layouts_sorted() {
+            let map_ref = ValType::Ref(RefType {
+                nullable: true,
+                heap_type: HeapType::Concrete(l.type_index),
+            });
+            let ks = self.gc_types.hashmap_key_storage(l);
+            let vs = self.gc_types.hashmap_val_storage(l);
+            for op in crate::chir::gc::GC_HASHMAP_RT_OPS {
+                let (params, results): (Vec<ValType>, Vec<ValType>) = match *op {
+                    "new" => (vec![], vec![map_ref.clone()]),
+                    "grow" => (vec![map_ref.clone(), ValType::I32], vec![]),
+                    "put" => (vec![map_ref.clone(), ks.clone(), vs.clone()], vec![]),
+                    "get" => (vec![map_ref.clone(), ks.clone()], vec![vs.clone()]),
+                    "contains" => (vec![map_ref.clone(), ks.clone()], vec![ValType::I32]),
+                    "remove" => (vec![map_ref.clone(), ks.clone()], vec![vs.clone()]),
+                    "size" => (vec![map_ref.clone()], vec![ValType::I64]),
+                    "clear" => (vec![map_ref.clone()], vec![]),
+                    "key_at" => (vec![map_ref.clone(), ValType::I32], vec![ks.clone()]),
+                    "val_at" => (vec![map_ref.clone(), ValType::I32], vec![vs.clone()]),
+                    _ => unreachable!("unknown HashMap helper op"),
+                };
+                let ty = self.type_index(types);
+                types.ty().function(params, results);
+                functions.function(ty);
+                rt_type_indices.push(ty);
+            }
+        }
+        for l in self.gc_types.hashset_layouts_sorted() {
+            let set_ref = ValType::Ref(RefType {
+                nullable: true,
+                heap_type: HeapType::Concrete(l.type_index),
+            });
+            let ks = self.gc_types.hashset_elem_storage(l);
+            for op in crate::chir::gc::GC_HASHSET_RT_OPS {
+                let (params, results): (Vec<ValType>, Vec<ValType>) = match *op {
+                    "new" => (vec![], vec![set_ref.clone()]),
+                    "grow" => (vec![set_ref.clone(), ValType::I32], vec![]),
+                    "add" => (vec![set_ref.clone(), ks.clone()], vec![ValType::I32]),
+                    "contains" => (vec![set_ref.clone(), ks.clone()], vec![ValType::I32]),
+                    "remove" => (vec![set_ref.clone(), ks.clone()], vec![]),
+                    "size" => (vec![set_ref.clone()], vec![ValType::I64]),
+                    "clear" => (vec![set_ref.clone()], vec![]),
+                    "key_at" => (vec![set_ref.clone(), ValType::I32], vec![ks.clone()]),
+                    _ => unreachable!("unknown HashSet helper op"),
+                };
+                let ty = self.type_index(types);
+                types.ty().function(params, results);
+                functions.function(ty);
+                rt_type_indices.push(ty);
+            }
+        }
         rt_type_indices
     }
 
@@ -2892,7 +3879,8 @@ impl CHIRCodeGen {
         codes.function(&self.build_rt_option_eq_str(self.func_indices[RT_CHK_STR_EQ]));
         codes.function(&Self::build_rt_option_hash_ptr());
         codes.function(&Self::build_rt_option_eq_ptr());
-        // w78b（项 2）：String.hashCode() 的 wyhash 内容哈希
+        // w78b（项 2）：String.hashCode() 的 wyhash 内容哈希（RT_NAMES 末尾成员，
+        // 须在所有 GC 额外助手之前发射）
         codes.function(&Self::build_rt_str_wyhash());
         // w85b（D10）：std.math.atan2 四象限反正切（顺序须与 RT_NAMES 一致）
         codes.function(&Self::build_rt_math_atan2());
@@ -2915,7 +3903,8 @@ impl CHIRCodeGen {
         codes.function(&self.emit_hashset_add_str());
         codes.function(&self.emit_hashset_contains_str());
         codes.function(&self.emit_hashset_remove_str());
-        // w104b：Float16 算术结果 half 精度舍回（顺序须与 RT_NAMES 一致）
+        // w104b：Float16 算术结果 half 精度舍回（RT_NAMES 末位成员，须在 GC 额外
+        // 助手之前发射；顺序须与 RT_NAMES / 类型登记一致）
         codes.function(&Self::build_rt_f16_round());
         // w124a：@OverflowSaturating 饱和助手（顺序须与 RT_NAMES 尾部一致）
         codes.function(&self.build_saturating_op(BinOp::Add, true, ValType::I32));
@@ -3007,7 +3996,15 @@ impl CHIRCodeGen {
         codes.function(&Self::build_rt_f32_from_bits());
         codes.function(&Self::build_rt_f16_bits());
         codes.function(&Self::build_rt_f16_from_bits());
-    }
+        // ── G8: --gc String → wasm array i8 运行时助手（追加在 RT_NAMES 及
+        // w72a/w74b/w75b/w78b 之后；gc 关时不发射任何函数）──
+        self.emit_gc_string_helpers(codes);
+        // ── 任务包 #4（2.1a）：--gc ArrayList<ref> 助手（GC String 助手之后，
+        // 与名字/类型登记同序；未登记元素族时不发射）──
+        self.emit_gc_arraylist_helpers(codes);
+        // ── 任务包 #5（阶段 4a）：--gc HashMap/HashSet 助手（ArrayList 助手之后，
+        // 与名字/类型登记同序；未登记族时不发射）──
+        self.emit_gc_hash_helpers(codes);    }
 
     // ── w231a：TreeMap/TreeSet 运行时助手 ────────────────────────────────
 
@@ -3771,6 +4768,2255 @@ impl CHIRCodeGen {
         f
     }
 
+    /// G8：生成 `--gc` String（wasm array i8）运行时助手（12 个）。默认路径（gc 关）
+    /// 不发射任何函数，保证无 --gc 输出与基线逐字节一致。
+    /// 发射顺序必须与 RT_NAMES 之后登记的索引顺序一致：
+    /// linear_to_str, concat, eq, compare, contains, starts_with, ends_with, print*,
+    /// str_wyhash(§pkg3(d))。
+    fn emit_gc_string_helpers(&self, codes: &mut CodeSection) {
+        if !self.gc_types.gc_string() {
+            return;
+        }
+        let alloc_idx = self.func_indices[RT_ALLOC];
+        codes.function(&self.build_gc_linear_to_str());
+        codes.function(&self.build_gc_str_concat());
+        codes.function(&self.build_gc_str_eq());
+        codes.function(&self.build_gc_str_compare());
+        codes.function(&self.build_gc_str_contains());
+        codes.function(&self.build_gc_str_affix(false)); // starts_with
+        codes.function(&self.build_gc_str_affix(true));  // ends_with
+        codes.function(&self.build_gc_print_str(false, alloc_idx, 1));
+        codes.function(&self.build_gc_print_str(true, alloc_idx, 1));
+        codes.function(&self.build_gc_print_str(false, alloc_idx, 2));
+        codes.function(&self.build_gc_print_str(true, alloc_idx, 2));
+        // §pkg3(d)：String.hashCode()（GC array-i8 → 线性 scratch → __str_wyhash）。
+        let wyhash_idx = self.func_indices[RT_STR_WYHASH];
+        codes.function(&self.build_gc_str_wyhash(alloc_idx, wyhash_idx));
+        // 阶段 6（6b-2）：GC 串→线性串桥（顺序与 GC_STRING_RT 末尾一致）。
+        codes.function(&self.build_gc_str_to_linear(alloc_idx));
+    }
+
+    fn gc_str_idx(&self) -> u32 {
+        self.gc_types.string_type_index.unwrap_or(u32::MAX)
+    }
+
+    // ── 任务包 #4（2.1a）：ArrayList<ref> 运行时助手（手写 wasm）─────────────
+    //
+    // 每个已登记元素族 `T` 一套 9 个：new/append/get/set/insert/remove/size/
+    // clone/grow。`$GArrayList$T` 字段：len@0 cap@1 data@2 modCount@3；
+    // data 指向 `$RefArr=(array (mut anyref))`（非 Any）或 `any_array`
+    // （`(array (mut (ref null $AnyBox)))`，Any 族写入需 `ref.cast`）。
+    // 2.1a 仅发射，不被 lowering 调用（2.1b 接入）。
+
+    fn emit_gc_arraylist_helpers(&self, codes: &mut CodeSection) {
+        for l in self.gc_types.arraylist_layouts_sorted() {
+            let grow_idx = self.func_indices[&crate::chir::GcTypeMap::gc_arraylist_rt_name(
+                "grow", &l.elem_name,
+            )];
+            codes.function(&self.build_gc_al_new(l));
+            codes.function(&self.build_gc_al_append(l, grow_idx));
+            codes.function(&self.build_gc_al_get(l));
+            codes.function(&self.build_gc_al_set(l));
+            codes.function(&self.build_gc_al_insert(l, grow_idx));
+            codes.function(&self.build_gc_al_remove(l));
+            codes.function(&self.build_gc_al_size(l));
+            codes.function(&self.build_gc_al_clone(l));
+            codes.function(&self.build_gc_al_grow(l));
+        }
+    }
+
+    /// `(list: ref null $GArrayList$T)` 值类型。
+    fn gc_al_list_ty(l: &crate::chir::GcArrayListLayout) -> ValType {
+        ValType::Ref(RefType {
+            nullable: false,
+            heap_type: HeapType::Concrete(l.type_index),
+        })
+    }
+
+    /// 发出「若 idx >= len 则 unreachable」边界检查（params: 0=list, 1=idx）。
+    fn emit_gc_al_bounds(f: &mut wasm_encoder::Function, s: u32, strict: bool) {
+        use wasm_encoder::Instruction::*;
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        // strict: idx >= len 越界；非 strict（insert）: idx > len 越界。
+        if strict {
+            f.instruction(&I32GeU);
+        } else {
+            f.instruction(&I32GtU);
+        }
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Unreachable);
+        f.instruction(&End);
+    }
+
+    /// `() -> (ref $GArrayList$T)`：空表（len=0, cap=0, data=null, modCount=0）。
+    fn build_gc_al_new(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&StructNewDefault(l.type_index));
+        f.instruction(&End);
+        f
+    }
+
+    /// 把 anyref 参数写入 typed array 前按需 cast（Any 族）。
+    fn emit_gc_al_write_val(f: &mut wasm_encoder::Function, l: &crate::chir::GcArrayListLayout, local: u32) {
+        use wasm_encoder::Instruction::*;
+        f.instruction(&LocalGet(local));
+        if let Some(box_idx) = l.data_elem_box {
+            f.instruction(&RefCastNullable(HeapType::Concrete(box_idx)));
+        }
+    }
+
+    /// 发出扩容检查+调用 grow（params: 0=list）。cap==0 → 4，否则 2×cap。
+    fn emit_gc_al_maybe_grow(f: &mut wasm_encoder::Function, s: u32, grow_idx: u32) {
+        use wasm_encoder::Instruction::*;
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_CAP });
+        f.instruction(&I32Eq);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_CAP });
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Result(ValType::I32)));
+        f.instruction(&I32Const(4));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_CAP });
+        f.instruction(&I32Const(2));
+        f.instruction(&I32Mul);
+        f.instruction(&End);
+        f.instruction(&Call(grow_idx));
+        f.instruction(&End);
+    }
+
+    /// 发出 `len += 1; modCount += 1`（params: 0=list）。
+    fn emit_gc_al_bump(f: &mut wasm_encoder::Function, s: u32) {
+        use wasm_encoder::Instruction::*;
+        // len = len + 1
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        // modCount = modCount + 1
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_MODCOUNT });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_MODCOUNT });
+    }
+
+    /// `(list, anyref) -> ()`：追加；满则 2× 扩容。
+    fn build_gc_al_append(
+        &self,
+        l: &crate::chir::GcArrayListLayout,
+        grow_idx: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        Self::emit_gc_al_maybe_grow(&mut f, s, grow_idx);
+        // data[len] = val
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        Self::emit_gc_al_write_val(&mut f, l, 1);
+        f.instruction(&ArraySet(l.data_type_index));
+        Self::emit_gc_al_bump(&mut f, s);
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list, i32) -> elem`：读；越界 trap。
+    fn build_gc_al_get(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        Self::emit_gc_al_bounds(&mut f, s, true);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayGet(l.data_type_index));
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list, i32, anyref) -> ()`：写；越界 trap。
+    fn build_gc_al_set(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        Self::emit_gc_al_bounds(&mut f, s, true);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        Self::emit_gc_al_write_val(&mut f, l, 2);
+        f.instruction(&ArraySet(l.data_type_index));
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list, i32, anyref) -> ()`：中间插入 + 右移。
+    fn build_gc_al_insert(
+        &self,
+        l: &crate::chir::GcArrayListLayout,
+        grow_idx: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let d = l.data_type_index;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        // 允许 idx == len（尾插）。
+        Self::emit_gc_al_bounds(&mut f, s, false);
+        Self::emit_gc_al_maybe_grow(&mut f, s, grow_idx);
+        // data.copy(data, idx+1, data, idx, len-idx)
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Sub);
+        f.instruction(&ArrayCopy { array_type_index_dst: d, array_type_index_src: d });
+        // data[idx] = val
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        Self::emit_gc_al_write_val(&mut f, l, 2);
+        f.instruction(&ArraySet(d));
+        Self::emit_gc_al_bump(&mut f, s);
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list, i32) -> elem`：删除 + 左移，返回被删元素。
+    fn build_gc_al_remove(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let d = l.data_type_index;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        Self::emit_gc_al_bounds(&mut f, s, true);
+        // 返回值压栈（留在栈底直到 End）。
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayGet(d));
+        // data.copy(data, idx, data, idx+1, len-idx-1)
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Sub);
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&ArrayCopy { array_type_index_dst: d, array_type_index_src: d });
+        // len -= 1; modCount += 1
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_MODCOUNT });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_MODCOUNT });
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list) -> i32`：元素个数。
+    fn build_gc_al_size(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list) -> (ref $GArrayList$T)`：浅拷贝（引用元素复制指针）。
+    fn build_gc_al_clone(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let d = l.data_type_index;
+        let data_null = ValType::Ref(RefType {
+            nullable: true,
+            heap_type: HeapType::Concrete(d),
+        });
+        // locals: 1=len(i32), 2=newlist(ref s), 3=newdata(ref null d)
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, Self::gc_al_list_ty(l)),
+            (1, data_null),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&LocalSet(1));
+        f.instruction(&StructNewDefault(s));
+        f.instruction(&LocalSet(2));
+        // newlist.len = len; newlist.cap = len
+        for field in [AL_FIELD_LEN, AL_FIELD_CAP] {
+            f.instruction(&LocalGet(2));
+            f.instruction(&LocalGet(1));
+            f.instruction(&StructSet { struct_type_index: s, field_index: field });
+        }
+        // if len != 0 { newdata = array.new_default(len); copy; newlist.data = newdata }
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayNewDefault(d));
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayCopy { array_type_index_dst: d, array_type_index_src: d });
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&End);
+        f.instruction(&LocalGet(2));
+        f.instruction(&End);
+        f
+    }
+
+    /// `(list, i32) -> ()`：分配到 newcap 的新 array 并复制现有 len 个元素。
+    fn build_gc_al_grow(&self, l: &crate::chir::GcArrayListLayout) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let s = l.type_index;
+        let d = l.data_type_index;
+        let data_null = ValType::Ref(RefType {
+            nullable: true,
+            heap_type: HeapType::Concrete(d),
+        });
+        // local 2 = newdata(ref null d)
+        let mut f = wasm_encoder::Function::new(vec![(1, data_null)]);
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayNewDefault(d));
+        f.instruction(&LocalSet(2));
+        // if data != null { copy len elements }
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: s, field_index: AL_FIELD_LEN });
+        f.instruction(&ArrayCopy { array_type_index_dst: d, array_type_index_src: d });
+        f.instruction(&End);
+        // data = newdata; cap = newcap
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(2));
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_DATA });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(&StructSet { struct_type_index: s, field_index: AL_FIELD_CAP });
+        f.instruction(&End);
+        f
+    }
+
+    // ── 任务包 #5（阶段 4a）：HashMap/HashSet GC 运行时助手 ──────────────
+    //
+    // `$GHashMap$K$V = struct { size:i32, cap:i32, data:(ref null any-array),
+    //   modCount:i32, order:(ref null any-array), order_cap:i32, order_len:i32 }`；
+    // 条目 `$GHEntry$K$V = struct { hash:i64, key:K, val:V }`。开放寻址桶表
+    // （null=空槽，key=null 的条目为删除墓碑）；order 保存插入序条目引用
+    // （for-in 顺序）。HashSet 同构、条目无 val。
+    // 字符串键：__gc_str_wyhash 内容哈希 + __gc_str_eq；类键：哈希 0 + ref.eq。
+
+    fn gc_hash_anyref() -> ValType {
+        ValType::Ref(RefType { nullable: true, heap_type: HeapType::ANY })
+    }
+
+    fn gc_hash_ty(idx: u32) -> ValType {
+        ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(idx) })
+    }
+
+    fn gc_hash_entry_ty(idx: u32) -> ValType {
+        ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(idx) })
+    }
+
+    fn gc_hash_arr_ty(idx: u32) -> ValType {
+        ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(idx) })
+    }
+
+    fn gc_hash_push_zero(f: &mut wasm_encoder::Function, ty: ValType) {
+        use wasm_encoder::Instruction::*;
+        match ty {
+            ValType::I32 => f.instruction(&I32Const(0)),
+            ValType::I64 => f.instruction(&I64Const(0)),
+            ValType::F32 => f.instruction(&F32Const(0.0)),
+            ValType::F64 => f.instruction(&F64Const(0.0)),
+            ValType::Ref(rt) => f.instruction(&RefNull(rt.heap_type)),
+            _ => f.instruction(&I32Const(0)),
+        };
+    }
+
+    /// 键是否为「字符串内容」语义（String 或 Option<String>；后者 None=null）。
+    fn gc_hash_is_str(k: &crate::ast::Type) -> bool {
+        matches!(k, crate::ast::Type::String) || Self::gc_hash_is_option_str(k)
+    }
+
+    /// `Option<String>` 键族：可空 str ref，None = ref.null（hash/eq 需 null 守卫）。
+    fn gc_hash_is_option_str(k: &crate::ast::Type) -> bool {
+        matches!(
+            crate::chir::gc::option_inner(k),
+            Some(crate::ast::Type::String)
+        )
+    }
+
+    /// GC hash 键是否可能为 null ref（`Option<ref>` 键族：None = ref.null）。
+    /// 这类键族的「墓碑」不能用 key==null 表示（None 键本身即为空引用），
+    /// 改用 entry.hash == -1 标记（见 `gc_hash_emit_tombstone`）。
+    fn gc_hash_null_key_ok(&self, k: &crate::ast::Type) -> bool {
+        let is_option = matches!(k, crate::ast::Type::Option(_))
+            || matches!(k, crate::ast::Type::Struct(n, a) if n == "Option" && a.len() == 1);
+        is_option && matches!(self.gc_types.gc_wasm_ty(k), ValType::Ref(_))
+    }
+
+    /// 压入键的 i64 哈希。
+    fn gc_hash_emit_hash(&self, f: &mut wasm_encoder::Function, key_local: u32, k: &crate::ast::Type) {
+        use wasm_encoder::Instruction::*;
+        let is_str = Self::gc_hash_is_str(k);
+        if is_str {
+            if let Some(&w) = self.func_indices.get(RT_GC_STR_WYHASH) {
+                if Self::gc_hash_is_option_str(k) {
+                    // None 键（null）哈希为 0；否则按内容 wyhash。
+                    f.instruction(&LocalGet(key_local));
+                    f.instruction(&RefIsNull);
+                    f.instruction(&If(BlockType::Result(ValType::I64)));
+                    f.instruction(&I64Const(0));
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(key_local));
+                    f.instruction(&Call(w));
+                    f.instruction(&End);
+                } else {
+                    f.instruction(&LocalGet(key_local));
+                    f.instruction(&Call(w));
+                }
+                return;
+            }
+        }
+        f.instruction(&I64Const(0));
+    }
+
+    /// 比较条目键与查询键，压入 i32。
+    fn gc_hash_emit_eq(
+        &self,
+        f: &mut wasm_encoder::Function,
+        entry_s: u32,
+        entry_local: u32,
+        key_local: u32,
+        k: &crate::ast::Type,
+    ) {
+        use wasm_encoder::Instruction::*;
+        let is_str = Self::gc_hash_is_str(k);
+        let entry_key = |f: &mut wasm_encoder::Function| {
+            f.instruction(&LocalGet(entry_local));
+            f.instruction(&StructGet {
+                struct_type_index: entry_s,
+                field_index: crate::chir::gc::HME_FIELD_KEY,
+            });
+        };
+        if is_str {
+            if let Some(&eq) = self.func_indices.get(RT_GC_STR_EQ) {
+                if Self::gc_hash_is_option_str(k) {
+                    // 两侧均非 null → 内容比较；否则引用比较（None==None / 单侧 null）。
+                    entry_key(f);
+                    f.instruction(&RefIsNull);
+                    f.instruction(&If(BlockType::Result(ValType::I32)));
+                    f.instruction(&LocalGet(key_local));
+                    f.instruction(&RefIsNull);
+                    f.instruction(&Else);
+                    f.instruction(&LocalGet(key_local));
+                    f.instruction(&RefIsNull);
+                    f.instruction(&If(BlockType::Result(ValType::I32)));
+                    f.instruction(&I32Const(0));
+                    f.instruction(&Else);
+                    entry_key(f);
+                    f.instruction(&LocalGet(key_local));
+                    f.instruction(&Call(eq));
+                    f.instruction(&End);
+                    f.instruction(&End);
+                    return;
+                }
+                entry_key(f);
+                f.instruction(&LocalGet(key_local));
+                f.instruction(&Call(eq));
+                return;
+            }
+        }
+        entry_key(f);
+        f.instruction(&LocalGet(key_local));
+        f.instruction(&RefEq);
+    }
+
+    /// idx = (h & 0x7fffffff) % cap。
+    fn gc_hash_emit_idx(
+        f: &mut wasm_encoder::Function,
+        h_local: u32,
+        cap_local: u32,
+        idx_local: u32,
+    ) {
+        use wasm_encoder::Instruction::*;
+        f.instruction(&LocalGet(h_local));
+        f.instruction(&I32WrapI64);
+        f.instruction(&I32Const(0x7fffffff));
+        f.instruction(&I32And);
+        f.instruction(&LocalGet(cap_local));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(idx_local));
+    }
+
+    /// 条目是否为墓碑。普通键族：key == null；`Option<ref>` 键族（None 合法为
+    /// null ref）：hash == -1（见 `gc_hash_null_key_ok`）。
+    fn gc_hash_emit_tombstone(
+        &self,
+        f: &mut wasm_encoder::Function,
+        entry_s: u32,
+        entry_local: u32,
+        null_key_ok: bool,
+    ) {
+        use wasm_encoder::Instruction::*;
+        if null_key_ok {
+            // `Option<ref>` 键族：key==null 是合法的 None 键，墓碑以 hash==-1 标记。
+            f.instruction(&LocalGet(entry_local));
+            f.instruction(&StructGet {
+                struct_type_index: entry_s,
+                field_index: crate::chir::gc::HME_FIELD_HASH,
+            });
+            f.instruction(&I64Const(-1));
+            f.instruction(&I64Eq);
+        } else {
+            f.instruction(&LocalGet(entry_local));
+            f.instruction(&StructGet {
+                struct_type_index: entry_s,
+                field_index: crate::chir::gc::HME_FIELD_KEY,
+            });
+            f.instruction(&RefIsNull);
+        }
+    }
+
+    /// 向 map/set 的 order 表追加条目引用（局部：order_new_local/ i_local）。
+    fn gc_hash_emit_order_append(
+        f: &mut wasm_encoder::Function,
+        map_s: u32,
+        entry_local: u32,
+        hra: u32,
+        order_new_local: u32,
+        i_local: u32,
+    ) {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        // 阶段 5a-2：order 表增量追加（摊还 O(1)，此前每 put 分配 len+1 并整表
+        // 拷贝 → 累计 O(n²)）。order_cap 作为物理容量：order_len < order_cap 时
+        // 直接复用现有数组；否则按 max(8, order_cap*2) 重新分配并一次性拷贝。
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDCAP });
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        // —— 容量足够：复用 { map.order } ——
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalSet(order_new_local));
+        f.instruction(&Else);
+        // —— 扩容：cap_new = ordcap == 0 ? 8 : ordcap*2 ——
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDCAP });
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Result(ValType::I32)));
+        f.instruction(&I32Const(8));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDCAP });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Shl);
+        f.instruction(&End);
+        // 先写回容量（拷贝循环只借用 i_local，不再需要 cap）
+        f.instruction(&LocalSet(i_local));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(i_local));
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDCAP });
+        f.instruction(&LocalGet(i_local));
+        f.instruction(&ArrayNewDefault(hra));
+        f.instruction(&LocalSet(order_new_local));
+        // i = 0; copy order_len 项
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(i_local));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(i_local));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(order_new_local));
+        f.instruction(&LocalGet(i_local));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(i_local));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&LocalGet(i_local));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(i_local));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // map.order = newarr
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(order_new_local));
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&End); // 容量分支
+        // order[order_len] = entry; order_len++
+        f.instruction(&LocalGet(order_new_local));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&LocalGet(entry_local));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+    }
+
+    /// 扩容 + 重哈希：`(map, newcap)`。
+    fn build_gc_hm_grow(&self, map_s: u32, entry_s: u32, hra: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let arr_ty = Self::gc_hash_arr_ty(hra);
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        // params 0=map,1=newcap; locals 2=old,3=oldcap,4=i,5=newarr,6=slot,7=entry,8=idx,9=h
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, arr_ty.clone()),
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, arr_ty.clone()),
+            (1, Self::gc_hash_anyref()),
+            (1, entry_ty),
+            (1, ValType::I32),
+            (1, ValType::I64),
+        ]);
+        // old = map.data; oldcap = map.cap
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(3));
+        // newarr = array.new_default newcap; map.data=newarr; map.cap=newcap
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayNewDefault(hra));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(5));
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(1));
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        // i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(4));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // slot = old[i]
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(4));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(6));
+        // if slot != null
+        f.instruction(&LocalGet(6));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        // entry = cast; h = entry.hash; idx = ...
+        f.instruction(&LocalGet(6));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(7));
+        f.instruction(&LocalGet(7));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalSet(9));
+        Self::gc_hash_emit_idx(&mut f, 9, 1, 8);
+        // 探测到空槽
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(8));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(7));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&Br(2));
+        f.instruction(&End);
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(8));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End); // else
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(4));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// `(map) -> (ref $GHashMap)`：空表。
+    fn build_gc_hm_new(&self, map_s: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&StructNewDefault(map_s));
+        f.instruction(&End);
+        f
+    }
+
+    /// `(map, key, val) -> ()`。
+    fn build_gc_hm_put(
+        &self,
+        l: &crate::chir::GcHashMapLayout,
+        hra: u32,
+        grow_idx: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let map_s = l.type_index;
+        let entry_s = l.entry_type_index;
+        let arr_ty = Self::gc_hash_arr_ty(hra);
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        // params 0=map,1=key,2=val; locals 3=cap,4=idx,5=h,6=slot,7=entry,8=tomb,9=order_new,10=i
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, Self::gc_hash_anyref()),
+            (1, entry_ty),
+            (1, ValType::I32),
+            (1, arr_ty),
+            (1, ValType::I32),
+        ]);
+        // h = hash(key)
+        self.gc_hash_emit_hash(&mut f, 1, &l.key_ty);
+        f.instruction(&LocalSet(5));
+        // if cap == 0 -> grow(16)
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(16));
+        f.instruction(&Call(grow_idx));
+        f.instruction(&End);
+        // cap = map.cap
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(3));
+        // if (size+1)*4 > cap*3 -> grow(cap*2); cap=map.cap
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Mul);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(3));
+        f.instruction(&I32Mul);
+        f.instruction(&I32GtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(2));
+        f.instruction(&I32Mul);
+        f.instruction(&Call(grow_idx));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(3));
+        f.instruction(&End);
+        Self::gc_hash_emit_idx(&mut f, 5, 3, 4);
+        // tomb = -1
+        f.instruction(&I32Const(-1));
+        f.instruction(&LocalSet(8));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        // slot = data[idx]
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(4));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(6));
+        f.instruction(&LocalGet(6));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        // —— 空槽：插入 ——
+        f.instruction(&StructNewDefault(entry_s));
+        f.instruction(&LocalSet(7));
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(5));
+        f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(1));
+        f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_KEY });
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(2));
+        f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_VAL });
+        // idx = tomb != -1 ? tomb : idx
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(-1));
+        f.instruction(&I32Ne);
+        f.instruction(&If(BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(8));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(4));
+        f.instruction(&End);
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(7));
+        f.instruction(&ArraySet(hra));
+        // size++; modCount++
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_MODCOUNT });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_MODCOUNT });
+        Self::gc_hash_emit_order_append(&mut f, map_s, 7, hra, 9, 10);
+        f.instruction(&Return);
+        f.instruction(&Else);
+        // —— 非空槽：比较 ——
+        f.instruction(&LocalGet(6));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(7));
+        self.gc_hash_emit_tombstone(&mut f, entry_s, 7, self.gc_hash_null_key_ok(&l.key_ty));
+        f.instruction(&If(BlockType::Empty));
+        // 墓碑：记录首个
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(-1));
+        f.instruction(&I32Eq);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalSet(8));
+        f.instruction(&End);
+        f.instruction(&Else);
+        // hash 相等且键相等 → 更新
+        f.instruction(&LocalGet(7));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(5));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        self.gc_hash_emit_eq(&mut f, entry_s, 7, 1, &l.key_ty);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(2));
+        f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_VAL });
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End); // tombstone if
+        f.instruction(&End); // null if
+        // idx = (idx+1)%cap
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(4));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// 查找族（get/contains 共用）：参数 0=map,1=key。
+    fn build_gc_hm_lookup(
+        &self,
+        l: &crate::chir::GcHashMapLayout,
+        hra: u32,
+        want_val: bool,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let map_s = l.type_index;
+        let entry_s = l.entry_type_index;
+        let anyref = Self::gc_hash_anyref();
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        let ret_ty = if want_val {
+            self.gc_types.hashmap_val_storage(l)
+        } else {
+            ValType::I32
+        };
+        // params 0,1; locals 2=cap,3=idx,4=h,5=slot,6=entry
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, anyref),
+            (1, entry_ty),
+        ]);
+        // cap = map.cap; if 0 -> 默认
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        if want_val {
+            Self::gc_hash_push_zero(&mut f, ret_ty.clone());
+        } else {
+            f.instruction(&I32Const(0));
+        }
+        f.instruction(&Return);
+        f.instruction(&End);
+        self.gc_hash_emit_hash(&mut f, 1, &l.key_ty);
+        f.instruction(&LocalSet(4));
+        Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        if want_val {
+            Self::gc_hash_push_zero(&mut f, ret_ty.clone());
+        } else {
+            f.instruction(&I32Const(0));
+        }
+        f.instruction(&Return);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(6));
+        self.gc_hash_emit_tombstone(&mut f, entry_s, 6, self.gc_hash_null_key_ok(&l.key_ty));
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(6));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, &l.key_ty);
+        f.instruction(&If(BlockType::Empty));
+        if want_val {
+            f.instruction(&LocalGet(6));
+            f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_VAL });
+        } else {
+            f.instruction(&I32Const(1));
+        }
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        if want_val {
+            Self::gc_hash_push_zero(&mut f, ret_ty);
+        } else {
+            f.instruction(&I32Const(0));
+        }
+        f.instruction(&End);
+        f
+    }
+
+    /// `(map,key) -> val`：删除（返回旧值；墓碑 + order 移除）。
+    fn build_gc_hm_remove(
+        &self,
+        l: &crate::chir::GcHashMapLayout,
+        hra: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let map_s = l.type_index;
+        let entry_s = l.entry_type_index;
+        let anyref = Self::gc_hash_anyref();
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        let ret_ty = self.gc_types.hashmap_val_storage(l);
+        // params 0,1; locals 2=cap,3=idx,4=h,5=slot,6=entry,7=i,8=j,9=tomb
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, anyref),
+            (1, entry_ty),
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, entry_ty),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        Self::gc_hash_push_zero(&mut f, ret_ty.clone());
+        f.instruction(&Return);
+        f.instruction(&End);
+        self.gc_hash_emit_hash(&mut f, 1, &l.key_ty);
+        f.instruction(&LocalSet(4));
+        Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        Self::gc_hash_push_zero(&mut f, ret_ty.clone());
+        f.instruction(&Return);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(6));
+        self.gc_hash_emit_tombstone(&mut f, entry_s, 6, self.gc_hash_null_key_ok(&l.key_ty));
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(6));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, &l.key_ty);
+        f.instruction(&If(BlockType::Empty));
+        // 墓碑覆盖
+        f.instruction(&StructNewDefault(entry_s));
+        f.instruction(&LocalSet(9));
+        if self.gc_hash_null_key_ok(&l.key_ty) {
+            // Option<ref> 键族：以 hash==-1 标记墓碑（key 可为合法 None）。
+            f.instruction(&LocalGet(9));
+            f.instruction(&I64Const(-1));
+            f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        }
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(9));
+        f.instruction(&ArraySet(hra));
+        // size--
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        // order 移除：i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(7));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(7));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalGet(6));
+        f.instruction(&RefEq);
+        f.instruction(&If(BlockType::Empty));
+        // j = i; 左移
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalSet(8));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(8));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // order_len--
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&End);
+        f.instruction(&LocalGet(7));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(7));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // 返回旧值
+        f.instruction(&LocalGet(6));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_VAL });
+        f.instruction(&Return);
+        f.instruction(&End); // eq
+        f.instruction(&End); // hash
+        f.instruction(&End); // tombstone
+        f.instruction(&End); // slot-null
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        Self::gc_hash_push_zero(&mut f, ret_ty);
+        f.instruction(&End);
+        f
+    }
+
+    /// `(map) -> i64`：size。
+    fn build_gc_hm_size(&self, map_s: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I64ExtendI32U);
+        f.instruction(&End);
+        f
+    }
+
+    /// `(map) -> ()`：clear。
+    fn build_gc_hm_clear(&self, map_s: u32, hra: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        for field in [
+            HM_FIELD_CAP,
+            HM_FIELD_SIZE,
+            HM_FIELD_MODCOUNT,
+            HM_FIELD_ORDLEN,
+            HM_FIELD_ORDCAP,
+        ] {
+            f.instruction(&LocalGet(0));
+            f.instruction(&I32Const(0));
+            f.instruction(&StructSet { struct_type_index: map_s, field_index: field });
+        }
+        for field in [HM_FIELD_DATA, HM_FIELD_ORDER] {
+            f.instruction(&LocalGet(0));
+            f.instruction(&RefNull(HeapType::Concrete(hra)));
+            f.instruction(&StructSet { struct_type_index: map_s, field_index: field });
+        }
+        f.instruction(&End);
+        f
+    }
+
+    /// `(map, i) -> key`：插入序第 i 个条目的键。
+    fn build_gc_hm_key_at(
+        &self,
+        map_s: u32,
+        entry_s: u32,
+        hra: u32,
+        want_val: bool,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let mut f = wasm_encoder::Function::new(vec![]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&StructGet {
+            struct_type_index: entry_s,
+            field_index: if want_val { HME_FIELD_VAL } else { HME_FIELD_KEY },
+        });
+        f.instruction(&End);
+        f
+    }
+
+    // ── HashSet 助手（与 map 同构，无 val）──
+
+    fn build_gc_hs_add(
+        &self,
+        l: &crate::chir::GcHashSetLayout,
+        hra: u32,
+        grow_idx: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let map_s = l.type_index;
+        let entry_s = l.entry_type_index;
+        let arr_ty = Self::gc_hash_arr_ty(hra);
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        // params 0=set,1=key; locals 2=cap,3=idx,4=h,5=slot,6=entry,7=tomb,8=order_new,9=i
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, Self::gc_hash_anyref()),
+            (1, entry_ty),
+            (1, ValType::I32),
+            (1, arr_ty),
+            (1, ValType::I32),
+        ]);
+        self.gc_hash_emit_hash(&mut f, 1, &l.elem_ty);
+        f.instruction(&LocalSet(4));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(16));
+        f.instruction(&Call(grow_idx));
+        f.instruction(&End);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Mul);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(3));
+        f.instruction(&I32Mul);
+        f.instruction(&I32GtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(2));
+        f.instruction(&I32Mul);
+        f.instruction(&Call(grow_idx));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(2));
+        f.instruction(&End);
+        Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
+        f.instruction(&I32Const(-1));
+        f.instruction(&LocalSet(7));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&StructNewDefault(entry_s));
+        f.instruction(&LocalSet(6));
+        f.instruction(&LocalGet(6));
+        f.instruction(&LocalGet(4));
+        f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(6));
+        f.instruction(&LocalGet(1));
+        f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_KEY });
+        f.instruction(&LocalGet(7));
+        f.instruction(&I32Const(-1));
+        f.instruction(&I32Ne);
+        f.instruction(&If(BlockType::Result(ValType::I32)));
+        f.instruction(&LocalGet(7));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(3));
+        f.instruction(&End);
+        f.instruction(&LocalSet(3));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(6));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_MODCOUNT });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_MODCOUNT });
+        Self::gc_hash_emit_order_append(&mut f, map_s, 6, hra, 8, 9);
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(6));
+        self.gc_hash_emit_tombstone(&mut f, entry_s, 6, self.gc_hash_null_key_ok(&l.elem_ty));
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(7));
+        f.instruction(&I32Const(-1));
+        f.instruction(&I32Eq);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalSet(7));
+        f.instruction(&End);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(6));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, &l.elem_ty);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(0));
+        f.instruction(&End);
+        f
+    }
+
+    fn build_gc_hs_contains(
+        &self,
+        l: &crate::chir::GcHashSetLayout,
+        hra: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let map_s = l.type_index;
+        let entry_s = l.entry_type_index;
+        let anyref = Self::gc_hash_anyref();
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, anyref),
+            (1, entry_ty),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        self.gc_hash_emit_hash(&mut f, 1, &l.elem_ty);
+        f.instruction(&LocalSet(4));
+        Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(6));
+        self.gc_hash_emit_tombstone(&mut f, entry_s, 6, self.gc_hash_null_key_ok(&l.elem_ty));
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(6));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, &l.elem_ty);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(0));
+        f.instruction(&End);
+        f
+    }
+
+    fn build_gc_hs_remove(
+        &self,
+        l: &crate::chir::GcHashSetLayout,
+        hra: u32,
+    ) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        use crate::chir::gc::*;
+        let map_s = l.type_index;
+        let entry_s = l.entry_type_index;
+        let anyref = Self::gc_hash_anyref();
+        let entry_ty = Self::gc_hash_entry_ty(entry_s);
+        // params 0,1; locals 2=cap,3=idx,4=h,5=slot,6=entry,7=i,8=j,9=tomb
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I64),
+            (1, anyref),
+            (1, entry_ty),
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, entry_ty),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_CAP });
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        self.gc_hash_emit_hash(&mut f, 1, &l.elem_ty);
+        f.instruction(&LocalSet(4));
+        Self::gc_hash_emit_idx(&mut f, 4, 2, 3);
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&LocalSet(5));
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Return);
+        f.instruction(&Else);
+        f.instruction(&LocalGet(5));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalSet(6));
+        self.gc_hash_emit_tombstone(&mut f, entry_s, 6, self.gc_hash_null_key_ok(&l.elem_ty));
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&Else);
+        f.instruction(&LocalGet(6));
+        f.instruction(&StructGet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        f.instruction(&LocalGet(4));
+        f.instruction(&I64Eq);
+        f.instruction(&If(BlockType::Empty));
+        self.gc_hash_emit_eq(&mut f, entry_s, 6, 1, &l.elem_ty);
+        f.instruction(&If(BlockType::Empty));
+        // 墓碑
+        f.instruction(&StructNewDefault(entry_s));
+        f.instruction(&LocalSet(9));
+        if self.gc_hash_null_key_ok(&l.elem_ty) {
+            // Option<ref> 元素族：以 hash==-1 标记墓碑（key 可为合法 None）。
+            f.instruction(&LocalGet(9));
+            f.instruction(&I64Const(-1));
+            f.instruction(&StructSet { struct_type_index: entry_s, field_index: HME_FIELD_HASH });
+        }
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_DATA });
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(9));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_SIZE });
+        // order 移除
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(7));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(7));
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&RefCastNullable(HeapType::Concrete(entry_s)));
+        f.instruction(&LocalGet(6));
+        f.instruction(&RefEq);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(7));
+        f.instruction(&LocalSet(8));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(8));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDER });
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&ArrayGet(hra));
+        f.instruction(&ArraySet(hra));
+        f.instruction(&LocalGet(8));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(8));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&StructGet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Sub);
+        f.instruction(&StructSet { struct_type_index: map_s, field_index: HM_FIELD_ORDLEN });
+        f.instruction(&End);
+        f.instruction(&LocalGet(7));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(7));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&Return);
+        f.instruction(&End); // eq
+        f.instruction(&End); // hash
+        f.instruction(&End); // tombstone
+        f.instruction(&End); // slot-null
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32RemU);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&End);
+        f
+    }
+
+    /// 发出全部 hash 容器助手（与 `gc_hash_rt_names` 同序：map 族 → set 族）。
+    fn emit_gc_hash_helpers(&self, codes: &mut CodeSection) {
+        let Some(hra) = self.gc_types.hash_ref_array_index() else { return };
+        for l in self.gc_types.hashmap_layouts_sorted() {
+            let key = crate::chir::GcTypeMap::hashmap_key(&l.key_ty, &l.val_ty);
+            let name = |op: &str| {
+                self.func_indices[&crate::chir::GcTypeMap::gc_hashmap_rt_name(op, &key)]
+            };
+            codes.function(&self.build_gc_hm_new(l.type_index));
+            codes.function(&self.build_gc_hm_grow(l.type_index, l.entry_type_index, hra));
+            codes.function(&self.build_gc_hm_put(l, hra, name("grow")));
+            codes.function(&self.build_gc_hm_lookup(l, hra, true));
+            codes.function(&self.build_gc_hm_lookup(l, hra, false));
+            codes.function(&self.build_gc_hm_remove(l, hra));
+            codes.function(&self.build_gc_hm_size(l.type_index));
+            codes.function(&self.build_gc_hm_clear(l.type_index, hra));
+            codes.function(&self.build_gc_hm_key_at(l.type_index, l.entry_type_index, hra, false));
+            codes.function(&self.build_gc_hm_key_at(l.type_index, l.entry_type_index, hra, true));
+        }
+        for l in self.gc_types.hashset_layouts_sorted() {
+            let name = |op: &str| {
+                self.func_indices
+                    [&crate::chir::GcTypeMap::gc_hashset_rt_name(op, &l.elem_name)]
+            };
+            codes.function(&self.build_gc_hm_new(l.type_index));
+            codes.function(&self.build_gc_hm_grow(l.type_index, l.entry_type_index, hra));
+            codes.function(&self.build_gc_hs_add(l, hra, name("grow")));
+            codes.function(&self.build_gc_hs_contains(l, hra));
+            codes.function(&self.build_gc_hs_remove(l, hra));
+            codes.function(&self.build_gc_hm_size(l.type_index));
+            codes.function(&self.build_gc_hm_clear(l.type_index, hra));
+            codes.function(&self.build_gc_hm_key_at(l.type_index, l.entry_type_index, hra, false));
+        }
+    }
+
+    /// (linear str) -> ref str：把线性 `[len][utf8]` 拷成 GC array i8。
+    fn build_gc_linear_to_str(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // params: 0=ptr(i32); locals: 1=len(i32), 2=i(i32), 3=arr(ref)
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, self.gc_types.string_val_ty()),
+        ]);
+        // len = load(ptr)
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Load(Self::mem(0, 2)));
+        f.instruction(&LocalSet(1));
+        // arr = array.new_default str(len)
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayNewDefault(str_idx));
+        f.instruction(&LocalSet(3));
+        // i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(2));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // arr[i] = load8u(ptr+4+i)
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Add);
+        f.instruction(&I32Load8U(Self::mem(0, 0)));
+        f.instruction(&ArraySet(str_idx));
+        // i++
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(2));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&End);
+        f
+    }
+
+    /// (a: ref, b: ref) -> ref：拼接。
+    fn build_gc_str_concat(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // params 0,1; locals 2=lenA,3=lenB,4=res
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, self.gc_types.string_val_ty()),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(3));
+        // res = new(lenA+lenB)
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Add);
+        f.instruction(&ArrayNewDefault(str_idx));
+        f.instruction(&LocalSet(4));
+        // copy a
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(0));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(2));
+        f.instruction(&ArrayCopy { array_type_index_dst: str_idx, array_type_index_src: str_idx });
+        // copy b
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayCopy { array_type_index_dst: str_idx, array_type_index_src: str_idx });
+        f.instruction(&LocalGet(4));
+        f.instruction(&End);
+        f
+    }
+
+    /// (a,b) -> i32：按字节比较，相等 1 否则 0。
+    fn build_gc_str_eq(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32), (1, ValType::I32)]);
+        // len = lenA; if lenA != lenB return 0
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Ne);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(3));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32Ne);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(1));
+        f.instruction(&End);
+        f
+    }
+
+    /// (a,b) -> i32：字典序比较，返回 -1/0/1。
+    fn build_gc_str_compare(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        let mut f = wasm_encoder::Function::new(vec![(1, ValType::I32), (1, ValType::I32)]);
+        // minLen = lenA
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(2));
+        // if lenB < minLen: minLen = lenB
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(2));
+        f.instruction(&End);
+        // i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(3));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // if a[i] < b[i] return -1
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(-1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // if a[i] > b[i] return 1
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32GtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // equal prefix: compare lengths
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(-1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&I32GtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&I32Const(0));
+        f.instruction(&End);
+        f
+    }
+
+    /// (a,b)->i32：starts_with / ends_with（affix_from_end 选后者）。
+    fn build_gc_str_affix(&self, affix_from_end: bool) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // params 0(a),1(b); locals 2=lb,3=off,4=i
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+        ]);
+        // lb = lenB
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(2));
+        // if lenA < lb return 0
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // off = affix_from_end ? lenA-lb : 0
+        if affix_from_end {
+            f.instruction(&LocalGet(0));
+            f.instruction(&ArrayLen);
+            f.instruction(&LocalGet(2));
+            f.instruction(&I32Sub);
+            f.instruction(&LocalSet(3));
+        } else {
+            f.instruction(&I32Const(0));
+            f.instruction(&LocalSet(3));
+        }
+        // i = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(4));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // if a[off+i] != b[i] return 0
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Add);
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(4));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32Ne);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(4));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(1));
+        f.instruction(&End);
+        f
+    }
+
+    /// (a,b)->i32：contains（朴素 O(n*m)）。
+    fn build_gc_str_contains(&self) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // params 0(a),1(b); locals 2=la,3=lb,4=start,5=j
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+        ]);
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(3));
+        // if lb == 0 return 1
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Eqz);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // if la < lb return 0
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32LtU);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(0));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // start = 0
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(4));
+        f.instruction(&Block(BlockType::Empty)); // outer break
+        f.instruction(&Loop(BlockType::Empty)); // scan loop
+        // if start > la-lb break
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Sub);
+        f.instruction(&I32GtU);
+        f.instruction(&BrIf(1));
+        // j = 0; match inner
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(5));
+        f.instruction(&Block(BlockType::Empty)); // inner break when mismatch
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(5));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32GeU);
+        f.instruction(&If(BlockType::Empty));
+        // full match → return 1
+        f.instruction(&I32Const(1));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // if a[start+j] != b[j] break inner
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(4));
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Add);
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&LocalGet(1));
+        f.instruction(&LocalGet(5));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32Ne);
+        f.instruction(&BrIf(1)); // break inner block
+        f.instruction(&LocalGet(5));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(5));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // start++
+        f.instruction(&LocalGet(4));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(4));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&I32Const(0));
+        f.instruction(&End);
+        f
+    }
+
+    /// (ref) -> ()：把 GC 串逐字节拷到线性 scratch 后 fd_write（fd=1 stdout / fd=2 stderr）。
+    fn build_gc_print_str(&self, newline: bool, alloc_idx: u32, fd: i32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // param 0 = ref; locals 1=len,2=ptr,3=i
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+        ]);
+        // len
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(1));
+        // ptr = __alloc(len+1)
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(2));
+        // i=0; copy loop
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(3));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // store8(ptr+i) = a[i]
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32Store8(Self::mem(0, 0)));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // newline byte
+        if newline {
+            f.instruction(&LocalGet(2));
+            f.instruction(&LocalGet(1));
+            f.instruction(&I32Add);
+            f.instruction(&I32Const(10));
+            f.instruction(&I32Store8(Self::mem(0, 0)));
+        }
+        // iovec.buf = ptr
+        f.instruction(&I32Const(IOVEC_OFFSET));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Store(Self::mem(0, 2)));
+        // iovec.len = len (+1 newline)
+        f.instruction(&I32Const(IOVEC_OFFSET));
+        f.instruction(&LocalGet(1));
+        if newline {
+            f.instruction(&I32Const(1));
+            f.instruction(&I32Add);
+        }
+        f.instruction(&I32Store(Self::mem(4, 2)));
+        // w61a 同步：stdout（fd==1）与线性打印助手一致经 __out_write 缓冲，
+        // 避免 GC 串直写与标量缓冲写交织导致输出乱序（与 --gc 合入前的直写
+        // 序列内容/顺序一致，且与默认模式逐字节对齐）。stderr 直写。
+        self.emit_print_write(fd, &mut f);
+        f.instruction(&End);
+        f
+    }
+
+    /// 阶段 6（6b-2）：`__gc_str_to_linear(ref null str) -> i32` —— 把 GC array-i8
+    /// 拷贝为线性 `[len@0][bytes@4]` 串指针；null 视为空串。用于异常消息与
+    /// 系统调用边界（异常机制/线性类字段仍以线性串指针表示）。
+    fn build_gc_str_to_linear(&self, alloc_idx: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // param 0 = ref; locals 1=len, 2=ptr, 3=i
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+        ]);
+        // null → 空串：[len=0][]
+        f.instruction(&LocalGet(0));
+        f.instruction(&RefIsNull);
+        f.instruction(&If(BlockType::Empty));
+        f.instruction(&I32Const(4));
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(2));
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(0));
+        f.instruction(&I32Store(Self::mem(0, 2)));
+        f.instruction(&LocalGet(2));
+        f.instruction(&Return);
+        f.instruction(&End);
+        // len = array.len(str)
+        f.instruction(&LocalGet(0));
+        f.instruction(&RefAsNonNull);
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(1));
+        // ptr = __alloc(4 + len)
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(2));
+        // store len at ptr
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Store(Self::mem(0, 2)));
+        // copy loop
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(3));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Add);
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&RefAsNonNull);
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32Store8(Self::mem(0, 0)));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        f.instruction(&LocalGet(2));
+        f.instruction(&End);
+        f
+    }
+
+    /// §pkg3(d)：`__gc_str_wyhash(ref) -> i64` —— 把 GC array-i8 逐字节拷到线性
+    /// scratch `[len@0][bytes@4]` 后调用 `__str_wyhash`，保证与默认路径逐位一致。
+    fn build_gc_str_wyhash(&self, alloc_idx: u32, wyhash_idx: u32) -> wasm_encoder::Function {
+        use wasm_encoder::Instruction::*;
+        let str_idx = self.gc_str_idx();
+        // param 0 = ref str; locals 1=len(i32), 2=ptr(i32), 3=i(i32)
+        let mut f = wasm_encoder::Function::new(vec![
+            (1, ValType::I32),
+            (1, ValType::I32),
+            (1, ValType::I32),
+        ]);
+        // len = array.len(str)
+        f.instruction(&LocalGet(0));
+        f.instruction(&ArrayLen);
+        f.instruction(&LocalSet(1));
+        // ptr = __alloc(len + 4)
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&Call(alloc_idx));
+        f.instruction(&LocalSet(2));
+        // store(ptr+0, len)
+        f.instruction(&LocalGet(2));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32Store(Self::mem(0, 2)));
+        // i=0; copy bytes → ptr+4+i
+        f.instruction(&I32Const(0));
+        f.instruction(&LocalSet(3));
+        f.instruction(&Block(BlockType::Empty));
+        f.instruction(&Loop(BlockType::Empty));
+        f.instruction(&LocalGet(3));
+        f.instruction(&LocalGet(1));
+        f.instruction(&I32GeU);
+        f.instruction(&BrIf(1));
+        // store8(ptr+4+i) = array.get_u(str, i)
+        f.instruction(&LocalGet(2));
+        f.instruction(&I32Const(4));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Add);
+        f.instruction(&LocalGet(0));
+        f.instruction(&LocalGet(3));
+        f.instruction(&ArrayGetU(str_idx));
+        f.instruction(&I32Store8(Self::mem(0, 0)));
+        f.instruction(&LocalGet(3));
+        f.instruction(&I32Const(1));
+        f.instruction(&I32Add);
+        f.instruction(&LocalSet(3));
+        f.instruction(&Br(0));
+        f.instruction(&End);
+        f.instruction(&End);
+        // return __str_wyhash(ptr)
+        f.instruction(&LocalGet(2));
+        f.instruction(&Call(wyhash_idx));
+        f.instruction(&End);
+        f
+    }
+
+    /// 占位：返回 i32 0（gc 关闭时用于 GC 助手签名对齐）。
+    fn dummy_i32_ret_fn() -> wasm_encoder::Function { dummy_i32_ret() }
+
     // ── w31a: checked 模式运行时助手 ─────────────────────────────────────
 
     /// w59a/w60a：在某处「已判定出错」的位置发射异常处理序列——
@@ -3979,6 +7225,26 @@ impl CHIRCodeGen {
         f
     }
 
+    /// w232a：--gc 下 checked 助手的异常名/消息以线性串指针写入全局。此时字面量
+    /// 数据段为被动段（未在内存中初始化），`I32Const(addr)` 会读到空串。改为
+    /// 取字面量的 GC 串全局并调用 `__gc_str_to_linear` 物化一份线性副本；线性
+    /// 模式（含 gc_string=false 回退）仍发静态地址。
+    fn emit_exc_lin_str(&self, f: &mut wasm_encoder::Function, s: &str) {
+        use wasm_encoder::Instruction::*;
+        if self.gc_types.gc_string() {
+            if let (Some(&g), Some(&conv)) = (
+                self.gc_str_globals.get(s),
+                self.func_indices.get(RT_GC_STR_TO_LINEAR),
+            ) {
+                f.instruction(&GlobalGet(g));
+                f.instruction(&Call(conv));
+                return;
+            }
+        }
+        let addr = self.string_addresses.get(s).copied().unwrap_or(0) as i32;
+        f.instruction(&I32Const(addr));
+    }
+
     fn emit_raise_exc(
         &self,
         f: &mut wasm_encoder::Function,
@@ -4017,8 +7283,6 @@ impl CHIRCodeGen {
             .or_else(|| self.class_type_ids.get("Exception"))
             .copied()
             .unwrap_or(0) as i32;
-        let msg_addr = self.string_addresses.get(msg).copied().unwrap_or(0) as i32;
-        let name_addr = self.string_addresses.get(type_name).copied().unwrap_or(0) as i32;
         // p = __alloc(8)
         // w61a：若已有待处理异常（首个异常尚未被捕获/处理），不再覆盖其状态——
         // cjc 在首个异常处立即展开调用栈，后续语句不会执行；此处以「保持首个
@@ -4040,11 +7304,11 @@ impl CHIRCodeGen {
             // 助手局部约定：local0 = 数组指针，local1 = 下标。
             let i64s = self.func_indices.get(RT_I64_TO_STR).copied().unwrap_or(0);
             let concat = self.func_indices.get(RT_STR_CONCAT).copied().unwrap_or(0);
-            let prefix = self.string_addresses.get("The length of the array is ").copied().unwrap_or(0) as i32;
-            let mid = self.string_addresses.get(", but the index is ").copied().unwrap_or(0) as i32;
-            let dot = self.string_addresses.get(".").copied().unwrap_or(0) as i32;
+            let prefix = "The length of the array is ";
+            let mid = ", but the index is ";
+            let dot = ".";
             // prefix
-            f.instruction(&I32Const(prefix));
+            self.emit_exc_lin_str(f, prefix);
             // str(len)
             f.instruction(&LocalGet(0));
             f.instruction(&I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
@@ -4055,7 +7319,7 @@ impl CHIRCodeGen {
             f.instruction(&Call(i64s));
             f.instruction(&Call(concat));
             // mid
-            f.instruction(&I32Const(mid));
+            self.emit_exc_lin_str(f, mid);
             f.instruction(&Call(concat));
             // str(index)
             f.instruction(&LocalGet(1));
@@ -4063,17 +7327,17 @@ impl CHIRCodeGen {
             f.instruction(&Call(i64s));
             f.instruction(&Call(concat));
             // "."
-            f.instruction(&I32Const(dot));
+            self.emit_exc_lin_str(f, dot);
             f.instruction(&Call(concat));
         } else {
-            f.instruction(&I32Const(msg_addr));
+            self.emit_exc_lin_str(f, msg);
         }
         f.instruction(&I32Store(MemArg { offset: 4, align: 2, memory_index: 0 }));
         // __exc_val = p
         f.instruction(&LocalGet(exc_local));
         f.instruction(&GlobalSet(exc_val));
-        // __exc_name = 类型名字面量地址
-        f.instruction(&I32Const(name_addr));
+        // __exc_name = 类型名字面量地址（w232a：--gc 下物化为线性副本）
+        self.emit_exc_lin_str(f, type_name);
         f.instruction(&GlobalSet(exc_name));
         // __exc_msg = mem[p+4]（静态或动态消息指针）
         f.instruction(&LocalGet(exc_local));
@@ -16204,6 +19468,214 @@ impl CHIRCodeGen {
         }
     }
 
+    /// G1：若 `object` 是 GC typed ref 且 offset 对应已登记字段，
+    /// 返回 (struct type index, field index)；否则 None（走线性路径）。
+    fn gc_field_ops(&self, object: &CHIRExpr, offset: u32) -> Option<(u32, u32)> {
+        if !self.gc || !matches!(object.wasm_ty, ValType::Ref(_)) {
+            return None;
+        }
+        // 阶段 5a-1：GC HashMap/HashSet 容器 struct（非类布局，字段表由
+        // hashmap_fields 统一给出）。此前仅解析类名，容器 ref 的 FieldGet
+        // （如迭代期 modCount@12 读取）会回落线性 ptr+offset → ref+i32 非法。
+        // fix#4：`$GArrayList$T` 容器 struct（len/cap/data/modCount 字段表）。
+        // `.capacity`/`len` 等字段读此前回落线性 ptr+offset（ref→i32 非法）。
+        if let Some(ti) = self.gc_types.gc_arraylist_type_index(&object.ty) {
+            let l = self.gc_types.gc_arraylist_layout(&object.ty)?;
+            let fields = self.gc_types.arraylist_fields(l);
+            let idx = fields.iter().position(|f| f.offset == offset)? as u32;
+            return Some((ti, idx));
+        }
+        if let Some(ti) = self.gc_types.gc_hashmap_type_index(&object.ty)
+            .or_else(|| self.gc_types.gc_hashset_type_index(&object.ty))
+        {
+            let fields = self.gc_types.hashmap_fields();
+            let idx = fields.iter().position(|f| f.offset == offset)? as u32;
+            return Some((ti, idx));
+        }
+        let name = self.gc_types.resolve_struct_name(&object.ty)?;
+        let layout = self.gc_types.layout(name)?;
+        // 阶段 11a：class/struct 布局字段在 wasm struct 中前移 1（首字段为继承自
+        // `$GObject` 的 itable 槽）。
+        let idx = layout.fields.iter().position(|f| f.offset == offset)? as u32;
+        Some((layout.type_index, idx + 1))
+    }
+
+    /// 阶段 13a（itable O(1) 派发）：在 CHIR 函数表上解析某类（含继承链）对某方法的
+    /// 实现函数索引、`ref.cast` 目标 heap 与实现方法签名。
+    /// 阶段 14a：按 arity 接受带参方法；仅当实现方法签名与槽统一签名一致时返回
+    /// （保证 thunk 可无转换地转发参数/返回值），否则回落 ref.test 链。
+    #[allow(clippy::type_complexity)]
+    fn itable_resolve_impl(
+        &self,
+        program: &crate::chir::CHIRProgram,
+        class: &str,
+        method: &str,
+        arity: usize,
+        sig: &crate::chir::gc::IfaceSlotSig,
+    ) -> Option<(u32, u32, Vec<ValType>, Option<ValType>)> {
+        let mut cur = Some(class.to_string());
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(c) = cur {
+            if seen.iter().any(|x| x == &c) {
+                break;
+            }
+            seen.push(c.clone());
+            let fname = format!("{}.{}", c, method);
+            // 同名重载：按 arity + 实现签名过滤（签名必须与槽统一签名一致）。
+            let mut found: Option<(u32, Vec<ValType>, Option<ValType>)> = None;
+            for (pos, f) in program.functions.iter().enumerate() {
+                if f.name != fname || f.params.len() != arity + 1 {
+                    continue;
+                }
+                let params: Vec<ValType> = f.params[1..].iter().map(|p| p.wasm_ty).collect();
+                let ret = if matches!(f.return_ty, crate::ast::Type::Unit | crate::ast::Type::Nothing) {
+                    None
+                } else {
+                    Some(f.return_wasm_ty)
+                };
+                if params != sig.params || ret != sig.ret {
+                    continue;
+                }
+                if found.is_some() {
+                    // 同签名重载无法区分，保守放弃。
+                    found = None;
+                    break;
+                }
+                found = Some((IMPORT_COUNT + pos as u32, params, ret));
+            }
+            if let Some((fi, params, ret)) = found {
+                let heap = self
+                    .gc_types
+                    .type_of(&crate::ast::Type::Struct(c.clone(), vec![]))
+                    .unwrap_or(self.gc_types.object_type_index.unwrap_or(crate::chir::GC_TYPE_BASE));
+                return Some((fi, heap, params, ret));
+            }
+            cur = self.gc_types.layout(&c).and_then(|l| l.super_type.clone());
+        }
+        None
+    }
+
+    /// 阶段 13a：构建 itable thunk 计划。仅在 `--gc` + 接口原型开启且存在接口方法槽时
+    /// 生效；按 GC 类 type_index 升序分块，每块 `iface_slot_count` 个 thunk。
+    /// 仅「零显式参数」的槽进入 O(1) 派发（其余槽发 unreachable 占位，回落 ref.test）。
+    fn build_itable_plan(&mut self, program: &crate::chir::CHIRProgram, thunk_base: u32) {
+        self.itable_base_by_class.clear();
+        self.itable_thunks.clear();
+        self.itable_thunk_base = thunk_base;
+        let n = self.gc_types.iface_slot_count;
+        if n == 0 || !self.gc || !self.gc_types.proto_iface {
+            return;
+        }
+        let recv = ValType::Ref(wasm_encoder::RefType {
+            nullable: true,
+            heap_type: wasm_encoder::HeapType::Concrete(
+                self.gc_types.object_type_index.unwrap_or(crate::chir::GC_TYPE_BASE),
+            ),
+        });
+        // 类块：GC 布局按 type_index 升序（确定性）。
+        let mut classes: Vec<(u32, String)> = self
+            .gc_types
+            .structs
+            .iter()
+            .map(|(name, l)| (l.type_index, name.clone()))
+            .collect();
+        classes.sort();
+        let gobject = ValType::Ref(wasm_encoder::RefType {
+            nullable: true,
+            heap_type: wasm_encoder::HeapType::Concrete(
+                self.gc_types.object_type_index.unwrap_or(crate::chir::GC_TYPE_BASE),
+            ),
+        });
+        let _ = recv;
+        for (block, (_ti, cname)) in classes.iter().enumerate() {
+            let base = thunk_base + block as u32 * n;
+            self.itable_base_by_class.insert(cname.clone(), base);
+            for slot in 0..n {
+                let si = slot as usize;
+                let (iface, method, arity) = self
+                    .gc_types
+                    .iface_slot_defs
+                    .get(si)
+                    .cloned()
+                    .unwrap_or_default();
+                let sig = self
+                    .gc_types
+                    .iface_slot_sig
+                    .get(si)
+                    .and_then(|s| s.clone());
+                let mut chosen: Option<ItableThunk> = None;
+                if !method.is_empty() {
+                    if let Some(sig) = sig {
+                        // 阶段 16a：装箱块（`$IBox$<T>`）按底层 struct/枚举名解析
+                        // 实现方法（`T.method`，this 为线性值指针）。
+                        let (box_idx, resolve_cls) = match cname.strip_prefix("$IBox$") {
+                            Some(orig) => (Some(*_ti), orig.to_string()),
+                            None => (None, cname.clone()),
+                        };
+                        if let Some((fi, heap, params, ret)) =
+                            self.itable_resolve_impl(program, &resolve_cls, &method, arity, &sig)
+                        {
+                            chosen = Some(ItableThunk {
+                                slot,
+                                impl_idx: Some(fi),
+                                cast_heap: heap,
+                                params,
+                                ret,
+                                box_idx,
+                            });
+                        } else if box_idx.is_some() && !iface.is_empty() {
+                            // 阶段 16a：实现者未覆写该接口默认方法 → 转发到接口
+                            // 默认体 `I.method`（接收者为接口 ref，无需解包）。
+                            if let Some((fi, heap, params, ret)) =
+                                self.itable_resolve_impl(program, &iface, &method, arity, &sig)
+                            {
+                                chosen = Some(ItableThunk {
+                                    slot,
+                                    impl_idx: Some(fi),
+                                    cast_heap: heap,
+                                    params,
+                                    ret,
+                                    box_idx: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                let _ = &iface;
+                self.itable_thunks.push(chosen.unwrap_or(ItableThunk {
+                    slot,
+                    impl_idx: None,
+                    cast_heap: 0,
+                    params: Vec::new(),
+                    ret: None,
+                    box_idx: None,
+                }));
+            }
+        }
+        let _ = gobject;
+        if std::env::var("CJWASM_ITABLE_DEBUG").is_ok() {
+            eprintln!(
+                "[itable] classes={} slots={} thunks={} base={}",
+                classes.len(),
+                n,
+                self.itable_thunks.len(),
+                thunk_base
+            );
+            for (pos, th) in self.itable_thunks.iter().enumerate() {
+                let cname = classes.get(pos / n as usize).map(|x| x.1.clone()).unwrap_or_default();
+                eprintln!(
+                    "[itable]  thunk pos={} func={} class={} slot={} impl={:?} heap={}",
+                    pos,
+                    thunk_base + pos as u32,
+                    cname,
+                    th.slot,
+                    th.impl_idx,
+                    th.cast_heap
+                );
+            }
+        }
+    }
+
     fn emit_function(&self, func: &CHIRFunction, codes: &mut CodeSection) {
         let param_count = func.params.len() as u32;
         let is_init = Self::extract_init_class_name(&func.name).is_some();
@@ -16222,7 +19694,25 @@ impl CHIRCodeGen {
         };
         locals_map.sort_by_key(|&(idx, _)| idx);
         locals_map.dedup_by_key(|l| l.0);
-
+        // 同步 #12：WasmGC 的非空引用局部不能默认初始化——w81b 泛化 exc 守卫
+        // （`if(!__exc_flag){ stmt }`，lower_stmt）使 Let 赋值变为条件赋值后，
+        // wasmtime 会对合并点的 local.get 报 "uninitialized local"。故把非空引用
+        // 局部的声明降级为可空（默认 null），在读取处按表达式语义非空性补
+        // `ref.as_non_null`（见 emit_cast Ref→Ref）。init 的 this 局部（param_count）
+        // 由序言无条件 StructNewDefault 赋值，保留非空以免返回处类型失配。
+        for (idx, ty) in locals_map.iter_mut() {
+            if is_init && *idx == param_count {
+                continue;
+            }
+            if let ValType::Ref(rt) = ty {
+                if !rt.nullable {
+                    *ty = ValType::Ref(RefType {
+                        nullable: true,
+                        heap_type: rt.heap_type,
+                    });
+                }
+            }
+        }
         // 构建当前函数所有 local（含参数）的类型表，供 emit_stmt 中 local.set 类型修正
         {
             let mut lt = self.current_local_types.borrow_mut();
@@ -16254,19 +19744,44 @@ impl CHIRCodeGen {
 
         // init 函数 prologue：分配对象，设 this local
         if let Some(class_name) = Self::extract_init_class_name(&func.name) {
-            let obj_size = self.class_object_sizes.get(&class_name).copied().unwrap_or(16);
-            let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
             // this local = param_count (第一个非参数 local，由 lowering 分配)
             let this_local = param_count;
-            wasm_func.instruction(&Instruction::I32Const(obj_size as i32));
-            wasm_func.instruction(&Instruction::Call(alloc_idx));
-            wasm_func.instruction(&Instruction::LocalSet(this_local));
-            // 如果有 vtable，在 offset 0 存储运行期类型 id（虚派发 / as-is 判型）
-            if *self.class_has_vtable.get(&class_name).unwrap_or(&false) {
-                let tid = self.class_type_ids.get(&class_name).copied().unwrap_or(0) as i32;
-                wasm_func.instruction(&Instruction::LocalGet(this_local));
-                wasm_func.instruction(&Instruction::I32Const(tid));
-                wasm_func.instruction(&Instruction::I32Store(MemArg { offset: 0, align: 2, memory_index: 0 }));
+            if let Some(layout) = self.gc_types.layout(&class_name) {
+                // G1：GC struct 分配（字段默认零值）。
+                // G6：有继承的类在 offset 0 的 i32 字段写入本类 vtable 索引
+                // （与线性路径的“vtable base”占位对应；虚调用派发沿用静态解析，
+                // 见 docs/gc-wasmgc/PLAN.md 偏差说明）。
+                wasm_func.instruction(&Instruction::StructNewDefault(layout.type_index));
+                wasm_func.instruction(&Instruction::LocalSet(this_local));
+                if let Some(&itable_base) = self.itable_base_by_class.get(&class_name) {
+                    // 阶段 13a：itable 基址写入对象 field 0（O(1) 派发）。
+                    wasm_func.instruction(&Instruction::LocalGet(this_local));
+                    wasm_func.instruction(&Instruction::I32Const(itable_base as i32));
+                    wasm_func.instruction(&Instruction::StructSet {
+                        struct_type_index: layout.type_index,
+                        field_index: 0,
+                    });
+                } else if layout.has_vtable {
+                    wasm_func.instruction(&Instruction::LocalGet(this_local));
+                    wasm_func.instruction(&Instruction::I32Const(layout.type_index as i32));
+                    wasm_func.instruction(&Instruction::StructSet {
+                        struct_type_index: layout.type_index,
+                        field_index: 0,
+                    });
+                }
+            } else {
+                let obj_size = self.class_object_sizes.get(&class_name).copied().unwrap_or(16);
+                let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
+                wasm_func.instruction(&Instruction::I32Const(obj_size as i32));
+                wasm_func.instruction(&Instruction::Call(alloc_idx));
+                wasm_func.instruction(&Instruction::LocalSet(this_local));
+                // 如果有 vtable，在 offset 0 存储运行期类型 id（虚派发 / as-is 判型）
+                if *self.class_has_vtable.get(&class_name).unwrap_or(&false) {
+                    let tid = self.class_type_ids.get(&class_name).copied().unwrap_or(0) as i32;
+                    wasm_func.instruction(&Instruction::LocalGet(this_local));
+                    wasm_func.instruction(&Instruction::I32Const(tid));
+                    wasm_func.instruction(&Instruction::I32Store(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                }
             }
         }
 
@@ -16576,6 +20091,7 @@ impl CHIRCodeGen {
             | CHIRExprKind::StructNew { .. } | CHIRExprKind::ArrayLiteral { .. }
             | CHIRExprKind::ArrayNew { .. }
             | CHIRExprKind::Match { .. }
+            | CHIRExprKind::RefEq(..)
             | CHIRExprKind::Load { .. }
             | CHIRExprKind::BuiltinAbs { .. } | CHIRExprKind::BuiltinCompareTo { .. }
             | CHIRExprKind::BuiltinStringIsEmpty { .. }
@@ -16623,7 +20139,7 @@ impl CHIRCodeGen {
         if let Some(result) = &block.result {
             if !self.expr_produces_wasm_value_ctx(result) {
                 self.emit_expr(result, func);
-                emit_zero(expected_ty, func);
+                emit_zero_gc(expected_ty, &self.gc_types, func);
             } else {
                 self.emit_expr(result, func);
                 if result.wasm_ty != expected_ty {
@@ -16631,7 +20147,7 @@ impl CHIRCodeGen {
                 }
             }
         } else {
-            emit_zero(expected_ty, func);
+            emit_zero_gc(expected_ty, &self.gc_types, func);
         }
     }
 
@@ -16718,9 +20234,28 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::I32Const(*c as i32));
             }
             CHIRExprKind::String(s) => {
-                // 字符串字面量：返回数据段中的内存地址
-                let addr = self.string_addresses.get(s).copied().unwrap_or(0);
-                func.instruction(&Instruction::I32Const(addr as i32));
+                // G8：--gc 下 String 字面量 → 从数据段拷贝的 GC array i8
+                // （array.new_data 读数据段中 [len][utf8] 的 utf8 部分，offset=4）。
+                if matches!(expr.wasm_ty, ValType::Ref(_)) {
+                    let str_idx = self.gc_str_idx();
+                    // G9：字面量已提升为模块级全局（start 段填充），直接 global.get，
+                    // 省掉每次求值的 array.new_data 分配。
+                    if let Some(&g) = self.gc_str_globals.get(s) {
+                        func.instruction(&Instruction::GlobalGet(g));
+                    } else {
+                        let seg = self.string_seg_index.get(s).copied().unwrap_or(0);
+                        func.instruction(&Instruction::I32Const(4));
+                        func.instruction(&Instruction::I32Const(s.len() as i32));
+                        func.instruction(&Instruction::ArrayNewData {
+                            array_type_index: str_idx,
+                            array_data_index: seg,
+                        });
+                    }
+                } else {
+                    // 字符串字面量：返回数据段中的内存地址
+                    let addr = self.string_addresses.get(s).copied().unwrap_or(0);
+                    func.instruction(&Instruction::I32Const(addr as i32));
+                }
             }
 
             CHIRExprKind::Local(idx) => {
@@ -17057,6 +20592,174 @@ impl CHIRCodeGen {
                 }
             }
 
+            // G3：可空 typed ref 基础操作
+            CHIRExprKind::RefNull(heap_idx) => {
+                func.instruction(&Instruction::RefNull(HeapType::Concrete(*heap_idx)));
+            }
+            CHIRExprKind::RefIsNull(inner) => {
+                self.emit_expr(inner, func);
+                func.instruction(&Instruction::RefIsNull);
+            }
+            CHIRExprKind::RefAsNonNull(inner) => {
+                self.emit_expr(inner, func);
+                func.instruction(&Instruction::RefAsNonNull);
+            }
+            CHIRExprKind::RefEq(left, right) => {
+                self.emit_expr(left, func);
+                self.emit_expr(right, func);
+                func.instruction(&Instruction::RefEq);
+            }
+            // G7：ref.test / ref.cast（is/as 的 GC 路径）。
+            CHIRExprKind::RefTest { expr: inner, heap_idx } => {
+                self.emit_expr(inner, func);
+                func.instruction(&Instruction::RefTestNullable(HeapType::Concrete(*heap_idx)));
+            }
+            CHIRExprKind::RefCast { expr: inner, heap_idx } => {
+                self.emit_expr(inner, func);
+                // 任务包 #4（2.1b）：目标可空性由表达式结果类型决定。既有调用点
+                // （is/as 的 GC 路径）结果均为非空 typed ref，行为不变；GC
+                // ArrayList 的 Option<类> 元素取值需要可空 `ref.cast`（None=null）。
+                let nullable = matches!(expr.wasm_ty, ValType::Ref(rt) if rt.nullable);
+                if nullable {
+                    func.instruction(&Instruction::RefCastNullable(HeapType::Concrete(*heap_idx)));
+                } else {
+                    func.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(*heap_idx)));
+                }
+            }
+
+            CHIRExprKind::ItableBase(inner) => {
+                // 阶段 13a：读 `$GObject` 的 field 0（itable 基址，i32）。
+                self.emit_expr(inner, func);
+                let obj_idx = self
+                    .gc_types
+                    .object_type_index
+                    .unwrap_or(crate::chir::GC_TYPE_BASE);
+                func.instruction(&Instruction::StructGet {
+                    struct_type_index: obj_idx,
+                    field_index: 0,
+                });
+            }
+
+            CHIRExprKind::StructBoxNew { struct_name, value } => {
+                // 阶段 16a：`struct.new $IBox$<T>`（字段序：itable 基址、$vtable、
+                // payload=线性值指针）。Box 类型 supertype 为 `$GObject`，结果
+                // 非空 ref 可直接作为 `(ref null $GObject)` 使用。
+                let key = crate::chir::gc::GcTypeMap::struct_box_key(struct_name);
+                let box_idx = self
+                    .gc_types
+                    .struct_box_index(struct_name)
+                    .unwrap_or(u32::MAX);
+                let base = self.itable_base_by_class.get(&key).copied().unwrap_or(0);
+                func.instruction(&Instruction::I32Const(base as i32));
+                func.instruction(&Instruction::I32Const(0));
+                self.emit_expr(value, func);
+                func.instruction(&Instruction::StructNew(box_idx));
+            }
+            CHIRExprKind::StructBoxGet { box_ref, struct_name } => {
+                // 阶段 16a：`struct.get $IBox$<T> 2`（payload，i32 线性值指针）。
+                let box_idx = self
+                    .gc_types
+                    .struct_box_index(struct_name)
+                    .unwrap_or(u32::MAX);
+                self.emit_expr(box_ref, func);
+                func.instruction(&Instruction::RefCastNonNull(
+                    wasm_encoder::HeapType::Concrete(box_idx),
+                ));
+                func.instruction(&Instruction::StructGet {
+                    struct_type_index: box_idx,
+                    field_index: 2,
+                });
+            }
+
+            // §10（A1）：Any GC struct 盒。
+            CHIRExprKind::AnyBoxNew { tag, family, value, tmp_local } => {
+                use crate::chir::AnyBoxFamily as F;
+                let box_idx = self.gc_types.any_box_index().unwrap_or(u32::MAX);
+                let field = match family {
+                    F::I32 => crate::chir::ANY_BOX_FIELD_I32,
+                    F::I64 => crate::chir::ANY_BOX_FIELD_I64,
+                    F::F32 => crate::chir::ANY_BOX_FIELD_F32,
+                    F::F64 => crate::chir::ANY_BOX_FIELD_F64,
+                    F::Ref => crate::chir::ANY_BOX_FIELD_REF,
+                };
+                func.instruction(&Instruction::StructNewDefault(box_idx));
+                func.instruction(&Instruction::LocalSet(*tmp_local));
+                func.instruction(&Instruction::LocalGet(*tmp_local));
+                func.instruction(&Instruction::I32Const(*tag));
+                func.instruction(&Instruction::StructSet {
+                    struct_type_index: box_idx,
+                    field_index: crate::chir::ANY_BOX_FIELD_TAG,
+                });
+                if let Some(v) = value {
+                    func.instruction(&Instruction::LocalGet(*tmp_local));
+                    self.emit_expr(v, func);
+                    func.instruction(&Instruction::StructSet {
+                        struct_type_index: box_idx,
+                        field_index: field,
+                    });
+                }
+                func.instruction(&Instruction::LocalGet(*tmp_local));
+                // 同步 #12：tmp 局部声明降级为可空 ref，此处按表达式语义收紧。
+                if let ValType::Ref(rt) = expr.wasm_ty {
+                    if !rt.nullable {
+                        func.instruction(&Instruction::RefAsNonNull);
+                    }
+                }
+            }
+            CHIRExprKind::AnyBoxTag(box_ref) => {
+                let box_idx = self.gc_types.any_box_index().unwrap_or(u32::MAX);
+                self.emit_expr(box_ref, func);
+                func.instruction(&Instruction::RefAsNonNull);
+                func.instruction(&Instruction::StructGet {
+                    struct_type_index: box_idx,
+                    field_index: crate::chir::ANY_BOX_FIELD_TAG,
+                });
+            }
+            CHIRExprKind::AnyBoxGet { box_ref, family, cast } => {
+                use crate::chir::AnyBoxFamily as F;
+                let box_idx = self.gc_types.any_box_index().unwrap_or(u32::MAX);
+                let field = match family {
+                    F::I32 => crate::chir::ANY_BOX_FIELD_I32,
+                    F::I64 => crate::chir::ANY_BOX_FIELD_I64,
+                    F::F32 => crate::chir::ANY_BOX_FIELD_F32,
+                    F::F64 => crate::chir::ANY_BOX_FIELD_F64,
+                    F::Ref => crate::chir::ANY_BOX_FIELD_REF,
+                };
+                self.emit_expr(box_ref, func);
+                func.instruction(&Instruction::RefAsNonNull);
+                func.instruction(&Instruction::StructGet {
+                    struct_type_index: box_idx,
+                    field_index: field,
+                });
+                if let Some((heap_idx, nullable)) = cast {
+                    let op = if *nullable {
+                        Instruction::RefCastNullable(HeapType::Concrete(*heap_idx))
+                    } else {
+                        Instruction::RefCastNonNull(HeapType::Concrete(*heap_idx))
+                    };
+                    func.instruction(&op);
+                }
+            }
+
+            // G4：wasm array 基础操作
+            CHIRExprKind::ArrayNewDefault(len) => {
+                let type_idx = self.gc_types.array_index_of(&expr.ty).unwrap_or(u32::MAX);
+                self.emit_expr(len, func);
+                if !self.expr_produces_wasm_value_ctx(len) {
+                    func.instruction(&Instruction::I32Const(0));
+                } else if len.wasm_ty == ValType::I64 {
+                    func.instruction(&Instruction::I32WrapI64);
+                }
+                func.instruction(&Instruction::ArrayNewDefault(type_idx));
+            }
+            CHIRExprKind::ArrayLen(array) => {
+                self.emit_expr(array, func);
+                func.instruction(&Instruction::ArrayLen);
+                if expr.wasm_ty == ValType::I64 {
+                    func.instruction(&Instruction::I64ExtendI32U);
+                }
+            }
+
             CHIRExprKind::If { cond, then_block, else_block } => {
                 self.emit_expr(cond, func);
                 if !self.expr_produces_wasm_value_ctx(cond) {
@@ -17093,7 +20796,7 @@ impl CHIRCodeGen {
                 } else if !matches!(block_type, BlockType::Empty) {
                     // 有返回类型但缺少 else 分支：补零值，保持栈平衡
                     func.instruction(&Instruction::Else);
-                    emit_zero(expr.wasm_ty, func);
+                    emit_zero_gc(expr.wasm_ty, &self.gc_types, func);
                 }
                 func.instruction(&Instruction::End);
                 // 退出 if 块，恢复 break 深度
@@ -17108,7 +20811,26 @@ impl CHIRCodeGen {
                 }
             }
 
-            CHIRExprKind::FieldGet { object, field_offset, .. } => {
+            CHIRExprKind::FieldGet { object, field_offset, field_ty } => {
+                if let Some((type_idx, field_idx)) = self.gc_field_ops(object, *field_offset) {
+                    self.emit_expr(object, func);
+                    func.instruction(&Instruction::StructGet {
+                        struct_type_index: type_idx,
+                        field_index: field_idx,
+                    });
+                    // G7：字段存储为可空 ref (ref null $T)；按表达式语义非空性收紧。
+                    let storage = self.gc_types.gc_field_ty(field_ty);
+                    match (storage, expr.wasm_ty) {
+                        (ValType::Ref(s), ValType::Ref(e))
+                            if s.nullable && !e.nullable && s.heap_type == e.heap_type =>
+                        {
+                            func.instruction(&Instruction::RefAsNonNull);
+                        }
+                        (s, e) if s != e => self.emit_cast(s, e, func),
+                        _ => {}
+                    }
+                    return;
+                }
                 self.emit_expr(object, func);
                 if !self.expr_produces_wasm_value_ctx(object) {
                     emit_zero(ValType::I32, func);
@@ -17117,10 +20839,44 @@ impl CHIRCodeGen {
                 }
                 func.instruction(&Instruction::I32Const(*field_offset as i32));
                 func.instruction(&Instruction::I32Add);
+                // 阶段 6（6b-2）：线性类（异常对象等）中声明为 String 的字段在
+                // 线性布局里是 i32 串指针；表达式语义是 GC 串 → 读取后桥接。
+                if let ValType::Ref(rt) = expr.wasm_ty {
+                    if self.gc_types.gc_string()
+                        && rt.heap_type
+                            == wasm_encoder::HeapType::Concrete(self.gc_str_idx())
+                    {
+                        func.instruction(&Instruction::I32Load(Self::mem(0, 2)));
+                        if let Some(&fi) = self.func_indices.get(RT_GC_LINEAR_TO_STR) {
+                            func.instruction(&Instruction::Call(fi));
+                        }
+                        return;
+                    }
+                }
                 emit_load(expr.wasm_ty, func);
             }
 
             CHIRExprKind::ArrayGet { array, index } => {
+                // G4：GC array 读 → array.get（元素存储为可空 ref）
+                if matches!(array.wasm_ty, ValType::Ref(_)) {
+                    if let Some(aidx) = self.gc_types.array_index_of(&array.ty) {
+                        self.emit_expr(array, func);
+                        self.emit_expr(index, func);
+                        if !self.expr_produces_wasm_value_ctx(index) {
+                            func.instruction(&Instruction::I32Const(0));
+                        } else if index.wasm_ty == ValType::I64 {
+                            func.instruction(&Instruction::I32WrapI64);
+                        }
+                        func.instruction(&Instruction::ArrayGet(aidx));
+                        // 存储元素为 (ref null $T)，读出后按表达式非空性收紧。
+                        if let ValType::Ref(rt) = expr.wasm_ty {
+                            if !rt.nullable {
+                                func.instruction(&Instruction::RefAsNonNull);
+                            }
+                        }
+                        return;
+                    }
+                }
                 // w31a：检查模式下数组读经越界检查助手（越界 → trap）。
                 let chk_name = match expr.wasm_ty {
                     ValType::I32 => Some(RT_CHK_ARR_GET_I32),
@@ -17188,6 +20944,16 @@ impl CHIRCodeGen {
             }
 
             CHIRExprKind::TupleNew { elements } => {
+                // 阶段 14b：GC 元组原型单形态 `(String, Int64)` → struct.new。
+                if let Some(ti) = self.gc_types.str_i64_tuple_type_index_of(&expr.ty) {
+                    for elem in elements.iter() {
+                        self.emit_expr(elem, func);
+                        if !self.expr_produces_wasm_value_ctx(elem) {
+                            emit_zero(elem.wasm_ty, func);
+                        }
+                    }
+                    func.instruction(&Instruction::StructNew(ti));
+                } else {
                 let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
                 let elem_count = elements.len();
                 let total_size = (elem_count * 8) as i32;
@@ -17224,9 +20990,21 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::I32Const(tuple_save));
                 func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
                 self.expr_scratch_exit();
+                }
             }
 
             CHIRExprKind::TupleGet { tuple, index } => {
+                // 阶段 14b：GC 元组原型单形态 → struct.get。
+                if let Some(ti) = self.gc_types.str_i64_tuple_type_index_of(&tuple.ty) {
+                    self.emit_expr(tuple, func);
+                    if !self.expr_produces_wasm_value_ctx(tuple) {
+                        emit_zero(ValType::I32, func);
+                    }
+                    func.instruction(&Instruction::StructGet {
+                        struct_type_index: ti,
+                        field_index: *index as u32,
+                    });
+                } else {
                 self.emit_expr(tuple, func);
                 if !self.expr_produces_wasm_value_ctx(tuple) {
                     emit_zero(ValType::I32, func);
@@ -17236,6 +21014,7 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::I32Const((*index * 8) as i32));
                 func.instruction(&Instruction::I32Add);
                 emit_load(expr.wasm_ty, func);
+                }
             }
 
             CHIRExprKind::Print { arg, newline, fd } => {
@@ -17244,6 +21023,19 @@ impl CHIRCodeGen {
                 // 占位值打印出来（如 `println(risky(-1))`：risky 抛出后不打印）。
                 let exc_idx = self.static_global_indices.get("__exc_flag").map(|&(i, _)| i).unwrap_or(2);
                 if let Some(arg_expr) = arg {
+                    // G8：--gc 下 String 为 ref，直接经 GC 打印助手（先拷到线性
+                    // scratch 再 fd_write），不走线性标量 scratch 槽。
+                    if !matches!(&arg_expr.kind, CHIRExprKind::Nop)
+                        && matches!(arg_expr.wasm_ty, ValType::Ref(_))
+                    {
+                        self.emit_expr(arg_expr, func);
+                        let rt = if *fd == 2 {
+                            if *newline { RT_GC_EPRINTLN_STR } else { RT_GC_EPRINT_STR }
+                        } else if *newline { RT_GC_PRINTLN_STR } else { RT_GC_PRINT_STR };
+                        if let Some(&idx) = self.func_indices.get(rt) {
+                            func.instruction(&Instruction::Call(idx));
+                        }
+                    } else {
                     // 若参数是 Nop（如未实现的字符串插值），跳过输出（但仍输出换行）
                     let is_nop = matches!(&arg_expr.kind, CHIRExprKind::Nop);
                     if is_nop {
@@ -17347,6 +21139,7 @@ impl CHIRCodeGen {
                         // 参数不产生栈值（Unit）：仅求值其副作用，不输出。
                         self.emit_expr(arg_expr, func);
                     }
+                    } // end non-ref Print else
                 } else if *newline {
                     // 空 println：仅输出换行符
                     if let Some(&idx) = self.func_indices.get(RT_PRINTLN_EMPTY) {
@@ -17481,13 +21274,63 @@ impl CHIRCodeGen {
 
             CHIRExprKind::Nop => {
                 if !matches!(expr.ty, Type::Unit | Type::Nothing) {
-                    emit_zero(expr.wasm_ty, func);
+                    // w224a：--gc 下 String 的零值是「空串」而非 `ref.null`——
+                    // 线性模式里 Nop 产出的 0 指针被所有 String 消费点当作空串
+                    // （长度 0），而 GC 表示 `(ref null $Str)` 的 null 在
+                    // `array.len`/打印时直接 trap。未解析方法（如 std.collection
+                    // 中 cjwasm 尚未实现的 ArrayQueue/ArrayStack.toString）落到
+                    // Nop 返回 String 时，须给合法空 GC 串，保持与线性模式一致的
+                    // 「空串」语义。非 GC 模式仍走 emit_zero，字节不变。
+                    if self.gc {
+                        emit_zero_gc(expr.wasm_ty.clone(), &self.gc_types, func);
+                    } else {
+                        emit_zero(expr.wasm_ty, func);
+                    }
                 }
             }
             CHIRExprKind::Unreachable => {
                 func.instruction(&Instruction::Unreachable);
             }
+            // fix#7：非空 GC 引用的默认占位值（异常传播路径的返回值）。经
+            // emit_zero_gc 生成合法非空对象：GC struct/ArrayList/Hash 容器 →
+            // struct.new_default；GC array/String → array.new_default 0。
+            // 不能退化为 `ref.null`（可空），否则与 `(ref $T)` 返回/消费类型失配。
+            CHIRExprKind::GcDefault => {
+                emit_zero_gc(expr.wasm_ty.clone(), &self.gc_types, func);
+            }
             CHIRExprKind::StructNew { struct_name, fields } => {
+                // G1：GC struct 构造——按声明顺序把全部字段值压栈后 `struct.new`；
+                // 未提供的字段补默认零值（叶子类无 vtable，字段下标即声明序）。
+                if self.gc {
+                    if let Some(layout) = self.gc_types.layout(struct_name) {
+                        if matches!(expr.wasm_ty, ValType::Ref(_)) {
+                            // 阶段 11a：先压入继承自 `$GObject` 的 itable 槽（默认 0，
+                            // 表示未登记 → 虚调用继续走 ref.test 链兜底）。
+                            // 阶段 13a：O(1) 派发启用时写入本类 thunk 块基址。
+                            let itable_base = self
+                                .itable_base_by_class
+                                .get(struct_name)
+                                .copied()
+                                .unwrap_or(0);
+                            func.instruction(&Instruction::I32Const(itable_base as i32));
+                            for fld in &layout.fields {
+                                if let Some((_, fexpr)) =
+                                    fields.iter().find(|(n, _)| n == &fld.name)
+                                {
+                                    self.emit_expr(fexpr, func);
+                                    let target = self.gc_types.gc_field_ty(&fld.ty);
+                                    if fexpr.wasm_ty != target {
+                                        self.emit_cast(fexpr.wasm_ty, target, func);
+                                    }
+                                } else {
+                                    emit_zero(self.gc_types.gc_field_ty(&fld.ty), func);
+                                }
+                            }
+                            func.instruction(&Instruction::StructNew(layout.type_index));
+                            return;
+                        }
+                    }
+                }
                 let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
                 // 计算对象大小
                 let obj_size = self.class_object_sizes.get(struct_name).copied()
@@ -17550,6 +21393,20 @@ impl CHIRCodeGen {
             }
 
             CHIRExprKind::ArrayLiteral { elements } => {
+                // G4：元素为 GC ref 的字面量 → array.new_fixed（元素按序压栈）。
+                if let Some(aidx) = self.gc_types.array_index_of(&expr.ty) {
+                    for elem in elements {
+                        self.emit_expr(elem, func);
+                        if !self.expr_produces_wasm_value_ctx(elem) {
+                            emit_zero(elem.wasm_ty, func);
+                        }
+                    }
+                    func.instruction(&Instruction::ArrayNewFixed {
+                        array_type_index: aidx,
+                        array_size: elements.len() as u32,
+                    });
+                    return;
+                }
                 let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
                 let elem_count = elements.len();
                 // 元素槽宽必须与 ArrayGet/ArraySet 的读写步长一致：二者均以
@@ -17603,6 +21460,32 @@ impl CHIRCodeGen {
             }
 
             CHIRExprKind::FieldSet { object, field_offset, value } => {
+                if let Some((type_idx, field_idx)) = self.gc_field_ops(object, *field_offset) {
+                    // fix#4：容器 struct（ArrayList/HashMap/HashSet）字段表按容器布局
+                    // 取类型；class 布局的 field_idx 已前移 1（itable 槽），须回退。
+                    let field_ty = if let Some(l) = self.gc_types.gc_arraylist_layout(&object.ty) {
+                        self.gc_types.arraylist_fields(l)[field_idx as usize].ty.clone()
+                    } else if self.gc_types.gc_hashmap_type_index(&object.ty).is_some()
+                        || self.gc_types.gc_hashset_type_index(&object.ty).is_some()
+                    {
+                        self.gc_types.hashmap_fields()[field_idx as usize].ty.clone()
+                    } else {
+                        let name = crate::chir::GcTypeMap::struct_name_of(&object.ty).unwrap();
+                        // 阶段 11a：gc_field_ops 对 class 布局返回 position+1（itable 槽前移）。
+                        self.gc_types.layout(name).unwrap().fields[(field_idx - 1) as usize].ty.clone()
+                    };
+                    self.emit_expr(object, func);
+                    self.emit_expr(value, func);
+                    let target = self.gc_types.gc_field_ty(&field_ty);
+                    if value.wasm_ty != target {
+                        self.emit_cast(value.wasm_ty, target, func);
+                    }
+                    func.instruction(&Instruction::StructSet {
+                        struct_type_index: type_idx,
+                        field_index: field_idx,
+                    });
+                    return;
+                }
                 self.emit_expr(object, func);
                 if object.wasm_ty == ValType::I64 {
                     func.instruction(&Instruction::I32WrapI64);
@@ -17613,13 +21496,45 @@ impl CHIRCodeGen {
                 }
                 self.emit_expr(value, func);
                 if !self.expr_produces_wasm_value_ctx(value) {
-                    emit_zero(value.wasm_ty, func);
+                    emit_zero_gc(value.wasm_ty, &self.gc_types, func);
                 }
-                emit_store(value.wasm_ty, func);
+                // 阶段 6（6b-2）：线性类（异常对象等）的 String 字段是 i32 串指针；
+                // GC 串值写入前经 `__gc_str_to_linear` 桥接。
+                let mut store_ty = value.wasm_ty;
+                if let ValType::Ref(rt) = value.wasm_ty {
+                    if self.gc_types.gc_string()
+                        && rt.heap_type
+                            == wasm_encoder::HeapType::Concrete(self.gc_str_idx())
+                    {
+                        if let Some(&fi) = self.func_indices.get(RT_GC_STR_TO_LINEAR) {
+                            func.instruction(&Instruction::Call(fi));
+                        }
+                        store_ty = ValType::I32;
+                    }
+                }
+                emit_store(store_ty, func);
                 // FieldSet is Unit — no value produced
             }
 
             CHIRExprKind::ArraySet { array, index, value } => {
+                // G4：GC array 写 → array.set
+                if matches!(array.wasm_ty, ValType::Ref(_)) {
+                    if let Some(aidx) = self.gc_types.array_index_of(&array.ty) {
+                        self.emit_expr(array, func);
+                        self.emit_expr(index, func);
+                        if !self.expr_produces_wasm_value_ctx(index) {
+                            func.instruction(&Instruction::I32Const(0));
+                        } else if index.wasm_ty == ValType::I64 {
+                            func.instruction(&Instruction::I32WrapI64);
+                        }
+                        self.emit_expr(value, func);
+                        if !self.expr_produces_wasm_value_ctx(value) {
+                            emit_zero(value.wasm_ty, func);
+                        }
+                        func.instruction(&Instruction::ArraySet(aidx));
+                        return;
+                    }
+                }
                 // w31a：检查模式下数组写经越界检查助手（越界 → trap）。
                 let chk_name = match value.wasm_ty {
                     ValType::I32 => Some(RT_CHK_ARR_SET_I32),
@@ -17706,7 +21621,31 @@ impl CHIRCodeGen {
                 // ArraySet is Unit — no value produced
             }
 
-            CHIRExprKind::ArrayNew { len, init: _ } => {
+            CHIRExprKind::ArrayNew { len, init } => {
+                // G5a：GC 数组（元素为已登记类 ref）→ `array.new $arr (v) (n)` 单指令。
+                // 元素类型来自 Array<T> 的 T；v 先入栈、n 在后（wasm 操作数顺序）。
+                if matches!(expr.wasm_ty, ValType::Ref(_)) {
+                    if let Some(aidx) = self.gc_types.array_index_of(&expr.ty) {
+                        let elem_ty = match &expr.ty {
+                            Type::Array(e) => self.gc_types.gc_wasm_ty(e),
+                            _ => ValType::I32,
+                        };
+                        self.emit_expr(init, func);
+                        if !self.expr_produces_wasm_value_ctx(init) {
+                            emit_zero(init.wasm_ty, func);
+                        } else if init.wasm_ty != elem_ty {
+                            self.emit_cast(init.wasm_ty, elem_ty, func);
+                        }
+                        self.emit_expr(len, func);
+                        if !self.expr_produces_wasm_value_ctx(len) {
+                            func.instruction(&Instruction::I32Const(0));
+                        } else if len.wasm_ty == ValType::I64 {
+                            func.instruction(&Instruction::I32WrapI64);
+                        }
+                        func.instruction(&Instruction::ArrayNew(aidx));
+                        return;
+                    }
+                }
                 let alloc_idx = self.func_indices.get(RT_ALLOC).copied().unwrap_or(0);
                 const ARR_PTR_SAVE: i32 = 48;
                 // alloc: 4 (length header) + len * 8
@@ -17935,6 +21874,27 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::LocalSet(*idx));
             }
             CHIRLValue::Field { object, offset } => {
+                if let Some((type_idx, field_idx)) = self.gc_field_ops(object, *offset) {
+                    let field_ty = match self.gc_types.resolve_struct_name(&object.ty) {
+                        Some(name) => self.gc_types.layout(name).unwrap().fields[(field_idx - 1) as usize].ty.clone(),
+                        // 阶段 5a-1：hash 容器 struct 的字段表（size/cap/data/modCount/...）。
+                        None => self.gc_types.hashmap_fields().iter()
+                            .find(|f| f.offset == *offset)
+                            .map(|f| f.ty.clone())
+                            .unwrap_or(crate::ast::Type::Int32),
+                    };
+                    self.emit_expr(object, func);
+                    self.emit_expr(value, func);
+                    let target = self.gc_types.gc_field_ty(&field_ty);
+                    if value.wasm_ty != target {
+                        self.emit_cast(value.wasm_ty, target, func);
+                    }
+                    func.instruction(&Instruction::StructSet {
+                        struct_type_index: type_idx,
+                        field_index: field_idx,
+                    });
+                    return;
+                }
                 self.emit_expr(object, func);
                 if !self.expr_produces_wasm_value_ctx(object) {
                     emit_zero(ValType::I32, func);
@@ -17945,9 +21905,22 @@ impl CHIRCodeGen {
                 func.instruction(&Instruction::I32Add);
                 self.emit_expr(value, func);
                 if !self.expr_produces_wasm_value_ctx(value) {
-                    emit_zero(value.wasm_ty, func);
+                    emit_zero_gc(value.wasm_ty, &self.gc_types, func);
                 }
-                emit_store(value.wasm_ty, func);
+                // 阶段 6（6b-2）：线性类 String 字段写 → GC 串经线性串桥。
+                let mut store_ty = value.wasm_ty;
+                if let ValType::Ref(rt) = value.wasm_ty {
+                    if self.gc_types.gc_string()
+                        && rt.heap_type
+                            == wasm_encoder::HeapType::Concrete(self.gc_str_idx())
+                    {
+                        if let Some(&fi) = self.func_indices.get(RT_GC_STR_TO_LINEAR) {
+                            func.instruction(&Instruction::Call(fi));
+                        }
+                        store_ty = ValType::I32;
+                    }
+                }
+                emit_store(store_ty, func);
             }
             CHIRLValue::Global(name) => {
                 // w56a：静态字段写 → 模块级 wasm 全局槽。
@@ -17966,6 +21939,24 @@ impl CHIRCodeGen {
                 }
             }
             CHIRLValue::Index { array, index } => {
+                // G4：GC array 下标赋值 → array.set
+                if matches!(array.wasm_ty, ValType::Ref(_)) {
+                    if let Some(aidx) = self.gc_types.array_index_of(&array.ty) {
+                        self.emit_expr(array, func);
+                        self.emit_expr(index, func);
+                        if !self.expr_produces_wasm_value_ctx(index) {
+                            func.instruction(&Instruction::I32Const(0));
+                        } else if index.wasm_ty == ValType::I64 {
+                            func.instruction(&Instruction::I32WrapI64);
+                        }
+                        self.emit_expr(value, func);
+                        if !self.expr_produces_wasm_value_ctx(value) {
+                            emit_zero(value.wasm_ty, func);
+                        }
+                        func.instruction(&Instruction::ArraySet(aidx));
+                        return;
+                    }
+                }
                 // w66b：视图切片写入需按 len 最高位选择数据基址（+4 内联 / +4 指针）。
                 let lv_arr_save = self.expr_scratch_enter();
                 func.instruction(&Instruction::I32Const(lv_arr_save));
@@ -18098,6 +22089,453 @@ impl CHIRCodeGen {
         self.loop_break_depth.set(prev);
     }
 
+    /// G3：GC ref subject 的 match —— 用 `ref.is_null` 判定 Option 的 Some/None
+    /// （subject 已由 lowering 落到 ref 局部，重读用 local.get，不写线性内存）。
+    fn emit_match_gc(
+        &self,
+        subject: &CHIRExpr,
+        arms: &[crate::chir::CHIRMatchArm],
+        result_ty: ValType,
+        func: &mut wasm_encoder::Function,
+    ) {
+        use crate::chir::{CHIRLiteral, CHIRPattern};
+        let match_base_depth = self.loop_break_depth.get();
+        let block_ty = BlockType::Result(result_ty);
+        let arm_count = arms.len();
+        let mut opened: u32 = 0;
+        for (i, arm) in arms.iter().enumerate() {
+            let is_last = i == arm_count - 1;
+            match &arm.pattern {
+                CHIRPattern::Wildcard | CHIRPattern::Binding(_) => {
+                    if let CHIRPattern::Binding(local_idx) = &arm.pattern {
+                        self.emit_expr(subject, func);
+                        func.instruction(&Instruction::LocalSet(*local_idx));
+                    }
+                    if let Some(guard_expr) = &arm.guard {
+                        self.emit_expr(guard_expr, func);
+                        if !self.expr_produces_wasm_value_ctx(guard_expr) {
+                            func.instruction(&Instruction::I32Const(0));
+                        } else if guard_expr.wasm_ty == ValType::I64 {
+                            func.instruction(&Instruction::I32WrapI64);
+                        }
+                        func.instruction(&Instruction::If(block_ty));
+                        self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
+                        func.instruction(&Instruction::Else);
+                        if is_last {
+                            emit_zero(result_ty, func);
+                        }
+                        opened += 1;
+                    } else {
+                        self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, false, func);
+                        for _ in 0..opened {
+                            func.instruction(&Instruction::End);
+                        }
+                        return;
+                    }
+                }
+                CHIRPattern::Literal(lit) => {
+                    // --gc：String 常量模式按内容比较（__gc_str_eq）。此前字面量臂缺失，
+                    // 落入 `_` 兜底被当成无条件通配——`match (s) { case "a" ... case "b" }`
+                    // 恒命中首臂。
+                    match lit {
+                        CHIRLiteral::String(s) => {
+                            self.emit_expr(subject, func);
+                            let lit_expr = CHIRExpr::new(
+                                CHIRExprKind::String(s.clone()),
+                                Type::String,
+                                self.gc_types.string_val_ty(),
+                            );
+                            self.emit_expr(&lit_expr, func);
+                            if let Some(&eq_idx) = self.func_indices.get("__gc_str_eq") {
+                                func.instruction(&Instruction::Call(eq_idx));
+                            } else {
+                                func.instruction(&Instruction::RefEq);
+                            }
+                        }
+                        _ => {
+                            // ref 选择子与整数/布尔常量不构成合法模式（cjc 拒绝）；
+                            // 保守地判为不命中。
+                            self.emit_expr(subject, func);
+                            func.instruction(&Instruction::Drop);
+                            func.instruction(&Instruction::I32Const(0));
+                        }
+                    }
+                    if let Some(guard_expr) = &arm.guard {
+                        func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                        self.emit_guard_cond(guard_expr, func);
+                        func.instruction(&Instruction::Else);
+                        func.instruction(&Instruction::I32Const(0));
+                        func.instruction(&Instruction::End);
+                    }
+                    func.instruction(&Instruction::If(block_ty));
+                    self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
+                    func.instruction(&Instruction::Else);
+                    if is_last {
+                        emit_zero(result_ty, func);
+                    }
+                    opened += 1;
+                }
+                CHIRPattern::Variant { discriminant, payload_binds, payload_lit_checks, .. } => {
+                    // Option 的 GC 表示：discriminant 1=Some（非 null），0=None（null）。
+                    self.emit_expr(subject, func);
+                    func.instruction(&Instruction::RefIsNull);
+                    if *discriminant == 1 {
+                        func.instruction(&Instruction::I32Eqz);
+                    }
+                    // w148a（GC 补齐）：Some(常量) 载荷校验——GC 可空 ref 的 Some 载荷
+                    // 即主体本身；仅当非 null 时按 GC 串内容比较（null 短路为命中，
+                    // 外层 && 已保证 null 不会进入本臂）。
+                    for c in payload_lit_checks {
+                        if let Some(s) = &c.str_value {
+                            self.emit_expr(subject, func);
+                            func.instruction(&Instruction::RefIsNull);
+                            func.instruction(&Instruction::I32Eqz);
+                            func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                            self.emit_expr(subject, func);
+                            let lit_expr = CHIRExpr::new(
+                                CHIRExprKind::String(s.clone()),
+                                Type::String,
+                                self.gc_types.string_val_ty(),
+                            );
+                            self.emit_expr(&lit_expr, func);
+                            if let Some(&eq_idx) = self.func_indices.get("__gc_str_eq") {
+                                func.instruction(&Instruction::Call(eq_idx));
+                            } else {
+                                func.instruction(&Instruction::RefEq);
+                            }
+                            func.instruction(&Instruction::Else);
+                            func.instruction(&Instruction::I32Const(1));
+                            func.instruction(&Instruction::End);
+                            func.instruction(&Instruction::I32And);
+                        }
+                    }
+                    func.instruction(&Instruction::If(block_ty));
+                    for b in payload_binds {
+                        self.emit_expr(subject, func);
+                        func.instruction(&Instruction::RefAsNonNull);
+                        func.instruction(&Instruction::LocalSet(b.local_idx));
+                    }
+                    self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
+                    func.instruction(&Instruction::Else);
+                    if is_last {
+                        emit_zero(result_ty, func);
+                    }
+                    opened += 1;
+                }
+                CHIRPattern::TypeTest { binding, binding_wasm_ty, test } => {
+                    // §10（A2/A3）：subject 为 `(ref $AnyBox)` GC 盒。
+                    use crate::chir::{AnyBoxFamily as F, CHIRAnyTest};
+                    let box_idx = self.gc_types.any_box_index().unwrap_or(u32::MAX);
+                    let emit_box_tag = |f: &mut wasm_encoder::Function, s: &CHIRExpr, me: &Self| {
+                        me.emit_expr(s, f);
+                        f.instruction(&Instruction::RefAsNonNull);
+                        f.instruction(&Instruction::StructGet {
+                            struct_type_index: box_idx,
+                            field_index: crate::chir::ANY_BOX_FIELD_TAG,
+                        });
+                    };
+                    let emit_payload = |f: &mut wasm_encoder::Function, s: &CHIRExpr, fam: F, cast: Option<(u32, bool)>, me: &Self| {
+                        let field = match fam {
+                            F::I32 => crate::chir::ANY_BOX_FIELD_I32,
+                            F::I64 => crate::chir::ANY_BOX_FIELD_I64,
+                            F::F32 => crate::chir::ANY_BOX_FIELD_F32,
+                            F::F64 => crate::chir::ANY_BOX_FIELD_F64,
+                            F::Ref => crate::chir::ANY_BOX_FIELD_REF,
+                        };
+                        me.emit_expr(s, f);
+                        f.instruction(&Instruction::RefAsNonNull);
+                        f.instruction(&Instruction::StructGet { struct_type_index: box_idx, field_index: field });
+                        if let Some((idx, nullable)) = cast {
+                            let op = if nullable {
+                                Instruction::RefCastNullable(HeapType::Concrete(idx))
+                            } else {
+                                Instruction::RefCastNonNull(HeapType::Concrete(idx))
+                            };
+                            f.instruction(&op);
+                        }
+                    };
+                    // 先绑定（仅在命中分支内使用，与线性路径一致）。
+                    let bind = |f: &mut wasm_encoder::Function, me: &Self| {
+                        if let Some(local_idx) = binding {
+                            match test {
+                                CHIRAnyTest::Gc { family, bind_cast, .. } => {
+                                    emit_payload(f, subject, *family, *bind_cast, me);
+                                    let got = bind_cast.map(|(i, n)| ValType::Ref(wasm_encoder::RefType {
+                                        nullable: n, heap_type: HeapType::Concrete(i),
+                                    })).unwrap_or_else(|| family.wasm_ty());
+                                    if got != *binding_wasm_ty {
+                                        me.emit_cast(got, *binding_wasm_ty, f);
+                                    }
+                                }
+                                CHIRAnyTest::GcClass { heap_idx } => {
+                                    emit_payload(f, subject, F::Ref, Some((*heap_idx, false)), me);
+                                    let got = ValType::Ref(wasm_encoder::RefType {
+                                        nullable: false, heap_type: HeapType::Concrete(*heap_idx),
+                                    });
+                                    if got != *binding_wasm_ty {
+                                        me.emit_cast(got, *binding_wasm_ty, f);
+                                    }
+                                }
+                                CHIRAnyTest::GcInterface { cast_idx, .. } => {
+                                    // 阶段 10a：接口绑定 = 盒 Ref 载荷 ref.cast $GObject。
+                                    emit_payload(f, subject, F::Ref, Some((*cast_idx, false)), me);
+                                    let got = ValType::Ref(wasm_encoder::RefType {
+                                        nullable: false, heap_type: HeapType::Concrete(*cast_idx),
+                                    });
+                                    if got != *binding_wasm_ty {
+                                        me.emit_cast(got, *binding_wasm_ty, f);
+                                    }
+                                }
+                                CHIRAnyTest::DirectInterface { cast_idx, .. } => {
+                                    me.emit_expr(subject, f);
+                                    f.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(*cast_idx)));
+                                    let got = ValType::Ref(wasm_encoder::RefType {
+                                        nullable: false, heap_type: HeapType::Concrete(*cast_idx),
+                                    });
+                                    if got != *binding_wasm_ty {
+                                        me.emit_cast(got, *binding_wasm_ty, f);
+                                    }
+                                }
+                                CHIRAnyTest::GcLinearClass { .. } => {
+                                    emit_payload(f, subject, F::I32, None, me);
+                                    let got = ValType::I32;
+                                    if got != *binding_wasm_ty {
+                                        me.emit_cast(got, *binding_wasm_ty, f);
+                                    }
+                                }
+                                CHIRAnyTest::DirectClass { heap_idx } => {
+                                    me.emit_expr(subject, f);
+                                    f.instruction(&Instruction::RefCastNonNull(HeapType::Concrete(*heap_idx)));
+                                    let got = ValType::Ref(wasm_encoder::RefType {
+                                        nullable: false, heap_type: HeapType::Concrete(*heap_idx),
+                                    });
+                                    if got != *binding_wasm_ty {
+                                        me.emit_cast(got, *binding_wasm_ty, f);
+                                    }
+                                }
+                                // w108b（GC 补齐）：枚举绑定 = 盒载荷（i32 族，枚举值）。
+                                CHIRAnyTest::Enum { subject_is_box, .. } => {
+                                    if *subject_is_box {
+                                        emit_payload(f, subject, F::I32, None, me);
+                                    } else {
+                                        me.emit_expr(subject, f);
+                                    }
+                                    if ValType::I32 != *binding_wasm_ty {
+                                        me.emit_cast(ValType::I32, *binding_wasm_ty, f);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            f.instruction(&Instruction::LocalSet(*local_idx));
+                        }
+                    };
+                    // 判别条件。
+                    match test {
+                        CHIRAnyTest::Gc { tag, .. } => {
+                            emit_box_tag(func, subject, self);
+                            func.instruction(&Instruction::I32Const(*tag));
+                            func.instruction(&Instruction::I32Eq);
+                        }
+                        CHIRAnyTest::GcClass { heap_idx } => {
+                            emit_payload(func, subject, F::Ref, None, self);
+                            func.instruction(&Instruction::RefTestNullable(HeapType::Concrete(*heap_idx)));
+                        }
+                        CHIRAnyTest::GcInterface { heap_indices, .. } => {
+                            // 阶段 10a：Ref 载荷对全部实现类 ref.test 任一命中。
+                            if heap_indices.is_empty() {
+                                func.instruction(&Instruction::I32Const(0));
+                            } else {
+                                for (k, idx) in heap_indices.iter().enumerate() {
+                                    emit_payload(func, subject, F::Ref, None, self);
+                                    func.instruction(&Instruction::RefTestNullable(HeapType::Concrete(*idx)));
+                                    if k > 0 { func.instruction(&Instruction::I32Or); }
+                                }
+                            }
+                        }
+                        CHIRAnyTest::DirectInterface { heap_indices, .. } => {
+                            if heap_indices.is_empty() {
+                                self.emit_expr(subject, func);
+                                func.instruction(&Instruction::Drop);
+                                func.instruction(&Instruction::I32Const(0));
+                            } else {
+                                for (k, idx) in heap_indices.iter().enumerate() {
+                                    self.emit_expr(subject, func);
+                                    func.instruction(&Instruction::RefTestNullable(HeapType::Concrete(*idx)));
+                                    if k > 0 { func.instruction(&Instruction::I32Or); }
+                                }
+                            }
+                        }
+                        CHIRAnyTest::GcLinearClass { accepted_ids } => {
+                            if accepted_ids.is_empty() {
+                                func.instruction(&Instruction::I32Const(0));
+                            } else {
+                                for (k, id) in accepted_ids.iter().enumerate() {
+                                    emit_payload(func, subject, F::I32, None, self);
+                                    func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                    func.instruction(&Instruction::I32Const(*id));
+                                    func.instruction(&Instruction::I32Eq);
+                                    if k > 0 { func.instruction(&Instruction::I32Or); }
+                                }
+                            }
+                        }
+                        CHIRAnyTest::DirectClass { heap_idx } => {
+                            self.emit_expr(subject, func);
+                            func.instruction(&Instruction::RefTestNullable(HeapType::Concrete(*heap_idx)));
+                        }
+                        // w108b（GC 补齐）：枚举类型判别（`case _: E` / `x is E`）。
+                        // 枚举值在 Any 盒载荷（i32 族）：带载荷枚举为 `[disc@0]` 堆指针，
+                        // 无载荷枚举为内联判别值。此前该臂落入兜底恒真，`case _: Suit`
+                        // 会吞掉后续 `case _: Int64` 等分支。
+                        CHIRAnyTest::Enum { span, has_payload, subject_is_box } => {
+                            let emit_base = |f: &mut wasm_encoder::Function, me: &Self| {
+                                if *subject_is_box {
+                                    emit_payload(f, subject, F::I32, None, me);
+                                } else {
+                                    me.emit_expr(subject, f);
+                                }
+                            };
+                            if *has_payload {
+                                // 指针形态：base >= ENUM_DISC_LIMIT 且 head@0 < span。
+                                emit_base(func, self);
+                                func.instruction(&Instruction::I32Const(
+                                    crate::chir::lower_expr::ENUM_DISC_LIMIT as i32,
+                                ));
+                                func.instruction(&Instruction::I32GeS);
+                                emit_base(func, self);
+                                func.instruction(&Instruction::I32Load(MemArg { offset: 0, align: 2, memory_index: 0 }));
+                                func.instruction(&Instruction::I32Const(*span as i32));
+                                func.instruction(&Instruction::I32LtS);
+                                func.instruction(&Instruction::I32And);
+                            } else {
+                                // 内联判别值形态：value < span。
+                                emit_base(func, self);
+                                func.instruction(&Instruction::I32Const(*span as i32));
+                                func.instruction(&Instruction::I32LtS);
+                            }
+                        }
+                        _ => { func.instruction(&Instruction::I32Const(1)); }
+                    }
+                    // 守卫：仅在判别命中后求值（守卫可能解引用绑定值），故把绑定
+                    // 与守卫一起放进「cond ? (bind; guard) : 0」的值块中。
+                    if let Some(guard_expr) = &arm.guard {
+                        func.instruction(&Instruction::If(BlockType::Result(ValType::I32)));
+                        bind(func, self);
+                        self.emit_guard_cond(guard_expr, func);
+                        func.instruction(&Instruction::Else);
+                        func.instruction(&Instruction::I32Const(0));
+                        func.instruction(&Instruction::End);
+                    }
+                    func.instruction(&Instruction::If(block_ty));
+                    // 无守卫时在命中分支内绑定后执行 body。
+                    if arm.guard.is_none() {
+                        bind(func, self);
+                    }
+                    self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
+                    func.instruction(&Instruction::Else);
+                    if is_last {
+                        emit_zero(result_ty, func);
+                    }
+                    opened += 1;
+                }
+                CHIRPattern::Tuple { elements } => {
+                    // 阶段 15b：GC 元组（`$GTuple$Str$I64`）pattern 读取——按
+                    // struct.get 逐分量取值（不再走线性 8B 槽路径）。仅绑定 /
+                    // I64 常量条件参与判别（String 常量在 linear 路径亦为通配）。
+                    use crate::chir::CHIRTuplePatElem;
+                    let tup_idx = match self.gc_types.str_i64_tuple_type_index_of(&subject.ty) {
+                        Some(i) => i,
+                        None => {
+                            // 非目标元组：按通配处理（与线性路径的「不支持即通配」一致）。
+                            self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, false, func);
+                            for _ in 0..opened {
+                                func.instruction(&Instruction::End);
+                            }
+                            return;
+                        }
+                    };
+                    let emit_field = |f: &mut wasm_encoder::Function,
+                                      me: &Self,
+                                      s: &CHIRExpr,
+                                      idx: u32,
+                                      fld: u32| {
+                        me.emit_expr(s, f);
+                        f.instruction(&Instruction::RefAsNonNull);
+                        f.instruction(&Instruction::StructGet {
+                            struct_type_index: idx,
+                            field_index: fld,
+                        });
+                    };
+                    let has_condition = elements
+                        .iter()
+                        .any(|e| matches!(e, CHIRTuplePatElem::Literal { .. }));
+                    // 绑定（无条件执行；守卫可读取绑定值）。
+                    for e in elements {
+                        if let CHIRTuplePatElem::Binding { index, local_idx, .. } = e {
+                            emit_field(func, self, subject, tup_idx, *index as u32);
+                            func.instruction(&Instruction::LocalSet(*local_idx));
+                        }
+                    }
+                    if has_condition {
+                        let mut ci = 0;
+                        for e in elements {
+                            if let CHIRTuplePatElem::Literal { index, value, wasm_ty } = e {
+                                emit_field(func, self, subject, tup_idx, *index as u32);
+                                match wasm_ty {
+                                    ValType::I64 => {
+                                        func.instruction(&Instruction::I64Const(*value));
+                                        func.instruction(&Instruction::I64Eq);
+                                    }
+                                    _ => {
+                                        func.instruction(&Instruction::I32Const(*value as i32));
+                                        func.instruction(&Instruction::I32Eq);
+                                    }
+                                }
+                                if ci > 0 {
+                                    func.instruction(&Instruction::I32And);
+                                }
+                                ci += 1;
+                            }
+                        }
+                        if let Some(guard_expr) = &arm.guard {
+                            self.emit_expr(guard_expr, func);
+                            if !self.expr_produces_wasm_value_ctx(guard_expr) {
+                                func.instruction(&Instruction::I32Const(0));
+                            } else if guard_expr.wasm_ty == ValType::I64 {
+                                func.instruction(&Instruction::I32WrapI64);
+                            }
+                            if ci > 0 {
+                                func.instruction(&Instruction::I32And);
+                            }
+                        }
+                        func.instruction(&Instruction::If(block_ty));
+                        self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
+                        func.instruction(&Instruction::Else);
+                        if is_last {
+                            emit_zero(result_ty, func);
+                        }
+                        opened += 1;
+                    } else {
+                        self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, false, func);
+                        for _ in 0..opened {
+                            func.instruction(&Instruction::End);
+                        }
+                        return;
+                    }
+                }
+                _ => {
+                    self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, false, func);
+                    for _ in 0..opened {
+                        func.instruction(&Instruction::End);
+                    }
+                    return;
+                }
+            }
+        }
+        for _ in 0..opened {
+            func.instruction(&Instruction::End);
+        }
+    }
+
     fn emit_match(
         &self,
         subject: &CHIRExpr,
@@ -18107,6 +22545,11 @@ impl CHIRCodeGen {
     ) {
         use crate::chir::{CHIRPattern, CHIRLiteral};
 
+        // G3：ref subject 走 null 判定路径（不得存线性内存）
+        if matches!(subject.wasm_ty, ValType::Ref(_)) {
+            self.emit_match_gc(subject, arms, result_ty, func);
+            return;
+        }
         // 暂存 subject 到 mem[60] (IO buffer 保留区)
         const MATCH_SAVE: i32 = 60;
         func.instruction(&Instruction::I32Const(MATCH_SAVE));
@@ -18307,6 +22750,7 @@ impl CHIRCodeGen {
                         crate::chir::CHIRAnyTest::Class { subject_is_box, .. } => *subject_is_box,
                         crate::chir::CHIRAnyTest::Enum { subject_is_box, .. } => *subject_is_box,
                         crate::chir::CHIRAnyTest::IfaceKind { subject_is_box, .. } => *subject_is_box,
+                        _ => false,
                     };
                     if let Some(local_idx) = binding {
                         func.instruction(&Instruction::I32Const(MATCH_SAVE));
@@ -18509,6 +22953,9 @@ impl CHIRCodeGen {
                                 func.instruction(&Instruction::End);
                             }
                         }
+                        // GC 盒判别（Gc/GcClass/GcLinearClass）不会出现在线性 subject
+                        // 路径（any_box 已回退）；兜底为恒不匹配以免误判。
+                        _ => { func.instruction(&Instruction::I32Const(0)); }
                     }
                     func.instruction(&Instruction::If(block_ty));
                     self.emit_match_arm_body(&arm.body, result_ty, match_base_depth, i, true, func);
@@ -19217,6 +23664,25 @@ impl CHIRCodeGen {
             (ValType::F32, ValType::I32) => { func.instruction(&Instruction::I32TruncF32S); }
             (ValType::F32, ValType::F64) => { func.instruction(&Instruction::F64PromoteF32); }
             (ValType::F64, ValType::F32) => { func.instruction(&Instruction::F32DemoteF64); }
+            // 同步 #12：可空引用 → 同堆类型的非空引用，语义上要求非空，补
+            // `ref.as_non_null`（局部声明降级为可空后的收紧；null 只可能出现在
+            // 不可达的异常路径）。反向（非空→可空）是合法子类型，无需指令。
+            (ValType::Ref(frm), ValType::Ref(to))
+                if frm.nullable && !to.nullable && frm.heap_type == to.heap_type =>
+            {
+                func.instruction(&Instruction::RefAsNonNull);
+            }
+            // 阶段 6（6b-2）：GC 串 ref → 线性 i32 槽（异常对象 message 字段、
+            // 线性类字段等）→ `__gc_str_to_linear` 桥接为线性串指针。
+            (ValType::Ref(frm), ValType::I32)
+                if self.gc_types.gc_string()
+                    && frm.heap_type
+                        == wasm_encoder::HeapType::Concrete(self.gc_str_idx()) =>
+            {
+                if let Some(&fi) = self.func_indices.get(RT_GC_STR_TO_LINEAR) {
+                    func.instruction(&Instruction::Call(fi));
+                }
+            }
             _ => {} // 相同类型不需要指令
         }
     }
@@ -22810,8 +27276,75 @@ fn emit_zero(ty: ValType, func: &mut wasm_encoder::Function) {
         ValType::I64 => { func.instruction(&Instruction::I64Const(0)); }
         ValType::F32 => { func.instruction(&Instruction::F32Const(0.0)); }
         ValType::F64 => { func.instruction(&Instruction::F64Const(0.0)); }
+        ValType::Ref(rt) => {
+            // G1：可空 ref 用 ref.null；非空 concrete struct 用默认实例（全零字段）。
+            if rt.nullable {
+                func.instruction(&Instruction::RefNull(rt.heap_type));
+            } else if let wasm_encoder::HeapType::Concrete(idx) = rt.heap_type {
+                func.instruction(&Instruction::StructNewDefault(idx));
+            }
+        }
         _ => {}
     }
+}
+
+/// 阶段 6（6b-1）：GC 感知的零值——非空 concrete ref 需按类型种类给默认值：
+/// struct → `struct.new_default`；array（`$Str`/`$GArr$Str`/class array/Any array）
+/// → `array.new_default 0`（空数组；String 即空串）。否则沿用 [`emit_zero`]。
+fn emit_zero_gc(
+    ty: ValType,
+    gc: &crate::chir::GcTypeMap,
+    func: &mut wasm_encoder::Function,
+) {
+    if let ValType::Ref(rt) = ty {
+        if let wasm_encoder::HeapType::Concrete(idx) = rt.heap_type {
+            // w224a：String 的 wasm 表示是可空 `(ref null $Str)`，但 cjc 的
+            // String 类型不允许 null——线性模式中零值 0 指针被当作空串。GC 下
+            // null 在 `array.len`/打印时 trap，故 String 的零值一律给空串
+            // （`array.new_default 0` 产生的零长 i8 数组）。非 String 的可空
+            // ref 仍走 `ref.null`（Option 的 None 语义依赖 null）。
+            if rt.nullable && gc.string_type_index == Some(idx) {
+                func.instruction(&Instruction::I32Const(0));
+                func.instruction(&Instruction::ArrayNewDefault(idx));
+                return;
+            }
+        }
+        if !rt.nullable {
+            if let wasm_encoder::HeapType::Concrete(idx) = rt.heap_type {
+                let is_array = gc.string_type_index == Some(idx)
+                    || gc.string_array_type_index == Some(idx)
+                    || gc.any_array_type_index == Some(idx)
+                    || gc.iface_array_type_index == Some(idx)
+                    || gc.ref_array_type_index == Some(idx)
+                    || gc.hash_ref_array_type_index == Some(idx)
+                    || gc.str_i64_tuple_array_type_index == Some(idx)
+                    || gc.arrays.values().any(|a| a.type_index == idx);
+                if is_array {
+                    func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::ArrayNewDefault(idx));
+                    return;
+                }
+                // fix#4：非空 GC struct（类对象 / $GArrayList$T 等容器）的零值。
+                // 异常中止路径需要向调用方返回占位值；异常值 ref.null 不满足非空
+                // 返回类型（`expected (ref $T), found (ref null $T)`）。
+                // 所有 GC struct 字段均可默认化（引用字段存 nullable ref），
+                // `struct.new_default` 给出合法占位对象。
+                // fix#7：补齐 Hash 容器族与元组原型 struct，避免其非空返回值的
+                // 异常传播占位值仍退化为可空 `ref.null`（同样的校验失配）。
+                let is_struct = gc.structs.values().any(|l| l.type_index == idx)
+                    || gc.arraylists.values().any(|l| l.type_index == idx)
+                    || gc.hashmaps.values().any(|l| l.type_index == idx)
+                    || gc.hashsets.values().any(|l| l.type_index == idx)
+                    || gc.any_box_type_index == Some(idx)
+                    || gc.str_i64_tuple_type_index == Some(idx);
+                if is_struct {
+                    func.instruction(&Instruction::StructNewDefault(idx));
+                    return;
+                }
+            }
+        }
+    }
+    emit_zero(ty, func);
 }
 
 /// 生成 load 指令
@@ -22944,6 +27477,15 @@ fn collect_locals_from_expr(expr: &CHIRExpr, param_count: u32, out: &mut Vec<(u3
                 collect_locals_from_expr(a, param_count, out);
             }
         }
+        // §10：Any 盒构造的暂存局部（`LocalSet` 写入，需声明类型）。
+        CHIRExprKind::AnyBoxNew { tmp_local, value, .. } => {
+            if *tmp_local >= param_count {
+                out.push((*tmp_local, expr.wasm_ty));
+            }
+            if let Some(v) = value {
+                collect_locals_from_expr(v, param_count, out);
+            }
+        }
         _ => {}
     }
 }
@@ -23017,6 +27559,8 @@ mod tests {
             class_ids: std::collections::HashMap::new(),
             enums: vec![],
             globals: vec![],
+            gc: false,
+            gc_types: crate::chir::GcTypeMap::default(),
         }
     }
 

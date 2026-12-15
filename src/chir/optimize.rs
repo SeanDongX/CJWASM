@@ -351,6 +351,17 @@ fn subst_expr(
                 .map(|(n, e)| (n, subst_expr(e, params, args, caller_next_local, param_count)))
                 .collect(),
         },
+        // §10：Any 盒构造——递归载荷，并重映射盒暂存局部。
+        CHIRExprKind::AnyBoxNew { tag, family, value, tmp_local } => CHIRExprKind::AnyBoxNew {
+            tag,
+            family,
+            value: value.map(|v| Box::new(subst_expr(*v, params, args, caller_next_local, param_count))),
+            tmp_local: if tmp_local >= param_count {
+                caller_next_local + (tmp_local - param_count)
+            } else {
+                tmp_local
+            },
+        },
         CHIRExprKind::Store { ptr, value, offset, align } => CHIRExprKind::Store {
             ptr: Box::new(subst_expr(*ptr, params, args, caller_next_local, param_count)),
             value: Box::new(subst_expr(*value, params, args, caller_next_local, param_count)),
@@ -756,6 +767,9 @@ fn count_local_reads_in_expr(expr: &CHIRExpr, idx: u32) -> u32 {
         CHIRExprKind::StructNew { fields, .. } => {
             fields.iter().map(|(_, e)| count_local_reads_in_expr(e, idx)).sum()
         }
+        CHIRExprKind::AnyBoxNew { value, .. } => {
+            value.as_ref().map_or(0, |v| count_local_reads_in_expr(v, idx))
+        }
         CHIRExprKind::Match { subject, arms } => {
             count_local_reads_in_expr(subject, idx)
                 + arms.iter().map(|a| {
@@ -1002,6 +1016,12 @@ fn count_writes_in_expr(expr: &CHIRExpr, usage: &mut HashMap<u32, (u32, u32)>) {
                 count_writes_in_expr(e, usage);
             }
         }
+        CHIRExprKind::AnyBoxNew { value, tmp_local, .. } => {
+            if let Some(v) = value {
+                count_writes_in_expr(v, usage);
+            }
+            usage.entry(*tmp_local).or_insert((0, 0)).1 += 1;
+        }
         _ => {}
     }
 }
@@ -1085,6 +1105,7 @@ fn collect_reads(expr: &CHIRExpr, map: &mut HashMap<u32, u32>) {
         }
         CHIRExprKind::ArrayNew { len, init } => { collect_reads(len, map); collect_reads(init, map); }
         CHIRExprKind::StructNew { fields, .. } => { for (_, e) in fields { collect_reads(e, map); } }
+        CHIRExprKind::AnyBoxNew { value, .. } => { if let Some(v) = value { collect_reads(v, map); } }
         CHIRExprKind::Match { subject, arms } => {
             collect_reads(subject, map);
             for arm in arms {
@@ -1199,6 +1220,12 @@ fn substitute_local(expr: CHIRExpr, idx: u32, replacement: &CHIRExpr) -> CHIRExp
         CHIRExprKind::StructNew { struct_name, fields } => CHIRExprKind::StructNew {
             struct_name,
             fields: fields.into_iter().map(|(n, e)| (n, sl(e))).collect(),
+        },
+        CHIRExprKind::AnyBoxNew { tag, family, value, tmp_local } => CHIRExprKind::AnyBoxNew {
+            tag,
+            family,
+            value: value.map(|v| Box::new(sl(*v))),
+            tmp_local,
         },
         CHIRExprKind::Store { ptr, value, offset, align } => CHIRExprKind::Store {
             ptr: Box::new(sl(*ptr)),
@@ -1508,6 +1535,8 @@ mod w56a_tests {
             class_ids: std::collections::HashMap::new(),
             enums: vec![],
             globals: vec![],
+            gc: false,
+            gc_types: crate::chir::gc::GcTypeMap::default(),
         }
     }
 

@@ -943,6 +943,10 @@ pub struct LoweringContext<'a> {
     /// Assert 断言插入 trap 检查；默认关闭，生产路径不变。
     pub checked: bool,
 
+    /// G1：WasmGC 类型映射（`--gc`）。登记类型 → typed ref；未开启时为空表，
+    /// 所有映射回退 `Type::to_wasm()`，默认路径行为不变。
+    pub gc_types: crate::chir::gc::GcTypeMap,
+
     /// w92a(NF): `f?(args)` 在「直接字段/下标基址」等裸值消费位置的降低深度。
     /// >0 时可选函数调用保持既有裸值语义（Some→call_indirect 结果，None→抛
     /// NoneValueException）；==0 时按 cjc 语义返回 Option<R>（None→None）。
@@ -1249,6 +1253,7 @@ impl<'a> LoweringContext<'a> {
             user_iter_locals: HashMap::new(),
             pending_tail_ret_expect: None,
             checked: crate::checked_mode(),
+            gc_types: crate::chir::gc::GcTypeMap::default(),
             optcall_raw_depth: 0,
             class_dispatch: ClassDispatchInfo::default(),
             match_payload_hint: None,
@@ -1268,6 +1273,26 @@ impl<'a> LoweringContext<'a> {
             default_param_ty_overlay: HashMap::new(),
             match_binding_ty_overlay: HashMap::new(),
         }
+    }
+
+    /// G1：AST 类型 → WASM 类型（GC 登记的类 → typed ref）。
+    pub fn gc_wasm_ty(&self, ty: &crate::ast::Type) -> ValType {
+        self.gc_types.gc_wasm_ty(ty)
+    }
+
+    /// G8：`--gc` 下 String 为 GC array i8 表示。
+    pub fn gc_string(&self) -> bool {
+        self.gc_types.gc_string()
+    }
+
+    /// G8：String 值的 wasm 类型（GC=可空 str array ref；否则线性 i32）。
+    pub fn str_val_ty(&self) -> ValType {
+        self.gc_types.string_val_ty()
+    }
+
+    /// G8：求一个运行期助手的函数索引，取不到时返回 None。
+    fn gc_helper_idx(&self, name: &str) -> Option<u32> {
+        self.func_indices.get(name).copied()
     }
 
     /// w54d：本函数可见的闭包捕获（只取当前作用域内的真实局部变量）。
@@ -2106,7 +2131,42 @@ impl<'a> LoweringContext<'a> {
                 return self.copy_struct_value_typed(val, expected);
             }
         }
-        Ok(val)
+        // 阶段 17b：容器字面量（`[Sq(1), ...]`）元素静态类型为接口时，元素 struct
+        // 值先深拷贝再装箱（仅 proto，默认零改动）。此前直接写入元素指针，接口
+        // 元素与源变量共享存储。
+        self.deep_copy_iface_impl_value(val, Some(expected))
+    }
+
+    /// 阶段 17b：接口静态类型的承载点（字段写 / 数组元素写 / 实参 / 返回值）
+    /// 承接值语义 struct 实现者时，先把底层 struct 值深拷贝再装箱，保证接口值
+    /// 与源变量互不影响（Cangjie 值语义）。接口值在 GC 原型下装箱（`StructBoxNew`）
+    /// 只保存底层 struct 对象指针；不先拷贝则与源变量共享存储（写入承载点后改源
+    /// 变量会同步改变接口值，cjc 不会）。
+    ///
+    /// 仅 `proto_iface` 下生效：默认路径 / 普通 `--gc` 的接口仍是线性 i32，沿用
+    /// 既有 alias 行为（字节级门禁，默认路径零改动）。复用 `copy_struct_value_typed`
+    /// 同一深拷贝 helper（与阶段 16 Let 绑定同一实现）。
+    pub(crate) fn deep_copy_iface_impl_value(
+        &mut self,
+        value: CHIRExpr,
+        expected: Option<&crate::ast::Type>,
+    ) -> Result<CHIRExpr, String> {
+        if !self.gc_types.proto_iface {
+            return Ok(value);
+        }
+        let Some(crate::ast::Type::Struct(dn, da)) = expected else {
+            return Ok(value);
+        };
+        if !da.is_empty() || !self.gc_types.iface_names.contains(dn) {
+            return Ok(value);
+        }
+        if let crate::ast::Type::Struct(vn, _) = &value.ty {
+            if self.is_value_struct(vn) {
+                let vty = value.ty.clone();
+                return self.copy_struct_value_typed(value, &vty);
+            }
+        }
+        Ok(value)
     }
 
     /// w106c：容器插入点（ArrayList/ArrayStack/LinkedList 的 add/append/push、
@@ -2299,6 +2359,19 @@ impl<'a> LoweringContext<'a> {
         // 载荷与源变量别名（cjc 值语义；GC 阶段 19 alias.cj 默认路径修复）。
         let inner_chir = self.copy_option_payload_value(inner_chir, &inner_ty)?;
         let value_wasm = inner_chir.wasm_ty;
+        // G3：payload 已是 GC typed ref → Some 不装箱，直接就是该非空 ref；
+        // Option<类> 的表示即“可空 ref”（None = ref.null）。
+        if let ValType::Ref(rt) = value_wasm {
+            return Ok(CHIRExpr {
+                kind: inner_chir.kind,
+                ty: crate::ast::Type::Option(Box::new(inner_ty)),
+                wasm_ty: ValType::Ref(wasm_encoder::RefType {
+                    nullable: true,
+                    heap_type: rt.heap_type,
+                }),
+                span: inner_chir.span,
+            });
+        }
         let value_size: i64 = if value_wasm == ValType::I64 || value_wasm == ValType::F64 { 8 } else { 4 };
         let total_size = 4 + value_size;
         let store_align: u32 = if value_size == 8 { 3 } else { 2 };
@@ -2331,14 +2404,31 @@ impl<'a> LoweringContext<'a> {
     /// w65c：构造一个静态类型为 `Option<inner>` 的 None 值（`[tag=0]`）。
     /// 供 `None` 字面量与 `Option<T>.None` 静态访问共用。
     fn lower_option_none(&mut self, inner: crate::ast::Type) -> CHIRExpr {
-        // w89b：`Option<函数类型>` 的可空指针表示：None = 0（与 Some(f) = f 指针
-        // 成对），使 `f?()` 的空指针守卫成立（此前 None 装箱为 [tag=0] 非空指针）。
+        // w89b（sync #16）：`Option<函数类型>` 的可空指针表示：None = 0（与
+        // Some(f) = f 指针成对），使 `f?()` 的空指针守卫成立（此前 None 装箱为
+        // [tag=0] 非空指针）。函数值在 GC/线性两侧都是 I32 裸指针，必须先于下方
+        // GC Option<ref> 分派判定（--gc 下 Option<函数> 不走 GC 堆 Option）。
         if matches!(inner, crate::ast::Type::Function { .. }) {
             return CHIRExpr::new(
                 CHIRExprKind::Integer(0),
                 crate::ast::Type::Option(Box::new(inner)),
                 ValType::I32,
             );
+        }
+        // §10（item3）/任务包 #4（2.2-2）：Option<ref>（Any 盒/String/类）=
+        // 可空 typed ref；None = ref.null $T。统一按 option_heap_index 分派。
+        let opt_ty = crate::ast::Type::Option(Box::new(inner.clone()));
+        if let ValType::Ref(rt) = self.gc_wasm_ty(&opt_ty) {
+            if let wasm_encoder::HeapType::Concrete(idx) = rt.heap_type {
+                return CHIRExpr::new(
+                    CHIRExprKind::RefNull(idx),
+                    opt_ty,
+                    ValType::Ref(wasm_encoder::RefType {
+                        nullable: true,
+                        heap_type: wasm_encoder::HeapType::Concrete(idx),
+                    }),
+                );
+            }
         }
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let tmp = self.alloc_local_typed("__opt_tmp".into(), ValType::I32);
@@ -2500,10 +2590,12 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// w127a：构造对象指针上的字段读取 CHIR。
-    fn spine_field_get(obj: CHIRExpr, offset: u32, fty: &crate::ast::Type) -> CHIRExpr {
+    fn spine_field_get(&self, obj: CHIRExpr, offset: u32, fty: &crate::ast::Type) -> CHIRExpr {
+        // --gc 下字段的存储类型是 GC 表示（Option<类>/类/String 为 typed ref），
+        // 表达式语义宽度必须与之一致，否则 FieldGet 按线性 i32 读取 GC ref 槽。
         let fw = match fty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-            t => t.to_wasm(),
+            t => self.gc_wasm_ty(t),
         };
         CHIRExpr::new(
             CHIRExprKind::FieldGet {
@@ -2621,6 +2713,12 @@ impl<'a> LoweringContext<'a> {
         }
         let final_cur_ty = cur_ty;
         let result_ty = crate::ast::Type::Option(Box::new(final_cur_ty.clone()));
+        // --gc：Option<类/Any/String> 是可空 typed ref，结果宽度取 GC 表示；
+        // 标量载荷仍为线性 Option 盒（I32）。
+        let result_wasm = match &result_ty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
         // base 只求值一次。
         let base_chir = self.lower_expr(base)?;
         let (stmts, result) =
@@ -2631,7 +2729,7 @@ impl<'a> LoweringContext<'a> {
                 result: Some(Box::new(result)),
             }),
             result_ty,
-            ValType::I32,
+            result_wasm,
         )))
     }
 
@@ -2649,6 +2747,7 @@ impl<'a> LoweringContext<'a> {
             // 链尾：整条链只包一层 Some。
             return Ok((vec![], self.wrap_value_in_option(cur, final_cur_ty.clone())));
         }
+        let result_wasm = self.gc_wasm_ty(result_ty);
         match &plans[i] {
             SpinePlan::Field {
                 offset,
@@ -2657,50 +2756,94 @@ impl<'a> LoweringContext<'a> {
                 recv_ty,
             } => {
                 if *optional {
-                    let tmp = self.alloc_local_typed("__spine_box".into(), ValType::I32);
-                    let tmp_get = || {
-                        CHIRExpr::new(
-                            CHIRExprKind::Local(tmp),
-                            crate::ast::Type::Int32,
+                    // --gc：Option<类/Any/String> 是可空 typed ref（None = ref.null），
+                    // 守卫改为 ref.is_null，Some 载荷即该 ref 本身（ref.as_non_null
+                    // 收紧）。线性模式 Option 是 [tag@0][payload@4] 盒，沿用 tag 守卫
+                    // 与载荷读取。
+                    let (let_stmt, cond, payload) = if matches!(cur.wasm_ty, ValType::Ref(_)) {
+                        let opt_wasm = cur.wasm_ty;
+                        let tmp =
+                            self.alloc_local_typed("__spine_optref".into(), opt_wasm);
+                        let tmp_get = || {
+                            CHIRExpr::new(
+                                CHIRExprKind::Local(tmp),
+                                crate::ast::Type::Option(Box::new(recv_ty.clone())),
+                                opt_wasm,
+                            )
+                        };
+                        // Some 条件 = 非空（与线性 `tag == 1` 语义对齐）。
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Unary {
+                                op: crate::ast::UnaryOp::Not,
+                                expr: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::RefIsNull(Box::new(tmp_get())),
+                                    crate::ast::Type::Bool,
+                                    ValType::I32,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
                             ValType::I32,
+                        );
+                        let payload = CHIRExpr::new(
+                            CHIRExprKind::RefAsNonNull(Box::new(tmp_get())),
+                            recv_ty.clone(),
+                            self.gc_wasm_ty(recv_ty),
+                        );
+                        (
+                            crate::chir::CHIRStmt::Let {
+                                local_idx: tmp,
+                                value: cur,
+                            },
+                            cond,
+                            payload,
                         )
-                    };
-                    let let_stmt = crate::chir::CHIRStmt::Let {
-                        local_idx: tmp,
-                        value: cur,
-                    };
-                    let tag = CHIRExpr::new(
-                        CHIRExprKind::Load {
-                            ptr: Box::new(tmp_get()),
-                            offset: 0,
-                            align: 2,
-                        },
-                        crate::ast::Type::Int32,
-                        ValType::I32,
-                    );
-                    let cond = CHIRExpr::new(
-                        CHIRExprKind::Binary {
-                            op: crate::ast::BinOp::Eq,
-                            left: Box::new(tag),
-                            right: Box::new(CHIRExpr::new(
-                                CHIRExprKind::Integer(1),
+                    } else {
+                        let tmp = self.alloc_local_typed("__spine_box".into(), ValType::I32);
+                        let tmp_get = || {
+                            CHIRExpr::new(
+                                CHIRExprKind::Local(tmp),
                                 crate::ast::Type::Int32,
                                 ValType::I32,
-                            )),
-                        },
-                        crate::ast::Type::Bool,
-                        ValType::I32,
-                    );
-                    let payload = CHIRExpr::new(
-                        CHIRExprKind::Load {
-                            ptr: Box::new(tmp_get()),
-                            offset: 4,
-                            align: 2,
-                        },
-                        recv_ty.clone(),
-                        ValType::I32,
-                    );
-                    let next_cur = Self::spine_field_get(payload, *offset, fty);
+                            )
+                        };
+                        let let_stmt = crate::chir::CHIRStmt::Let {
+                            local_idx: tmp,
+                            value: cur,
+                        };
+                        let tag = CHIRExpr::new(
+                            CHIRExprKind::Load {
+                                ptr: Box::new(tmp_get()),
+                                offset: 0,
+                                align: 2,
+                            },
+                            crate::ast::Type::Int32,
+                            ValType::I32,
+                        );
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Eq,
+                                left: Box::new(tag),
+                                right: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Integer(1),
+                                    crate::ast::Type::Int32,
+                                    ValType::I32,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
+                            ValType::I32,
+                        );
+                        let payload = CHIRExpr::new(
+                            CHIRExprKind::Load {
+                                ptr: Box::new(tmp_get()),
+                                offset: 4,
+                                align: 2,
+                            },
+                            recv_ty.clone(),
+                            ValType::I32,
+                        );
+                        (let_stmt, cond, payload)
+                    };
+                    let next_cur = self.spine_field_get(payload, *offset, fty);
                     let (then_stmts, then_result) = self.build_spine(
                         plans,
                         i + 1,
@@ -2722,11 +2865,11 @@ impl<'a> LoweringContext<'a> {
                             }),
                         },
                         result_ty.clone(),
-                        ValType::I32,
+                        result_wasm,
                     );
                     Ok((vec![let_stmt], if_expr))
                 } else {
-                    let next_cur = Self::spine_field_get(cur, *offset, fty);
+                    let next_cur = self.spine_field_get(cur, *offset, fty);
                     self.build_spine(plans, i + 1, next_cur, final_cur_ty, result_ty)
                 }
             }
@@ -2739,7 +2882,7 @@ impl<'a> LoweringContext<'a> {
             } => {
                 // 把当前值绑定到合成局部，再复用既有方法调用 lowering。
                 let name = format!("__spine_recv_{}", self.next_local);
-                let idx = self.alloc_local_typed(name.clone(), ValType::I32);
+                let idx = self.alloc_local_typed(name.clone(), self.gc_wasm_ty(recv_ty));
                 self.local_ast_types.insert(name.clone(), recv_ty.clone());
                 let let_stmt = crate::chir::CHIRStmt::Let {
                     local_idx: idx,
@@ -2787,49 +2930,90 @@ impl<'a> LoweringContext<'a> {
                     )
                 };
                 if *optional {
-                    let tmp = self.alloc_local_typed("__spine_box".into(), ValType::I32);
-                    let tmp_get = || {
-                        CHIRExpr::new(
-                            CHIRExprKind::Local(tmp),
-                            crate::ast::Type::Int32,
+                    // --gc：Option<ref> 用 ref.is_null 守卫，Some 载荷即 ref 本身。
+                    let (let_stmt, cond, payload) = if matches!(cur.wasm_ty, ValType::Ref(_)) {
+                        let opt_wasm = cur.wasm_ty;
+                        let tmp =
+                            self.alloc_local_typed("__spine_optref".into(), opt_wasm);
+                        let tmp_get = || {
+                            CHIRExpr::new(
+                                CHIRExprKind::Local(tmp),
+                                crate::ast::Type::Option(Box::new(recv_ty.clone())),
+                                opt_wasm,
+                            )
+                        };
+                        // Some 条件 = 非空（与线性 `tag == 1` 语义对齐）。
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Unary {
+                                op: crate::ast::UnaryOp::Not,
+                                expr: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::RefIsNull(Box::new(tmp_get())),
+                                    crate::ast::Type::Bool,
+                                    ValType::I32,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
                             ValType::I32,
+                        );
+                        let payload = CHIRExpr::new(
+                            CHIRExprKind::RefAsNonNull(Box::new(tmp_get())),
+                            recv_ty.clone(),
+                            self.gc_wasm_ty(recv_ty),
+                        );
+                        (
+                            crate::chir::CHIRStmt::Let {
+                                local_idx: tmp,
+                                value: cur,
+                            },
+                            cond,
+                            payload,
                         )
-                    };
-                    let let_stmt = crate::chir::CHIRStmt::Let {
-                        local_idx: tmp,
-                        value: cur,
-                    };
-                    let tag = CHIRExpr::new(
-                        CHIRExprKind::Load {
-                            ptr: Box::new(tmp_get()),
-                            offset: 0,
-                            align: 2,
-                        },
-                        crate::ast::Type::Int32,
-                        ValType::I32,
-                    );
-                    let cond = CHIRExpr::new(
-                        CHIRExprKind::Binary {
-                            op: crate::ast::BinOp::Eq,
-                            left: Box::new(tag),
-                            right: Box::new(CHIRExpr::new(
-                                CHIRExprKind::Integer(1),
+                    } else {
+                        let tmp = self.alloc_local_typed("__spine_box".into(), ValType::I32);
+                        let tmp_get = || {
+                            CHIRExpr::new(
+                                CHIRExprKind::Local(tmp),
                                 crate::ast::Type::Int32,
                                 ValType::I32,
-                            )),
-                        },
-                        crate::ast::Type::Bool,
-                        ValType::I32,
-                    );
-                    let payload = CHIRExpr::new(
-                        CHIRExprKind::Load {
-                            ptr: Box::new(tmp_get()),
-                            offset: 4,
-                            align: 2,
-                        },
-                        recv_ty.clone(),
-                        ValType::I32,
-                    );
+                            )
+                        };
+                        let let_stmt = crate::chir::CHIRStmt::Let {
+                            local_idx: tmp,
+                            value: cur,
+                        };
+                        let tag = CHIRExpr::new(
+                            CHIRExprKind::Load {
+                                ptr: Box::new(tmp_get()),
+                                offset: 0,
+                                align: 2,
+                            },
+                            crate::ast::Type::Int32,
+                            ValType::I32,
+                        );
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Eq,
+                                left: Box::new(tag),
+                                right: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Integer(1),
+                                    crate::ast::Type::Int32,
+                                    ValType::I32,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
+                            ValType::I32,
+                        );
+                        let payload = CHIRExpr::new(
+                            CHIRExprKind::Load {
+                                ptr: Box::new(tmp_get()),
+                                offset: 4,
+                                align: 2,
+                            },
+                            recv_ty.clone(),
+                            ValType::I32,
+                        );
+                        (let_stmt, cond, payload)
+                    };
                     let call = make_call(self, payload);
                     let (then_stmts, then_result) = self.build_spine(
                         plans,
@@ -2852,7 +3036,7 @@ impl<'a> LoweringContext<'a> {
                             }),
                         },
                         result_ty.clone(),
-                        ValType::I32,
+                        result_wasm,
                     );
                     Ok((vec![let_stmt], if_expr))
                 } else {
@@ -2876,9 +3060,14 @@ impl<'a> LoweringContext<'a> {
     ) -> CHIRExpr {
         let ret_wasm = match ret_ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-            t => t.to_wasm(),
+            t => self.gc_wasm_ty(t),
         };
-        let obj = self.insert_cast_if_needed(recv, ValType::I32);
+        // --gc：接收者/返回值可能是 typed ref，不能强转 I32。
+        let obj = if matches!(recv.wasm_ty, ValType::Ref(_)) {
+            recv
+        } else {
+            self.insert_cast_if_needed(recv, ValType::I32)
+        };
         if self.is_known_class_type(dispatch_cls) {
             if let Some(e) = self.build_virtual_dispatch(
                 dispatch_cls,
@@ -3199,46 +3388,85 @@ impl<'a> LoweringContext<'a> {
                 optional, recv_ty, ..
             } => {
                 if *optional {
-                    let tmp = self.alloc_local_typed("__spine_wbox".into(), ValType::I32);
-                    let tmp_get = || {
-                        CHIRExpr::new(
-                            CHIRExprKind::Local(tmp),
-                            crate::ast::Type::Int32,
+                    // --gc：Option<ref> 用 ref.is_null 守卫，Some 载荷即 ref 本身；
+                    // 线性模式沿用 [tag@0][payload@4] 盒守卫。
+                    let (let_stmt, cond, payload) = if matches!(cur.wasm_ty, ValType::Ref(_)) {
+                        let opt_wasm = cur.wasm_ty;
+                        let tmp =
+                            self.alloc_local_typed("__spine_woptref".into(), opt_wasm);
+                        let tmp_get = || {
+                            CHIRExpr::new(
+                                CHIRExprKind::Local(tmp),
+                                crate::ast::Type::Option(Box::new(recv_ty.clone())),
+                                opt_wasm,
+                            )
+                        };
+                        // Some 条件 = 非空（与线性 `tag == 1` 语义对齐）。
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Unary {
+                                op: crate::ast::UnaryOp::Not,
+                                expr: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::RefIsNull(Box::new(tmp_get())),
+                                    crate::ast::Type::Bool,
+                                    ValType::I32,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
                             ValType::I32,
+                        );
+                        let payload = CHIRExpr::new(
+                            CHIRExprKind::RefAsNonNull(Box::new(tmp_get())),
+                            recv_ty.clone(),
+                            self.gc_wasm_ty(recv_ty),
+                        );
+                        (
+                            CHIRStmt::Let { local_idx: tmp, value: cur },
+                            cond,
+                            payload,
                         )
-                    };
-                    let let_stmt = CHIRStmt::Let { local_idx: tmp, value: cur };
-                    let tag = CHIRExpr::new(
-                        CHIRExprKind::Load {
-                            ptr: Box::new(tmp_get()),
-                            offset: 0,
-                            align: 2,
-                        },
-                        crate::ast::Type::Int32,
-                        ValType::I32,
-                    );
-                    let cond = CHIRExpr::new(
-                        CHIRExprKind::Binary {
-                            op: crate::ast::BinOp::Eq,
-                            left: Box::new(tag),
-                            right: Box::new(CHIRExpr::new(
-                                CHIRExprKind::Integer(1),
+                    } else {
+                        let tmp = self.alloc_local_typed("__spine_wbox".into(), ValType::I32);
+                        let tmp_get = || {
+                            CHIRExpr::new(
+                                CHIRExprKind::Local(tmp),
                                 crate::ast::Type::Int32,
                                 ValType::I32,
-                            )),
-                        },
-                        crate::ast::Type::Bool,
-                        ValType::I32,
-                    );
-                    let payload = CHIRExpr::new(
-                        CHIRExprKind::Load {
-                            ptr: Box::new(tmp_get()),
-                            offset: 4,
-                            align: 2,
-                        },
-                        recv_ty.clone(),
-                        ValType::I32,
-                    );
+                            )
+                        };
+                        let let_stmt = CHIRStmt::Let { local_idx: tmp, value: cur };
+                        let tag = CHIRExpr::new(
+                            CHIRExprKind::Load {
+                                ptr: Box::new(tmp_get()),
+                                offset: 0,
+                                align: 2,
+                            },
+                            crate::ast::Type::Int32,
+                            ValType::I32,
+                        );
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Eq,
+                                left: Box::new(tag),
+                                right: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Integer(1),
+                                    crate::ast::Type::Int32,
+                                    ValType::I32,
+                                )),
+                            },
+                            crate::ast::Type::Bool,
+                            ValType::I32,
+                        );
+                        let payload = CHIRExpr::new(
+                            CHIRExprKind::Load {
+                                ptr: Box::new(tmp_get()),
+                                offset: 4,
+                                align: 2,
+                            },
+                            recv_ty.clone(),
+                            ValType::I32,
+                        );
+                        (let_stmt, cond, payload)
+                    };
                     let then_expr = self.build_spine_write_tail(
                         plans, field_names, i, payload, value, compound,
                     )?;
@@ -3274,7 +3502,7 @@ impl<'a> LoweringContext<'a> {
             } => {
                 // 与读链一致：把接收者绑定到合成局部后复用既有方法调用 lowering。
                 let name = format!("__spine_recv_{}", self.next_local);
-                let idx = self.alloc_local_typed(name.clone(), ValType::I32);
+                let idx = self.alloc_local_typed(name.clone(), self.gc_wasm_ty(recv_ty));
                 self.local_ast_types.insert(name.clone(), recv_ty.clone());
                 let let_stmt = CHIRStmt::Let { local_idx: idx, value: cur };
                 let call_ast = Expr::MethodCall {
@@ -3330,15 +3558,18 @@ impl<'a> LoweringContext<'a> {
             _ => return Err("写链末段不是字段".to_string()),
         };
         if i + 1 == plans.len() {
+            // --gc：字段值宽度取 GC 表示（Option<类>/类/String 为 typed ref），
+            // 否则 insert_cast 会把 ref 结果强转 I32 或反之。
             let fw = match &fty {
                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                t => t.to_wasm(),
+                t => self.gc_wasm_ty(t),
             };
             // 复合赋值：把接收者绑定为合成局部，按 AST `recv.field op rhs` 降低，
             // 复用既有 BinOp 语义（饱和/除零/短路等），再把结果写回同一字段。
             if let Some((op, right)) = compound {
                 let rname = format!("__spine_wrecv_{}", self.next_local);
-                let ridx = self.alloc_local_typed(rname.clone(), ValType::I32);
+                let ridx =
+                    self.alloc_local_typed(rname.clone(), self.gc_wasm_ty(&recv_ty));
                 self.local_ast_types.insert(rname.clone(), recv_ty.clone());
                 let field_ast = Expr::Field {
                     object: Box::new(Expr::Var(rname)),
@@ -3360,7 +3591,7 @@ impl<'a> LoweringContext<'a> {
                 let obj = CHIRExpr::new(
                     CHIRExprKind::Local(ridx),
                     recv_ty.clone(),
-                    ValType::I32,
+                    self.gc_wasm_ty(&recv_ty),
                 );
                 // w129a：复合赋值的 RHS（`field op rhs`）抛异常时不写回。
                 let mut stmts =
@@ -3381,7 +3612,7 @@ impl<'a> LoweringContext<'a> {
                 self.guarded_field_write_stmts(recv, offset, v),
             ))
         } else {
-            let next = Self::spine_field_get(recv, offset, &fty);
+            let next = self.spine_field_get(recv, offset, &fty);
             self.build_spine_write(plans, field_names, i + 1, next, value, compound)
         }
     }
@@ -3390,6 +3621,18 @@ impl<'a> LoweringContext<'a> {
     /// parser 把 `Option<T>.None` 折叠成 `Field{object: Var("Option")}`（T 丢失）
     /// 或 `Field{object: Call{name:"Option", type_args:[T], args:[]}}`（T 保留）；
     /// `Option<T>.Some(v)` 则落到 `MethodCall{object: Var("Option"), "Some"}`。
+    /// w211a：表达式是否为 `None` 值（裸 `None` 或静态成员形态 `Option<T>.None` /
+    /// `Option.None`）。用于在 `Option<类/String>` 期望类型下统一生成 `ref.null $T`。
+    fn is_option_none_expr(expr: &Expr) -> bool {
+        match expr {
+            Expr::None { .. } => true,
+            Expr::Field { object, field } if field == "None" => {
+                Self::option_static_head_inner(object).is_some()
+            }
+            _ => false,
+        }
+    }
+
     fn option_static_head_inner(object: &Expr) -> Option<crate::ast::Type> {
         match object {
             // 类型实参常被 parser/sema 丢弃；内建 Option 的载荷按 Int64 处理
@@ -3480,10 +3723,17 @@ impl<'a> LoweringContext<'a> {
             Some(e) => Some(self.lower_branch_expected(e, exp)?),
             None => None,
         };
+        // fix#4：if-表达式的结果槽类型须随 GC 映射（String/Option<ref>/类为 ref）。
+        // 此前恒 I32：`if (c) { Some("x") } else { None }` 的块类型被标成 i32，
+        // 分支 ref 结果被强转线性串（Return 处非空 ref 失配）。
+        let wasm = match exp {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
         Ok(CHIRExpr::new(
             CHIRExprKind::If { cond: Box::new(cond_chir), then_block, else_block },
             exp.clone(),
-            ValType::I32,
+            wasm,
         ))
     }
 
@@ -3491,7 +3741,7 @@ impl<'a> LoweringContext<'a> {
         // w119b：分支块为独立作用域（含块尾表达式的同名遮蔽）。
         let scope_snap = self.begin_block_scope();
         if let Expr::Block(stmts, block_result) = expr {
-            let mut block = self.lower_stmts_to_block(stmts)?;
+            let mut block = self.lower_stmts_to_block(stmts, None)?;
             if let Some(result_expr) = block_result {
                 if let Some(prev) = block.result.take() {
                     block.stmts.push(crate::chir::CHIRStmt::Expr(*prev));
@@ -3520,6 +3770,29 @@ impl<'a> LoweringContext<'a> {
         expr: &Expr,
         expected: Option<&Type>,
     ) -> Result<CHIRExpr, String> {
+        // G3：`None` 在 `Option<注册类>` 期望类型下 → `ref.null $T`（可空 typed ref）。
+        // 无期望类型时仍保留线性 `[tag=0]` 盒（值类型 Option 路径不变）。
+        // w211a：静态成员形态 `Option<T>.None`（parser/sema 常丢弃类型实参，降为
+        // `Option.None`）与裸 `None` 语义相同；在 `Option<类/String>` 期望类型下也须
+        // 生成 `ref.null $T`。此前只有裸 Expr::None 走本分支，静态形态降为线性 i32
+        // 盒，写入 ref 局部 → "expected (ref null $type), found i32"。
+        if Self::is_option_none_expr(expr) {
+            if let Some(expected) = expected {
+                if let Some(idx) = self.gc_types.option_heap_index(expected) {
+                    if let Some(inner) = crate::chir::gc::option_inner(expected) {
+                        let inner_ty = inner.clone();
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::RefNull(idx),
+                            Type::Option(Box::new(inner_ty)),
+                            wasm_encoder::ValType::Ref(wasm_encoder::RefType {
+                                nullable: true,
+                                heap_type: wasm_encoder::HeapType::Concrete(idx),
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
         // w152c：`return e` 位于值位置且外围有期望类型（声明/实参/元素类型）时，
         // 按该期望类型给出不可达占位值，保证 wasm 栈类型平衡。
         if let Expr::Return(Some(inner)) = expr {
@@ -3571,10 +3844,16 @@ impl<'a> LoweringContext<'a> {
             }
         }
         if let (Expr::Array(elems), Some(Type::Array(elem))) = (expr, expected) {
+            // fix#7：上下文已给出声明元素类型时，数组字面量的静态类型必须严格取该
+            // 声明类型（`let xs: Array<I> = [Base(1), Mid(2), Leaf(3)]` → Array<I>）。
+            // GC 数组为可变字段（不协变），若此处按元素最小公共祖先 join 成
+            // Array<Base>，初始化值类型 Array<Base> 与变量声明 Array<I> 不兼容
+            //（array.new_fixed 产出 (ref $Arr$Base) 赋给 (ref null $Arr$I) 校验失败）。
+            // join 仅在无上下文类型的路径（下方通用数组字面量分支）用于推断。
             let elem_ast_ty = (**elem).clone();
             let elem_wasm = match &elem_ast_ty {
                 Type::Unit | Type::Nothing => ValType::I32,
-                t => t.to_wasm(),
+                t => self.gc_wasm_ty(t),
             };
             let mut elements: Vec<CHIRExpr> = Vec::with_capacity(elems.len());
             for e in elems {
@@ -3588,12 +3867,24 @@ impl<'a> LoweringContext<'a> {
                 } else {
                     v
                 };
-                elements.push(self.insert_cast_if_needed(v, elem_wasm));
+                // fix#4：GC array 元素槽为 ref；无值元素（`[return 5]` 等）须以
+                // `ref.null $E` 顶替 I32 占位，否则 array.new_fixed 校验失败。
+                let raw_wasm = v.wasm_ty.clone();
+                let v = if matches!(elem_wasm, ValType::Ref(_))
+                    && !matches!(raw_wasm, ValType::Ref(_))
+                {
+                    self.gc_ref_zero_preserving(v, elem_wasm.clone())
+                } else {
+                    self.gc_elem_coerce(v, elem_wasm)
+                };
+                elements.push(v);
             }
+            let arr_ty = Type::Array(Box::new(elem_ast_ty));
+            let arr_wasm = self.gc_wasm_ty(&arr_ty);
             return Ok(self.spill_array_elements(CHIRExpr::new(
                 CHIRExprKind::ArrayLiteral { elements },
-                Type::Array(Box::new(elem_ast_ty)),
-                ValType::I32,
+                arr_ty,
+                arr_wasm,
             )));
         }
         // w148a：`let u: (Int16, Float32) = (123, 0.123)` —— 元组字面量按声明
@@ -3676,6 +3967,36 @@ impl<'a> LoweringContext<'a> {
                 }
             }
             return self.lower_expr(&lam);
+        }
+        // 阶段 20a：`Some(x)` 在期望类型为 `Option<接口>`（仅 proto_iface）下，
+        // 载荷 struct/枚举实现者若仍为线性 i32，须先按值语义深拷贝再装箱为
+        // `$IBox$<T>`（复用 16a/18a/19a 的 insert_cast_if_needed → $GObject），
+        // 使 Some 的表示就是该非空装箱 ref（可空 `$GObject` 槽的子类型）。
+        // 此前此处落入 `lower_expr` 的线性 `[tag][payload]` 盒分支，把 i32 写进
+        // `(ref null $GObject)` 槽 → proto 下非法 wasm（阶段 18 收尾二进制可复现）。
+        // 默认路径 / 普通 `--gc` 接口仍线性，proto_iface 门控保证零改动。
+        if self.gc_types.proto_iface {
+            if let (Expr::Some(inner), Some(exp)) = (expr, expected) {
+                let iface_payload = crate::chir::gc::option_inner(exp).and_then(|t| match t {
+                    Type::Struct(n, a)
+                        if a.is_empty() && self.gc_types.iface_names.contains(n) =>
+                    {
+                        Some((*t).clone())
+                    }
+                    _ => None,
+                });
+                if let Some(iface_ty) = iface_payload {
+                    let obj_wasm = self.gc_types.gc_wasm_ty(&iface_ty);
+                    let payload = self.lower_expr(inner)?;
+                    let payload = self.deep_copy_iface_impl_value(payload, Some(&iface_ty))?;
+                    let boxed = self.insert_cast_if_needed(payload, obj_wasm);
+                    return Ok(CHIRExpr::new(
+                        boxed.kind,
+                        Type::Option(Box::new(iface_ty)),
+                        obj_wasm,
+                    ));
+                }
+            }
         }
         // w105d：Float16 期望上下文——无后缀字面量、一元负与四则运算按 half 精度处理
         //（cjc 口径：`let a: Float16 = 1.1` → 1.099609）。注意 AST 优化器会先把纯字面量
@@ -4171,6 +4492,27 @@ impl<'a> LoweringContext<'a> {
     /// 将值包装为 `Some(value)` 的 Option 盒（`[tag=1][value]`）。用于 `??` 的 default
     /// 隐式提升为 `Option<E>`（cjc：`n ?? 整数` 取 default 时得 `Some(整数)`）。
     fn wrap_value_in_option(&mut self, value: CHIRExpr, elem_ty: Type) -> CHIRExpr {
+        // --gc：仅当 `Option<elem>` 本身以可空 typed ref 表示时，Some 载荷即
+        // ref 本身（可空化），不做线性 [tag][payload] 装箱。嵌套 Option（如
+        // `Option<Option<类>>`）在 GC 模型下无 ref 表示，仍走线性盒。
+        if let ValType::Ref(rt) = value.wasm_ty {
+            if self.gc_types.enabled
+                && matches!(
+                    self.gc_wasm_ty(&crate::ast::Type::Option(Box::new(elem_ty.clone()))),
+                    ValType::Ref(_)
+                )
+            {
+                return CHIRExpr {
+                    kind: value.kind,
+                    ty: crate::ast::Type::Option(Box::new(elem_ty)),
+                    wasm_ty: ValType::Ref(wasm_encoder::RefType {
+                        nullable: true,
+                        heap_type: rt.heap_type,
+                    }),
+                    span: value.span,
+                };
+            }
+        }
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let elem_wasm = match &elem_ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
@@ -4210,6 +4552,10 @@ impl<'a> LoweringContext<'a> {
     /// tag 为内建类型 id（见 `any_builtin_tag`）；引用/类值统一为
     /// `ANY_TAG_OBJECT`，payload 存放对象指针。
     pub fn box_value_to_any(&mut self, value: CHIRExpr) -> CHIRExpr {
+        // §10（A1）：`--gc` 下装箱为 GC struct 盒（载荷按实际 wasm 槽类型择族）。
+        if let Some(box_idx) = self.gc_types.any_box_index() {
+            return self.box_value_to_any_gc(value, box_idx);
+        }
         let src_ty = value.ty.clone();
         // w115a：Range 值（堆指针，无 RTTI 头）用独立 tag 装箱，使 `Any 盒中的
         // Range is Range<Int64>` 能与类实例区分。
@@ -4268,6 +4614,45 @@ impl<'a> LoweringContext<'a> {
         CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(tmp_get())) }),
             crate::ast::Type::Struct("Any".to_string(), vec![]), ValType::I32,
+        )
+    }
+
+    /// §10（A1）：`--gc` 装箱——`struct.new_default $AnyBox` + `struct.set` tag/载荷。
+    /// 载荷族由值的**实际 wasm 槽类型**决定（i32/i64/f32/f64/ref）；tag 仍按
+    /// `any_builtin_tag`，引用类（class/Option/String-ref）统一 `ANY_TAG_OBJECT`
+    /// 之外的 String 保留 tag 16，便于 A2/A3 判型。
+    fn box_value_to_any_gc(&mut self, value: CHIRExpr, box_idx: u32) -> CHIRExpr {
+        use wasm_encoder::{HeapType, RefType};
+        // w115a/fix#4：Range 用独立 tag 装箱（线性路径同语义），否则 GC 盒一律
+        // ANY_TAG_OBJECT 会让 `a is Range<Int64>` / `case r: Range<Int64>` 恒不命中。
+        let is_range = matches!(&value.ty, crate::ast::Type::Range)
+            || matches!(&value.ty, crate::ast::Type::Struct(n, _) if n == "Range");
+        let tag = if is_range {
+            crate::chir::ANY_TAG_RANGE
+        } else {
+            Self::any_builtin_tag(&value.ty).unwrap_or(crate::chir::ANY_TAG_OBJECT)
+        };
+        let family = match value.wasm_ty {
+            ValType::I64 => crate::chir::AnyBoxFamily::I64,
+            ValType::F32 => crate::chir::AnyBoxFamily::F32,
+            ValType::F64 => crate::chir::AnyBoxFamily::F64,
+            ValType::Ref(_) => crate::chir::AnyBoxFamily::Ref,
+            _ => crate::chir::AnyBoxFamily::I32,
+        };
+        let box_ty = ValType::Ref(RefType {
+            nullable: false,
+            heap_type: HeapType::Concrete(box_idx),
+        });
+        let tmp = self.alloc_local_typed("__any_box".into(), box_ty);
+        CHIRExpr::new(
+            CHIRExprKind::AnyBoxNew {
+                tag,
+                family,
+                value: Some(Box::new(value)),
+                tmp_local: tmp,
+            },
+            crate::ast::Type::Struct("Any".to_string(), vec![]),
+            box_ty,
         )
     }
 
@@ -4455,6 +4840,17 @@ impl<'a> LoweringContext<'a> {
         fd: i32,
     ) -> CHIRExpr {
         let unit = crate::ast::Type::Unit;
+        // G3：GC 可空 ref 表示不能按线性 [tag][value] 读；借 lower_option_to_str
+        // 生成 "Some(<toString 或占位>)" / "None" 字符串后打印。
+        if matches!(opt.wasm_ty, ValType::Ref(_)) {
+            let s = self.lower_option_to_str(opt, inner_ty);
+            let stmts = vec![crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Print { arg: Some(Box::new(s)), newline, fd },
+                unit.clone(),
+                ValType::I32,
+            ))];
+            return CHIRExpr::new(CHIRExprKind::Block(CHIRBlock { stmts, result: None }), unit, ValType::I32);
+        }
         let ptr = self.alloc_local_typed("__opt_print_ptr".into(), ValType::I32);
         let ptr_get = || CHIRExpr::new(CHIRExprKind::Local(ptr), crate::ast::Type::Int32, ValType::I32);
         let tag = CHIRExpr::new(
@@ -4471,6 +4867,7 @@ impl<'a> LoweringContext<'a> {
             t => t.to_wasm(),
         };
         let align = if inner_wasm == ValType::I64 || inner_wasm == ValType::F64 { 3 } else { 2 };
+        let inner_ty_c = inner_ty.clone();
         let value = CHIRExpr::new(
             CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align },
             inner_ty.clone(), inner_wasm,
@@ -4482,8 +4879,9 @@ impl<'a> LoweringContext<'a> {
                 ValType::I32,
             )
         };
+        let svt = self.str_val_ty();
         let str_lit = |s: &str| {
-            CHIRExpr::new(CHIRExprKind::String(s.to_string()), crate::ast::Type::String, ValType::I32)
+            CHIRExpr::new(CHIRExprKind::String(s.to_string()), crate::ast::Type::String, svt)
         };
         // 嵌套 Option：内层仍是 Option 时递归按 Option 格式输出，
         // 使 `Some(Some(7))` 打印为 `Some(Some(7))` 而非把内层指针当整数。
@@ -4500,11 +4898,23 @@ impl<'a> LoweringContext<'a> {
                 crate::chir::CHIRStmt::Expr(print(Some(Box::new(str_lit(")"))), false)),
             ]
         } else {
-            // w59b：内层为实现了 ToString 的类/结构体/枚举时，先文本化再打印
-            // （cjc：Some(class) 打印 "Some(<toString>)"，而非底层指针）。
-            // w152b：Rune 载荷按字符文本化（cjc `r as Rune` → "Some(a)"，此前
-            // 直接按 i32 码点打印成 "Some(97)"）。
-            let value = if self.has_tostring(&inner_ty)
+            // --gc：载荷是 class 时输出 toString（或稳定占位 `<Name>`），ref 不能直接进
+            // 线性 Print；值载荷（Rune/实现 ToString 的值类型）沿用 w59b/w152b 文本化。
+            // 默认路径沿用 w59b（实现 ToString 的类型先文本化，其余原样，
+            // 与 compat 基线逐字节一致）。
+            let value = if self.gc_types.enabled {
+                match &inner_ty_c {
+                    crate::ast::Type::Struct(n, _) if !matches!(n.as_str(), "Option" | "Array" | "Range" | "String") => {
+                        self.lower_class_to_str(value, n)
+                    }
+                    _ if self.has_tostring(&inner_ty)
+                        || matches!(inner_ty, crate::ast::Type::Rune) =>
+                    {
+                        self.lower_to_string(value, &inner_ty)
+                    }
+                    _ => value,
+                }
+            } else if self.has_tostring(&inner_ty)
                 || matches!(inner_ty, crate::ast::Type::Rune)
             {
                 self.lower_to_string(value, &inner_ty)
@@ -4538,6 +4948,795 @@ impl<'a> LoweringContext<'a> {
         CHIRExpr::new(CHIRExprKind::Block(CHIRBlock { stmts, result: None }), unit, ValType::I32)
     }
 
+    // ── G5b：插值/打印的 ToString 归一（Option<Int64>、class、标量）──
+    fn str_lit_s(s: &str, wasm: ValType) -> CHIRExpr {
+        CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, wasm)
+    }
+
+    /// __str_concat(a, b) 调用；无助手时退化为 a（保底）。
+    /// G8：--gc 下 String 为 GC ref，须走 __gc_str_concat 否则类型不符。
+    fn gen_str_concat(&self, a: CHIRExpr, b: CHIRExpr) -> CHIRExpr {
+        let name = if self.gc_string() { "__gc_str_concat" } else { "__str_concat" };
+        match self.func_indices.get(name).copied() {
+            Some(idx) => CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: idx, args: vec![a, b] },
+                Type::String, self.str_val_ty(),
+            ),
+            None => a,
+        }
+    }
+
+    /// 标量/字符串 → String 表达式。
+    fn lower_scalar_to_str(&self, inner: CHIRExpr) -> CHIRExpr {
+        let gc = self.gc_string();
+        let i64_to_str = self.func_indices.get("__i64_to_str").copied();
+        let f64_to_str = self.func_indices.get("__f64_to_str").copied();
+        let bool_to_str = self.func_indices.get("__bool_to_str").copied();
+        // 线性助手返回 i32 串；--gc 下再包成 GC array（保留线性→GC 边界拷贝）。
+        let mk = |idx: u32, args: Vec<CHIRExpr>| -> CHIRExpr {
+            let lin = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: idx, args },
+                Type::String, ValType::I32,
+            );
+            if gc { self.gc_wrap_str(lin) } else { lin }
+        };
+        // w104b / sync #31：--gc 下 Float32/Float16（wasm 层均为 f32）须先提升到
+        // f64 再文本化。否则落入下方 `_` 分支按 i32→i64 有符号扩展
+        // （type mismatch: expected i32, found f32）——`Array<Float32>` /
+        // `Array<Float16>` 的 println 逐元素文本化正走此路径。非 GC 保持既有
+        // 行为不变（默认路径 Float32 文本化走 lower_to_string 的
+        // Float16|Float32 分支），确保默认输出逐字节一致。
+        if gc && inner.wasm_ty == ValType::F32 {
+            let as_f64 = CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(inner), from_ty: ValType::F32, to_ty: ValType::F64 },
+                Type::Float64, ValType::F64,
+            );
+            return match f64_to_str {
+                Some(idx) => mk(idx, vec![as_f64]),
+                None => as_f64,
+            };
+        }
+        match inner.wasm_ty {
+            ValType::I64 => {
+                // 同步 #14：UInt64/UIntNative 须走无符号十进制（w85a D7 回归；
+                // 此前按 __i64_to_str 有符号打印，18446744073709551615 → -1）。
+                if matches!(inner.ty, Type::UInt64 | Type::UIntNative) {
+                    if let Some(idx) = self.func_indices.get("__u64_to_str").copied() {
+                        return mk(idx, vec![inner]);
+                    }
+                }
+                match i64_to_str {
+                    Some(idx) => mk(idx, vec![inner]),
+                    None => inner,
+                }
+            }
+            ValType::F64 => match f64_to_str {
+                Some(idx) => mk(idx, vec![inner]),
+                None => inner,
+            },
+            _ => {
+                if matches!(inner.ty, Type::Bool) {
+                    match bool_to_str {
+                        Some(idx) => mk(idx, vec![inner]),
+                        None => inner,
+                    }
+                } else if matches!(inner.ty, Type::String) {
+                    inner
+                } else {
+                    match i64_to_str {
+                        Some(idx) => {
+                            // 同步 #14：无符号 32 位及以下零扩展到 i64 再文本化
+                            //（w85a D7 空格插值回归：UInt32 4294967295 → -1）。
+                            let wide = match inner.ty {
+                                Type::UInt8 | Type::UInt16 | Type::UInt32 => {
+                                    let mask = match inner.ty {
+                                        Type::UInt8 => 0xFFi64,
+                                        Type::UInt16 => 0xFFFFi64,
+                                        _ => 0xFFFFFFFFi64,
+                                    };
+                                    self.zero_extend_uint_to_i64(inner, mask)
+                                }
+                                _ => CHIRExpr::new(
+                                    CHIRExprKind::Cast { expr: Box::new(inner), from_ty: ValType::I32, to_ty: ValType::I64 },
+                                    Type::Int64, ValType::I64,
+                                ),
+                            };
+                            mk(idx, vec![wide])
+                        }
+                        None => inner,
+                    }
+                }
+            }
+        }
+    }
+
+    /// G8：构造「primitive → String」调用（__i64_to_str/__f64_to_str/...）。
+    /// 线性助手返回 i32 串；--gc 下必须包成 GC array i8，否则 i32 会被误当作
+    /// GC ref 存入 (ref $Str) 槽（type_methods 等 `n.toString()` 的根因）。
+    fn scalar_str_call(&self, func_idx: u32, inner: CHIRExpr) -> CHIRExpr {
+        let lin = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx, args: vec![inner] },
+            Type::String, ValType::I32,
+        );
+        if self.gc_string() { self.gc_wrap_str(lin) } else { lin }
+    }
+
+    /// G8：把线性 i32 串包成 GC array i8（`__gc_linear_to_str`）。
+    fn gc_wrap_str(&self, lin: CHIRExpr) -> CHIRExpr {
+        match self.func_indices.get("__gc_linear_to_str").copied() {
+            Some(idx) => CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: idx, args: vec![lin] },
+                Type::String, self.str_val_ty(),
+            ),
+            None => lin,
+        }
+    }
+
+    /// G8：`--gc` 下的字符串插值（字面量/标量/引用都转为 GC 串后 __gc_str_concat）。
+    fn lower_interpolate_gc(
+        &mut self,
+        parts: &[crate::ast::InterpolatePart],
+    ) -> Result<CHIRExpr, String> {
+        let concat_idx = self.func_indices.get("__gc_str_concat").copied();
+        let mut result: Option<CHIRExpr> = None;
+        for part in parts {
+            let part_expr = match part {
+                crate::ast::InterpolatePart::Literal(s) => CHIRExpr::new(
+                    CHIRExprKind::String(s.clone()),
+                    Type::String, self.str_val_ty(),
+                ),
+                crate::ast::InterpolatePart::Expr(e) => {
+                    let inner = self.lower_expr(e)?;
+                    if Self::is_any_type(&inner.ty) {
+                        // §10（A3 延伸）：Any 盒按 tag 取载荷文本化。
+                        self.lower_any_to_string(inner)
+                    } else if matches!(inner.ty, Type::String) {
+                        inner
+                    } else if matches!(inner.wasm_ty, ValType::Ref(_)) {
+                        // class/Option<类> 等 ref：经 toString/占位转 GC 串
+                        self.lower_to_str(inner)
+                    } else if matches!(inner.ty, Type::Unit | Type::Nothing) {
+                        // 保留副作用，结果打印 "()"。（--gc 下 String 为 GC ref，
+                        // 字面量宽度须用 str_val_ty，否则按线性 i32 地址发射→空串。）
+                        let lit = CHIRExpr::new(
+                            CHIRExprKind::String("()".to_string()),
+                            Type::String, self.str_val_ty(),
+                        );
+                        CHIRExpr::new(
+                            CHIRExprKind::Block(CHIRBlock {
+                                stmts: vec![crate::chir::CHIRStmt::Expr(inner)],
+                                result: Some(Box::new(lit)),
+                            }),
+                            Type::String, self.str_val_ty(),
+                        )
+                    } else if matches!(&inner.ty, Type::Array(e) if matches!(**e, Type::Rune)) {
+                        // w151c 的 GC 分支：`Array<Rune>` 插值按字符直接拼接
+                        //（"${runeArray}" → "abc"），与 toString 的 "[a, b]" 不同。
+                        self.lower_rune_array_to_string(inner)
+                    } else {
+                        let t = inner.ty.clone();
+                        self.lower_to_string(inner, &t)
+                    }
+                }
+            };
+            result = Some(match result {
+                None => part_expr,
+                Some(prev) => match concat_idx {
+                    Some(idx) => CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: idx, args: vec![prev, part_expr] },
+                        Type::String, self.str_val_ty(),
+                    ),
+                    None => part_expr,
+                },
+            });
+        }
+        Ok(result.unwrap_or_else(|| CHIRExpr::new(
+            CHIRExprKind::String(String::new()),
+            Type::String, self.str_val_ty(),
+        )))
+    }
+
+    /// class/struct 实例 → String：若有 `toString` 方法则调用，否则返回稳定的
+    /// 占位 `<Name>`（cjc 对无 ToString 的类插值是编译错误，故占位为可接受差异）。
+    fn lower_class_to_str(&self, el: CHIRExpr, name: &str) -> CHIRExpr {
+        let key1 = format!("{}.toString$1", name);
+        let key2 = format!("{}.toString", name);
+        if let Some(idx) = self.func_indices.get(&key1).or_else(|| self.func_indices.get(&key2)).copied() {
+            return CHIRExpr::new(CHIRExprKind::Call { func_idx: idx, args: vec![el] }, Type::String, self.str_val_ty());
+        }
+        Self::str_lit_s(&format!("<{}>", name), self.str_val_ty())
+    }
+
+    /// Option<T> → String（线性盒 `[tag][value]` 或 GC 可空 ref）。
+    fn lower_option_to_str(&mut self, opt: CHIRExpr, inner_ty: Type) -> CHIRExpr {
+        let none_str = Self::str_lit_s("None", self.str_val_ty());
+        if matches!(opt.wasm_ty, ValType::Ref(_)) {
+            let opt_ty = opt.ty.clone();
+            let opt_wasm = opt.wasm_ty;
+            let local = self.alloc_local_typed("__ots_ref".into(), opt_wasm);
+            let local_get = || CHIRExpr::new(CHIRExprKind::Local(local), opt_ty.clone(), opt_wasm);
+            let cond = CHIRExpr::new(CHIRExprKind::RefIsNull(Box::new(local_get())), Type::Bool, ValType::I32);
+            // Some 分支：可空 ref → 非空 ref（ref.as_non_null）后取 toString。
+            let non_null_ty = match opt_wasm {
+                ValType::Ref(rt) => ValType::Ref(wasm_encoder::RefType {
+                    nullable: false,
+                    heap_type: rt.heap_type,
+                }),
+                other => other,
+            };
+            let payload = CHIRExpr::new(
+                CHIRExprKind::RefAsNonNull(Box::new(local_get())),
+                inner_ty.clone(), non_null_ty,
+            );
+            let payload_str = if matches!(inner_ty, Type::String) {
+                // Option<String>：载荷本身即 GC 串 ref，直接取用。
+                payload
+            } else {
+                // 嵌套 Option / 容器 / class：统一走 lower_to_str 递归文本化
+                //（此前只调 lower_class_to_str，`Option<Option<_>>` 的载荷被当
+                // 未知类占位或裸指针）。
+                self.lower_to_str(payload)
+            };
+            let some_str = self.gen_str_concat(
+                Self::str_lit_s("Some(", self.str_val_ty()),
+                self.gen_str_concat(payload_str, Self::str_lit_s(")", self.str_val_ty())),
+            );
+            let if_expr = CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(cond),
+                    then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(none_str)) },
+                    else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(some_str)) }),
+                },
+                Type::String, self.str_val_ty(),
+            );
+            return CHIRExpr::new(
+                CHIRExprKind::Block(CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Let { local_idx: local, value: opt }],
+                    result: Some(Box::new(if_expr)),
+                }),
+                Type::String, self.str_val_ty(),
+            );
+        }
+        // 线性盒
+        let ptr = self.alloc_local_typed("__ots_ptr".into(), ValType::I32);
+        let ptr_get = || CHIRExpr::new(CHIRExprKind::Local(ptr), Type::Int32, ValType::I32);
+        let tag = CHIRExpr::new(CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 }, Type::Int32, ValType::I32);
+        let one = CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32);
+        let cond = CHIRExpr::new(CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(tag), right: Box::new(one) }, Type::Bool, ValType::I32);
+        let inner_wasm = match &inner_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
+        let align = if inner_wasm == ValType::I64 || inner_wasm == ValType::F64 { 3 } else { 2 };
+        let value = CHIRExpr::new(CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align }, inner_ty.clone(), inner_wasm);
+        let value_str = match &inner_ty {
+            // class/struct（非内建容器）→ toString 或稳定占位 `<Name>`。
+            Type::Struct(n, _)
+                if !matches!(
+                    n.as_str(),
+                    "Option" | "Array" | "Range" | "String" | "ArrayList" | "ArrayStack"
+                        | "LinkedList" | "HashSet" | "HashMap"
+                ) =>
+            {
+                self.lower_class_to_str(value, n)
+            }
+            // 嵌套 Option / 数组 / 集合等仍需递归文本化；此前一律按标量打印，
+            // `Option<Option<T>>` 的内层指针被直接打成十进制。
+            _ => self.lower_to_string(value, &inner_ty),
+        };
+        let some_str = self.gen_str_concat(
+            Self::str_lit_s("Some(", self.str_val_ty()),
+            self.gen_str_concat(value_str, Self::str_lit_s(")", self.str_val_ty())),
+        );
+        let if_expr = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(some_str)) },
+                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(none_str)) }),
+            },
+            Type::String, self.str_val_ty(),
+        );
+        CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: ptr, value: opt }],
+                result: Some(Box::new(if_expr)),
+            }),
+            Type::String, self.str_val_ty(),
+        )
+    }
+
+    /// 任意可插值的值 → String。
+    fn lower_to_str(&mut self, inner: CHIRExpr) -> CHIRExpr {
+        // G8：String 已是字符串，直接返回（--gc 下为 ref String，println 直接输出）。
+        if matches!(inner.ty, crate::ast::Type::String) {
+            return inner;
+        }
+        // 任务包 #4（2.1b）：GC ArrayList 的文本化（插值/拼接路径）。
+        if let Some(l) = self.gc_al_layout(&inner.ty) {
+            let probe = inner.clone();
+            if let Ok(s) = self.gc_al_to_string_gc(probe, &l) {
+                return s;
+            }
+        }
+        // §10（A3 延伸）：Any 盒按 tag 取载荷文本化（GC 盒 struct.get / 线性 load）。
+        if Self::is_any_type(&inner.ty) {
+            return self.lower_any_to_string(inner);
+        }
+        // Option<T>（含类型注解解析出的 Struct("Option",[T])）
+        if let Some(ity) = crate::chir::gc::option_inner(&inner.ty).cloned() {
+            return self.lower_option_to_str(inner, ity);
+        }
+        // Array<T>（--gc 下 `Array<String>` / `Array<接口>` 为 GC array ref）：
+        // 走数组文本化（lower_array_to_string 内部按接收者表示分派线性/GC 遍历）。
+        // 此前 ref 数组落到 lower_scalar_to_str，把 ref 当标量强转 → 非法 wasm。
+        match &inner.ty {
+            crate::ast::Type::Array(elem) => {
+                let elem = (**elem).clone();
+                return self.lower_array_to_string(inner, &elem);
+            }
+            crate::ast::Type::Struct(n, a) if n == "Array" && a.len() == 1 => {
+                let elem = a[0].clone();
+                return self.lower_array_to_string(inner, &elem);
+            }
+            _ => {}
+        }
+        // class/struct 实例
+        if let Type::Struct(name, _) = &inner.ty {
+            // 探针环 fix#5：GC `HashSet<T_ref>` / `HashMap<K,V>` 是 GC struct，
+            // 插值文本化此前落入 class 占位（`<HashSet>`）。按插入序迭代助手
+            // 构造 "[e0, e1]"。
+            if name == "HashSet" {
+                let set_ty = inner.ty.clone();
+                if let Some(l) = self.gc_hs_layout(&set_ty) {
+                    if let Ok(s) = self.gc_hs_to_string_gc(inner.clone(), &l) {
+                        return s;
+                    }
+                }
+            }
+            if !matches!(name.as_str(), "Option" | "Array" | "Range" | "String") {
+                let inner_c = inner.clone();
+                return self.lower_class_to_str(inner_c, name);
+            }
+        }
+        self.lower_scalar_to_str(inner)
+    }
+
+    // ── G5b：Array<T> 方法（clone/slice/concat/contains/indexOf/reverse/fill）──
+    // 统一骨架：长度经 `array_len_i32`（GC=array.len / 线性=load 头），元素读写经
+    // ArrayGet/ArraySet（codegen 按数组 wasm_ty 分派 GC array.get/set 或线性槽），
+    // 新建数组经 `make_array_new`（GC=array.new_default / 线性=alloc+写头），
+    // 引用相等用 RefEq。默认路径（线性）与 --gc 共用同一体，语义一致。
+
+    fn array_len_i32(&self, arr: CHIRExpr) -> CHIRExpr {
+        if matches!(arr.wasm_ty, ValType::Ref(_)) {
+            let raw = CHIRExpr::new(CHIRExprKind::ArrayLen(Box::new(arr)), Type::Int64, ValType::I64);
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(raw), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32, ValType::I32,
+            )
+        } else {
+            // w68b（项 2）：Array 视图头为 len|0x80000000，取长度须屏蔽最高位；
+            // 普通数组头即长度（最高位 0），掩码无损。
+            CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::BitAnd,
+                    left: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(arr), offset: 0, align: 2 },
+                        Type::Int32, ValType::I32,
+                    )),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(i32::MAX as i64), Type::Int32, ValType::I32,
+                    )),
+                },
+                Type::Int32, ValType::I32,
+            )
+        }
+    }
+
+    /// 生成一个长度为 n 的新数组（GC=array.new_default；线性=alloc(4+n*size)+写头）。
+    fn make_array_new(&mut self, n: CHIRExpr, arr_ty: &Type, elem_wasm: ValType, tag: &str) -> CHIRExpr {
+        let arr_wasm = self.gc_wasm_ty(arr_ty);
+        if matches!(arr_wasm, ValType::Ref(_)) {
+            return CHIRExpr::new(
+                CHIRExprKind::ArrayNewDefault(Box::new(n)),
+                arr_ty.clone(), arr_wasm,
+            );
+        }
+        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        let elem_size: i32 = if elem_wasm == ValType::I64 || elem_wasm == ValType::F64 { 8 } else { 4 };
+        let tmp = self.alloc_local_typed(format!("__arr_{}", tag), ValType::I32);
+        let tmp_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), Type::Int32, ValType::I32);
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let n_for_store = n.clone();
+        let total = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Add,
+                left: Box::new(int(4)),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Mul,
+                        left: Box::new(n),
+                        right: Box::new(int(elem_size as i64)),
+                    },
+                    Type::Int32, ValType::I32,
+                )),
+            },
+            Type::Int32, ValType::I32,
+        );
+        let alloc_call = CHIRExpr::new(CHIRExprKind::Call { func_idx: alloc_idx, args: vec![total] }, Type::Int32, ValType::I32);
+        // 写长度头（偏移 0），然后返回 dst 指针。
+        let store_len = CHIRExpr::new(
+            CHIRExprKind::Store { ptr: Box::new(tmp_get()), value: Box::new(n_for_store), offset: 0, align: 2 },
+            Type::Unit, ValType::I32,
+        );
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: tmp, value: alloc_call },
+            crate::chir::CHIRStmt::Expr(store_len),
+        ];
+        CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(CHIRExpr::new(
+                CHIRExprKind::Local(tmp), arr_ty.clone(), ValType::I32,
+            ))) }),
+            arr_ty.clone(), ValType::I32,
+        )
+    }
+
+    /// 元素读：ArrayGet（GC→array.get；线性→按元素宽度的 load）。
+    fn gen_elem_get(arr: CHIRExpr, idx: CHIRExpr, elem_ty: &Type, elem_wasm: ValType) -> CHIRExpr {
+        CHIRExpr::new(
+            CHIRExprKind::ArrayGet { array: Box::new(arr), index: Box::new(idx) },
+            elem_ty.clone(), elem_wasm,
+        )
+    }
+
+    /// 元素写：ArraySet（GC→array.set；线性→按元素宽度的 store）。
+    fn gen_elem_set(arr: CHIRExpr, idx: CHIRExpr, val: CHIRExpr) -> CHIRExpr {
+        CHIRExpr::new(
+            CHIRExprKind::ArraySet { array: Box::new(arr), index: Box::new(idx), value: Box::new(val) },
+            Type::Unit, ValType::I32,
+        )
+    }
+
+    /// `try_lower_array_method`：命中 7 个数组方法之一则返回 Some。
+    fn try_lower_array_method(
+        &mut self,
+        object: &Expr,
+        obj_ty: &Type,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<Option<CHIRExpr>, String> {
+        let Type::Array(elem_box) = obj_ty else { return Ok(None) };
+        let target = match method {
+            "clone" => args.is_empty(),
+            "slice" => args.len() == 2,
+            "concat" => args.len() == 1,
+            "contains" => args.len() == 1,
+            "indexOf" => args.len() == 1,
+            "reverse" => args.is_empty(),
+            "fill" => args.len() == 1,
+            _ => false,
+        };
+        if !target {
+            return Ok(None);
+        }
+        // 仅 GC 表示的数组（ref 元素族）走本骨架；线性表示数组沿用下方 compat
+        // 路径——其 `slice` 返回共享数据视图（cjc 语义），而本骨架的 slice 是拷贝，
+        // 会破坏视图别名（b143a_s05 `src.copyTo(view)` 写不到原数组）。
+        if !matches!(self.gc_wasm_ty(obj_ty), ValType::Ref(_)) {
+            return Ok(None);
+        }
+        let elem_ty = (**elem_box).clone();
+        let arr_ty = obj_ty.clone();
+        let arr_wasm = self.gc_wasm_ty(&arr_ty);
+        let elem_wasm = match &elem_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let add = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(a), right: Box::new(b) },
+            Type::Int32, ValType::I32);
+        let sub = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Sub, left: Box::new(a), right: Box::new(b) },
+            Type::Int32, ValType::I32);
+        let lt = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(a), right: Box::new(b) },
+            Type::Bool, ValType::I32);
+
+        // 公共：src 局部
+        let src_local = self.alloc_local_typed("__am_src".into(), arr_wasm);
+        let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_local), arr_ty.clone(), arr_wasm);
+        let mut stmts: Vec<crate::chir::CHIRStmt> = vec![
+            crate::chir::CHIRStmt::Let { local_idx: src_local, value: self.lower_expr(object)? },
+        ];
+
+        match method {
+            "clone" => {
+                let len_local = self.alloc_local_typed("__am_len".into(), ValType::I32);
+                let len_get = || CHIRExpr::new(CHIRExprKind::Local(len_local), Type::Int32, ValType::I32);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: len_local, value: self.array_len_i32(src_get()) });
+                let dst = self.make_array_new(len_get(), &arr_ty, elem_wasm, "clone");
+                let dst_local = self.alloc_local_typed("__am_dst".into(), arr_wasm);
+                let dst_get = || CHIRExpr::new(CHIRExprKind::Local(dst_local), arr_ty.clone(), arr_wasm);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: dst_local, value: dst });
+                self.emit_copy_loop(&mut stmts, &src_get, &dst_get, &int(0), &int(0), &len_get, &elem_ty, elem_wasm);
+                return Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(dst_get())) }),
+                    arr_ty.clone(), arr_wasm,
+                )));
+            }
+            "slice" => {
+                let start_e = self.lower_expr(&args[0])?;
+                let start = self.insert_cast_if_needed(start_e, ValType::I32);
+                let n_e = self.lower_expr(&args[1])?;
+                let n = self.insert_cast_if_needed(n_e, ValType::I32);
+                let start_local = self.alloc_local_typed("__am_start".into(), ValType::I32);
+                let n_local = self.alloc_local_typed("__am_n".into(), ValType::I32);
+                let start_get = || CHIRExpr::new(CHIRExprKind::Local(start_local), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_local), Type::Int32, ValType::I32);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: start_local, value: start });
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: n_local, value: n });
+                let dst = self.make_array_new(n_get(), &arr_ty, elem_wasm, "slice");
+                let dst_local = self.alloc_local_typed("__am_dst".into(), arr_wasm);
+                let dst_get = || CHIRExpr::new(CHIRExprKind::Local(dst_local), arr_ty.clone(), arr_wasm);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: dst_local, value: dst });
+                // dst[i] = src[start + i]
+                self.emit_copy_loop(&mut stmts, &src_get, &dst_get, &start_get(), &int(0), &n_get, &elem_ty, elem_wasm);
+                return Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(dst_get())) }),
+                    arr_ty.clone(), arr_wasm,
+                )));
+            }
+            "concat" => {
+                let other = self.lower_expr(&args[0])?;
+                let other_local = self.alloc_local_typed("__am_other".into(), arr_wasm);
+                let other_get = || CHIRExpr::new(CHIRExprKind::Local(other_local), arr_ty.clone(), arr_wasm);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: other_local, value: other });
+                let l1_local = self.alloc_local_typed("__am_l1".into(), ValType::I32);
+                let l2_local = self.alloc_local_typed("__am_l2".into(), ValType::I32);
+                let l1_get = || CHIRExpr::new(CHIRExprKind::Local(l1_local), Type::Int32, ValType::I32);
+                let l2_get = || CHIRExpr::new(CHIRExprKind::Local(l2_local), Type::Int32, ValType::I32);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: l1_local, value: self.array_len_i32(src_get()) });
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: l2_local, value: self.array_len_i32(other_get()) });
+                let total = add(l1_get(), l2_get());
+                let dst = self.make_array_new(total, &arr_ty, elem_wasm, "concat");
+                let dst_local = self.alloc_local_typed("__am_dst".into(), arr_wasm);
+                let dst_get = || CHIRExpr::new(CHIRExprKind::Local(dst_local), arr_ty.clone(), arr_wasm);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: dst_local, value: dst });
+                // dst[0..l1] = src
+                self.emit_copy_loop(&mut stmts, &src_get, &dst_get, &int(0), &int(0), &l1_get, &elem_ty, elem_wasm);
+                // dst[l1 + i] = other[i]
+                self.emit_copy_loop(&mut stmts, &other_get, &dst_get, &int(0), &l1_get(), &l2_get, &elem_ty, elem_wasm);
+                return Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(dst_get())) }),
+                    arr_ty.clone(), arr_wasm,
+                )));
+            }
+            "reverse" => {
+                let l_local = self.alloc_local_typed("__am_len".into(), ValType::I32);
+                let l_get = || CHIRExpr::new(CHIRExprKind::Local(l_local), Type::Int32, ValType::I32);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: l_local, value: self.array_len_i32(src_get()) });
+                let i = self.alloc_local_typed("__am_i".into(), ValType::I32);
+                let j = self.alloc_local_typed("__am_j".into(), ValType::I32);
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i), Type::Int32, ValType::I32);
+                let j_get = || CHIRExpr::new(CHIRExprKind::Local(j), Type::Int32, ValType::I32);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: i, value: int(0) });
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: j, value: sub(l_get(), int(1)) });
+                let tmp = self.alloc_local_typed("__am_t".into(), elem_wasm);
+                let tmp_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), elem_ty.clone(), elem_wasm);
+                let body = CHIRBlock {
+                    stmts: vec![
+                        crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Local(tmp), value: Self::gen_elem_get(src_get(), i_get(), &elem_ty, elem_wasm) },
+                        crate::chir::CHIRStmt::Expr(Self::gen_elem_set(src_get(), i_get(), Self::gen_elem_get(src_get(), j_get(), &elem_ty, elem_wasm))),
+                        crate::chir::CHIRStmt::Expr(Self::gen_elem_set(src_get(), j_get(), tmp_get())),
+                        crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Local(i), value: add(i_get(), int(1)) },
+                        crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Local(j), value: sub(j_get(), int(1)) },
+                    ],
+                    result: None,
+                };
+                let cond = lt(i_get(), j_get());
+                stmts.push(crate::chir::CHIRStmt::While { cond, body });
+                return Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+                    Type::Unit, ValType::I32,
+                )));
+            }
+            "fill" => {
+                let val_e = self.lower_expr(&args[0])?;
+                let val = self.insert_cast_if_needed(val_e, elem_wasm);
+                let val_local = self.alloc_local_typed("__am_val".into(), elem_wasm);
+                let val_get = || CHIRExpr::new(CHIRExprKind::Local(val_local), elem_ty.clone(), elem_wasm);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: val_local, value: val });
+                let l_local = self.alloc_local_typed("__am_len".into(), ValType::I32);
+                let l_get = || CHIRExpr::new(CHIRExprKind::Local(l_local), Type::Int32, ValType::I32);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: l_local, value: self.array_len_i32(src_get()) });
+                let i = self.alloc_local_typed("__am_i".into(), ValType::I32);
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i), Type::Int32, ValType::I32);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: i, value: int(0) });
+                let body = CHIRBlock {
+                    stmts: vec![
+                        crate::chir::CHIRStmt::Expr(Self::gen_elem_set(src_get(), i_get(), val_get())),
+                        crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Local(i), value: add(i_get(), int(1)) },
+                    ],
+                    result: None,
+                };
+                let cond = lt(i_get(), l_get());
+                stmts.push(crate::chir::CHIRStmt::While { cond, body });
+                return Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+                    Type::Unit, ValType::I32,
+                )));
+            }
+            "contains" | "indexOf" => {
+                let needle = self.lower_expr(&args[0])?;
+                let needle = self.insert_cast_if_needed(needle, elem_wasm);
+                let needle_local = self.alloc_local_typed("__am_needle".into(), elem_wasm);
+                let needle_get = || CHIRExpr::new(CHIRExprKind::Local(needle_local), elem_ty.clone(), elem_wasm);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: needle_local, value: needle });
+                let l_local = self.alloc_local_typed("__am_len".into(), ValType::I32);
+                let l_get = || CHIRExpr::new(CHIRExprKind::Local(l_local), Type::Int32, ValType::I32);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: l_local, value: self.array_len_i32(src_get()) });
+                let i = self.alloc_local_typed("__am_i".into(), ValType::I32);
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i), Type::Int32, ValType::I32);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: i, value: int(0) });
+                let found = self.alloc_local_typed("__am_found".into(), ValType::I32);
+                let found_get = || CHIRExpr::new(CHIRExprKind::Local(found), Type::Int32, ValType::I32);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: found, value: int(0) });
+                let eq = if matches!(elem_wasm, ValType::Ref(_)) {
+                    CHIRExpr::new(
+                        CHIRExprKind::RefEq(
+                            Box::new(Self::gen_elem_get(src_get(), i_get(), &elem_ty, elem_wasm)),
+                            Box::new(needle_get()),
+                        ),
+                        Type::Bool, ValType::I32,
+                    )
+                } else {
+                    CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Eq,
+                            left: Box::new(Self::gen_elem_get(src_get(), i_get(), &elem_ty, elem_wasm)),
+                            right: Box::new(needle_get()),
+                        },
+                        Type::Bool, ValType::I32,
+                    )
+                };
+                // if (!found && eq) { found = 1; idx = i }
+                let not_found = CHIRExpr::new(
+                    CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(found_get()) },
+                    Type::Bool, ValType::I32,
+                );
+                let and_cond = CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalAnd, left: Box::new(not_found), right: Box::new(eq) },
+                    Type::Bool, ValType::I32,
+                );
+                let hit_idx = self.alloc_local_typed("__am_hit".into(), ValType::I32);
+                let hit_get = || CHIRExpr::new(CHIRExprKind::Local(hit_idx), Type::Int32, ValType::I32);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: hit_idx, value: int(0) });
+                let then_block = CHIRBlock {
+                    stmts: vec![
+                        crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Local(found), value: int(1) },
+                        crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Local(hit_idx), value: i_get() },
+                    ],
+                    result: None,
+                };
+                let if_expr = CHIRExpr::new(
+                    CHIRExprKind::If { cond: Box::new(and_cond), then_block, else_block: None },
+                    Type::Unit, ValType::I32,
+                );
+                let body = CHIRBlock {
+                    stmts: vec![
+                        crate::chir::CHIRStmt::Expr(if_expr),
+                        crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Local(i), value: add(i_get(), int(1)) },
+                    ],
+                    result: None,
+                };
+                let cond = lt(i_get(), l_get());
+                stmts.push(crate::chir::CHIRStmt::While { cond, body });
+                if method == "contains" {
+                    let result = CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::NotEq, left: Box::new(found_get()), right: Box::new(int(0)) },
+                        Type::Bool, ValType::I32,
+                    );
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(result)) }),
+                        Type::Bool, ValType::I32,
+                    )));
+                }
+                // indexOf → Option<Int64> 线性盒 [tag][i64 value]（Some 不装箱约定仅
+                // 适用于 class payload；此处 payload 是值类型 Int64）。
+                let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+                let res = self.alloc_local_typed("__am_res".into(), ValType::I32);
+                let res_get = || CHIRExpr::new(CHIRExprKind::Local(res), Type::Int32, ValType::I32);
+                let none_box = self.alloc_local_typed("__am_none".into(), ValType::I32);
+                let none_get = || CHIRExpr::new(CHIRExprKind::Local(none_box), Type::Int32, ValType::I32);
+                stmts.push(crate::chir::CHIRStmt::Let { local_idx: none_box, value: CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: alloc_idx, args: vec![int(4)] }, Type::Int32, ValType::I32) });
+                stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::Store { ptr: Box::new(none_get()), value: Box::new(int(0)), offset: 0, align: 2 },
+                    Type::Unit, ValType::I32)));
+                stmts.push(crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Local(res), value: none_get() });
+                // if (found) { box Some(i64 hit) }
+                let some_box = self.alloc_local_typed("__am_some".into(), ValType::I32);
+                let some_get = || CHIRExpr::new(CHIRExprKind::Local(some_box), Type::Int32, ValType::I32);
+                let i64_hit = CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(hit_get()), from_ty: ValType::I32, to_ty: ValType::I64 },
+                    Type::Int64, ValType::I64,
+                );
+                let found_cond = CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::NotEq, left: Box::new(found_get()), right: Box::new(int(0)) },
+                    Type::Bool, ValType::I32,
+                );
+                let some_then = CHIRBlock {
+                    stmts: vec![
+                        crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Local(some_box), value: CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: alloc_idx, args: vec![int(12)] }, Type::Int32, ValType::I32) },
+                        crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                            CHIRExprKind::Store { ptr: Box::new(some_get()), value: Box::new(int(1)), offset: 0, align: 2 },
+                            Type::Unit, ValType::I32)),
+                        crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                            CHIRExprKind::Store { ptr: Box::new(some_get()), value: Box::new(i64_hit), offset: 4, align: 3 },
+                            Type::Unit, ValType::I32)),
+                        crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Local(res), value: some_get() },
+                    ],
+                    result: None,
+                };
+                let some_if = CHIRExpr::new(
+                    CHIRExprKind::If { cond: Box::new(found_cond), then_block: some_then, else_block: None },
+                    Type::Unit, ValType::I32,
+                );
+                stmts.push(crate::chir::CHIRStmt::Expr(some_if));
+                return Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(res_get())) }),
+                    Type::Option(Box::new(Type::Int64)), ValType::I32,
+                )));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    /// 复制循环：for i in 0..len { dst[dst_base + i] = src[src_base + i] }。
+    #[allow(clippy::too_many_arguments)]
+    fn emit_copy_loop(
+        &mut self,
+        stmts: &mut Vec<crate::chir::CHIRStmt>,
+        src_get: &dyn Fn() -> CHIRExpr,
+        dst_get: &dyn Fn() -> CHIRExpr,
+        src_base: &CHIRExpr,
+        dst_base: &CHIRExpr,
+        len_get: &dyn Fn() -> CHIRExpr,
+        elem_ty: &Type,
+        elem_wasm: ValType,
+    ) {
+        let i = self.alloc_local_typed("__am_i".into(), ValType::I32);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i), Type::Int32, ValType::I32);
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let plus = |base: &CHIRExpr, idx: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(base.clone()), right: Box::new(idx) },
+            Type::Int32, ValType::I32);
+        stmts.push(crate::chir::CHIRStmt::Let { local_idx: i, value: int(0) });
+        let src_idx = plus(src_base, i_get());
+        let dst_idx = plus(dst_base, i_get());
+        let body = CHIRBlock {
+            stmts: vec![
+                crate::chir::CHIRStmt::Expr(Self::gen_elem_set(
+                    dst_get(), dst_idx,
+                    Self::gen_elem_get(src_get(), src_idx, elem_ty, elem_wasm),
+                )),
+                crate::chir::CHIRStmt::Assign { target: crate::chir::CHIRLValue::Local(i),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(i_get()), right: Box::new(int(1)) },
+                        Type::Int32, ValType::I32) },
+            ],
+            result: None,
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(len_get()) },
+            Type::Bool, ValType::I32,
+        );
+        stmts.push(crate::chir::CHIRStmt::While { cond, body });
+    }
+
     /// w99a：直接 `println(a ?? b)`（a: Option<U> 且 U 非 Option；b: Option<R>）。
     /// cjc 的打印按运行期分支：Some 时打印载荷 U 本身（不包 `Some(...)`），None 时
     /// 按右值 Option 打印 `Some(R)`/`None`。这与 `let r: Option<..> = a ?? b` 的
@@ -4552,6 +5751,11 @@ impl<'a> LoweringContext<'a> {
         fd: i32,
     ) -> Result<CHIRExpr, String> {
         let opt = self.lower_expr(option)?;
+        // 探针环 fix#5：--gc 下 Option<String/类> 为可空 typed ref（None=null），
+        // 不能按线性盒 `[tag@0][payload@4]` 读。按 ref.is_null 分支 + 载荷即 ref。
+        if matches!(opt.wasm_ty, ValType::Ref(_)) {
+            return self.lower_coalesce_print_dynamic_gc(opt, default, u, r, newline, fd);
+        }
         let opt = self.insert_cast_if_needed(opt, ValType::I32);
         let def = self.lower_expr(default)?;
         let tmp = self.alloc_local_typed("__nc_print_ptr".into(), ValType::I32);
@@ -4624,6 +5828,75 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
+    /// 探针环 fix#5：`println(o ?? d)` 的 GC 分支（o: Option<ref>，右值为 Option<R>
+    /// 或异型标量）。Some 载荷为可空 ref 本身；None 分支按右值语义打印。
+    fn lower_coalesce_print_dynamic_gc(
+        &mut self,
+        opt: CHIRExpr,
+        default: &Expr,
+        u: &Type,
+        r: &Type,
+        newline: bool,
+        fd: i32,
+    ) -> Result<CHIRExpr, String> {
+        let opt_wasm = opt.wasm_ty;
+        let non_null_wasm = match opt_wasm {
+            ValType::Ref(rt) => ValType::Ref(wasm_encoder::RefType {
+                nullable: false,
+                heap_type: rt.heap_type,
+            }),
+            other => other,
+        };
+        let tmp = self.alloc_local_typed("__nc_gc_ptr".into(), opt_wasm);
+        let tmp_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), u.clone(), opt_wasm);
+        let cond = CHIRExpr::new(
+            CHIRExprKind::RefIsNull(Box::new(tmp_get())),
+            Type::Bool, ValType::I32,
+        );
+        let payload = CHIRExpr::new(
+            CHIRExprKind::RefAsNonNull(Box::new(tmp_get())),
+            u.clone(), non_null_wasm,
+        );
+        let payload_print = if matches!(u, Type::String) {
+            payload
+        } else {
+            self.lower_to_str(payload)
+        };
+        let print = |arg: Option<Box<CHIRExpr>>, nl: bool| {
+            CHIRExpr::new(
+                CHIRExprKind::Print { arg, newline: nl, fd },
+                Type::Unit, ValType::I32,
+            )
+        };
+        let def = self.lower_expr(default)?;
+        let none_print = self.lower_option_print(def, r.clone(), false, fd);
+        // cond = ref.is_null ⇒ then 分支为 None（右值 Option 打印），else 为 Some 载荷。
+        let then_block = CHIRBlock {
+            stmts: vec![CHIRStmt::Expr(none_print)],
+            result: None,
+        };
+        let if_expr = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block,
+                else_block: Some(CHIRBlock {
+                    stmts: vec![CHIRStmt::Expr(print(Some(Box::new(payload_print)), false))],
+                    result: None,
+                }),
+            },
+            Type::Unit, ValType::I32,
+        );
+        let mut stmts = vec![CHIRStmt::Let { local_idx: tmp, value: opt }];
+        stmts.push(CHIRStmt::Expr(if_expr));
+        if newline {
+            stmts.push(CHIRStmt::Expr(print(None, true)));
+        }
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            Type::Unit, ValType::I32,
+        ))
+    }
+
     /// w118a（followup 3）：`println(a ?? b)` 中 a: Option<U>，b 为非 Option 且静态
     /// 类型与 U 不一致（如 `println(o ?? 0 == 3)`，b: Bool）。cjc 1.0.5 在泛型实参
     /// 上下文按运行期分支打印：Some → 载荷 U 本身；None → 右值 b（按 b 自身类型
@@ -4638,6 +5911,10 @@ impl<'a> LoweringContext<'a> {
         fd: i32,
     ) -> Result<CHIRExpr, String> {
         let opt = self.lower_expr(option)?;
+        // 探针环 fix#5：--gc 下 Option<String/类> 为可空 typed ref，按 null 守卫。
+        if matches!(opt.wasm_ty, ValType::Ref(_)) {
+            return self.lower_coalesce_print_scalar_dynamic_gc(opt, default, u, d, newline, fd);
+        }
         let opt = self.insert_cast_if_needed(opt, ValType::I32);
         let def = self.lower_expr(default)?;
         let tmp = self.alloc_local_typed("__nc_sc_ptr".into(), ValType::I32);
@@ -4710,6 +5987,76 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: None }),
             crate::ast::Type::Unit,
             ValType::I32,
+        ))
+    }
+
+    /// 探针环 fix#5：标量异型右值的 GC 分支（o: Option<ref>，d 为标量）。
+    fn lower_coalesce_print_scalar_dynamic_gc(
+        &mut self,
+        opt: CHIRExpr,
+        default: &Expr,
+        u: &Type,
+        d: &Type,
+        newline: bool,
+        fd: i32,
+    ) -> Result<CHIRExpr, String> {
+        let opt_wasm = opt.wasm_ty;
+        let non_null_wasm = match opt_wasm {
+            ValType::Ref(rt) => ValType::Ref(wasm_encoder::RefType {
+                nullable: false,
+                heap_type: rt.heap_type,
+            }),
+            other => other,
+        };
+        let tmp = self.alloc_local_typed("__nc_sgc_ptr".into(), opt_wasm);
+        let tmp_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), u.clone(), opt_wasm);
+        let cond = CHIRExpr::new(
+            CHIRExprKind::RefIsNull(Box::new(tmp_get())),
+            Type::Bool, ValType::I32,
+        );
+        let payload = CHIRExpr::new(
+            CHIRExprKind::RefAsNonNull(Box::new(tmp_get())),
+            u.clone(), non_null_wasm,
+        );
+        let payload_print = if matches!(u, Type::String) {
+            payload
+        } else {
+            self.lower_to_str(payload)
+        };
+        let def = self.lower_expr(default)?;
+        let default_print = match self.lower_tostring_value(def.clone(), d) {
+            Some(s) => s,
+            None => def,
+        };
+        let print = |arg: Option<Box<CHIRExpr>>, nl: bool| {
+            CHIRExpr::new(
+                CHIRExprKind::Print { arg, newline: nl, fd },
+                Type::Unit, ValType::I32,
+            )
+        };
+        // cond = ref.is_null ⇒ then 分支为 None（右值标量打印），else 为 Some 载荷。
+        let if_expr = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: CHIRBlock {
+                    stmts: vec![CHIRStmt::Expr(print(Some(Box::new(default_print)), false))],
+                    result: None,
+                },
+                else_block: Some(CHIRBlock {
+                    stmts: vec![CHIRStmt::Expr(print(Some(Box::new(payload_print)), false))],
+                    result: None,
+                }),
+            },
+            Type::Unit, ValType::I32,
+        );
+        let mut stmts = vec![CHIRStmt::Let { local_idx: tmp, value: opt }];
+        stmts.push(CHIRStmt::Expr(if_expr));
+        if newline {
+            stmts.push(CHIRStmt::Expr(print(None, true)));
+        }
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            Type::Unit, ValType::I32,
         ))
     }
 
@@ -4888,6 +6235,27 @@ impl<'a> LoweringContext<'a> {
         }
         self.tostring_func_idx_for(ty)
             .map(|(idx, _)| self.lower_tostring_call(val, idx))
+    }
+
+    /// G5b/--gc：ToString 文本化（接收者按自身 wasm 表示直传）。
+    ///
+    /// 与 `lower_tostring_value` 的区别：后者把接收者强转 i32（线性 ABI），
+    /// 在 `--gc` 下若接收者是 typed ref 会破坏 wasm 类型。这里保留 val 原样，
+    /// 并按 `str_val_ty()` 返回 GC 串。
+    fn lower_tostring_value_any(&mut self, val: CHIRExpr, ty: &Type) -> Option<CHIRExpr> {
+        if let Some(cls) = self.tostring_dispatch_class(ty) {
+            if let Some(e) = self.build_virtual_dispatch(
+                &cls, "toString", vec![val.clone()], Type::String, self.str_val_ty(),
+            ) {
+                return Some(e);
+            }
+        }
+        self.tostring_func_idx_for(ty).map(|(idx, _)| {
+            CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: idx, args: vec![val] },
+                Type::String, self.str_val_ty(),
+            )
+        })
     }
 
     /// w54a: 运行时助手索引查询（供 lower_stmt 等兄弟模块使用，避免暴露 func_indices）。
@@ -5951,7 +7319,9 @@ impl<'a> LoweringContext<'a> {
             .unwrap_or_else(|| crate::ast::Type::Struct(cls.clone(), tas.clone()));
         let ret_wasm = match &ret_ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-            t => t.to_wasm(),
+            // --gc：单态实例的返回类型可能是 GC ref（如 `make<String>`），
+            // 宽度须取 GC 表示，否则 call 结果被当 i32 再强转 ref。
+            t => self.gc_wasm_ty(t),
         };
         Ok(Some(CHIRExpr::new(
             CHIRExprKind::Call { func_idx, args: call_args },
@@ -6408,7 +7778,26 @@ impl<'a> LoweringContext<'a> {
         CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int64, ValType::I64)
     }
 
-    fn tk_str_c(s: &str) -> CHIRExpr {
+    /// 编译期字面串 → **线性**串指针表达式（tk_ 内部表示）。
+    /// --gc 下字符串字面量的数据段是 passive（只供 `array.new_data` 读取），
+    /// 直接取地址得到的线性串未初始化（读出 len=0 的空串）。故先构 GC 字面量，
+    /// 再经 `__gc_str_to_linear` 拷入线性堆；默认路径仍直接取数据段地址。
+    fn tk_str_c(&self, s: &str) -> CHIRExpr {
+        if self.gc_string() {
+            let lit = CHIRExpr::new(
+                CHIRExprKind::String(s.to_string()),
+                Type::String,
+                self.str_val_ty(),
+            );
+            if let Some(&idx) = self.func_indices.get("__gc_str_to_linear") {
+                return CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: idx, args: vec![lit] },
+                    Type::String,
+                    ValType::I32,
+                );
+            }
+            return lit;
+        }
         CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, ValType::I32)
     }
 
@@ -6597,7 +7986,7 @@ impl<'a> LoweringContext<'a> {
             ValType::I32,
         );
         self.tk_make_obj(
-            Self::tk_str_c(""),
+            self.tk_str_c(""),
             arr,
             Self::tk_i32_c(0),
             Self::tk_i32_c(-1),
@@ -6640,7 +8029,7 @@ impl<'a> LoweringContext<'a> {
         }
         let elements: Vec<CHIRExpr> = toks
             .iter()
-            .map(|(k, t)| self.tk_pack(Self::tk_i32_c(*k as i64), Self::tk_str_c(t)))
+            .map(|(k, t)| self.tk_pack(Self::tk_i32_c(*k as i64), self.tk_str_c(t)))
             .collect();
         let arr = CHIRExpr::new(
             CHIRExprKind::ArrayLiteral { elements },
@@ -6650,7 +8039,7 @@ impl<'a> LoweringContext<'a> {
         let n = toks.len() as i64;
         if toks.is_empty() {
             return self.tk_make_obj(
-                Self::tk_str_c(&text),
+                self.tk_str_c(&text),
                 arr,
                 Self::tk_i32_c(0),
                 Self::tk_i32_c(-1),
@@ -6660,7 +8049,7 @@ impl<'a> LoweringContext<'a> {
         let first = toks.first().map(|x| x.0 as i64).unwrap_or(-1);
         let last = toks.last().map(|x| x.0 as i64).unwrap_or(-1);
         self.tk_make_obj(
-            Self::tk_str_c(&text),
+            self.tk_str_c(&text),
             arr,
             Self::tk_i32_c(n),
             Self::tk_i32_c(first),
@@ -6690,9 +8079,9 @@ impl<'a> LoweringContext<'a> {
         );
         let quoted = {
             let q1 = self
-                .tk_str_concat(Self::tk_str_c("\""), raw.clone())
-                .unwrap_or_else(|_| Self::tk_str_c(""));
-            self.tk_str_concat(q1, Self::tk_str_c("\""))
+                .tk_str_concat(self.tk_str_c("\""), raw.clone())
+                .unwrap_or_else(|_| self.tk_str_c(""));
+            self.tk_str_concat(q1, self.tk_str_c("\""))
                 .unwrap_or_else(|_| raw.clone())
         };
         let display = CHIRExpr::new(
@@ -6861,7 +8250,7 @@ impl<'a> LoweringContext<'a> {
         );
         let plain = self.tk_str_concat(ta.clone(), tb.clone())?;
         let spaced = {
-            let s1 = self.tk_str_concat(ta.clone(), Self::tk_str_c(" "))?;
+            let s1 = self.tk_str_concat(ta.clone(), self.tk_str_c(" "))?;
             self.tk_str_concat(s1, tb.clone())?
         };
         let text = CHIRExpr::new(
@@ -7037,7 +8426,7 @@ impl<'a> LoweringContext<'a> {
             ],
             ValType::I32,
         )?;
-        let with_zero = self.tk_str_concat(sub.clone(), Self::tk_str_c("0"))?;
+        let with_zero = self.tk_str_concat(sub.clone(), self.tk_str_c("0"))?;
         let text = CHIRExpr::new(
             CHIRExprKind::If {
                 cond: Box::new(dot_cond),
@@ -7093,8 +8482,8 @@ impl<'a> LoweringContext<'a> {
                 match ty {
                     Type::String => {
                         let s = self.insert_cast_if_needed(v, ValType::I32);
-                        let q1 = self.tk_str_concat(Self::tk_str_c("\""), s.clone())?;
-                        let disp = self.tk_str_concat(q1, Self::tk_str_c("\""))?;
+                        let q1 = self.tk_str_concat(self.tk_str_c("\""), s.clone())?;
+                        let disp = self.tk_str_concat(q1, self.tk_str_c("\""))?;
                         Ok(self.tk_scalar(s, disp, tk_id("STRING_LITERAL")))
                     }
                     Type::Bool => {
@@ -7138,7 +8527,7 @@ impl<'a> LoweringContext<'a> {
                             let s = self.tk_rt_call("__i64_to_str", vec![v], ValType::I32)?;
                             Ok(self.tk_scalar(s.clone(), s, tk_id("INTEGER_LITERAL")))
                         } else {
-                            let s = Self::tk_str_c("");
+                            let s = self.tk_str_c("");
                             Ok(self.tk_scalar(s.clone(), s, tk_id("IDENTIFIER")))
                         }
                     }
@@ -7191,7 +8580,7 @@ impl<'a> LoweringContext<'a> {
                 let v = self.lower_expr(e)?;
                 self.insert_cast_if_needed(v, ValType::I32)
             }
-            None => Self::tk_str_c(""),
+            None => self.tk_str_c(""),
         };
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let tmp = self.alloc_local_typed("__token_obj".into(), ValType::I32);
@@ -7337,12 +8726,16 @@ impl<'a> LoweringContext<'a> {
                             Type::Int32,
                         )))
                     }
-                    "value" => Some(Ok(Self::tk_cast_e(
-                        packed,
-                        ValType::I64,
-                        ValType::I32,
-                        Type::String,
-                    ))),
+                    "value" => {
+                        // 打包元素低 32 位是线性串指针；--gc 下 String 需 GC ref。
+                        let lin = Self::tk_cast_e(
+                            packed,
+                            ValType::I64,
+                            ValType::I32,
+                            Type::String,
+                        );
+                        Some(Ok(if self.gc_string() { self.gc_wrap_str(lin) } else { lin }))
+                    }
                     _ => None,
                 }
             }
@@ -7357,11 +8750,15 @@ impl<'a> LoweringContext<'a> {
                         Type::Int32,
                         ValType::I32,
                     ))),
-                    "value" => Some(Ok(CHIRExpr::new(
-                        CHIRExprKind::Load { ptr: Box::new(p), offset: 4, align: 2 },
-                        Type::String,
-                        ValType::I32,
-                    ))),
+                    "value" => {
+                        // Token.text 字段为线性串指针；--gc 下须桥接为 GC 串。
+                        let lin = CHIRExpr::new(
+                            CHIRExprKind::Load { ptr: Box::new(p), offset: 4, align: 2 },
+                            Type::String,
+                            ValType::I32,
+                        );
+                        Some(Ok(if self.gc_string() { self.gc_wrap_str(lin) } else { lin }))
+                    }
                     _ => None,
                 }
             }
@@ -7451,11 +8848,15 @@ impl<'a> LoweringContext<'a> {
             {
                 let o = self.lower_expr(object)?;
                 let o = self.insert_cast_if_needed(o, ValType::I32);
-                return Ok(CHIRExpr::new(
+                // Tokens 对象的 text 字段是线性串指针；--gc 下 String 值必须是
+                // GC 串 ref，须经 `__gc_linear_to_str` 桥接（否则 i32 流入
+                // `__gc_str_concat`/String 槽 → 非法 wasm）。
+                let lin = CHIRExpr::new(
                     CHIRExprKind::Load { ptr: Box::new(o), offset: 0, align: 2 },
                     Type::String,
                     ValType::I32,
-                ));
+                );
+                return Ok(if self.gc_string() { self.gc_wrap_str(lin) } else { lin });
             }
             Expr::MethodCall { object, method, args, named_args, .. }
                 if method == "toTokens"
@@ -7573,9 +8974,13 @@ impl<'a> LoweringContext<'a> {
         // 的最后一次类型。槽类型不一致时退回类型推断，避免 load/convert 失配。
         if let Expr::Var(name) = expr {
             if let Some(t) = self.local_ast_types.get(name).cloned() {
+                // 任务包 #4（2.1b）：默认路径 gc_wasm_ty == to_wasm；--gc 下
+                // `ArrayList<T_ref>` 局部槽为 ref，须按 gc_wasm_ty 比对才能采纳
+                // local_ast_types 的精确类型（否则 type_ctx 的保守推断会把接收者
+                // 当作 i32，与 GC 助手调用失配）。
                 let t_wasm = match &t {
                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                    x => x.to_wasm(),
+                    x => self.gc_wasm_ty(x),
                 };
                 // w249a：被局部函数按引用捕获的变量以堆 cell 表示，局部槽是
                 // I32 的 cell 指针而非逻辑值类型本身；此时槽类型必然与逻辑类型
@@ -7592,6 +8997,16 @@ impl<'a> LoweringContext<'a> {
                     ty = t;
                 }
             }
+        }
+        // GC：AST 类型别名（`type P = Point`）在表达式推断中保留别名名，而
+        // `gc_wasm_ty`/`array_index_of` 按类名查表 → 别名查不到，实际为 GC ref
+        // 的构造结果被当成 I32（数组字面量元素被 gc_ref_zero_preserving 折成
+        // `ref.null`，运行期解引用 trap；无注解数组则生成 i32/ref 混排的非法
+        // wasm）。注释处的别名已由 parser 解析，但表达式侧（`P(1,1)` 的推断类型）
+        // 仍是别名，故在 GC 模式下把推断类型展开到别名底层再算槽类型。
+        // 仅 GC 生效，线性模式（gc_types.enabled=false）字节不变。
+        if self.gc_types.enabled {
+            ty = self.type_ctx.expand_type_alias(&ty);
         }
         // Unit/Nothing 不映射到 WASM 值类型，用 I32 占位（不会被实际使用）
         // w81b（R2）：二元算术的操作数若为无标注局部（其类型已按类内非限定方法
@@ -7734,7 +9149,7 @@ impl<'a> LoweringContext<'a> {
         let mut wasm_ty = match &ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
             t => {
-                let inferred_wasm = t.to_wasm();
+                let inferred_wasm = self.gc_wasm_ty(t);
                 // 对于 Var 表达式，如果 type_ctx 推断为 Int32 但 lowering 阶段分配了
                 // 不同类型（如 For 循环变量），以 lowering 阶段的类型为准
                 if let Expr::Var(name) = expr {
@@ -7962,10 +9377,11 @@ impl<'a> LoweringContext<'a> {
                 if name == "super" {
                     if let Some((cls, this_idx)) = self.current_class.clone() {
                         let parent = self.class_extends.get(&cls).cloned().unwrap_or(cls);
+                        let pty = crate::ast::Type::Struct(parent, vec![]);
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Local(this_idx),
-                            crate::ast::Type::Struct(parent, vec![]),
-                            ValType::I32,
+                            pty.clone(),
+                            self.gc_wasm_ty(&pty),
                         ));
                     }
                 }
@@ -7973,19 +9389,18 @@ impl<'a> LoweringContext<'a> {
                     CHIRExprKind::Local(*local_idx)
                 } else if let Some((gname, fty)) = self.static_field_global(name) {
                     // w56a：无前缀引用 static 字段 → 模块级全局槽。
-                    let w = match &fty {
-                        crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                        t => t.to_wasm(),
-                    };
+                    // G8b：--gc 下 static String 读的 wasm 类型随 gc_wasm_ty（ref）。
+                    let w = self.gc_wasm_ty(&fty);
                     return Ok(CHIRExpr::new(CHIRExprKind::Global(gname), fty, w));
                 } else if let Some((class_name, this_idx)) = self.current_class.clone() {
                     // 隐式 this 字段访问：类方法内直接引用字段名（等价于 this.field）
                     if let Some(fields) = self.class_field_info.get(&class_name) {
                         if let Some((offset, field_ty)) = fields.get(name) {
+                            let this_ty = crate::ast::Type::Struct(class_name.clone(), vec![]);
                             let this_expr = CHIRExpr::new(
                                 CHIRExprKind::Local(this_idx),
-                                crate::ast::Type::Struct(class_name.clone(), vec![]),
-                                ValType::I32,
+                                this_ty.clone(),
+                                self.gc_wasm_ty(&this_ty),
                             );
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::FieldGet {
@@ -7994,7 +9409,7 @@ impl<'a> LoweringContext<'a> {
                                     field_ty: field_ty.clone(),
                                 },
                                 field_ty.clone(),
-                                field_ty.to_wasm(),
+                                self.gc_wasm_ty(field_ty),
                             ));
                         }
                     }
@@ -8004,10 +9419,13 @@ impl<'a> LoweringContext<'a> {
                     // 统一入口；build_virtual_dispatch 在无候选时返回 None，从而
                     // 落到后续全局引用路径（普通字段已在上面命中）。
                     {
+                        let this_ty = crate::ast::Type::Struct(class_name.clone(), vec![]);
                         let this_expr = CHIRExpr::new(
                             CHIRExprKind::Local(this_idx),
-                            crate::ast::Type::Struct(class_name.clone(), vec![]),
-                            ValType::I32,
+                            this_ty.clone(),
+                            // --gc：隐式 this 是 typed ref（此前 i32 使虚派发
+                            // 接收者与 GC 类 this 形参失配）。
+                            self.gc_wasm_ty(&this_ty),
                         );
                         if let Some(e) = self.build_virtual_dispatch(
                             &class_name, &format!("__get_{}", name), vec![this_expr],
@@ -8059,7 +9477,7 @@ impl<'a> LoweringContext<'a> {
                     if let Some(gty) = self.type_ctx.globals.get(name.as_str()).cloned() {
                         let w = match &gty {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            t => t.to_wasm(),
+                            t => self.gc_wasm_ty(t),
                         };
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Global(format!("__global_{}", name)),
@@ -8070,39 +9488,96 @@ impl<'a> LoweringContext<'a> {
                 } else if !self.static_ctx_chain().is_empty() {
                     // w69b（D17）：static func / static init 体内裸引用 static prop
                     // （如 `return summary`）→ 直接调用静态 getter
-                    // `Cls.__get_<prop>`。静态 getter 无实例语义，首参传 0 占位
-                    // （getter 体内的 static 字段/prop 访问不依赖 this）。
+                    // `Cls.__get_<prop>`。访问器脱糖有两种 arity：struct/enum 静态
+                    // 访问器无 this（$0）；class 静态访问器带 this（$1，--gc 下该
+                    // this 已放宽为可空 ref）。静态 getter 体不读 this 值，故 1 参
+                    // 形式传 `ref.null $Cls`（线性路径传 0）占位。返回值 wasm 类型
+                    // 须随 gc_wasm_ty（此前用 to_wasm 把 GC String 误标为 i32）。
                     // w71c（D11）：沿类链查找 getter（父类 static prop 在子类可见）。
-                    let mut found: Option<(String, u32)> = None;
-                    for cls in self.static_ctx_chain() {
-                        let getter_name = format!("{}.__get_{}", cls, name);
-                        if let Some(&idx) = self.func_indices.get(&getter_name) {
-                            found = Some((getter_name, idx));
-                            break;
+                    if self.gc_types.enabled {
+                        // --gc：沿类链查找 $0/$1 访问器；命中类名用于 ref.null 占位。
+                        let mut found: Option<(String, String, bool, u32)> = None;
+                        for cls in self.static_ctx_chain() {
+                            let getter_name = format!("{}.__get_{}", cls, name);
+                            if let Some(&idx) = self.func_indices.get(&format!("{}$0", getter_name)) {
+                                found = Some((cls, getter_name, false, idx));
+                                break;
+                            }
+                            if let Some(&idx) = self.func_indices.get(&format!("{}$1", getter_name)) {
+                                found = Some((cls, getter_name, true, idx));
+                                break;
+                            }
                         }
-                    }
-                    if let Some((getter_name, func_idx)) = found {
-                        let ret_ty = self.func_return_types.get(&getter_name)
-                            .cloned()
-                            .unwrap_or_else(|| ty.clone());
-                        let ret_wasm = match &ret_ty {
-                            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            t => t.to_wasm(),
-                        };
-                        let this_arg = CHIRExpr::new(
-                            CHIRExprKind::Integer(0),
-                            crate::ast::Type::Int32, ValType::I32,
-                        );
-                        return Ok(CHIRExpr::new(
-                            CHIRExprKind::Call { func_idx, args: vec![this_arg] },
-                            ret_ty, ret_wasm,
-                        ));
+                        if let Some((cls, getter_name, has_this, func_idx)) = found {
+                            let ret_ty = self.func_return_types.get(&getter_name)
+                                .cloned()
+                                .unwrap_or_else(|| ty.clone());
+                            let ret_wasm = match &ret_ty {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                t => self.gc_wasm_ty(t),
+                            };
+                            let args = if has_this {
+                                let this_ty = crate::ast::Type::Struct(cls.clone(), vec![]);
+                                let this_wasm = self.gc_wasm_ty(&this_ty);
+                                let this_arg = match this_wasm {
+                                    ValType::Ref(wasm_encoder::RefType {
+                                        heap_type: wasm_encoder::HeapType::Concrete(idx),
+                                        ..
+                                    }) => CHIRExpr::new(
+                                        CHIRExprKind::RefNull(idx),
+                                        this_ty.clone(),
+                                        ValType::Ref(wasm_encoder::RefType {
+                                            nullable: true,
+                                            heap_type: wasm_encoder::HeapType::Concrete(idx),
+                                        }),
+                                    ),
+                                    _ => CHIRExpr::new(
+                                        CHIRExprKind::Integer(0),
+                                        crate::ast::Type::Int32, ValType::I32,
+                                    ),
+                                };
+                                vec![this_arg]
+                            } else {
+                                vec![]
+                            };
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx, args },
+                                ret_ty, ret_wasm,
+                            ));
+                        }
+                    } else {
+                        // 默认路径：沿类链查找 1 参静态 getter，逐字节一致。
+                        let mut found: Option<(String, u32)> = None;
+                        for cls in self.static_ctx_chain() {
+                            let getter_name = format!("{}.__get_{}", cls, name);
+                            if let Some(&idx) = self.func_indices.get(&getter_name) {
+                                found = Some((getter_name, idx));
+                                break;
+                            }
+                        }
+                        if let Some((getter_name, func_idx)) = found {
+                            let ret_ty = self.func_return_types.get(&getter_name)
+                                .cloned()
+                                .unwrap_or_else(|| ty.clone());
+                            let ret_wasm = match &ret_ty {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                t => t.to_wasm(),
+                            };
+                            let this_arg = CHIRExpr::new(
+                                CHIRExprKind::Integer(0),
+                                crate::ast::Type::Int32, ValType::I32,
+                            );
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx, args: vec![this_arg] },
+                                ret_ty, ret_wasm,
+                            ));
+                        }
                     }
                     // 非 static prop：回退顶层绑定 / 全局引用。
                     if let Some(gty) = self.type_ctx.globals.get(name.as_str()).cloned() {
                         let w = match &gty {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            t => t.to_wasm(),
+                            t => self.gc_wasm_ty(t),
                         };
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Global(format!("__global_{}", name)),
@@ -8114,7 +9589,7 @@ impl<'a> LoweringContext<'a> {
                     // w62a：顶层绑定读 → 模块级全局槽。
                     let w = match &gty {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                        t => t.to_wasm(),
+                        t => self.gc_wasm_ty(t),
                     };
                     return Ok(CHIRExpr::new(
                         CHIRExprKind::Global(format!("__global_{}", name)),
@@ -8854,14 +10329,21 @@ impl<'a> LoweringContext<'a> {
                     && matches!(left_chir.ty, crate::ast::Type::String)
                     && matches!(right_chir.ty, crate::ast::Type::String)
                 {
-                    if let Some(eq_idx) = self.func_indices.get("__checked_str_eq").copied() {
+                    let gcstr = self.gc_string();
+                    let helper = if gcstr { "__gc_str_eq" } else { "__checked_str_eq" };
+                    if let Some(eq_idx) = self.func_indices.get(helper).copied() {
+                        let (l, r) = if gcstr {
+                            (left_chir, right_chir)
+                        } else {
+                            (
+                                self.insert_cast_if_needed(left_chir, ValType::I32),
+                                self.insert_cast_if_needed(right_chir, ValType::I32),
+                            )
+                        };
                         let eq = CHIRExpr::new(
                             CHIRExprKind::Call {
                                 func_idx: eq_idx,
-                                args: vec![
-                                    self.insert_cast_if_needed(left_chir, ValType::I32),
-                                    self.insert_cast_if_needed(right_chir, ValType::I32),
-                                ],
+                                args: vec![l, r],
                             },
                             crate::ast::Type::Bool,
                             ValType::I32,
@@ -8954,6 +10436,9 @@ impl<'a> LoweringContext<'a> {
                 // String * 整数：字符串重复重载 → 调用运行时 __str_repeat(str, n)
                 // （`"f" * 16` 这类写法在 std 用例中常见）
                 if matches!(op, crate::ast::BinOp::Mul) && matches!(ty, Type::String) {
+                    if self.gc_string() {
+                        return Err("String 重复 `*` 暂不支持 --gc".to_string());
+                    }
                     let (str_operand, count_operand) =
                         if matches!(left_chir.ty, Type::String) {
                             (left_chir, right_chir)
@@ -8985,14 +10470,16 @@ impl<'a> LoweringContext<'a> {
                     && matches!(left_chir.ty, Type::String)
                     && matches!(right_chir.ty, Type::String)
                 {
-                    return Ok(match self.func_indices.get("__str_concat").copied() {
+                    // G8：--gc 下走 GC 串拼接助手（ref,ref -> ref）；否则线性 __str_concat。
+                    let helper = if self.gc_string() { "__gc_str_concat" } else { "__str_concat" };
+                    return Ok(match self.func_indices.get(helper).copied() {
                         Some(idx) => CHIRExpr::new(
                             CHIRExprKind::Call {
                                 func_idx: idx,
                                 args: vec![left_chir, right_chir],
                             },
                             Type::String,
-                            ValType::I32,
+                            self.str_val_ty(),
                         ),
                         // 运行时助手不可用时退化为左操作数，保证编译不中断
                         None => left_chir,
@@ -9605,10 +11092,16 @@ impl<'a> LoweringContext<'a> {
                                     crate::ast::Type::Int32, ValType::I32,
                                 ));
                             }
-                            return Ok(CHIRExpr::new(
+                            let lin = CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx: fi, args: call_args },
                                 crate::ast::Type::String, ValType::I32,
-                            ));
+                            );
+                            // fix#4：运行时返回线性串；--gc 下插值/拼接需要 GC 串 ref。
+                            return Ok(if self.gc_string() {
+                                self.gc_wrap_str(lin)
+                            } else {
+                                lin
+                            });
                         }
                     }
                     // w226a：`String(collection: Collection<Rune>)` —— cjc 的
@@ -9642,10 +11135,16 @@ impl<'a> LoweringContext<'a> {
                         if let Some(&fi) = self.func_indices.get("__rune_to_str") {
                             let a = self.lower_expr(&args[0])?;
                             let a = self.insert_cast_if_needed(a, ValType::I32);
-                            return Ok(CHIRExpr::new(
+                            let lin = CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx: fi, args: vec![a] },
                                 crate::ast::Type::String, ValType::I32,
-                            ));
+                            );
+                            // fix#4：`__rune_to_str` 返回线性串；--gc 下包装为 GC 串。
+                            return Ok(if self.gc_string() {
+                                self.gc_wrap_str(lin)
+                            } else {
+                                lin
+                            });
                         }
                     }
                 }
@@ -9795,10 +11294,12 @@ impl<'a> LoweringContext<'a> {
                             // `println(voidCall())` 的调用）。包成 Block：语句执行
                             // 副作用，结果打印字面量 "()"。
                             if matches!(arg_expr.ty, crate::ast::Type::Unit | crate::ast::Type::Nothing) {
+                                // --gc 下 String 为 GC ref：字面量宽度须用 str_val_ty，
+                                // 否则按线性 i32 地址发射，读到未初始化的被动数据段 → 空串。
                                 let lit = CHIRExpr::new(
                                     CHIRExprKind::String("()".to_string()),
                                     crate::ast::Type::String,
-                                    ValType::I32,
+                                    self.str_val_ty(),
                                 );
                                 let print_unit = CHIRExpr::new(
                                     CHIRExprKind::Print { arg: Some(Box::new(lit)), newline, fd },
@@ -9838,6 +11339,16 @@ impl<'a> LoweringContext<'a> {
                                 _ => None,
                             };
                             if let Some((kind, elem)) = coll {
+                                // 任务包 #4（2.1b）：GC ArrayList 按 get/size 迭代构造串。
+                                if let Some(l) = self.gc_al_layout(&arg_expr.ty) {
+                                    let s = self.gc_al_to_string_gc(arg_expr, &l)?;
+                                    return Ok(CHIRExpr::new(
+                                        CHIRExprKind::Print { arg: Some(Box::new(s)), newline, fd },
+                                        crate::ast::Type::Unit,
+                                        ValType::I32,
+                                    ));
+                                }
+                                // w149b：HashSet 按插入序打印（cjc 实测迭代序），ArrayList 走通用路径。
                                 let s = if kind == "HashSet" {
                                     self.lower_hashset_to_string_ordered(arg_expr, &elem)
                                 } else {
@@ -9857,12 +11368,55 @@ impl<'a> LoweringContext<'a> {
                             ) || matches!(&arg_expr.ty, crate::ast::Type::Struct(n, _) if n == "Ordering")
                                 // w59b：实现 ToString 的对象按 toString() 输出。
                                 || self.has_tostring(&arg_expr.ty);
-                            let arg_expr = if special_print {
+                            // --gc：class 实例是 typed ref，不能直接进 Print（线性
+                            // fd_write）；经 toString/占位转字符串。默认路径（I32）
+                            // 保持原样，逐字节不变。
+                            let arg_expr = if matches!(arg_expr.wasm_ty, ValType::Ref(_)) {
+                                self.lower_to_str(arg_expr)
+                            } else if special_print {
                                 let t = arg_expr.ty.clone();
                                 self.lower_to_string(arg_expr, &t)
                             } else {
                                 arg_expr
                             };
+                            // 探针环 fix#5：GC ref 的 Print 走 chir_codegen 的 ref 分支，
+                            // 该分支此前没有 __exc_flag 守卫——throw 后的占位值（如
+                            // checked 转换返回 0）仍被打印（b80：negu=0 / x=0）。与线性
+                            // 标量 Print 一致：先求值到局部，再在 `__exc_flag == 0` 时输出。
+                            if matches!(arg_expr.wasm_ty, ValType::Ref(_)) {
+                                let local = self.alloc_local_typed("__gcpr_arg".into(), arg_expr.wasm_ty);
+                                let arg_ty = arg_expr.ty.clone();
+                                let arg_wasm = arg_expr.wasm_ty;
+                                let local_expr = CHIRExpr::new(CHIRExprKind::Local(local), arg_ty, arg_wasm);
+                                let print_local = CHIRExpr::new(
+                                    CHIRExprKind::Print { arg: Some(Box::new(local_expr)), newline, fd },
+                                    crate::ast::Type::Unit,
+                                    ValType::I32,
+                                );
+                                let guard = CHIRExpr::new(
+                                    CHIRExprKind::If {
+                                        cond: Box::new(self.exc_flag_clear_cond()),
+                                        then_block: CHIRBlock {
+                                            stmts: vec![crate::chir::CHIRStmt::Expr(print_local)],
+                                            result: None,
+                                        },
+                                        else_block: None,
+                                    },
+                                    crate::ast::Type::Unit,
+                                    ValType::I32,
+                                );
+                                return Ok(CHIRExpr::new(
+                                    CHIRExprKind::Block(CHIRBlock {
+                                        stmts: vec![
+                                            crate::chir::CHIRStmt::Let { local_idx: local, value: arg_expr },
+                                            crate::chir::CHIRStmt::Expr(guard),
+                                        ],
+                                        result: None,
+                                    }),
+                                    crate::ast::Type::Unit,
+                                    ValType::I32,
+                                ));
+                            }
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::Print { arg: Some(Box::new(arg_expr)), newline, fd },
                                 crate::ast::Type::Unit,
@@ -10439,11 +11993,14 @@ impl<'a> LoweringContext<'a> {
                             let param_ast_tys: Vec<Type> = sig.params.clone();
                             let param_tys: Vec<ValType> = param_ast_tys.iter().map(|p| match p {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                t => self.gc_wasm_ty(t),
                             }).collect();
                             let mut args_chir: Vec<CHIRExpr> = Vec::new();
                             for (i, a) in args.iter().enumerate() {
                                 let mut ac = self.lower_expr_expected(a, param_ast_tys.get(i))?;
+                                // 阶段 17b：形参为接口静态类型且实参为值语义 struct 时
+                                // 先深拷贝再装箱（仅 proto，默认零改动）。
+                                ac = self.deep_copy_iface_impl_value(ac, param_ast_tys.get(i))?;
                                 if let Some(&tw) = param_tys.get(i) {
                                     ac = self.insert_cast_if_needed(ac, tw);
                                 }
@@ -10469,7 +12026,7 @@ impl<'a> LoweringContext<'a> {
                             let ret_ty = sig.return_ty.clone();
                             let ret_wasm = match &ret_ty {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                t => self.gc_wasm_ty(t),
                             };
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: args_chir },
@@ -10610,7 +12167,7 @@ impl<'a> LoweringContext<'a> {
                     ty = ret;
                     wasm_ty = match &ty {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                        t => t.to_wasm(),
+                        t => self.gc_wasm_ty(t),
                     };
                     (Some(idx), false)
                 } else if let Some(&idx) = self.func_indices.get(mangled.as_str()) {
@@ -10686,9 +12243,14 @@ impl<'a> LoweringContext<'a> {
                                     })
                             });
                             let mut ret_ty = eff_ret.unwrap_or(crate::ast::Type::Unit);
+                            // GC：闭包合成函数的返回类型经 `gc_wasm_ty`（String 等
+                            // GC 托管类型为 ref）；调用点 call_indirect 的签名须与其一致，
+                            // 否则 `{ => "..." }` 等返回 String 的闭包在 --gc 下
+                            // indirect call type mismatch trap（此前用 to_wasm 把 GC
+                            // String 误标为 i32；同一缺陷类见 4592/4614 处的静态 getter 修复）。
                             let mut ret_wasm = match &ret_ty {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                t => self.gc_wasm_ty(t),
                             };
                             // w70b（项 1）：zip(b) 部分应用闭包的调用结果运行期是
                             // `Array<(T,R)>`（__zip_curried → __arr_zip），而注解返回
@@ -10830,10 +12392,12 @@ impl<'a> LoweringContext<'a> {
                             if has_direct || cls_is_interface
                                 || self.ancestor_interface_declares(&cls, name)
                             {
+                                let this_ast = crate::ast::Type::Struct(cls.clone(), vec![]);
+                                let this_wasm = self.gc_wasm_ty(&this_ast);
                                 let recv = CHIRExpr::new(
                                     CHIRExprKind::Local(this_idx),
-                                    crate::ast::Type::Struct(cls.clone(), vec![]),
-                                    ValType::I32,
+                                    this_ast,
+                                    this_wasm,
                                 );
                                 let mut call_args = vec![recv];
                                 for a in args {
@@ -10932,12 +12496,30 @@ impl<'a> LoweringContext<'a> {
                             for cls in self.static_scope_chain() {
                                 let mangled = format!("{}.{}", cls, name);
                                 let arity_mangled = format!("{}${}", mangled, args.len());
-                                if let Some(func_idx) = self
+                                // w227a：arity 键缺失时的裸名回退（`Class.name`）此前
+                                // 不校验形参数——本类方法名与导入的自由函数同名时
+                                //（如 @TestCase `gcd()` 内的 `gcd(n, m)`），会把 2 实参
+                                // 调用解析成 0 参方法，生成参数个数不符的 call，--gc 下
+                                // wasm 验证失败（expected ref but found i64）使整个模块
+                                // 无效。仅在形参数与实参数相容（实例方法含 this，
+                                // 故允许 +1）时接受该回退；否则留待特化/未知调用路径。
+                                let arity_ok = |p: &str| {
+                                    self.func_params.get(p).map_or(true, |params| {
+                                        let n = params.len();
+                                        n == args.len() || n == args.len() + 1
+                                    })
+                                };
+                                let hit = self
                                     .func_indices
                                     .get(&arity_mangled)
-                                    .or_else(|| self.func_indices.get(&mangled))
                                     .copied()
-                                {
+                                    .or_else(|| {
+                                        self.func_indices
+                                            .get(&mangled)
+                                            .copied()
+                                            .filter(|_| arity_ok(&mangled))
+                                    });
+                                if let Some(func_idx) = hit {
                                     found = Some((mangled, func_idx));
                                     break;
                                 }
@@ -10978,7 +12560,7 @@ impl<'a> LoweringContext<'a> {
                                     .unwrap_or_else(|| ty.clone());
                                 let ret_wasm = match &ret_ty {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                    t => t.to_wasm(),
+                                    t => self.gc_wasm_ty(t),
                                 };
                                 return Ok(CHIRExpr::new(
                                     CHIRExprKind::Call { func_idx, args: call_args },
@@ -11020,7 +12602,7 @@ impl<'a> LoweringContext<'a> {
                         .map(|sig| (
                             sig.params.iter().map(|p| match p {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                t => self.gc_wasm_ty(t),
                             }).collect(),
                             sig.params.clone(),
                         ))
@@ -11034,7 +12616,7 @@ impl<'a> LoweringContext<'a> {
                         .iter()
                         .map(|p| match p {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            t => t.to_wasm(),
+                            t => self.gc_wasm_ty(t),
                         })
                         .collect();
                 }
@@ -11043,10 +12625,12 @@ impl<'a> LoweringContext<'a> {
                 let mut args_chir: Vec<CHIRExpr> = Vec::new();
                 if needs_this {
                     if let Some((ref class_name, this_idx)) = self.current_class {
+                        let this_ast = crate::ast::Type::Struct(class_name.clone(), vec![]);
+                        let this_wasm = self.gc_wasm_ty(&this_ast);
                         let this_expr = CHIRExpr::new(
                             CHIRExprKind::Local(this_idx),
-                            crate::ast::Type::Struct(class_name.clone(), vec![]),
-                            ValType::I32,
+                            this_ast,
+                            this_wasm,
                         );
                         args_chir.push(this_expr);
                     } else {
@@ -11083,6 +12667,10 @@ impl<'a> LoweringContext<'a> {
                     let param_idx = this_offset + i;
                     // 形参的 AST 类型已知时，数组字面量实参按形参元素类型归一化
                     let mut arg_chir = self.lower_expr_expected(a, param_ast_tys.get(param_idx))?;
+                    // 阶段 17b：形参为接口静态类型且实参为值语义 struct 时先深拷贝
+                    // 再装箱（仅 proto，默认零改动）。
+                    arg_chir =
+                        self.deep_copy_iface_impl_value(arg_chir, param_ast_tys.get(param_idx))?;
                     let arg_was_unit = matches!(arg_chir.ty, crate::ast::Type::Unit | crate::ast::Type::Nothing);
                     // v65（D3）：形参为 Any 且实参不是 Any 时装箱为 `[tag][payload]`。
                     if let Some(pt) = param_ast_tys.get(param_idx) {
@@ -11977,6 +13565,7 @@ impl<'a> LoweringContext<'a> {
                             // b151a：带命名实参或形参数多于实参数（默认参数补全）时，
                             // 按形参声明序降低实参；此前位置实参后直接追加命名实参，
                             // 默认值形参未被补全（`K.P(2)` 的 `b` 为未初始化 String）。
+                            // 阶段 19a：接口形参实参装箱（GC proto 下 cast 到 `$IBox$<T>`）。
                             let ordered = !named_args.is_empty()
                                 || resolved_static_defs
                                     .as_ref()
@@ -12009,8 +13598,21 @@ impl<'a> LoweringContext<'a> {
                                             CHIRExpr::new(CHIRExprKind::Nop, sub_ty, wt)
                                         };
                                         a = self.coerce_value_to_any(a, Some(&p.ty));
+                                        if self.gc_types.proto_iface
+                                            && a.wasm_ty == wasm_encoder::ValType::I32
+                                        {
+                                            if let crate::ast::Type::Struct(n, ta) = &p.ty {
+                                                if ta.is_empty()
+                                                    && self.gc_types.iface_names.contains(n.as_str())
+                                                {
+                                                    let fw = self.gc_wasm_ty(&p.ty);
+                                                    a = self.insert_cast_if_needed(a, fw);
+                                                }
+                                            }
+                                        }
                                         let target_wasm = match &p.ty {
                                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                            t if self.gc_types.enabled => self.gc_wasm_ty(t),
                                             t => t.to_wasm(),
                                         };
                                         call_args.push(self.insert_cast_if_needed(a, target_wasm));
@@ -12020,6 +13622,18 @@ impl<'a> LoweringContext<'a> {
                                         let mut a = self.lower_expr_expected(arg, param_ast_tys.get(i))?;
                                         if let Some(pt) = param_ast_tys.get(i) {
                                             a = self.coerce_value_to_any(a, Some(pt));
+                                            if self.gc_types.proto_iface
+                                                && a.wasm_ty == wasm_encoder::ValType::I32
+                                            {
+                                                if let crate::ast::Type::Struct(n, ta) = pt {
+                                                    if ta.is_empty()
+                                                        && self.gc_types.iface_names.contains(n.as_str())
+                                                    {
+                                                        let fw = self.gc_wasm_ty(pt);
+                                                        a = self.insert_cast_if_needed(a, fw);
+                                                    }
+                                                }
+                                            }
                                         }
                                         call_args.push(a);
                                     }
@@ -12027,6 +13641,18 @@ impl<'a> LoweringContext<'a> {
                                         let mut a = self.lower_expr_expected(val, param_ast_tys.get(args.len() + j))?;
                                         if let Some(pt) = param_ast_tys.get(args.len() + j) {
                                             a = self.coerce_value_to_any(a, Some(pt));
+                                            if self.gc_types.proto_iface
+                                                && a.wasm_ty == wasm_encoder::ValType::I32
+                                            {
+                                                if let crate::ast::Type::Struct(n, ta) = pt {
+                                                    if ta.is_empty()
+                                                        && self.gc_types.iface_names.contains(n.as_str())
+                                                    {
+                                                        let fw = self.gc_wasm_ty(pt);
+                                                        a = self.insert_cast_if_needed(a, fw);
+                                                    }
+                                                }
+                                            }
                                         }
                                         call_args.push(a);
                                     }
@@ -12036,6 +13662,18 @@ impl<'a> LoweringContext<'a> {
                                     let mut a = self.lower_expr_expected(arg, param_ast_tys.get(i))?;
                                     if let Some(pt) = param_ast_tys.get(i) {
                                         a = self.coerce_value_to_any(a, Some(pt));
+                                        if self.gc_types.proto_iface
+                                            && a.wasm_ty == wasm_encoder::ValType::I32
+                                        {
+                                            if let crate::ast::Type::Struct(n, ta) = pt {
+                                                if ta.is_empty()
+                                                    && self.gc_types.iface_names.contains(n.as_str())
+                                                {
+                                                    let fw = self.gc_wasm_ty(pt);
+                                                    a = self.insert_cast_if_needed(a, fw);
+                                                }
+                                            }
+                                        }
                                     }
                                     call_args.push(a);
                                 }
@@ -12043,6 +13681,18 @@ impl<'a> LoweringContext<'a> {
                                     let mut a = self.lower_expr_expected(val, param_ast_tys.get(args.len() + j))?;
                                     if let Some(pt) = param_ast_tys.get(args.len() + j) {
                                         a = self.coerce_value_to_any(a, Some(pt));
+                                        if self.gc_types.proto_iface
+                                            && a.wasm_ty == wasm_encoder::ValType::I32
+                                        {
+                                            if let crate::ast::Type::Struct(n, ta) = pt {
+                                                if ta.is_empty()
+                                                    && self.gc_types.iface_names.contains(n.as_str())
+                                                {
+                                                    let fw = self.gc_wasm_ty(pt);
+                                                    a = self.insert_cast_if_needed(a, fw);
+                                                }
+                                            }
+                                        }
                                     }
                                     call_args.push(a);
                                 }
@@ -12054,7 +13704,7 @@ impl<'a> LoweringContext<'a> {
                                 .unwrap_or(ty.clone());
                             let ret_wasm = match &ret_ty {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                                t => t.to_wasm(),
+                                t => self.gc_wasm_ty(t),
                             };
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: call_args },
@@ -12084,6 +13734,24 @@ impl<'a> LoweringContext<'a> {
                     // 构造表达式时，type_ctx 推断会丢失 Option 外壳（按载荷标量），
                     // 使内建 Option 方法无法分派（q01 链式）。按 Option<T> 修正。
                     crate::ast::Type::Option(Box::new(inner))
+                } else if let Expr::NullCoalesce { option, default } = object.as_ref() {
+                    // §10（item3）：`(o ?? d).toString()` —— 结果静态类型为 Option
+                    // 载荷类型（None 时取 default 类型），type_ctx 无法推断。
+                    let opt_ty = match option.as_ref() {
+                        Expr::Var(n) => self.local_ast_types.get(n).cloned(),
+                        other => self.type_ctx.infer_expr(other).ok(),
+                    };
+                    match opt_ty
+                        .as_ref()
+                        .and_then(|t| crate::chir::gc::option_inner(t))
+                        .cloned()
+                    {
+                        Some(t) => t,
+                        None => self
+                            .type_ctx
+                            .infer_expr(default)
+                            .unwrap_or(crate::ast::Type::Int64),
+                    }
                 } else if let Expr::Call { name: cname, .. } = object.as_ref() {
                     // w79c（T1）：`f()` 其中 f 是函数类型的局部变量（闭包值）——
                     // type_ctx 不认识该局部，按默认标量推断会把 `f().toString()`
@@ -12223,6 +13891,14 @@ impl<'a> LoweringContext<'a> {
                 };
 
                 // ── 内置类型方法处理 ──
+                // §10（A3 延伸）：`x.toString()`（x: Any）—— 按 Any 盒 tag 取载荷
+                // 文本化（GC 盒 struct.get / 线性盒 load），默认与 --gc 共用。
+                if Self::is_any_type(&obj_ty) && method == "toString"
+                    && args.is_empty() && named_args.is_empty()
+                {
+                    let recv = self.lower_expr(object)?;
+                    return Ok(self.lower_any_to_string(recv));
+                }
                 // w54b: String.padStart/padEnd 的 padding 是命名参数，需单列处理
                 if let Some(result) = self.try_lower_builtin_named_method(
                     object, &obj_ty, method, args, named_args,
@@ -12397,37 +14073,65 @@ impl<'a> LoweringContext<'a> {
                     // invalid conversion to integer）。
                     let mangled_method = resolved_method;
 
+                    // 阶段 16a：接口接收者的直接静态调用在 struct/枚举装箱实现者下
+                    // 不成立——实现方法 this 为线性值（i32），接口值却是装箱 GC ref。
+                    // 统一交给虚派发（itable thunk 负责解包）。
+                    let recv_ref_local = match object.as_ref() {
+                        crate::ast::Expr::Var(vn) => matches!(
+                            self.local_map.get(vn).and_then(|&i| self.get_local_ty(i)),
+                            Some(ValType::Ref(_))
+                        ),
+                        _ => false,
+                    };
+                    let iface_recv = self.gc_types.proto_iface
+                        && matches!(&obj_ty, crate::ast::Type::Struct(n, _)
+                            if self.gc_types.iface_names.contains(n)
+                                || (recv_ref_local && self.gc_types.struct_box_index(n).is_some()));
+                    let func_idx = if iface_recv { None } else { func_idx };
                     if let Some(func_idx) = func_idx {
                         // 查询方法签名以获取参数 WASM 类型（含 this）
-                        let (mut param_tys, mut param_ast_tys): (Vec<ValType>, Vec<crate::ast::Type>) = {
+                        let mut param_tys: Vec<ValType> = {
                             let mangled_key = format!("{}${}", mangled_method, arity);
                             self.type_ctx.functions
                                 .get(mangled_key.as_str())
                                 .or_else(|| self.type_ctx.functions.get(mangled_method.as_str()))
-                                .map(|sig| (
-                                    sig.params.iter().map(|p| match p {
-                                        crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                        t => t.to_wasm(),
-                                    }).collect(),
-                                    sig.params.clone(),
-                                ))
+                                .map(|sig| sig.params.iter().map(|p| self.gc_wasm_ty(p)).collect())
+                                .unwrap_or_default()
+                        };
+                        // w66b：形参 AST 类型（含 this 占位），用于「实参 → Any」装箱。
+                        let mut param_ast_tys: Vec<crate::ast::Type> = {
+                            let mangled_key = format!("{}${}", mangled_method, arity);
+                            self.type_ctx.functions
+                                .get(mangled_key.as_str())
+                                .or_else(|| self.type_ctx.functions.get(mangled_method.as_str()))
+                                .map(|sig| sig.params.clone())
                                 .unwrap_or_default()
                         };
                         // w82f：重载决议选中的候选形参类型覆盖 last-wins 签名。
+                        // --gc 下形参 wasm 类型仍走 gc_wasm_ty（GC typed ref / anyref）。
                         if let Some(rp) = resolved_method_param_ast_tys.clone() {
                             param_ast_tys = rp;
-                            param_tys = param_ast_tys
-                                .iter()
-                                .map(|p| match p {
-                                    crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                    t => t.to_wasm(),
-                                })
-                                .collect();
+                            param_tys = param_ast_tys.iter().map(|p| self.gc_wasm_ty(p)).collect();
                         }
 
                         // receiver 作为第一个参数（this）
                         let receiver_chir = self.lower_expr(object)?;
-                        let receiver_chir = self.insert_cast_if_needed(receiver_chir, ValType::I32);
+                        // 合成函数（接口默认方法 `I.f` 等）不在 sema 的 type_ctx 中，
+                        // param_tys 为空。此时若接收者已是 GC typed ref，不得按默认
+                        // I32 插入转换——否则表达式仍发 LocalGet(ref) 而 wasm_ty 被
+                        // 标成 I32，后续虚派发按线性 tag 读头部 → 非法 wasm。
+                        let receiver_target = param_tys.get(0).copied().unwrap_or_else(|| {
+                            match receiver_chir.wasm_ty {
+                                ValType::Ref(_) => receiver_chir.wasm_ty,
+                                _ => ValType::I32,
+                            }
+                        });
+
+                        let receiver_chir = if matches!(receiver_target, ValType::Ref(_)) {
+                            receiver_chir
+                        } else {
+                            self.insert_cast_if_needed(receiver_chir, receiver_target)
+                        };
                         let mut call_args = vec![receiver_chir];
 
                         // w246a：按形参声明序组装实例方法实参——命名实参按名绑定、
@@ -12544,7 +14248,7 @@ impl<'a> LoweringContext<'a> {
                             Some(rt) => {
                                 let wt = match rt {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                    t => t.to_wasm(),
+                                    t => self.gc_wasm_ty(t),
                                 };
                                 (rt.clone(), wt)
                             }
@@ -12552,7 +14256,7 @@ impl<'a> LoweringContext<'a> {
                                 .map(|rt| {
                                     let wt = match rt {
                                         crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                        t => t.to_wasm(),
+                                        t => self.gc_wasm_ty(t),
                                     };
                                     (rt.clone(), wt)
                                 })
@@ -12572,7 +14276,7 @@ impl<'a> LoweringContext<'a> {
                             let rt = subst_this_type(&rt, &obj_ty);
                             let wt = match &rt {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                t => self.gc_wasm_ty(t),
                             };
                             (rt, wt)
                         };
@@ -12661,7 +14365,13 @@ impl<'a> LoweringContext<'a> {
                             None => (method, None),
                         };
                         let recv = self.lower_expr(object)?;
-                        let recv = self.insert_cast_if_needed(recv, ValType::I32);
+                        // GC typed ref 接收者保持 ref（虚派发按 ref.test 分派）；
+                        // 线性指针接收者转 i32 读头部 tag（非 --gc 恒走此分支）。
+                        let recv = if matches!(recv.wasm_ty, ValType::Ref(_)) {
+                            recv
+                        } else {
+                            self.insert_cast_if_needed(recv, ValType::I32)
+                        };
                         let mut call_args = vec![recv];
                         for (i, arg) in args.iter().enumerate() {
                             let expected = eff_params.and_then(|p| p.get(i + 1));
@@ -12744,7 +14454,8 @@ impl<'a> LoweringContext<'a> {
                                 .or_else(|| self.type_ctx.functions.get(key.as_str()))
                                 .map(|sig| sig.params.iter().map(|p| match p {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                    t => t.to_wasm(),
+                                    // GC：Array<T_ref> 扩展方法的 this/形参为 GC typed ref。
+                                    t => self.gc_wasm_ty(t),
                                 }).collect())
                                 .unwrap_or_default()
                         };
@@ -12773,7 +14484,8 @@ impl<'a> LoweringContext<'a> {
                             .map(|rt| {
                                 let wt = match rt {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                    t => t.to_wasm(),
+                                    // GC：扩展方法返回值可能为 GC typed ref。
+                                    t => self.gc_wasm_ty(t),
                                 };
                                 (rt.clone(), wt)
                             })
@@ -12821,7 +14533,10 @@ impl<'a> LoweringContext<'a> {
                                             crate::ast::Type::Unit | crate::ast::Type::Nothing => {
                                                 ValType::I32
                                             }
-                                            t => t.to_wasm(),
+                                            // GC：Option<String> 的 this 为可空 typed ref，
+                                            // 须按 gc_wasm_ty 取表示（否则按 to_wasm 的 i32
+                                            // 插入 ref→i32 转换，生成非法 wasm）。
+                                            t => self.gc_wasm_ty(t),
                                         })
                                         .collect()
                                 })
@@ -12856,7 +14571,8 @@ impl<'a> LoweringContext<'a> {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => {
                                         ValType::I32
                                     }
-                                    t => t.to_wasm(),
+                                    // GC：扩展方法返回值可能为 GC typed ref。
+                                    t => self.gc_wasm_ty(t),
                                 };
                                 (rt.clone(), wt)
                             })
@@ -12917,14 +14633,14 @@ impl<'a> LoweringContext<'a> {
                                 .or_else(|| self.type_ctx.functions.get(resolved_key.as_str()))
                                 .map(|sig| sig.params.iter().map(|p| match p {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                    t => t.to_wasm(),
+                                    t => self.gc_wasm_ty(t),
                                 }).collect())
                                 .unwrap_or_default()
                         };
                         if let Some(rp) = &resolved_ext_param_ast_tys {
                             param_tys = rp.iter().map(|p| match p {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                t => self.gc_wasm_ty(t),
                             }).collect();
                         }
                         let mut recv = self.lower_expr(object)?;
@@ -12951,7 +14667,7 @@ impl<'a> LoweringContext<'a> {
                             Some(rt) => {
                                 let wt = match rt {
                                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                    t => t.to_wasm(),
+                                    t => self.gc_wasm_ty(t),
                                 };
                                 (rt.clone(), wt)
                             }
@@ -12962,7 +14678,7 @@ impl<'a> LoweringContext<'a> {
                                 .map(|rt| {
                                     let wt = match rt {
                                         crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                        t => t.to_wasm(),
+                                        t => self.gc_wasm_ty(t),
                                     };
                                     (rt.clone(), wt)
                                 })
@@ -12986,7 +14702,7 @@ impl<'a> LoweringContext<'a> {
                     let this_expr = CHIRExpr::new(
                         CHIRExprKind::Local(this_idx),
                         crate::ast::Type::Struct(class_name.clone(), vec![]),
-                        ValType::I32,
+                        self.gc_wasm_ty(&crate::ast::Type::Struct(class_name.clone(), vec![])),
                     );
                     // w65b：先降低直接实参，再沿继承链递归展开祖先字段初始化
                     // （三级及以上构造链，a02 D3）。
@@ -13021,10 +14737,12 @@ impl<'a> LoweringContext<'a> {
                         if let Some(parent) = self.class_extends.get(&class_name).cloned() {
                             let arity = args.len() + 1;
                             if let Some((fi, key)) = self.resolve_class_method(&parent, method, arity) {
+                                let this_ast = crate::ast::Type::Struct(class_name.clone(), vec![]);
+                                let this_wasm = self.gc_wasm_ty(&this_ast);
                                 let recv = CHIRExpr::new(
                                     CHIRExprKind::Local(this_idx),
-                                    crate::ast::Type::Struct(class_name.clone(), vec![]),
-                                    ValType::I32,
+                                    this_ast,
+                                    this_wasm,
                                 );
                                 let param_tys: Vec<ValType> = {
                                     let keya = format!("{}${}", key, arity);
@@ -13032,7 +14750,7 @@ impl<'a> LoweringContext<'a> {
                                         .or_else(|| self.type_ctx.functions.get(&key))
                                         .map(|sig| sig.params.iter().map(|p| match p {
                                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                            t => t.to_wasm(),
+                                            t => self.gc_wasm_ty(t),
                                         }).collect())
                                         .unwrap_or_default()
                                 };
@@ -13056,7 +14774,8 @@ impl<'a> LoweringContext<'a> {
                                         );
                                         let wt = match &rt {
                                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                            t => t.to_wasm(),
+                                            // --gc：父类方法可能返回 GC ref（String 等）。
+                                            t => self.gc_wasm_ty(t),
                                         };
                                         (rt, wt)
                                     })
@@ -13077,10 +14796,11 @@ impl<'a> LoweringContext<'a> {
             // 实现（getter 或字段），不经过运行期类型分派。
             Expr::SuperFieldAccess { field } => {
                 if let Some((class_name, this_idx)) = self.current_class.clone() {
+                    let this_ast = crate::ast::Type::Struct(class_name.clone(), vec![]);
                     let this_expr = CHIRExpr::new(
                         CHIRExprKind::Local(this_idx),
-                        crate::ast::Type::Struct(class_name.clone(), vec![]),
-                        ValType::I32,
+                        this_ast.clone(),
+                        self.gc_wasm_ty(&this_ast),
                     );
                     if let Some(parent) = self.class_extends.get(&class_name).cloned() {
                         // 1) 父类（含祖先链）上的 prop getter 实现，非虚调用。
@@ -13095,7 +14815,7 @@ impl<'a> LoweringContext<'a> {
                                 .unwrap_or_else(|| ty.clone());
                             let ret_wasm = match &ret_ty {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                t => self.gc_wasm_ty(t),
                             };
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx: fi, args: vec![this_expr] },
@@ -13109,7 +14829,7 @@ impl<'a> LoweringContext<'a> {
                                 .unwrap_or(crate::ast::Type::Int64);
                             let fw = match &field_ty {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                t => self.gc_wasm_ty(t),
                             };
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::FieldGet {
@@ -13141,13 +14861,16 @@ impl<'a> LoweringContext<'a> {
                 // 即把地址 0 当空串：一旦此前发生过堆分配（如 String(ArrayList)），
                 // memory[0] 被占用 → String.empty.size 读到垃圾（test_string.createString
                 // 中 String.empty 断言失败）。返回真正的零长字符串字面量。
+                // w227a：--gc 下字符串字面量是 GC array ref（str_val_ty），此前固定按
+                // 线性 i32 发射，`String.empty` 写入 ref 槽/参与 GC 拼接时 wasm 验证
+                // 失配（expected ref but found i32）→ 模块无效。线性模式 svt==I32 不变。
                 if field == "empty" {
                     if let Expr::Var(n) = object.as_ref() {
                         if n == "String" {
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::String(String::new()),
                                 crate::ast::Type::String,
-                                ValType::I32,
+                                self.str_val_ty(),
                             ));
                         }
                     }
@@ -13164,6 +14887,17 @@ impl<'a> LoweringContext<'a> {
                 if field == "None" && std_option {
                     if let Some(inner) = Self::option_static_head_inner(object.as_ref()) {
                         return Ok(self.lower_option_none(inner));
+                    }
+                }
+                // w65d: `Option<T>.None` → 空 Option 盒（tag=0）。
+                if field == "None" {
+                    if let Expr::Call { name, type_args, args, .. } = object.as_ref() {
+                        if name == "Option" && args.is_empty() {
+                            let inner = type_args.as_ref()
+                                .and_then(|t| t.first().cloned())
+                                .unwrap_or(crate::ast::Type::Int64);
+                            return Ok(self.make_option_none(&inner));
+                        }
                     }
                 }
                 // w60c：`Enum<TypeArgs>.Variant`（无载荷/无括号）泛型枚举变体构造。
@@ -13191,23 +14925,12 @@ impl<'a> LoweringContext<'a> {
                             .unwrap_or(crate::ast::Type::Int64);
                         let ret_wasm = match &ret_ty {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            t => t.to_wasm(),
+                            t => self.gc_wasm_ty(t),
                         };
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Call { func_idx, args: vec![] },
                             ret_ty, ret_wasm,
                         ));
-                    }
-                }
-                // w65d: `Option<T>.None` → 空 Option 盒（tag=0）。
-                if field == "None" {
-                    if let Expr::Call { name, type_args, args, .. } = object.as_ref() {
-                        if name == "Option" && args.is_empty() {
-                            let inner = type_args.as_ref()
-                                .and_then(|t| t.first().cloned())
-                                .unwrap_or(crate::ast::Type::Int64);
-                            return Ok(self.make_option_none(&inner));
-                        }
                     }
                 }
                 // w54c: 整数类型静态常量 Int64.Max / Int64.Min 等
@@ -13219,10 +14942,8 @@ impl<'a> LoweringContext<'a> {
                 // w56a: `Class.field` 静态字段访问 → 模块级全局槽。
                 if let Some(cls) = static_cls {
                     if let Some((gname, fty)) = self.class_static_field_global(cls, field) {
-                        let w = match &fty {
-                            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            t => t.to_wasm(),
-                        };
+                        // G8b：--gc 下 static String 读的 wasm 类型随 gc_wasm_ty（ref）。
+                        let w = self.gc_wasm_ty(&fty);
                         return Ok(CHIRExpr::new(CHIRExprKind::Global(gname), fty, w));
                     }
                 }
@@ -13308,6 +15029,49 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
 
+                // 任务包 #4（2.1b）：`list.size` / `list.length` 属性（cjc 无括号
+                // 形式）在 GC ArrayList 下读 struct 的 len 字段 —— 走 size 助手。
+                if (field == "size" || field == "length")
+                    && !matches!(obj_ty, crate::ast::Type::Array(_) | crate::ast::Type::VArray(_, _))
+                {
+                    if let Some(l) = self.gc_al_layout(&obj_ty) {
+                        let obj = self.lower_expr(object)?;
+                        let obj = self.insert_cast_if_needed(obj, Self::gc_al_list_valty(&l));
+                        return self.gc_al_size_call(obj, &l);
+                    }
+                    // 任务包 #5：GC HashMap/HashSet 的 size 属性（无括号形式）。
+                    if let Some(l) = self.gc_hm_layout(&obj_ty) {
+                        if let Some(fi) = self.gc_hm_fn("size", &l) {                            let wasm = self.gc_wasm_ty(&obj_ty);
+                            let obj = self.lower_expr(object)?;
+                            let obj = self.insert_cast_if_needed(obj, wasm);
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx: fi, args: vec![obj] },
+                                crate::ast::Type::Int64,
+                                ValType::I64,
+                            ));
+                        }
+                    }
+                    if let Some(l) = self.gc_hs_layout(&obj_ty) {
+                        if let Some(fi) = self.gc_hs_fn("size", &l) {
+                            let wasm = self.gc_wasm_ty(&obj_ty);
+                            let obj = self.lower_expr(object)?;
+                            let obj = self.insert_cast_if_needed(obj, wasm);
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx: fi, args: vec![obj] },
+                                crate::ast::Type::Int64,
+                                ValType::I64,
+                            ));
+                        }
+                    }
+                }
+
+                // 任务包 #4（2.1b）：GC ArrayList 的 first/last → GC Option（可空 ref）。
+                if field == "first" || field == "last" {
+                    if let Some(l) = self.gc_al_layout(&obj_ty) {
+                        return self.gc_al_first_last(object, &l, field == "first");
+                    }
+                }
+
                 // w81d（D1）：ArrayList/ArrayStack/LinkedList 的 first/last 同样返回
                 // Option<T>（cjc：`a.last` → Some(5)/None）。集合以 ArrayList 运行时
                 // 布局表示（len@0、data_ptr@8、元素为 i64 槽），故经运行时助手读取。
@@ -13334,6 +15098,28 @@ impl<'a> LoweringContext<'a> {
                 }
 
                 // w65d: Array.first / Array.last → Option<elem>。
+                if field == "first" || field == "last" {
+                    // 阶段 6（6b-1）：构造函数推断形态 `Struct("Array",[T])`。
+                    if self.gc_types.enabled {
+                        if let crate::ast::Type::Struct(n, a) = &obj_ty {
+                            if n == "Array" && a.len() == 1 && matches!(a[0], crate::ast::Type::String) {
+                                return Ok(self.lower_array_first_last(object, &a[0], field == "first")?);
+                            }
+                        }
+                    }
+                }
+                // 阶段 6（6b-1）：`Struct("Array",[T])` 形态的 `.size`（GC array）。
+                if (field == "size" || field == "length")
+                    && matches!(&obj_ty, crate::ast::Type::Struct(n, a)
+                        if n == "Array" && a.len() == 1 && matches!(a[0], crate::ast::Type::String))
+                    && self.gc_types.array_index_of(&obj_ty).is_some()
+                {
+                    let obj_chir = self.lower_expr(object)?;
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::ArrayLen(Box::new(obj_chir)),
+                        crate::ast::Type::Int64, ValType::I64,
+                    ));
+                }
                 if let crate::ast::Type::Array(elem) = &obj_ty {
                     if field == "first" || field == "last" {
                         let is_first = field == "first";
@@ -13342,6 +15128,14 @@ impl<'a> LoweringContext<'a> {
                     }
                     // w66b: Array.size → 长度（屏蔽视图头最高位，视图 [len|MIN][data]）。
                     if field == "size" || field == "length" {
+                        // §10（item3）：GC array（含 Array<Any>）→ array.len。
+                        if self.gc_types.array_index_of(&obj_ty).is_some() {
+                            let obj_chir = self.lower_field_base_raw_optcall(object)?;
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::ArrayLen(Box::new(obj_chir)),
+                                crate::ast::Type::Int64, ValType::I64,
+                            ));
+                        }
                         let obj_chir = self.lower_field_base_raw_optcall(object)?;
                         let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
                         let raw = CHIRExpr::new(
@@ -13383,6 +15177,13 @@ impl<'a> LoweringContext<'a> {
                 // String.size → load i32 length at offset 0, then extend to i64
                 if matches!(obj_ty, crate::ast::Type::String) && field == "size" {
                     let obj_chir = self.lower_field_base_raw_optcall(object)?;
+                    // G8：--gc 下 String 是 GC array，size = array.len（→ i64）。
+                    if self.gc_string() {
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::ArrayLen(Box::new(obj_chir)),
+                            crate::ast::Type::Int64, ValType::I64,
+                        ));
+                    }
                     let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
                     let i32_load = CHIRExpr::new(
                         CHIRExprKind::FieldGet {
@@ -13395,6 +15196,72 @@ impl<'a> LoweringContext<'a> {
                     return Ok(self.insert_cast_if_needed(i32_load, ValType::I64));
                 }
 
+                // G4：`Array<注册类>.size` → `array.len`
+                if field == "size"
+                    && matches!(obj_ty, crate::ast::Type::Array(_) | crate::ast::Type::VArray(_, _))
+                    && self.gc_types.array_index_of(&obj_ty).is_some()
+                {
+                    let obj_chir = self.lower_expr(object)?;
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::ArrayLen(Box::new(obj_chir)),
+                        crate::ast::Type::Int64,
+                        ValType::I64,
+                    ));
+                }
+
+                // w69b（D16/D17）：`Cls.staticProp` 静态属性读取——object 为类名
+                // （非局部变量）且存在该类静态 getter。访问器脱糖形式有两种：
+                // struct/enum 路径对静态访问器**不加** this（arity 0，键
+                // `Cls.__get_<prop>$0`）；class 路径**无条件**附加 this（arity 1，
+                // 键 `Cls.__get_<prop>$1`，其 this 在 --gc 下已放宽为可空 ref）。
+                // 此前该访问误入实例虚派发，--gc 下把类值/i32 占位当接收者传给
+                // 期望 GC ref 的函数，产生非法 wasm。此处直接静态调用：0 参调用，
+                // 或 1 参传 `ref.null $Cls`（线性路径传 0）。仅 --gc 启用：默认路径
+                // 保留原虚派发路径，确保无 --gc 输出与基线逐字节一致。
+                if self.gc_types.enabled {
+                if let Expr::Var(cls) = object.as_ref() {
+                    if !self.local_map.contains_key(cls.as_str()) {
+                        let getter_name = format!("{}.__get_{}", cls, field);
+                        let ret_ty = self.func_return_types.get(&getter_name).cloned()
+                            .unwrap_or_else(|| crate::ast::Type::String);
+                        let ret_wasm = match &ret_ty {
+                            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                            t => self.gc_wasm_ty(t),
+                        };
+                        if let Some(&func_idx) = self.func_indices.get(&format!("{}$0", getter_name)) {
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx, args: vec![] },
+                                ret_ty, ret_wasm,
+                            ));
+                        }
+                        if let Some(&func_idx) = self.func_indices.get(&format!("{}$1", getter_name)) {
+                            let this_ty = crate::ast::Type::Struct(cls.clone(), vec![]);
+                            let this_wasm = self.gc_wasm_ty(&this_ty);
+                            let this_arg = match this_wasm {
+                                ValType::Ref(wasm_encoder::RefType {
+                                    heap_type: wasm_encoder::HeapType::Concrete(idx),
+                                    ..
+                                }) => CHIRExpr::new(
+                                    CHIRExprKind::RefNull(idx),
+                                    this_ty.clone(),
+                                    ValType::Ref(wasm_encoder::RefType {
+                                        nullable: true,
+                                        heap_type: wasm_encoder::HeapType::Concrete(idx),
+                                    }),
+                                ),
+                                _ => CHIRExpr::new(
+                                    CHIRExprKind::Integer(0),
+                                    crate::ast::Type::Int32, ValType::I32,
+                                ),
+                            };
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx, args: vec![this_arg] },
+                                ret_ty, ret_wasm,
+                            ));
+                        }
+                    }
+                }
+                }
                 // w134b：StringBuilder.capacity（cjc 1.0.5 实测空串 32，超出后按
                 // 1.5x 增长：32→48→72→108…）。cjwasm 的 StringBuilder 以
                 // `[str_ptr]` 表示、无独立容量字段，故按内部字符串长度推导该增长
@@ -13423,6 +15290,20 @@ impl<'a> LoweringContext<'a> {
                     };
                     if is_cap {
                         let obj_chir = self.lower_field_base_raw_optcall(object)?;
+                        // fix#4：GC 容器（ArrayList/HashMap/HashSet ref）的 cap 字段在
+                        // struct 布局内（offset 4），走 GC FieldGet；此前无条件
+                        // cast ref→i32 再线性 Load，生成非法 wasm（family 回退后同样非法）。
+                        if matches!(self.gc_wasm_ty(&obj_ty), ValType::Ref(_)) {
+                            let cap = CHIRExpr::new(
+                                CHIRExprKind::FieldGet {
+                                    object: Box::new(obj_chir),
+                                    field_offset: 4,
+                                    field_ty: crate::ast::Type::Int32,
+                                },
+                                crate::ast::Type::Int32, ValType::I32,
+                            );
+                            return Ok(self.insert_cast_if_needed(cap, ValType::I64));
+                        }
                         let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
                         // w223a：HashMap/HashSet 的容量是逻辑容量（offset 44），
                         // 与内部桶数（offset 4）解耦；ArrayList/ArrayStack 仍
@@ -13518,14 +15399,21 @@ impl<'a> LoweringContext<'a> {
                     // 类与接口统一走此入口。
                     if self.is_known_class_type(&dispatch_cls) {
                         let obj_chir = self.lower_field_base_raw_optcall(object)?;
-                        let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
+                        // G7：--gc 下接收者为 GC typed ref，原样透传；线性路径
+                        // （含接口方案 (b) 的 i32 指针）按目标类型转换。
+                        let obj_target = self.gc_wasm_ty(&obj_ty);
+                        let obj_chir = if matches!(obj_target, ValType::Ref(_)) {
+                            obj_chir
+                        } else {
+                            self.insert_cast_if_needed(obj_chir, obj_target)
+                        };
                         let guess_ty = self.type_ctx.infer_field_type(&obj_ty, field).ok()
                             .or_else(|| self.resolve_class_method(&dispatch_cls, &getter, 1)
                                 .and_then(|(_, k)| self.func_return_types.get(&k).cloned()))
                             .unwrap_or(crate::ast::Type::String);
                         let guess_wasm = match &guess_ty {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            t => t.to_wasm(),
+                            t => self.gc_wasm_ty(t),
                         };
                         cached_obj_chir = Some(obj_chir.clone());
                         if let Some(e) = self.build_virtual_dispatch(
@@ -13538,12 +15426,18 @@ impl<'a> LoweringContext<'a> {
                         let getter_name = format!("{}.__get_{}", cls, field);
                         if let Some(&func_idx) = self.func_indices.get(&getter_name) {
                             let obj_chir = self.lower_field_base_raw_optcall(object)?;
-                            let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
+                            // G7：GC typed ref 接收者透传，其余按目标类型转换。
+                            let obj_target = self.gc_wasm_ty(&obj_ty);
+                            let obj_chir = if matches!(obj_target, ValType::Ref(_)) {
+                                obj_chir
+                            } else {
+                                self.insert_cast_if_needed(obj_chir, obj_target)
+                            };
                             cached_obj_chir = Some(obj_chir.clone());
                             let ret_ty = self.func_return_types.get(&getter_name)
                                 .cloned()
                                 .unwrap_or(crate::ast::Type::Int64);
-                            let ret_wasm = ret_ty.to_wasm();
+                            let ret_wasm = self.gc_wasm_ty(&ret_ty);
                             return Ok(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj_chir] },
                                 ret_ty, ret_wasm,
@@ -13568,6 +15462,15 @@ impl<'a> LoweringContext<'a> {
                     Some(o) => o,
                     None => self.lower_field_base_raw_optcall(object)?,
                 };
+                // G3/G4：表达式本身是 GC typed ref 时，其 CHIR 静态类型（如
+                // `a.next ?? c` 收敛到 Node）比 type_ctx 的退化推断可靠。
+                let obj_ty = if matches!(obj_chir.wasm_ty, ValType::Ref(_))
+                    && matches!(obj_chir.ty, Type::Struct(_, _))
+                {
+                    obj_chir.ty.clone()
+                } else {
+                    obj_ty
+                };
                 let offset = self.get_field_offset(&obj_ty, field)?;
                 // w58a：优先用 lowering 端的类字段布局表取字段类型（已合并继承
                 // 字段）。type_inference 的 class_fields 对「子类继承自合成基类
@@ -13575,12 +15478,33 @@ impl<'a> LoweringContext<'a> {
                 // 打印（D1）。布局表与本函数 get_field_offset 同源，最可靠。
                 let field_ty = self.field_type_from_layout(&obj_ty, field)
                     .unwrap_or_else(|| self.type_ctx.infer_field_type(&obj_ty, field).unwrap_or(Type::Int32));
-                let obj_chir = self.insert_cast_if_needed(obj_chir, ValType::I32);
-
-                let field_wasm = match &field_ty {
-                    crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                    t => t.to_wasm(),
+                // 对象是引用/指针类（Array/String/struct/类/Option/元组…）时其运行时
+                // 表示恒为 i32 指针，即便 type-inference 把对象静态类型误推成 Int64
+                // （如 `m.toArray().size` 中 toArray 返回被推成 Int64）也不该提升到
+                // i64 再在字段读取时 wrap 回 i32——那会留下 i64.extend_i32_s +
+                // i32.wrap_i64 两条冗余指令（w69d_strings 遗留）。此处按实际 CHIR
+                // 值的指针性钳制到 I32；GC typed ref 仍保持 ref 原样。
+                let base_target = self.gc_wasm_ty(&obj_ty);
+                let pointer_like = matches!(
+                    obj_chir.ty,
+                    Type::Array(_) | Type::VArray(_, _) | Type::Slice(_) | Type::Tuple(_)
+                        | Type::String | Type::Struct(..) | Type::Map(_, _) | Type::Option(_)
+                        | Type::Result(_, _) | Type::Range | Type::Function { .. }
+                        | Type::Qualified(_) | Type::This
+                );
+                let obj_target = if matches!(base_target, ValType::Ref(_)) {
+                    base_target
+                } else if pointer_like {
+                    ValType::I32
+                } else {
+                    base_target
                 };
+                let obj_chir = if matches!(obj_target, ValType::Ref(_)) {
+                    obj_chir
+                } else {
+                    self.insert_cast_if_needed(obj_chir, obj_target)
+                };
+                let field_wasm = self.gc_wasm_ty(&field_ty);
                 return Ok(CHIRExpr::new(
                     CHIRExprKind::FieldGet {
                         object: Box::new(obj_chir),
@@ -13602,24 +15526,58 @@ impl<'a> LoweringContext<'a> {
                     crate::ast::Type::Array(e) => (**e).clone(),
                     _ => crate::ast::Type::Int64,
                 };
+                let elem_ast_ty = self.gc_array_elem_join(elems, &elem_ast_ty);
                 let elem_wasm = match &elem_ast_ty {
                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                    t => t.to_wasm(),
+                    t => self.gc_wasm_ty(t),
                 };
                 let elements: Vec<CHIRExpr> = elems.iter()
                     .map(|e| {
                         let v = self.lower_expr_expected(e, Some(&elem_ast_ty))?;
                         // w65c：值语义 struct 元素按值拷贝（容器不共享源变量存储）
                         let v = self.copy_struct_element(v, &elem_ast_ty)?;
-                        Ok(self.insert_cast_if_needed(v, elem_wasm))
+                        // w211a：无声明类型的字面量推断出 `Array<Any>`（如
+                        // `[CM1(), C2(), 18]`，最小公共超类型为 Any）时，元素必须
+                        // 先装箱为 `$AnyBox`。此前直接 gc_elem_coerce → 对类 ref
+                        // 发 `ref.cast $AnyBox`（运行期 cast failure），对 Int64 走
+                        // 「空元素」分支被替换成 ref.null（丢掉值）。与声明类型已知
+                        // 的数组字面量路径（期望 Array<Any>）保持一致。
+                        let v = if Self::is_any_type(&elem_ast_ty)
+                            && !Self::is_any_type(&v.ty)
+                        {
+                            self.box_value_to_any(v)
+                        } else {
+                            v
+                        };
+                        // fix#4：GC array 元素槽是 ref；无值元素（如 `[return 5]` 的
+                        // return 表达式）降为 I32 占位，须替换为 `ref.null $E` 才能
+                        // 通过 array.new_fixed 的类型校验（线性路径忽略此情形）。
+                        if matches!(elem_wasm, ValType::Ref(_))
+                            && !matches!(v.wasm_ty, ValType::Ref(_))
+                        {
+                            return Ok(self.gc_ref_zero_preserving(v, elem_wasm.clone()));
+                        }
+                        Ok(self.gc_elem_coerce(v, elem_wasm))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 // w91a（NF4）：元素含调用时先溢出到局部再构造，避免 scratch 槽被
                 // 被调方覆盖（详见 spill_array_elements）。
+                // --gc：字面量数组的 wasm 类型须经 gc_wasm_ty 映射（Array<class>/
+                // Array<String> 为 GC array-of-ref；compat 的硬编码 I32 仅适用线性路径，
+                // 否则元素 ref 写入 i32 线性数组 → wasm 校验失败）。
+                let eff_arr_ty = if self.gc_types.enabled {
+                    crate::ast::Type::Array(Box::new(elem_ast_ty.clone()))
+                } else {
+                    ty.clone()
+                };
+                let arr_wasm = match &eff_arr_ty {
+                    crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                    t => self.gc_wasm_ty(t),
+                };
                 return Ok(self.spill_array_elements(CHIRExpr::new(
                     CHIRExprKind::ArrayLiteral { elements },
-                    ty.clone(),
-                    ValType::I32,
+                    eff_arr_ty,
+                    arr_wasm,
                 )));
             }
 
@@ -13642,7 +15600,7 @@ impl<'a> LoweringContext<'a> {
                                 func_idx,
                                 args: vec![str_chir, start_chir, end_chir],
                             },
-                            crate::ast::Type::String, ValType::I32,
+                            crate::ast::Type::String, self.str_val_ty(),
                         ));
                     }
                 }
@@ -13920,7 +15878,7 @@ impl<'a> LoweringContext<'a> {
                                     func_idx,
                                     args: vec![str_chir, start_chir, end_chir],
                                 },
-                                crate::ast::Type::String, ValType::I32,
+                                crate::ast::Type::String, self.str_val_ty(),
                             ));
                         }
                     }
@@ -13949,7 +15907,7 @@ impl<'a> LoweringContext<'a> {
                     let elem_ty = elem_types.get(idx).cloned().unwrap_or(crate::ast::Type::Int64);
                     let elem_wasm = match &elem_ty {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                        t => t.to_wasm(),
+                        t => self.gc_wasm_ty(t),
                     };
                     return Ok(CHIRExpr::new(
                         CHIRExprKind::TupleGet {
@@ -14050,13 +16008,30 @@ impl<'a> LoweringContext<'a> {
                 if !matches!(index.as_ref(), Expr::Range { .. }) {
                     if let Some(crate::ast::Type::Array(elem)) = &obj_ast_ty {
                         let array_chir = self.lower_expr(array)?;
-                        let array_chir = self.insert_cast_if_needed(array_chir, ValType::I32);
+                        // G4：GC array 是 typed ref，不得 cast 成线性指针 I32。
+                        let array_chir = if matches!(array_chir.wasm_ty, ValType::Ref(_)) {
+                            array_chir
+                        } else {
+                            self.insert_cast_if_needed(array_chir, ValType::I32)
+                        };
                         let index_chir = self.lower_expr(index)?;
                         let elem_ty = (**elem).clone();
                         let elem_wasm = match &elem_ty {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            t => t.to_wasm(),
+                            t => self.gc_wasm_ty(t),
                         };
+                        // --gc：GC array 是 typed ref，不能走 array_get_with_line 的
+                        // I32 局部槽方案（ref 存入 i32 local 会校验失败），直接构造
+                        // ArrayGet；默认路径沿用 w60a 的源码行刷新。
+                        if self.gc_types.enabled {
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::ArrayGet {
+                                    array: Box::new(array_chir),
+                                    index: Box::new(index_chir),
+                                },
+                                elem_ty, elem_wasm,
+                            ));
+                        }
                         return Ok(self.array_get_with_line(
                             array_chir, index_chir, elem_ty, elem_wasm,
                         ));
@@ -14064,9 +16039,51 @@ impl<'a> LoweringContext<'a> {
                 }
 
                 let array_chir_raw = self.lower_expr(array)?;
-                let array_chir = self.insert_cast_if_needed(array_chir_raw, ValType::I32);
+                // G4：GC array 是 typed ref，不能插入到 I32 的 cast（线性数组才取指针）
+                let array_chir = if matches!(array_chir_raw.wasm_ty, ValType::Ref(_)) {
+                    array_chir_raw
+                } else {
+                    self.insert_cast_if_needed(array_chir_raw, ValType::I32)
+                };
                 let index_chir = self.lower_expr(index)?;
 
+                // 已知被索引对象为 Array<elem> 时，可显式以元素类型标注结果 wasm 类型，
+                // 避免 type_ctx 对 Index 的推断退化为 Int64 导致读写步长错位
+                // （类元素指针为 4 字节槽，若按 I64 读会错位）。
+                let elem_known = match &obj_ast_ty {
+                    Some(crate::ast::Type::Array(e)) => Some((**e).clone()),
+                    _ => match &array_chir.ty {
+                        crate::ast::Type::Array(e) => Some((**e).clone()),
+                        _ => None,
+                    },
+                };
+                // --gc：GC array 是 typed ref，不能走 array_get_with_line 的 I32 局部槽
+                // 方案（ref 存入 i32 local 会校验失败），直接构造 ArrayGet 并按元素真实
+                // 类型标注（保留 G4/类元素 4 字节槽修正）。
+                if self.gc_types.enabled {
+                    return Ok(match elem_known {
+                        Some(elem_ty) => {
+                            let elem_wasm = match &elem_ty {
+                                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                                t => self.gc_wasm_ty(t),
+                            };
+                            CHIRExpr::new(
+                                CHIRExprKind::ArrayGet {
+                                    array: Box::new(array_chir),
+                                    index: Box::new(index_chir),
+                                },
+                                elem_ty, elem_wasm,
+                            )
+                        }
+                        None => CHIRExpr::new(
+                            CHIRExprKind::ArrayGet {
+                                array: Box::new(array_chir),
+                                index: Box::new(index_chir),
+                            },
+                            ty.clone(), wasm_ty,
+                        ),
+                    });
+                }
                 // w60a：下标读取前刷新源码行（数组边界异常栈用）。
                 return Ok(self.array_get_with_line(
                     array_chir, index_chir, ty.clone(), wasm_ty,
@@ -14127,7 +16144,9 @@ impl<'a> LoweringContext<'a> {
                 let tuple_chir = self.lower_expr(object)?;
 
                 // Determine element type from the tuple's AST type
-                let elem_ty = if let Expr::Var(name) = object.as_ref() {
+                let elem_ty = if let crate::ast::Type::Tuple(types) = &tuple_chir.ty {
+                    types.get(*index as usize).cloned().unwrap_or(crate::ast::Type::Int64)
+                } else if let Expr::Var(name) = object.as_ref() {
                     self.local_ast_types.get(name)
                         .and_then(|t| if let crate::ast::Type::Tuple(types) = t {
                             types.get(*index as usize).cloned()
@@ -14140,7 +16159,7 @@ impl<'a> LoweringContext<'a> {
                 };
                 let elem_wasm = match &elem_ty {
                     crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                    t => t.to_wasm(),
+                    t => self.gc_wasm_ty(t),
                 };
 
                 return Ok(CHIRExpr::new(
@@ -14264,10 +16283,16 @@ impl<'a> LoweringContext<'a> {
                                     crate::ast::Type::Int32, ValType::I32,
                                 ));
                             }
-                            return Ok(CHIRExpr::new(
+                            let lin = CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx: fi, args: call_args },
                                 crate::ast::Type::String, ValType::I32,
-                            ));
+                            );
+                            // fix#4：运行时返回线性串；--gc 下插值/拼接需要 GC 串 ref。
+                            return Ok(if self.gc_string() {
+                                self.gc_wrap_str(lin)
+                            } else {
+                                lin
+                            });
                         }
                     }
                     // w81a(D11)：`String(r: Rune)` —— 单字符 UTF-8 串（此前走整数
@@ -14276,10 +16301,16 @@ impl<'a> LoweringContext<'a> {
                         if let Some(&fi) = self.func_indices.get("__rune_to_str") {
                             let a = self.lower_expr(&args[0])?;
                             let a = self.insert_cast_if_needed(a, ValType::I32);
-                            return Ok(CHIRExpr::new(
+                            let lin = CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx: fi, args: vec![a] },
                                 crate::ast::Type::String, ValType::I32,
-                            ));
+                            );
+                            // fix#4：`__rune_to_str` 返回线性串；--gc 下包装为 GC 串。
+                            return Ok(if self.gc_string() {
+                                self.gc_wrap_str(lin)
+                            } else {
+                                lin
+                            });
                         }
                     }
                 }
@@ -14467,6 +16498,42 @@ impl<'a> LoweringContext<'a> {
                     let elem = type_args.as_ref()
                         .and_then(|ta| ta.first().cloned())
                         .unwrap_or(crate::ast::Type::Int64);
+                    // 任务包 #4（2.1b）：元素为 GC ref → `(ref $GArrayList$T)`。
+                    let list_ty =
+                        crate::ast::Type::Struct("ArrayList".to_string(), vec![elem.clone()]);
+                    if let Some(l) = self.gc_al_layout(&list_ty) {
+                        // fix#4：cjc `ArrayList<T>()` 初始容量 16（线性路径同语义）。
+                        // StructNewDefault 给 cap=0/data=null，容量读侧会得到 0 且
+                        // 首次 append 走 0→4 增长；此处显式 grow 到 16。
+                        let new = self.gc_al_new(&l)?;
+                        if let Some(grow) = self.gc_al_fn("grow", &l) {
+                            let list_l = self.alloc_local_typed(
+                                "__gal_new".into(), Self::gc_al_list_valty(&l));
+                            let list_get = || self.gc_al_list_expr(list_l, &l);
+                            let stmts = vec![
+                                crate::chir::CHIRStmt::Let { local_idx: list_l, value: new },
+                                crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                                    CHIRExprKind::Call {
+                                        func_idx: grow,
+                                        args: vec![
+                                            list_get(),
+                                            CHIRExpr::new(CHIRExprKind::Integer(16), crate::ast::Type::Int32, ValType::I32),
+                                        ],
+                                    },
+                                    crate::ast::Type::Unit, ValType::I32,
+                                )),
+                            ];
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                    stmts,
+                                    result: Some(Box::new(list_get())),
+                                }),
+                                list_ty,
+                                Self::gc_al_list_valty(&l),
+                            ));
+                        }
+                        return Ok(new);
+                    }
                     // w148c：cjc 1.0.5 实测 `ArrayList<T>()` 初始容量 16（与
                     // ArrayStack/LinkedList 的 8 不同），故单独分配容量 16 的头。
                     return Ok(self.lower_arraylist_new_cap(
@@ -14647,9 +16714,88 @@ impl<'a> LoweringContext<'a> {
                 // w60b：HashMap<K,V>(capacity) 同样走 __hashmap_new（容量仅影响内部
                 // 桶数与扩容时机；运行时按默认容量分配即可，插入/size 语义一致）。
                 if name == "HashMap" && args.len() <= 1 {
+                    // 任务包 #5（阶段 4b）：ref 键 GC 族 → __gc_hashmap_new$K$V。
+                    let k_ty = type_args.as_ref().and_then(|ta| ta.first().cloned())
+                        .unwrap_or(crate::ast::Type::Int64);
+                    let v_ty = type_args.as_ref().and_then(|ta| ta.get(1).cloned())
+                        .unwrap_or(crate::ast::Type::Int64);
+                    let map_ty = crate::ast::Type::Map(
+                        Box::new(k_ty.clone()),
+                        Box::new(v_ty.clone()),
+                    );
+                    if let Some(l) = self.gc_hm_layout(&map_ty) {
+                        if let Some(idx) = self.gc_hm_fn("new", &l) {
+                            let wasm = self.gc_wasm_ty(&map_ty);
+                            // w144c/任务包 #5：`HashMap<K,V>([(k,v),...])` 字面量构造——
+                            // GC 版逐对 `__gc_hashmap_put$K$V`（此前 GC 分支直接返回
+                            // 空表，字面量映射 size=0）。非字面量单参（capacity）仍只
+                            // 新建空表。
+                            let pair_elems: Option<&Vec<Expr>> = match args.first() {
+                                Some(Expr::Array(elems))
+                                    if type_args.as_ref().map_or(false, |ta| ta.len() >= 2)
+                                        && elems.iter().all(|e| {
+                                            matches!(e, Expr::Tuple(items) if items.len() == 2)
+                                        }) =>
+                                {
+                                    Some(elems)
+                                }
+                                _ => None,
+                            };
+                            if let (Some(elems), Some(put_idx)) =
+                                (pair_elems, self.gc_hm_fn("put", &l))
+                            {
+                                let key_storage = self.gc_types.hashmap_key_storage(&l);
+                                let val_storage = self.gc_types.hashmap_val_storage(&l);
+                                let map_l = self.alloc_local_typed("__hmg_new".into(), wasm.clone());
+                                let map_get = || CHIRExpr::new(
+                                    CHIRExprKind::Local(map_l), map_ty.clone(), wasm.clone(),
+                                );
+                                let mut stmts = vec![crate::chir::CHIRStmt::Let {
+                                    local_idx: map_l,
+                                    value: CHIRExpr::new(
+                                        CHIRExprKind::Call { func_idx: idx, args: vec![] },
+                                        map_ty.clone(),
+                                        wasm.clone(),
+                                    ),
+                                }];
+                                for e in elems {
+                                    if let Expr::Tuple(items) = e {
+                                        let key = self
+                                            .lower_expr_expected(&items[0], Some(&l.key_ty))?;
+                                        let key = self.insert_cast_if_needed(key, key_storage.clone());
+                                        let val = self
+                                            .lower_expr_expected(&items[1], Some(&l.val_ty))?;
+                                        let val = self.insert_cast_if_needed(val, val_storage.clone());
+                                        stmts.push(crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                                            CHIRExprKind::Call {
+                                                func_idx: put_idx,
+                                                args: vec![map_get(), key, val],
+                                            },
+                                            crate::ast::Type::Unit,
+                                            ValType::I32,
+                                        )));
+                                    }
+                                }
+                                return Ok(CHIRExpr::new(
+                                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                        stmts,
+                                        result: Some(Box::new(map_get())),
+                                    }),
+                                    map_ty,
+                                    wasm,
+                                ));
+                            }
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx: idx, args: vec![] },
+                                map_ty,
+                                wasm,
+                            ));
+                        }
+                    }
                     // w144c：HashMap<K,V>([(k1, v1), …]) 由键值对数组构造（cjc 1.0.5）。
                     // 此前单实参一律按容量处理，导致该形态静默得到空映射（size=0，
                     // get 全 None）；元素为字面量二元组时逐个 put 构造。
+                    // 注：GC 布局已在前一分支返回；线性路径走下方 __hashmap_new 族。
                     if let (Some(ta), Some(Expr::Array(elems))) =
                         (type_args.as_ref(), args.first())
                     {
@@ -15006,13 +17152,9 @@ impl<'a> LoweringContext<'a> {
                         }
                     }
                     if let Some(&idx) = self.func_indices.get("__hashmap_new") {
-                        let k_ty = type_args.as_ref().and_then(|ta| ta.first().cloned())
-                            .unwrap_or(crate::ast::Type::Int64);
-                        let v_ty = type_args.as_ref().and_then(|ta| ta.get(1).cloned())
-                            .unwrap_or(crate::ast::Type::Int64);
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Call { func_idx: idx, args: vec![] },
-                            crate::ast::Type::Map(Box::new(k_ty), Box::new(v_ty)),
+                            map_ty,
                             ValType::I32,
                         ));
                     }
@@ -15021,12 +17163,25 @@ impl<'a> LoweringContext<'a> {
                 // w56d：以 Struct("HashSet",[T]) 表示（此前记作 Map(Int64,Int64)，
                 // 与 HashMap 无法区分，导致 contains/remove 误派发到 20 字节桶布局）。
                 if name == "HashSet" && args.is_empty() {
+                    let elem = type_args.as_ref().and_then(|ta| ta.first().cloned())
+                        .unwrap_or(crate::ast::Type::Int64);
+                    let set_ty =
+                        crate::ast::Type::Struct("HashSet".to_string(), vec![elem.clone()]);
+                    // 任务包 #5：ref 元素 GC 族 → __gc_hashset_new$T。
+                    if let Some(l) = self.gc_hs_layout(&set_ty) {
+                        if let Some(idx) = self.gc_hs_fn("new", &l) {
+                            let wasm = self.gc_wasm_ty(&set_ty);
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx: idx, args: vec![] },
+                                set_ty,
+                                wasm,
+                            ));
+                        }
+                    }
                     if let Some(&idx) = self.func_indices.get("__hashset_new") {
-                        let elem = type_args.as_ref().and_then(|ta| ta.first().cloned())
-                            .unwrap_or(crate::ast::Type::Int64);
                         return Ok(CHIRExpr::new(
                             CHIRExprKind::Call { func_idx: idx, args: vec![] },
-                            crate::ast::Type::Struct("HashSet".to_string(), vec![elem]),
+                            set_ty,
                             ValType::I32,
                         ));
                     }
@@ -15045,6 +17200,22 @@ impl<'a> LoweringContext<'a> {
                     let elem = type_args.as_ref()
                         .and_then(|ta| ta.first().cloned())
                         .unwrap_or(crate::ast::Type::Int64);
+                    // 任务包 #4（2.1b）：ArrayList<T_ref>(集合) 走 GC 构造。
+                    if name == "ArrayList" {
+                        let list_ty =
+                            crate::ast::Type::Struct("ArrayList".to_string(), vec![elem.clone()]);
+                        if let Some(l) = self.gc_al_layout(&list_ty) {
+                            return self.gc_al_from_collection(&l, &args[0]);
+                        }
+                    }
+                    // 任务包 #5：HashSet<T_ref>(集合/数组) 走 GC 构造（逐元素 add）。
+                    if name == "HashSet" {
+                        let set_ty =
+                            crate::ast::Type::Struct("HashSet".to_string(), vec![elem.clone()]);
+                        if let Some(l) = self.gc_hs_layout(&set_ty) {
+                            return self.gc_hs_from_collection(&l, &args[0]);
+                        }
+                    }
                     if let Some(e) = self.lower_collection_from_array(name, &elem, &args[0])? {
                         return Ok(e);
                     }
@@ -15242,6 +17413,12 @@ impl<'a> LoweringContext<'a> {
                     let elem = type_args.as_ref()
                         .and_then(|ta| ta.first().cloned())
                         .unwrap_or(crate::ast::Type::Int64);
+                    // 任务包 #4（2.1b）：GC ref 元素走 GC 构造。
+                    let list_ty =
+                        crate::ast::Type::Struct("ArrayList".to_string(), vec![elem.clone()]);
+                    if let Some(l) = self.gc_al_layout(&list_ty) {
+                        return self.gc_al_from_size_init(&l, &args[0], &args[1]);
+                    }
                     if let Some(e) =
                         self.lower_arraylist_from_size_init(&elem, &args[0], &args[1])?
                     {
@@ -15578,6 +17755,24 @@ impl<'a> LoweringContext<'a> {
                             .and_then(|ta| ta.first().cloned())
                             .unwrap_or(crate::ast::Type::Int64),
                     };
+                    // 阶段 6（6b-1）：`Array<String>` → 长度 0 的 array.new_default。
+                    // w211a：任何已登记为 GC array 的元素族（String/接口/已登记类/
+                    // Any/元组）都必须走 array.new_default(0) 生成很 ref，否则返回
+                    // 线性 i32 指针，而 `Array<T>` 的静态 wasm 类型是 `(ref ...)`，
+                    // 后续 `.size`（array.len）等消费点会触发 "expected ref but found i32"。
+                    if self.gc_types.array_index_of(&ty).is_some()
+                    {
+                        let arr_wasm = self.gc_wasm_ty(&ty);
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::ArrayNewDefault(Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(0),
+                                crate::ast::Type::Int32,
+                                ValType::I32,
+                            ))),
+                            ty.clone(),
+                            arr_wasm,
+                        ));
+                    }
                     let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
                     let ptr_local = self.alloc_local_typed("__arr0_ptr".into(), ValType::I32);
                     let ptr_get = || CHIRExpr::new(
@@ -15629,6 +17824,131 @@ impl<'a> LoweringContext<'a> {
                 };
                 if name == "Array" && !args.is_empty() && array_init_expr.is_some() {
                     let init_expr = array_init_expr.unwrap();
+                    let elem_ast_ty = match &ty {
+                        crate::ast::Type::Array(e) => (**e).clone(),
+                        _ => crate::ast::Type::Int64,
+                    };
+                    // G4：`Array<注册类>(n, init)` → wasm array（元素可空 ref）。
+                    if self.gc_types.array_index_of(&ty).is_some() {
+                        let arr_wasm = self.gc_wasm_ty(&ty);
+                        let elem_wasm = self.gc_wasm_ty(&elem_ast_ty);
+                        let n_chir = self.lower_expr(&args[0])?;
+                        let n_chir = self.insert_cast_if_needed(n_chir, ValType::I32);
+                        let init_chir = self.lower_expr(init_expr)?;
+                        let n_local = self.alloc_local_typed("__gc_arr_n".into(), ValType::I32);
+                        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_local), crate::ast::Type::Int32, ValType::I32);
+                        let is_lambda_init = matches!(init_expr, Expr::Lambda { .. });
+                        // G5a：非 lambda 的重复初值（`Array<T>(n, v)` / `repeat: v`）→
+                        // `array.new $arr (v) (n)` 单指令，取代 array.new_default + n 次
+                        // array.set 循环。语义相同（同一引用/值重复 n 次）；先算 n 再算 v，
+                        // 保持源程序求值顺序。
+                        if !is_lambda_init {
+                            let v_local = self.alloc_local_typed("__gc_arr_v".into(), elem_wasm);
+                            let v_value = self.insert_cast_if_needed(init_chir, elem_wasm);
+                            let arr_expr = CHIRExpr::new(
+                                CHIRExprKind::ArrayNew {
+                                    len: Box::new(n_get()),
+                                    init: Box::new(CHIRExpr::new(CHIRExprKind::Local(v_local), elem_ast_ty.clone(), elem_wasm)),
+                                },
+                                ty.clone(),
+                                arr_wasm,
+                            );
+                            let stmts = vec![
+                                crate::chir::CHIRStmt::Let { local_idx: n_local, value: n_chir },
+                                crate::chir::CHIRStmt::Let { local_idx: v_local, value: v_value },
+                            ];
+                            return Ok(CHIRExpr::new(
+                                CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(arr_expr)) }),
+                                ty.clone(),
+                                arr_wasm,
+                            ));
+                        }
+                        let arr_local = self.alloc_local_typed("__gc_arr".into(), arr_wasm);
+                        let i_local = self.alloc_local_typed("__gc_arr_i".into(), ValType::I32);
+                        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_local), ty.clone(), arr_wasm);
+                        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_local), crate::ast::Type::Int32, ValType::I32);
+
+                        let new_default = CHIRExpr::new(
+                            CHIRExprKind::ArrayNewDefault(Box::new(n_get())),
+                            ty.clone(),
+                            arr_wasm,
+                        );
+
+                        let init_local = self.alloc_local_typed("__gc_arr_init".into(), if is_lambda_init { ValType::I32 } else { elem_wasm });
+                        let init_value = if is_lambda_init { init_chir } else { self.insert_cast_if_needed(init_chir, elem_wasm) };
+
+                        let store_value = if is_lambda_init {
+                            let lambda_ret_ty = match init_expr {
+                                Expr::Lambda { return_type: Some(rt), .. } => rt.clone(),
+                                _ => elem_ast_ty.clone(),
+                            };
+                            let lambda_ret_wasm = self.gc_wasm_ty(&lambda_ret_ty);
+                            let i_as_i64 = CHIRExpr::new(
+                                CHIRExprKind::Cast { expr: Box::new(i_get()), from_ty: ValType::I32, to_ty: ValType::I64 },
+                                crate::ast::Type::Int64, ValType::I64,
+                            );
+                            // w55c：闭包 ABI —— 首参为 __env（闭包对象指针），
+                            // 函数表索引从闭包对象 offset 0 读取（与线性数组构造路径一致）。
+                            let init_get = || CHIRExpr::new(CHIRExprKind::Local(init_local), crate::ast::Type::Int32, ValType::I32);
+                            let fn_idx = CHIRExpr::new(
+                                CHIRExprKind::Load { ptr: Box::new(init_get()), offset: 0, align: 2 },
+                                crate::ast::Type::Int32, ValType::I32,
+                            );
+                            let call = CHIRExpr::new(
+                                CHIRExprKind::CallIndirect {
+                                    type_idx: 0,
+                                    args: vec![init_get(), i_as_i64],
+                                    callee: Box::new(fn_idx),
+                                },
+                                lambda_ret_ty, lambda_ret_wasm,
+                            );
+                            self.insert_cast_if_needed(call, elem_wasm)
+                        } else {
+                            CHIRExpr::new(CHIRExprKind::Local(init_local), elem_ast_ty.clone(), elem_wasm)
+                        };
+
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Lt,
+                                left: Box::new(i_get()),
+                                right: Box::new(n_get()),
+                            },
+                            crate::ast::Type::Bool, ValType::I32,
+                        );
+                        let set_stmt = crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                            CHIRExprKind::ArraySet {
+                                array: Box::new(arr_get()),
+                                index: Box::new(i_get()),
+                                value: Box::new(store_value),
+                            },
+                            crate::ast::Type::Unit, ValType::I32,
+                        ));
+                        let inc_stmt = crate::chir::CHIRStmt::Assign {
+                            target: crate::chir::CHIRLValue::Local(i_local),
+                            value: CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::Add,
+                                    left: Box::new(i_get()),
+                                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32)),
+                                },
+                                crate::ast::Type::Int32, ValType::I32,
+                            ),
+                        };
+                        let stmts = vec![
+                            crate::chir::CHIRStmt::Let { local_idx: n_local, value: n_chir },
+                            crate::chir::CHIRStmt::Let { local_idx: arr_local, value: new_default },
+                            crate::chir::CHIRStmt::Let { local_idx: init_local, value: init_value },
+                            crate::chir::CHIRStmt::Let { local_idx: i_local, value: CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32) },
+                            crate::chir::CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock { stmts: vec![set_stmt, inc_stmt], result: None },
+                            },
+                        ];
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(arr_get())) }),
+                            ty.clone(), arr_wasm,
+                        ));
+                    }
                     let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
                     let n_chir = self.lower_expr(&args[0])?;
                     let n_chir = self.insert_cast_if_needed(n_chir, ValType::I32);
@@ -15995,14 +18315,45 @@ impl<'a> LoweringContext<'a> {
                                     struct_name: name.clone(),
                                     fields: args_chir,
                                 },
+                                wasm_ty: self.gc_wasm_ty(&ty),
                                 ty,
-                                wasm_ty: ValType::I32,
                                 span: None,
                             });
                         }
                         return Ok(CHIRExpr::new(CHIRExprKind::Nop, ty, wasm_ty));
                     }
                 };
+
+                // 阶段 19a：构造重载消歧失败（典型「形参为接口 I、位置实参为 struct
+                // 实现者」——`init_ty_compatible` 不认接口满足，候选被过滤空，
+                // STAGE18_EVALUATION §1.2-1）时，按已解析的 func_idx 反查唯一 init
+                // 形参表，按形参静态类型逐参降级并装箱。仅 `proto_iface` 生效：
+                // 默认路径 / 普通 `--gc` 的接口仍为线性 i32，保持既有「逐个降低
+                // 位置实参」行为（字节零改动）。
+                let inferred_params: Option<Vec<crate::ast::Param>> =
+                    if init_params.is_none() && self.gc_types.proto_iface {
+                        let mut hit: Option<Vec<crate::ast::Param>> = None;
+                        let mut ambiguous = false;
+                        for (k, v) in self.func_params.iter() {
+                            if v.len() != args.len() {
+                                continue;
+                            }
+                            if self.func_indices.get(k.as_str()).copied() != Some(func_idx) {
+                                continue;
+                            }
+                            if let Some(h) = &hit {
+                                if !h.iter().zip(v.iter()).all(|(a, b)| a.ty == b.ty) {
+                                    ambiguous = true;
+                                    break;
+                                }
+                            } else {
+                                hit = Some(v.clone());
+                            }
+                        }
+                        if ambiguous { None } else { hit }
+                    } else {
+                        None
+                    };
 
                 // 按形参顺序组装实参：命名实参按名绑定；位置实参顺序填充；
                 // 缺失且有默认值的取默认值，否则补零值（与 wasm 形参零初始化一致）。
@@ -16030,7 +18381,7 @@ impl<'a> LoweringContext<'a> {
                     for p in params {
                         let target_wasm = match p.ty {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                            ref t => t.to_wasm(),
+                            ref t => self.gc_wasm_ty(t),
                         };
                         let arg = if let Some((_, v)) =
                             named_args.iter().find(|(n, _)| n == &p.name)
@@ -16057,6 +18408,9 @@ impl<'a> LoweringContext<'a> {
                             };
                             CHIRExpr::new(CHIRExprKind::Nop, sub_ty, target_wasm)
                         };
+                        // 阶段 17b：构造形参为接口静态类型且实参为值语义 struct 时
+                        // 先深拷贝再装箱（仅 proto，默认零改动）。
+                        let arg = self.deep_copy_iface_impl_value(arg, Some(&p.ty))?;
                         // w76b（D6）：形参为 Any 且实参非 Any 时装箱（`Box<Any>(42)`
                         // 经单态化 __Box$Any_init(v: Any) 构造，字段值须为 Any 盒）。
                         let arg = self.coerce_value_to_any(arg, Some(&p.ty));
@@ -16066,6 +18420,39 @@ impl<'a> LoweringContext<'a> {
                                 && matches!(&arg.ty, crate::ast::Type::Struct(n, _) if n == sname)
                             {
                                 self.copy_struct_value_typed(arg, &p.ty)?
+                            } else {
+                                arg
+                            }
+                        } else {
+                            arg
+                        };
+                        out.push(self.coerce_arg_to(arg, target_wasm));
+                    }
+                    out
+                } else if let Some(params) = &inferred_params {
+                    // 阶段 19a：按反查到的 init 形参表逐参降级，复用 17b 深拷贝 /
+                    // 18a 装箱路径（`coerce_arg_to` → `insert_cast_if_needed` →
+                    // `StructBoxNew $IBox$<T>`）。仅位置实参；命名实参等形态沿用
+                    // 既有「逐个降低」行为（本分支仅在 NO-SIG 回退时启用）。
+                    let mut out: Vec<CHIRExpr> = Vec::with_capacity(args.len());
+                    for (i, a) in args.iter().enumerate() {
+                        let pty = params.get(i).map(|p| p.ty.clone());
+                        let target_wasm = match pty.as_ref() {
+                            Some(crate::ast::Type::Unit)
+                            | Some(crate::ast::Type::Nothing)
+                            | None => ValType::I32,
+                            Some(t) => self.gc_wasm_ty(t),
+                        };
+                        let arg = self.lower_expr_expected(a, pty.as_ref())?;
+                        let arg = self.deep_copy_iface_impl_value(arg, pty.as_ref())?;
+                        let arg = self.coerce_value_to_any(arg, pty.as_ref());
+                        let arg = if let Some(pt @ crate::ast::Type::Struct(sname, _)) =
+                            pty.as_ref()
+                        {
+                            if self.is_value_struct(sname)
+                                && matches!(&arg.ty, crate::ast::Type::Struct(n, _) if n == sname)
+                            {
+                                self.copy_struct_value_typed(arg, pt)?
                             } else {
                                 arg
                             }
@@ -16154,6 +18541,7 @@ impl<'a> LoweringContext<'a> {
             // Match 表达式
             Expr::Match { expr: subject, arms } => {
                 let subject_chir = self.lower_expr(subject)?;
+                let subject_ast_ty = subject_chir.ty.clone();
                 // w56b：若 subject 为 Option<T>，把 T 作为 `Some(x)` 绑定提示
                 let hint = Self::option_payload_type(&subject_chir.ty);
                 let saved_hint = self.match_payload_hint.take();
@@ -16247,6 +18635,33 @@ impl<'a> LoweringContext<'a> {
                     })
                     .unwrap_or((ty.clone(), wasm_ty));
 
+                // G3：GC ref subject 不能存线性内存（emit_match 的 MATCH_SAVE），
+                // 降低期先落到一个 ref 局部，codegen 对 Local 反复 local.get。
+                if matches!(subject_chir.wasm_ty, ValType::Ref(_)) {
+                    let subj_local = self.alloc_local_typed("__match_subj".into(), subject_chir.wasm_ty);
+                    let subj_get = CHIRExpr::new(
+                        CHIRExprKind::Local(subj_local),
+                        subject_ast_ty,
+                        subject_chir.wasm_ty,
+                    );
+                    let match_expr = CHIRExpr::new(
+                        CHIRExprKind::Match {
+                            subject: Box::new(subj_get),
+                            arms: arms_chir,
+                        },
+                        match_ty.clone(),
+                        match_wasm_ty,
+                    );
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::Block(CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Let { local_idx: subj_local, value: subject_chir }],
+                            result: Some(Box::new(match_expr)),
+                        }),
+                        match_ty,
+                        match_wasm_ty,
+                    ));
+                }
+
                 return Ok(CHIRExpr::new(
                     CHIRExprKind::Match {
                         subject: Box::new(subject_chir),
@@ -16285,7 +18700,18 @@ impl<'a> LoweringContext<'a> {
                 let val_info: Option<(Type, ValType)> = clauses.last()
                     .and_then(|(_, _, b)| b.last())
                     .and_then(|s| stmt_value_ty(self.type_ctx, s))
-                    .or_else(|| body.last().and_then(|s| stmt_value_ty(self.type_ctx, s)));
+                    .or_else(|| body.last().and_then(|s| stmt_value_ty(self.type_ctx, s)))
+                    .map(|(t, w)| {
+                        // 阶段 6（6b-2）：--gc 下 String（以及 GC 表示类型）的 try
+                        // 结果局部须用 GC ref 类型，否则 GC 串写入 i32 局部非法。
+                        if self.gc_types.enabled {
+                            let gw = self.gc_wasm_ty(&t);
+                            if matches!(gw, ValType::Ref(_)) {
+                                return (t, gw);
+                            }
+                        }
+                        (t, w)
+                    });
                 let result_local: Option<(u32, Type, ValType)> = val_info.as_ref().map(|(t, w)| {
                     let idx = self.alloc_local_typed("__try_val".into(), *w);
                     (idx, t.clone(), *w)
@@ -16302,10 +18728,12 @@ impl<'a> LoweringContext<'a> {
 
                 // 结果局部初值 0（未抛异常且 try 无值/未走到末尾时保持 0）
                 if let Some((rl, rty, rw)) = &result_local {
-                    stmts.push(crate::chir::CHIRStmt::Let {
-                        local_idx: *rl,
-                        value: CHIRExpr::new(CHIRExprKind::Integer(0), rty.clone(), *rw),
-                    });
+                    let init = if matches!(rw, ValType::Ref(_)) {
+                        self.gc_val_zero(rty).unwrap_or_else(|| self.chir_zero(ValType::I32))
+                    } else {
+                        CHIRExpr::new(CHIRExprKind::Integer(0), rty.clone(), *rw)
+                    };
+                    stmts.push(crate::chir::CHIRStmt::Let { local_idx: *rl, value: init });
                 }
 
                 // 注意：不在 try 入口清除全局异常标志。正常进入时本就为 0；若在此前
@@ -16869,6 +19297,67 @@ impl<'a> LoweringContext<'a> {
                 }
                 let opt_chir = self.lower_expr(option)?;
                 let default_chir = self.lower_expr(default)?;
+                // G3：Option<类>/Option<接口> 的可空 ref 表示 → ref.is_null 分派。
+                if matches!(opt_chir.wasm_ty, ValType::Ref(_)) {
+                    let inner_ty = crate::chir::gc::option_inner(&opt_chir.ty)
+                        .cloned()
+                        .unwrap_or_else(|| default_chir.ty.clone());
+                    // 阶段 10a：结果 wasm 类型取载荷类型自身的 GC 表示（可空 ref），
+                    // 而非 default 表达式的类型——default 可能是子类/实现类（如
+                    // `(any as Shape) ?? Sq(0)`，default= Sq ref），若沿用其非空
+                    // 具体 ref 类型，else 分支的 RefAsNonNull($GObject) 与之不符。
+                    let inner_is_gc = self.gc_types.type_of(&inner_ty).is_some()
+                        || (self.gc_types.proto_iface
+                            && matches!(&inner_ty, crate::ast::Type::Struct(n, _)
+                                if self.gc_types.iface_names.contains(n)));
+                    let result_wasm = if inner_is_gc {
+                        self.gc_types.gc_wasm_ty(&inner_ty)
+                    } else {
+                        default_chir.wasm_ty
+                    };
+                    let opt_wasm = opt_chir.wasm_ty;
+                    let opt_ast = opt_chir.ty.clone();
+                    let local = self.alloc_local_typed("__nc_ref".into(), opt_wasm);
+                    let local_get = || CHIRExpr::new(
+                        CHIRExprKind::Local(local),
+                        opt_ast.clone(),
+                        opt_wasm,
+                    );
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(local_get())),
+                        Type::Bool,
+                        ValType::I32,
+                    );
+                    let then_block = CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(default_chir)),
+                    };
+                    let else_block = CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::RefAsNonNull(Box::new(local_get())),
+                            inner_ty.clone(),
+                            result_wasm,
+                        ))),
+                    };
+                    let if_expr = CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(cond),
+                            then_block,
+                            else_block: Some(else_block),
+                        },
+                        inner_ty.clone(),
+                        result_wasm,
+                    );
+                    return Ok(CHIRExpr::new(
+                        CHIRExprKind::Block(CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Let { local_idx: local, value: opt_chir }],
+                            result: Some(Box::new(if_expr)),
+                        }),
+                        inner_ty,
+                        result_wasm,
+                    ));
+                }
                 // 结果类型 = option 的载荷类型 T（而非 default 的类型）。
                 // 嵌套 Option：`Option<Option<T>> ?? _` 的结果是 `Option<T>`，
                 // 若沿用 default 类型会把载荷指针当作整数打印（b55_o01 第 6 行）。
@@ -17095,9 +19584,17 @@ impl<'a> LoweringContext<'a> {
                         value: obj_get(),
                     },
                     // w60a：类型名（字面量）与消息（对象 message 字段，沿用 offset 4）。
+                    // 阶段 6（6b-2）：--gc 下字面量是 GC 串，桥接为线性串存储。
                     crate::chir::CHIRStmt::Assign {
                         target: crate::chir::CHIRLValue::Global("__exc_name".into()),
-                        value: CHIRExpr::new(CHIRExprKind::String(type_name), Type::String, ValType::I32),
+                        value: {
+                            let raw = CHIRExpr::new(
+                                CHIRExprKind::String(type_name),
+                                Type::String,
+                                self.str_val_ty(),
+                            );
+                            self.gc_str_to_linear(raw)
+                        },
                     },
                     crate::chir::CHIRStmt::Assign {
                         target: crate::chir::CHIRLValue::Global("__exc_msg".into()),
@@ -17227,8 +19724,17 @@ impl<'a> LoweringContext<'a> {
                         if name == "zip" && bargs.len() == 1 && bn.is_empty()
                             && !self.has_user_top_fn("zip")
                         {
+                            // 6b-1 GC 安全网：zip 任一侧为 GC array（String 等）
+                            // → bail 触发安全网整程序回退线性 String（sync#61）。
+                            let ta = self.type_ctx.infer_expr(&args[0]).unwrap_or(Type::Int64);
+                            let tb = self.type_ctx.infer_expr(&bargs[0]).unwrap_or(Type::Int64);
+                            if self.gc_types.array_index_of(&ta).is_some()
+                                || self.gc_types.array_index_of(&tb).is_some()
+                            {
+                                return Err("zip 不支持 GC array（回退线性 String）".into());
+                            }
                             // w182a：两侧经 Array 视图归一（Array 恒等；容器/接口
-                            // toArray 桥接）后构造 `Array<(T,R)>`。
+                            // toArray 桥接）后构造 Array<(T,R)>。
                             if let Some(e) = self.lower_zip_views(&args[0], &bargs[0])? {
                                 return Ok(e);
                             }
@@ -17345,7 +19851,11 @@ impl<'a> LoweringContext<'a> {
                         Some(rt) => {
                             let w = match &rt {
                                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                                t => t.to_wasm(),
+                                // w211a：--gc 下闭包返回类/String/Option 等为 GC ref，
+                                // 必须按 gc_wasm_ty 取表示；此前用 to_wasm()（线性 i32），
+                                // 使 call_indirect 结果按 i32 发射，而外围块按 ref 接收
+                                // → "expected (ref null $type), found i32"。
+                                t => self.gc_wasm_ty(t),
                             };
                             (rt, w)
                         }
@@ -18053,6 +20563,10 @@ impl<'a> LoweringContext<'a> {
             }
 
             Expr::Interpolate(parts) => {
+                // G8：--gc 下 String 是 GC array，插值走 GC 串拼接助手 + 标量 wrap。
+                if self.gc_string() {
+                    return self.lower_interpolate_gc(parts);
+                }
                 let concat_idx = self.func_indices.get("__str_concat").copied();
                 let i64_to_str = self.func_indices.get("__i64_to_str").copied();
                 let f64_to_str = self.func_indices.get("__f64_to_str").copied();
@@ -18062,10 +20576,18 @@ impl<'a> LoweringContext<'a> {
                 for part in parts {
                     let part_expr = match part {
                         crate::ast::InterpolatePart::Literal(s) => {
-                            CHIRExpr::new(CHIRExprKind::String(s.clone()), Type::String, ValType::I32)
+                            CHIRExpr::new(CHIRExprKind::String(s.clone()), Type::String, self.str_val_ty())
                         }
                         crate::ast::InterpolatePart::Expr(e) => {
                             let inner = self.lower_expr(e)?;
+                            if Self::is_any_type(&inner.ty) {
+                                // §10（A3 延伸）：Any 盒按 tag 取载荷文本化。
+                                self.lower_any_to_string(inner)
+                            } else if matches!(inner.wasm_ty, ValType::Ref(_)) {
+                                // --gc：class/Option<类> 为 typed ref，经 toString/占位转字符串
+                                // 后再拼接；默认线性路径不进入此分支（逐字节不变）。
+                                self.lower_to_str(inner)
+                            } else {
                             // w53a：Unit/Nothing 插值输出 "()"（与 cjc 一致），并保留
                             // 副作用（如 `${x++}` 的写回）。改写为「先执行 inner，再产出
                             // 字面量 "()"」的 Block，其类型为 String，走下方 String 分支。
@@ -18135,7 +20657,7 @@ impl<'a> LoweringContext<'a> {
                                         if let Some(idx) = i64_to_str {
                                             CHIRExpr::new(
                                                 CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                                                Type::String, ValType::I32,
+                                                Type::String, self.str_val_ty(),
                                             )
                                         } else { inner }
                                     }
@@ -18143,7 +20665,7 @@ impl<'a> LoweringContext<'a> {
                                         if let Some(idx) = f64_to_str {
                                             CHIRExpr::new(
                                                 CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                                                Type::String, ValType::I32,
+                                                Type::String, self.str_val_ty(),
                                             )
                                         } else { inner }
                                     }
@@ -18166,7 +20688,7 @@ impl<'a> LoweringContext<'a> {
                                             if let Some(idx) = bool_to_str {
                                                 CHIRExpr::new(
                                                     CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                                                    Type::String, ValType::I32,
+                                                    Type::String, self.str_val_ty(),
                                                 )
                                             } else { inner }
                                         } else if matches!(inner.ty, Type::String) {
@@ -18175,13 +20697,14 @@ impl<'a> LoweringContext<'a> {
                                             let cast = self.insert_cast_if_needed(inner, ValType::I64);
                                             CHIRExpr::new(
                                                 CHIRExprKind::Call { func_idx: idx, args: vec![cast] },
-                                                Type::String, ValType::I32,
+                                                Type::String, self.str_val_ty(),
                                             )
                                         } else {
                                             inner
                                         }
                                     }
                                 }
+                            }
                             }
                         }
                     };
@@ -18191,7 +20714,7 @@ impl<'a> LoweringContext<'a> {
                             if let Some(idx) = concat_idx {
                                 CHIRExpr::new(
                                     CHIRExprKind::Call { func_idx: idx, args: vec![prev, part_expr] },
-                                    Type::String, ValType::I32,
+                                    Type::String, self.str_val_ty(),
                                 )
                             } else {
                                 part_expr
@@ -18199,7 +20722,7 @@ impl<'a> LoweringContext<'a> {
                         }
                     });
                 }
-                return Ok(result.unwrap_or_else(|| CHIRExpr::new(CHIRExprKind::String(String::new()), Type::String, ValType::I32)));
+                return Ok(result.unwrap_or_else(|| CHIRExpr::new(CHIRExprKind::String(String::new()), Type::String, self.str_val_ty())));
             }
 
             // w56b：`expr is Type` —— 类/接口运行期判型（type id 比对）
@@ -18270,8 +20793,11 @@ impl<'a> LoweringContext<'a> {
             });
             match rt {
                 // Unit/Nothing 的“返回值”不产生栈值，保持原静态类型（I32 占位）。
+                // --gc：String/class/struct/Option 等为 GC ref，须经 gc_wasm_ty
+                // 映射（Unit/Nothing→I32、标量同 to_wasm）；非 --gc 下 gc_wasm_ty
+                // 退化为 to_wasm，行为与 compat 一致。
                 Some(rt) if !matches!(rt, crate::ast::Type::Unit | crate::ast::Type::Nothing) => {
-                    let wt = rt.to_wasm();
+                    let wt = self.gc_wasm_ty(&rt);
                     (rt, wt)
                 }
                 _ => (ty, wasm_ty),
@@ -18291,6 +20817,22 @@ impl<'a> LoweringContext<'a> {
                 (crate::ast::Type::Bool, ValType::I32)
             }
             _ => (ty, wasm_ty),
+        };
+
+        // G3：绑定到 GC typed ref 的局部（如 match Some(x) 的 x）在 type_ctx 中
+        // 不可见，推断类型会退化为标量；以实际 local 的 ref 类型/静态 AST 类型为准，
+        // 否则后续 `x.field` 会走线性路径（把 ref 当 i32）。
+        let (ty, wasm_ty) = if let Expr::Var(name) = expr {
+            let local = self.local_map.get(name).and_then(|&i| self.get_local_ty(i));
+            match local {
+                Some(lt) if matches!(lt, ValType::Ref(_)) => {
+                    let ast = self.local_ast_types.get(name).cloned().unwrap_or_else(|| ty.clone());
+                    (ast, lt)
+                }
+                _ => (ty, wasm_ty),
+            }
+        } else {
+            (ty, wasm_ty)
         };
 
         Ok(CHIRExpr {
@@ -18595,12 +21137,8 @@ impl<'a> LoweringContext<'a> {
             local_args.push(CHIRExpr::new(CHIRExprKind::Local(l), lty, lwt));
         }
         let res = self.alloc_local_typed("__call_res".into(), ret_wasm);
-        let zero = match ret_wasm {
-            ValType::I64 => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int64, ValType::I64),
-            ValType::F32 => CHIRExpr::new(CHIRExprKind::Float32(0.0), crate::ast::Type::Float32, ValType::F32),
-            ValType::F64 => CHIRExpr::new(CHIRExprKind::Float(0.0), crate::ast::Type::Float64, ValType::F64),
-            _ => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
-        };
+        // 同 guard_rhs_after_raising_left：返回 ref 时零值为 `ref.null $T`。
+        let zero = self.chir_zero(ret_wasm);
         stmts.push(CHIRStmt::Let { local_idx: res, value: zero });
         let call = CHIRExpr::new(
             CHIRExprKind::Call { func_idx, args: local_args },
@@ -18644,12 +21182,11 @@ impl<'a> LoweringContext<'a> {
         let rty = right.ty.clone();
         let rwt = right.wasm_ty;
         let tmp = self.alloc_local_typed("__rhs_exc".into(), rwt);
-        let zero = match rwt {
-            ValType::I64 => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int64, ValType::I64),
-            ValType::F32 => CHIRExpr::new(CHIRExprKind::Float32(0.0), crate::ast::Type::Float32, ValType::F32),
-            ValType::F64 => CHIRExpr::new(CHIRExprKind::Float(0.0), crate::ast::Type::Float64, ValType::F64),
-            _ => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
-        };
+        // 零值按 WASM 类型生成：GC ref 必须 `ref.null $T`（i32 0 写入 ref 槽
+        // 非法——`@Derive[Hashable]+[Equatable]` 的 `__option_eq_user_C` 中
+        // `a.getOrThrow() == b.getOrThrow()` 右操作数为 ref，此前落入默认 i32 0
+        // 分支，使整模块 wasm 校验失败）。复用 chir_zero 统一分派。
+        let zero = self.chir_zero(rwt);
         let guard = CHIRExpr::new(
             CHIRExprKind::If {
                 cond: Box::new(self.exc_flag_clear_cond()),
@@ -18818,6 +21355,39 @@ impl<'a> LoweringContext<'a> {
 
         if expr.wasm_ty == target_ty {
             return expr;
+        }
+
+        // 阶段 16a：struct/枚举值（线性 i32）→ 接口静态类型（`(ref null $GObject)`）
+        // 时，装入 `$IBox$<T>` 装箱 GC struct（阶段 9 方案 A）。
+        if self.gc_types.proto_iface && expr.wasm_ty == ValType::I32 {
+            if let ValType::Ref(rt) = target_ty {
+                let to_object = matches!(
+                    rt.heap_type,
+                    wasm_encoder::HeapType::Concrete(i)
+                        if Some(i) == self.gc_types.object_type_index
+                );
+                if to_object {
+                    if let crate::ast::Type::Struct(n, a) = &expr.ty {
+                        if a.is_empty() {
+                            if let Some(box_idx) = self.gc_types.struct_box_index(n) {
+                                let wasm = ValType::Ref(wasm_encoder::RefType {
+                                    nullable: false,
+                                    heap_type: wasm_encoder::HeapType::Concrete(box_idx),
+                                });
+                                let ast_ty = expr.ty.clone();
+                                return CHIRExpr::new(
+                                    CHIRExprKind::StructBoxNew {
+                                        struct_name: n.clone(),
+                                        value: Box::new(expr),
+                                    },
+                                    ast_ty,
+                                    wasm,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let from_ty = expr.wasm_ty;
@@ -23684,10 +26254,7 @@ impl<'a> LoweringContext<'a> {
                     let inner = self.lower_expr(object)?;
                     let inner = self.insert_cast_if_needed(inner, ValType::I32);
                     if let Some(&func_idx) = self.func_indices.get("__rune_to_str") {
-                        return Ok(Some(CHIRExpr::new(
-                            CHIRExprKind::Call { func_idx, args: vec![inner] },
-                            Type::String, ValType::I32,
-                        )));
+                        return Ok(Some(self.scalar_str_call(func_idx, inner)));
                     }
                 }
                 // w126a：std.unicode 的 Rune 扩展方法（ASCII 子集内建）。
@@ -23833,14 +26400,19 @@ impl<'a> LoweringContext<'a> {
                             let inner = self.lower_expr(object)?;
                             let inner = self.insert_cast_if_needed(inner, ValType::F64);
                             let fmt_arg = self.lower_expr(&args[0])?;
-                            let fmt_arg = self.insert_cast_if_needed(fmt_arg, ValType::I32);
+                            // G8：String 实参与结果的 wasm 类型随 GC 串表示
+                            //（GC=ref，线性/经典=i32）。此前硬编码 i32，在 GC
+                            // String 开启的程序里把返回的 ref 当线性指针 i32.store
+                            // → wasmtime "expected i32, found (ref null $type)"。
+                            let str_w = self.str_val_ty();
+                            let fmt_arg = self.insert_cast_if_needed(fmt_arg, str_w);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call {
                                     func_idx: fi,
                                     args: vec![inner, fmt_arg],
                                 },
                                 Type::String,
-                                ValType::I32,
+                                str_w,
                             )));
                         }
                         }
@@ -23885,10 +26457,11 @@ impl<'a> LoweringContext<'a> {
                                     Type::Int64,
                                     ValType::I64,
                                 );
+                                // G8：结果 wasm 类型随 GC 串表示（见上方 w246a 分支注记）。
                                 return Ok(Some(CHIRExpr::new(
                                     CHIRExprKind::Call { func_idx: fi, args: vec![inner, p] },
                                     Type::String,
-                                    ValType::I32,
+                                    self.str_val_ty(),
                                 )));
                             }
                             let inner = self.lower_expr(object)?;
@@ -23896,7 +26469,7 @@ impl<'a> LoweringContext<'a> {
                             let full = self.tk_rt_call("__f64_to_str", vec![inner], ValType::I32)?;
                             let full_l = self.alloc_local_typed("__fmt_f".into(), ValType::I32);
                             let fg = || Self::tk_local_e(full_l, ValType::I32);
-                            let dot = Self::tk_str_c(".");
+                            let dot = self.tk_str_c(".");
                             let opt = self.tk_rt_call(
                                 "__str_index_of",
                                 vec![fg(), dot, Self::tk_i64_c(0)],
@@ -24025,10 +26598,7 @@ impl<'a> LoweringContext<'a> {
                         if let Some(&func_idx) = self.func_indices.get("__f64_to_str") {
                             let inner = self.lower_expr(object)?;
                             let inner = self.insert_cast_if_needed(inner, ValType::F64);
-                            return Ok(Some(CHIRExpr::new(
-                                CHIRExprKind::Call { func_idx, args: vec![inner] },
-                                Type::String, ValType::I32,
-                            )));
+                            return Ok(Some(self.scalar_str_call(func_idx, inner)));
                         }
                     }
                     "toInt64" => {
@@ -24043,10 +26613,7 @@ impl<'a> LoweringContext<'a> {
                         let inner = self.lower_expr(object)?;
                         let inner = self.insert_cast_if_needed(inner, ValType::F64);
                         if let Some(&func_idx) = self.func_indices.get("__f64_to_str") {
-                            return Ok(Some(CHIRExpr::new(
-                                CHIRExprKind::Call { func_idx, args: vec![inner] },
-                                Type::String, ValType::I32,
-                            )));
+                            return Ok(Some(self.scalar_str_call(func_idx, inner)));
                         }
                     }
                     // w79c(D9)：Float64/Float32.isNaN()/isInf() —— 浮点分类判定。
@@ -24106,11 +26673,13 @@ impl<'a> LoweringContext<'a> {
                 }
             }
             // w226a：Unit / 空元组 .toString() → "()"。
+            // w227a：--gc 下 "()" 必须是 GC 串（str_val_ty），固定 I32 会使模块
+            // 无效（expected ref but found i32）。线性模式 svt==I32 不变。
             Type::Unit | Type::Nothing => {
                 if method == "toString" {
                     return Ok(Some(CHIRExpr::new(
                         CHIRExprKind::String("()".to_string()),
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     )));
                 }
             }
@@ -24118,7 +26687,7 @@ impl<'a> LoweringContext<'a> {
                 if method == "toString" {
                     return Ok(Some(CHIRExpr::new(
                         CHIRExprKind::String("()".to_string()),
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     )));
                 }
             }
@@ -24126,14 +26695,64 @@ impl<'a> LoweringContext<'a> {
                 if method == "toString" {
                     let inner = self.lower_expr(object)?;
                     if let Some(&func_idx) = self.func_indices.get("__bool_to_str") {
-                        return Ok(Some(CHIRExpr::new(
-                            CHIRExprKind::Call { func_idx, args: vec![inner] },
-                            Type::String, ValType::I32,
-                        )));
+                        return Ok(Some(self.scalar_str_call(func_idx, inner)));
                     }
                 }
             }
             Type::String => {
+                // G8：--gc 下 String 是 wasm array i8，只有核心子集方法可用；
+                // 其余方法显式报错「暂不支持 --gc」，避免静默产生错误数据。
+                if self.gc_string() {
+                    match method {
+                        // String.toString() 恒等
+                        "toString" => return Ok(Some(self.lower_expr(object)?)),
+                        "isEmpty" => {
+                            let obj = self.lower_expr(object)?;
+                            let len = CHIRExpr::new(
+                                CHIRExprKind::ArrayLen(Box::new(obj)),
+                                Type::Int64, ValType::I64,
+                            );
+                            let zero = CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64);
+                            return Ok(Some(CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::Eq,
+                                    left: Box::new(len),
+                                    right: Box::new(zero),
+                                },
+                                Type::Bool, ValType::I32,
+                            )));
+                        }
+                        "contains" | "startsWith" | "endsWith" if args.len() == 1 => {
+                            let helper = match method {
+                                "contains" => "__gc_str_contains",
+                                "startsWith" => "__gc_str_starts_with",
+                                _ => "__gc_str_ends_with",
+                            };
+                            if let Some(idx) = self.gc_helper_idx(helper) {
+                                let obj = self.lower_expr(object)?;
+                                let arg = self.lower_expr(&args[0])?;
+                                return Ok(Some(CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx: idx, args: vec![obj, arg] },
+                                    Type::Bool, ValType::I32,
+                                )));
+                            }
+                        }
+                        // §pkg3(d)：String.hashCode() —— GC array-i8 逐字节内容哈希，
+                        // 与默认路径 `__str_wyhash` 逐位一致。
+                        "hashCode" if args.is_empty() => {
+                            if let Some(idx) = self.gc_helper_idx("__gc_str_wyhash") {
+                                let obj = self.lower_expr(object)?;
+                                return Ok(Some(CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx: idx, args: vec![obj] },
+                                    Type::Int64, ValType::I64,
+                                )));
+                            }
+                        }
+                        _ => {
+                            return Err(format!("String.{} 暂不支持 --gc", method));
+                        }
+                    }
+                }
                 match method {
                     // w71a：String.toString() 返回自身（cjc：`"x".toString() == "x"`）。
                     // 此前落到通用 fallback 生成 Nop，`"a:" + s.toString()` 得到
@@ -24475,7 +27094,7 @@ impl<'a> LoweringContext<'a> {
                             let new = self.insert_cast_if_needed(new, ValType::I32);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj, old, new] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             )));
                         }
                     }
@@ -24544,7 +27163,7 @@ impl<'a> LoweringContext<'a> {
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             )));
                         }
                     }
@@ -24554,7 +27173,7 @@ impl<'a> LoweringContext<'a> {
                             let obj = self.insert_cast_if_needed(obj, ValType::I32);
                             return Ok(Some(CHIRExpr::new(
                                 CHIRExprKind::Call { func_idx, args: vec![obj] },
-                                Type::String, ValType::I32,
+                                Type::String, self.str_val_ty(),
                             )));
                         }
                     }
@@ -24694,6 +27313,22 @@ impl<'a> LoweringContext<'a> {
             // w56d: HashSet<T> 方法（Struct("HashSet",[T]) 表示，桶 12 字节布局）
             Type::Struct(hs_name, hs_args) if hs_name == "HashSet" => {
                 let elem = hs_args.first().cloned().unwrap_or(Type::Int64);
+                // 任务包 #5（阶段 4b）：GC ref 元素族走 GC 助手。
+                {
+                    let set_ty = Type::Struct("HashSet".to_string(), vec![elem.clone()]);
+                    if let Some(l) = self.gc_hs_layout(&set_ty) {
+                        if let Some(e) =
+                            self.lower_gc_hashset_method(object, method, args, &l, &set_ty)?
+                        {
+                            return Ok(Some(e));
+                        }
+                        return Err(format!(
+                            "--gc HashSet<{}> 尚不支持方法 {}",
+                            crate::chir::gc::type_mangle_suffix(&elem),
+                            method
+                        ));
+                    }
+                }
                 let elem_wasm = match &elem {
                     Type::Unit | Type::Nothing => ValType::I32,
                     t => t.to_wasm(),
@@ -24982,6 +27617,40 @@ impl<'a> LoweringContext<'a> {
             // ArrayList methods (type Array for ArrayList): append, get, set, remove, size
             // Array/Struct methods: isEmpty, clone, slice
             Type::Array(_) | Type::Struct(_, _) => {
+                // 任务包 #4（2.1b）：--gc 下 ArrayList<T_ref> 走 GC 助手。
+                if let Some(l) = self.gc_al_layout(obj_ty) {
+                    if let Some(r) =
+                        self.try_lower_gc_arraylist_method(object, &l, method, args)?
+                    {
+                        return Ok(Some(r));
+                    }
+                }
+                // G5b：--gc 下 Array 方法走 GC 感知的数组助手（array.new/get/set）。
+                // 默认线性路径交给下方 compat 版的 Array API 降低，保证逐字节一致。
+                if matches!(obj_ty, Type::Array(_)) && self.gc_types.enabled {
+                    if let Some(result) = self.try_lower_array_method(object, obj_ty, method, args)? {
+                        return Ok(Some(result));
+                    }
+                }
+                // 阶段 6（6b-1）：GC array（如 `Array<String>` 的 `$GArr$Str`）只支持
+                // 结构性的 array.new/get/set 类操作；其余方法依赖线性头/槽布局。
+                // 对这些方法 bail → G8b 安全网整程序回退线性 String 后重降，保证正确性。
+                if (matches!(obj_ty, Type::Array(e) if matches!(**e, Type::String))
+                    || matches!(obj_ty, Type::Struct(n, a)
+                        if n == "Array" && a.len() == 1 && matches!(a[0], Type::String)))
+                    && self.gc_types.array_index_of(obj_ty).is_some()
+                {
+                    let supported = matches!(
+                        method,
+                        "contains" | "indexOf" | "clone" | "concat" | "reverse" | "fill"
+                    ) || (method == "slice" && args.len() == 2);
+                    if !supported {
+                        return Err(format!(
+                            "GC array 暂不支持方法 '{}'（回退线性 String）",
+                            method
+                        ));
+                    }
+                }
                 // w126b：ArrayList<T>/HashSet<T> 的显式 `.toString()`——按集合布局
                 // 遍历文本化（与 println 同一助手），此前落到通用方法查找得空串。
                 if method == "toString" && args.is_empty() {
@@ -25099,6 +27768,15 @@ impl<'a> LoweringContext<'a> {
                         if let Expr::SliceExpr { array, start, end } = object {
                             return Ok(Some(self.lower_array_fill_on_slice(array.as_ref(), obj_ty, start.as_ref(), end.as_ref(), &args[0])?));
                         }
+                    }
+                    // 任务包 #4 阶段 3：ArrayList<T>.map(λ) → 新 ArrayList<U>。
+                    "map" if args.len() == 1
+                        && matches!(obj_ty, Type::Struct(n, _) if n == "ArrayList") =>
+                    {
+                        let elem = if let Type::Struct(_, a) = obj_ty {
+                            a.first().cloned().unwrap_or(Type::Int64)
+                        } else { Type::Int64 };
+                        return Ok(Some(self.lower_arraylist_map(object, &elem, &args[0])?));
                     }
                     // w65d: ArrayList.removeIf(pred)
                     // w229a：LinkedList 同布局，removeIf 共用（含谓词并发修改检测）。
@@ -26185,6 +28863,25 @@ impl<'a> LoweringContext<'a> {
             }
             // HashMap/HashSet methods (type Map for both)
             Type::Map(k, v) => {
+                // 任务包 #5（阶段 4b）：键为 GC ref 时整族走 GC 助手。
+                {
+                    let map_ty =
+                        crate::ast::Type::Map(Box::new((**k).clone()), Box::new((**v).clone()));
+                    if let Some(l) = self.gc_hm_layout(&map_ty) {
+                        if let Some(e) = self.lower_gc_hashmap_method(
+                            object, method, args, &l, &map_ty, &**v,
+                        )? {
+                            return Ok(Some(e));
+                        }
+                        // 不支持的方法显式失败（避免 ref 落入线性助手）。
+                        return Err(format!(
+                            "--gc HashMap<{},{}> 尚不支持方法 {}",
+                            crate::chir::gc::type_mangle_suffix(&**k),
+                            crate::chir::gc::type_mangle_suffix(&**v),
+                            method
+                        ));
+                    }
+                }
                 // w55c：String 键在 put/get/containsKey/remove 中改走内容哈希版助手，
                 // 键以 i32 指针传入；其它键类型保持 i64。
                 let key_is_str = matches!(k.as_ref(), Type::String);
@@ -27403,6 +30100,11 @@ impl<'a> LoweringContext<'a> {
             t => t.to_wasm(),
         };
         let (_, esize) = Self::array_elem_kind(&elem);
+        // --gc：`Array<String>` 等 ref 元素数组为 GC array，长度/元素读写必须走
+        // array.len/get/set；线性 i32 助手链（__arr_range_count + 头布局）不适用。
+        if matches!(self.gc_wasm_ty(obj_ty), ValType::Ref(_)) {
+            return self.lower_array_clone_range_gc(object, obj_ty, range_expr, &elem, esize);
+        }
         let count_idx = *self
             .func_indices
             .get("__arr_range_count")
@@ -27563,6 +30265,163 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
+    /// --gc：`Array<T_ref>.clone(range)`。GC array 版：长度经 array.len 写入 8 字节
+    /// 线性 scratch 后复用 `__arr_range_count` 完成 cjc 边界/步长校验与计数
+    ///（消息与线性模式逐字一致），结果数组经 `array.new_default` 分配，逐元素
+    /// `array.get`/`array.set`。
+    fn lower_array_clone_range_gc(
+        &mut self,
+        object: &Expr,
+        obj_ty: &Type,
+        range_expr: &Expr,
+        elem: &Type,
+        esize: u32,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let arr_ty = obj_ty.clone();
+        let arr_wasm = self.gc_wasm_ty(&arr_ty);
+        let elem_wasm = self.gc_wasm_ty(elem);
+        let count_idx = *self
+            .func_indices
+            .get("__arr_range_count")
+            .ok_or_else(|| "缺少 __arr_range_count 运行时助手".to_string())?;
+        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        let obj = self.lower_expr(object)?;
+        let obj = self.insert_cast_if_needed(obj, arr_wasm.clone());
+        let rng = self.lower_expr(range_expr)?;
+        let rng = self.insert_cast_if_needed(rng, ValType::I32);
+        let arr_l = self.alloc_local_typed("__acrg_arr".into(), arr_wasm.clone());
+        let rng_l = self.alloc_local_typed("__acrg_rng".into(), ValType::I32);
+        let start_l = self.alloc_local_typed("__acrg_start".into(), ValType::I64);
+        let end_l = self.alloc_local_typed("__acrg_end".into(), ValType::I64);
+        let step_l = self.alloc_local_typed("__acrg_step".into(), ValType::I64);
+        let inc_l = self.alloc_local_typed("__acrg_inc".into(), ValType::I64);
+        let n_l = self.alloc_local_typed("__acrg_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__acrg_i".into(), ValType::I64);
+        let dst_l = self.alloc_local_typed("__acrg_dst".into(), arr_wasm.clone());
+        let l32 = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int32, ValType::I32);
+        let l64 = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int64, ValType::I64);
+        let i64_c = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int64, ValType::I64);
+        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), arr_ty.clone(), arr_wasm.clone());
+        let dst_get = || CHIRExpr::new(CHIRExprKind::Local(dst_l), arr_ty.clone(), arr_wasm.clone());
+        let load_field = |off: u32| CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(l32(rng_l)), offset: off, align: 3 },
+            Type::Int64, ValType::I64,
+        );
+        // 8 字节 scratch：写 array.len，供 __arr_range_count 的线性头读取。
+        let scratch_l = self.alloc_local_typed("__acrg_scr".into(), ValType::I32);
+        let len_i32 = CHIRExpr::new(
+            CHIRExprKind::ArrayLen(Box::new(arr_get())),
+            Type::Int32, ValType::I32,
+        );
+        let scratch_alloc = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: alloc_idx,
+                args: vec![CHIRExpr::new(CHIRExprKind::Integer(8), Type::Int32, ValType::I32)],
+            },
+            Type::Int32, ValType::I32,
+        );
+        let store_len = crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::Store {
+                ptr: Box::new(l32(scratch_l)),
+                value: Box::new(len_i32),
+                offset: 0, align: 2,
+            },
+            Type::Unit, ValType::I32,
+        ));
+        let count_call = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: count_idx,
+                args: vec![l32(scratch_l), l64(start_l), l64(end_l), l64(step_l), l64(inc_l)],
+            },
+            Type::Int64, ValType::I64,
+        );
+        let n32 = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(l64(n_l)),
+                from_ty: ValType::I64,
+                to_ty: ValType::I32,
+            },
+            Type::Int32, ValType::I32,
+        );
+        let dst_alloc = self.make_array_new(n32, &arr_ty, elem_wasm.clone(), "acrg");
+        let src_idx = || CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Add,
+                left: Box::new(l64(start_l)),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Mul,
+                        left: Box::new(l64(i_l)),
+                        right: Box::new(l64(step_l)),
+                    },
+                    Type::Int64, ValType::I64,
+                )),
+            },
+            Type::Int64, ValType::I64,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(l64(i_l)),
+                right: Box::new(l64(n_l)),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let body = crate::chir::CHIRBlock {
+            stmts: vec![
+                crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::ArraySet {
+                        array: Box::new(dst_get()),
+                        index: Box::new(l64(i_l)),
+                        value: Box::new(CHIRExpr::new(
+                            CHIRExprKind::ArrayGet {
+                                array: Box::new(arr_get()),
+                                index: Box::new(src_idx()),
+                            },
+                            elem.clone(), elem_wasm,
+                        )),
+                    },
+                    Type::Unit, ValType::I32,
+                )),
+                crate::chir::CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(l64(i_l)),
+                            right: Box::new(i64_c(1)),
+                        },
+                        Type::Int64, ValType::I64,
+                    ),
+                },
+            ],
+            result: None,
+        };
+        let _ = esize;
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: arr_l, value: obj },
+            crate::chir::CHIRStmt::Let { local_idx: rng_l, value: rng },
+            crate::chir::CHIRStmt::Let { local_idx: start_l, value: load_field(0) },
+            crate::chir::CHIRStmt::Let { local_idx: end_l, value: load_field(8) },
+            crate::chir::CHIRStmt::Let { local_idx: step_l, value: load_field(16) },
+            crate::chir::CHIRStmt::Let { local_idx: inc_l, value: load_field(24) },
+            crate::chir::CHIRStmt::Let { local_idx: scratch_l, value: scratch_alloc },
+            store_len,
+            crate::chir::CHIRStmt::Let { local_idx: n_l, value: count_call },
+            crate::chir::CHIRStmt::Let { local_idx: dst_l, value: dst_alloc },
+            crate::chir::CHIRStmt::Let { local_idx: i_l, value: i64_c(0) },
+            crate::chir::CHIRStmt::While { cond, body },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts,
+                result: Some(Box::new(dst_get())),
+            }),
+            arr_ty, arr_wasm,
+        ))
+    }
+
     // ── w65d: std 容器 / StringBuilder lowering 助手 ─────────────────────
 
     /// 将 i64 槽位按元素类型反解为值（与 ArrayList.get 一致）。
@@ -27690,6 +30549,38 @@ impl<'a> LoweringContext<'a> {
     /// 构造 `Some(v)`/`None` 之外的空 Option 盒（tag=0，4 字节）。
     fn make_option_none(&mut self, elem_ty: &crate::ast::Type) -> CHIRExpr {
         use crate::ast::Type;
+        // §10（item3）：Option<Any> = 可空 Any 盒 ref；None = ref.null $AnyBox。
+        if Self::is_any_type(elem_ty) {
+            if let Some(idx) = self.gc_types.any_box_index() {
+                return CHIRExpr::new(
+                    CHIRExprKind::RefNull(idx),
+                    Type::Option(Box::new(elem_ty.clone())),
+                    ValType::Ref(wasm_encoder::RefType {
+                        nullable: true,
+                        heap_type: wasm_encoder::HeapType::Concrete(idx),
+                    }),
+                );
+            }
+        }
+        // w211a：--gc 下 `Option<类回/String>` 的表示是可空 typed ref，`None` 必须是
+        // `ref.null $T`。此前静态成员形态 `Option<Test>.None`（无 core Option 枚举
+        // 时走本函数）一律分配线性 `[tag=0]` 盒，得到 i32；当外层带声明类型
+        // `let x: Option<Test> = Option<Test>.None` 时，i32 写入 ref 局部 → 校验失败
+        //（"expected (ref null $type), found i32"）。与 lower_option_none 的统一
+        // option_heap_index 分派保持一致。
+        let opt_ty = Type::Option(Box::new(elem_ty.clone()));
+        if let ValType::Ref(rt) = self.gc_wasm_ty(&opt_ty) {
+            if let wasm_encoder::HeapType::Concrete(idx) = rt.heap_type {
+                return CHIRExpr::new(
+                    CHIRExprKind::RefNull(idx),
+                    opt_ty,
+                    ValType::Ref(wasm_encoder::RefType {
+                        nullable: true,
+                        heap_type: wasm_encoder::HeapType::Concrete(idx),
+                    }),
+                );
+            }
+        }
         let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
         let p = self.alloc_local_typed("__none_p".into(), ValType::I32);
         let p_get = || CHIRExpr::new(CHIRExprKind::Local(p), Type::Int32, ValType::I32);
@@ -27716,6 +30607,3181 @@ impl<'a> LoweringContext<'a> {
             }),
             Type::Option(Box::new(elem_ty.clone())), ValType::I32,
         )
+    }
+
+    // ── 任务包 #5（阶段 4b）：GC HashMap<K,V>/HashSet<T_ref> 方法降低 ──────
+
+    fn lower_gc_hashmap_method(
+        &mut self,
+        object: &Expr,
+        method: &str,
+        args: &[Expr],
+        l: &crate::chir::GcHashMapLayout,
+        map_ty: &crate::ast::Type,
+        v_ty: &crate::ast::Type,
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::Type;
+        let map_wasm = self.gc_wasm_ty(map_ty);
+        let key_wasm = self.gc_wasm_ty(&l.key_ty);
+        let val_wasm = self.gc_wasm_ty(v_ty);
+        let is_ref_val = matches!(val_wasm, ValType::Ref(_));
+        match method {
+            "put" | "add" if args.len() == 2 => {
+                let Some(fi) = self.gc_hm_fn("put", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm);
+                let key = self.lower_expr_expected(&args[0], Some(&l.key_ty))?;
+                let key = self.insert_cast_if_needed(key, key_wasm);
+                let val = self.lower_expr(&args[1])?;
+                let val = self.insert_cast_if_needed(val, val_wasm);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj, key, val] },
+                    Type::Unit,
+                    ValType::I32,
+                )))
+            }
+            "get" if args.len() == 1 => {
+                let Some(fi) = self.gc_hm_fn("get", l) else { return Ok(None) };
+                let opt_ty = Type::Option(Box::new(v_ty.clone()));
+                if is_ref_val {
+                    let obj = self.lower_expr(object)?;
+                    let obj = self.insert_cast_if_needed(obj, map_wasm);
+                    let key = self.lower_expr_expected(&args[0], Some(&l.key_ty))?;
+                    let key = self.insert_cast_if_needed(key, key_wasm);
+                    let wasm = self.gc_wasm_ty(&opt_ty);
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: fi, args: vec![obj, key] },
+                        opt_ty,
+                        wasm,
+                    )));
+                }
+                let Some(con_idx) = self.gc_hm_fn("contains", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
+                let key = self.lower_expr_expected(&args[0], Some(&l.key_ty))?;
+                let key = self.insert_cast_if_needed(key, key_wasm.clone());
+                let obj_l = self.alloc_local_typed("__gchmg_obj".into(), map_wasm);
+                let key_l = self.alloc_local_typed("__gchmg_key".into(), key_wasm);
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+                let key_get = || {
+                    CHIRExpr::new(
+                        CHIRExprKind::Local(key_l),
+                        l.key_ty.clone(),
+                        self.gc_wasm_ty(&l.key_ty),
+                    )
+                };
+                let contains = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: con_idx, args: vec![obj_get(), key_get()] },
+                    Type::Bool,
+                    ValType::I32,
+                );
+                let raw = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj_get(), key_get()] },
+                    v_ty.clone(),
+                    val_wasm.clone(),
+                );
+                let decoded = self.slot_decode(raw, v_ty, val_wasm);
+                let some = self.wrap_value_in_option(decoded, v_ty.clone());
+                let none = self.make_option_none(v_ty);
+                let ife = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(contains),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(some)),
+                        },
+                        else_block: Some(crate::chir::CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(none)),
+                        }),
+                    },
+                    opt_ty.clone(),
+                    ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            crate::chir::CHIRStmt::Let { local_idx: key_l, value: key },
+                        ],
+                        result: Some(Box::new(ife)),
+                    }),
+                    opt_ty,
+                    ValType::I32,
+                )))
+            }
+            "containsKey" | "contains" if args.len() == 1 => {
+                let Some(fi) = self.gc_hm_fn("contains", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm);
+                let key = self.lower_expr_expected(&args[0], Some(&l.key_ty))?;
+                let key = self.insert_cast_if_needed(key, key_wasm);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj, key] },
+                    Type::Bool,
+                    ValType::I32,
+                )))
+            }
+            "remove" if args.len() == 1 => {
+                let Some(fi) = self.gc_hm_fn("remove", l) else { return Ok(None) };
+                let opt_ty = Type::Option(Box::new(v_ty.clone()));
+                if is_ref_val {
+                    let obj = self.lower_expr(object)?;
+                    let obj = self.insert_cast_if_needed(obj, map_wasm);
+                    let key = self.lower_expr_expected(&args[0], Some(&l.key_ty))?;
+                    let key = self.insert_cast_if_needed(key, key_wasm);
+                    let wasm = self.gc_wasm_ty(&opt_ty);
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: fi, args: vec![obj, key] },
+                        opt_ty,
+                        wasm,
+                    )));
+                }
+                let Some(con_idx) = self.gc_hm_fn("contains", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
+                let key = self.lower_expr_expected(&args[0], Some(&l.key_ty))?;
+                let key = self.insert_cast_if_needed(key, key_wasm.clone());
+                let obj_l = self.alloc_local_typed("__gchmr_obj".into(), map_wasm);
+                let key_l = self.alloc_local_typed("__gchmr_key".into(), key_wasm);
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
+                let key_get = || {
+                    CHIRExpr::new(
+                        CHIRExprKind::Local(key_l),
+                        l.key_ty.clone(),
+                        self.gc_wasm_ty(&l.key_ty),
+                    )
+                };
+                let contains = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: con_idx, args: vec![obj_get(), key_get()] },
+                    Type::Bool,
+                    ValType::I32,
+                );
+                let raw = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj_get(), key_get()] },
+                    v_ty.clone(),
+                    val_wasm.clone(),
+                );
+                let decoded = self.slot_decode(raw, v_ty, val_wasm);
+                let some = self.wrap_value_in_option(decoded, v_ty.clone());
+                let none = self.make_option_none(v_ty);
+                let ife = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(contains),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(some)),
+                        },
+                        else_block: Some(crate::chir::CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(none)),
+                        }),
+                    },
+                    opt_ty.clone(),
+                    ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            crate::chir::CHIRStmt::Let { local_idx: key_l, value: key },
+                        ],
+                        result: Some(Box::new(ife)),
+                    }),
+                    opt_ty,
+                    ValType::I32,
+                )))
+            }
+            "size" if args.is_empty() => {
+                let Some(fi) = self.gc_hm_fn("size", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj] },
+                    Type::Int64,
+                    ValType::I64,
+                )))
+            }
+            "isEmpty" if args.is_empty() => {
+                let Some(fi) = self.gc_hm_fn("size", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm);
+                let size = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(size),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(0),
+                            Type::Int64,
+                            ValType::I64,
+                        )),
+                    },
+                    Type::Bool,
+                    ValType::I32,
+                )))
+            }
+            "clear" if args.is_empty() => {
+                let Some(fi) = self.gc_hm_fn("clear", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj] },
+                    Type::Unit,
+                    ValType::I32,
+                )))
+            }
+            // 阶段 5a-1：clone —— 新建同族空表，按插入序逐条 put（order 语义保留）。
+            "clone" if args.is_empty() => {
+                let Some(new_fi) = self.gc_hm_fn("new", l) else { return Ok(None) };
+                let Some(put_fi) = self.gc_hm_fn("put", l) else { return Ok(None) };
+                let Some(size_fi) = self.gc_hm_fn("size", l) else { return Ok(None) };
+                let Some(key_fi) = self.gc_hm_fn("key_at", l) else { return Ok(None) };
+                let Some(val_fi) = self.gc_hm_fn("val_at", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
+                let src_l = self.alloc_local_typed("__gc_hmcl_s".into(), map_wasm.clone());
+                let dst_l = self.alloc_local_typed("__gc_hmcl_d".into(), map_wasm.clone());
+                let n_l = self.alloc_local_typed("__gc_hmcl_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hmcl_i".into(), ValType::I32);
+                let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_l), map_ty.clone(), map_wasm.clone());
+                let dst_get = || CHIRExpr::new(CHIRExprKind::Local(dst_l), map_ty.clone(), map_wasm.clone());
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![src_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let new_map = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: new_fi, args: vec![] },
+                    map_ty.clone(), map_wasm.clone(),
+                );
+                let key_storage = self.gc_types.hashmap_key_storage(l);
+                let val_storage = self.gc_types.hashmap_val_storage(l);
+                let key_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: key_fi, args: vec![src_get(), i_get()] },
+                    l.key_ty.clone(), key_storage,
+                );
+                let val_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: val_fi, args: vec![src_get(), i_get()] },
+                    v_ty.clone(), val_storage,
+                );
+                let put_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: put_fi, args: vec![dst_get(), key_v, val_v] },
+                    Type::Unit, ValType::I32,
+                );
+                let incr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i_get()),
+                        right: Box::new(n_get()),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: src_l, value: obj },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let { local_idx: dst_l, value: new_map },
+                            CHIRStmt::Let {
+                                local_idx: i_l,
+                                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                            },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock { stmts: vec![CHIRStmt::Expr(put_call), incr], result: None },
+                            },
+                        ],
+                        result: Some(Box::new(dst_get())),
+                    }),
+                    map_ty.clone(), map_wasm.clone(),
+                )))
+            }
+            // 阶段 5a-1：removeIf((k, v) => Bool) —— 逆序迭代（order 删除压缩后
+            // 低索引仍稳定），命中谓词则按 key 删除。
+            "removeIf" if args.len() == 1 => {
+                let Some(size_fi) = self.gc_hm_fn("size", l) else { return Ok(None) };
+                let Some(key_fi) = self.gc_hm_fn("key_at", l) else { return Ok(None) };
+                let Some(val_fi) = self.gc_hm_fn("val_at", l) else { return Ok(None) };
+                let Some(rem_fi) = self.gc_hm_fn("remove", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
+                let lam = self.lower_expr(&args[0])?;
+                let lam = self.insert_cast_if_needed(lam, ValType::I32);
+                let key_storage = self.gc_types.hashmap_key_storage(l);
+                let val_storage = self.gc_types.hashmap_val_storage(l);
+                let obj_l = self.alloc_local_typed("__gc_hmrf_o".into(), map_wasm.clone());
+                let lam_l = self.alloc_local_typed("__gc_hmrf_p".into(), ValType::I32);
+                let n_l = self.alloc_local_typed("__gc_hmrf_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hmrf_i".into(), ValType::I32);
+                let key_l = self.alloc_local_typed("__gc_hmrf_k".into(), key_storage.clone());
+                let val_l = self.alloc_local_typed("__gc_hmrf_v".into(), val_storage.clone());
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), map_ty.clone(), map_wasm.clone());
+                let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let key_get = || CHIRExpr::new(CHIRExprKind::Local(key_l), l.key_ty.clone(), key_storage.clone());
+                let val_get = || CHIRExpr::new(CHIRExprKind::Local(val_l), v_ty.clone(), val_storage.clone());
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![obj_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let key_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: key_fi, args: vec![obj_get(), i_get()] },
+                    l.key_ty.clone(), key_storage.clone(),
+                );
+                let val_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: val_fi, args: vec![obj_get(), i_get()] },
+                    v_ty.clone(), val_storage.clone(),
+                );
+                let fn_idx = CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                    Type::Int32, ValType::I32,
+                );
+                let pred_call = CHIRExpr::new(
+                    CHIRExprKind::CallIndirect {
+                        type_idx: 0,
+                        args: vec![lam_get(), key_get(), val_get()],
+                        callee: Box::new(fn_idx),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                let rem_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: rem_fi, args: vec![obj_get(), key_get()] },
+                    v_ty.clone(), val_storage.clone(),
+                );
+                let maybe_rem = CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::NotEq,
+                                left: Box::new(pred_call),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                            },
+                            Type::Bool, ValType::I32,
+                        )),
+                        then_block: CHIRBlock { stmts: vec![CHIRStmt::Expr(rem_call)], result: None },
+                        else_block: None,
+                    },
+                    Type::Unit, ValType::I32,
+                ));
+                let decr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Sub,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::GtEq,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                // i = n - 1
+                let init_i = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Sub,
+                        left: Box::new(n_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            CHIRStmt::Let { local_idx: lam_l, value: lam },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let { local_idx: i_l, value: init_i },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock {
+                                    stmts: vec![
+                                        CHIRStmt::Let { local_idx: key_l, value: key_v },
+                                        CHIRStmt::Let { local_idx: val_l, value: val_v },
+                                        maybe_rem,
+                                        decr,
+                                    ],
+                                    result: None,
+                                },
+                            },
+                        ],
+                        result: None,
+                    }),
+                    Type::Unit, ValType::I32,
+                )))
+            }
+            // 阶段 5a-1：keys()/values() —— 按插入序 order 表生成数组快照。
+            // 元素为标量 → 线性原生数组；元素为类 ref → GC 数组。元素为 GC
+            // String 而 Array<String> 尚无 GC ref 数组表示时返回未支持（由调用
+            // 点显式报错），避免 ref 写入线性槽。
+            "keys" | "values" if args.is_empty() => {
+                let is_keys = method == "keys";
+                let elem_ty = if is_keys { l.key_ty.clone() } else { l.val_ty.clone() };
+                let elem_wasm = self.gc_wasm_ty(&elem_ty);
+                let out_ty = Type::Array(Box::new(elem_ty.clone()));
+                let arr_wasm = self.gc_wasm_ty(&out_ty);
+                if matches!(elem_wasm, ValType::Ref(_)) && !matches!(arr_wasm, ValType::Ref(_)) {
+                    return Ok(None);
+                }
+                let Some(size_fi) = self.gc_hm_fn("size", l) else { return Ok(None) };
+                let Some(at_fi) = self.gc_hm_fn(if is_keys { "key_at" } else { "val_at" }, l) else {
+                    return Ok(None);
+                };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
+                let map_l = self.alloc_local_typed("__gc_hmkv_o".into(), map_wasm.clone());
+                let n_l = self.alloc_local_typed("__gc_hmkv_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hmkv_i".into(), ValType::I32);
+                let arr_l = self.alloc_local_typed("__gc_hmkv_a".into(), arr_wasm.clone());
+                let map_get = || CHIRExpr::new(CHIRExprKind::Local(map_l), map_ty.clone(), map_wasm.clone());
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![map_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let arr_new = self.make_array_new(n_get(), &out_ty, elem_wasm.clone(), "gc_hmkv");
+                let elem_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: at_fi, args: vec![map_get(), i_get()] },
+                    elem_ty.clone(), elem_wasm.clone(),
+                );
+                let set = CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::ArraySet {
+                        array: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(arr_l), out_ty.clone(), arr_wasm.clone(),
+                        )),
+                        index: Box::new(i_get()),
+                        value: Box::new(elem_v),
+                    },
+                    Type::Unit, ValType::I32,
+                ));
+                let incr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i_get()),
+                        right: Box::new(n_get()),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: map_l, value: obj },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let { local_idx: arr_l, value: arr_new },
+                            CHIRStmt::Let {
+                                local_idx: i_l,
+                                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                            },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock { stmts: vec![set, incr], result: None },
+                            },
+                        ],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(arr_l), out_ty.clone(), arr_wasm.clone(),
+                        ))),
+                    }),
+                    out_ty, arr_wasm,
+                )))
+            }
+            // 阶段 5a-1：toArray() → Array<(K, V)>。元组与数组均为线性表示，
+            // 仅当键/值存储均为非 ref（标量）时支持；ref 键值需 GC 元组/数组
+            // 表示（阶段 6 候选），此处显式未支持，避免 ref 写入线性槽。
+            "toArray" if args.is_empty() => {
+                let key_storage = self.gc_types.hashmap_key_storage(l);
+                let val_storage = self.gc_types.hashmap_val_storage(l);
+                if matches!(key_storage, ValType::Ref(_)) || matches!(val_storage, ValType::Ref(_)) {
+                    return Ok(None);
+                }
+                let Some(size_fi) = self.gc_hm_fn("size", l) else { return Ok(None) };
+                let Some(key_fi) = self.gc_hm_fn("key_at", l) else { return Ok(None) };
+                let Some(val_fi) = self.gc_hm_fn("val_at", l) else { return Ok(None) };
+                let tuple_ty = Type::Tuple(vec![l.key_ty.clone(), l.val_ty.clone()]);
+                let out_ty = Type::Array(Box::new(tuple_ty.clone()));
+                let arr_wasm = self.gc_wasm_ty(&out_ty);
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
+                let map_l = self.alloc_local_typed("__gc_hmta_o".into(), map_wasm.clone());
+                let n_l = self.alloc_local_typed("__gc_hmta_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hmta_i".into(), ValType::I32);
+                let arr_l = self.alloc_local_typed("__gc_hmta_a".into(), arr_wasm.clone());
+                let map_get = || CHIRExpr::new(CHIRExprKind::Local(map_l), map_ty.clone(), map_wasm.clone());
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![map_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let arr_new = self.make_array_new(n_get(), &out_ty, ValType::I32, "gc_hmta");
+                let key_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: key_fi, args: vec![map_get(), i_get()] },
+                    l.key_ty.clone(), key_storage.clone(),
+                );
+                let val_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: val_fi, args: vec![map_get(), i_get()] },
+                    v_ty.clone(), val_storage.clone(),
+                );
+                let tuple_v = CHIRExpr::new(
+                    CHIRExprKind::TupleNew { elements: vec![key_v, val_v] },
+                    tuple_ty.clone(), ValType::I32,
+                );
+                let set = CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::ArraySet {
+                        array: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(arr_l), out_ty.clone(), arr_wasm.clone(),
+                        )),
+                        index: Box::new(i_get()),
+                        value: Box::new(tuple_v),
+                    },
+                    Type::Unit, ValType::I32,
+                ));
+                let incr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i_get()),
+                        right: Box::new(n_get()),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: map_l, value: obj },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let { local_idx: arr_l, value: arr_new },
+                            CHIRStmt::Let {
+                                local_idx: i_l,
+                                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                            },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock { stmts: vec![set, incr], result: None },
+                            },
+                        ],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Local(arr_l), out_ty.clone(), arr_wasm.clone(),
+                        ))),
+                    }),
+                    out_ty, arr_wasm,
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn lower_gc_hashset_method(
+        &mut self,
+        object: &Expr,
+        method: &str,
+        args: &[Expr],
+        l: &crate::chir::GcHashSetLayout,
+        set_ty: &crate::ast::Type,
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::Type;
+        let set_wasm = self.gc_wasm_ty(set_ty);
+        let key_wasm = self.gc_wasm_ty(&l.elem_ty);
+        match method {
+            "add" if args.len() == 1 => {
+                let Some(fi) = self.gc_hs_fn("add", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, set_wasm);
+                let key = self.lower_expr_expected(&args[0], Some(&l.elem_ty))?;
+                let key = self.insert_cast_if_needed(key, key_wasm);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj, key] },
+                    Type::Bool,
+                    ValType::I32,
+                )))
+            }
+            "contains" if args.len() == 1 => {
+                let Some(fi) = self.gc_hs_fn("contains", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, set_wasm);
+                let key = self.lower_expr_expected(&args[0], Some(&l.elem_ty))?;
+                let key = self.insert_cast_if_needed(key, key_wasm);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj, key] },
+                    Type::Bool,
+                    ValType::I32,
+                )))
+            }
+            "remove" if args.len() == 1 => {
+                // cjc 语义（w109c）：remove 返回 Bool（是否移除成功）。GC 助手
+                // `__gc_hashset_remove$T` 返回 Unit，故先 contains 判存，再删除，
+                // 返回 contains（此前直接返回 Unit → 打印 "()" / if 恒假）。
+                let Some(con_fi) = self.gc_hs_fn("contains", l) else { return Ok(None) };
+                let Some(fi) = self.gc_hs_fn("remove", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, set_wasm.clone());
+                let key = self.lower_expr_expected(&args[0], Some(&l.elem_ty))?;
+                let key = self.insert_cast_if_needed(key, key_wasm.clone());
+                let obj_l = self.alloc_local_typed("__ghsr_obj".into(), set_wasm.clone());
+                let key_l = self.alloc_local_typed("__ghsr_key".into(), key_wasm.clone());
+                let c_l = self.alloc_local_typed("__ghsr_c".into(), ValType::I32);
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), set_ty.clone(), set_wasm.clone());
+                let key_get = || CHIRExpr::new(CHIRExprKind::Local(key_l), l.elem_ty.clone(), key_wasm.clone());
+                let contained = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: con_fi, args: vec![obj_get(), key_get()] },
+                    Type::Bool, ValType::I32,
+                );
+                let rem_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj_get(), key_get()] },
+                    Type::Unit, ValType::I32,
+                );
+                let res = CHIRExpr::new(CHIRExprKind::Local(c_l), Type::Bool, ValType::I32);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            CHIRStmt::Let { local_idx: key_l, value: key },
+                            CHIRStmt::Let { local_idx: c_l, value: contained },
+                            CHIRStmt::Expr(rem_call),
+                        ],
+                        result: Some(Box::new(res)),
+                    }),
+                    Type::Bool, ValType::I32,
+                )))
+            }
+            "size" if args.is_empty() => {
+                let Some(fi) = self.gc_hs_fn("size", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, set_wasm);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj] },
+                    Type::Int64,
+                    ValType::I64,
+                )))
+            }
+            "isEmpty" if args.is_empty() => {
+                let Some(fi) = self.gc_hs_fn("size", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, set_wasm);
+                let size = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj] },
+                    Type::Int64,
+                    ValType::I64,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(size),
+                        right: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Integer(0),
+                            Type::Int64,
+                            ValType::I64,
+                        )),
+                    },
+                    Type::Bool,
+                    ValType::I32,
+                )))
+            }
+            "clear" if args.is_empty() => {
+                let Some(fi) = self.gc_hs_fn("clear", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, set_wasm);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![obj] },
+                    Type::Unit,
+                    ValType::I32,
+                )))
+            }
+            // 阶段 5a-1：clone —— 新建同族空集，按插入序 add。
+            "clone" if args.is_empty() => {
+                let Some(new_fi) = self.gc_hs_fn("new", l) else { return Ok(None) };
+                let Some(add_fi) = self.gc_hs_fn("add", l) else { return Ok(None) };
+                let Some(size_fi) = self.gc_hs_fn("size", l) else { return Ok(None) };
+                let Some(key_fi) = self.gc_hs_fn("key_at", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, set_wasm.clone());
+                let src_l = self.alloc_local_typed("__gc_hscl_s".into(), set_wasm.clone());
+                let dst_l = self.alloc_local_typed("__gc_hscl_d".into(), set_wasm.clone());
+                let n_l = self.alloc_local_typed("__gc_hscl_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hscl_i".into(), ValType::I32);
+                let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_l), set_ty.clone(), set_wasm.clone());
+                let dst_get = || CHIRExpr::new(CHIRExprKind::Local(dst_l), set_ty.clone(), set_wasm.clone());
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![src_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let new_set = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: new_fi, args: vec![] },
+                    set_ty.clone(), set_wasm.clone(),
+                );
+                let key_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: key_fi, args: vec![src_get(), i_get()] },
+                    l.elem_ty.clone(), key_wasm,
+                );
+                let add_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: add_fi, args: vec![dst_get(), key_v] },
+                    Type::Bool, ValType::I32,
+                );
+                let incr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i_get()),
+                        right: Box::new(n_get()),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: src_l, value: obj },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let { local_idx: dst_l, value: new_set },
+                            CHIRStmt::Let {
+                                local_idx: i_l,
+                                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                            },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock { stmts: vec![CHIRStmt::Expr(add_call), incr], result: None },
+                            },
+                        ],
+                        result: Some(Box::new(dst_get())),
+                    }),
+                    set_ty.clone(), set_wasm.clone(),
+                )))
+            }
+            // 阶段 5a-1：removeIf(e => Bool) —— 逆序迭代 + remove。
+            "removeIf" if args.len() == 1 => {
+                let Some(size_fi) = self.gc_hs_fn("size", l) else { return Ok(None) };
+                let Some(key_fi) = self.gc_hs_fn("key_at", l) else { return Ok(None) };
+                let Some(rem_fi) = self.gc_hs_fn("remove", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, set_wasm.clone());
+                let lam = self.lower_expr(&args[0])?;
+                let lam = self.insert_cast_if_needed(lam, ValType::I32);
+                let obj_l = self.alloc_local_typed("__gc_hsrf_o".into(), set_wasm.clone());
+                let lam_l = self.alloc_local_typed("__gc_hsrf_p".into(), ValType::I32);
+                let n_l = self.alloc_local_typed("__gc_hsrf_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hsrf_i".into(), ValType::I32);
+                let key_l = self.alloc_local_typed("__gc_hsrf_k".into(), key_wasm.clone());
+                let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), set_ty.clone(), set_wasm.clone());
+                let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let key_get = || CHIRExpr::new(CHIRExprKind::Local(key_l), l.elem_ty.clone(), key_wasm.clone());
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![obj_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let key_v = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: key_fi, args: vec![obj_get(), i_get()] },
+                    l.elem_ty.clone(), key_wasm.clone(),
+                );
+                let fn_idx = CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                    Type::Int32, ValType::I32,
+                );
+                let pred_call = CHIRExpr::new(
+                    CHIRExprKind::CallIndirect {
+                        type_idx: 0,
+                        args: vec![lam_get(), key_get()],
+                        callee: Box::new(fn_idx),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                let rem_call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: rem_fi, args: vec![obj_get(), key_get()] },
+                    Type::Unit, ValType::I32,
+                );
+                let maybe_rem = CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::NotEq,
+                                left: Box::new(pred_call),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                            },
+                            Type::Bool, ValType::I32,
+                        )),
+                        then_block: CHIRBlock { stmts: vec![CHIRStmt::Expr(rem_call)], result: None },
+                        else_block: None,
+                    },
+                    Type::Unit, ValType::I32,
+                ));
+                let decr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Sub,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::GtEq,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                let init_i = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Sub,
+                        left: Box::new(n_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: obj_l, value: obj },
+                            CHIRStmt::Let { local_idx: lam_l, value: lam },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let { local_idx: i_l, value: init_i },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock {
+                                    stmts: vec![
+                                        CHIRStmt::Let { local_idx: key_l, value: key_v },
+                                        maybe_rem,
+                                        decr,
+                                    ],
+                                    result: None,
+                                },
+                            },
+                        ],
+                        result: None,
+                    }),
+                    Type::Unit, ValType::I32,
+                )))
+            }
+            // 阶段 5a-1：subsetOf(other) —— 本集每个元素都在 other 中。
+            "subsetOf" if args.len() == 1 => {
+                let Some(size_fi) = self.gc_hs_fn("size", l) else { return Ok(None) };
+                let Some(key_fi) = self.gc_hs_fn("key_at", l) else { return Ok(None) };
+                let Some(con_fi) = self.gc_hs_fn("contains", l) else { return Ok(None) };
+                let obj = self.lower_expr(object)?;
+                let obj = self.insert_cast_if_needed(obj, set_wasm.clone());
+                let other = self.lower_expr(&args[0])?;
+                let other = self.insert_cast_if_needed(other, set_wasm.clone());
+                let self_l = self.alloc_local_typed("__gc_hssub_s".into(), set_wasm.clone());
+                let other_l = self.alloc_local_typed("__gc_hssub_o".into(), set_wasm.clone());
+                let n_l = self.alloc_local_typed("__gc_hssub_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_hssub_i".into(), ValType::I32);
+                let ok_l = self.alloc_local_typed("__gc_hssub_ok".into(), ValType::I32);
+                let self_get = || CHIRExpr::new(CHIRExprKind::Local(self_l), set_ty.clone(), set_wasm.clone());
+                let other_get = || CHIRExpr::new(CHIRExprKind::Local(other_l), set_ty.clone(), set_wasm.clone());
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+                let ok_get = || CHIRExpr::new(CHIRExprKind::Local(ok_l), Type::Int32, ValType::I32);
+                let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32);
+                let one = || CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32);
+                let n_val = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: size_fi, args: vec![self_get()] },
+                            Type::Int64, ValType::I64,
+                        )),
+                        from_ty: ValType::I64,
+                        to_ty: ValType::I32,
+                    },
+                    Type::Int32, ValType::I32,
+                );
+                let contains = CHIRExpr::new(
+                    CHIRExprKind::Call {
+                        func_idx: con_fi,
+                        args: vec![other_get(), CHIRExpr::new(
+                            CHIRExprKind::Call { func_idx: key_fi, args: vec![self_get(), i_get()] },
+                            l.elem_ty.clone(), key_wasm.clone(),
+                        )],
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                // if (!contains) ok = 0
+                let clear_ok = CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Eq,
+                                left: Box::new(contains),
+                                right: Box::new(zero()),
+                            },
+                            Type::Bool, ValType::I32,
+                        )),
+                        then_block: CHIRBlock {
+                            stmts: vec![CHIRStmt::Assign {
+                                target: crate::chir::CHIRLValue::Local(ok_l),
+                                value: zero(),
+                            }],
+                            result: None,
+                        },
+                        else_block: None,
+                    },
+                    Type::Unit, ValType::I32,
+                ));
+                let incr = CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(one()),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i_get()),
+                        right: Box::new(n_get()),
+                    },
+                    Type::Bool, ValType::I32,
+                );
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(CHIRBlock {
+                        stmts: vec![
+                            CHIRStmt::Let { local_idx: self_l, value: obj },
+                            CHIRStmt::Let { local_idx: other_l, value: other },
+                            CHIRStmt::Let { local_idx: n_l, value: n_val },
+                            CHIRStmt::Let {
+                                local_idx: i_l,
+                                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+                            },
+                            CHIRStmt::Let { local_idx: ok_l, value: one() },
+                            CHIRStmt::While {
+                                cond,
+                                body: CHIRBlock { stmts: vec![clear_ok, incr], result: None },
+                            },
+                        ],
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::NotEq,
+                                left: Box::new(ok_get()),
+                                right: Box::new(zero()),
+                            },
+                            Type::Bool, ValType::I32,
+                        ))),
+                    }),
+                    Type::Bool, ValType::I32,
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // ── 任务包 #4（2.1b）：GC ArrayList<T_ref> 降低 ────────────────────────
+    //
+    // `--gc` 下，`ArrayList<T>` 在 T 为 GC 可表示引用（String/类/Any/Option<类>/
+    // Array<类>）时表示为 `(ref $GArrayList$T)` struct，其操作全部降为
+    // `__gc_arraylist_<op>$<ElemMangle>` 助手调用（见 chir/gc.rs / chir_codegen）。
+    // 标量元素维持既有线性路径（`gc_al_layout` 返回 None）。
+
+    /// GC ArrayList 布局（仅 --gc 且元素已登记为 ref）。
+    /// 任务包 #5：取 `HashMap<K,V>` 的 GC 布局（未登记返回 None）。
+    pub(crate) fn gc_hm_layout(&self, ty: &crate::ast::Type) -> Option<crate::chir::GcHashMapLayout> {
+        self.gc_types.gc_hashmap_layout(ty).cloned()
+    }
+
+    /// 任务包 #5：取 `HashSet<T>` 的 GC 布局。
+    pub(crate) fn gc_hs_layout(&self, ty: &crate::ast::Type) -> Option<crate::chir::GcHashSetLayout> {
+        self.gc_types.gc_hashset_layout(ty).cloned()
+    }
+
+    pub(crate) fn gc_hm_fn(&self, op: &str, l: &crate::chir::GcHashMapLayout) -> Option<u32> {
+        let key = crate::chir::GcTypeMap::hashmap_key(&l.key_ty, &l.val_ty);
+        self.func_indices
+            .get(&crate::chir::GcTypeMap::gc_hashmap_rt_name(op, &key))
+            .copied()
+    }
+
+    pub(crate) fn gc_hs_fn(&self, op: &str, l: &crate::chir::GcHashSetLayout) -> Option<u32> {
+        self.func_indices
+            .get(&crate::chir::GcTypeMap::gc_hashset_rt_name(op, &l.elem_name))
+            .copied()
+    }
+
+    pub(crate) fn gc_al_layout(&self, ty: &crate::ast::Type) -> Option<crate::chir::GcArrayListLayout> {
+        self.gc_types.gc_arraylist_layout(ty).cloned()
+    }
+
+    /// 取 `__gc_arraylist_<op>$<T>` 的函数索引。
+    pub(crate) fn gc_al_fn(&self, op: &str, l: &crate::chir::GcArrayListLayout) -> Option<u32> {
+        self.func_indices
+            .get(&crate::chir::GcTypeMap::gc_arraylist_rt_name(op, &l.elem_name))
+            .copied()
+    }
+
+    /// `$GArrayList$T` 的表达式值类型（非空 ref；局部声明由 codegen 降级为可空）。
+    pub(crate) fn gc_al_list_valty(l: &crate::chir::GcArrayListLayout) -> ValType {
+        ValType::Ref(wasm_encoder::RefType {
+            nullable: false,
+            heap_type: wasm_encoder::HeapType::Concrete(l.type_index),
+        })
+    }
+
+    /// 以局部索引构造列表值表达式（读取处自动补 ref.as_non_null）。
+    pub(crate) fn gc_al_list_expr(&self, idx: u32, l: &crate::chir::GcArrayListLayout) -> CHIRExpr {
+        CHIRExpr::new(
+            CHIRExprKind::Local(idx),
+            crate::ast::Type::Struct("ArrayList".to_string(), vec![l.elem_ty.clone()]),
+            Self::gc_al_list_valty(l),
+        )
+    }
+
+    /// 把 get/remove 返回的 anyref（或可空 `$AnyBox`）按元素类型收紧为 T。
+    pub(crate) fn gc_al_coerce_elem(&mut self, raw: CHIRExpr, elem: &crate::ast::Type) -> CHIRExpr {
+        let target = self.gc_wasm_ty(elem);
+        if let ValType::Ref(rt) = target {
+            if let wasm_encoder::HeapType::Concrete(idx) = rt.heap_type {
+                // RefCast 的可空性由结果类型决定（codegen 按 wasm_ty.nullable 分派）。
+                let casted = CHIRExpr::new(
+                    CHIRExprKind::RefCast { expr: Box::new(raw), heap_idx: idx },
+                    elem.clone(),
+                    target,
+                );
+                return casted;
+            }
+        }
+        raw
+    }
+
+    /// 把实参值转换为元素类型的存储形态（Any 元素装箱为 GC Any 盒）。
+    pub(crate) fn gc_al_elem_arg(&mut self, value: CHIRExpr, elem: &crate::ast::Type) -> CHIRExpr {
+        let value = self.coerce_value_to_any(value, Some(elem));
+        // 阶段 19a：元素类型为接口时，proto 下的 `ArrayList<接口>` 是 GC array-of-ref
+        // （元素槽 `anyref`，见 `$RefArr`），而值语义 struct/枚举实现者以线性 i32
+        // 承载——直接作为实参传给 `__gc_arraylist_append$..` / `..set$..` 会发射
+        // `expected anyref, found i32`（STAGE18_EVALUATION §1.2-3）。这里复用 16a
+        // 装箱路径（`insert_cast_if_needed` → `StructBoxNew $IBox$<T>`）。
+        // 仅 `proto_iface` 且值仍为线性 i32 时生效：默认路径 / 普通 `--gc` 的接口
+        // 与 ArrayList 元素均为线性表示，字节零改动。
+        if self.gc_types.proto_iface && value.wasm_ty == ValType::I32 {
+            if let crate::ast::Type::Struct(n, a) = elem {
+                if a.is_empty() && self.gc_types.iface_names.contains(n.as_str()) {
+                    let slot = self.gc_wasm_ty(elem);
+                    return self.insert_cast_if_needed(value, slot);
+                }
+            }
+        }
+        value
+    }
+
+    /// 生成 `new` 空表调用。
+    pub(crate) fn gc_al_new(&mut self, l: &crate::chir::GcArrayListLayout) -> Result<CHIRExpr, String> {
+        let idx = self
+            .gc_al_fn("new", l)
+            .ok_or_else(|| format!("缺少 __gc_arraylist_new${}", l.elem_name))?;
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: idx, args: vec![] },
+            crate::ast::Type::Struct("ArrayList".to_string(), vec![l.elem_ty.clone()]),
+            Self::gc_al_list_valty(l),
+        ))
+    }
+
+    /// `HashSet<T_ref>([...])`（GC 版）：new 后逐元素走 `__gc_hashset_add$T`。
+    /// 源数组为 GC array（`Array<String>` = `$GArr$Str`），元素经 array.len/get
+    /// 读取；线性 i32 源路径（`__hashset_new/add`）无法接收 GC ref。
+    fn gc_hs_from_collection(
+        &mut self,
+        l: &crate::chir::GcHashSetLayout,
+        source: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let new_idx = self
+            .gc_hs_fn("new", l)
+            .ok_or_else(|| format!("缺少 __gc_hashset_new${}", l.elem_name))?;
+        let add_idx = self
+            .gc_hs_fn("add", l)
+            .ok_or_else(|| format!("缺少 __gc_hashset_add${}", l.elem_name))?;
+        let src = self.lower_expr_expected(
+            source,
+            Some(&Type::Array(Box::new(l.elem_ty.clone()))),
+        )?;
+        let src_wasm = src.wasm_ty;
+        let set_ty = Type::Struct("HashSet".to_string(), vec![l.elem_ty.clone()]);
+        let set_wasm = self.gc_wasm_ty(&set_ty);
+        let set_l = self.alloc_local_typed("__gc_hs_set".into(), set_wasm.clone());
+        let set_get = || CHIRExpr::new(CHIRExprKind::Local(set_l), set_ty.clone(), set_wasm.clone());
+        let new = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: new_idx, args: vec![] },
+            set_ty.clone(), set_wasm.clone(),
+        );
+        let mut stmts = vec![crate::chir::CHIRStmt::Let { local_idx: set_l, value: new }];
+        // fix#4：GC HashSet/ArrayList 作为源（`HashSet<String>(h2)` / `(al)`）——
+        // 二者是 GC struct ref，不是 arrayref；逐元素走 size + key_at/get 助手。
+        // 此前统一按 ArrayGet/ArrayLen 降低（`expected subtype of arrayref`）。
+        let src_static = match source {
+            Expr::Var(n) => self.var_ast_type(n),
+            _ => self.type_ctx.infer_expr(source).ok(),
+        };
+        // (size_fn, elem_get_fn, size_ret_is_i64)
+        let iter_elem: Option<(u32, u32, bool)> = match &src_static {
+            Some(crate::ast::Type::Struct(n, _)) if n == "HashSet" => {
+                self.gc_hs_layout(src_static.as_ref().unwrap())
+                    .filter(|sl| sl.elem_name == l.elem_name)
+                    .and_then(|sl| {
+                        Some((self.gc_hs_fn("size", &sl)?, self.gc_hs_fn("key_at", &sl)?, true))
+                    })
+            }
+            Some(crate::ast::Type::Struct(n, _)) if n == "ArrayList" => {
+                self.gc_al_layout(src_static.as_ref().unwrap())
+                    .filter(|al| al.elem_name == l.elem_name)
+                    .and_then(|al| {
+                        Some((self.gc_al_fn("size", &al)?, self.gc_al_fn("get", &al)?, false))
+                    })
+            }
+            _ => None,
+        };
+        if let (Some((size_idx, get_idx, size_i64)), ValType::Ref(_)) = (iter_elem, &src_wasm) {
+            let src_l = self.alloc_local_typed("__gc_hs_src".into(), src_wasm.clone());
+            let n_l = self.alloc_local_typed("__gc_hs_n".into(), ValType::I32);
+            let i_l = self.alloc_local_typed("__gc_hs_i".into(), ValType::I32);
+            let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_l), src_static.clone().unwrap_or(Type::Int32), src_wasm.clone());
+            let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+            let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+            let size = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: size_idx, args: vec![src_get()] },
+                if size_i64 { Type::Int64 } else { Type::Int32 },
+                if size_i64 { ValType::I64 } else { ValType::I32 },
+            );
+            let size32 = if size_i64 {
+                CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(size), from_ty: ValType::I64, to_ty: ValType::I32 },
+                    Type::Int32, ValType::I32,
+                )
+            } else {
+                size
+            };
+            let elem_v = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: get_idx, args: vec![src_get(), i_get()] },
+                l.elem_ty.clone(), self.gc_wasm_ty(&l.elem_ty),
+            );
+            // ArrayList.get 返回 anyref；HashSet.key_at 返回元素存储类型。
+            // 统一 ref.cast 到元素 GC 类型后交给 add。
+            let elem_v = self.gc_al_coerce_elem(elem_v, &l.elem_ty.clone());
+            let add = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: add_idx, args: vec![set_get(), elem_v] },
+                Type::Bool, ValType::I32,
+            );
+            let incr = crate::chir::CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Local(i_l),
+                value: CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Add,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                    },
+                    Type::Int32, ValType::I32,
+                ),
+            };
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Lt,
+                    left: Box::new(i_get()),
+                    right: Box::new(n_get()),
+                },
+                Type::Bool, ValType::I32,
+            );
+            stmts.push(crate::chir::CHIRStmt::Let { local_idx: src_l, value: src });
+            stmts.push(crate::chir::CHIRStmt::Let { local_idx: n_l, value: size32 });
+            stmts.push(crate::chir::CHIRStmt::Let {
+                local_idx: i_l,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+            });
+            stmts.push(crate::chir::CHIRStmt::While {
+                cond,
+                body: crate::chir::CHIRBlock { stmts: vec![crate::chir::CHIRStmt::Expr(add), incr], result: None },
+            });
+            return Ok(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts,
+                    result: Some(Box::new(set_get())),
+                }),
+                set_ty, set_wasm,
+            ));
+        }
+        if matches!(src_wasm, ValType::Ref(_)) {
+            let arr_l = self.alloc_local_typed("__gc_hs_arr".into(), src_wasm);
+            let n_l = self.alloc_local_typed("__gc_hs_n".into(), ValType::I32);
+            let i_l = self.alloc_local_typed("__gc_hs_i".into(), ValType::I32);
+            let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), Type::Array(Box::new(l.elem_ty.clone())), src_wasm);
+            let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+            let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+            let len = CHIRExpr::new(
+                CHIRExprKind::ArrayLen(Box::new(arr_get())),
+                Type::Int64, ValType::I64,
+            );
+            let len32 = CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(len), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32, ValType::I32,
+            );
+            let elem_v = CHIRExpr::new(
+                CHIRExprKind::ArrayGet {
+                    array: Box::new(arr_get()),
+                    index: Box::new(i_get()),
+                },
+                l.elem_ty.clone(),
+                self.gc_wasm_ty(&l.elem_ty),
+            );
+            let add = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: add_idx, args: vec![set_get(), elem_v] },
+                Type::Bool, ValType::I32,
+            );
+            let incr = crate::chir::CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Local(i_l),
+                value: CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Add,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                    },
+                    Type::Int32, ValType::I32,
+                ),
+            };
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Lt,
+                    left: Box::new(i_get()),
+                    right: Box::new(n_get()),
+                },
+                Type::Bool, ValType::I32,
+            );
+            stmts.push(crate::chir::CHIRStmt::Let { local_idx: arr_l, value: src });
+            stmts.push(crate::chir::CHIRStmt::Let { local_idx: n_l, value: len32 });
+            stmts.push(crate::chir::CHIRStmt::Let {
+                local_idx: i_l,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+            });
+            stmts.push(crate::chir::CHIRStmt::While {
+                cond,
+                body: crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Expr(add), incr],
+                    result: None,
+                },
+            });
+        }
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts,
+                result: Some(Box::new(set_get())),
+            }),
+            set_ty, set_wasm,
+        ))
+    }
+
+
+    pub(crate) fn gc_al_append_call(
+        &mut self,
+        list: CHIRExpr,
+        l: &crate::chir::GcArrayListLayout,
+        value: CHIRExpr,
+    ) -> Result<CHIRExpr, String> {
+        let idx = self
+            .gc_al_fn("append", l)
+            .ok_or_else(|| format!("缺少 __gc_arraylist_append${}", l.elem_name))?;
+        let value = self.gc_al_elem_arg(value, &l.elem_ty);
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: idx, args: vec![list, value] },
+            crate::ast::Type::Unit,
+            ValType::I32,
+        ))
+    }
+
+    /// `list.get(i)`（下标 i32）→ T。
+    pub(crate) fn gc_al_get_call(
+        &mut self,
+        list: CHIRExpr,
+        l: &crate::chir::GcArrayListLayout,
+        index: CHIRExpr,
+    ) -> Result<CHIRExpr, String> {
+        let idx = self
+            .gc_al_fn("get", l)
+            .ok_or_else(|| format!("缺少 __gc_arraylist_get${}", l.elem_name))?;
+        let index = self.insert_cast_if_needed(index, ValType::I32);
+        let raw = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: idx, args: vec![list, index] },
+            crate::ast::Type::Int64,
+            self.gc_types
+                .arraylist_elem_ret_ty(l),
+        );
+        Ok(self.gc_al_coerce_elem(raw, &l.elem_ty))
+    }
+
+    /// `list.size`（助手返回 i32，方法语义为 Int64）。
+    pub(crate) fn gc_al_size_call(&mut self, list: CHIRExpr, l: &crate::chir::GcArrayListLayout) -> Result<CHIRExpr, String> {
+        let idx = self
+            .gc_al_fn("size", l)
+            .ok_or_else(|| format!("缺少 __gc_arraylist_size${}", l.elem_name))?;
+        let raw = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: idx, args: vec![list] },
+            crate::ast::Type::Int32,
+            ValType::I32,
+        );
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(raw), from_ty: ValType::I32, to_ty: ValType::I64 },
+            crate::ast::Type::Int64,
+            ValType::I64,
+        ))
+    }
+
+    /// 构造 `ArrayList<T>([...])`：new + 逐元素 append（元素为 GC ref）。
+    /// fix#4：把 GC ArrayList 的 `cap` 字段改为当前 `len`（cjc 由集合构造的容量
+    /// 等于元素数）。等价于线性路径 w148c 的 `*(dst+4) = *(dst+0)`。
+    fn gc_al_cap_to_len(&self, list: CHIRExpr) -> CHIRExpr {
+        let len = CHIRExpr::new(
+            CHIRExprKind::FieldGet {
+                object: Box::new(list.clone()),
+                field_offset: 0,
+                field_ty: crate::ast::Type::Int32,
+            },
+            crate::ast::Type::Int32, ValType::I32,
+        );
+        CHIRExpr::new(
+            CHIRExprKind::FieldSet {
+                object: Box::new(list),
+                field_offset: 4,
+                value: Box::new(len),
+            },
+            crate::ast::Type::Unit, ValType::I32,
+        )
+    }
+
+    fn gc_al_from_array_literal(
+        &mut self,
+        l: &crate::chir::GcArrayListLayout,
+        elements: &[Expr],
+    ) -> Result<CHIRExpr, String> {
+        // 先把每个元素降为独立表达式，再建表并逐个 append（保持求值顺序）。
+        let mut appends: Vec<CHIRExpr> = Vec::new();
+        for el in elements {
+            let v = self.lower_expr_expected(el, Some(&l.elem_ty))?;
+            appends.push(v);
+        }
+        let new = self.gc_al_new(l)?;
+        let list_l = self.alloc_local_typed(
+            "__gc_al_lit".into(),
+            Self::gc_al_list_valty(l),
+        );
+        let mut stmts = vec![crate::chir::CHIRStmt::Let { local_idx: list_l, value: new }];
+        for v in appends {
+            let call = self.gc_al_append_call(self.gc_al_list_expr(list_l, l), l, v)?;
+            stmts.push(crate::chir::CHIRStmt::Expr(call));
+        }
+        // w148c/fix#4：由字面量构造的 ArrayList 容量等于元素数（cjc）。
+        stmts.push(crate::chir::CHIRStmt::Expr(self.gc_al_cap_to_len(self.gc_al_list_expr(list_l, l))));
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts,
+                result: Some(Box::new(self.gc_al_list_expr(list_l, l))),
+            }),
+            crate::ast::Type::Struct("ArrayList".to_string(), vec![l.elem_ty.clone()]),
+            Self::gc_al_list_valty(l),
+        ))
+    }
+
+    /// `ArrayList<T>(collection)`：从任意可迭代源逐元素 append。
+    /// 支持原生 GC Array 与 ArrayList 源；其它源返回错误（由安全网/回退处理）。
+    fn gc_al_from_collection(
+        &mut self,
+        l: &crate::chir::GcArrayListLayout,
+        source: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        if let Expr::Array(elements) = source {
+            return self.gc_al_from_array_literal(l, elements);
+        }
+        let src = self.lower_expr(source)?;
+        let new = self.gc_al_new(l)?;
+        let list_l = self.alloc_local_typed("__gc_al_src".into(), Self::gc_al_list_valty(l));
+        match &src.ty {
+            crate::ast::Type::Array(elem) if matches!(src.wasm_ty, ValType::Ref(_)) => {
+                // GC array 源：len + ArrayGet(元素) → append。
+                let elem = (**elem).clone();
+                let arr_l = self.alloc_local_typed("__gc_al_arr".into(), src.wasm_ty);
+                let n_l = self.alloc_local_typed("__gc_al_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_al_i".into(), ValType::I32);
+                // w220a：局部表达式的静态类型必须是「数组」而非元素类型——codegen
+                // 的 ArrayLen/ArrayGet 以 `array.ty` 经 `array_index_of` 判定 GC array
+                // 并取元素类型索引；此前误填为 `elem`（如 String），使 ArrayGet 走线性
+                // 槽读取 → 对 `(ref $GArr$Str)` 发射 i32 load → 模块非法。
+                let arr_get = || {
+                    CHIRExpr::new(
+                        CHIRExprKind::Local(arr_l),
+                        crate::ast::Type::Array(Box::new(elem.clone())),
+                        src.wasm_ty,
+                    )
+                };
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), crate::ast::Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), crate::ast::Type::Int32, ValType::I32);
+                let len = CHIRExpr::new(
+                    CHIRExprKind::ArrayLen(Box::new(arr_get())),
+                    crate::ast::Type::Int64,
+                    ValType::I64,
+                );
+                let len32 = CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(len), from_ty: ValType::I64, to_ty: ValType::I32 },
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                );
+                let elem_v = CHIRExpr::new(
+                    CHIRExprKind::ArrayGet { array: Box::new(arr_get()), index: Box::new(i_get()) },
+                    elem.clone(),
+                    self.gc_wasm_ty(&elem),
+                );
+                let append = self.gc_al_append_call(self.gc_al_list_expr(list_l, l), l, elem_v)?;
+                let incr = crate::chir::CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32)),
+                        },
+                        crate::ast::Type::Int32,
+                        ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(n_get()) },
+                    crate::ast::Type::Bool,
+                    ValType::I32,
+                );
+                let stmts = vec![
+                    crate::chir::CHIRStmt::Let { local_idx: arr_l, value: src },
+                    crate::chir::CHIRStmt::Let { local_idx: list_l, value: new },
+                    crate::chir::CHIRStmt::Let { local_idx: n_l, value: len32 },
+                    crate::chir::CHIRStmt::Let {
+                        local_idx: i_l,
+                        value: CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
+                    },
+                    crate::chir::CHIRStmt::While {
+                        cond,
+                        body: crate::chir::CHIRBlock { stmts: vec![crate::chir::CHIRStmt::Expr(append), incr], result: None },
+                    },
+                    crate::chir::CHIRStmt::Expr(self.gc_al_cap_to_len(self.gc_al_list_expr(list_l, l))),
+                ];
+                Ok(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts,
+                        result: Some(Box::new(self.gc_al_list_expr(list_l, l))),
+                    }),
+                    crate::ast::Type::Struct("ArrayList".to_string(), vec![l.elem_ty.clone()]),
+                    Self::gc_al_list_valty(l),
+                ))
+            }
+            crate::ast::Type::Struct(n, _) if n == "ArrayList" && matches!(src.wasm_ty, ValType::Ref(_)) => {
+                // 源为另一 ArrayList<同型>：size + get 循环。
+                let src_l = self.alloc_local_typed("__gc_al_src2".into(), Self::gc_al_list_valty(l));
+                let n_l = self.alloc_local_typed("__gc_al_n".into(), ValType::I32);
+                let i_l = self.alloc_local_typed("__gc_al_i".into(), ValType::I32);
+                let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), crate::ast::Type::Int32, ValType::I32);
+                let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), crate::ast::Type::Int32, ValType::I32);
+                let size_call = self.gc_al_size_call(self.gc_al_list_expr(src_l, l), l)?;
+                let sz32 = CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(size_call), from_ty: ValType::I64, to_ty: ValType::I32 },
+                    crate::ast::Type::Int32,
+                    ValType::I32,
+                );
+                let elem_v = self.gc_al_get_call(self.gc_al_list_expr(src_l, l), l, i_get())?;
+                let append = self.gc_al_append_call(self.gc_al_list_expr(list_l, l), l, elem_v)?;
+                let incr = crate::chir::CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), crate::ast::Type::Int32, ValType::I32)),
+                        },
+                        crate::ast::Type::Int32,
+                        ValType::I32,
+                    ),
+                };
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(n_get()) },
+                    crate::ast::Type::Bool,
+                    ValType::I32,
+                );
+                let stmts = vec![
+                    crate::chir::CHIRStmt::Let { local_idx: src_l, value: src },
+                    crate::chir::CHIRStmt::Let { local_idx: list_l, value: new },
+                    crate::chir::CHIRStmt::Let { local_idx: n_l, value: sz32 },
+                    crate::chir::CHIRStmt::Let {
+                        local_idx: i_l,
+                        value: CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
+                    },
+                    crate::chir::CHIRStmt::While {
+                        cond,
+                        body: crate::chir::CHIRBlock { stmts: vec![crate::chir::CHIRStmt::Expr(append), incr], result: None },
+                    },
+                    crate::chir::CHIRStmt::Expr(self.gc_al_cap_to_len(self.gc_al_list_expr(list_l, l))),
+                ];
+                Ok(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts,
+                        result: Some(Box::new(self.gc_al_list_expr(list_l, l))),
+                    }),
+                    crate::ast::Type::Struct("ArrayList".to_string(), vec![l.elem_ty.clone()]),
+                    Self::gc_al_list_valty(l),
+                ))
+            }
+            _ => Err(format!(
+                "GC ArrayList 构造暂不支持该源类型: {:?}",
+                src.ty
+            )),
+        }
+    }
+
+    /// `ArrayList<T>(size, { i => v })` 的 GC 版本：new + 循环 append。
+    fn gc_al_from_size_init(
+        &mut self,
+        l: &crate::chir::GcArrayListLayout,
+        size_expr: &Expr,
+        lambda_expr: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let lambda_ret_ty = match lambda_expr {
+            Expr::Lambda { return_type: Some(rt), .. } => rt.clone(),
+            _ => l.elem_ty.clone(),
+        };
+        let size = self.lower_expr_expected(size_expr, Some(&Type::Int64))?;
+        let size = self.insert_cast_if_needed(size, ValType::I64);
+        // λ 实参必须先 lower（创建闭包对象），保证 lambda_counter 与发射序一致。
+        let closure = self.lower_expr(lambda_expr)?;
+        let closure = self.insert_cast_if_needed(closure, ValType::I32);
+        let new = self.gc_al_new(l)?;
+        let list_l = self.alloc_local_typed("__gc_al_n_l".into(), Self::gc_al_list_valty(l));
+        let clo_l = self.alloc_local_typed("__gc_al_clo".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__gc_al_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__gc_al_i".into(), ValType::I64);
+        let clo_get = || CHIRExpr::new(CHIRExprKind::Local(clo_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
+        let fn_idx = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(clo_get()), offset: 0, align: 2 },
+            Type::Int32,
+            ValType::I32,
+        );
+        let call = CHIRExpr::new(
+            CHIRExprKind::CallIndirect {
+                type_idx: 0,
+                args: vec![clo_get(), i_get()],
+                callee: Box::new(fn_idx),
+            },
+            lambda_ret_ty,
+            self.gc_wasm_ty(&l.elem_ty),
+        );
+        let append = self.gc_al_append_call(self.gc_al_list_expr(list_l, l), l, call)?;
+        let incr = crate::chir::CHIRStmt::Assign {
+            target: crate::chir::CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Add,
+                    left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                },
+                Type::Int64,
+                ValType::I64,
+            ),
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(n_get()) },
+            Type::Bool,
+            ValType::I32,
+        );
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: n_l, value: size },
+            crate::chir::CHIRStmt::Let { local_idx: list_l, value: new },
+            crate::chir::CHIRStmt::Let { local_idx: clo_l, value: closure },
+            crate::chir::CHIRStmt::Let {
+                local_idx: i_l,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64),
+            },
+            crate::chir::CHIRStmt::While {
+                cond,
+                body: crate::chir::CHIRBlock { stmts: vec![crate::chir::CHIRStmt::Expr(append), incr], result: None },
+            },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts,
+                result: Some(Box::new(self.gc_al_list_expr(list_l, l))),
+            }),
+            crate::ast::Type::Struct("ArrayList".to_string(), vec![l.elem_ty.clone()]),
+            Self::gc_al_list_valty(l),
+        ))
+    }
+
+    /// GC ArrayList 的方法派发（--gc 且元素为 GC ref 的接收者）。
+    /// 2.1b-2：add/append/get/set/size/isEmpty；其余方法在 2.1b-3 补齐。
+    fn try_lower_gc_arraylist_method(
+        &mut self,
+        object: &Expr,
+        l: &crate::chir::GcArrayListLayout,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<Option<CHIRExpr>, String> {
+        let list_valty = Self::gc_al_list_valty(l);
+        let list_of = |me: &mut Self| -> Result<CHIRExpr, String> {
+            let obj = me.lower_expr(object)?;
+            Ok(me.insert_cast_if_needed(obj, list_valty))
+        };
+        match method {
+            "add" | "append" if args.len() == 1 => {
+                let obj = list_of(self)?;
+                let v = self.lower_expr_expected(&args[0], Some(&l.elem_ty))?;
+                Ok(Some(self.gc_al_append_call(obj, l, v)?))
+            }
+            "get" if args.len() == 1 => {
+                let obj = list_of(self)?;
+                let idx = self.lower_expr(&args[0])?;
+                let idx = self.insert_cast_if_needed(idx, ValType::I32);
+                // 探针环 fix#5：cjc 的 `list.get(i)` 越界/负下标返回 None，不抛异常。
+                // GC 助手 __gc_arraylist_get$T 对越界执行 unreachable trap，故在
+                // lowering 侧做 0 <= i < size 守卫，越界返回 ref.null（Option<ref>
+                // 的 None 表示）。仅元素为非空具体 ref 时启用。
+                let elem_w = self.gc_wasm_ty(&l.elem_ty);
+                let heap_idx = match elem_w {
+                    ValType::Ref(rt) => match rt.heap_type {
+                        wasm_encoder::HeapType::Concrete(i) => Some(i),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(heap_idx) = heap_idx {
+                    let obj_l = self.alloc_local_typed("__gal_get_o".into(), list_valty);
+                    let idx_l = self.alloc_local_typed("__gal_get_i".into(), ValType::I32);
+                    let obj_expr = self.gc_al_list_expr(obj_l, l);
+                    let obj_get = || obj_expr.clone();
+                    let idx_get = || CHIRExpr::new(CHIRExprKind::Local(idx_l), Type::Int32, ValType::I32);
+                    let size32 = CHIRExpr::new(
+                        CHIRExprKind::Cast {
+                            expr: Box::new(self.gc_al_size_call(obj_get(), l)?),
+                            from_ty: ValType::I64,
+                            to_ty: ValType::I32,
+                        },
+                        Type::Int32, ValType::I32,
+                    );
+                    let nonneg = CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::GtEq,
+                            left: Box::new(idx_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                        },
+                        Type::Bool, ValType::I32,
+                    );
+                    let in_range = CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Lt,
+                            left: Box::new(idx_get()),
+                            right: Box::new(size32),
+                        },
+                        Type::Bool, ValType::I32,
+                    );
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::LogicalAnd,
+                            left: Box::new(nonneg),
+                            right: Box::new(in_range),
+                        },
+                        Type::Bool, ValType::I32,
+                    );
+                    let some_raw = CHIRExpr::new(
+                        CHIRExprKind::Call {
+                            func_idx: self.self_fn("get", l)?,
+                            args: vec![obj_get(), idx_get()],
+                        },
+                        Type::Int64,
+                        self.gc_types.arraylist_elem_ret_ty(l),
+                    );
+                    let some = self.gc_al_coerce_elem(some_raw, &l.elem_ty);
+                    let some = self.insert_cast_if_needed(
+                        some,
+                        ValType::Ref(wasm_encoder::RefType {
+                            nullable: true,
+                            heap_type: wasm_encoder::HeapType::Concrete(heap_idx),
+                        }),
+                    );
+                    let none = CHIRExpr::new(
+                        CHIRExprKind::RefNull(heap_idx),
+                        l.elem_ty.clone(),
+                        ValType::Ref(wasm_encoder::RefType {
+                            nullable: true,
+                            heap_type: wasm_encoder::HeapType::Concrete(heap_idx),
+                        }),
+                    );
+                    let opt_ty = Type::Option(Box::new(l.elem_ty.clone()));
+                    let opt_wasm = ValType::Ref(wasm_encoder::RefType {
+                        nullable: true,
+                        heap_type: wasm_encoder::HeapType::Concrete(heap_idx),
+                    });
+                    let if_expr = CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(cond),
+                            then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(some)) },
+                            else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(none)) }),
+                        },
+                        opt_ty.clone(), opt_wasm.clone(),
+                    );
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Block(CHIRBlock {
+                            stmts: vec![
+                                CHIRStmt::Let { local_idx: obj_l, value: obj },
+                                CHIRStmt::Let { local_idx: idx_l, value: idx },
+                            ],
+                            result: Some(Box::new(if_expr)),
+                        }),
+                        opt_ty, opt_wasm,
+                    )));
+                }
+                Ok(Some(self.gc_al_get_call(obj, l, idx)?))
+            }
+            "set" if args.len() == 2 => {
+                let idxv = self.self_fn("set", l)?;
+                let obj = list_of(self)?;
+                let idx = self.lower_expr(&args[0])?;
+                let idx = self.insert_cast_if_needed(idx, ValType::I32);
+                let v = self.lower_expr_expected(&args[1], Some(&l.elem_ty))?;
+                let v = self.gc_al_elem_arg(v, &l.elem_ty);
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: idxv, args: vec![obj, idx, v] },
+                    crate::ast::Type::Unit,
+                    ValType::I32,
+                )))
+            }
+            "size" if args.is_empty() => {
+                let obj = list_of(self)?;
+                Ok(Some(self.gc_al_size_call(obj, l)?))
+            }
+            "isEmpty" if args.is_empty() => {
+                let obj = list_of(self)?;
+                let size = self.gc_al_size_call(obj, l)?;
+                Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(size),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int64, ValType::I64)),
+                    },
+                    crate::ast::Type::Bool,
+                    ValType::I32,
+                )))
+            }
+            "remove" if args.len() == 1 => {
+                // 探针环 fix#5：`remove(Range)` 不能按索引处理（此前 Range 指针被
+                // 当 i32 索引 → __gc_arraylist_remove 越界 unreachable）。Range
+                // 实参走 GC 区间删除：夹取端点后从 start 起逐个 remove。
+                let is_range_arg = matches!(&args[0], Expr::Range { .. })
+                    || matches!(self.expr_static_ast_ty(&args[0]), Some(crate::ast::Type::Range))
+                    || matches!(
+                        self.expr_static_ast_ty(&args[0]),
+                        Some(crate::ast::Type::Struct(n, _)) if n == "Range"
+                    )
+                    || matches!(self.type_ctx.infer_expr(&args[0]).ok(), Some(crate::ast::Type::Range));
+                if is_range_arg {
+                    return Ok(Some(self.gc_al_remove_range(object, l, &args[0])?));
+                }
+                let obj = list_of(self)?;
+                let idx = self.lower_expr(&args[0])?;
+                Ok(Some(self.gc_al_remove_call(obj, l, idx)?))
+            }
+            "clone" if args.is_empty() => Ok(Some(self.gc_al_clone(object, l)?)),
+            "contains" if args.len() == 1 => {
+                Ok(Some(self.gc_al_contains(object, l, &args[0])?))
+            }
+            "removeIf" if args.len() == 1 => {
+                Ok(Some(self.gc_al_remove_if(object, l, &args[0])?))
+            }
+            // 任务包 #4 阶段 3：map 返回新 ArrayList<U>（U 按 GC/线性分别构建）。
+            "map" if args.len() == 1 => {
+                Ok(Some(self.lower_arraylist_map(object, &l.elem_ty, &args[0])?))
+            }
+            "reverse" if args.is_empty() => Ok(Some(self.gc_al_reverse(object, l)?)),
+            "sort" if args.is_empty() => Ok(Some(self.gc_al_sort(object, l)?)),
+            "toArray" if args.is_empty() => Ok(Some(self.gc_al_to_array(object, l)?)),
+            "toString" if args.is_empty() => {
+                let obj = list_of(self)?;
+                Ok(Some(self.gc_al_to_string_gc(obj, l)?))
+            }
+            "clear" if args.is_empty() => Ok(Some(self.gc_al_clear(object, l)?)),
+            "slice" if args.len() == 1 => {
+                if let Expr::Range { start, end, inclusive, .. } = &args[0] {
+                    let end_expr: Expr = if *inclusive {
+                        Expr::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new((**end).clone()),
+                            right: Box::new(Expr::Integer(1)),
+                        }
+                    } else {
+                        (**end).clone()
+                    };
+                    return Ok(Some(self.gc_al_slice(object, l, start, &end_expr)?));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// 取助手函数索引（缺名时报错，便于定位登记/发射不一致）。
+    pub(crate) fn self_fn(&self, op: &str, l: &crate::chir::GcArrayListLayout) -> Result<u32, String> {
+        self.gc_al_fn(op, l)
+            .ok_or_else(|| format!("缺少 __gc_arraylist_{}${}", op, l.elem_name))
+    }
+
+    /// `list.remove(i)` → 删除元素并返回 T。
+    pub(crate) fn gc_al_remove_call(
+        &mut self,
+        list: CHIRExpr,
+        l: &crate::chir::GcArrayListLayout,
+        index: CHIRExpr,
+    ) -> Result<CHIRExpr, String> {
+        let idx = self.self_fn("remove", l)?;
+        let index = self.insert_cast_if_needed(index, ValType::I32);
+        let raw = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: idx, args: vec![list, index] },
+            crate::ast::Type::Int64,
+            self.gc_types.arraylist_elem_ret_ty(l),
+        );
+        Ok(self.gc_al_coerce_elem(raw, &l.elem_ty))
+    }
+
+    /// `list.remove(Range)` GC 版：夹取 [start, end) 后从 start 起逐个删除。
+    /// Range 值布局与线性路径一致（[start@0][end@8][step@16][inclusive@24]，i64）。
+    fn gc_al_remove_range(
+        &mut self,
+        object: &Expr,
+        l: &crate::chir::GcArrayListLayout,
+        range_arg: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let list_valty = Self::gc_al_list_valty(l);
+        let list = self.lower_expr(object)?;
+        let list = self.insert_cast_if_needed(list, list_valty);
+        let list_l = self.alloc_local_typed("__gal_rr_l".into(), list_valty);
+        let st_l = self.alloc_local_typed("__gal_rr_s".into(), ValType::I32);
+        let en_l = self.alloc_local_typed("__gal_rr_e".into(), ValType::I32);
+        let cnt_l = self.alloc_local_typed("__gal_rr_c".into(), ValType::I32);
+        let list_expr = self.gc_al_list_expr(list_l, l);
+        let list_get = || list_expr.clone();
+        let st_get = || CHIRExpr::new(CHIRExprKind::Local(st_l), Type::Int32, ValType::I32);
+        let en_get = || CHIRExpr::new(CHIRExprKind::Local(en_l), Type::Int32, ValType::I32);
+        let cnt_get = || CHIRExpr::new(CHIRExprKind::Local(cnt_l), Type::Int32, ValType::I32);
+        let it32 = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let i32_of = |e: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(e), from_ty: ValType::I64, to_ty: ValType::I32 },
+            Type::Int32, ValType::I32,
+        );
+        let mut stmts = vec![CHIRStmt::Let { local_idx: list_l, value: list }];
+        // 起点/终点（i64 表达式）；Range 变量需先求值到局部再读字段。
+        let (st_expr, en_expr) = match range_arg {
+            Expr::Range { start, end, inclusive, .. } => {
+                let st = self.lower_expr(start)?;
+                let st = self.insert_cast_if_needed(st, ValType::I64);
+                let en = self.lower_expr(end)?;
+                let en = self.insert_cast_if_needed(en, ValType::I64);
+                let en = if *inclusive {
+                    CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(en),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                        },
+                        Type::Int64, ValType::I64,
+                    )
+                } else { en };
+                (st, en)
+            }
+            _ => {
+                let rv = self.lower_expr(range_arg)?;
+                let rv = self.insert_cast_if_needed(rv, ValType::I32);
+                let rv_l = self.alloc_local_typed("__gal_rr_r".into(), ValType::I32);
+                let rv_get = || CHIRExpr::new(CHIRExprKind::Local(rv_l), Type::Int32, ValType::I32);
+                let load64 = |off: u32| CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(rv_get()), offset: off, align: 3 },
+                    Type::Int64, ValType::I64);
+                let incl = CHIRExpr::new(
+                    CHIRExprKind::Cast {
+                        expr: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::NotEq,
+                                left: Box::new(load64(24)),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)),
+                            },
+                            Type::Bool, ValType::I32,
+                        )),
+                        from_ty: ValType::I32, to_ty: ValType::I64,
+                    },
+                    Type::Int64, ValType::I64,
+                );
+                let en = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Add,
+                        left: Box::new(load64(8)),
+                        right: Box::new(incl),
+                    },
+                    Type::Int64, ValType::I64,
+                );
+                stmts.push(CHIRStmt::Let { local_idx: rv_l, value: rv });
+                (load64(0), en)
+            }
+        };
+        stmts.push(CHIRStmt::Let { local_idx: st_l, value: i32_of(st_expr) });
+        stmts.push(CHIRStmt::Let { local_idx: en_l, value: i32_of(en_expr) });
+        let size32 = CHIRExpr::new(
+            CHIRExprKind::Cast {
+                expr: Box::new(self.gc_al_size_call(list_get(), l)?),
+                from_ty: ValType::I64, to_ty: ValType::I32,
+            },
+            Type::Int32, ValType::I32,
+        );
+        let lt = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(a), right: Box::new(b) },
+            Type::Bool, ValType::I32);
+        // en = min(en, size)
+        stmts.push(CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Gt,
+                        left: Box::new(en_get()),
+                        right: Box::new(size32.clone()),
+                    },
+                    Type::Bool, ValType::I32)),
+                then_block: CHIRBlock {
+                    stmts: vec![CHIRStmt::Assign {
+                        target: CHIRLValue::Local(en_l), value: size32,
+                    }],
+                    result: None,
+                },
+                else_block: None,
+            },
+            Type::Unit, ValType::I32,
+        )));
+        // st = max(st, 0)
+        stmts.push(CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(lt(st_get(), it32(0))),
+                then_block: CHIRBlock {
+                    stmts: vec![CHIRStmt::Assign {
+                        target: CHIRLValue::Local(st_l), value: it32(0),
+                    }],
+                    result: None,
+                },
+                else_block: None,
+            },
+            Type::Unit, ValType::I32,
+        )));
+        // cnt = max(en - st, 0)
+        let diff = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Sub,
+                left: Box::new(en_get()),
+                right: Box::new(st_get()),
+            },
+            Type::Int32, ValType::I32,
+        );
+        stmts.push(CHIRStmt::Let { local_idx: cnt_l, value: diff });
+        stmts.push(CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(lt(cnt_get(), it32(0))),
+                then_block: CHIRBlock {
+                    stmts: vec![CHIRStmt::Assign {
+                        target: CHIRLValue::Local(cnt_l), value: it32(0),
+                    }],
+                    result: None,
+                },
+                else_block: None,
+            },
+            Type::Unit, ValType::I32,
+        )));
+        // while (cnt > 0) { remove(list, st); cnt-- }
+        let rem = self.gc_al_remove_call(list_get(), l, st_get())?;
+        stmts.push(CHIRStmt::While {
+            cond: CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Gt,
+                    left: Box::new(cnt_get()),
+                    right: Box::new(it32(0)),
+                },
+                Type::Bool, ValType::I32,
+            ),
+            body: CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Expr(rem),
+                    CHIRStmt::Assign {
+                        target: CHIRLValue::Local(cnt_l),
+                        value: CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Sub,
+                                left: Box::new(cnt_get()),
+                                right: Box::new(it32(1)),
+                            },
+                            Type::Int32, ValType::I32,
+                        ),
+                    },
+                ],
+                result: None,
+            },
+        });
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            Type::Unit, ValType::I32,
+        ))
+    }
+
+    /// `list.clone()` → 新列表。
+    fn gc_al_clone_call(
+        &mut self,
+        list: CHIRExpr,
+        l: &crate::chir::GcArrayListLayout,
+    ) -> Result<CHIRExpr, String> {
+        let idx = self.self_fn("clone", l)?;
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: idx, args: vec![list] },
+            crate::ast::Type::Struct("ArrayList".to_string(), vec![l.elem_ty.clone()]),
+            Self::gc_al_list_valty(l),
+        ))
+    }
+
+    /// 列表元素相等比较：String 按内容（`__gc_str_eq`），类/Any 按引用（`ref.eq`）。
+    fn gc_al_elem_eq(&self, a: CHIRExpr, b: CHIRExpr, elem: &crate::ast::Type) -> CHIRExpr {
+        if matches!(elem, crate::ast::Type::String) && self.gc_string() {
+            if let Some(&idx) = self.func_indices.get("__gc_str_eq") {
+                return CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: idx, args: vec![a, b] },
+                    crate::ast::Type::Bool,
+                    ValType::I32,
+                );
+            }
+        }
+        CHIRExpr::new(
+            CHIRExprKind::RefEq(Box::new(a), Box::new(b)),
+            crate::ast::Type::Bool,
+            ValType::I32,
+        )
+    }
+
+    /// `list.contains(v)`。
+    fn gc_al_contains(
+        &mut self,
+        object: &Expr,
+        l: &crate::chir::GcArrayListLayout,
+        arg: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let list = self.lower_expr(object)?;
+        let list = self.insert_cast_if_needed(list, Self::gc_al_list_valty(l));
+        let needle = self.lower_expr_expected(arg, Some(&l.elem_ty))?;
+        let needle = self.gc_al_elem_arg(needle, &l.elem_ty);
+        let elem_wasm = self.gc_wasm_ty(&l.elem_ty);
+        let list_l = self.alloc_local_typed("__gal_c_l".into(), Self::gc_al_list_valty(l));
+        let needle_l = self.alloc_local_typed("__gal_c_v".into(), elem_wasm);
+        let n_l = self.alloc_local_typed("__gal_c_n".into(), ValType::I32);
+        let i_l = self.alloc_local_typed("__gal_c_i".into(), ValType::I32);
+        let f_l = self.alloc_local_typed("__gal_c_f".into(), ValType::I32);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+        let f_get = || CHIRExpr::new(CHIRExprKind::Local(f_l), Type::Int32, ValType::I32);
+        let n_val = {
+            let s = self.gc_al_size_call(self.gc_al_list_expr(list_l, l), l)?;
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(s), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let elem_v = self.gc_al_get_call(self.gc_al_list_expr(list_l, l), l, i_get())?;
+        let eq = self.gc_al_elem_eq(
+            elem_v,
+            CHIRExpr::new(CHIRExprKind::Local(needle_l), l.elem_ty.clone(), elem_wasm),
+            &l.elem_ty,
+        );
+        let incr = CHIRStmt::Assign {
+            target: CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Add,
+                    left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                },
+                Type::Int32,
+                ValType::I32,
+            ),
+        };
+        let body = CHIRBlock {
+            stmts: vec![
+                CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(eq),
+                        then_block: CHIRBlock {
+                            stmts: vec![CHIRStmt::Assign {
+                                target: CHIRLValue::Local(f_l),
+                                value: CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32),
+                            }],
+                            result: None,
+                        },
+                        else_block: None,
+                    },
+                    Type::Unit,
+                    ValType::I32,
+                )),
+                incr,
+            ],
+            result: None,
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::LogicalAnd,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(n_get()) },
+                    Type::Bool,
+                    ValType::I32,
+                )),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Eq,
+                        left: Box::new(f_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                    },
+                    Type::Bool,
+                    ValType::I32,
+                )),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: list_l, value: list },
+            CHIRStmt::Let { local_idx: needle_l, value: needle },
+            CHIRStmt::Let { local_idx: n_l, value: n_val },
+            CHIRStmt::Let { local_idx: i_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32) },
+            CHIRStmt::Let { local_idx: f_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32) },
+            CHIRStmt::While { cond, body },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts,
+                result: Some(Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::NotEq,
+                        left: Box::new(f_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                    },
+                    Type::Bool,
+                    ValType::I32,
+                ))),
+            }),
+            Type::Bool,
+            ValType::I32,
+        ))
+    }
+
+    /// `list.removeIf(pred)`：前向压缩 + 尾部截断（get/pred/set/remove）。
+    fn gc_al_remove_if(
+        &mut self,
+        object: &Expr,
+        l: &crate::chir::GcArrayListLayout,
+        pred: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let list = self.lower_expr(object)?;
+        let list = self.insert_cast_if_needed(list, Self::gc_al_list_valty(l));
+        let lam = self.lower_expr(pred)?;
+        let lam = self.insert_cast_if_needed(lam, ValType::I32);
+        let elem_wasm = self.gc_wasm_ty(&l.elem_ty);
+        let list_l = self.alloc_local_typed("__gal_rf_l".into(), Self::gc_al_list_valty(l));
+        let lam_l = self.alloc_local_typed("__gal_rf_p".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__gal_rf_n".into(), ValType::I32);
+        let i_l = self.alloc_local_typed("__gal_rf_i".into(), ValType::I32);
+        let w_l = self.alloc_local_typed("__gal_rf_w".into(), ValType::I32);
+        let e_l = self.alloc_local_typed("__gal_rf_e".into(), elem_wasm);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+        let w_get = || CHIRExpr::new(CHIRExprKind::Local(w_l), Type::Int32, ValType::I32);
+        let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_l), Type::Int32, ValType::I32);
+        let e_get = || CHIRExpr::new(CHIRExprKind::Local(e_l), l.elem_ty.clone(), elem_wasm);
+        let n_val = {
+            let s = self.gc_al_size_call(self.gc_al_list_expr(list_l, l), l)?;
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(s), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let elem_v = self.gc_al_get_call(self.gc_al_list_expr(list_l, l), l, i_get())?;
+        let fn_idx = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+            Type::Int32,
+            ValType::I32,
+        );
+        let pred_call = CHIRExpr::new(
+            CHIRExprKind::CallIndirect {
+                type_idx: 0,
+                args: vec![lam_get(), e_get()],
+                callee: Box::new(fn_idx),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let set_idx = self.self_fn("set", l)?;
+        let set_call = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: set_idx,
+                args: vec![self.gc_al_list_expr(list_l, l), w_get(), e_get()],
+            },
+            Type::Unit,
+            ValType::I32,
+        );
+        let keep_block = CHIRBlock {
+            stmts: vec![
+                CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::NotEq,
+                                left: Box::new(w_get()),
+                                right: Box::new(i_get()),
+                            },
+                            Type::Bool,
+                            ValType::I32,
+                        )),
+                        then_block: CHIRBlock { stmts: vec![CHIRStmt::Expr(set_call)], result: None },
+                        else_block: None,
+                    },
+                    Type::Unit,
+                    ValType::I32,
+                )),
+                CHIRStmt::Assign {
+                    target: CHIRLValue::Local(w_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(w_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                        },
+                        Type::Int32,
+                        ValType::I32,
+                    ),
+                },
+            ],
+            result: None,
+        };
+        let incr = CHIRStmt::Assign {
+            target: CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Add,
+                    left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                },
+                Type::Int32,
+                ValType::I32,
+            ),
+        };
+        let body = CHIRBlock {
+            stmts: vec![
+                CHIRStmt::Let { local_idx: e_l, value: elem_v },
+                CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Eq,
+                                left: Box::new(pred_call),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                            },
+                            Type::Bool,
+                            ValType::I32,
+                        )),
+                        then_block: keep_block,
+                        else_block: None,
+                    },
+                    Type::Unit,
+                    ValType::I32,
+                )),
+                incr,
+            ],
+            result: None,
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(i_get()),
+                right: Box::new(n_get()),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        // 尾部截断：while (size > w) remove(size-1)。
+        let size32 = {
+            let s = self.gc_al_size_call(self.gc_al_list_expr(list_l, l), l)?;
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(s), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let remove_idx = self.self_fn("remove", l)?;
+        let trim_cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Gt,
+                left: Box::new(size32.clone()),
+                right: Box::new(w_get()),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let trim_body = CHIRBlock {
+            stmts: vec![CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: remove_idx,
+                    args: vec![
+                        self.gc_al_list_expr(list_l, l),
+                        CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Sub,
+                                left: Box::new(size32.clone()),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                            },
+                            Type::Int32,
+                            ValType::I32,
+                        ),
+                    ],
+                },
+                crate::ast::Type::Int64,
+                self.gc_types.arraylist_elem_ret_ty(l),
+            ))],
+            result: None,
+        };
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: list_l, value: list },
+            CHIRStmt::Let { local_idx: lam_l, value: lam },
+            CHIRStmt::Let { local_idx: n_l, value: n_val },
+            CHIRStmt::Let { local_idx: i_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32) },
+            CHIRStmt::Let { local_idx: w_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32) },
+            CHIRStmt::While { cond, body },
+            CHIRStmt::While { cond: trim_cond, body: trim_body },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            Type::Unit,
+            ValType::I32,
+        ))
+    }
+
+    /// `list.reverse()`：首尾交换（get/set 助手）。
+    fn gc_al_reverse(&mut self, object: &Expr, l: &crate::chir::GcArrayListLayout) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let list = self.lower_expr(object)?;
+        let list = self.insert_cast_if_needed(list, Self::gc_al_list_valty(l));
+        let elem_wasm = self.gc_wasm_ty(&l.elem_ty);
+        let list_l = self.alloc_local_typed("__gal_rv_l".into(), Self::gc_al_list_valty(l));
+        let n_l = self.alloc_local_typed("__gal_rv_n".into(), ValType::I32);
+        let i_l = self.alloc_local_typed("__gal_rv_i".into(), ValType::I32);
+        let j_l = self.alloc_local_typed("__gal_rv_j".into(), ValType::I32);
+        let a_l = self.alloc_local_typed("__gal_rv_a".into(), elem_wasm);
+        let b_l = self.alloc_local_typed("__gal_rv_b".into(), elem_wasm);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+        let j_get = || CHIRExpr::new(CHIRExprKind::Local(j_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+        let n_val = {
+            let s = self.gc_al_size_call(self.gc_al_list_expr(list_l, l), l)?;
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(s), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let a_v = self.gc_al_get_call(self.gc_al_list_expr(list_l, l), l, i_get())?;
+        let b_v = self.gc_al_get_call(self.gc_al_list_expr(list_l, l), l, j_get())?;
+        let set_idx = self.self_fn("set", l)?;
+        let set_i_b = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: set_idx,
+                args: vec![
+                    self.gc_al_list_expr(list_l, l),
+                    i_get(),
+                    CHIRExpr::new(CHIRExprKind::Local(b_l), l.elem_ty.clone(), elem_wasm),
+                ],
+            },
+            Type::Unit,
+            ValType::I32,
+        );
+        let set_j_a = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: set_idx,
+                args: vec![
+                    self.gc_al_list_expr(list_l, l),
+                    j_get(),
+                    CHIRExpr::new(CHIRExprKind::Local(a_l), l.elem_ty.clone(), elem_wasm),
+                ],
+            },
+            Type::Unit,
+            ValType::I32,
+        );
+        let body = CHIRBlock {
+            stmts: vec![
+                CHIRStmt::Let { local_idx: a_l, value: a_v },
+                CHIRStmt::Let { local_idx: b_l, value: b_v },
+                CHIRStmt::Expr(set_i_b),
+                CHIRStmt::Expr(set_j_a),
+                CHIRStmt::Assign {
+                    target: CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)) },
+                        Type::Int32, ValType::I32),
+                },
+                CHIRStmt::Assign {
+                    target: CHIRLValue::Local(j_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::Sub, left: Box::new(j_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)) },
+                        Type::Int32, ValType::I32),
+                },
+            ],
+            result: None,
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(j_get()) },
+            Type::Bool,
+            ValType::I32,
+        );
+        let j_init = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Sub,
+                left: Box::new(n_get()),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+            },
+            Type::Int32,
+            ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: list_l, value: list },
+            CHIRStmt::Let { local_idx: n_l, value: n_val },
+            CHIRStmt::Let { local_idx: i_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32) },
+            CHIRStmt::Let { local_idx: j_l, value: j_init },
+            CHIRStmt::While { cond, body },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            Type::Unit,
+            ValType::I32,
+        ))
+    }
+
+    /// `ArrayList<T>.clone()`（GC 版本，方法派发用）。
+    fn gc_al_clone(&mut self, object: &Expr, l: &crate::chir::GcArrayListLayout) -> Result<CHIRExpr, String> {
+        let list = self.lower_expr(object)?;
+        let list = self.insert_cast_if_needed(list, Self::gc_al_list_valty(l));
+        self.gc_al_clone_call(list, l)
+    }
+
+    /// `list.toString()` / println / 插值：`[e0, e1, ...]`。
+    pub(crate) fn gc_al_to_string_gc(
+        &mut self,
+        list: CHIRExpr,
+        l: &crate::chir::GcArrayListLayout,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let svt = self.str_val_ty();
+        let list_l = self.alloc_local_typed("__gal_ts_l".into(), Self::gc_al_list_valty(l));
+        let n_l = self.alloc_local_typed("__gal_ts_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__gal_ts_i".into(), ValType::I64);
+        let res_l = self.alloc_local_typed("__gal_ts_r".into(), svt);
+        let n_val = self.gc_al_size_call(self.gc_al_list_expr(list_l, l), l)?;
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+        let res_get = || CHIRExpr::new(CHIRExprKind::Local(res_l), Type::String, svt);
+        let lit = |s: &str| CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, svt);
+        let idx32 = CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(i_get()), from_ty: ValType::I64, to_ty: ValType::I32 },
+            Type::Int32,
+            ValType::I32,
+        );
+        let elem_v = self.gc_al_get_call(self.gc_al_list_expr(list_l, l), l, idx32)?;
+        // 元素文本化：ref 元素一律走 lower_to_str（class 无用户 toString 时得
+        // `<Name>` 占位；Any 按盒 tag 取载荷；String 恒等），避免把 ref 当 i64。
+        let piece = self.lower_to_str(elem_v);
+        let sep_if = CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Gt,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)),
+                    },
+                    Type::Bool,
+                    ValType::I32,
+                )),
+                then_block: CHIRBlock {
+                    stmts: vec![CHIRStmt::Assign {
+                        target: CHIRLValue::Local(res_l),
+                        value: self.gen_str_concat(res_get(), lit(", ")),
+                    }],
+                    result: None,
+                },
+                else_block: None,
+            },
+            Type::Unit,
+            ValType::I32,
+        ));
+        let append = CHIRStmt::Assign {
+            target: CHIRLValue::Local(res_l),
+            value: self.gen_str_concat(res_get(), piece),
+        };
+        let incr = CHIRStmt::Assign {
+            target: CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Add,
+                    left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                },
+                Type::Int64,
+                ValType::I64,
+            ),
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(n_get()) },
+            Type::Bool,
+            ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: list_l, value: list },
+            CHIRStmt::Let { local_idx: n_l, value: n_val },
+            CHIRStmt::Let { local_idx: i_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64) },
+            CHIRStmt::Let { local_idx: res_l, value: lit("[") },
+            CHIRStmt::While { cond, body: CHIRBlock { stmts: vec![sep_if, append, incr], result: None } },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts,
+                result: Some(Box::new(self.gen_str_concat(res_get(), lit("]")))),
+            }),
+            Type::String,
+            svt,
+        ))
+    }
+
+    /// `HashSet<T_ref>` GC 表示 → 插入序文本 `"[e0, e1]"`（插值/toString）。
+    /// 复用 `__gc_hashset_size$T` + `__gc_hashset_key_at$T` 迭代助手。
+    pub(crate) fn gc_hs_to_string_gc(
+        &mut self,
+        set: CHIRExpr,
+        l: &crate::chir::GcHashSetLayout,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let set_ty = Type::Struct("HashSet".to_string(), vec![l.elem_ty.clone()]);
+        let set_wasm = self.gc_wasm_ty(&set_ty);
+        let key_wasm = self.gc_wasm_ty(&l.elem_ty);
+        let size_fi = self
+            .gc_hs_fn("size", l)
+            .ok_or_else(|| format!("缺少 __gc_hashset_size${}", l.elem_name))?;
+        let key_fi = self
+            .gc_hs_fn("key_at", l)
+            .ok_or_else(|| format!("缺少 __gc_hashset_key_at${}", l.elem_name))?;
+        let svt = self.str_val_ty();
+        let set_l = self.alloc_local_typed("__ghs_ts_s".into(), set_wasm.clone());
+        let n_l = self.alloc_local_typed("__ghs_ts_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__ghs_ts_i".into(), ValType::I64);
+        let res_l = self.alloc_local_typed("__ghs_ts_r".into(), svt);
+        let set_get = || CHIRExpr::new(CHIRExprKind::Local(set_l), set_ty.clone(), set_wasm.clone());
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
+        let res_get = || CHIRExpr::new(CHIRExprKind::Local(res_l), Type::String, svt);
+        let lit = |s: &str| CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, svt);
+        let n_val = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: size_fi, args: vec![set_get()] },
+            Type::Int64, ValType::I64,
+        );
+        let idx32 = CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(i_get()), from_ty: ValType::I64, to_ty: ValType::I32 },
+            Type::Int32, ValType::I32,
+        );
+        let key_v = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: key_fi, args: vec![set_get(), idx32] },
+            l.elem_ty.clone(), key_wasm,
+        );
+        let piece = self.lower_to_str(key_v);
+        let sep_if = CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Gt,
+                        left: Box::new(i_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)),
+                    },
+                    Type::Bool, ValType::I32,
+                )),
+                then_block: CHIRBlock {
+                    stmts: vec![CHIRStmt::Assign {
+                        target: CHIRLValue::Local(res_l),
+                        value: self.gen_str_concat(res_get(), lit(", ")),
+                    }],
+                    result: None,
+                },
+                else_block: None,
+            },
+            Type::Unit, ValType::I32,
+        ));
+        let append = CHIRStmt::Assign {
+            target: CHIRLValue::Local(res_l),
+            value: self.gen_str_concat(res_get(), piece),
+        };
+        let incr = CHIRStmt::Assign {
+            target: CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Add,
+                    left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                },
+                Type::Int64, ValType::I64,
+            ),
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(n_get()) },
+            Type::Bool, ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: set_l, value: set },
+            CHIRStmt::Let { local_idx: n_l, value: n_val },
+            CHIRStmt::Let { local_idx: i_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64) },
+            CHIRStmt::Let { local_idx: res_l, value: lit("[") },
+            CHIRStmt::While { cond, body: CHIRBlock { stmts: vec![sep_if, append, incr], result: None } },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts,
+                result: Some(Box::new(self.gen_str_concat(res_get(), lit("]")))),
+            }),
+            Type::String,
+            svt,
+        ))
+    }
+
+    /// `list.slice(start..end)` → 新 GC ArrayList。
+    fn gc_al_slice(
+        &mut self,
+        object: &Expr,
+        l: &crate::chir::GcArrayListLayout,
+        start: &Expr,
+        end: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let list = self.lower_expr(object)?;
+        let list = self.insert_cast_if_needed(list, Self::gc_al_list_valty(l));
+        let start_v = self.lower_expr(start)?;
+        let start_v = self.insert_cast_if_needed(start_v, ValType::I64);
+        let end_v = self.lower_expr(end)?;
+        let end_v = self.insert_cast_if_needed(end_v, ValType::I64);
+        let new = self.gc_al_new(l)?;
+        let src_l = self.alloc_local_typed("__gal_sl_s".into(), Self::gc_al_list_valty(l));
+        let dst_l = self.alloc_local_typed("__gal_sl_d".into(), Self::gc_al_list_valty(l));
+        let s_l = self.alloc_local_typed("__gal_sl_a".into(), ValType::I64);
+        let e_l = self.alloc_local_typed("__gal_sl_b".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__gal_sl_i".into(), ValType::I64);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
+        let e_get = || CHIRExpr::new(CHIRExprKind::Local(e_l), Type::Int64, ValType::I64);
+        let idx32 = CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(i_get()), from_ty: ValType::I64, to_ty: ValType::I32 },
+            Type::Int32,
+            ValType::I32,
+        );
+        let elem_v = self.gc_al_get_call(self.gc_al_list_expr(src_l, l), l, idx32)?;
+        let append = self.gc_al_append_call(self.gc_al_list_expr(dst_l, l), l, elem_v)?;
+        let incr = CHIRStmt::Assign {
+            target: CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)) },
+                Type::Int64, ValType::I64),
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(e_get()) },
+            Type::Bool,
+            ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: src_l, value: list },
+            CHIRStmt::Let { local_idx: dst_l, value: new },
+            CHIRStmt::Let { local_idx: s_l, value: start_v },
+            CHIRStmt::Let { local_idx: e_l, value: end_v },
+            CHIRStmt::Let {
+                local_idx: i_l,
+                value: CHIRExpr::new(CHIRExprKind::Local(s_l), Type::Int64, ValType::I64),
+            },
+            CHIRStmt::While {
+                cond,
+                body: CHIRBlock { stmts: vec![CHIRStmt::Expr(append), incr], result: None },
+            },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts,
+                result: Some(Box::new(self.gc_al_list_expr(dst_l, l))),
+            }),
+            Type::Struct("ArrayList".to_string(), vec![l.elem_ty.clone()]),
+            Self::gc_al_list_valty(l),
+        ))
+    }
+
+    /// `list.toArray()` → 新 GC Array<T>（仅元素类型有 GC array 表示时）。
+    fn gc_al_to_array(&mut self, object: &Expr, l: &crate::chir::GcArrayListLayout) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let arr_ty = Type::Array(Box::new(l.elem_ty.clone()));
+        let arr_wasm = self.gc_wasm_ty(&arr_ty);
+        if !matches!(arr_wasm, ValType::Ref(_)) {
+            return Err(format!(
+                "ArrayList<{}>.toArray(): 元素数组无 GC 表示",
+                l.elem_name
+            ));
+        }
+        let list = self.lower_expr(object)?;
+        let list = self.insert_cast_if_needed(list, Self::gc_al_list_valty(l));
+        let elem_wasm = self.gc_wasm_ty(&l.elem_ty);
+        let list_l = self.alloc_local_typed("__gal_ta_l".into(), Self::gc_al_list_valty(l));
+        let n_l = self.alloc_local_typed("__gal_ta_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__gal_ta_i".into(), ValType::I64);
+        let arr_l = self.alloc_local_typed("__gal_ta_a".into(), arr_wasm);
+        let n_val = self.gc_al_size_call(self.gc_al_list_expr(list_l, l), l)?;
+        let new_arr = self.make_array_new(
+            CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64),
+            &arr_ty,
+            elem_wasm,
+            "gal_ta",
+        );
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
+        let idx32 = CHIRExpr::new(
+            CHIRExprKind::Cast { expr: Box::new(i_get()), from_ty: ValType::I64, to_ty: ValType::I32 },
+            Type::Int32,
+            ValType::I32,
+        );
+        let elem_v = self.gc_al_get_call(self.gc_al_list_expr(list_l, l), l, idx32)?;
+        let set = CHIRStmt::Expr(CHIRExpr::new(
+            CHIRExprKind::ArraySet {
+                array: Box::new(CHIRExpr::new(CHIRExprKind::Local(arr_l), arr_ty.clone(), arr_wasm)),
+                index: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Cast { expr: Box::new(i_get()), from_ty: ValType::I64, to_ty: ValType::I32 },
+                    Type::Int32,
+                    ValType::I32,
+                )),
+                value: Box::new(elem_v),
+            },
+            Type::Unit,
+            ValType::I32,
+        ));
+        let incr = CHIRStmt::Assign {
+            target: CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)) },
+                Type::Int64, ValType::I64),
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64)) },
+            Type::Bool,
+            ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: list_l, value: list },
+            CHIRStmt::Let { local_idx: n_l, value: n_val },
+            CHIRStmt::Let { local_idx: arr_l, value: new_arr },
+            CHIRStmt::Let { local_idx: i_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64) },
+            CHIRStmt::While { cond, body: CHIRBlock { stmts: vec![set, incr], result: None } },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts,
+                result: Some(Box::new(CHIRExpr::new(CHIRExprKind::Local(arr_l), arr_ty, arr_wasm))),
+            }),
+            Type::Array(Box::new(l.elem_ty.clone())),
+            arr_wasm,
+        ))
+    }
+
+    /// `list.sort()`：仅 String 元素（`__gc_str_compare` 冒泡排序）。
+    fn gc_al_sort(&mut self, object: &Expr, l: &crate::chir::GcArrayListLayout) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let cmp_idx = match self.func_indices.get("__gc_str_compare").copied() {
+            Some(i) if matches!(l.elem_ty, Type::String) => i,
+            _ => {
+                return Err(format!(
+                    "ArrayList<{}>.sort(): --gc 下仅支持 String 元素",
+                    l.elem_name
+                ))
+            }
+        };
+        let list = self.lower_expr(object)?;
+        let list = self.insert_cast_if_needed(list, Self::gc_al_list_valty(l));
+        let elem_wasm = self.gc_wasm_ty(&l.elem_ty);
+        let list_l = self.alloc_local_typed("__gal_so_l".into(), Self::gc_al_list_valty(l));
+        let n_l = self.alloc_local_typed("__gal_so_n".into(), ValType::I32);
+        let i_l = self.alloc_local_typed("__gal_so_i".into(), ValType::I32);
+        let j_l = self.alloc_local_typed("__gal_so_j".into(), ValType::I32);
+        let a_l = self.alloc_local_typed("__gal_so_a".into(), elem_wasm);
+        let b_l = self.alloc_local_typed("__gal_so_b".into(), elem_wasm);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+        let j_get = || CHIRExpr::new(CHIRExprKind::Local(j_l), Type::Int32, ValType::I32);
+        let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32);
+        let n_val = {
+            let s = self.gc_al_size_call(self.gc_al_list_expr(list_l, l), l)?;
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(s), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let a_v = self.gc_al_get_call(self.gc_al_list_expr(list_l, l), l, j_get())?;
+        let b_v = {
+            let j1 = CHIRExpr::new(
+                CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(j_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)) },
+                Type::Int32, ValType::I32);
+            self.gc_al_get_call(self.gc_al_list_expr(list_l, l), l, j1)?
+        };
+        let set_idx = self.self_fn("set", l)?;
+        let cmp = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: cmp_idx,
+                args: vec![
+                    CHIRExpr::new(CHIRExprKind::Local(a_l), l.elem_ty.clone(), elem_wasm),
+                    CHIRExpr::new(CHIRExprKind::Local(b_l), l.elem_ty.clone(), elem_wasm),
+                ],
+            },
+            Type::Int32,
+            ValType::I32,
+        );
+        let swap = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Gt, left: Box::new(cmp),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)) },
+                    Type::Bool, ValType::I32,
+                )),
+                then_block: CHIRBlock {
+                    stmts: vec![
+                        CHIRStmt::Expr(CHIRExpr::new(
+                            CHIRExprKind::Call {
+                                func_idx: set_idx,
+                                args: vec![
+                                    self.gc_al_list_expr(list_l, l),
+                                    j_get(),
+                                    CHIRExpr::new(CHIRExprKind::Local(b_l), l.elem_ty.clone(), elem_wasm),
+                                ],
+                            },
+                            Type::Unit, ValType::I32,
+                        )),
+                        CHIRStmt::Expr(CHIRExpr::new(
+                            CHIRExprKind::Call {
+                                func_idx: set_idx,
+                                args: vec![
+                                    self.gc_al_list_expr(list_l, l),
+                                    CHIRExpr::new(
+                                        CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(j_get()),
+                                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)) },
+                                        Type::Int32, ValType::I32),
+                                    CHIRExpr::new(CHIRExprKind::Local(a_l), l.elem_ty.clone(), elem_wasm),
+                                ],
+                            },
+                            Type::Unit, ValType::I32,
+                        )),
+                    ],
+                    result: None,
+                },
+                else_block: None,
+            },
+            Type::Unit,
+            ValType::I32,
+        );
+        // 内层 j：0 .. n-i-1；外层 i：0 .. n-1。
+        let inner_cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(j_get()),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)) },
+                    Type::Int32, ValType::I32,
+                )),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::Sub, left: Box::new(n_get()), right: Box::new(i_get()) },
+                    Type::Int32, ValType::I32,
+                )),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let inner_body = CHIRBlock {
+            stmts: vec![
+                CHIRStmt::Let { local_idx: a_l, value: a_v },
+                CHIRStmt::Let { local_idx: b_l, value: b_v },
+                CHIRStmt::Expr(swap),
+                CHIRStmt::Assign {
+                    target: CHIRLValue::Local(j_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(j_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)) },
+                        Type::Int32, ValType::I32),
+                },
+            ],
+            result: None,
+        };
+        let outer_body = CHIRBlock {
+            stmts: vec![
+                CHIRStmt::Let { local_idx: j_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32) },
+                CHIRStmt::While { cond: inner_cond, body: inner_body },
+                CHIRStmt::Assign {
+                    target: CHIRLValue::Local(i_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::Add, left: Box::new(i_get()),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)) },
+                        Type::Int32, ValType::I32),
+                },
+            ],
+            result: None,
+        };
+        let outer_cond = CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Lt, left: Box::new(i_get()), right: Box::new(n_get()) },
+            Type::Bool,
+            ValType::I32,
+        );
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: list_l, value: list },
+            CHIRStmt::Let { local_idx: n_l, value: n_val },
+            CHIRStmt::Let { local_idx: i_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32) },
+            CHIRStmt::While { cond: outer_cond, body: outer_body },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            Type::Unit,
+            ValType::I32,
+        ))
+    }
+
+    /// `list.clear()`：反复 remove(size-1) 清空（GC 下无独立 clear 助手）。
+    fn gc_al_clear(&mut self, object: &Expr, l: &crate::chir::GcArrayListLayout) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let list = self.lower_expr(object)?;
+        let list = self.insert_cast_if_needed(list, Self::gc_al_list_valty(l));
+        let list_l = self.alloc_local_typed("__gal_cl_l".into(), Self::gc_al_list_valty(l));
+        let remove_idx = self.self_fn("remove", l)?;
+        let size32 = {
+            let s = self.gc_al_size_call(self.gc_al_list_expr(list_l, l), l)?;
+            CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(s), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Gt,
+                left: Box::new(size32.clone()),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let idx = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Sub,
+                left: Box::new(size32.clone()),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+            },
+            Type::Int32,
+            ValType::I32,
+        );
+        let rm = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: remove_idx, args: vec![self.gc_al_list_expr(list_l, l), idx] },
+            Type::Int64,
+            self.gc_types.arraylist_elem_ret_ty(l),
+        );
+        let body = CHIRBlock { stmts: vec![CHIRStmt::Expr(rm)], result: None };
+        let stmts = vec![
+            CHIRStmt::Let { local_idx: list_l, value: list },
+            CHIRStmt::While { cond, body },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: None }),
+            Type::Unit,
+            ValType::I32,
+        ))
+    }
+
+    /// `list.first` / `list.last` → `Option<T>`（GC 可空 ref 表示）。
+    fn gc_al_first_last(
+        &mut self,
+        object: &Expr,
+        l: &crate::chir::GcArrayListLayout,
+        is_first: bool,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        let opt_ty = Type::Option(Box::new(l.elem_ty.clone()));
+        let opt_wasm = self.gc_wasm_ty(&opt_ty);
+        let heap = match opt_wasm {
+            ValType::Ref(rt) => match rt.heap_type {
+                wasm_encoder::HeapType::Concrete(h) => h,
+                _ => return Err(format!("ArrayList<{}>.first/last: Option 非 GC 表示", l.elem_name)),
+            },
+            _ => return Err(format!("ArrayList<{}>.first/last: Option 非 GC 表示", l.elem_name)),
+        };
+        let list = self.lower_expr(object)?;
+        let list = self.insert_cast_if_needed(list, Self::gc_al_list_valty(l));
+        let list_l = self.alloc_local_typed("__gal_fl_l".into(), Self::gc_al_list_valty(l));
+        let n_l = self.alloc_local_typed("__gal_fl_n".into(), ValType::I64);
+        let n_val = self.gc_al_size_call(self.gc_al_list_expr(list_l, l), l)?;
+        let idx = if is_first {
+            CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)
+        } else {
+            CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Sub,
+                            left: Box::new(CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64)),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                        },
+                        Type::Int64,
+                        ValType::I64,
+                    )),
+                    from_ty: ValType::I64,
+                    to_ty: ValType::I32,
+                },
+                Type::Int32,
+                ValType::I32,
+            )
+        };
+        let some_v = self.gc_al_get_call(self.gc_al_list_expr(list_l, l), l, idx)?;
+        let some_v = self.insert_cast_if_needed(some_v, opt_wasm);
+        let none_v = CHIRExpr::new(CHIRExprKind::RefNull(heap), opt_ty.clone(), opt_wasm);
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Gt,
+                left: Box::new(CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64)),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let if_expr = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(some_v)) },
+                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(none_v)) }),
+            },
+            opt_ty.clone(),
+            opt_wasm,
+        );
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock {
+                stmts: vec![
+                    CHIRStmt::Let { local_idx: list_l, value: list },
+                    CHIRStmt::Let { local_idx: n_l, value: n_val },
+                ],
+                result: Some(Box::new(if_expr)),
+            }),
+            opt_ty,
+            opt_wasm,
+        ))
     }
 
     /// w79b（D6）：`ArrayList<T>(size, { i => init })` 构造（size, initElement）。
@@ -27877,6 +33943,218 @@ impl<'a> LoweringContext<'a> {
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(dst_get())) }),
             Type::Struct(head, vec![elem_ty.clone()]), ValType::I32,
         )))
+    }
+
+    /// 任务包 #4 阶段 3：`list.map(λ)` → 新 `ArrayList<U>`。
+    /// 实现为 `new` + 逐元素 `λ(get(src,i))` + `append`。源/目标各自按表示选择
+    /// 助手：GC `ArrayList<T_ref>` 走 `__gc_arraylist_*`（元素 anyref），线性
+    /// `ArrayList<U>` 走 `__arraylist_new/append/get`（i64 槽）。U 为 GC ref 但该
+    /// `ArrayList<U>` 族未登记时返回 Err（需显式标注结果类型，方可进入 GcTypeMap）。
+    fn lower_arraylist_map(
+        &mut self,
+        object: &Expr,
+        src_elem: &crate::ast::Type,
+        lambda: &Expr,
+    ) -> Result<CHIRExpr, String> {
+        use crate::ast::Type;
+        // λ 形参/返回类型：形参优先注解，否则取源元素类型；返回类型由 λ 体推断
+        // （--gc 下 resolve_method_param_ast_tys 已把 λ 形参注入为元素类型）。
+        let (lam_param_ty, lam_ret_ty) = match lambda {
+            Expr::Lambda { params, param_annotated, .. } => {
+                // 只有显式注解的形参类型可用；未注解形参的 Type 只是占位，
+                // 实际取源元素类型（--gc 注入路径已按元素类型合成 λ）。
+                let p = params
+                    .first()
+                    .zip(param_annotated.first())
+                    .and_then(|((_, t), ann)| if *ann { Some(t.clone()) } else { None })
+                    .filter(|t| !matches!(t, Type::Unit | Type::Nothing | Type::TypeParam(_)))
+                    .unwrap_or_else(|| src_elem.clone());
+                let r = self
+                    .infer_lambda_ret_with_param(lambda, &p)
+                    .unwrap_or_else(|| p.clone());
+                (p, r)
+            }
+            _ => (src_elem.clone(), src_elem.clone()),
+        };
+        let lam_param_wasm = match &lam_param_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
+        let lam_ret_wasm = match &lam_ret_ty {
+            Type::Unit | Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
+        let src_ty = Type::Struct("ArrayList".to_string(), vec![src_elem.clone()]);
+        let out_ty = Type::Struct("ArrayList".to_string(), vec![lam_ret_ty.clone()]);
+        let src_gc = self.gc_al_layout(&src_ty);
+        let out_gc = self.gc_al_layout(&out_ty);
+        if matches!(lam_ret_wasm, ValType::Ref(_)) && out_gc.is_none() {
+            return Err(format!(
+                "ArrayList.map: 结果元素 {:?} 的 GC ArrayList 未登记（请显式标注 `ArrayList<...>` 结果类型）",
+                lam_ret_ty
+            ));
+        }
+
+        let src_val = self.lower_expr(object)?;
+        let lam_val = self.lower_expr(lambda)?;
+        let lam_val = self.insert_cast_if_needed(lam_val, ValType::I32);
+        let lam_l = self.alloc_local_typed("__alm_fn".into(), ValType::I32);
+        let n_l = self.alloc_local_typed("__alm_n".into(), ValType::I32);
+        let i_l = self.alloc_local_typed("__alm_i".into(), ValType::I32);
+        let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_l), Type::Int32, ValType::I32);
+        let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int32, ValType::I32);
+        let fn_idx = CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+            Type::Int32,
+            ValType::I32,
+        );
+
+        // 源：取长度与逐元素读取表达式。
+        let (src_init, n_init, get_elem) = if let Some(l) = &src_gc {
+            let sv = self.insert_cast_if_needed(src_val, Self::gc_al_list_valty(l));
+            let src_l = self.alloc_local_typed("__alm_src".into(), Self::gc_al_list_valty(l));
+            let src_init = CHIRStmt::Let { local_idx: src_l, value: sv };
+            let n_val = self.gc_al_size_call(self.gc_al_list_expr(src_l, l), l)?;
+            let n_i32 = CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(n_val), from_ty: ValType::I64, to_ty: ValType::I32 },
+                Type::Int32,
+                ValType::I32,
+            );
+            let n_init = CHIRStmt::Let { local_idx: n_l, value: n_i32 };
+            let mut get = self.gc_al_get_call(self.gc_al_list_expr(src_l, l), l, i_get())?;
+            get = self.insert_cast_if_needed(get, lam_param_wasm);
+            (src_init, n_init, get)
+        } else {
+            let sv = self.insert_cast_if_needed(src_val, ValType::I32);
+            let src_l = self.alloc_local_typed("__alm_src".into(), ValType::I32);
+            let src_init = CHIRStmt::Let { local_idx: src_l, value: sv };
+            let len = CHIRExpr::new(
+                CHIRExprKind::Load {
+                    ptr: Box::new(CHIRExpr::new(CHIRExprKind::Local(src_l), Type::Int32, ValType::I32)),
+                    offset: 0,
+                    align: 2,
+                },
+                Type::Int32,
+                ValType::I32,
+            );
+            let n_init = CHIRStmt::Let { local_idx: n_l, value: len };
+            let get_idx = *self
+                .func_indices
+                .get("__arraylist_get")
+                .ok_or_else(|| "ArrayList.map: 缺少 __arraylist_get".to_string())?;
+            let idx_i64 = CHIRExpr::new(
+                CHIRExprKind::Cast { expr: Box::new(i_get()), from_ty: ValType::I32, to_ty: ValType::I64 },
+                Type::Int64,
+                ValType::I64,
+            );
+            let raw = CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: get_idx,
+                    args: vec![
+                        CHIRExpr::new(CHIRExprKind::Local(src_l), Type::Int32, ValType::I32),
+                        idx_i64,
+                    ],
+                },
+                Type::Int64,
+                ValType::I64,
+            );
+            let get = self.insert_cast_if_needed(raw, lam_param_wasm);
+            (src_init, n_init, get)
+        };
+
+        // 目标：new 空表 + append 语句 + 结果表达式。
+        let (out_new, out_l, out_valty) = if let Some(lo) = &out_gc {
+            let out_new = self.gc_al_new(lo)?;
+            let out_l = self.alloc_local_typed("__alm_out".into(), Self::gc_al_list_valty(lo));
+            (out_new, out_l, Self::gc_al_list_valty(lo))
+        } else {
+            let new_idx = *self
+                .func_indices
+                .get("__arraylist_new")
+                .ok_or_else(|| "ArrayList.map: 缺少 __arraylist_new".to_string())?;
+            let out_new = CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: new_idx, args: vec![] },
+                Type::Int32,
+                ValType::I32,
+            );
+            let out_l = self.alloc_local_typed("__alm_out".into(), ValType::I32);
+            (out_new, out_l, ValType::I32)
+        };
+        let out_get = || CHIRExpr::new(CHIRExprKind::Local(out_l), out_ty.clone(), out_valty);
+
+        // λ(元素) 调用。
+        let call = CHIRExpr::new(
+            CHIRExprKind::CallIndirect {
+                type_idx: 0,
+                args: vec![lam_get(), get_elem],
+                callee: Box::new(fn_idx),
+            },
+            lam_ret_ty.clone(),
+            lam_ret_wasm,
+        );
+        // append 目标。
+        let append_expr = if let Some(lo) = &out_gc {
+            self.gc_al_append_call(out_get(), lo, call)?
+        } else {
+            let append_idx = *self
+                .func_indices
+                .get("__arraylist_append")
+                .ok_or_else(|| "ArrayList.map: 缺少 __arraylist_append".to_string())?;
+            let val = self.coerce_value_to_any(call, Some(&lam_ret_ty));
+            let slot = if matches!(lam_ret_wasm, ValType::F32 | ValType::F64) {
+                self.float_value_to_i64_slot(val)
+            } else {
+                self.insert_cast_if_needed(val, ValType::I64)
+            };
+            CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: append_idx, args: vec![out_get(), slot] },
+                Type::Unit,
+                ValType::I32,
+            )
+        };
+        let append_stmt = CHIRStmt::Expr(append_expr);
+        let out_expr = out_get();
+
+        let incr = CHIRStmt::Assign {
+            target: CHIRLValue::Local(i_l),
+            value: CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Add,
+                    left: Box::new(i_get()),
+                    right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                },
+                Type::Int32,
+                ValType::I32,
+            ),
+        };
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(i_get()),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int32, ValType::I32)),
+            },
+            Type::Bool,
+            ValType::I32,
+        );
+        let stmts = vec![
+            src_init,
+            CHIRStmt::Let { local_idx: lam_l, value: lam_val },
+            n_init,
+            CHIRStmt::Let { local_idx: out_l, value: out_new },
+            CHIRStmt::Let {
+                local_idx: i_l,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32),
+            },
+            CHIRStmt::While {
+                cond,
+                body: CHIRBlock { stmts: vec![append_stmt, incr], result: None },
+            },
+        ];
+        Ok(CHIRExpr::new(
+            CHIRExprKind::Block(CHIRBlock { stmts, result: Some(Box::new(out_expr)) }),
+            out_ty.clone(),
+            out_valty,
+        ))
     }
 
     /// w148c：按指定容量构造 ArrayList 头（`[len@0=0][cap@4][data@8][modCount@12=0]`）。
@@ -30072,6 +36350,79 @@ impl<'a> LoweringContext<'a> {
     /// Array.first / Array.last → Option<elem>（空数组为 None）。
     fn lower_array_first_last(&mut self, object: &Expr, elem_ty: &crate::ast::Type, is_first: bool) -> Result<CHIRExpr, String> {
         use crate::ast::Type;
+        // 阶段 6（6b-1）：GC array（`Array<String>` 的 `$GArr$Str`）→
+        // array.len/array.get，Option<String> 用可空 `$Str` ref（None = ref.null）。
+        if matches!(elem_ty, Type::String) {
+            let obj_ty = self.expr_static_ast_ty(object)
+                .or_else(|| self.type_ctx.infer_expr(object).ok());
+            if let Some(t) = &obj_ty {
+                if self.gc_types.array_index_of(t).is_some() {
+                    if let Some(sidx) = self.gc_types.string_type_index {
+                        let obj = self.lower_expr(object)?;
+                        let arr_wasm = obj.wasm_ty;
+                        let arr_l = self.alloc_local_typed("__alf_gc".into(), arr_wasm);
+                        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), t.clone(), arr_wasm);
+                        let len_i32 = CHIRExpr::new(
+                            CHIRExprKind::ArrayLen(Box::new(arr_get())),
+                            Type::Int32, ValType::I32,
+                        );
+                        let cond = CHIRExpr::new(
+                            CHIRExprKind::Binary {
+                                op: crate::ast::BinOp::Gt,
+                                left: Box::new(len_i32.clone()),
+                                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                            },
+                            Type::Bool, ValType::I32,
+                        );
+                        let idx_i64 = if is_first {
+                            CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64)
+                        } else {
+                            CHIRExpr::new(
+                                CHIRExprKind::Cast {
+                                    expr: Box::new(CHIRExpr::new(
+                                        CHIRExprKind::Binary {
+                                            op: crate::ast::BinOp::Sub,
+                                            left: Box::new(len_i32),
+                                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                                        },
+                                        Type::Int32, ValType::I32,
+                                    )),
+                                    from_ty: ValType::I32, to_ty: ValType::I64,
+                                },
+                                Type::Int64, ValType::I64,
+                            )
+                        };
+                        let opt_ty = Type::Option(Box::new(Type::String));
+                        let opt_wasm = ValType::Ref(wasm_encoder::RefType {
+                            nullable: true,
+                            heap_type: wasm_encoder::HeapType::Concrete(sidx),
+                        });
+                        // 元素存储为 `(ref null $Str)`，array.get 直接得到可空 ref，
+                        // 与 Option<String> 的 GC 表示一致（Some=非空 ref，None=null）。
+                        let some = CHIRExpr::new(
+                            CHIRExprKind::ArrayGet { array: Box::new(arr_get()), index: Box::new(idx_i64) },
+                            Type::String,
+                            opt_wasm,
+                        );
+                        let none = CHIRExpr::new(CHIRExprKind::RefNull(sidx), opt_ty.clone(), opt_wasm);
+                        return Ok(CHIRExpr::new(
+                            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                stmts: vec![crate::chir::CHIRStmt::Let { local_idx: arr_l, value: obj }],
+                                result: Some(Box::new(CHIRExpr::new(
+                                    CHIRExprKind::If {
+                                        cond: Box::new(cond),
+                                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(some)) },
+                                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(none)) }),
+                                    },
+                                    opt_ty, opt_wasm,
+                                ))),
+                            }),
+                            Type::Option(Box::new(Type::String)), opt_wasm,
+                        ));
+                    }
+                }
+            }
+        }
         let elem_wasm = match elem_ty {
             Type::Unit | Type::Nothing => ValType::I32,
             t => t.to_wasm(),
@@ -32799,16 +39150,24 @@ impl<'a> LoweringContext<'a> {
         use crate::ast::Type;
         let obj = self.lower_expr(object)?;
         let obj = self.insert_cast_if_needed(obj, ValType::I32);
-        Ok(CHIRExpr::new(
+        let lin = CHIRExpr::new(
             CHIRExprKind::Load { ptr: Box::new(obj), offset: 0, align: 2 },
             Type::String, ValType::I32,
-        ))
+        );
+        // fix#4：StringBuilder 内部串是线性指针；--gc 下 String 为 GC ref，
+        // 须经 `__gc_linear_to_str` 桥接（此前直接返回 i32，Return/插值要求 ref）。
+        Ok(if self.gc_string() { self.gc_wrap_str(lin) } else { lin })
     }
 
     /// Collection 的 ToString 语义：ArrayList / HashSet 输出 "[e0, e1, ...]"（元素 ToString）。
     fn lower_collection_to_string(&mut self, obj: CHIRExpr, kind: &str, elem_ty: &crate::ast::Type) -> CHIRExpr {
         use crate::ast::Type;
-        let concat_idx = match self.func_indices.get("__str_concat").copied() {
+        // --gc：String 为 GC array，元素文本化（lower_to_string）返回 GC 串；拼接/
+        // 字面量/结果槽必须同用 GC 串助手与 GC 串类型，否则线性 __str_concat 与
+        // GC ref 混用（非法 wasm 或把 ref 当线性指针读出垃圾）。
+        let svt = self.str_val_ty();
+        let concat_name = if self.gc_string() { "__gc_str_concat" } else { "__str_concat" };
+        let concat_idx = match self.func_indices.get(concat_name).copied() {
             Some(i) => i,
             None => return obj,
         };
@@ -32820,12 +39179,12 @@ impl<'a> LoweringContext<'a> {
         let i_l = self.alloc_local_typed("__cts_i".into(), ValType::I64);
         let cnt_l = self.alloc_local_typed("__cts_cnt".into(), ValType::I64);
         let lim_l = self.alloc_local_typed("__cts_lim".into(), ValType::I64);
-        let res_l = self.alloc_local_typed("__cts_res".into(), ValType::I32);
+        let res_l = self.alloc_local_typed("__cts_res".into(), svt);
         let obj_get = || CHIRExpr::new(CHIRExprKind::Local(obj_l), Type::Int32, ValType::I32);
         let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
         let cnt_get = || CHIRExpr::new(CHIRExprKind::Local(cnt_l), Type::Int64, ValType::I64);
         let lim_get = || CHIRExpr::new(CHIRExprKind::Local(lim_l), Type::Int64, ValType::I64);
-        let res_get = || CHIRExpr::new(CHIRExprKind::Local(res_l), Type::String, ValType::I32);
+        let res_get = || CHIRExpr::new(CHIRExprKind::Local(res_l), Type::String, svt);
         let i32_of = |e: CHIRExpr| CHIRExpr::new(
             CHIRExprKind::Cast { expr: Box::new(e), from_ty: ValType::I64, to_ty: ValType::I32 },
             Type::Int32, ValType::I32,
@@ -32840,7 +39199,7 @@ impl<'a> LoweringContext<'a> {
         );
         let concat = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
             CHIRExprKind::Call { func_idx: concat_idx, args: vec![a, b] },
-            Type::String, ValType::I32,
+            Type::String, svt,
         );
         // lim = kind == ArrayList ? *(i32*)obj : *(i32*)(obj+4)
         let lim_expr = if kind == "ArrayList" {
@@ -32871,7 +39230,7 @@ impl<'a> LoweringContext<'a> {
                     then_block: crate::chir::CHIRBlock {
                         stmts: vec![crate::chir::CHIRStmt::Assign {
                             target: crate::chir::CHIRLValue::Local(res_l),
-                            value: concat(res_get(), CHIRExpr::new(CHIRExprKind::String(", ".into()), Type::String, ValType::I32)),
+                            value: concat(res_get(), CHIRExpr::new(CHIRExprKind::String(", ".into()), Type::String, svt)),
                         }],
                         result: None,
                     },
@@ -32988,7 +39347,7 @@ impl<'a> LoweringContext<'a> {
                     then_block: crate::chir::CHIRBlock {
                         stmts: vec![crate::chir::CHIRStmt::Assign {
                             target: crate::chir::CHIRLValue::Local(res_l),
-                            value: concat(res_get(), CHIRExpr::new(CHIRExprKind::String(", ".into()), Type::String, ValType::I32)),
+                            value: concat(res_get(), CHIRExpr::new(CHIRExprKind::String(", ".into()), Type::String, svt)),
                         }],
                         result: None,
                     },
@@ -33034,20 +39393,20 @@ impl<'a> LoweringContext<'a> {
         };
         let close = crate::chir::CHIRStmt::Assign {
             target: crate::chir::CHIRLValue::Local(res_l),
-            value: concat(res_get(), CHIRExpr::new(CHIRExprKind::String("]".into()), Type::String, ValType::I32)),
+            value: concat(res_get(), CHIRExpr::new(CHIRExprKind::String("]".into()), Type::String, svt)),
         };
         let stmts = vec![
             crate::chir::CHIRStmt::Let { local_idx: obj_l, value: self.insert_cast_if_needed(obj, ValType::I32) },
             crate::chir::CHIRStmt::Let { local_idx: lim_l, value: lim_expr },
             crate::chir::CHIRStmt::Let { local_idx: i_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64) },
             crate::chir::CHIRStmt::Let { local_idx: cnt_l, value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64) },
-            crate::chir::CHIRStmt::Let { local_idx: res_l, value: CHIRExpr::new(CHIRExprKind::String("[".into()), Type::String, ValType::I32) },
+            crate::chir::CHIRStmt::Let { local_idx: res_l, value: CHIRExpr::new(CHIRExprKind::String("[".into()), Type::String, svt) },
             crate::chir::CHIRStmt::While { cond, body },
             close,
         ];
         CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(res_get())) }),
-            Type::String, ValType::I32,
+            Type::String, svt,
         )
     }
 
@@ -33887,10 +40246,16 @@ impl<'a> LoweringContext<'a> {
         k_ty: &Type,
         v_ty: &Type,
     ) -> CHIRExpr {
-        let concat_idx = match self.func_indices.get("__str_concat").copied() {
+        // w232a：--gc 下 String 为 GC array i8 ref，拼接/字面量/结果槽须用
+        // GC 串助手与 GC 串类型，否则线性 __str_concat 与 ref 混用（非法 wasm：
+        // expected (ref null $type), found i32）。线性模式 svt==i32 不变。
+        let concat_name = if self.gc_string() { "__gc_str_concat" } else { "__str_concat" };
+        let concat_idx = match self.func_indices.get(concat_name).copied() {
             Some(i) => i,
             None => return obj,
         };
+        let svt = self.str_val_ty();
+        let gc = self.gc_string();
         let (mode, stride, elem_ty) = if pair {
             (2i64, 4i64, Type::Tuple(vec![k_ty.clone(), v_ty.clone()]))
         } else {
@@ -33903,12 +40268,15 @@ impl<'a> LoweringContext<'a> {
         let arr_l = self.alloc_local_typed("__tms_arr".into(), ValType::I32);
         let n_l = self.alloc_local_typed("__tms_n".into(), ValType::I64);
         let i_l = self.alloc_local_typed("__tms_i".into(), ValType::I64);
-        let res_l = self.alloc_local_typed("__tms_res".into(), ValType::I32);
+        let res_l = self.alloc_local_typed("__tms_res".into(), svt.clone());
         let elem_l = self.alloc_local_typed("__tms_e".into(), ValType::I32);
         let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), Type::Int32, ValType::I32);
         let n_get = || CHIRExpr::new(CHIRExprKind::Local(n_l), Type::Int64, ValType::I64);
         let i_get = || CHIRExpr::new(CHIRExprKind::Local(i_l), Type::Int64, ValType::I64);
-        let res_get = || CHIRExpr::new(CHIRExprKind::Local(res_l), Type::String, ValType::I32);
+        let res_get = {
+            let svt = svt.clone();
+            move || CHIRExpr::new(CHIRExprKind::Local(res_l), Type::String, svt.clone())
+        };
         let elem_get = || CHIRExpr::new(CHIRExprKind::Local(elem_l), Type::Int32, ValType::I32);
         let ilit = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
         let i32_of = |e: CHIRExpr| {
@@ -33925,19 +40293,25 @@ impl<'a> LoweringContext<'a> {
                 ValType::I32,
             )
         };
-        let concat = |a: CHIRExpr, b: CHIRExpr| {
-            CHIRExpr::new(
-                CHIRExprKind::Call { func_idx: concat_idx, args: vec![a, b] },
-                Type::String,
-                ValType::I32,
-            )
+        let concat = {
+            let svt = svt.clone();
+            move |a: CHIRExpr, b: CHIRExpr| {
+                CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: concat_idx, args: vec![a, b] },
+                    Type::String,
+                    svt.clone(),
+                )
+            }
         };
         let res_assign = |rhs: CHIRExpr| crate::chir::CHIRStmt::Assign {
             target: crate::chir::CHIRLValue::Local(res_l),
             value: concat(res_get(), rhs),
         };
-        let str_lit = |s: &str| {
-            CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, ValType::I32)
+        let str_lit = {
+            let svt = svt.clone();
+            move |s: &str| {
+                CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, svt.clone())
+            }
         };
         // 元素地址：arr + 4 + i*(pair?16:stride)
         let elem_addr = |i: CHIRExpr| {
@@ -34016,6 +40390,10 @@ impl<'a> LoweringContext<'a> {
             };
             let kval = self.slot_decode(kslot, k_ty, k_wasm);
             let vval = self.slot_decode(vslot, v_ty, v_wasm);
+            // w232a：--gc 下运行时槽以线性串指针承载 String 键/值，文本化前须经
+            // __gc_linear_to_str 转回 GC 串（否则 lower_to_string 把 i32 当 ref）。
+            let kval = if gc && Self::is_string_elem_ty(k_ty) { self.gc_wrap_str(kval) } else { kval };
+            let vval = if gc && Self::is_string_elem_ty(v_ty) { self.gc_wrap_str(vval) } else { vval };
             let kstr = self.lower_to_string(kval, k_ty);
             let vstr = self.lower_to_string(vval, v_ty);
             body_stmts.push(res_assign(str_lit("(")));
@@ -34030,6 +40408,8 @@ impl<'a> LoweringContext<'a> {
                 t => t.to_wasm(),
             };
             let val = self.slot_decode(slot, k_ty, elem_wasm);
+            // w232a：--gc 下 String 元素槽为线性串指针，转回 GC 串再文本化。
+            let val = if gc && Self::is_string_elem_ty(k_ty) { self.gc_wrap_str(val) } else { val };
             let s = self.lower_to_string(val, k_ty);
             body_stmts.push(res_assign(s));
         }
@@ -34090,7 +40470,7 @@ impl<'a> LoweringContext<'a> {
                 result: Some(Box::new(res_get())),
             }),
             Type::String,
-            ValType::I32,
+            svt,
         )
     }
 
@@ -38184,11 +44564,26 @@ impl<'a> LoweringContext<'a> {
                     if let Some(&func_idx) = self.func_indices.get(rt) {
                         let radix = self.lower_expr(radix_expr)?;
                         let radix = self.insert_cast_if_needed(radix, ValType::I64);
-                        return Ok(Some(CHIRExpr::new(
+                        let lin = CHIRExpr::new(
                             CHIRExprKind::Call { func_idx, args: vec![val, radix] },
                             Type::String,
                             ValType::I32,
-                        )));
+                        );
+                        // w227a：--gc 下 String 是 GC array，`__*_to_str_radix` 返回
+                        // 线性串 i32；直接当 String 值使用（.size / == / 拼接）会在
+                        // GC 串消费点触发 wasm 验证失配（expected ref but found i32，
+                        // 如 BigInt 测试经 Int64.toString(radix:) 落到此处）。经
+                        // `__gc_linear_to_str` 转为 GC 串；线性模式 svt==I32 原样返回。
+                        if self.gc_string() {
+                            if let Some(&conv) = self.func_indices.get("__gc_linear_to_str") {
+                                return Ok(Some(CHIRExpr::new(
+                                    CHIRExprKind::Call { func_idx: conv, args: vec![lin] },
+                                    Type::String,
+                                    self.str_val_ty(),
+                                )));
+                            }
+                        }
+                        return Ok(Some(lin));
                     }
                 }
             }
@@ -38205,6 +44600,45 @@ impl<'a> LoweringContext<'a> {
                     .iter()
                     .find(|(nm, _)| nm == "at")
                     .map(|(_, e)| e);
+                // 任务包 #4（2.1b）：GC ArrayList 的命名参数方法（add(at:)/remove(at:)/clear）。
+                if let Some(l) = self.gc_al_layout(obj_ty) {
+                    let list_valty = Self::gc_al_list_valty(&l);
+                    // w220a：接收者只在真正消费它的 add/remove 分支内 lowering。
+                    // 此前无条件 `lower_expr(object)`，当方法不是这三种（如 `toArray()`）
+                    // 时该降级被丢弃，却已推进 `lambda_counter`——若接收者含内联 λ
+                    //（`ArrayList<P>(2, {i => ...}).toArray()`）λ 被降级两次，第二次
+                    // 查不到 `__lambda_N` → 闭包 fn_idx 0 → call_indirect 类型失配 trap。
+                    if method == "add" && args.len() == 1 {
+                        if let Some(at_expr) = at_arg {
+                            let obj = self.lower_expr(object)?;
+                            let obj = self.insert_cast_if_needed(obj, list_valty);
+                            let ins_idx = self.self_fn("insert", &l)?;
+                            let idx = self.lower_expr(at_expr)?;
+                            let idx = self.insert_cast_if_needed(idx, ValType::I32);
+                            let v = self.lower_expr_expected(&args[0], Some(&l.elem_ty))?;
+                            let v = self.gc_al_elem_arg(v, &l.elem_ty);
+                            return Ok(Some(CHIRExpr::new(
+                                CHIRExprKind::Call { func_idx: ins_idx, args: vec![obj, idx, v] },
+                                Type::Unit,
+                                ValType::I32,
+                            )));
+                        }
+                    }
+                    if method == "remove" && args.is_empty() {
+                        if let Some(at_expr) = at_arg {
+                            let obj = self.lower_expr(object)?;
+                            let obj = self.insert_cast_if_needed(obj, list_valty);
+                            let idx = self.lower_expr(at_expr)?;
+                            return Ok(Some(self.gc_al_remove_call(obj, &l, idx)?));
+                        }
+                    }
+                    if method == "clear" && args.is_empty() && named_args.is_empty() {
+                        // gc_al_clear 自行 lowering 接收者，此处不再预降级。
+                        return Ok(Some(self.gc_al_clear(object, &l)?));
+                    }
+                    // add(all: arr) 等其它命名形式暂不支持：返回 None 交给兜底
+                    // （可能触发安全网回退）。
+                }
                 if method == "add" && args.len() == 1 {
                     if let Some(at_expr) = at_arg {
                         if let Some(&func_idx) = self.func_indices.get("__arraylist_insert") {
@@ -38344,7 +44778,7 @@ impl<'a> LoweringContext<'a> {
                 let pad = self.insert_cast_if_needed(pad, ValType::I32);
                 return Ok(Some(CHIRExpr::new(
                     CHIRExprKind::Call { func_idx, args: vec![obj, n, pad] },
-                    Type::String, ValType::I32,
+                    Type::String, self.str_val_ty(),
                 )));
             }
         }
@@ -38357,7 +44791,7 @@ impl<'a> LoweringContext<'a> {
         use crate::ast::Type;
         let tmp = self.alloc_local_typed("__ordering_tmp".into(), ValType::I32);
         let tmp_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), Type::Int32, ValType::I32);
-        let lit = |s: &str| CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, ValType::I32);
+        let lit = |s: &str| CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, self.str_val_ty());
         let eq = |c: i64| {
             CHIRExpr::new(
                 CHIRExprKind::Binary {
@@ -38378,7 +44812,7 @@ impl<'a> LoweringContext<'a> {
                 then_block: mk_block(lit("Ordering.EQ")),
                 else_block: Some(mk_block(lit("Ordering.GT"))),
             },
-            Type::String, ValType::I32,
+            Type::String, self.str_val_ty(),
         );
         let outer_if = CHIRExpr::new(
             CHIRExprKind::If {
@@ -38386,7 +44820,7 @@ impl<'a> LoweringContext<'a> {
                 then_block: mk_block(lit("Ordering.LT")),
                 else_block: Some(mk_block(inner_if)),
             },
-            Type::String, ValType::I32,
+            Type::String, self.str_val_ty(),
         );
         let value = self.insert_cast_if_needed(val, ValType::I32);
         CHIRExpr::new(
@@ -38394,7 +44828,7 @@ impl<'a> LoweringContext<'a> {
                 stmts: vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value }],
                 result: Some(Box::new(outer_if)),
             }),
-            Type::String, ValType::I32,
+            Type::String, self.str_val_ty(),
         )
     }
 
@@ -38443,6 +44877,26 @@ impl<'a> LoweringContext<'a> {
             ValType::I64 | ValType::F64 => 3,
             _ => 2,
         };
+
+        // fix#4：GC 容器（ArrayList<T_ref> / Array<T_ref>）的元素不是线性内存槽。
+        // 此前统一 cast ref→i32 + 线性 Load/Store：ArrayList 触发族回退（回退后
+        // String 仍是 GC ref，线性路径依旧非法）；Array<String> 直接 ref→i32。
+        if is_arraylist {
+            let list_ty =
+                crate::ast::Type::Struct("ArrayList".to_string(), vec![elem_ty.clone()]);
+            if let Some(l) = self.gc_al_layout(&list_ty) {
+                if matches!(elem_ty, Type::String) {
+                    return Ok(Some(self.gc_al_sort(data, &l)?));
+                }
+            }
+        } else if matches!(
+            data_ty.as_ref().map(|t| self.gc_wasm_ty(t)),
+            Some(ValType::Ref(_))
+        ) {
+            if let Some(e) = self.lower_sort_gc_array(data, &elem_ty)? {
+                return Ok(Some(e));
+            }
+        }
 
         let data_chir = self.lower_expr(data)?;
         let data_chir = self.insert_cast_if_needed(data_chir, ValType::I32);
@@ -38933,6 +45387,174 @@ impl<'a> LoweringContext<'a> {
         )))
     }
 
+    /// fix#4：`Array<T_ref>`（GC array）原地冒泡排序。元素经 array.get/array.set
+    /// 访问；目前覆盖 String 元素（`__gc_str_compare`），其它 ref 元素返回 None，
+    /// 交给旧路径（不改变既有行为）。
+    fn lower_sort_gc_array(
+        &mut self,
+        data: &Expr,
+        elem_ty: &crate::ast::Type,
+    ) -> Result<Option<CHIRExpr>, String> {
+        use crate::ast::Type;
+        if !matches!(elem_ty, Type::String) {
+            return Ok(None);
+        }
+        let cmp_idx = match self.func_indices.get("__gc_str_compare").copied() {
+            Some(i) => i,
+            None => return Ok(None),
+        };
+        let arr = self.lower_expr(data)?;
+        let arr_wasm = arr.wasm_ty.clone();
+        if !matches!(arr_wasm, ValType::Ref(_)) {
+            return Ok(None);
+        }
+        let elem_wasm = self.gc_wasm_ty(elem_ty);
+        let arr_l = self.alloc_local_typed("__gsarr".into(), arr_wasm.clone());
+        let n_l = self.alloc_local_typed("__gsarr_n".into(), ValType::I64);
+        let i_l = self.alloc_local_typed("__gsarr_i".into(), ValType::I64);
+        let j_l = self.alloc_local_typed("__gsarr_j".into(), ValType::I64);
+        let j1_l = self.alloc_local_typed("__gsarr_j1".into(), ValType::I64);
+        let tmp_l = self.alloc_local_typed("__gsarr_t".into(), elem_wasm.clone());
+        let arr_ty = Type::Array(Box::new(elem_ty.clone()));
+        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), arr_ty.clone(), arr_wasm.clone());
+        let i64_get = |l: u32| CHIRExpr::new(CHIRExprKind::Local(l), Type::Int64, ValType::I64);
+        let load_elem = |idx_l: u32| {
+            CHIRExpr::new(
+                CHIRExprKind::ArrayGet {
+                    array: Box::new(arr_get()),
+                    index: Box::new(i64_get(idx_l)),
+                },
+                elem_ty.clone(), elem_wasm.clone(),
+            )
+        };
+        let store_elem = |idx_l: u32, value: CHIRExpr| {
+            crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                CHIRExprKind::ArraySet {
+                    array: Box::new(arr_get()),
+                    index: Box::new(i64_get(idx_l)),
+                    value: Box::new(value),
+                },
+                Type::Unit, ValType::I32,
+            ))
+        };
+        let n_val = CHIRExpr::new(
+            CHIRExprKind::ArrayLen(Box::new(arr_get())),
+            Type::Int64, ValType::I64,
+        );
+        let cmp = |a: CHIRExpr, b: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Call { func_idx: cmp_idx, args: vec![a, b] },
+                Type::Int32, ValType::I32,
+            )
+        };
+        // `__gc_str_compare` 返回 -1/0/1（与 GC 版约定一致），GT 即 > 0。
+        let swap_cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Gt,
+                left: Box::new(cmp(load_elem(j_l), load_elem(j1_l))),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let swap_body = crate::chir::CHIRBlock {
+            stmts: vec![
+                crate::chir::CHIRStmt::Let { local_idx: tmp_l, value: load_elem(j_l) },
+                store_elem(j_l, load_elem(j1_l)),
+                store_elem(j1_l, CHIRExpr::new(CHIRExprKind::Local(tmp_l), elem_ty.clone(), elem_wasm.clone())),
+            ],
+            result: None,
+        };
+        let incr = |l: u32| {
+            crate::chir::CHIRStmt::Assign {
+                target: crate::chir::CHIRLValue::Local(l),
+                value: CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Add,
+                        left: Box::new(i64_get(l)),
+                        right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                    },
+                    Type::Int64, ValType::I64,
+                ),
+            }
+        };
+        let inner_body = crate::chir::CHIRBlock {
+            stmts: vec![
+                crate::chir::CHIRStmt::Let {
+                    local_idx: j1_l,
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i64_get(j_l)),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                        },
+                        Type::Int64, ValType::I64,
+                    ),
+                },
+                crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If { cond: Box::new(swap_cond), then_block: swap_body, else_block: None },
+                    Type::Unit, ValType::I32,
+                )),
+                incr(j_l),
+            ],
+            result: None,
+        };
+        let j_limit = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Sub,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Sub,
+                        left: Box::new(i64_get(n_l)),
+                        right: Box::new(i64_get(i_l)),
+                    },
+                    Type::Int64, ValType::I64,
+                )),
+                right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+            },
+            Type::Int64, ValType::I64,
+        );
+        let j_cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(i64_get(j_l)),
+                right: Box::new(j_limit),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let outer_body = crate::chir::CHIRBlock {
+            stmts: vec![
+                crate::chir::CHIRStmt::Let {
+                    local_idx: j_l,
+                    value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64),
+                },
+                crate::chir::CHIRStmt::While { cond: j_cond, body: inner_body },
+                incr(i_l),
+            ],
+            result: None,
+        };
+        let outer_cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::Lt,
+                left: Box::new(i64_get(i_l)),
+                right: Box::new(i64_get(n_l)),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: arr_l, value: arr },
+            crate::chir::CHIRStmt::Let { local_idx: n_l, value: n_val },
+            crate::chir::CHIRStmt::Let {
+                local_idx: i_l,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64),
+            },
+            crate::chir::CHIRStmt::While { cond: outer_cond, body: outer_body },
+        ];
+        Ok(Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: None }),
+            Type::Unit, ValType::I32,
+        )))
+    }
+
     /// w60b：Array / Tuple / Option 的值相等（cjc 内建 `==` 按元素/载荷比较，
     /// 而非比较堆指针）。返回 i32 布尔表达式；None 表示不处理（交回通用指针比较）。
     fn try_lower_value_eq(&mut self, left: &CHIRExpr, right: &CHIRExpr) -> Option<CHIRExpr> {
@@ -39198,14 +45820,23 @@ impl<'a> LoweringContext<'a> {
                 self.lower_hashmap_eq(a, b, &k, &v)
             }
             Type::String => {
-                let idx = self.func_indices.get("__checked_str_eq").copied()?;
+                // 阶段 14b：GC String 用 __gc_str_eq（ref 参数）；线性路径保持
+                // __checked_str_eq + i32 强转。
+                let gcstr = self.gc_types.gc_string();
+                let helper = if gcstr { "__gc_str_eq" } else { "__checked_str_eq" };
+                let idx = self.func_indices.get(helper).copied()?;
+                let (l, r) = if gcstr {
+                    (a, b)
+                } else {
+                    (
+                        self.insert_cast_if_needed(a, ValType::I32),
+                        self.insert_cast_if_needed(b, ValType::I32),
+                    )
+                };
                 Some(CHIRExpr::new(
                     CHIRExprKind::Call {
                         func_idx: idx,
-                        args: vec![
-                            self.insert_cast_if_needed(a, ValType::I32),
-                            self.insert_cast_if_needed(b, ValType::I32),
-                        ],
+                        args: vec![l, r],
                     },
                     Type::Bool, ValType::I32,
                 ))
@@ -39470,6 +46101,11 @@ impl<'a> LoweringContext<'a> {
         elem: &crate::ast::Type,
     ) -> Option<CHIRExpr> {
         use crate::ast::Type;
+        // --gc：ref 元素 ArrayList 为 GC struct（get/size 走 __gc_arraylist_*），
+        // 线性 i32 助手无法接收 GC ref 接收者。
+        if let Some(l) = self.gc_al_layout(&a.ty) {
+            return self.lower_arraylist_eq_gc(a, b, elem, &l);
+        }
         let get_idx = self.func_indices.get("__arraylist_get").copied()?;
         let size_idx = self.func_indices.get("__arraylist_size").copied()?;
         let elem_wasm = match elem {
@@ -39613,6 +46249,484 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
+    /// --gc：`ArrayList<T_ref>` 结构性相等。接收者/元素均为 GC ref，长度与
+    /// 元素读取走 `__gc_arraylist_size/get`（线性 `__arraylist_*` 助手只接 i32）。
+    fn lower_arraylist_eq_gc(
+        &mut self,
+        a: CHIRExpr,
+        b: CHIRExpr,
+        elem: &crate::ast::Type,
+        l: &crate::chir::GcArrayListLayout,
+    ) -> Option<CHIRExpr> {
+        use crate::ast::Type;
+        let list_wasm = Self::gc_al_list_valty(l);
+        let a_l = self.alloc_local_typed("__aleqg_a".into(), list_wasm.clone());
+        let b_l = self.alloc_local_typed("__aleqg_b".into(), list_wasm.clone());
+        let len_a = self.alloc_local_typed("__aleqg_la".into(), ValType::I64);
+        let len_b = self.alloc_local_typed("__aleqg_lb".into(), ValType::I64);
+        let idx_l = self.alloc_local_typed("__aleqg_i".into(), ValType::I64);
+        let res_l = self.alloc_local_typed("__aleqg_r".into(), ValType::I32);
+        let i32_get = |l: u32| CHIRExpr::new(CHIRExprKind::Local(l), Type::Int32, ValType::I32);
+        let i64_get = |l: u32| CHIRExpr::new(CHIRExprKind::Local(l), Type::Int64, ValType::I64);
+        let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32);
+        let one_i = || CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32);
+        let load_len = |list_l: u32, me: &mut Self| -> Option<CHIRExpr> {
+            let list_expr = me.gc_al_list_expr(list_l, l);
+            me.gc_al_size_call(list_expr, l).ok()
+        };
+        let elem_at = |list_l: u32, me: &mut Self| -> Option<CHIRExpr> {
+            let list_expr = me.gc_al_list_expr(list_l, l);
+            me.gc_al_get_call(list_expr, l, i64_get(idx_l)).ok()
+        };
+        let left_elem = elem_at(a_l, self)?;
+        let right_elem = elem_at(b_l, self)?;
+        let elem_eq = self.lower_eq_bool(left_elem, right_elem, elem)?;
+        let neg = CHIRExpr::new(
+            CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(elem_eq) },
+            Type::Bool, ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::LogicalAnd,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i64_get(idx_l)),
+                        right: Box::new(i64_get(len_a)),
+                    },
+                    Type::Bool, ValType::I32,
+                )),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::NotEq,
+                        left: Box::new(i32_get(res_l)),
+                        right: Box::new(zero()),
+                    },
+                    Type::Bool, ValType::I32,
+                )),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let body = crate::chir::CHIRBlock {
+            stmts: vec![
+                crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(neg),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Assign {
+                                target: crate::chir::CHIRLValue::Local(res_l),
+                                value: zero(),
+                            }],
+                            result: None,
+                        },
+                        else_block: None,
+                    },
+                    Type::Unit, ValType::I32,
+                )),
+                crate::chir::CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(idx_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i64_get(idx_l)),
+                            right: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int64, ValType::I64)),
+                        },
+                        Type::Int64, ValType::I64,
+                    ),
+                },
+            ],
+            result: None,
+        };
+        let len_ne = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::NotEq,
+                left: Box::new(i64_get(len_a)),
+                right: Box::new(i64_get(len_b)),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let outer_if = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(len_ne),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Assign {
+                        target: crate::chir::CHIRLValue::Local(res_l),
+                        value: zero(),
+                    }],
+                    result: None,
+                },
+                else_block: Some(crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::While { cond, body }],
+                    result: None,
+                }),
+            },
+            Type::Unit, ValType::I32,
+        );
+        let len_a_v = load_len(a_l, self)?;
+        let len_b_v = load_len(b_l, self)?;
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let {
+                local_idx: a_l,
+                value: self.insert_cast_if_needed(a, list_wasm.clone()),
+            },
+            crate::chir::CHIRStmt::Let {
+                local_idx: b_l,
+                value: self.insert_cast_if_needed(b, list_wasm.clone()),
+            },
+            crate::chir::CHIRStmt::Let { local_idx: len_a, value: len_a_v },
+            crate::chir::CHIRStmt::Let { local_idx: len_b, value: len_b_v },
+            crate::chir::CHIRStmt::Let {
+                local_idx: idx_l,
+                value: CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int64, ValType::I64),
+            },
+            crate::chir::CHIRStmt::Let { local_idx: res_l, value: one_i() },
+            crate::chir::CHIRStmt::Expr(outer_if),
+        ];
+        Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts,
+                result: Some(Box::new(i32_get(res_l))),
+            }),
+            Type::Bool, ValType::I32,
+        ))
+    }
+
+    /// --gc：`HashSet<T_ref>` 结构性相等（GC struct 版）。size 相等，且 a 的每个
+    /// 插入序元素都能在 b 中按内容/哈希命中（`__gc_hashset_contains$T`）。
+    fn lower_hashset_eq_gc(
+        &mut self,
+        a: CHIRExpr,
+        b: CHIRExpr,
+        l: &crate::chir::GcHashSetLayout,
+    ) -> Option<CHIRExpr> {
+        use crate::ast::Type;
+        let set_wasm = self.gc_wasm_ty(&Type::Struct(
+            "HashSet".to_string(),
+            vec![l.elem_ty.clone()],
+        ));
+        let elem_wasm = self.gc_wasm_ty(&l.elem_ty);
+        let size_idx = self.gc_hs_fn("size", l)?;
+        let contains_idx = self.gc_hs_fn("contains", l)?;
+        let key_at_idx = self.gc_hs_fn("key_at", l)?;
+        let a_l = self.alloc_local_typed("__heqg_a".into(), set_wasm.clone());
+        let b_l = self.alloc_local_typed("__heqg_b".into(), set_wasm.clone());
+        let len_a = self.alloc_local_typed("__heqg_la".into(), ValType::I32);
+        let len_b = self.alloc_local_typed("__heqg_lb".into(), ValType::I32);
+        let idx_l = self.alloc_local_typed("__heqg_i".into(), ValType::I32);
+        let res_l = self.alloc_local_typed("__heqg_r".into(), ValType::I32);
+        let set_a = || CHIRExpr::new(CHIRExprKind::Local(a_l), Type::Struct("HashSet".into(), vec![l.elem_ty.clone()]), set_wasm.clone());
+        let set_b = || CHIRExpr::new(CHIRExprKind::Local(b_l), Type::Struct("HashSet".into(), vec![l.elem_ty.clone()]), set_wasm.clone());
+        let i32_get = |l: u32| CHIRExpr::new(CHIRExprKind::Local(l), Type::Int32, ValType::I32);
+        let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32);
+        let one_i = || CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32);
+        let size_i32 = |set: CHIRExpr| -> CHIRExpr {
+            CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: size_idx, args: vec![set] },
+                        Type::Int64, ValType::I64,
+                    )),
+                    from_ty: ValType::I64,
+                    to_ty: ValType::I32,
+                },
+                Type::Int32, ValType::I32,
+            )
+        };
+        let key_at = |set: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: key_at_idx, args: vec![set, i32_get(idx_l)] },
+            l.elem_ty.clone(), elem_wasm.clone(),
+        );
+        let contains = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: contains_idx,
+                args: vec![set_b(), key_at(set_a())],
+            },
+            Type::Bool, ValType::I32,
+        );
+        let miss = CHIRExpr::new(
+            CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(contains) },
+            Type::Bool, ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::LogicalAnd,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i32_get(idx_l)),
+                        right: Box::new(i32_get(len_a)),
+                    },
+                    Type::Bool, ValType::I32,
+                )),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::NotEq,
+                        left: Box::new(i32_get(res_l)),
+                        right: Box::new(zero()),
+                    },
+                    Type::Bool, ValType::I32,
+                )),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let body = crate::chir::CHIRBlock {
+            stmts: vec![
+                crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(miss),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Assign {
+                                target: crate::chir::CHIRLValue::Local(res_l),
+                                value: zero(),
+                            }],
+                            result: None,
+                        },
+                        else_block: None,
+                    },
+                    Type::Unit, ValType::I32,
+                )),
+                crate::chir::CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(idx_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i32_get(idx_l)),
+                            right: Box::new(one_i()),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                },
+            ],
+            result: None,
+        };
+        let size_ne = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::NotEq,
+                left: Box::new(i32_get(len_a)),
+                right: Box::new(i32_get(len_b)),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let outer_if = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(size_ne),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Assign {
+                        target: crate::chir::CHIRLValue::Local(res_l),
+                        value: zero(),
+                    }],
+                    result: None,
+                },
+                else_block: Some(crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::While { cond, body }],
+                    result: None,
+                }),
+            },
+            Type::Unit, ValType::I32,
+        );
+        let len_a_v = size_i32(set_a());
+        let len_b_v = size_i32(set_b());
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let {
+                local_idx: a_l,
+                value: self.insert_cast_if_needed(a, set_wasm.clone()),
+            },
+            crate::chir::CHIRStmt::Let {
+                local_idx: b_l,
+                value: self.insert_cast_if_needed(b, set_wasm.clone()),
+            },
+            crate::chir::CHIRStmt::Let { local_idx: len_a, value: len_a_v },
+            crate::chir::CHIRStmt::Let { local_idx: len_b, value: len_b_v },
+            crate::chir::CHIRStmt::Let { local_idx: idx_l, value: zero() },
+            crate::chir::CHIRStmt::Let { local_idx: res_l, value: one_i() },
+            crate::chir::CHIRStmt::Expr(outer_if),
+        ];
+        Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts,
+                result: Some(Box::new(i32_get(res_l))),
+            }),
+            Type::Bool, ValType::I32,
+        ))
+    }
+
+    /// --gc：`HashMap<K,V>`（ref 键或值）结构性相等（GC struct 版）。size 相等，
+    /// 且 a 的每个键在 b 中存在、且取值按值类型相等。
+    fn lower_hashmap_eq_gc(
+        &mut self,
+        a: CHIRExpr,
+        b: CHIRExpr,
+        l: &crate::chir::GcHashMapLayout,
+    ) -> Option<CHIRExpr> {
+        use crate::ast::Type;
+        let map_wasm = self.gc_wasm_ty(&a.ty);
+        let key_storage = self.gc_types.hashmap_key_storage(l);
+        let val_storage = self.gc_types.hashmap_val_storage(l);
+        let size_idx = self.gc_hm_fn("size", l)?;
+        let contains_idx = self.gc_hm_fn("contains", l)?;
+        let get_idx = self.gc_hm_fn("get", l)?;
+        let key_at_idx = self.gc_hm_fn("key_at", l)?;
+        let val_at_idx = self.gc_hm_fn("val_at", l)?;
+        let a_l = self.alloc_local_typed("__meqg_a".into(), map_wasm.clone());
+        let b_l = self.alloc_local_typed("__meqg_b".into(), map_wasm.clone());
+        let len_a = self.alloc_local_typed("__meqg_la".into(), ValType::I32);
+        let len_b = self.alloc_local_typed("__meqg_lb".into(), ValType::I32);
+        let idx_l = self.alloc_local_typed("__meqg_i".into(), ValType::I32);
+        let res_l = self.alloc_local_typed("__meqg_r".into(), ValType::I32);
+        let map_ty = a.ty.clone();
+        let app_a = || CHIRExpr::new(CHIRExprKind::Local(a_l), map_ty.clone(), map_wasm.clone());
+        let app_b = || CHIRExpr::new(CHIRExprKind::Local(b_l), map_ty.clone(), map_wasm.clone());
+        let i32_get = |l: u32| CHIRExpr::new(CHIRExprKind::Local(l), Type::Int32, ValType::I32);
+        let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32);
+        let one_i = || CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32);
+        let size_i32 = |m: CHIRExpr| -> CHIRExpr {
+            CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: size_idx, args: vec![m] },
+                        Type::Int64, ValType::I64,
+                    )),
+                    from_ty: ValType::I64,
+                    to_ty: ValType::I32,
+                },
+                Type::Int32, ValType::I32,
+            )
+        };
+        let key_at = || CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: key_at_idx, args: vec![app_a(), i32_get(idx_l)] },
+            l.key_ty.clone(), key_storage.clone(),
+        );
+        let val_at = || CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: val_at_idx, args: vec![app_a(), i32_get(idx_l)] },
+            l.val_ty.clone(), val_storage.clone(),
+        );
+        let contains = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: contains_idx, args: vec![app_b(), key_at()] },
+            Type::Bool, ValType::I32,
+        );
+        let b_val = CHIRExpr::new(
+            CHIRExprKind::Call { func_idx: get_idx, args: vec![app_b(), key_at()] },
+            l.val_ty.clone(), val_storage.clone(),
+        );
+        let val_eq = self.lower_eq_bool(val_at(), b_val, &l.val_ty)?;
+        let val_ne = CHIRExpr::new(
+            CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(val_eq) },
+            Type::Bool, ValType::I32,
+        );
+        let bad = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::LogicalOr,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(contains) },
+                    Type::Bool, ValType::I32,
+                )),
+                right: Box::new(val_ne),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let cond = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::LogicalAnd,
+                left: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::Lt,
+                        left: Box::new(i32_get(idx_l)),
+                        right: Box::new(i32_get(len_a)),
+                    },
+                    Type::Bool, ValType::I32,
+                )),
+                right: Box::new(CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::NotEq,
+                        left: Box::new(i32_get(res_l)),
+                        right: Box::new(zero()),
+                    },
+                    Type::Bool, ValType::I32,
+                )),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let body = crate::chir::CHIRBlock {
+            stmts: vec![
+                crate::chir::CHIRStmt::Expr(CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(bad),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Assign {
+                                target: crate::chir::CHIRLValue::Local(res_l),
+                                value: zero(),
+                            }],
+                            result: None,
+                        },
+                        else_block: None,
+                    },
+                    Type::Unit, ValType::I32,
+                )),
+                crate::chir::CHIRStmt::Assign {
+                    target: crate::chir::CHIRLValue::Local(idx_l),
+                    value: CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::Add,
+                            left: Box::new(i32_get(idx_l)),
+                            right: Box::new(one_i()),
+                        },
+                        Type::Int32, ValType::I32,
+                    ),
+                },
+            ],
+            result: None,
+        };
+        let size_ne = CHIRExpr::new(
+            CHIRExprKind::Binary {
+                op: crate::ast::BinOp::NotEq,
+                left: Box::new(i32_get(len_a)),
+                right: Box::new(i32_get(len_b)),
+            },
+            Type::Bool, ValType::I32,
+        );
+        let outer_if = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(size_ne),
+                then_block: crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::Assign {
+                        target: crate::chir::CHIRLValue::Local(res_l),
+                        value: zero(),
+                    }],
+                    result: None,
+                },
+                else_block: Some(crate::chir::CHIRBlock {
+                    stmts: vec![crate::chir::CHIRStmt::While { cond, body }],
+                    result: None,
+                }),
+            },
+            Type::Unit, ValType::I32,
+        );
+        let len_a_v = size_i32(app_a());
+        let len_b_v = size_i32(app_b());
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let {
+                local_idx: a_l,
+                value: self.insert_cast_if_needed(a, map_wasm.clone()),
+            },
+            crate::chir::CHIRStmt::Let {
+                local_idx: b_l,
+                value: self.insert_cast_if_needed(b, map_wasm.clone()),
+            },
+            crate::chir::CHIRStmt::Let { local_idx: len_a, value: len_a_v },
+            crate::chir::CHIRStmt::Let { local_idx: len_b, value: len_b_v },
+            crate::chir::CHIRStmt::Let { local_idx: idx_l, value: zero() },
+            crate::chir::CHIRStmt::Let { local_idx: res_l, value: one_i() },
+            crate::chir::CHIRStmt::Expr(outer_if),
+        ];
+        Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock {
+                stmts,
+                result: Some(Box::new(i32_get(res_l))),
+            }),
+            Type::Bool, ValType::I32,
+        ))
+    }
+
     /// w144c：集合键类别是否可用标量/字符串助手做哈希查找（符合该集合键
     /// 实际存储表示）。用户 Hashable 结构体键走 *_struct 助手（需 hash/eq_fn
     /// 实参），本轮不覆盖，回退旧行为。
@@ -39650,6 +46764,10 @@ impl<'a> LoweringContext<'a> {
         elem: &crate::ast::Type,
     ) -> Option<CHIRExpr> {
         use crate::ast::Type;
+        // --gc：ref 元素 HashSet 为 GC struct（size/contains/key_at 走 __gc_hashset_*）。
+        if let Some(l) = self.gc_hs_layout(&a.ty) {
+            return self.lower_hashset_eq_gc(a, b, &l);
+        }
         if !Self::collection_scalar_key(elem) {
             // w146b：用户 Hashable 元素（struct/class/含载荷 enum/Option<...>）——
             // 逐成员按「hashCode 相同且 operator== 为真」判定（cjc 哈希表语义）。
@@ -40222,6 +47340,11 @@ impl<'a> LoweringContext<'a> {
         val_ty: &crate::ast::Type,
     ) -> Option<CHIRExpr> {
         use crate::ast::Type;
+        // --gc：ref 键/值的 HashMap 为 GC struct（contains/get/key_at/val_at
+        // 走 __gc_hashmap_*），线性 i32 助手无法接收 GC ref 接收者。
+        if let Some(l) = self.gc_hm_layout(&a.ty) {
+            return self.lower_hashmap_eq_gc(a, b, &l);
+        }
         if !Self::collection_scalar_key(key_ty) {
             // w145b：用户 Hashable/Equatable 键（struct/class/含载荷 enum）——键槽存
             // 对象指针，cjc 实测语义为「hashCode 相同且 operator== 为真」才算同键
@@ -40890,16 +48013,41 @@ impl<'a> LoweringContext<'a> {
         types: &[crate::ast::Type],
     ) -> Option<CHIRExpr> {
         use crate::ast::Type;
-        let a_l = self.alloc_local_typed("__teq_a".into(), ValType::I32);
-        let b_l = self.alloc_local_typed("__teq_b".into(), ValType::I32);
-        let get = |l: u32, i: usize, et: &Type| {
-            let wasm = match et {
+        // 阶段 14b：GC 元组原型单形态 → 局部槽为 ref，分量 TupleGet 走 struct.get。
+        let tuple_ty = Type::Tuple(types.to_vec());
+        let gc_tuple = self
+            .gc_types
+            .str_i64_tuple_type_index_of(&tuple_ty)
+            .is_some();
+        let slot_wasm = if gc_tuple {
+            self.gc_wasm_ty(&tuple_ty)
+        } else {
+            ValType::I32
+        };
+        let a_l = self.alloc_local_typed("__teq_a".into(), slot_wasm.clone());
+        let b_l = self.alloc_local_typed("__teq_b".into(), slot_wasm.clone());
+        let elem_wasms: Vec<ValType> = types
+            .iter()
+            .map(|et| match et {
                 Type::Unit | Type::Nothing => ValType::I32,
-                t => t.to_wasm(),
-            };
+                t => {
+                    if gc_tuple {
+                        self.gc_wasm_ty(t)
+                    } else {
+                        t.to_wasm()
+                    }
+                }
+            })
+            .collect();
+        let get = |l: u32, i: usize, et: &Type| {
+            let wasm = elem_wasms.get(i).copied().unwrap_or(ValType::I32);
             CHIRExpr::new(
                 CHIRExprKind::TupleGet {
-                    tuple: Box::new(CHIRExpr::new(CHIRExprKind::Local(l), Type::Int32, ValType::I32)),
+                    tuple: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Local(l),
+                        if gc_tuple { tuple_ty.clone() } else { Type::Int32 },
+                        slot_wasm.clone(),
+                    )),
                     index: i,
                 },
                 et.clone(), wasm,
@@ -40920,11 +48068,11 @@ impl<'a> LoweringContext<'a> {
         let stmts = vec![
             crate::chir::CHIRStmt::Let {
                 local_idx: a_l,
-                value: self.insert_cast_if_needed(a, ValType::I32),
+                value: self.insert_cast_if_needed(a, slot_wasm.clone()),
             },
             crate::chir::CHIRStmt::Let {
                 local_idx: b_l,
-                value: self.insert_cast_if_needed(b, ValType::I32),
+                value: self.insert_cast_if_needed(b, slot_wasm.clone()),
             },
         ];
         Some(CHIRExpr::new(
@@ -41093,6 +48241,58 @@ impl<'a> LoweringContext<'a> {
         // w119a：`()` 与 Unit 同义；载荷相等对 Unit 恒成立。
         let inner_owned = Self::normalize_unit_ty(inner.clone());
         let inner = &inner_owned;
+        // GC（fix#4）：`Option<ref>` 统一为可空 typed ref（Some = 载荷 ref 本身，
+        // None = ref.null $T，见 lower_option_some/lower_option_none）。此处不得
+        // 按线性 `[tag@0][payload@4]` 盒 load——此前把 ref cast 成 i32 再 I32Load，
+        // 生成「ref 入 i32 局部 / i32 实参喂 ref 形参」的非法 wasm。改为 null
+        // 守卫：两者皆 null → 相等；一 null 一非 null → 不等；皆非 null → 载荷
+        // ref 值比较（ref 即载荷本身）。
+        let opt_ty = Type::Option(Box::new(inner.clone()));
+        if let ValType::Ref(rt) = self.gc_wasm_ty(&opt_ty) {
+            let rv = ValType::Ref(rt);
+            let a_l = self.alloc_local_typed("__oeq_a".into(), rv.clone());
+            let b_l = self.alloc_local_typed("__oeq_b".into(), rv.clone());
+            let get = |l: u32| CHIRExpr::new(CHIRExprKind::Local(l), opt_ty.clone(), rv.clone());
+            let isnull = |l: u32| {
+                CHIRExpr::new(
+                    CHIRExprKind::RefIsNull(Box::new(get(l))),
+                    Type::Bool, ValType::I32,
+                )
+            };
+            let payload_eq = self.lower_eq_bool(get(a_l), get(b_l), inner)?;
+            let mk = |r: CHIRExpr| crate::chir::CHIRBlock {
+                stmts: vec![],
+                result: Some(Box::new(r)),
+            };
+            let false_e = || CHIRExpr::new(CHIRExprKind::Bool(false), Type::Bool, ValType::I32);
+            let some_if = CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(isnull(b_l)),
+                    then_block: mk(false_e()),
+                    else_block: Some(mk(payload_eq)),
+                },
+                Type::Bool, ValType::I32,
+            );
+            let outer_if = CHIRExpr::new(
+                CHIRExprKind::If {
+                    cond: Box::new(isnull(a_l)),
+                    then_block: mk(isnull(b_l)),
+                    else_block: Some(mk(some_if)),
+                },
+                Type::Bool, ValType::I32,
+            );
+            let stmts = vec![
+                crate::chir::CHIRStmt::Let { local_idx: a_l, value: a },
+                crate::chir::CHIRStmt::Let { local_idx: b_l, value: b },
+            ];
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                    stmts,
+                    result: Some(Box::new(outer_if)),
+                }),
+                Type::Bool, ValType::I32,
+            ));
+        }
         let inner_wasm = match inner {
             Type::Unit | Type::Nothing => ValType::I32,
             t => t.to_wasm(),
@@ -41163,26 +48363,113 @@ impl<'a> LoweringContext<'a> {
     /// 覆盖 Int/UInt、Float、Bool、Rune（按字符）、String、Array（"[a, b]"）、Ordering。
     fn lower_to_string(&mut self, val: CHIRExpr, ty: &crate::ast::Type) -> CHIRExpr {
         use crate::ast::Type;
+        // G8：--gc 下先把标量转成线性串再包成 GC array；String 恒等。
+        if self.gc_string() {
+            // 任务包 #4（2.1b）：GC ArrayList 文本化。
+            if let Some(l) = self.gc_al_layout(ty) {
+                if let Ok(s) = self.gc_al_to_string_gc(val.clone(), &l) {
+                    return s;
+                }
+            }
+            if matches!(ty, Type::String) {
+                return val;
+            }
+            if matches!(ty, Type::Rune) {
+                let inner = self.insert_cast_if_needed(val, ValType::I32);
+                if let Some(idx) = self.func_indices.get("__rune_to_str").copied() {
+                    let lin = CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
+                        Type::String, ValType::I32,
+                    );
+                    return self.gc_wrap_str(lin);
+                }
+                return inner;
+            }
+            // Option<T>（含类型注解解析出的 Struct("Option",[T])）：Some(x)/None
+            // 文本化（GC 可空 ref 或线性盒，lower_option_to_str 两者皆覆盖）。
+            if let Some(inner) = crate::chir::gc::option_inner(ty).cloned() {
+                return self.lower_option_to_str(val, inner);
+            }
+            // 实现 ToString 的类/struct/enum：--gc 下接收者可能是 typed ref，
+            // 按原表示直传（不做 i32 cast），返回 GC 串。
+            if self.has_tostring(ty) {
+                if let Some(e) = self.lower_tostring_value_any(val.clone(), ty) {
+                    return e;
+                }
+            }
+            // w54b（GC 补齐）：内建 Ordering（判别值 i32）→ "Ordering.LT/EQ/GT"。
+            // 此前 --gc 分支直接落入标量路径，把判别值打成整数（`2` 而非 `Ordering.GT`）。
+            if matches!(ty, Type::Struct(n, _) if n == "Ordering") {
+                return self.lower_ordering_to_string(val);
+            }
+            // Array<T>：沿用线性数组的文本化（元素逐项标量化），但拼接/结果
+            // 使用 GC 串助手（lower_array_to_string 内按 gc_string 分派）。
+            if let Type::Array(elem) = ty {
+                return self.lower_array_to_string(val, elem);
+            }
+            // w126b（GC 补齐）：标量元素集合（ArrayList<Int64> 等在 --gc 下仍是
+            // 线性头布局）→ "[e0, e1]"。此前落入标量路径把 list 指针打成十进制。
+            if let Type::Struct(n, a) = ty {
+                if a.len() == 1 {
+                    let elem = a[0].clone();
+                    match n.as_str() {
+                        "ArrayList" => {
+                            let inner = self.insert_cast_if_needed(val, ValType::I32);
+                            return self.lower_collection_to_string(inner, "ArrayList", &elem);
+                        }
+                        // w232a：--gc 下顺序容器（ArrayStack/ArrayDeque/ArrayQueue/
+                        // LinkedList）按插入序/自顶向下文本化；此前仅 ArrayList/
+                        // ArrayStack/LinkedList 命中且 ArrayStack 未逆序、ArrayDeque/
+                        // ArrayQueue 落入标量路径把对象指针打成十进制。
+                        "ArrayStack" | "ArrayDeque" | "ArrayQueue" | "LinkedList" => {
+                            let inner = self.insert_cast_if_needed(val.clone(), ValType::I32);
+                            let rev = n == "ArrayStack";
+                            match self.lower_arraylist_to_array_chir(inner, &elem, rev) {
+                                Ok(arr) => return self.lower_array_to_string(arr, &elem),
+                                Err(_) => return self.lower_scalar_to_str(val),
+                            }
+                        }
+                        // w232a：--gc 下 TreeSet<T> 插值文本化（"[a, b]"）。此前落
+                        // 入标量路径把线性对象指针打成十进制。
+                        "TreeSet" => {
+                            let k = elem;
+                            let obj = self.insert_cast_if_needed(val, ValType::I32);
+                            return self.lower_tree_to_string(obj, false, &k, &k);
+                        }
+                        _ => {}
+                    }
+                } else if n == "TreeMap" && a.len() == 2 {
+                    // w232a：--gc 下 TreeMap<K,V> 插值文本化（"[(k, v), ...]"）。
+                    let k = a[0].clone();
+                    let v = a[1].clone();
+                    let obj = self.insert_cast_if_needed(val, ValType::I32);
+                    return self.lower_tree_to_string(obj, true, &k, &v);
+                }
+            }
+            // Int64/Bool/Float64 等标量：lower_scalar_to_str 在 gc 下自带 wrap。
+            return self.lower_scalar_to_str(val);
+        }
         match ty {
             Type::String => val,
             // w226a：Unit / 空元组的 ToString 为 "()"（此前落 `_` 兜底按 i64
             // 处理，`().toString()` 得到垃圾/空串，test_string.toString 失败）。
+            // w227a：--gc 下须为 GC 串（str_val_ty）；线性模式 svt==I32 不变。
             Type::Unit | Type::Nothing => CHIRExpr::new(
                 CHIRExprKind::String("()".to_string()),
                 Type::String,
-                ValType::I32,
+                self.str_val_ty(),
             ),
             Type::Tuple(ts) if ts.is_empty() => CHIRExpr::new(
                 CHIRExprKind::String("()".to_string()),
                 Type::String,
-                ValType::I32,
+                self.str_val_ty(),
             ),
             Type::Bool => {
                 let inner = self.insert_cast_if_needed(val, ValType::I32);
                 if let Some(&idx) = self.func_indices.get("__bool_to_str") {
                     return CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     );
                 }
                 inner
@@ -41192,7 +48479,7 @@ impl<'a> LoweringContext<'a> {
                 if let Some(&idx) = self.func_indices.get("__rune_to_str") {
                     return CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     );
                 }
                 inner
@@ -41259,7 +48546,7 @@ impl<'a> LoweringContext<'a> {
                 if let Some(&idx) = self.func_indices.get("__f64_to_str") {
                     return CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     );
                 }
                 inner
@@ -41274,7 +48561,7 @@ impl<'a> LoweringContext<'a> {
                 if let Some(&idx) = self.func_indices.get("__f64_to_str") {
                     return CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![as_f64] },
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     );
                 }
                 val
@@ -41316,7 +48603,7 @@ impl<'a> LoweringContext<'a> {
                 if let Some(&idx) = self.func_indices.get("__i64_to_str") {
                     return CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
-                        Type::String, ValType::I32,
+                        Type::String, self.str_val_ty(),
                     );
                 }
                 inner
@@ -41343,9 +48630,6 @@ impl<'a> LoweringContext<'a> {
         )
     }
 
-    /// w81a(D7)：整数 `toString()` / `format()` —— 按 AST 类型选择有符号/无符号
-    /// 十进制展开。无符号 32 位及以下先零扩展到 i64 再用有符号十进制度打印
-    /// （值域 [0, 2^32) 内有符号与无符号十进制一致）；UInt64 走 __u64_to_str。
     /// w228a：std.convert 整数 `format(spec)` 规格解析。
     /// 文法：`[+|-]<width>[.<precision>][bBoOxX]`（与 cjc 1.0.5 test_formatter
     /// 实测一致；`*`、空精度、未知后缀均判非法 → 调用方抛 IAE）。
@@ -41711,6 +48995,12 @@ impl<'a> LoweringContext<'a> {
         ))
     }
 
+    /// w81a(D7)：整数 `toString()` / `format()` —— 按 AST 类型选择有符号/无符号
+    /// 十进制展开。无符号 32 位及以下先零扩展到 i64 再用有符号十进制度打印
+    /// （值域 [0, 2^32) 内有符号与无符号十进制一致）；UInt64 走 __u64_to_str。
+    /// 同步 #14：`--gc` 下运行时 __i64_to_str/__u64_to_str 仍返回线性指针，
+    /// 须经 `__gc_linear_to_str` 包成 GC str（否则函数返回/String 变量/trap
+    /// 路径出现 i32 vs (ref null $Str) 类型错，w85b 接口默认体首次暴露）。
     fn lower_int_to_str(&mut self, object: &Expr, obj_ty: &crate::ast::Type) -> Result<CHIRExpr, String> {
         use crate::ast::Type;
         let inner = self.lower_expr(object)?;
@@ -41733,36 +49023,49 @@ impl<'a> LoweringContext<'a> {
                 };
                 let ext = self.zero_extend_uint_to_i64(inner, mask);
                 if let Some(&idx) = self.func_indices.get("__i64_to_str") {
-                    return Ok(CHIRExpr::new(
+                    let call = CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![ext] },
                         Type::String, ValType::I32,
-                    ));
+                    );
+                    return Ok(self.finish_int_str(call));
                 }
                 Ok(ext)
             }
             Type::UInt64 | Type::UIntNative => {
                 if let Some(&idx) = self.func_indices.get("__u64_to_str") {
-                    return Ok(CHIRExpr::new(
+                    let call = CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
                         Type::String, ValType::I32,
-                    ));
+                    );
+                    return Ok(self.finish_int_str(call));
                 }
                 Ok(inner)
             }
             _ => {
                 let inner = self.insert_cast_if_needed(inner, ValType::I64);
                 if let Some(&idx) = self.func_indices.get("__i64_to_str") {
-                    return Ok(CHIRExpr::new(
+                    let call = CHIRExpr::new(
                         CHIRExprKind::Call { func_idx: idx, args: vec![inner] },
                         Type::String, ValType::I32,
-                    ));
+                    );
+                    return Ok(self.finish_int_str(call));
                 }
                 Ok(inner)
             }
         }
     }
 
-    /// w81a(D8)：std.overflow 乘法溢出判定表达式（i32，1=溢出）。
+    /// 同步 #14：整数 toString 产物收尾——默认路径原样返回线性 i32 指针；
+    /// `--gc` 下把线性指针包成 GC str ref（见 lower_int_to_str 注释）。
+    fn finish_int_str(&self, lin: CHIRExpr) -> CHIRExpr {
+        if self.gc_string() {
+            self.gc_wrap_str(lin)
+        } else {
+            lin
+        }
+    }
+
+
     /// - 窄类型（Int8/16、UInt8/16）：按 i32 结果做值域检查 `r < min || r > max`；
     /// - 有符号全宽：`x == 0 ? 0 : (x == -1 ? y == MIN : (r / x) != y)`
     ///   —— 除法仅在其安全子集（x∉{0,-1}）求值，绝不触发 INT_MIN/-1 trap；
@@ -42207,59 +49510,93 @@ impl<'a> LoweringContext<'a> {
         close: &str,
     ) -> CHIRExpr {
         use crate::ast::Type;
-        let concat_idx = match self.func_indices.get("__str_concat").copied() {
-            Some(i) => i,
-            None => return arr,
-        };
-        let arr_local = self.alloc_local_typed("__arrstr_arr".into(), ValType::I32);
+        // --gc：String 为 GC array，拼接必须走 __gc_str_concat（线性 __str_concat
+        // 无法承载 ref）；线性模式保持原助手。
+        let concat_name = if self.gc_string() { "__gc_str_concat" } else { "__str_concat" };
+        if self.func_indices.get(concat_name).is_none() {
+            return arr;
+        }
+        // --gc：结果串局部为 GC array ref，拼接字面量（开/分隔/闭）必须同为
+        // GC 串类型；否则 CHIR `String` 字面量按 i32 线性地址发射，写 ref 局部
+        // 触发 wasm 验证失配（expected (ref null $Str), found i32）。线性模式
+        // svt == i32，行为不变。
+        let svt = self.str_val_ty();
+        let str_lit = |s: &str| CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, svt);
+        // --gc：`Array<String>` 等元素为 ref 的数组以 GC array 表示（array.len /
+        // array.get），不能再按线性 `[len][data]` 头读取；此处按接收者 wasm 类型
+        // 分派两条取长/取元素路径。
+        let gc_array = matches!(arr.wasm_ty, ValType::Ref(_))
+            && self.gc_types.array_index_of(&arr.ty).is_some();
+        let arr_wasm = if gc_array { arr.wasm_ty } else { ValType::I32 };
+        let arr_local = self.alloc_local_typed("__arrstr_arr".into(), arr_wasm);
         let len_local = self.alloc_local_typed("__arrstr_len".into(), ValType::I64);
         let idx_local = self.alloc_local_typed("__arrstr_idx".into(), ValType::I64);
-        let res_local = self.alloc_local_typed("__arrstr_res".into(), ValType::I32);
+        let res_local = self.alloc_local_typed("__arrstr_res".into(), svt);
         // w229a：分块拼接。逐元素直接 concat 到结果串使总拷贝量为 O(n²) 字节
         // （33k 元素 ≈ 3.4GB 分配 → __alloc 越界 trap）。改为把最多 256 个元素
         // 拼进小块 chunk，再并入结果（O(n²/256)），大容器 toString 可用。
-        let chunk_local = self.alloc_local_typed("__arrstr_chunk".into(), ValType::I32);
+        let chunk_local = self.alloc_local_typed("__arrstr_chunk".into(), svt);
 
         let elem_wasm = match elem_ty {
             Type::Unit | Type::Nothing => ValType::I32,
-            t => t.to_wasm(),
+            t => if self.gc_string() { self.gc_wasm_ty(t) } else { t.to_wasm() },
         };
         let i32_get = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int32, ValType::I32);
         let i64_get = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::Int64, ValType::I64);
-        let str_get = |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::String, ValType::I32);
+        let arr_ty_for_get = arr.ty.clone();
+        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_local), arr_ty_for_get.clone(), arr_wasm);
+        let str_get = {
+            let svt = self.str_val_ty();
+            move |i: u32| CHIRExpr::new(CHIRExprKind::Local(i), Type::String, svt)
+        };
 
         // len = (i64)(*(i32*)arr & 0x7fffffff) —— 数组头 offset 0 存元素个数；
         // w143a：屏蔽视图头最高位（`a.slice(s,n)` 返回 [len|0x80000000][data]，
-        // 不屏蔽会被当作负数长度而输出空数组）。
-        let len_expr = CHIRExpr::new(
-            CHIRExprKind::Cast {
-                expr: Box::new(CHIRExpr::new(
-                    CHIRExprKind::Binary {
-                        op: crate::ast::BinOp::BitAnd,
-                        left: Box::new(CHIRExpr::new(
-                            CHIRExprKind::FieldGet {
-                                object: Box::new(i32_get(arr_local)),
-                                field_offset: 0,
-                                field_ty: Type::Int32,
-                            },
-                            Type::Int32, ValType::I32,
-                        )),
-                        right: Box::new(CHIRExpr::new(
-                            CHIRExprKind::Integer(i32::MAX as i64),
-                            Type::Int32, ValType::I32,
-                        )),
-                    },
-                    Type::Int32, ValType::I32,
-                )),
-                from_ty: ValType::I32,
-                to_ty: ValType::I64,
-            },
-            Type::Int64, ValType::I64,
-        );
+        // 不屏蔽会被当作负数长度而输出空数组）。GC array 直接用 array.len。
+        let len_expr = if gc_array {
+            CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::ArrayLen(Box::new(arr_get())),
+                        Type::Int32, ValType::I32,
+                    )),
+                    from_ty: ValType::I32,
+                    to_ty: ValType::I64,
+                },
+                Type::Int64, ValType::I64,
+            )
+        } else {
+    CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::BitAnd,
+                            left: Box::new(CHIRExpr::new(
+                                CHIRExprKind::FieldGet {
+                                    object: Box::new(i32_get(arr_local)),
+                                    field_offset: 0,
+                                    field_ty: Type::Int32,
+                                },
+                                Type::Int32, ValType::I32,
+                            )),
+                            right: Box::new(CHIRExpr::new(
+                                CHIRExprKind::Integer(i32::MAX as i64),
+                                Type::Int32, ValType::I32,
+                            )),
+                        },
+                        Type::Int32, ValType::I32,
+                    )),
+                    from_ty: ValType::I32,
+                    to_ty: ValType::I64,
+                },
+                Type::Int64, ValType::I64,
+            )
+        };
+
         let init_stmts = vec![
             crate::chir::CHIRStmt::Let {
                 local_idx: arr_local,
-                value: self.insert_cast_if_needed(arr, ValType::I32),
+                value: if gc_array { arr } else { self.insert_cast_if_needed(arr, ValType::I32) },
             },
             crate::chir::CHIRStmt::Let { local_idx: len_local, value: len_expr },
             crate::chir::CHIRStmt::Let {
@@ -42268,11 +49605,11 @@ impl<'a> LoweringContext<'a> {
             },
             crate::chir::CHIRStmt::Let {
                 local_idx: res_local,
-                value: CHIRExpr::new(CHIRExprKind::String(String::new()), Type::String, ValType::I32),
+                value: CHIRExpr::new(CHIRExprKind::String(String::new()), Type::String, svt),
             },
             crate::chir::CHIRStmt::Let {
                 local_idx: chunk_local,
-                value: CHIRExpr::new(CHIRExprKind::String(open.to_string()), Type::String, ValType::I32),
+                value: str_lit(open),
             },
         ];
         // cond: idx < len
@@ -42284,10 +49621,12 @@ impl<'a> LoweringContext<'a> {
             },
             Type::Bool, ValType::I32,
         );
+        let conv_ty = self.str_val_ty();
+        let concat_idx = self.func_indices[concat_name];
         let concat = |a: CHIRExpr, b: CHIRExpr| {
             CHIRExpr::new(
                 CHIRExprKind::Call { func_idx: concat_idx, args: vec![a, b] },
-                Type::String, ValType::I32,
+                Type::String, conv_ty,
             )
         };
         // if (idx > 0) { res = res + ", " }
@@ -42295,7 +49634,7 @@ impl<'a> LoweringContext<'a> {
             target: crate::chir::CHIRLValue::Local(chunk_local),
             value: concat(
                 str_get(chunk_local),
-                CHIRExpr::new(CHIRExprKind::String(sep.to_string()), Type::String, ValType::I32),
+                str_lit(sep),
             ),
         };
         let sep_if = CHIRExpr::new(
@@ -42319,7 +49658,7 @@ impl<'a> LoweringContext<'a> {
         // piece = elem 的字符串形式
         let elem_val = CHIRExpr::new(
             CHIRExprKind::ArrayGet {
-                array: Box::new(i32_get(arr_local)),
+                array: Box::new(if gc_array { arr_get() } else { i32_get(arr_local) }),
                 index: Box::new(i64_get(idx_local)),
             },
             elem_ty.clone(), elem_wasm,
@@ -42365,7 +49704,7 @@ impl<'a> LoweringContext<'a> {
                         },
                         crate::chir::CHIRStmt::Assign {
                             target: crate::chir::CHIRLValue::Local(chunk_local),
-                            value: CHIRExpr::new(CHIRExprKind::String(String::new()), Type::String, ValType::I32),
+                            value: CHIRExpr::new(CHIRExprKind::String(String::new()), Type::String, svt),
                         },
                     ],
                     result: None,
@@ -42402,7 +49741,7 @@ impl<'a> LoweringContext<'a> {
             target: crate::chir::CHIRLValue::Local(res_local),
             value: concat(
                 str_get(res_local),
-                CHIRExpr::new(CHIRExprKind::String(close.to_string()), Type::String, ValType::I32),
+                str_lit(close),
             ),
         };
         let mut stmts = init_stmts;
@@ -42414,7 +49753,7 @@ impl<'a> LoweringContext<'a> {
                 stmts,
                 result: Some(Box::new(str_get(res_local))),
             }),
-            Type::String, ValType::I32,
+            Type::String, self.str_val_ty(),
         )
     }
 
@@ -43103,11 +50442,23 @@ impl<'a> LoweringContext<'a> {
         let Some((av, elem)) = self.pipeline_array_view(coll, &coll_ty) else {
             return Ok(None);
         };
-        let elem_wasm = match &elem {
-            crate::ast::Type::Unit | crate::ast::Type::Nothing => return Ok(None),
-            t => t.to_wasm(),
+        // w220a：--gc 下引用类型元素的 Array 视图（容器 toArray 的结果）是 GC array
+        //（`(ref $GArr$T)`，元素槽为 ref），长度/元素必须走 array.len / array.get，
+        // 而非线性头的 `Load offset 0` / 按槽宽读取。此前对 String 等元素仍按线性
+        // 数组处理 → 对 ref 发射 i32 load → 模块非法（first/last 全失败）。
+        let gc_elem = matches!(
+            self.gc_wasm_ty(&crate::ast::Type::Array(Box::new(elem.clone()))),
+            ValType::Ref(_)
+        );
+        let elem_wasm = if gc_elem {
+            self.gc_wasm_ty(&elem)
+        } else {
+            match &elem {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => return Ok(None),
+                t => t.to_wasm(),
+            }
         };
-        if !matches!(elem_wasm, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64) {
+        if !gc_elem && !matches!(elem_wasm, ValType::I32 | ValType::I64 | ValType::F32 | ValType::F64) {
             return Ok(None);
         }
         let is_num = matches!(
@@ -43127,21 +50478,57 @@ impl<'a> LoweringContext<'a> {
                 | crate::ast::Type::Float64
                 | crate::ast::Type::Rune
         );
-        if name != "first" && name != "last" && !is_num {
+        // GC 元素只支持 first/last（min/max 需数值比较，GC ref 不可比较）。
+        if gc_elem && name != "first" && name != "last" {
+            return Ok(None);
+        }
+        if !gc_elem && name != "first" && name != "last" && !is_num {
             return Ok(None);
         }
         let arr = self.lower_expr(&av)?;
-        let arr = self.insert_cast_if_needed(arr, ValType::I32);
-        let arr_l = self.alloc_local_typed("__w182a_eo_arr".into(), ValType::I32);
+        let arr = if gc_elem {
+            arr
+        } else {
+            self.insert_cast_if_needed(arr, ValType::I32)
+        };
+        let arr_valty = if gc_elem { arr.wasm_ty } else { ValType::I32 };
+        let arr_l = self.alloc_local_typed("__w182a_eo_arr".into(), arr_valty);
         let len_l = self.alloc_local_typed("__w182a_eo_len".into(), ValType::I32);
-        let arr_get = || CHIRExpr::new(CHIRExprKind::Local(arr_l), crate::ast::Type::Int32, ValType::I32);
+        let arr_get = || {
+            if gc_elem {
+                CHIRExpr::new(
+                    CHIRExprKind::Local(arr_l),
+                    crate::ast::Type::Array(Box::new(elem.clone())),
+                    arr_valty,
+                )
+            } else {
+                CHIRExpr::new(CHIRExprKind::Local(arr_l), crate::ast::Type::Int32, ValType::I32)
+            }
+        };
         let len_get = || CHIRExpr::new(CHIRExprKind::Local(len_l), crate::ast::Type::Int32, ValType::I32);
         let idx0 = || CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32);
-        let len_load = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(arr_get()), offset: 0, align: 2 },
-            crate::ast::Type::Int32,
-            ValType::I32,
-        );
+        let len_load = if gc_elem {
+            // GC array 长度 = array.len（i32），再按原口径扩为 i64。
+            CHIRExpr::new(
+                CHIRExprKind::Cast {
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::ArrayLen(Box::new(arr_get())),
+                        crate::ast::Type::Int64,
+                        ValType::I64,
+                    )),
+                    from_ty: ValType::I64,
+                    to_ty: ValType::I32,
+                },
+                crate::ast::Type::Int32,
+                ValType::I32,
+            )
+        } else {
+            CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(arr_get()), offset: 0, align: 2 },
+                crate::ast::Type::Int32,
+                ValType::I32,
+            )
+        };
         let zero_len_cond = CHIRExpr::new(
             CHIRExprKind::Binary {
                 op: crate::ast::BinOp::Gt,
@@ -43291,6 +50678,12 @@ impl<'a> LoweringContext<'a> {
             then_result = self.lower_option_some(best_get(), elem.clone())?;
         }
         let none_result = self.lower_option_none(elem.clone());
+        // Option<T> 的结果 wasm 类型：GC 元素为可空 ref，线性元素为 i32 盒。
+        let opt_wasm_out = if gc_elem {
+            self.gc_wasm_ty(&crate::ast::Type::Option(Box::new(elem.clone())))
+        } else {
+            ValType::I32
+        };
         let if_expr = CHIRExpr::new(
             CHIRExprKind::If {
                 cond: Box::new(zero_len_cond),
@@ -43304,7 +50697,7 @@ impl<'a> LoweringContext<'a> {
                 }),
             },
             crate::ast::Type::Option(Box::new(elem.clone())),
-            ValType::I32,
+            opt_wasm_out,
         );
         Ok(Some(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock {
@@ -43312,7 +50705,7 @@ impl<'a> LoweringContext<'a> {
                 result: Some(Box::new(if_expr)),
             }),
             crate::ast::Type::Option(Box::new(elem)),
-            ValType::I32,
+            opt_wasm_out,
         )))
     }
 
@@ -43615,6 +51008,13 @@ impl<'a> LoweringContext<'a> {
         let Some(base) = obj_ast_ty else { return Ok(None) };
         match base {
             Type::Struct(name, args) if name == "ArrayList" => {
+                // 任务包 #4（2.1b）：GC ref 元素走 `__gc_arraylist_get$T`。
+                if let Some(l) = self.gc_al_layout(base) {
+                    let obj = self.lower_expr(array)?;
+                    let obj = self.insert_cast_if_needed(obj, Self::gc_al_list_valty(&l));
+                    let idx = self.lower_expr(index)?;
+                    return Ok(Some(self.gc_al_get_call(obj, &l, idx)?));
+                }
                 let elem = args.first().cloned().unwrap_or(Type::Int64);
                 let elem_wasm = match &elem {
                     Type::Unit | Type::Nothing => ValType::I32,
@@ -43754,6 +51154,86 @@ impl<'a> LoweringContext<'a> {
         k_ty: Type,
         val_ty: Type,
     ) -> Result<Option<CHIRExpr>, String> {
+        // 任务包 #5（阶段 4b）：GC ref 键族的下标读。
+        {
+            let map_ty = Type::Map(Box::new(k_ty.clone()), Box::new(val_ty.clone()));
+            if let Some(l) = self.gc_hm_layout(&map_ty) {
+                let (Some(con_idx), Some(get_idx)) =
+                    (self.gc_hm_fn("contains", &l), self.gc_hm_fn("get", &l))
+                else {
+                    return Ok(None);
+                };
+                let map_wasm = self.gc_wasm_ty(&map_ty);
+                let key_wasm = self.gc_wasm_ty(&k_ty);
+                let val_wasm = self.gc_wasm_ty(&val_ty);
+                let obj = self.lower_expr(array)?;
+                let obj = self.insert_cast_if_needed(obj, map_wasm.clone());
+                let key = self.lower_expr_expected(index, Some(&k_ty))?;
+                let key = self.insert_cast_if_needed(key, key_wasm.clone());
+                let arr_l = self.alloc_local_typed("__gchmi_obj".into(), map_wasm);
+                let key_l = self.alloc_local_typed("__gchmi_key".into(), key_wasm);
+                let arr_get =
+                    || CHIRExpr::new(CHIRExprKind::Local(arr_l), Type::Int32, ValType::I32);
+                let key_get = || {
+                    CHIRExpr::new(
+                        CHIRExprKind::Local(key_l),
+                        k_ty.clone(),
+                        self.gc_wasm_ty(&k_ty),
+                    )
+                };
+                let present = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: con_idx, args: vec![arr_get(), key_get()] },
+                    Type::Bool,
+                    ValType::I32,
+                );
+                let call = CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: get_idx, args: vec![arr_get(), key_get()] },
+                    val_ty.clone(),
+                    val_wasm.clone(),
+                );
+                // GC 异常消息目前以线性 String 表示，无法承载 GC 串；缺失键
+                // 暂时以 trap 处理（等价于运行期终止），followup 再补
+                // NoneValueException 的 GC 消息承载。
+                let raise = CHIRExpr::new(
+                    CHIRExprKind::Unreachable,
+                    crate::ast::Type::Nothing,
+                    ValType::I32,
+                );
+                let else_stmts = vec![crate::chir::CHIRStmt::Expr(raise)];
+                let zero = if matches!(val_wasm, ValType::Ref(_)) {
+                    self.gc_val_zero(&val_ty)
+                        .unwrap_or_else(|| self.chir_zero(ValType::I32))
+                } else {
+                    self.chir_zero(val_wasm.clone())
+                };
+                let ife = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(present),
+                        then_block: crate::chir::CHIRBlock {
+                            stmts: vec![],
+                            result: Some(Box::new(call)),
+                        },
+                        else_block: Some(crate::chir::CHIRBlock {
+                            stmts: else_stmts,
+                            result: Some(Box::new(zero)),
+                        }),
+                    },
+                    val_ty.clone(),
+                    val_wasm.clone(),
+                );
+                return Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock {
+                        stmts: vec![
+                            crate::chir::CHIRStmt::Let { local_idx: arr_l, value: obj },
+                            crate::chir::CHIRStmt::Let { local_idx: key_l, value: key },
+                        ],
+                        result: Some(Box::new(ife)),
+                    }),
+                    val_ty,
+                    val_wasm,
+                )));
+            }
+        }
         let val_wasm = match &val_ty {
             Type::Unit | Type::Nothing => ValType::I32,
             t => t.to_wasm(),
@@ -44039,6 +51519,27 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
+    /// 任务包 #4（2.2-3）：以「元素类型」为 λ 形参推断 λ 体返回类型——镜像
+    /// `emit_lambda_function` 在 λ 形参被注入元素类型后的返回推断，使调用点
+    /// call_indirect 的结果类型与合成 λ 函数一致。显式返回注解优先。
+    fn infer_lambda_ret_with_param(
+        &self,
+        lam: &Expr,
+        param_ty: &crate::ast::Type,
+    ) -> Option<crate::ast::Type> {
+        if let Expr::Lambda { params, return_type, body, .. } = lam {
+            if let Some(rt) = return_type {
+                return Some(rt.clone());
+            }
+            let mut sub = self.type_ctx.clone();
+            for (n, _) in params {
+                sub.add_local(n.clone(), param_ty.clone());
+            }
+            return sub.infer_expr(body).ok();
+        }
+        None
+    }
+
     /// w118a（followup 3）：`??` 的 Option 载荷类型 `u` 与右值静态类型 `d` 是否可在
     /// 常规（装箱结果类型 = u）路径下安全打印。同类型、同为整数、同为浮点、
     /// Unit/Nothing 视为相容；整数↔浮点、数值↔Bool/String 等跨类别不相容，需走
@@ -44116,42 +51617,79 @@ impl<'a> LoweringContext<'a> {
         named_args: &[(String, Expr)],
     ) -> Result<CHIRExpr, String> {
         let obj = self.lower_expr(object)?;
-        let obj = self.insert_cast_if_needed(obj, ValType::I32);
-        let ptr = self.alloc_local_typed("__optmc_ptr".into(), ValType::I32);
-        let ptr_get = || CHIRExpr::new(CHIRExprKind::Local(ptr), crate::ast::Type::Int32, ValType::I32);
-        let tag = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 },
-            crate::ast::Type::Int32, ValType::I32,
-        );
-        let cond = CHIRExpr::new(
-            CHIRExprKind::Binary {
-                op: crate::ast::BinOp::Eq,
-                left: Box::new(tag),
-                right: Box::new(CHIRExpr::new(
-                    CHIRExprKind::Integer(1),
-                    crate::ast::Type::Int32,
-                    ValType::I32,
-                )),
-            },
-            crate::ast::Type::Bool,
-            ValType::I32,
-        );
-        // w131a：载荷宽度按载荷静态类型决定（Int64/UInt64/IntNative/Float64 为 8 字节，
-        // 其余装箱载荷指针/标量为 4 字节），否则标量 Int64 载荷只读回低 4 字节。
-        let payload_wasm = match payload_ty {
-            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-            t => t.to_wasm(),
+        // --gc：Option<类/接口> 是可空 typed ref，无 [tag][payload] 盒：守卫改
+        // `ref.is_null`，接收者即该 ref（ref.as_non_null）。线性模式沿用盒。
+        let gc_opt = matches!(obj.wasm_ty, ValType::Ref(_));
+        let obj = if gc_opt {
+            obj
+        } else {
+            self.insert_cast_if_needed(obj, ValType::I32)
         };
-        let payload_align = match payload_wasm {
-            ValType::I64 | ValType::F64 => 3u32,
-            _ => 2u32,
+        let opt_wasm = if gc_opt { obj.wasm_ty } else { ValType::I32 };
+        let ptr = self.alloc_local_typed("__optmc_ptr".into(), opt_wasm);
+        let ptr_get = || {
+            CHIRExpr::new(
+                CHIRExprKind::Local(ptr),
+                crate::ast::Type::Option(Box::new(payload_ty.clone())),
+                opt_wasm,
+            )
         };
-        let recv = self.alloc_local_typed("__optmc_recv".into(), payload_wasm);
-        let recv_load = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align: payload_align },
-            payload_ty.clone(),
-            payload_wasm,
-        );
+        let (cond, recv_wasm, recv_load) = if gc_opt {
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Unary {
+                    op: crate::ast::UnaryOp::Not,
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(ptr_get())),
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool,
+                ValType::I32,
+            );
+            let recv_wasm = self.gc_wasm_ty(payload_ty);
+            let recv_load = CHIRExpr::new(
+                CHIRExprKind::RefAsNonNull(Box::new(ptr_get())),
+                payload_ty.clone(),
+                recv_wasm,
+            );
+            (cond, recv_wasm, recv_load)
+        } else {
+            let tag = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(tag),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(1),
+                        crate::ast::Type::Int32,
+                        ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool,
+                ValType::I32,
+            );
+            // w131a：载荷宽度按载荷静态类型决定（Int64/UInt64/IntNative/Float64 为 8 字节，
+            // 其余装箱载荷指针/标量为 4 字节），否则标量 Int64 载荷只读回低 4 字节。
+            let payload_wasm = match payload_ty {
+                crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+                t => t.to_wasm(),
+            };
+            let payload_align = match payload_wasm {
+                ValType::I64 | ValType::F64 => 3u32,
+                _ => 2u32,
+            };
+            let recv_load = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align: payload_align },
+                payload_ty.clone(),
+                payload_wasm,
+            );
+            (cond, payload_wasm, recv_load)
+        };
+        let recv = self.alloc_local_typed("__optmc_recv".into(), recv_wasm);
         // 合成接收者局部变量（唯一名，避免与用户变量冲突）。
         let recv_name = format!("__optmc_recv_{}", recv);
         self.local_map.insert(recv_name.clone(), recv);
@@ -44200,6 +51738,10 @@ impl<'a> LoweringContext<'a> {
         let some = self.wrap_value_in_option(call, ret_ty.clone());
         let none = self.lower_option_none(ret_ty.clone());
         let result_ty = crate::ast::Type::Option(Box::new(ret_ty));
+        let result_wasm = match &result_ty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
         let then_block = crate::chir::CHIRBlock {
             stmts: vec![crate::chir::CHIRStmt::Let { local_idx: recv, value: recv_load }],
             result: Some(Box::new(some)),
@@ -44214,7 +51756,7 @@ impl<'a> LoweringContext<'a> {
                 }),
             },
             result_ty.clone(),
-            ValType::I32,
+            result_wasm,
         );
         Ok(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock {
@@ -44222,7 +51764,7 @@ impl<'a> LoweringContext<'a> {
                 result: Some(Box::new(if_expr)),
             }),
             result_ty,
-            ValType::I32,
+            result_wasm,
         ))
     }
 
@@ -44475,35 +52017,65 @@ impl<'a> LoweringContext<'a> {
             return Ok(None);
         }
         let obj = self.lower_expr(object)?;
-        let obj = self.insert_cast_if_needed(obj, ValType::I32);
-        let ptr = self.alloc_local_typed("__optbf_ptr".into(), ValType::I32);
+        // --gc：Option<String/类> 是可空 typed ref，守卫/载荷改 ref 语义。
+        let gc_opt = matches!(obj.wasm_ty, ValType::Ref(_));
+        let obj = if gc_opt {
+            obj
+        } else {
+            self.insert_cast_if_needed(obj, ValType::I32)
+        };
+        let opt_wasm = if gc_opt { obj.wasm_ty } else { ValType::I32 };
+        let ptr = self.alloc_local_typed("__optbf_ptr".into(), opt_wasm);
         let ptr_get =
-            || CHIRExpr::new(CHIRExprKind::Local(ptr), crate::ast::Type::Int32, ValType::I32);
-        let tag = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 },
-            crate::ast::Type::Int32,
-            ValType::I32,
-        );
-        let cond = CHIRExpr::new(
-            CHIRExprKind::Binary {
-                op: crate::ast::BinOp::Eq,
-                left: Box::new(tag),
-                right: Box::new(CHIRExpr::new(
-                    CHIRExprKind::Integer(1),
-                    crate::ast::Type::Int32,
-                    ValType::I32,
-                )),
-            },
-            crate::ast::Type::Bool,
-            ValType::I32,
-        );
-        // String / Array 载荷均为 4 字节指针。
-        let recv = self.alloc_local_typed("__optbf_recv".into(), ValType::I32);
-        let recv_load = CHIRExpr::new(
-            CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align: 2 },
-            payload_ty.clone(),
-            ValType::I32,
-        );
+            || CHIRExpr::new(CHIRExprKind::Local(ptr), crate::ast::Type::Int32, opt_wasm);
+        let (cond, recv_wasm, recv_load) = if gc_opt {
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Unary {
+                    op: crate::ast::UnaryOp::Not,
+                    expr: Box::new(CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(ptr_get())),
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool,
+                ValType::I32,
+            );
+            let rw = self.gc_wasm_ty(payload_ty);
+            let load = CHIRExpr::new(
+                CHIRExprKind::RefAsNonNull(Box::new(ptr_get())),
+                payload_ty.clone(),
+                rw,
+            );
+            (cond, rw, load)
+        } else {
+            let tag = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 0, align: 2 },
+                crate::ast::Type::Int32,
+                ValType::I32,
+            );
+            let cond = CHIRExpr::new(
+                CHIRExprKind::Binary {
+                    op: crate::ast::BinOp::Eq,
+                    left: Box::new(tag),
+                    right: Box::new(CHIRExpr::new(
+                        CHIRExprKind::Integer(1),
+                        crate::ast::Type::Int32,
+                        ValType::I32,
+                    )),
+                },
+                crate::ast::Type::Bool,
+                ValType::I32,
+            );
+            // String / Array 载荷均为 4 字节指针。
+            let load = CHIRExpr::new(
+                CHIRExprKind::Load { ptr: Box::new(ptr_get()), offset: 4, align: 2 },
+                payload_ty.clone(),
+                ValType::I32,
+            );
+            (cond, ValType::I32, load)
+        };
+        let recv = self.alloc_local_typed("__optbf_recv".into(), recv_wasm);
         let recv_name = format!("__optbf_recv_{}", recv);
         self.local_map.insert(recv_name.clone(), recv);
         self.local_ast_types.insert(recv_name.clone(), payload_ty.clone());
@@ -44523,6 +52095,10 @@ impl<'a> LoweringContext<'a> {
         let some = self.wrap_value_in_option(fval, ret_ty.clone());
         let none = self.lower_option_none(ret_ty.clone());
         let result_ty = crate::ast::Type::Option(Box::new(ret_ty));
+        let result_wasm = match &result_ty {
+            crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
+            t => self.gc_wasm_ty(t),
+        };
         let then_block = crate::chir::CHIRBlock {
             stmts: vec![crate::chir::CHIRStmt::Let { local_idx: recv, value: recv_load }],
             result: Some(Box::new(some)),
@@ -44537,7 +52113,7 @@ impl<'a> LoweringContext<'a> {
                 }),
             },
             result_ty.clone(),
-            ValType::I32,
+            result_wasm,
         );
         Ok(Some(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock {
@@ -44545,7 +52121,7 @@ impl<'a> LoweringContext<'a> {
                 result: Some(Box::new(if_expr)),
             }),
             result_ty,
-            ValType::I32,
+            result_wasm,
         )))
     }
 
@@ -44662,6 +52238,21 @@ impl<'a> LoweringContext<'a> {
             // isSome: tag == 1；isNone: tag != 1（tag 仅 0/1，等价 tag == 0）
             "isSome" | "isNone" if args.is_empty() => {
                 let obj = self.lower_expr(object)?;
+                // 任务包 #4（2.1b）：GC Option<类|Any> 是可空 typed ref（None=null），
+                // 不能按线性盒读 tag@0（会把 ref 强转 i32）。
+                if matches!(obj.wasm_ty, ValType::Ref(_)) {
+                    let isnull = CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(obj)),
+                        Type::Bool, ValType::I32,
+                    );
+                    if method == "isSome" {
+                        return Ok(Some(CHIRExpr::new(
+                            CHIRExprKind::Unary { op: crate::ast::UnaryOp::Not, expr: Box::new(isnull) },
+                            Type::Bool, ValType::I32,
+                        )));
+                    }
+                    return Ok(Some(isnull));
+                }
                 let obj = self.insert_cast_if_needed(obj, ValType::I32);
                 // w91b(NF1)：`Option<函数类型>` 采用可空闭包指针表示（None = 0，
                 // Some(f) = f 的闭包指针），无可读 tag 字段。isSome/isNone 改为
@@ -44806,6 +52397,61 @@ impl<'a> LoweringContext<'a> {
             // 依赖前序 map 折叠后静态类型仍携带 Option<T>。
             "getOrDefault" if args.len() == 1 => {
                 let obj = self.lower_expr(object)?;
+                // 任务包 #4（2.2-2）：Option<ref>（可空 typed ref）——Some → 非空
+                // ref 直接返回；None → 求值默认闭包 λ()。此前按线性盒强转 i32，
+                // 对 ref 选项是非法 wasm。
+                if let ValType::Ref(obj_rt) = obj.wasm_ty {
+                    let payload_wasm = self.gc_wasm_ty(payload_ty);
+                    let opt_ast = Type::Option(Box::new(payload_ty.clone()));
+                    let nonnull = ValType::Ref(wasm_encoder::RefType {
+                        nullable: false,
+                        heap_type: obj_rt.heap_type,
+                    });
+                    let src_local = self.alloc_local_typed("__opt_god_ref".into(), obj.wasm_ty);
+                    let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_local), opt_ast.clone(), obj.wasm_ty);
+                    let lam = self.lower_expr(&args[0])?;
+                    let lam_local = self.alloc_local_typed("__opt_god_fn".into(), ValType::I32);
+                    let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_local), Type::Int32, ValType::I32);
+                    let fn_idx = CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                        Type::Int32, ValType::I32,
+                    );
+                    let default_call = CHIRExpr::new(
+                        CHIRExprKind::CallIndirect {
+                            type_idx: 0,
+                            args: vec![lam_get()],
+                            callee: Box::new(fn_idx),
+                        },
+                        payload_ty.clone(), payload_wasm,
+                    );
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(src_get())),
+                        Type::Bool, ValType::I32,
+                    );
+                    let then_block = CHIRBlock { stmts: vec![], result: Some(Box::new(default_call)) };
+                    let some = CHIRExpr::new(
+                        CHIRExprKind::RefAsNonNull(Box::new(src_get())),
+                        payload_ty.clone(), nonnull,
+                    );
+                    let else_block = CHIRBlock { stmts: vec![], result: Some(Box::new(some)) };
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Block(CHIRBlock {
+                            stmts: vec![
+                                CHIRStmt::Let { local_idx: src_local, value: obj },
+                                CHIRStmt::Let { local_idx: lam_local, value: lam },
+                            ],
+                            result: Some(Box::new(CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(cond),
+                                    then_block,
+                                    else_block: Some(else_block),
+                                },
+                                payload_ty.clone(), payload_wasm,
+                            ))),
+                        }),
+                        payload_ty.clone(), payload_wasm,
+                    )));
+                }
                 let obj = self.insert_cast_if_needed(obj, ValType::I32);
                 let src_local = self.alloc_local_typed("__opt_god_src".into(), ValType::I32);
                 let lam = self.lower_expr(&args[0])?;
@@ -44942,6 +52588,60 @@ impl<'a> LoweringContext<'a> {
                     )));
                 }
                 let obj = self.lower_expr(object)?;
+                // §10（item3）：Option<Any>/Option<类> 为可空 typed ref → ref.is_null 分派。
+                if matches!(obj.wasm_ty, ValType::Ref(_)) {
+                    let obj_wasm = obj.wasm_ty;
+                    let payload_wasm = self.gc_wasm_ty(&payload_ty);
+                    let nonnull = match obj_wasm {
+                        ValType::Ref(rt) => ValType::Ref(wasm_encoder::RefType {
+                            nullable: false,
+                            heap_type: rt.heap_type,
+                        }),
+                        other => other,
+                    };
+                    let src_local = self.alloc_local_typed("__opt_got_src".into(), obj_wasm);
+                    let src_get = || {
+                        CHIRExpr::new(CHIRExprKind::Local(src_local), payload_ty.clone(), obj_wasm)
+                    };
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(src_get())),
+                        Type::Bool, ValType::I32,
+                    );
+                    let payload = CHIRExpr::new(
+                        CHIRExprKind::RefAsNonNull(Box::new(src_get())),
+                        payload_ty.clone(), nonnull,
+                    );
+                    let raise = self.build_raise_exc_block_ex("", "NoneValueException", false, None);
+                    let mut raise_stmts = vec![crate::chir::CHIRStmt::Expr(raise)];
+                    if self.try_body_depth == 0 {
+                        raise_stmts.extend(self.exc_propagate_action());
+                    }
+                    // cond = ref.is_null；真 → None → 抛异常；假 → Some → 取载荷。
+                    let then_block = crate::chir::CHIRBlock {
+                        stmts: raise_stmts,
+                        result: Some(Box::new(CHIRExpr::new(
+                            CHIRExprKind::Unreachable,
+                            payload_ty.clone(), payload_wasm,
+                        ))),
+                    };
+                    let else_block = crate::chir::CHIRBlock {
+                        stmts: vec![], result: Some(Box::new(payload)),
+                    };
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Let { local_idx: src_local, value: obj }],
+                            result: Some(Box::new(CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(cond),
+                                    then_block,
+                                    else_block: Some(else_block),
+                                },
+                                payload_ty.clone(), payload_wasm,
+                            ))),
+                        }),
+                        payload_ty.clone(), payload_wasm,
+                    )));
+                }
                 let obj = self.insert_cast_if_needed(obj, ValType::I32);
                 let src_local = self.alloc_local_typed("__opt_got_src".into(), ValType::I32);
                 let src_get = || {
@@ -45027,6 +52727,150 @@ impl<'a> LoweringContext<'a> {
             // map(λ)：Some(v) → Some(λ(v))；None → None（λ 不调用）
             "map" if args.len() == 1 => {
                 let opt = self.lower_expr(object)?;
+                // 任务包 #4（2.2-2）：Option<ref> 的 map —— None(null)→null；
+                // Some→λ(非空载荷)。λ 返回 ref 时结果仍是可空 ref；λ 返回标量时
+                // 结果退回线性 Option 盒（两种表示按 λ 返回类型分别构造）。
+                if let ValType::Ref(opt_rt) = opt.wasm_ty {
+                    // λ 形参 = 载荷类型（与 2.2-3 的合成函数注入一致）；返回类型
+                    // 以载荷类型为形参推断 λ 体（镜像 emit_lambda_function）。
+                    let lam_ret_ty = self
+                        .infer_lambda_ret_with_param(&args[0], payload_ty)
+                        .unwrap_or(payload_ty.clone());
+                    let opt_ast = Type::Option(Box::new(payload_ty.clone()));
+                    let opt_wasm = opt.wasm_ty;
+                    let src_local = self.alloc_local_typed("__opt_map_ref".into(), opt_wasm);
+                    let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_local), opt_ast.clone(), opt_wasm);
+                    let lam = self.lower_expr(&args[0])?;
+                    let lam_local = self.alloc_local_typed("__opt_map_fn".into(), ValType::I32);
+                    let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_local), Type::Int32, ValType::I32);
+                    let fn_idx = CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                        Type::Int32, ValType::I32,
+                    );
+                    let payload_arg = CHIRExpr::new(
+                        CHIRExprKind::RefAsNonNull(Box::new(src_get())),
+                        payload_ty.clone(), self.gc_wasm_ty(payload_ty),
+                    );
+                    let ret_wasm = self.gc_wasm_ty(&lam_ret_ty);
+                    let call = CHIRExpr::new(
+                        CHIRExprKind::CallIndirect {
+                            type_idx: 0,
+                            args: vec![lam_get(), payload_arg],
+                            callee: Box::new(fn_idx),
+                        },
+                        lam_ret_ty.clone(), ret_wasm,
+                    );
+                    if matches!(ret_wasm, ValType::Ref(_)) {
+                        // λ 返回 ref → 结果 Option<ret> = 可空 ref。
+                        let res_ast = Type::Option(Box::new(lam_ret_ty.clone()));
+                        let res_wasm = self.gc_wasm_ty(&res_ast);
+                        let heap = match res_wasm {
+                            ValType::Ref(rt) => match rt.heap_type {
+                                wasm_encoder::HeapType::Concrete(h) => h,
+                                _ => return Err("Option.map: 非具体 heap 类型".into()),
+                            },
+                            _ => return Err("Option.map: 结果非 ref".into()),
+                        };
+                        let nul = CHIRExpr::new(CHIRExprKind::RefNull(heap), res_ast.clone(), res_wasm);
+                        let outer = CHIRExpr::new(
+                            CHIRExprKind::If {
+                                cond: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::RefIsNull(Box::new(src_get())),
+                                    Type::Bool, ValType::I32,
+                                )),
+                                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(nul)) },
+                                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(call)) }),
+                            },
+                            res_ast.clone(), res_wasm,
+                        );
+                        return Ok(Some(CHIRExpr::new(
+                            CHIRExprKind::Block(CHIRBlock {
+                                stmts: vec![
+                                    CHIRStmt::Let { local_idx: src_local, value: opt },
+                                    CHIRStmt::Let { local_idx: lam_local, value: lam },
+                                ],
+                                result: Some(Box::new(outer)),
+                            }),
+                            res_ast, res_wasm,
+                        )));
+                    }
+                    // λ 返回标量 → 线性 Option 盒（tag@0 + payload@4）。
+                    let res_ast = Type::Option(Box::new(lam_ret_ty.clone()));
+                    let wide = ret_wasm == ValType::I64 || ret_wasm == ValType::F64;
+                    let ret_align: u32 = if wide { 3 } else { 2 };
+                    let total: i64 = 4 + if wide { 8 } else { 4 };
+                    let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+                    let res_local = self.alloc_local_typed("__opt_map_dst".into(), ValType::I32);
+                    let dst_get = || CHIRExpr::new(CHIRExprKind::Local(res_local), Type::Int32, ValType::I32);
+                    let stmts = vec![
+                        CHIRStmt::Let { local_idx: src_local, value: opt },
+                        CHIRStmt::Let { local_idx: lam_local, value: lam },
+                        CHIRStmt::Let {
+                            local_idx: res_local,
+                            value: CHIRExpr::new(
+                                CHIRExprKind::Call {
+                                    func_idx: alloc_idx,
+                                    args: vec![CHIRExpr::new(CHIRExprKind::Integer(total), Type::Int32, ValType::I32)],
+                                },
+                                Type::Int32, ValType::I32,
+                            ),
+                        },
+                        // 默认 None：tag=0。
+                        CHIRStmt::Expr(CHIRExpr::new(
+                            CHIRExprKind::Store {
+                                ptr: Box::new(dst_get()),
+                                value: Box::new(CHIRExpr::new(CHIRExprKind::Integer(0), Type::Int32, ValType::I32)),
+                                offset: 0, align: 2,
+                            },
+                            Type::Unit, ValType::I32,
+                        )),
+                        // Some：非空源 → 写 tag=1 与 λ 结果。
+                        CHIRStmt::Expr(CHIRExpr::new(
+                            CHIRExprKind::If {
+                                cond: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::Unary {
+                                        op: crate::ast::UnaryOp::Not,
+                                        expr: Box::new(CHIRExpr::new(
+                                            CHIRExprKind::RefIsNull(Box::new(src_get())),
+                                            Type::Bool, ValType::I32,
+                                        )),
+                                    },
+                                    Type::Bool, ValType::I32,
+                                )),
+                                then_block: CHIRBlock {
+                                    stmts: vec![
+                                        CHIRStmt::Expr(CHIRExpr::new(
+                                            CHIRExprKind::Store {
+                                                ptr: Box::new(dst_get()),
+                                                value: Box::new(call),
+                                                offset: 4, align: ret_align,
+                                            },
+                                            Type::Unit, ValType::I32,
+                                        )),
+                                        CHIRStmt::Expr(CHIRExpr::new(
+                                            CHIRExprKind::Store {
+                                                ptr: Box::new(dst_get()),
+                                                value: Box::new(CHIRExpr::new(CHIRExprKind::Integer(1), Type::Int32, ValType::I32)),
+                                                offset: 0, align: 2,
+                                            },
+                                            Type::Unit, ValType::I32,
+                                        )),
+                                    ],
+                                    result: None,
+                                },
+                                else_block: None,
+                            },
+                            Type::Unit, ValType::I32,
+                        )),
+                    ];
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Block(CHIRBlock {
+                            stmts,
+                            result: Some(Box::new(dst_get())),
+                        }),
+                        res_ast, ValType::I32,
+                    )));
+                }
                 let opt = self.insert_cast_if_needed(opt, ValType::I32);
                 let opt_local = self.alloc_local_typed("__opt_map_src".into(), ValType::I32);
                 let lambda_chir = self.lower_expr(&args[0])?;
@@ -45234,6 +53078,69 @@ impl<'a> LoweringContext<'a> {
             // Option（打印为空、isSome=false）。
             "filter" if args.len() == 1 => {
                 let opt = self.lower_expr(object)?;
+                // 任务包 #4（2.2-2）：Option<ref> 的 filter —— None(null)→null；
+                // Some→谓词(非空载荷) 为真则保留原 ref，否则 null。结果仍是可空 ref。
+                if let ValType::Ref(opt_rt) = opt.wasm_ty {
+                    let opt_ast = Type::Option(Box::new(payload_ty.clone()));
+                    let opt_wasm = opt.wasm_ty;
+                    let src_local = self.alloc_local_typed("__opt_flt_ref".into(), opt_wasm);
+                    let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_local), opt_ast.clone(), opt_wasm);
+                    let lam = self.lower_expr(&args[0])?;
+                    let lam_local = self.alloc_local_typed("__opt_flt_fn".into(), ValType::I32);
+                    let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_local), Type::Int32, ValType::I32);
+                    let fn_idx = CHIRExpr::new(
+                        CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                        Type::Int32, ValType::I32,
+                    );
+                    let payload_arg = CHIRExpr::new(
+                        CHIRExprKind::RefAsNonNull(Box::new(src_get())),
+                        payload_ty.clone(), self.gc_wasm_ty(&payload_ty),
+                    );
+                    let pred = CHIRExpr::new(
+                        CHIRExprKind::CallIndirect {
+                            type_idx: 0,
+                            args: vec![lam_get(), payload_arg],
+                            callee: Box::new(fn_idx),
+                        },
+                        Type::Bool, ValType::I32,
+                    );
+                    let nul = CHIRExpr::new(
+                        CHIRExprKind::RefNull(match opt_rt.heap_type {
+                            wasm_encoder::HeapType::Concrete(h) => h,
+                            _ => return Err("Option filter: 非具体 heap 类型".into()),
+                        }),
+                        opt_ast.clone(), opt_wasm,
+                    );
+                    let keep_if = CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(pred),
+                            then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(src_get())) },
+                            else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(nul.clone())) }),
+                        },
+                        opt_ast.clone(), opt_wasm,
+                    );
+                    let outer = CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(CHIRExpr::new(
+                                CHIRExprKind::RefIsNull(Box::new(src_get())),
+                                Type::Bool, ValType::I32,
+                            )),
+                            then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(nul)) },
+                            else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(keep_if)) }),
+                        },
+                        opt_ast.clone(), opt_wasm,
+                    );
+                    return Ok(Some(CHIRExpr::new(
+                        CHIRExprKind::Block(CHIRBlock {
+                            stmts: vec![
+                                CHIRStmt::Let { local_idx: src_local, value: opt },
+                                CHIRStmt::Let { local_idx: lam_local, value: lam },
+                            ],
+                            result: Some(Box::new(outer)),
+                        }),
+                        opt_ast, opt_wasm,
+                    )));
+                }
                 let opt = self.insert_cast_if_needed(opt, ValType::I32);
                 let opt_local = self.alloc_local_typed("__opt_flt_src".into(), ValType::I32);
                 let lambda_chir = self.lower_expr(&args[0])?;
@@ -45366,6 +53273,69 @@ impl<'a> LoweringContext<'a> {
             // w60b: flatMap(λ)：Some(v) → λ(v)（λ 返回 Option<U>）；None → None。
             "flatMap" if args.len() == 1 => {
                 let opt = self.lower_expr(object)?;
+                // 任务包 #4（2.2-2）：Option<ref>.flatMap —— None(null)→null；
+                // Some→λ(非空载荷)（λ 返回 Option<U>）。仅当 λ 返回 Option<ref>
+                // 时走可空 ref 路径（标量 Option 仍为线性盒，罕见，交回线性）。
+                if matches!(opt.wasm_ty, ValType::Ref(_)) {
+                    let lam_ret_ty = self
+                        .infer_lambda_ret_with_param(&args[0], payload_ty)
+                        .unwrap_or(Type::Option(Box::new(payload_ty.clone())));
+                    let res_wasm = self.gc_wasm_ty(&lam_ret_ty);
+                    if matches!(res_wasm, ValType::Ref(_)) {
+                        let opt_ast = Type::Option(Box::new(payload_ty.clone()));
+                        let opt_wasm = opt.wasm_ty;
+                        let src_local = self.alloc_local_typed("__opt_fm_ref".into(), opt_wasm);
+                        let src_get = || CHIRExpr::new(CHIRExprKind::Local(src_local), opt_ast.clone(), opt_wasm);
+                        let lam = self.lower_expr(&args[0])?;
+                        let lam_local = self.alloc_local_typed("__opt_fm_fn".into(), ValType::I32);
+                        let lam_get = || CHIRExpr::new(CHIRExprKind::Local(lam_local), Type::Int32, ValType::I32);
+                        let fn_idx = CHIRExpr::new(
+                            CHIRExprKind::Load { ptr: Box::new(lam_get()), offset: 0, align: 2 },
+                            Type::Int32, ValType::I32,
+                        );
+                        let payload_arg = CHIRExpr::new(
+                            CHIRExprKind::RefAsNonNull(Box::new(src_get())),
+                            payload_ty.clone(), self.gc_wasm_ty(payload_ty),
+                        );
+                        let call = CHIRExpr::new(
+                            CHIRExprKind::CallIndirect {
+                                type_idx: 0,
+                                args: vec![lam_get(), payload_arg],
+                                callee: Box::new(fn_idx),
+                            },
+                            lam_ret_ty.clone(), res_wasm,
+                        );
+                        let heap = match res_wasm {
+                            ValType::Ref(rt) => match rt.heap_type {
+                                wasm_encoder::HeapType::Concrete(h) => h,
+                                _ => return Err("Option.flatMap: 非具体 heap 类型".into()),
+                            },
+                            _ => unreachable!(),
+                        };
+                        let nul = CHIRExpr::new(CHIRExprKind::RefNull(heap), lam_ret_ty.clone(), res_wasm);
+                        let outer = CHIRExpr::new(
+                            CHIRExprKind::If {
+                                cond: Box::new(CHIRExpr::new(
+                                    CHIRExprKind::RefIsNull(Box::new(src_get())),
+                                    Type::Bool, ValType::I32,
+                                )),
+                                then_block: CHIRBlock { stmts: vec![], result: Some(Box::new(nul)) },
+                                else_block: Some(CHIRBlock { stmts: vec![], result: Some(Box::new(call)) }),
+                            },
+                            lam_ret_ty.clone(), res_wasm,
+                        );
+                        return Ok(Some(CHIRExpr::new(
+                            CHIRExprKind::Block(CHIRBlock {
+                                stmts: vec![
+                                    CHIRStmt::Let { local_idx: src_local, value: opt },
+                                    CHIRStmt::Let { local_idx: lam_local, value: lam },
+                                ],
+                                result: Some(Box::new(outer)),
+                            }),
+                            lam_ret_ty, res_wasm,
+                        )));
+                    }
+                }
                 let opt = self.insert_cast_if_needed(opt, ValType::I32);
                 let opt_local = self.alloc_local_typed("__opt_fm_src".into(), ValType::I32);
                 let lambda_chir = self.lower_expr(&args[0])?;
@@ -45579,7 +53549,7 @@ impl<'a> LoweringContext<'a> {
         let scope_snap = self.begin_block_scope();
         // Block 表达式直接转换为 CHIRBlock（保留语句）
         if let Expr::Block(stmts, block_result) = expr {
-            let mut block = self.lower_stmts_to_block(stmts)?;
+            let mut block = self.lower_stmts_to_block(stmts, None)?;
             if let Some(result_expr) = block_result {
                 // w84a（r09/p4）：显式尾表达式才是块的值。若语句列表末句本身是
                 // 非 Unit 表达式，`lower_stmts_to_block` 会把它当作隐式结果放入
@@ -45830,7 +53800,7 @@ impl<'a> LoweringContext<'a> {
                 let ty = payload_ty.cloned().unwrap_or(crate::ast::Type::Int64);
                 let wasm = match &ty {
                     crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                    t => t.to_wasm(),
+                    t => self.gc_wasm_ty(t),
                 };
                 self.local_ast_types.insert(name.clone(), ty);
                 let local_idx = self.alloc_local_typed(name.clone(), wasm);
@@ -45879,7 +53849,7 @@ impl<'a> LoweringContext<'a> {
                         let ty = et.unwrap_or(crate::ast::Type::Int64);
                         let wasm = match &ty {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                            t => t.to_wasm(),
+                            t => self.gc_wasm_ty(t),
                         };
                         self.local_ast_types.insert(name.clone(), ty);
                         let local_idx = self.alloc_local_typed(name.clone(), wasm);
@@ -46063,6 +54033,7 @@ impl<'a> LoweringContext<'a> {
         elem_types: Option<&[Type]>,
         prefix: &[usize],
         out: &mut Vec<crate::chir::CHIRTuplePatElem>,
+        gc_tuple: bool,
     ) {
         for (i, p) in pats.iter().enumerate() {
             let et = elem_types.and_then(|v| v.get(i)).cloned();
@@ -46153,7 +54124,7 @@ impl<'a> LoweringContext<'a> {
                     let ty = et.unwrap_or(crate::ast::Type::Int64);
                     let wasm = match &ty {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                        t => t.to_wasm(),
+                        t => if gc_tuple { self.gc_wasm_ty(t) } else { t.to_wasm() },
                     };
                     self.local_ast_types.insert(name.clone(), ty);
                     let local_idx = self.alloc_local_typed(name.clone(), wasm);
@@ -46258,7 +54229,7 @@ impl<'a> LoweringContext<'a> {
                     } else {
                         let wasm = match ty {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                            t => t.to_wasm(),
+                            t => if gc_tuple { self.gc_wasm_ty(t) } else { t.to_wasm() },
                         };
                         self.local_ast_types.insert(binding.clone(), ty.clone());
                         let local_idx = self.alloc_local_typed(binding.clone(), wasm);
@@ -46275,7 +54246,7 @@ impl<'a> LoweringContext<'a> {
                         Some(crate::ast::Type::Tuple(ts)) => Some(ts.clone()),
                         _ => None,
                     };
-                    self.lower_tuple_pat_into(inner, inner_types.as_deref(), &path, out);
+                    self.lower_tuple_pat_into(inner, inner_types.as_deref(), &path, out, gc_tuple);
                 }
                 _ => {
                     if !nested {
@@ -46314,7 +54285,9 @@ impl<'a> LoweringContext<'a> {
                     Some(t) => {
                         let w = match t {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                            t => t.to_wasm(),
+                            // --gc：绑定槽须按 GC 表示（String/类/Any 为 typed ref）；
+                            // 线性模式 gc_wasm_ty 回落到 to_wasm()，逐字节不变。
+                            t => self.gc_wasm_ty(t),
                         };
                         (t.clone(), w)
                     }
@@ -46400,7 +54373,8 @@ impl<'a> LoweringContext<'a> {
                 // 枚举载荷类型优先，主体为内建 Option 时回退到 T。
                 // 主体为内建 Option 时载荷类型以 T 为准（合成枚举定义里的载荷是
                 // Int64 占位；`Option<T>` 类型注解会被解析成 Struct("Option",[T])
-                // 而非 Type::Option(T)，故两种表示都要识别）。
+                // 而非 Type::Option(T)，故两种表示都要识别 —— option_payload_type
+                // 已统一这两种表示；GC 下内层类载荷经 gc_wasm_ty 映射为 typed ref）。
                 let option_payload_ty = subject_ty.and_then(Self::option_payload_type);
                 let variant_payload_ty = option_payload_ty.or_else(|| {
                     enum_def
@@ -46429,8 +54403,11 @@ impl<'a> LoweringContext<'a> {
                     Some(crate::ast::Type::Tuple(ts)) => Some(ts.clone()),
                     _ => None,
                 };
+                // 阶段 15b：目标元组按 GC struct 表示读取分量（局部类型用 GC 表示）。
+                let gc_tuple = subject_ty
+                    .map_or(false, |t| self.gc_types.str_i64_tuple_type_index_of(t).is_some());
                 let mut elements = Vec::new();
-                self.lower_tuple_pat_into(pats, elem_types.as_deref(), &[], &mut elements);
+                self.lower_tuple_pat_into(pats, elem_types.as_deref(), &[], &mut elements, gc_tuple);
                 Ok(CHIRPattern::Tuple { elements })
             }
             crate::ast::Pattern::Struct { name, fields } => {
@@ -46530,13 +54507,25 @@ impl<'a> LoweringContext<'a> {
                 // 需按对象 RTTI type-id 精确判别（目标类型的祖先链），而非退化恒匹配。
                 let subject_is_class_like = !is_any_subject
                     && match subject_ty {
-                        Some(crate::ast::Type::Struct(n, _)) => self.is_known_class_type(n),
+                        Some(crate::ast::Type::Struct(n, _)) => {
+                            self.is_known_class_type(n)
+                                // --gc：接口静态类型（`let o: I = K()`）也是可判别的
+                                // 类族主体；is_known_class_type 未必登记接口名。
+                                || self.gc_types.iface_names.contains(n.as_str())
+                        }
                         Some(crate::ast::Type::Qualified(parts)) => parts
                             .last()
                             .map(|n| self.is_known_class_type(n))
                             .unwrap_or(false),
                         _ => false,
                     };
+                // 主体类是否为已迁移 GC typed ref（决定直接 ref.test 还是线性 RTTI）。
+                // --gc 下接口静态类型映射为 `(ref null $GObject)` 但不在 structs 表，
+                // 故同时按 gc_wasm_ty 判定 ref 表示。
+                let subject_is_gc_ref = subject_ty.map_or(false, |t| {
+                    self.gc_types.type_of(t).is_some()
+                        || matches!(self.gc_wasm_ty(t), ValType::Ref(_))
+                });
                 // w108b：选择子静态类型为枚举（`match (e) { case x: E2 => }`）。
                 let subject_enum_name = match subject_ty {
                     Some(crate::ast::Type::Struct(n, _)) if self.enum_disc_info(n).is_some() => {
@@ -46568,6 +54557,37 @@ impl<'a> LoweringContext<'a> {
                         let span = if different_enum { 0 } else { span };
                         Some((crate::chir::CHIRAnyTest::Enum { span, has_payload, subject_is_box: false }, w))
                     }
+                    // §10：Any 盒 GC 判别仅在 subject 确为 Any 盒时使用。
+                    crate::chir::CHIRAnyTest::Gc { .. }
+                    | crate::chir::CHIRAnyTest::GcClass { .. }
+                    | crate::chir::CHIRAnyTest::GcLinearClass { .. }
+                    | crate::chir::CHIRAnyTest::GcInterface { .. }
+                        if is_any_subject => Some((test, w)),
+                    // 阶段 10a：直接接口 GC ref 主体 → 直接 ref.test 各实现类。
+                    crate::chir::CHIRAnyTest::GcInterface { heap_indices, cast_idx }
+                        if subject_is_class_like && subject_is_gc_ref =>
+                    {
+                        Some((
+                            crate::chir::CHIRAnyTest::DirectInterface { heap_indices, cast_idx },
+                            w,
+                        ))
+                    }
+                    // §10：直接 GC 类 ref 主体（`match (a: Animal) { case d: Dog }`）
+                    // 用 ref.test/ref.cast，不经 Any 盒。
+                    crate::chir::CHIRAnyTest::GcClass { heap_idx }
+                        if subject_is_class_like && subject_is_gc_ref =>
+                    {
+                        Some((crate::chir::CHIRAnyTest::DirectClass { heap_idx }, w))
+                    }
+                    // §10：线性类 ref 主体 + 线性目标类 → 沿用线性 RTTI 判别。
+                    crate::chir::CHIRAnyTest::GcLinearClass { accepted_ids }
+                        if subject_is_class_like =>
+                    {
+                        Some((
+                            crate::chir::CHIRAnyTest::Class { accepted_ids, subject_is_box: false },
+                            w,
+                        ))
+                    }
                     _ if is_any_subject => Some((test, w)),
                     _ => None,
                 });
@@ -46580,7 +54600,10 @@ impl<'a> LoweringContext<'a> {
                         }
                         let wasm = match ty {
                             crate::ast::Type::Unit | crate::ast::Type::Nothing => wasm_encoder::ValType::I32,
-                            t => t.to_wasm(),
+                            // --gc：类型绑定槽取 GC 表示（接口/类为 typed ref）；此前
+                            // `to_wasm()` 对类/接口给 i32，而主体是 GC ref → local.set
+                            // 类型失配（`match (o: I) { case k: K => ... }`）。
+                            t => self.gc_wasm_ty(t),
                         };
                         self.local_ast_types.insert(binding.clone(), ty.clone());
                         let idx = self.alloc_local_typed(binding.clone(), wasm);
@@ -46959,6 +54982,10 @@ impl<'a> LoweringContext<'a> {
     /// 返回 None 表示该类型暂不支持运行期判别（调用方退化为恒匹配）。
     fn any_test_for_type(&self, ty: &Type) -> Option<(crate::chir::CHIRAnyTest, wasm_encoder::ValType)> {
         use crate::chir::CHIRAnyTest;
+        // §10（A2/A3）：`--gc` GC 盒路径。
+        if self.gc_types.any_box_index().is_some() {
+            return self.gc_any_test_for_type(ty);
+        }
         if let Some(tag) = Self::any_builtin_tag(ty) {
             let w = match tag {
                 4 | 5 | 9 | 10 => wasm_encoder::ValType::I64,
@@ -47038,6 +55065,166 @@ impl<'a> LoweringContext<'a> {
         Some((CHIRAnyTest::Class { accepted_ids, subject_is_box: true }, wasm_encoder::ValType::I32))
     }
 
+    /// §10（A2/A3）：`--gc` Any GC 盒的类型判别方式与绑定值 wasm 槽类型。
+    fn gc_any_test_for_type(&self, ty: &Type) -> Option<(crate::chir::CHIRAnyTest, wasm_encoder::ValType)> {
+        use crate::chir::{AnyBoxFamily, CHIRAnyTest};
+        use wasm_encoder::{HeapType, RefType, ValType};
+        let ref_null = |idx: u32, nullable: bool| ValType::Ref(RefType {
+            nullable,
+            heap_type: HeapType::Concrete(idx),
+        });
+        if let Some(tag) = Self::any_builtin_tag(ty) {
+            // String：GC 下按 ref 载荷读；否则线性 i32 载荷。
+            if tag == 16 {
+                if let Some(sidx) = self.gc_types.string_type_index {
+                    return Some((
+                        CHIRAnyTest::Gc {
+                            tag,
+                            family: AnyBoxFamily::Ref,
+                            bind_cast: Some((sidx, false)),
+                        },
+                        ref_null(sidx, false),
+                    ));
+                }
+                return Some((
+                    CHIRAnyTest::Gc { tag, family: AnyBoxFamily::I32, bind_cast: None },
+                    ValType::I32,
+                ));
+            }
+            let (family, w) = match tag {
+                4 | 5 | 9 | 10 => (AnyBoxFamily::I64, ValType::I64),
+                11 | 12 => (AnyBoxFamily::F32, ValType::F32),
+                13 => (AnyBoxFamily::F64, ValType::F64),
+                _ => (AnyBoxFamily::I32, ValType::I32),
+            };
+            return Some((CHIRAnyTest::Gc { tag, family, bind_cast: None }, w));
+        }
+        let is_option = match ty {
+            crate::ast::Type::Option(_) => true,
+            crate::ast::Type::Struct(n, _) => n == "Option",
+            _ => false,
+        };
+        if is_option {
+            // Option<GC 类> = 可空 typed ref（Ref 载荷）；Option<线性> = i32 指针。
+            if let Some(idx) = self.gc_types.option_heap_index(ty) {
+                return Some((
+                    CHIRAnyTest::Gc {
+                        tag: crate::chir::ANY_TAG_OBJECT,
+                        family: AnyBoxFamily::Ref,
+                        bind_cast: Some((idx, true)),
+                    },
+                    ref_null(idx, true),
+                ));
+            }
+            return Some((
+                CHIRAnyTest::Gc {
+                    tag: crate::chir::ANY_TAG_OBJECT,
+                    family: AnyBoxFamily::I32,
+                    bind_cast: None,
+                },
+                ValType::I32,
+            ));
+        }
+        // fix#4：Range 目标（Any 盒以 ANY_TAG_RANGE 装箱）——GC 盒 I32 载荷。
+        // 与线性 any_test_for_type 同源；此前 GC 侧缺失该分支，落入 class 兜底
+        // 返回 None → 类型模式退化为「恒匹配原样绑定盒 ref」，binding 槽 I32 失配。
+        let is_range = matches!(ty, crate::ast::Type::Range)
+            || matches!(ty, crate::ast::Type::Struct(n, _) if n == "Range");
+        if is_range {
+            let elem_ok = match ty {
+                crate::ast::Type::Struct(_, args) => {
+                    args.is_empty() || matches!(args.as_slice(), [crate::ast::Type::Int64])
+                }
+                _ => true,
+            };
+            let t = if elem_ok { crate::chir::ANY_TAG_RANGE } else { -1 };
+            return Some((
+                CHIRAnyTest::Gc {
+                    tag: t,
+                    family: AnyBoxFamily::I32,
+                    bind_cast: None,
+                },
+                ValType::I32,
+            ));
+        }
+        let cls = match ty {
+            crate::ast::Type::Struct(n, _) => n.clone(),
+            crate::ast::Type::Qualified(parts) => parts.last()?.clone(),
+            _ => return None,
+        };
+        // 阶段 25a（w112a GC 侧）：泛型 class 目标的运行期判型。`x is C<Int64>`
+        // 的目标静态类型是模板名 + 实参（`Struct("C", [Int64])`），但运行期对象头
+        // 写入的是**单态化实例** `C$Int64` 的 type-id（`program.classes` 中的实例
+        // 下标）。此前直接以模板名 `C` 求 accepted_ids（模板不进入实例祖先链），
+        // 命中不了任何实例 id → 恒 false。此处与线性路径 `any_test_for_type` /
+        // 虚派发 `dispatch_class_name` 同源，把带实参的目标解析到已存在的特化名；
+        // 未实例化时返回模板名，accepted_ids 不含任何实例 id，保持 false（与 cjc
+        // 一致：未实例化类型不匹配）。必须在枚举/接口分支前归一，使 `E<Int64>`
+        // 等泛型枚举同样落到 mangled 实例名。
+        let cls = self.dispatch_class_name(ty, &cls);
+        // w108b（GC 侧）：枚举目标类型。Any GC 盒的 I32 载荷承载枚举线性表示
+        // （带载荷为 `[判别值@0]` 盒指针，无载荷为内联判别值）；`lower_any_box_is_gc`
+        // / `lower_any_as_cast_gc` 及 match 类型模式共用此判别源。
+        if let Some((span, has_payload)) = self.enum_disc_info(&cls) {
+            return Some((
+                crate::chir::CHIRAnyTest::Enum { span, has_payload, subject_is_box: true },
+                ValType::I32,
+            ));
+        }
+        // 阶段 10a：接口目标。接口 GC 原型开启时，接口静态表示为
+        // `(ref null $GObject)`，Any 盒 Ref 载荷即实现类对象 ref——wasm 无交叉
+        // 类型测试，故按「全部（传递）实现类 ref.test 任一命中」判别；绑定
+        // cast 到 $GObject（接口静态表示）。proto 关闭时接口仍是线性 i32，
+        // 落到下方 GcLinearClass（读 obj+0 RTTI）。
+        if self.gc_types.proto_iface && self.gc_types.iface_names.contains(&cls) {
+            if let Some(obj_idx) = self.gc_types.object_type_index {
+                let mut heap_indices: Vec<u32> = Vec::new();
+                for c in &self.class_dispatch.all_classes {
+                    if self.class_dispatch.is_subtype(c, &cls) {
+                        let cty = crate::ast::Type::Struct(c.clone(), vec![]);
+                        if let Some(idx) = self.gc_types.type_of(&cty) {
+                            heap_indices.push(idx);
+                        }
+                    }
+                }
+                heap_indices.sort_unstable();
+                heap_indices.dedup();
+                return Some((
+                    CHIRAnyTest::GcInterface { heap_indices, cast_idx: obj_idx },
+                    ref_null(obj_idx, true),
+                ));
+            }
+        }
+        if !self.is_known_class_type(&cls) {
+            return None;
+        }
+        // 已迁移 GC 表示的目标类 → ref.test/ref.cast（wasm 子类型天然表达继承链）。
+        if let Some(idx) = self.gc_types.type_of(ty) {
+            return Some((CHIRAnyTest::GcClass { heap_idx: idx }, ref_null(idx, false)));
+        }
+        // 线性类/接口/struct → 取盒 i32 载荷（对象指针）后读 obj+0 RTTI type-id。
+        // w108a（方案 A）：与线性路径一致，class type-id 基址为 CLASS_TYPE_ID_BASE
+        // （=128）；此处 GC 侧兜底必须同源，否则运行时 RTTI（codegen 用
+        // class_type_id 写入）与 accepted_ids 不匹配，全部类判别恒 false。
+        let mut accepted_ids: Vec<i32> = self.class_dispatch.all_classes.iter().enumerate()
+            .filter(|(_, c)| self.class_dispatch.is_subtype(c, &cls))
+            .map(|(i, _)| class_type_id(i) as i32)
+            .collect();
+        if let Some(&sid) = self.class_dispatch.struct_type_ids.get(&cls) {
+            accepted_ids.push(sid as i32);
+        }
+        for (s, iface) in &self.class_dispatch.struct_impls {
+            if iface == &cls || self.class_dispatch.is_subtype(iface, &cls) {
+                if let Some(&sid) = self.class_dispatch.struct_type_ids.get(s) {
+                    accepted_ids.push(sid as i32);
+                }
+            }
+        }
+        accepted_ids.sort_unstable();
+        accepted_ids.dedup();
+        Some((CHIRAnyTest::GcLinearClass { accepted_ids }, ValType::I32))
+    }
+
     /// v65（D3）：`Any` 的 AST 类型表示（`Any` 经类型解析为无参 Struct）。
     pub fn is_any_type(t: &crate::ast::Type) -> bool {
         matches!(t, crate::ast::Type::Struct(n, a) if n == "Any" && a.is_empty())
@@ -47083,6 +55270,22 @@ impl<'a> LoweringContext<'a> {
             return true;
         }
         self.class_dispatch.supers.values().any(|v| v.iter().any(|s| s == cls))
+    }
+
+    /// 类在 `extends` 链中的深度（根 = 0）。G7 用于按派发特异性排序。
+    fn class_depth(&self, cls: &str) -> usize {
+        let mut d = 0usize;
+        let mut cur = cls;
+        let mut guard = 0;
+        while let Some(p) = self.class_extends.get(cur) {
+            cur = p;
+            d += 1;
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        d
     }
 
     /// 解析 `class`（沿其父类型链）上名为 `method`、总 arity=`arity` 的方法，
@@ -48024,13 +56227,143 @@ impl<'a> LoweringContext<'a> {
     }
 
     /// 生成某 WASM 类型的零值 CHIR 表达式。
-    fn chir_zero(&self, wasm: ValType) -> CHIRExpr {
+    /// fix#4：把「无值/线性占位」的表达式调整为给定 GC ref 类型，同时保留其
+    /// 语句副作用（典型 `[return 5]`：元素表达式是 Block{[Return(5)], result 0}，
+    /// 直接换零值会丢掉 return）。Block 只替换结果值，语句原样保留。
+    fn gc_ref_zero_preserving(&self, v: CHIRExpr, ref_ty: ValType) -> CHIRExpr {
+        if matches!(v.wasm_ty, ValType::Ref(_)) {
+            return v;
+        }
+        if let CHIRExprKind::Block(mut b) = v.kind {
+            b.result = Some(Box::new(self.chir_zero(ref_ty.clone())));
+            return CHIRExpr::new(CHIRExprKind::Block(b), v.ty, ref_ty);
+        }
+        // insert_cast_if_needed 可能已包一层 Cast（I32→Ref，emit_cast 无指令）。
+        if let CHIRExprKind::Cast { expr, .. } = v.kind {
+            return self.gc_ref_zero_preserving(*expr, ref_ty);
+        }
+        self.chir_zero(ref_ty)
+    }
+
+    /// fix#4：GC 数组字面量 `[A(), B()]` 的元素静态类型取所有元素类的最小公共
+    /// 祖先（cjc 1.0.5 接受异构子类字面量）。此前按首元素推断为 Array<A>，
+    /// 第二个元素 B 无法装入可变 GC 数组（不协变）。非 GC 模式/非类元素原样返回。
+    fn gc_array_elem_join(&self, elems: &[Expr], fallback: &crate::ast::Type) -> crate::ast::Type {
+        use crate::ast::Type;
+        if !self.gc_types.enabled || elems.is_empty() {
+            return fallback.clone();
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut has_non_class = false;
+        for e in elems {
+            match self.type_ctx.infer_expr(e).ok() {
+                Some(Type::Struct(n, a))
+                    if a.is_empty()
+                        && self.class_dispatch.type_ids.contains_key(&n)
+                        && !self.class_dispatch.generic_templates.contains(&n) =>
+                {
+                    names.push(n)
+                }
+                _ => has_non_class = true,
+            }
+        }
+        // w211a：类实例与值类型（Int64/String 等）混合字面量（`[CM1(), C2(), 18]`）
+        // 在 cjc 下的最小公共超类型是 Any。此前直接回退到首元素类型（如 Array<CM1>），
+        // 后续对异类 ref 发 ref.cast、对整数走空元素替换 → 运行期 cast failure 或丢值。
+        // 统一推断为 Array<Any>，元素在构造处装箱。仅当 GC Any 盒存在且确有类元素时启用。
+        if has_non_class {
+            if !names.is_empty() && self.gc_types.any_box_index().is_some() {
+                return Type::Struct("Any".to_string(), vec![]);
+            }
+            return fallback.clone();
+        }
+        let mut cand = names[0].clone();
+        let mut guard = 0;
+        while !names
+            .iter()
+            .all(|n| n == &cand || self.class_dispatch.is_subtype(n, &cand))
+        {
+            guard += 1;
+            if guard > 64 {
+                return fallback.clone();
+            }
+            match self.class_dispatch.supers.get(&cand).and_then(|v| v.first()).cloned() {
+                Some(s) => cand = s,
+                None => return fallback.clone(),
+            }
+        }
+        if names.iter().all(|n| n == &cand) {
+            return fallback.clone();
+        }
+        Type::Struct(cand, vec![])
+    }
+
+    /// fix#4：把元素值对齐到 GC 容器元素槽类型。同为 ref 但堆类型不同时
+    /// （`[A(), B()]` 推断元素静态类型为祖先 Base），可变数组不协变，必须
+    /// `ref.cast $Base`，否则 array.new_fixed 校验 `(ref $A)` vs `(ref null $Base)` 失败。
+    fn gc_elem_coerce(&mut self, v: CHIRExpr, elem_wasm: ValType) -> CHIRExpr {
+        if let (ValType::Ref(frm), ValType::Ref(to)) = (&v.wasm_ty, &elem_wasm) {
+            if frm.heap_type != to.heap_type {
+                if let wasm_encoder::HeapType::Concrete(idx) = to.heap_type {
+                    let ty = v.ty.clone();
+                    return CHIRExpr::new(
+                        CHIRExprKind::RefCast { expr: Box::new(v), heap_idx: idx },
+                        ty,
+                        elem_wasm,
+                    );
+                }
+            }
+        }
+        self.insert_cast_if_needed(v, elem_wasm)
+    }
+
+    pub(crate) fn chir_zero(&self, wasm: ValType) -> CHIRExpr {
         match wasm {
             ValType::I64 => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int64, ValType::I64),
             ValType::F32 => CHIRExpr::new(CHIRExprKind::Float32(0.0), crate::ast::Type::Float32, ValType::F32),
             ValType::F64 => CHIRExpr::new(CHIRExprKind::Float(0.0), crate::ast::Type::Float64, ValType::F64),
+            // 阶段 6（6b-2）：GC ref 零值必须是 `ref.null`（i32 0 在 ref 槽非法）。
+            ValType::Ref(rt) => {
+                let hidx = match rt.heap_type {
+                    wasm_encoder::HeapType::Concrete(i) => i,
+                    _ => return CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
+                };
+                let ty = match rt.heap_type {
+                    wasm_encoder::HeapType::Concrete(i)
+                        if self.gc_types.string_type_index == Some(i) =>
+                    {
+                        crate::ast::Type::String
+                    }
+                    wasm_encoder::HeapType::Concrete(i) => self
+                        .gc_types
+                        .structs
+                        .iter()
+                        .find(|(_, l)| l.type_index == i)
+                        .map(|(n, _)| crate::ast::Type::Struct(n.clone(), vec![]))
+                        .unwrap_or(crate::ast::Type::Int32),
+                    _ => crate::ast::Type::Int32,
+                };
+                CHIRExpr::new(
+                    CHIRExprKind::RefNull(hidx),
+                    ty,
+                    ValType::Ref(wasm_encoder::RefType { nullable: true, heap_type: rt.heap_type }),
+                )
+            }
             _ => CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32),
         }
+    }
+
+    /// 任务包 #5：GC ref 值的零值（ref.null $T）。
+    fn gc_val_zero(&self, ty: &crate::ast::Type) -> Option<CHIRExpr> {
+        let opt = crate::ast::Type::Option(Box::new(ty.clone()));
+        let idx = self.gc_types.option_heap_index(&opt)?;
+        // 可空 ref 的零值（ref.null）；wasm 类型须是可空形式，`Option<T>` 的
+        // `gc_wasm_ty` 不单独处理，故显式构造可空 typed ref。
+        let wasm = ValType::Ref(wasm_encoder::RefType {
+            nullable: true,
+            heap_type: wasm_encoder::HeapType::Concrete(idx),
+        });
+        Some(CHIRExpr::new(CHIRExprKind::RefNull(idx), ty.clone(), wasm))
     }
 
     /// w56b：为 `static_cls` 上的一次方法调用生成派发。
@@ -48109,6 +56442,9 @@ impl<'a> LoweringContext<'a> {
             ok(&arity).or_else(|| ok(&plain))
         };
         let mut cands: Vec<(i64, u32)> = Vec::new();
+        // GC（--gc）：候选类同时记录 GC struct 索引与继承深度，供 ref.test 链
+        // 派发。线性 path 仍用 class_type_id 读对象头。
+        let mut gc_cands: Vec<(usize, u32, u32)> = Vec::new();
         for (id, c) in self.class_dispatch.all_classes.iter().enumerate() {
             // 泛型模板不可实例化，运行期无其 type-id。
             if self.class_dispatch.generic_templates.contains(c) {
@@ -48119,6 +56455,14 @@ impl<'a> LoweringContext<'a> {
             }
             if let Some(fi) = lookup_static(self.func_indices, self.func_params, c) {
                 cands.push((class_type_id(id) as i64, fi));
+                if self.gc_types.enabled {
+                    if let Some(gidx) = self
+                        .gc_types
+                        .type_of(&crate::ast::Type::Struct(c.clone(), vec![]))
+                    {
+                        gc_cands.push((self.class_depth(c), gidx, fi));
+                    }
+                }
             }
         }
         // 静态类型为接口时，合并「实现该接口且带 RTTI 头的结构体」候选。
@@ -48161,7 +56505,7 @@ impl<'a> LoweringContext<'a> {
                 (crate::ast::Type::Unit, ValType::I32)
             }
             t => {
-                let w = t.to_wasm();
+                let w = self.gc_wasm_ty(&t);
                 (t, w)
             }
         };
@@ -48180,6 +56524,78 @@ impl<'a> LoweringContext<'a> {
         }
         // 多实现：以 `this` 对象头 type-id 分派。
         let is_unit_ret = matches!(ret_ty, crate::ast::Type::Unit | crate::ast::Type::Nothing);
+        // GC（--gc）：对象是 typed ref，头部的 field 0 是 vtable 槽（存 GC 类型
+        // 索引，且派生类实例不写本类线性 id），按线性偏移 load→i32 会把 ref 当
+        // 整数读（非法 wasm / 错误派发）。改用 wasm struct subtyping 的 ref.test
+        // 链：深派生类先测，最浅候选作无条件兜底。
+        let recv_ast = crate::ast::Type::Struct(static_cls.to_string(), vec![]);
+        let recv_wasm = self.gc_wasm_ty(&recv_ast);
+        if matches!(recv_wasm, ValType::Ref(_)) {
+            if !gc_cands.is_empty() {
+                let mut gcs = gc_cands;
+                gcs.sort_by(|a, b| b.0.cmp(&a.0)); // 深→浅
+                gcs.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2);
+                let recv = || {
+                    CHIRExpr::new(
+                        CHIRExprKind::Local(this_idx),
+                        recv_ast.clone(),
+                        recv_wasm,
+                    )
+                };
+                let mk_call = |fi: u32| {
+                    CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: fi, args: lowered.clone() },
+                        ret_ty.clone(),
+                        ret_wasm,
+                    )
+                };
+                let mut acc: CHIRExpr = if let Some(shallow) = gcs.last() {
+                    mk_call(shallow.2)
+                } else if is_unit_ret {
+                    CHIRExpr::new(
+                        CHIRExprKind::Block(crate::chir::CHIRBlock { stmts: vec![], result: None }),
+                        crate::ast::Type::Unit,
+                        ValType::I32,
+                    )
+                } else {
+                    self.chir_zero(ret_wasm)
+                };
+                for (_, gidx, fi) in gcs.iter().rev().skip(1) {
+                    let cond = CHIRExpr::new(
+                        CHIRExprKind::RefTest { expr: Box::new(recv()), heap_idx: *gidx },
+                        crate::ast::Type::Bool,
+                        ValType::I32,
+                    );
+                    let then_block = crate::chir::CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(mk_call(*fi))),
+                    };
+                    let else_block = crate::chir::CHIRBlock {
+                        stmts: vec![],
+                        result: Some(Box::new(acc)),
+                    };
+                    acc = CHIRExpr::new(
+                        CHIRExprKind::If {
+                            cond: Box::new(cond),
+                            then_block,
+                            else_block: Some(else_block),
+                        },
+                        ret_ty.clone(),
+                        ret_wasm,
+                    );
+                }
+                return Ok(Some(acc));
+            }
+            // 有候选但均非 GC 登记类（例如仅结构体实现者）：退化为首个候选的
+            // 静态调用，避免线性对象头读取把 ref 当 i32 生成非法模块。
+            if let Some(&fi) = distinct.first() {
+                return Ok(Some(CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: lowered },
+                    ret_ty,
+                    ret_wasm,
+                )));
+            }
+        }
         let this_get = || {
             CHIRExpr::new(
                 CHIRExprKind::Local(this_idx),
@@ -48837,7 +57253,7 @@ impl<'a> LoweringContext<'a> {
                 crate::ast::Type::Unit | crate::ast::Type::Nothing => {
                     (crate::ast::Type::Unit, ValType::I32)
                 }
-                t => { let w = t.to_wasm(); (t, w) }
+                t => { let w = self.gc_wasm_ty(&t); (t, w) }
             },
             None => (ret_ty, ret_wasm),
         };
@@ -48851,6 +57267,7 @@ impl<'a> LoweringContext<'a> {
         if cands.is_empty() && !self.class_dispatch.type_ids.contains_key(static_cls) {
             let mut enum_fis: Vec<u32> = Vec::new();
             let mut enum_key: Option<String> = None;
+            let mut enum_name: Option<String> = None;
             for (en, iface) in &self.class_dispatch.enum_impls {
                 if (iface.as_str() == static_cls
                     || self.class_dispatch.is_subtype(iface.as_str(), static_cls))
@@ -48861,6 +57278,9 @@ impl<'a> LoweringContext<'a> {
                             enum_fis.push(fi);
                             if enum_key.is_none() {
                                 enum_key = Some(key);
+                            }
+                            if enum_name.is_none() {
+                                enum_name = Some(en.clone());
                             }
                         }
                     }
@@ -48874,13 +57294,63 @@ impl<'a> LoweringContext<'a> {
                         (crate::ast::Type::Unit, ValType::I32)
                     }
                     Some(t) => {
-                        let w = t.to_wasm();
+                        // 同步 #16：--gc 下 String/类返回值为 GC ref，须经
+                        // gc_wasm_ty 取表示（to_wasm() 恒 I32，会把 ref 结果
+                        // 当 i32 → 非法 wasm）。
+                        let w = self.gc_wasm_ty(&t);
                         (t, w)
                     }
                     None => (ret_ty, ret_wasm),
                 };
+                // 阶段 16a：接口值已装箱时，调用枚举实现方法前先解包载荷
+                // （枚举方法 this 为线性 i32）。
+                let mut args = call_args;
+                if self.gc_types.proto_iface && matches!(args[0].wasm_ty, ValType::Ref(_)) {
+                    if let Some(en) = enum_name.as_deref() {
+                        // w109a：泛型枚举实现者经构造点单态化为 `E$Args`，而
+                        // `resolve_enum_impl_method` 在静态类型不带实参时优先返回
+                        // **模板**方法（key `E.method`，对多实例化通用）。此时
+                        // `enum_name` 仍是单态化名 `E$Args`，仅匹配 `E$Args.` 前缀会
+                        // 漏判 own_method → 跳过解包，把接口 ref 直接传进期望线性 i32
+                        // 接收者的枚举方法（--gc+proto 下 "expected i32, found ref"）。
+                        // 同时接受基名（`E.`）前缀。
+                        let base = en.split('$').next().unwrap_or(en);
+                        let own_method = enum_key
+                            .as_deref()
+                            .map(|k| {
+                                k.starts_with(&format!("{}.", en))
+                                    || k.starts_with(&format!("{}.", base))
+                            })
+                            .unwrap_or(false);
+                        // 装箱点在 `Expr::VariantConst` 处按值的静态类型名建箱，而构造点
+                        // 的 ty 是基名（`E`），非单态化名（`E$Args`）。w109a 把单态化枚举
+                        // 实例登记进 enum_impls 后此处 `en` 变为 `E$Args`，若按 `en` 解箱
+                        // 会 `ref.cast` 到错误的 `$IBox$E$Args`（实际箱为 `$IBox$E`）→
+                        // 运行期 cast failure。故解箱名回退到与构造点一致的基名（仅当该
+                        // 基名箱已登记；非泛型枚举 base==en，行为不变）。
+                        let box_name = if self.gc_types.struct_box_index(base).is_some() {
+                            base
+                        } else {
+                            en
+                        };
+                        if own_method && self.gc_types.struct_box_index(box_name).is_some() {
+                            let inner = std::mem::replace(
+                                &mut args[0],
+                                CHIRExpr::new(CHIRExprKind::Nop, crate::ast::Type::Unit, ValType::I32),
+                            );
+                            args[0] = CHIRExpr::new(
+                                CHIRExprKind::StructBoxGet {
+                                    box_ref: Box::new(inner),
+                                    struct_name: box_name.to_string(),
+                                },
+                                crate::ast::Type::Struct(box_name.to_string(), vec![]),
+                                ValType::I32,
+                            );
+                        }
+                    }
+                }
                 return Some(CHIRExpr::new(
-                    CHIRExprKind::Call { func_idx: enum_fis[0], args: call_args },
+                    CHIRExprKind::Call { func_idx: enum_fis[0], args },
                     ety, ewasm,
                 ));
             }
@@ -48966,8 +57436,326 @@ impl<'a> LoweringContext<'a> {
             };
         if distinct.len() == 1 && rt_fallback_probe.is_none() {
             // 所有候选（含枚举实现）解析到同一实现：直接静态调用（无需读 tag）
+            // 所有候选（含枚举实现）解析到同一实现：直接静态调用（无需读 tag）。
+            // 阶段 7b：接收者为 GC ref（接口 `(ref null $GObject)` / 基类 ref）而
+            // 实现类是更具体的类 ref 时，传参前须 `ref.cast` 到实现类，否则把
+            // `(ref $GObject)` 传给形参 `(ref $Sq)` → wasm 校验失败。
+            let mut args = call_args.clone();
+            if matches!(args[0].wasm_ty, ValType::Ref(_)) {
+                let recv_heap = match args[0].wasm_ty {
+                    ValType::Ref(rt) => Some(rt.heap_type),
+                    _ => None,
+                };
+                let mut impl_idx: Option<u32> = None;
+                // w211a：实现类须取 resolve_class_method 返回键的**声明类**
+                //（`key = "Decl.method"`），而不是首个「解析到同一实现」的子类。
+                // 子类继承基类方法时也会解析到同一 fi；若按首个匹配子类 cast，
+                // 运行期为基类实例 → `ref.cast` 失败（trap: cast failure）。
+                let mut impl_name: Option<String> = None;
+                for c in self.class_dispatch.all_classes.iter() {
+                    if !self.class_dispatch.is_subtype(c, static_cls) {
+                        continue;
+                    }
+                    if let Some((fi, key)) = self.resolve_class_method(c, method, arity) {
+                        if fi == distinct[0] {
+                            let owner = key
+                                .split('.')
+                                .next()
+                                .unwrap_or(c.as_str())
+                                .to_string();
+                            impl_idx = self
+                                .gc_types
+                                .type_of(&crate::ast::Type::Struct(owner.clone(), vec![]));
+                            impl_name = Some(owner);
+                            break;
+                        }
+                    }
+                }
+                if let Some(gidx) = impl_idx {
+                    if recv_heap != Some(wasm_encoder::HeapType::Concrete(gidx)) {
+                        let cand_ty = crate::ast::Type::Struct(
+                            impl_name.unwrap_or_else(|| static_cls.to_string()),
+                            vec![],
+                        );
+                        let cand_wasm = self.gc_types.gc_wasm_ty(&cand_ty);
+                        args[0] = CHIRExpr::new(
+                            CHIRExprKind::RefCast {
+                                expr: Box::new(args[0].clone()),
+                                heap_idx: gidx,
+                            },
+                            cand_ty,
+                            cand_wasm,
+                        );
+                    }
+                } else {
+                    // 阶段 16a：唯一实现者是 struct/枚举（装箱进接口槽）→ 调用其
+                    // 线性实现方法前先解包载荷（this 为 i32）。
+                    let mut names: Vec<String> = self
+                        .class_dispatch
+                        .struct_impls
+                        .iter()
+                        .map(|(s, _)| s.clone())
+                        .collect();
+                    names.sort();
+                    for sname in names {
+                        let hit = self
+                            .resolve_class_method(&sname, method, arity)
+                            .map(|(fi, key)| {
+                                fi == distinct[0] && key.starts_with(&format!("{}.", sname))
+                            })
+                            .unwrap_or(false);
+                        if hit && self.gc_types.struct_box_index(&sname).is_some() {
+                            {
+                                let inner = std::mem::replace(
+                                    &mut args[0],
+                                    CHIRExpr::new(
+                                        CHIRExprKind::Nop,
+                                        crate::ast::Type::Unit,
+                                        ValType::I32,
+                                    ),
+                                );
+                                args[0] = CHIRExpr::new(
+                                    CHIRExprKind::StructBoxGet {
+                                        box_ref: Box::new(inner),
+                                        struct_name: sname.clone(),
+                                    },
+                                    crate::ast::Type::Struct(sname.clone(), vec![]),
+                                    ValType::I32,
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             return Some(CHIRExpr::new(
-                CHIRExprKind::Call { func_idx: distinct[0], args: call_args },
+                CHIRExprKind::Call { func_idx: distinct[0], args },
+                ret_ty, ret_wasm,
+            ));
+        }
+        // G7：GC typed ref 接收者 → 按 ref.test 链分派（wasm struct subtyping）。
+        // 具体类按继承深度降序排列；最外层先测最深派生类，逐层下探。
+        // GC ref 的运行期类必在 GC 已登记的子树内（排除类不会是 GC ref），
+        // 故最浅候选可作无条件兜底，无需零值分支。
+        if matches!(call_args[0].wasm_ty, ValType::Ref(_)) {
+            let recv_wasm = call_args[0].wasm_ty;
+            let recv_ty_ast = call_args[0].ty.clone();
+            let recv_tmp = self.alloc_local_typed("__vd_recv".into(), recv_wasm);
+            let recv_local = || CHIRExpr::new(CHIRExprKind::Local(recv_tmp), recv_ty_ast.clone(), recv_wasm);
+            let mut recv_args = call_args.clone();
+            recv_args[0] = recv_local();
+            let mut gc_cands: Vec<(usize, u32, u32, String)> = Vec::new();
+            for c in self.class_dispatch.all_classes.iter() {
+                if !self.class_dispatch.is_subtype(c, static_cls) {
+                    continue;
+                }
+                let gc_idx = match self.gc_types.type_of(&crate::ast::Type::Struct(c.clone(), vec![])) {
+                    Some(i) => i,
+                    None => continue,
+                };
+                if let Some((fi, _)) = self.resolve_class_method(c, method, arity) {
+                    gc_cands.push((self.class_depth(c), gc_idx, fi, c.clone()));
+                }
+            }
+            // 阶段 16a：接口的候选可实现者可能全是 struct/枚举（经装箱 GC struct
+            // 进入同一 ref 域），此时 gc_cands 为空但 itable O(1) 派发仍可用。
+            // 兜底表达式取返回值零值（仅 base==0 的未登记对象路径会命中）。
+            gc_cands.sort_by(|a, b| b.0.cmp(&a.0)); // 深→浅
+            // 接收者静态类型对应的 heap 索引（根候选）。若分支的候选类与静态
+            // 类型不同，须先 `ref.cast` 到子类 ref，否则把 `(ref 基类)` 传给
+            // 形参为 `(ref 子类)` 的方法 → wasm 校验失败（同级派生类的
+            // ref.test 分支也一样）。
+            let static_heap = match recv_wasm {
+                ValType::Ref(rt) => Some(rt.heap_type),
+                _ => None,
+            };
+            let call_to = |fi: u32, gidx: u32, cname: &str| -> CHIRExpr {
+                let mut args = recv_args.clone();
+                if static_heap != Some(wasm_encoder::HeapType::Concrete(gidx)) {
+                    let cand_ty = crate::ast::Type::Struct(cname.to_string(), vec![]);
+                    let cand_wasm = self.gc_types.gc_wasm_ty(&cand_ty);
+                    args[0] = CHIRExpr::new(
+                        CHIRExprKind::RefCast { expr: Box::new(recv_local()), heap_idx: gidx },
+                        cand_ty, cand_wasm,
+                    );
+                }
+                CHIRExpr::new(CHIRExprKind::Call { func_idx: fi, args }, ret_ty.clone(), ret_wasm)
+            };
+            // acc = 最浅（根）候选，无条件兜底；无候选（struct/枚举实现者经装箱）
+            // 时取返回值零值。
+            let mut acc: CHIRExpr = if let Some(last) = gc_cands.last() {
+                call_to(last.2, last.1, &last.3)
+            } else if is_unit_ret {
+                CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts: vec![], result: None }),
+                    crate::ast::Type::Unit,
+                    ValType::I32,
+                )
+            } else {
+                self.gc_val_zero(&ret_ty)
+                    .unwrap_or_else(|| self.chir_zero(ret_wasm))
+            };
+            // 从次浅到最深逐层外包 If(ref.test(c)){call c} else acc
+            for (_d, gidx, fi, cname) in gc_cands.iter().rev().skip(1) {
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::RefTest { expr: Box::new(recv_local()), heap_idx: *gidx },
+                    crate::ast::Type::Bool, ValType::I32,
+                );
+                let call = call_to(*fi, *gidx, cname);
+                acc = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(call)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(acc)) }),
+                    },
+                    ret_ty.clone(), ret_wasm,
+                );
+            }
+            // 阶段 13a（itable O(1) 派发，proto 门控）：零显式参数、接口静态接收者、
+            // 返回值与槽签名一致时，用「读 field0 基址 → base+slot → call_indirect」
+            // 替换 ref.test 链；base==0（未登记对象）仍回落 ref.test 链兜底。
+            let explicit = call_args.len().saturating_sub(1);
+            if std::env::var("CJWASM_ITABLE_DEBUG").is_ok() {
+                eprintln!(
+                    "[itable] dispatch-check {}.{} explicit={} ret_ty={:?} ret_wasm={:?}",
+                    static_cls, method, explicit, ret_ty, ret_wasm
+                );
+            }
+            if self.gc_types.proto_iface && self.gc_types.iface_slot_count > 0 {
+                if let Some(slot) = self.gc_types.iface_method_slot(static_cls, method, explicit) {
+                    let sig = self
+                        .gc_types
+                        .iface_slot_sig
+                        .get(slot as usize)
+                        .and_then(|s| s.clone());
+                    let recv_ok = match recv_wasm {
+                        ValType::Ref(rt) => {
+                            rt.nullable
+                                && matches!(rt.heap_type,
+                                    wasm_encoder::HeapType::Concrete(i)
+                                    if Some(i) == self.gc_types.object_type_index)
+                        }
+                        _ => false,
+                    };
+                    // 阶段 14a：thunk 统一签名要求实参表示逐一相同、返回表示一致
+                    // （void 槽对应 Unit 调用），否则回落 ref.test 链。
+                    let args_ok = sig
+                        .as_ref()
+                        .map(|s| {
+                            s.params.len() == explicit
+                                && call_args
+                                    .iter()
+                                    .skip(1)
+                                    .zip(s.params.iter())
+                                    .all(|(a, p)| a.wasm_ty == *p)
+                        })
+                        .unwrap_or(false);
+                    let ret_ok = sig
+                        .as_ref()
+                        .map(|s| match s.ret {
+                            None => is_unit_ret,
+                            Some(r) => !is_unit_ret && r == ret_wasm,
+                        })
+                        .unwrap_or(false);
+                    {
+                        if recv_ok && args_ok && ret_ok {
+                            if std::env::var("CJWASM_ITABLE_DEBUG").is_ok() {
+                                eprintln!("[itable] O(1) dispatch {}.{} slot={}", static_cls, method, slot);
+                            }
+                            let base_tmp =
+                                self.alloc_local_typed("__it_base".into(), ValType::I32);
+                            let base_local = || {
+                                CHIRExpr::new(
+                                    CHIRExprKind::Local(base_tmp),
+                                    crate::ast::Type::Int32,
+                                    ValType::I32,
+                                )
+                            };
+                            let zero = || {
+                                CHIRExpr::new(
+                                    CHIRExprKind::Integer(0),
+                                    crate::ast::Type::Int32,
+                                    ValType::I32,
+                                )
+                            };
+                            let slot_c = CHIRExpr::new(
+                                CHIRExprKind::Integer(slot as i64),
+                                crate::ast::Type::Int32,
+                                ValType::I32,
+                            );
+                            let cond = CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::Eq,
+                                    left: Box::new(base_local()),
+                                    right: Box::new(zero()),
+                                },
+                                crate::ast::Type::Bool,
+                                ValType::I32,
+                            );
+                            let callee = CHIRExpr::new(
+                                CHIRExprKind::Binary {
+                                    op: crate::ast::BinOp::Add,
+                                    left: Box::new(base_local()),
+                                    right: Box::new(slot_c),
+                                },
+                                crate::ast::Type::Int32,
+                                ValType::I32,
+                            );
+                            let mut it_args = vec![recv_local()];
+                            it_args.extend(call_args.iter().skip(1).cloned());
+                            let it_call = CHIRExpr::new(
+                                CHIRExprKind::CallIndirect {
+                                    type_idx: 0,
+                                    args: it_args,
+                                    callee: Box::new(callee),
+                                },
+                                ret_ty.clone(),
+                                ret_wasm,
+                            );
+                            let if_expr = CHIRExpr::new(
+                                CHIRExprKind::If {
+                                    cond: Box::new(cond),
+                                    then_block: crate::chir::CHIRBlock {
+                                        stmts: vec![],
+                                        result: Some(Box::new(acc.clone())),
+                                    },
+                                    else_block: Some(crate::chir::CHIRBlock {
+                                        stmts: vec![],
+                                        result: Some(Box::new(it_call)),
+                                    }),
+                                },
+                                ret_ty.clone(),
+                                ret_wasm,
+                            );
+                            let stmts = vec![
+                                crate::chir::CHIRStmt::Let {
+                                    local_idx: recv_tmp,
+                                    value: call_args[0].clone(),
+                                },
+                                crate::chir::CHIRStmt::Let {
+                                    local_idx: base_tmp,
+                                    value: CHIRExpr::new(
+                                        CHIRExprKind::ItableBase(Box::new(recv_local())),
+                                        crate::ast::Type::Int32,
+                                        ValType::I32,
+                                    ),
+                                },
+                            ];
+                            return Some(CHIRExpr::new(
+                                CHIRExprKind::Block(crate::chir::CHIRBlock {
+                                    stmts,
+                                    result: Some(Box::new(if_expr)),
+                                }),
+                                ret_ty,
+                                ret_wasm,
+                            ));
+                        }
+                    }
+                }
+            }
+            let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: recv_tmp, value: call_args[0].clone() }];
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(acc)) }),
                 ret_ty, ret_wasm,
             ));
         }
@@ -48980,7 +57768,9 @@ impl<'a> LoweringContext<'a> {
         );
         let mut recv_args = call_args.clone();
         recv_args[0] = recv_local();
-        // Unit 返回的兜底分支不产出值：用空 Unit Block 作 else 尾部。
+        // 兜底：Unit 返回的分支不产出值（空 Unit Block）；线性路径保持零值
+        // （默认输出不变）；GC ref 返回值的零值不合法，故 ref 返回时用可解析的
+        // 静态实现作为 else 分支。
         // w154l：Set 内建接口接收者的兜底臂改调 RT 助手——RT 容器对象无 RTTI
         // 头（首字为 size），type-id 派发永不命中 → 兜底 0 使 `Set<String>.add`
         // 等静默 no-op（cjgrapht 边容器 outgoing.add 断链 → addEdge 后寻路全空）。
@@ -48994,6 +57784,19 @@ impl<'a> LoweringContext<'a> {
                 crate::ast::Type::Unit,
                 ValType::I32,
             ),
+            // GC ref 返回值的零值必须是 `ref.null $T`（chir_zero 只产出 i32 0；
+            // --gc 下 String/类返回值用它会生成非法 wasm）。
+            None if matches!(ret_wasm, ValType::Ref(_)) => {
+                match self.resolve_class_method(static_cls, method, arity) {
+                    Some((fi, _)) => CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: fi, args: recv_args.clone() },
+                        ret_ty.clone(), ret_wasm,
+                    ),
+                    None => self
+                        .gc_val_zero(&ret_ty)
+                        .unwrap_or_else(|| self.chir_zero(ret_wasm)),
+                }
+            }
             None => self.chir_zero(ret_wasm),
         };
         // w106b：带载荷枚举值（boxed）兜底——精确 type-id 分支均未命中后，再按
@@ -49288,22 +58091,11 @@ impl<'a> LoweringContext<'a> {
         }
     }
 
-    /// w212a：形参类型是否为整型（Int8..IntNative / UInt8..UIntNative）。
-    fn is_int_ast_ty(t: &crate::ast::Type) -> bool {
-        use crate::ast::Type as T;
-        matches!(
-            t,
-            T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::IntNative
-                | T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 | T::UIntNative
-        )
-    }
-
-    /// w212a：实参是否为**无后缀**整数字面量（`1` / `-1`）。cjc 中此类字面量是
-    /// 多态的，可定型为任意整数形参类型；带后缀者（`Expr::IntegerSuffixed`，如
-    /// `1u8`）保持精确类型。`infer_expr` 把无后缀字面量归为 Int64，导致 `f(1)`
-    /// 面对 `f(Int32)` 与 `f(String)` 时 Int64→Int32 为窄化（不接受）而两者皆
-    /// 「不可接受」，回退 last-wins 误选 `f(String)`。此处让整数形参对无后缀
-    /// 整数字面量计为可接受（与 w189a 浮点字面量处理对称）。
+    /// w211a：实参是否为**无后缀**整数数字面量（`1` / `-1`）。cjc 中此类字面量
+    /// 是多态的，可定型为任意整数形参类型；带后缀者（`Expr::IntegerSuffixed`，
+    /// 如 `1u8`）保持精确类型。此前 `f(1)` 面对 `f(Int32)` 与导入的 `f(String)`
+    /// 时，`1` 被当作 Int64 → Int32 不接受（无窄化）→ 两候选择优失败，回退
+    /// last-wins 误选 `f(String)`，参数以 i64 入 ref 形参 → 非法 wasm。
     fn arg_is_int_literal(a: &Expr) -> bool {
         match a {
             Expr::Integer(_) => true,
@@ -49313,6 +58105,16 @@ impl<'a> LoweringContext<'a> {
             } => matches!(**expr, Expr::Integer(_)),
             _ => false,
         }
+    }
+
+    /// w211a：AST 类型是否为整数类型（无后缀整数字面量可定型到任一种）。
+    fn is_int_ast_ty(t: &crate::ast::Type) -> bool {
+        use crate::ast::Type as T;
+        matches!(
+            t,
+            T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::IntNative
+                | T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 | T::UIntNative
+        )
     }
 
     /// w82f：同 arity 重载按实参静态类型决议。返回 `(函数索引, 选中候选形参类型,
@@ -49405,7 +58207,7 @@ impl<'a> LoweringContext<'a> {
         for (_, v) in named_args.iter() {
             lit_flags.push(Self::arg_is_float_literal(v));
         }
-        // w212a：与 arg_tys 对齐的无后缀整数字面量标记（lead 位置恒 false）。
+        // w211a：与 arg_tys 对齐的无后缀整数数字面量标记（lead 位置恒 false）。
         let mut int_lit_flags: Vec<bool> = vec![false; lead.len()];
         int_lit_flags.extend(args.iter().map(Self::arg_is_int_literal));
         for (_, v) in named_args.iter() {
@@ -49438,7 +58240,7 @@ impl<'a> LoweringContext<'a> {
                     {
                         score += 1
                     }
-                    // w212a：无后缀整数字面量可定型为任意整数形参。
+                    // w211a：无后缀整数字面量可定型为任意整数形参。
                     Some(_) if int_lit_flags.get(i).copied().unwrap_or(false)
                         && Self::is_int_ast_ty(pt) =>
                     {
@@ -49511,7 +58313,7 @@ impl<'a> LoweringContext<'a> {
             let mut named_hit = vec![false; named_tys.len()];
             for (i, p) in params.iter().enumerate() {
                 // w189a：同时取出该形参对应实参的「无后缀浮点字面量」标记。
-                // w212a：以及「无后缀整数字面量」标记（可定型为任意整数形参）。
+                // w211a：以及「无后缀整数字面量」标记（可定型为任意整数形参）。
                 let (at, is_flit, is_ilit): (Option<&crate::ast::Type>, bool, bool) =
                     if i < lead.len() {
                         (lead[i].as_ref(), false, false)
@@ -49543,7 +58345,7 @@ impl<'a> LoweringContext<'a> {
                     Some(a) if Self::overload_accepts(&p.ty, a) => score += 1,
                     // w189a：无后缀浮点字面量可定型为任意浮点形参。
                     Some(_) if is_flit && Self::is_float_ast_ty(&p.ty) => score += 1,
-                    // w212a：无后缀整数字面量可定型为任意整数形参。
+                    // w211a：无后缀整数字面量可定型为任意整数形参。
                     Some(_) if is_ilit && Self::is_int_ast_ty(&p.ty) => score += 1,
                     Some(_) => {
                         acceptable = false;
@@ -49779,7 +58581,7 @@ impl<'a> LoweringContext<'a> {
                 } else {
                     let wt = match &pty {
                         crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                        t => t.to_wasm(),
+                        t => self.gc_wasm_ty(t),
                     };
                     let sub_ty = match wt {
                         ValType::I64 => crate::ast::Type::Int64,
@@ -49791,7 +58593,7 @@ impl<'a> LoweringContext<'a> {
                 };
                 let target_wasm = match &pty {
                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                    t => t.to_wasm(),
+                    t => self.gc_wasm_ty(t),
                 };
                 param_args.push(self.insert_cast_if_needed(ac, target_wasm));
             }
@@ -49836,7 +58638,7 @@ impl<'a> LoweringContext<'a> {
             .unwrap_or(crate::ast::Type::Unit);
         let mut ret_wasm = match &ret_ty {
             crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-            t => t.to_wasm(),
+            t => self.gc_wasm_ty(t),
         };
         // w70b（项 1）：zip 部分应用闭包的运行期结果是 Array<(T,R)>。
         if self.zip_partial_locals.contains(&callee_local) {
@@ -49983,7 +58785,7 @@ impl<'a> LoweringContext<'a> {
                 .unwrap_or_else(|| sig.return_ty.clone());
             let ret_wasm = match &ret {
                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                t => t.to_wasm(),
+                t => self.gc_wasm_ty(t),
             };
             if found.is_some() {
                 // 多个不同特化都匹配：放弃，避免误选错误的特化。
@@ -50120,7 +58922,7 @@ impl<'a> LoweringContext<'a> {
                 .unwrap_or_else(|| sig.return_ty.clone());
             let ret_wasm = match &ret {
                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                t => t.to_wasm(),
+                t => self.gc_wasm_ty(t),
             };
             if found.is_some() {
                 // 多个不同特化都匹配：放弃，避免误选。
@@ -50222,7 +59024,7 @@ impl<'a> LoweringContext<'a> {
                 .or_else(|| self.type_ctx.functions.get(&key))
                 .map(|sig| sig.params.iter().map(|p| match p {
                     crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                    t => t.to_wasm(),
+                    t => self.gc_wasm_ty(t),
                 }).collect())
         };
         if let Some(pts) = param_tys {
@@ -50252,7 +59054,7 @@ impl<'a> LoweringContext<'a> {
                 .unwrap_or(fallback_ty);
             let wt = match &sig_ret {
                 crate::ast::Type::Unit | crate::ast::Type::Nothing => ValType::I32,
-                t => t.to_wasm(),
+                t => self.gc_wasm_ty(t),
             };
             (sig_ret, wt)
         };
@@ -50953,6 +59755,16 @@ impl<'a> LoweringContext<'a> {
                     return Some(const_bool(0));
                 }
             }
+            // GC/proto：接口等 ref 主体 → 枚举实现者经 `$IBox$E` 装箱进入接口
+            // 值域，判型即 `ref.test` 其装箱类型（不得把 ref 强转 i32）。
+            if matches!(subj.wasm_ty, ValType::Ref(_)) {
+                if let Some(idx) = self.gc_types.struct_box_index(&target_cls) {
+                    return Some(CHIRExpr::new(
+                        CHIRExprKind::RefTest { expr: Box::new(subj), heap_idx: idx },
+                        bool_ty, ValType::I32,
+                    ));
+                }
+            }
             let subj_i = self.insert_cast_if_needed(subj, ValType::I32);
             let tmp = self.alloc_local_typed("__is_enum".into(), ValType::I32);
             let recv = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
@@ -51016,6 +59828,96 @@ impl<'a> LoweringContext<'a> {
         let class_target = self.dispatch_class_name(target, &target_cls);
         if !self.is_known_class_type(&class_target) {
             return None;
+        }
+        // G7：GC typed ref 主体 → `ref.test (ref null $T)`。wasm struct subtyping
+        // 天然表达继承链（Derived is Base ⇔ ref.test 成功），无需读线性头。
+        // 复用上方已降低的 subj（compat 的 Any 盒分支已提前降低，避免二次副作用）。
+        if matches!(subj.wasm_ty, ValType::Ref(_)) {
+            // 阶段 16a：接口值 → struct/枚举实现者，判型即判其装箱 GC struct。
+            if self.gc_types.proto_iface {
+                if let Some(idx) = self.gc_types.struct_box_index(&target_cls) {
+                    return Some(CHIRExpr::new(
+                        CHIRExprKind::RefTest { expr: Box::new(subj), heap_idx: idx },
+                        crate::ast::Type::Bool, ValType::I32,
+                    ));
+                }
+            }
+            // 阶段 10a：接口目标 + 接口 GC 原型开启 → 主体 $GObject ref 对全部
+            // 实现类 ref.test 任一命中（wasm 无交叉类型；实现类集合静态可定）。
+            if self.gc_types.proto_iface && self.gc_types.iface_names.contains(&target_cls) {
+                if self.gc_types.object_type_index.is_some() {
+                    let mut heap_indices: Vec<u32> = Vec::new();
+                    for c in &self.class_dispatch.all_classes {
+                        if self.class_dispatch.is_subtype(c, &target_cls) {
+                            let cty = crate::ast::Type::Struct(c.clone(), vec![]);
+                            if let Some(idx) = self.gc_types.type_of(&cty) {
+                                heap_indices.push(idx);
+                            }
+                        }
+                    }
+                    // 阶段 16a：struct/枚举实现者经装箱 GC struct 进入同一接口
+                    // 值域，`is 接口` 须一并判其装箱类型。
+                    for (sname, impl_iface) in &self.class_dispatch.struct_impls {
+                        if impl_iface.as_str() == target_cls
+                            || self
+                                .class_dispatch
+                                .is_subtype(impl_iface.as_str(), &target_cls)
+                        {
+                            if let Some(idx) = self.gc_types.struct_box_index(sname) {
+                                heap_indices.push(idx);
+                            }
+                        }
+                    }
+                    heap_indices.sort_unstable();
+                    heap_indices.dedup();
+                    let wasm = subj.wasm_ty;
+                    let ty_clone = subj.ty.clone();
+                    let tmp = self.alloc_local_typed("__is_iface".into(), wasm);
+                    let recv = || CHIRExpr::new(CHIRExprKind::Local(tmp), ty_clone.clone(), wasm);
+                    let cond = if heap_indices.is_empty() {
+                        CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Bool, ValType::I32)
+                    } else {
+                        let mut acc: Option<CHIRExpr> = None;
+                        for idx in &heap_indices {
+                            let c = CHIRExpr::new(
+                                CHIRExprKind::RefTest { expr: Box::new(recv()), heap_idx: *idx },
+                                crate::ast::Type::Bool, ValType::I32,
+                            );
+                            acc = Some(match acc {
+                                None => c,
+                                Some(prev) => CHIRExpr::new(
+                                    CHIRExprKind::Binary {
+                                        op: crate::ast::BinOp::LogicalOr,
+                                        left: Box::new(prev),
+                                        right: Box::new(c),
+                                    },
+                                    crate::ast::Type::Bool, ValType::I32,
+                                ),
+                            });
+                        }
+                        acc.unwrap()
+                    };
+                    return Some(CHIRExpr::new(
+                        CHIRExprKind::Block(crate::chir::CHIRBlock {
+                            stmts: vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: subj }],
+                            result: Some(Box::new(cond)),
+                        }),
+                        crate::ast::Type::Bool, ValType::I32,
+                    ));
+                }
+            }
+            return Some(match self.gc_types.type_of(target) {
+                Some(target_idx) => CHIRExpr::new(
+                    CHIRExprKind::RefTest { expr: Box::new(subj), heap_idx: target_idx },
+                    crate::ast::Type::Bool, ValType::I32,
+                ),
+                // GC ref 的运行期类必在 GC 登记子树内；目标为未登记类/接口（线性
+                // 表示）时二者表示域不相交 → 恒 false。
+                None => CHIRExpr::new(
+                    CHIRExprKind::Integer(0),
+                    crate::ast::Type::Bool, ValType::I32,
+                ),
+            });
         }
         let subj = self.insert_cast_if_needed(subj, ValType::I32);
         let raw_static = if let crate::ast::Type::Struct(n, _) = &subj.ty {
@@ -51082,6 +59984,11 @@ impl<'a> LoweringContext<'a> {
             }
         }
         let (test, _) = self.any_test_for_type(target)?;
+        // §10（A2/A3）：`--gc` Any GC 盒（`(ref $AnyBox)`）布局与线性 `[tag][payload]`
+        // 不同——按 struct tag / ref.test 生成布尔判别（与 match 类型模式同源）。
+        if self.gc_types.any_box_index().is_some() {
+            return self.lower_any_box_is_gc(subj, &test);
+        }
         let tmp = self.alloc_local_typed("__is_any_box".into(), ValType::I32);
         let box_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
         let load32 = |ptr: CHIRExpr, offset: u32| {
@@ -51149,12 +60056,544 @@ impl<'a> LoweringContext<'a> {
             }
             // w158c：接口 kind 判别在函数入口已拦截（lower_iface_is），不会到此。
             CHIRAnyTest::IfaceKind { .. } => zero(),
+            // 线性路径不会收到 GC 变体（上方已分派到 lower_any_box_is_gc），
+            // 仅为 match 穷尽性补零。
+            _ => zero(),
         };
         let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: subj.clone() }];
         Some(CHIRExpr::new(
             CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(cond)) }),
             bool_ty, ValType::I32,
         ))
+    }
+
+    /// §10（A2/A3）：`--gc` Any GC 盒上的 `expr is Target` 布尔判别。与 match 类型
+    /// 模式（CHIRAnyTest 的 Gc/GcClass/GcLinearClass/DirectClass）同源判定，但生成
+    /// 布尔表达式而非分支；`subj` 为 `(ref $AnyBox)`（或 DirectClass 时为类 ref）。
+    fn lower_any_box_is_gc(
+        &mut self,
+        subj: &CHIRExpr,
+        test: &crate::chir::CHIRAnyTest,
+    ) -> Option<CHIRExpr> {
+        use crate::chir::{AnyBoxFamily, CHIRAnyTest};
+        let bool_ty = crate::ast::Type::Bool;
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), crate::ast::Type::Int32, ValType::I32);
+        let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), bool_ty.clone(), ValType::I32);
+        let eq = |a: CHIRExpr, b: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(a), right: Box::new(b) },
+                bool_ty.clone(), ValType::I32,
+            )
+        };
+        let or = |a: CHIRExpr, b: CHIRExpr| {
+            CHIRExpr::new(
+                CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalOr, left: Box::new(a), right: Box::new(b) },
+                bool_ty.clone(), ValType::I32,
+            )
+        };
+        // 绑定 subj 到临时局部：GC 盒可能被多次 struct.get，避免重复求值副作用。
+        let wasm_ty = subj.wasm_ty;
+        let tmp = self.alloc_local_typed("__is_any_gc".into(), wasm_ty);
+        let any_ty = crate::ast::Type::Struct("Any".to_string(), vec![]);
+        let box_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), any_ty.clone(), wasm_ty);
+        let box_tag = || CHIRExpr::new(
+            CHIRExprKind::AnyBoxTag(Box::new(box_get())),
+            crate::ast::Type::Int32, ValType::I32,
+        );
+        let payload = |family: AnyBoxFamily| CHIRExpr::new(
+            CHIRExprKind::AnyBoxGet { box_ref: Box::new(box_get()), family, cast: None },
+            crate::ast::Type::Int32, family.wasm_ty(),
+        );
+        let cond = match test {
+            CHIRAnyTest::Gc { tag, .. } => eq(box_tag(), int(*tag as i64)),
+            CHIRAnyTest::GcClass { heap_idx } => {
+                // 阶段 25a：`ref.test (ref null $T)` 对 **null 返真**（null 本身
+                // 是任意可空 ref 类型的值）。Any 盒只有 Ref 载荷族才会写入
+                // `v_ref`，非 Ref 族（如装箱的 Int64）该槽恒为 null——直接
+                // ref.test 会把「盒里根本不是类对象」误判为命中
+                // （`x: Any = 42; x is D` → true）。先显式排除 null 再判型。
+                let p = payload(AnyBoxFamily::Ref);
+                let nonnull = eq(
+                    CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(p.clone())),
+                        crate::ast::Type::Int32, ValType::I32,
+                    ),
+                    int(0),
+                );
+                let test = CHIRExpr::new(
+                    CHIRExprKind::RefTest { expr: Box::new(p), heap_idx: *heap_idx },
+                    bool_ty.clone(), ValType::I32,
+                );
+                CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::LogicalAnd,
+                        left: Box::new(nonnull),
+                        right: Box::new(test),
+                    },
+                    bool_ty.clone(), ValType::I32,
+                )
+            }
+            CHIRAnyTest::GcLinearClass { accepted_ids } => {
+                if accepted_ids.is_empty() {
+                    zero()
+                } else {
+                    let rtti = || CHIRExpr::new(
+                        CHIRExprKind::Load {
+                            ptr: Box::new(payload(AnyBoxFamily::I32)),
+                            offset: 0,
+                            align: 2,
+                        },
+                        crate::ast::Type::Int32, ValType::I32,
+                    );
+                    let mut acc: Option<CHIRExpr> = None;
+                    for id in accepted_ids {
+                        let c = eq(rtti(), int(*id as i64));
+                        acc = Some(match acc {
+                            None => c,
+                            Some(prev) => or(prev, c),
+                        });
+                    }
+                    acc.unwrap()
+                }
+            }
+            CHIRAnyTest::DirectClass { heap_idx } => CHIRExpr::new(
+                CHIRExprKind::RefTest { expr: Box::new(box_get()), heap_idx: *heap_idx },
+                bool_ty.clone(), ValType::I32,
+            ),
+            // 阶段 10a：接口 → 盒 Ref 载荷对全部实现类 ref.test 任一命中。
+            CHIRAnyTest::GcInterface { heap_indices, .. } => {
+                if heap_indices.is_empty() {
+                    zero()
+                } else {
+                    // 阶段 25a：同 GcClass——可空 ref.test 对 null 返真，须先排除
+                    // 非 Ref 载荷族（`v_ref` = null）的盒。
+                    let anyref = payload(AnyBoxFamily::Ref);
+                    let nonnull = eq(
+                        CHIRExpr::new(
+                            CHIRExprKind::RefIsNull(Box::new(anyref.clone())),
+                            crate::ast::Type::Int32, ValType::I32,
+                        ),
+                        int(0),
+                    );
+                    let mut acc: Option<CHIRExpr> = None;
+                    for idx in heap_indices {
+                        let c = CHIRExpr::new(
+                            CHIRExprKind::RefTest {
+                                expr: Box::new(anyref.clone()),
+                                heap_idx: *idx,
+                            },
+                            bool_ty.clone(), ValType::I32,
+                        );
+                        acc = Some(match acc {
+                            None => c,
+                            Some(prev) => or(prev, c),
+                        });
+                    }
+                    CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::LogicalAnd,
+                            left: Box::new(nonnull),
+                            right: Box::new(acc.unwrap()),
+                        },
+                        bool_ty.clone(), ValType::I32,
+                    )
+                }
+            }
+            // w108b（GC 侧）：Any GC 盒中的枚举值（盒 tag = ANY_TAG_OBJECT，I32
+            // 载荷 = 枚举线性表示：带载荷为盒指针，无载荷为内联判别值）。
+            CHIRAnyTest::Enum { span, has_payload, .. } => {
+                let p = payload(AnyBoxFamily::I32);
+                let inner = self.enum_value_test(p, *span, *has_payload);
+                let tag_ok = eq(box_tag(), int(crate::chir::ANY_TAG_OBJECT as i64));
+                CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(tag_ok),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(inner)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(zero())) }),
+                    },
+                    bool_ty.clone(), ValType::I32,
+                )
+            }
+            _ => zero(),
+        };
+        let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: subj.clone() }];
+        Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(cond)) }),
+            bool_ty, ValType::I32,
+        ))
+    }
+
+    /// §10（A3 延伸）：`Any` 值 → String。`--gc` 下 Any 为 GC struct 盒（读盒
+    /// tag/载荷）；默认路径为线性 `[tag@0][payload@4]` 盒。两者都按盒 tag 分派
+    /// 内建值类型，String 载荷直接取用，标量经 `__i64_to_str` 等文本化。
+    fn lower_any_to_string(&mut self, boxed: CHIRExpr) -> CHIRExpr {
+        if self.gc_types.any_box_index().is_some() {
+            self.lower_any_to_string_gc(boxed)
+        } else {
+            self.lower_any_to_string_linear(boxed)
+        }
+    }
+
+    /// 默认路径：线性 Any 盒 `[tag@0][payload@4]` → 线性 String（i32）。
+    fn lower_any_to_string_linear(&mut self, boxed: CHIRExpr) -> CHIRExpr {
+        use crate::ast::Type;
+        let str_ty = self.str_val_ty();
+        let recv = self.alloc_local_typed("__anyts_recv".into(), ValType::I32);
+        let recv_get = || CHIRExpr::new(CHIRExprKind::Local(recv), Type::Int32, ValType::I32);
+        let tag = || CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(recv_get()), offset: 0, align: 2 },
+            Type::Int32, ValType::I32);
+        let payload = |off: u32, align: u32, ty: Type, w: ValType| CHIRExpr::new(
+            CHIRExprKind::Load { ptr: Box::new(recv_get()), offset: off, align },
+            ty, w);
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let cond_for = |t: i32| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(tag()), right: Box::new(int(t as i64)) },
+            Type::Bool, ValType::I32);
+        let mut acc = Self::str_lit_s("", str_ty.clone());
+        let mut wrap = |cond: CHIRExpr, then: CHIRExpr, acc: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then)) },
+                else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(acc)) }),
+            },
+            Type::String, str_ty.clone());
+        // String(16)：载荷即线性串指针。
+        acc = wrap(cond_for(16), payload(4, 2, Type::String, ValType::I32), acc);
+        if let Some(bi) = self.func_indices.get("__bool_to_str").copied() {
+            acc = wrap(cond_for(14), self.scalar_str_call(bi, payload(4, 2, Type::Bool, ValType::I32)), acc);
+        }
+        if let Some(ri) = self.func_indices.get("__rune_to_str").copied() {
+            acc = wrap(cond_for(15), self.scalar_str_call(ri, payload(4, 2, Type::Rune, ValType::I32)), acc);
+        }
+        if let Some(fi) = self.func_indices.get("__f64_to_str").copied() {
+            acc = wrap(cond_for(13), self.scalar_str_call(fi, payload(4, 3, Type::Float64, ValType::F64)), acc);
+            for t in [12i32, 11] {
+                let a32 = payload(4, 2, Type::Float32, ValType::F32);
+                let a64 = CHIRExpr::new(CHIRExprKind::Cast { expr: Box::new(a32), from_ty: ValType::F32, to_ty: ValType::F64 }, Type::Float64, ValType::F64);
+                acc = wrap(cond_for(t), self.scalar_str_call(fi, a64), acc);
+            }
+        }
+        if let Some(ii) = self.func_indices.get("__i64_to_str").copied() {
+            for t in [4i32, 5, 9, 10] {
+                acc = wrap(cond_for(t), self.scalar_str_call(ii, payload(4, 3, Type::Int64, ValType::I64)), acc);
+            }
+            for t in [1i32, 2, 3, 6, 7, 8] {
+                let a32 = payload(4, 2, Type::Int32, ValType::I32);
+                let a64 = CHIRExpr::new(CHIRExprKind::Cast { expr: Box::new(a32), from_ty: ValType::I32, to_ty: ValType::I64 }, Type::Int64, ValType::I64);
+                acc = wrap(cond_for(t), self.scalar_str_call(ii, a64), acc);
+            }
+        }
+        let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: recv, value: boxed }];
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(acc)) }),
+            Type::String, str_ty)
+    }
+
+    /// §10（A3 延伸）：`--gc` GC Any 盒 → String（GC array i8）。
+    fn lower_any_to_string_gc(&mut self, boxed: CHIRExpr) -> CHIRExpr {
+        use crate::ast::Type;
+        use crate::chir::AnyBoxFamily;
+        use wasm_encoder::{HeapType, RefType};
+        let str_ty = self.str_val_ty();
+        let any_ty = Type::Struct("Any".to_string(), vec![]);
+        let box_wasm = boxed.wasm_ty;
+        let tmp = self.alloc_local_typed("__anyts_gc".into(), box_wasm);
+        let box_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), any_ty.clone(), box_wasm);
+        let tag = || CHIRExpr::new(CHIRExprKind::AnyBoxTag(Box::new(box_get())), Type::Int32, ValType::I32);
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let cond_for = |t: i32| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(tag()), right: Box::new(int(t as i64)) },
+            Type::Bool, ValType::I32);
+        let bget = |family: AnyBoxFamily, cast: Option<(u32, bool)>, ty: Type, w: ValType| CHIRExpr::new(
+            CHIRExprKind::AnyBoxGet { box_ref: Box::new(box_get()), family, cast },
+            ty, w);
+        let mut acc = Self::str_lit_s("", str_ty.clone());
+        let mut wrap = |cond: CHIRExpr, then: CHIRExpr, acc: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond),
+                then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then)) },
+                else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(acc)) }),
+            },
+            Type::String, str_ty.clone());
+        // String(16)：GC 下载荷为 GC 串 ref；否则为线性串 i32。
+        if self.gc_types.gc_string() {
+            if let Some(sidx) = self.gc_types.string_type_index {
+                let nonnull = ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(sidx) });
+                acc = wrap(cond_for(16), bget(AnyBoxFamily::Ref, Some((sidx, false)), Type::String, nonnull), acc);
+            }
+        } else {
+            acc = wrap(cond_for(16), bget(AnyBoxFamily::I32, None, Type::String, ValType::I32), acc);
+        }
+        if let Some(bi) = self.func_indices.get("__bool_to_str").copied() {
+            acc = wrap(cond_for(14), self.scalar_str_call(bi, bget(AnyBoxFamily::I32, None, Type::Bool, ValType::I32)), acc);
+        }
+        if let Some(ri) = self.func_indices.get("__rune_to_str").copied() {
+            acc = wrap(cond_for(15), self.scalar_str_call(ri, bget(AnyBoxFamily::I32, None, Type::Rune, ValType::I32)), acc);
+        }
+        if let Some(fi) = self.func_indices.get("__f64_to_str").copied() {
+            acc = wrap(cond_for(13), self.scalar_str_call(fi, bget(AnyBoxFamily::F64, None, Type::Float64, ValType::F64)), acc);
+            for t in [12i32, 11] {
+                let a32 = bget(AnyBoxFamily::F32, None, Type::Float32, ValType::F32);
+                let a64 = CHIRExpr::new(CHIRExprKind::Cast { expr: Box::new(a32), from_ty: ValType::F32, to_ty: ValType::F64 }, Type::Float64, ValType::F64);
+                acc = wrap(cond_for(t), self.scalar_str_call(fi, a64), acc);
+            }
+        }
+        if let Some(ii) = self.func_indices.get("__i64_to_str").copied() {
+            for t in [4i32, 5, 9, 10] {
+                acc = wrap(cond_for(t), self.scalar_str_call(ii, bget(AnyBoxFamily::I64, None, Type::Int64, ValType::I64)), acc);
+            }
+            for t in [1i32, 2, 3, 6, 7, 8] {
+                let a32 = bget(AnyBoxFamily::I32, None, Type::Int32, ValType::I32);
+                let a64 = CHIRExpr::new(CHIRExprKind::Cast { expr: Box::new(a32), from_ty: ValType::I32, to_ty: ValType::I64 }, Type::Int64, ValType::I64);
+                acc = wrap(cond_for(t), self.scalar_str_call(ii, a64), acc);
+            }
+        }
+        let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: boxed }];
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(acc)) }),
+            Type::String, str_ty)
+    }
+
+    /// §10（A3 延伸）：`--gc` 下 `Any as T`。内建类型读 GC 盒 tag + 载荷生成
+    /// Option<T>（标量为线性盒，String 为可空 GC 串 ref）；类目标用 ref.test /
+    /// ref.cast 生成可空 typed ref（线性类则取 i32 载荷读 RTTI 判定）。
+    fn lower_any_as_cast_gc(
+        &mut self,
+        target: &crate::ast::Type,
+        boxed: CHIRExpr,
+    ) -> Option<CHIRExpr> {
+        use crate::ast::Type;
+        use crate::chir::{AnyBoxFamily, CHIRAnyTest};
+        use wasm_encoder::{HeapType, RefType};
+        let any_ty = Type::Struct("Any".to_string(), vec![]);
+        let bool_ty = Type::Bool;
+        let box_wasm = boxed.wasm_ty;
+        let tmp = self.alloc_local_typed("__anyas_gc".into(), box_wasm);
+        let box_get = || CHIRExpr::new(CHIRExprKind::Local(tmp), any_ty.clone(), box_wasm);
+        let box_tag = || CHIRExpr::new(CHIRExprKind::AnyBoxTag(Box::new(box_get())), Type::Int32, ValType::I32);
+        let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
+        let eq = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+            CHIRExprKind::Binary { op: crate::ast::BinOp::Eq, left: Box::new(a), right: Box::new(b) },
+            bool_ty.clone(), ValType::I32);
+        let bget = |family: AnyBoxFamily, cast: Option<(u32, bool)>, ty: Type, w: ValType| CHIRExpr::new(
+            CHIRExprKind::AnyBoxGet { box_ref: Box::new(box_get()), family, cast },
+            ty, w);
+        // 内建类型：盒 tag 相等 → Some(载荷)，否则 None。
+        if let Some(tag) = Self::any_builtin_tag(target) {
+            // String 目标且 GC String 生效：Option<String> = 可空 GC 串 ref。
+            if tag == 16 && self.gc_types.gc_string() {
+                let sidx = self.gc_types.string_type_index?;
+                let cond = eq(box_tag(), int(16));
+                let nonnull = ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(sidx) });
+                let null_ty = ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(sidx) });
+                let then_v = bget(AnyBoxFamily::Ref, Some((sidx, false)), target.clone(), nonnull);
+                let else_v = CHIRExpr::new(CHIRExprKind::RefNull(sidx), target.clone(), null_ty);
+                let if_e = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then_v)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(else_v)) }),
+                    },
+                    Type::Option(Box::new(target.clone())), null_ty);
+                let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: boxed }];
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(if_e)) }),
+                    Type::Option(Box::new(target.clone())), null_ty));
+            }
+            // 标量 / 线性 String：Option<T> 仍为线性盒 [tag=cond][payload]。
+            let family = match tag {
+                4 | 5 | 9 | 10 => AnyBoxFamily::I64,
+                11 | 12 => AnyBoxFamily::F32,
+                13 => AnyBoxFamily::F64,
+                _ => AnyBoxFamily::I32,
+            };
+            let (payload_ty, payload_wasm, align) = match family {
+                AnyBoxFamily::I64 => (Type::Int64, ValType::I64, 3u32),
+                AnyBoxFamily::F32 => (Type::Float32, ValType::F32, 2u32),
+                AnyBoxFamily::F64 => (Type::Float64, ValType::F64, 3u32),
+                _ => (target.clone(), ValType::I32, 2u32),
+            };
+            let cond = eq(box_tag(), int(tag as i64));
+            let payload = bget(family, None, payload_ty, payload_wasm);
+            return Some(self.build_linear_any_option(tmp, boxed, cond, payload, align, target));
+        }
+        // 类目标：复用 gc_any_test_for_type 给出的判别方式。
+        let (test, _) = self.gc_any_test_for_type(target)?;
+        match test {
+            CHIRAnyTest::GcClass { heap_idx } => {
+                let anyref = bget(
+                    AnyBoxFamily::Ref, None, any_ty.clone(), AnyBoxFamily::Ref.wasm_ty());
+                // 阶段 25a：可空 ref.test 对 null 返真；Any 盒的非 Ref 载荷族
+                // `v_ref` 恒为 null，若不先排除会误判命中并让下面的非空 ref.cast
+                // 对 null 触发 trap（`x: Any = 42; x as D` 应得 None）。
+                let non_null = eq(
+                    CHIRExpr::new(
+                        CHIRExprKind::RefIsNull(Box::new(anyref.clone())),
+                        Type::Int32, ValType::I32),
+                    int(0));
+                let test = CHIRExpr::new(
+                    CHIRExprKind::RefTest { expr: Box::new(anyref), heap_idx },
+                    bool_ty.clone(), ValType::I32);
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary {
+                        op: crate::ast::BinOp::LogicalAnd,
+                        left: Box::new(non_null),
+                        right: Box::new(test),
+                    },
+                    bool_ty, ValType::I32);
+                let nonnull = ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(heap_idx) });
+                let null_ty = ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(heap_idx) });
+                let then_v = bget(AnyBoxFamily::Ref, Some((heap_idx, false)), target.clone(), nonnull);
+                let else_v = CHIRExpr::new(CHIRExprKind::RefNull(heap_idx), target.clone(), null_ty);
+                let if_e = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then_v)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(else_v)) }),
+                    },
+                    Type::Option(Box::new(target.clone())), null_ty);
+                let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: boxed }];
+                Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(if_e)) }),
+                    Type::Option(Box::new(target.clone())), null_ty))
+            }
+            CHIRAnyTest::GcLinearClass { accepted_ids } => {
+                let payload = bget(AnyBoxFamily::I32, None, Type::Int32, ValType::I32);
+                let rtti = || CHIRExpr::new(
+                    CHIRExprKind::Load { ptr: Box::new(payload.clone()), offset: 0, align: 2 },
+                    Type::Int32, ValType::I32);
+                let or = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalOr, left: Box::new(a), right: Box::new(b) },
+                    bool_ty.clone(), ValType::I32);
+                let mut ids: Option<CHIRExpr> = None;
+                for id in &accepted_ids {
+                    let c = eq(rtti(), int(*id as i64));
+                    ids = Some(match ids {
+                        None => c,
+                        Some(prev) => or(prev, c),
+                    });
+                }
+                let ids = ids.unwrap_or_else(|| int(0));
+                let tag_ok = eq(box_tag(), int(crate::chir::ANY_TAG_OBJECT as i64));
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalAnd, left: Box::new(tag_ok), right: Box::new(ids) },
+                    bool_ty, ValType::I32);
+                Some(self.build_linear_any_option(tmp, boxed, cond, payload, 2u32, target))
+            }
+            CHIRAnyTest::GcInterface { heap_indices, cast_idx } => {
+                // 阶段 10a：Any → 接口。盒 Ref 载荷对全部实现类 ref.test 任一命中；
+                // 命中则 ref.cast $GObject（接口静态表示），否则 null。
+                // Option<接口> 的 GC 表示 = 可空 `(ref null $GObject)`。
+                let anyref = bget(
+                    AnyBoxFamily::Ref, None, any_ty.clone(), AnyBoxFamily::Ref.wasm_ty());
+                let cond = if heap_indices.is_empty() {
+                    int(0)
+                } else {
+                    let or = |a: CHIRExpr, b: CHIRExpr| CHIRExpr::new(
+                        CHIRExprKind::Binary { op: crate::ast::BinOp::LogicalOr, left: Box::new(a), right: Box::new(b) },
+                        bool_ty.clone(), ValType::I32);
+                    let mut acc: Option<CHIRExpr> = None;
+                    for idx in &heap_indices {
+                        let c = CHIRExpr::new(
+                            CHIRExprKind::RefTest { expr: Box::new(anyref.clone()), heap_idx: *idx },
+                            bool_ty.clone(), ValType::I32);
+                        acc = Some(match acc { None => c, Some(prev) => or(prev, c) });
+                    }
+                    // 阶段 25a：排除 null（非 Ref 载荷族的盒 `v_ref` = null；
+                    // 可空 ref.test 对 null 返真，会让下面的非空 ref.cast trap）。
+                    let non_null = eq(
+                        CHIRExpr::new(
+                            CHIRExprKind::RefIsNull(Box::new(anyref)),
+                            Type::Int32, ValType::I32),
+                        int(0));
+                    CHIRExpr::new(
+                        CHIRExprKind::Binary {
+                            op: crate::ast::BinOp::LogicalAnd,
+                            left: Box::new(non_null),
+                            right: Box::new(acc.unwrap()),
+                        },
+                        bool_ty.clone(), ValType::I32)
+                };
+                let nonnull = ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(cast_idx) });
+                let null_ty = ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(cast_idx) });
+                let then_v = bget(AnyBoxFamily::Ref, Some((cast_idx, false)), target.clone(), nonnull);
+                let else_v = CHIRExpr::new(CHIRExprKind::RefNull(cast_idx), target.clone(), null_ty);
+                let if_e = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then_v)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(else_v)) }),
+                    },
+                    Type::Option(Box::new(target.clone())), null_ty);
+                let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: boxed }];
+                Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(if_e)) }),
+                    Type::Option(Box::new(target.clone())), null_ty))
+            }
+            // w108b（GC 侧）：Any → 枚举。盒 tag 须为 ANY_TAG_OBJECT，载荷为枚举
+            // 线性表示（I32）；命中解出该表示，Option<E> 用线性盒承载。
+            CHIRAnyTest::Enum { span, has_payload, .. } => {
+                let payload = bget(AnyBoxFamily::I32, None, Type::Int32, ValType::I32);
+                let inner = self.enum_value_test(payload.clone(), span, has_payload);
+                let tag_ok = eq(box_tag(), int(crate::chir::ANY_TAG_OBJECT as i64));
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(tag_ok),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(inner)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(int(0))) }),
+                    },
+                    bool_ty, ValType::I32);
+                Some(self.build_linear_any_option(tmp, boxed, cond, payload, 2u32, target))
+            }
+            _ => None,
+        }
+    }
+
+    /// §10：把 `cond` + `payload` 装进线性 Option 盒 `[tag=cond][payload@4]`。
+    /// `recv_local` 先绑定 `boxed`（Any 盒），供 cond/payload 复用。
+    fn build_linear_any_option(
+        &mut self,
+        recv_local: u32,
+        boxed: CHIRExpr,
+        cond: CHIRExpr,
+        payload: CHIRExpr,
+        align: u32,
+        target: &crate::ast::Type,
+    ) -> CHIRExpr {
+        use crate::ast::Type;
+        let alloc_idx = self.func_indices.get("__alloc").copied().unwrap_or(0);
+        // Option 盒 `[tag:i32 @0][payload @4]`：载荷 8 字节时总大小 12，否则 8。
+        let payload_bytes: i32 = match payload.wasm_ty {
+            ValType::I64 | ValType::F64 => 12,
+            _ => 8,
+        };
+        let opt = self.alloc_local_typed("__anyas_opt".into(), ValType::I32);
+        let opt_get = || CHIRExpr::new(CHIRExprKind::Local(opt), Type::Int32, ValType::I32);
+        let alloc = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: alloc_idx,
+                args: vec![CHIRExpr::new(CHIRExprKind::Integer(payload_bytes as i64), Type::Int32, ValType::I32)],
+            },
+            Type::Int32, ValType::I32,
+        );
+        let store_tag = CHIRExpr::new(
+            CHIRExprKind::Store { ptr: Box::new(opt_get()), value: Box::new(cond), offset: 0, align: 2 },
+            Type::Unit, ValType::I32,
+        );
+        let store_val = CHIRExpr::new(
+            CHIRExprKind::Store { ptr: Box::new(opt_get()), value: Box::new(payload), offset: 4, align },
+            Type::Unit, ValType::I32,
+        );
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: recv_local, value: boxed },
+            crate::chir::CHIRStmt::Let { local_idx: opt, value: alloc },
+            crate::chir::CHIRStmt::Expr(store_tag),
+            crate::chir::CHIRStmt::Expr(store_val),
+        ];
+        CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(opt_get())) }),
+            Type::Option(Box::new(target.clone())), ValType::I32)
     }
 
     /// w67b（D16/p04）：`Any as ToString`。ToString 对全部内建值类型恒成立，
@@ -51293,10 +60732,84 @@ impl<'a> LoweringContext<'a> {
 
     /// w56b：`expr as Target` 的类类型转换，返回 Option<Target>。
     /// Some 分支：tag=1 + 指针；None：tag=0。非类类型返回 None。
+    /// 阶段 16a（+w108b）：接口 GC ref 主体 `as` struct/枚举实现者。
+    /// `ref.test $IBox$<name>` 命中 → `StructBoxGet` 解出线性表示，承载于线性
+    /// `Option` 盒 `[tag=1][payload]`；未命中 → `[tag=0][0]`。返回 None 表示
+    /// 目标未装箱（无 `$IBox$` 类型），交回调用方其他路径。
+    fn lower_as_boxed_impl(
+        &mut self,
+        inner_chir: CHIRExpr,
+        target_cls: &str,
+        target: &crate::ast::Type,
+    ) -> Option<CHIRExpr> {
+        let box_idx = self.gc_types.struct_box_index(target_cls)?;
+        let alloc_idx = self.func_indices.get("__alloc").copied()?;
+        let subj_wasm = inner_chir.wasm_ty;
+        let subj_ty = inner_chir.ty.clone();
+        let tmp = self.alloc_local_typed("__as_box_recv".into(), subj_wasm);
+        let recv = || CHIRExpr::new(CHIRExprKind::Local(tmp), subj_ty.clone(), subj_wasm);
+        let opt_tmp = self.alloc_local_typed("__as_box_opt".into(), ValType::I32);
+        let opt = || CHIRExpr::new(CHIRExprKind::Local(opt_tmp), crate::ast::Type::Int32, ValType::I32);
+        let cond = || CHIRExpr::new(
+            CHIRExprKind::RefTest { expr: Box::new(recv()), heap_idx: box_idx },
+            crate::ast::Type::Bool, ValType::I32,
+        );
+        let unboxed = || CHIRExpr::new(
+            CHIRExprKind::StructBoxGet {
+                box_ref: Box::new(recv()),
+                struct_name: target_cls.to_string(),
+            },
+            crate::ast::Type::Struct(target_cls.to_string(), vec![]),
+            ValType::I32,
+        );
+        let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32);
+        let val = CHIRExpr::new(
+            CHIRExprKind::If {
+                cond: Box::new(cond()),
+                then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(unboxed())) },
+                else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(zero())) }),
+            },
+            crate::ast::Type::Int32, ValType::I32,
+        );
+        let alloc = CHIRExpr::new(
+            CHIRExprKind::Call {
+                func_idx: alloc_idx,
+                args: vec![CHIRExpr::new(CHIRExprKind::Integer(8), crate::ast::Type::Int32, ValType::I32)],
+            },
+            crate::ast::Type::Int32, ValType::I32,
+        );
+        let store_tag = CHIRExpr::new(
+            CHIRExprKind::Store { ptr: Box::new(opt()), value: Box::new(cond()), offset: 0, align: 2 },
+            crate::ast::Type::Unit, ValType::I32,
+        );
+        let store_val = CHIRExpr::new(
+            CHIRExprKind::Store { ptr: Box::new(opt()), value: Box::new(val), offset: 4, align: 2 },
+            crate::ast::Type::Unit, ValType::I32,
+        );
+        let stmts = vec![
+            crate::chir::CHIRStmt::Let { local_idx: tmp, value: inner_chir },
+            crate::chir::CHIRStmt::Let { local_idx: opt_tmp, value: alloc },
+            crate::chir::CHIRStmt::Expr(store_tag),
+            crate::chir::CHIRStmt::Expr(store_val),
+        ];
+        let opt_ty = crate::ast::Type::Option(Box::new(target.clone()));
+        Some(CHIRExpr::new(
+            CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(opt())) }),
+            opt_ty, ValType::I32,
+        ))
+    }
+
     fn lower_as_cast(&mut self, target: &crate::ast::Type, inner_chir: CHIRExpr) -> Option<CHIRExpr> {
         // w68b（项 1）：`Any as 内建类型` —— cjc 返回 Option<T>（类型判别失败 → None）。
         // Any 盒布局 `[tag: i32 @0][payload @4]`；按盒 tag 判定动态类型后解包载荷。
         if Self::is_any_type(&inner_chir.ty) {
+            // §10（A3 延伸）：--gc 下 Any 为 GC struct 盒，用 struct.get tag/载荷
+            // 解包（避免把盒 ref 强转 i32 触发线性安全网回退）。
+            if self.gc_types.any_box_index().is_some() {
+                if let Some(e) = self.lower_any_as_cast_gc(target, inner_chir.clone()) {
+                    return Some(e);
+                }
+            }
             if let Some(tag) = Self::any_builtin_tag(target) {
                 if let Some(e) = self.lower_any_as_builtin_cast(tag, target, inner_chir.clone()) {
                     return Some(e);
@@ -51326,6 +60839,16 @@ impl<'a> LoweringContext<'a> {
             let alloc_idx = self.func_indices.get("__alloc").copied()?;
             let bool_ty = crate::ast::Type::Bool;
             let subject_ty = inner_chir.ty.clone();
+            // w108b（GC/proto）：接口 ref 主体按枚举实现者的装箱类型判别并解包，
+            // 避免把 ref 强转 i32。Any 主体已在下方单独按盒载荷处理。
+            if self.gc_types.proto_iface
+                && matches!(inner_chir.wasm_ty, ValType::Ref(_))
+                && !Self::is_any_type(&inner_chir.ty)
+            {
+                if let Some(e) = self.lower_as_boxed_impl(inner_chir.clone(), &target_cls, target) {
+                    return Some(e);
+                }
+            }
             let subj = self.insert_cast_if_needed(inner_chir, ValType::I32);
             let tmp = self.alloc_local_typed("__as_enum_recv".into(), ValType::I32);
             let recv = || CHIRExpr::new(CHIRExprKind::Local(tmp), crate::ast::Type::Int32, ValType::I32);
@@ -51424,6 +60947,83 @@ impl<'a> LoweringContext<'a> {
             crate::ast::Type::Struct(n, _) => self.dispatch_class_name(&inner_chir.ty, n),
             _ => return None,
         };
+        // 阶段 16a：接口值 → struct/枚举实现者。`ref.test` 装箱类型命中 →
+        // 线性 Option 盒承载解包后的线性值指针；否则 None。
+        if self.gc_types.proto_iface && matches!(inner_chir.wasm_ty, ValType::Ref(_)) {
+            if let Some(e) = self.lower_as_boxed_impl(inner_chir.clone(), &target_cls, target) {
+                return Some(e);
+            }
+        }
+        // G7：GC typed ref 主体 as 一个未登记（线性表示）的目标类/接口：表示域
+        // 不相交，恒 None。Option<目标> 为线性盒 → 生成 [tag=0][val=0]。
+        if matches!(inner_chir.wasm_ty, ValType::Ref(_)) && self.gc_types.type_of(target).is_none() {
+            let alloc_idx = self.func_indices.get("__alloc").copied()?;
+            let opt_tmp = self.alloc_local_typed("__as_opt".into(), ValType::I32);
+            let opt = || CHIRExpr::new(CHIRExprKind::Local(opt_tmp), crate::ast::Type::Int32, ValType::I32);
+            let alloc = CHIRExpr::new(
+                CHIRExprKind::Call {
+                    func_idx: alloc_idx,
+                    args: vec![CHIRExpr::new(CHIRExprKind::Integer(8), crate::ast::Type::Int32, ValType::I32)],
+                },
+                crate::ast::Type::Int32, ValType::I32,
+            );
+            let zero = || CHIRExpr::new(CHIRExprKind::Integer(0), crate::ast::Type::Int32, ValType::I32);
+            let store_tag = CHIRExpr::new(
+                CHIRExprKind::Store { ptr: Box::new(opt()), value: Box::new(zero()), offset: 0, align: 2 },
+                crate::ast::Type::Unit, ValType::I32,
+            );
+            let store_val = CHIRExpr::new(
+                CHIRExprKind::Store { ptr: Box::new(opt()), value: Box::new(zero()), offset: 4, align: 2 },
+                crate::ast::Type::Unit, ValType::I32,
+            );
+            let stmts = vec![
+                crate::chir::CHIRStmt::Expr(inner_chir),
+                crate::chir::CHIRStmt::Let { local_idx: opt_tmp, value: alloc },
+                crate::chir::CHIRStmt::Expr(store_tag),
+                crate::chir::CHIRStmt::Expr(store_val),
+            ];
+            return Some(CHIRExpr::new(
+                CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(opt())) }),
+                crate::ast::Type::Option(Box::new(target.clone())), ValType::I32,
+            ));
+        }
+        // G7：GC typed ref 主体 → `as` 结果为 `Option<类>` = 可空 typed ref：
+        // ref.test 成功 → ref.cast $T（非空）；失败 → ref.null $T。
+        if let Some(idx) = self.gc_types.type_of(target) {
+            if matches!(inner_chir.wasm_ty, ValType::Ref(_)) {
+                use wasm_encoder::{HeapType, RefType};
+                let inner_wasm = inner_chir.wasm_ty;
+                let inner_ty = inner_chir.ty.clone();
+                let tmp = self.alloc_local_typed("__as_recv".into(), inner_wasm);
+                let recv = || CHIRExpr::new(CHIRExprKind::Local(tmp), inner_ty.clone(), inner_wasm);
+                let null_ty = ValType::Ref(RefType { nullable: true, heap_type: HeapType::Concrete(idx) });
+                let nonnull_ty = ValType::Ref(RefType { nullable: false, heap_type: HeapType::Concrete(idx) });
+                let cond = CHIRExpr::new(
+                    CHIRExprKind::RefTest { expr: Box::new(recv()), heap_idx: idx },
+                    crate::ast::Type::Bool, ValType::I32,
+                );
+                let then_v = CHIRExpr::new(
+                    CHIRExprKind::RefCast { expr: Box::new(recv()), heap_idx: idx },
+                    target.clone(), nonnull_ty,
+                );
+                let else_v = CHIRExpr::new(
+                    CHIRExprKind::RefNull(idx), target.clone(), null_ty,
+                );
+                let if_e = CHIRExpr::new(
+                    CHIRExprKind::If {
+                        cond: Box::new(cond),
+                        then_block: crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(then_v)) },
+                        else_block: Some(crate::chir::CHIRBlock { stmts: vec![], result: Some(Box::new(else_v)) }),
+                    },
+                    crate::ast::Type::Option(Box::new(target.clone())), null_ty,
+                );
+                let stmts = vec![crate::chir::CHIRStmt::Let { local_idx: tmp, value: inner_chir }];
+                return Some(CHIRExpr::new(
+                    CHIRExprKind::Block(crate::chir::CHIRBlock { stmts, result: Some(Box::new(if_e)) }),
+                    crate::ast::Type::Option(Box::new(target.clone())), null_ty,
+                ));
+            }
+        }
         let has_hdr = !subject_is_any && self.class_has_rtti(&static_name);
         let alloc_idx = self.func_indices.get("__alloc").copied()?;
         let subj = self.insert_cast_if_needed(inner_chir, ValType::I32);
@@ -52740,6 +62340,21 @@ impl<'a> LoweringContext<'a> {
     /// - `std_frames`：置 `__exc_std_frames=1`（未捕获打印时附带 cjc std 内部帧，
     ///   用于 ConcurrentModificationException）；
     /// - `frame_line_local`：覆盖 `__exc_frame_line`（D15 需要 for 语句行号）。
+    /// 阶段 6（6b-2）：GC 串 → 线性串指针（`[len][utf8]`）。--gc 下异常机制、
+    /// 线性类字段与系统调用边界仍以线性串表示；非 GC 串时退化为 I32 转换。
+    pub(crate) fn gc_str_to_linear(&mut self, value: CHIRExpr) -> CHIRExpr {
+        if self.gc_string() {
+            if let Some(&fi) = self.func_indices.get("__gc_str_to_linear") {
+                return CHIRExpr::new(
+                    CHIRExprKind::Call { func_idx: fi, args: vec![value] },
+                    crate::ast::Type::String,
+                    ValType::I32,
+                );
+            }
+        }
+        self.insert_cast_if_needed(value, ValType::I32)
+    }
+
     pub(crate) fn build_raise_exc_block_ex(
         &mut self,
         msg: &str,
@@ -52777,6 +62392,25 @@ impl<'a> LoweringContext<'a> {
             .or_else(|| self.class_dispatch.type_ids.get("Exception"))
             .copied()
             .unwrap_or(0) as i64;
+        // 阶段 6（6b-2）：异常消息/类型名在线性异常机制中以线性串指针承载；
+        // --gc 下把 GC 串经 `__gc_str_to_linear` 桥接（修复未捕获打印的乱码）。
+        // w148c：msg 为运行期表达式（CHIRExpr）——GC 串实参经桥接转线性；
+        // 线性字面量（I32，如 build_raise_exc_block 静态包装）直接沿用。
+        let msg_lin = if self.gc_string() {
+            if msg.wasm_ty == wasm_encoder::ValType::I32 {
+                msg.clone()
+            } else {
+                self.gc_str_to_linear(msg)
+            }
+        } else {
+            msg.clone()
+        };
+        let name_lin = if self.gc_string() {
+            let s = CHIRExpr::new(CHIRExprKind::String(type_name.to_string()), Type::String, self.str_val_ty());
+            self.gc_str_to_linear(s)
+        } else {
+            CHIRExpr::new(CHIRExprKind::String(type_name.to_string()), Type::String, ValType::I32)
+        };
         let stmts = vec![
             // w60a：快照抛出时刻源码行。
             crate::chir::CHIRStmt::Assign {
@@ -52795,7 +62429,7 @@ impl<'a> LoweringContext<'a> {
             crate::chir::CHIRStmt::Expr(CHIRExpr::new(
                 CHIRExprKind::Store {
                     ptr: Box::new(p_get()),
-                    value: Box::new(msg.clone()),
+                    value: Box::new(msg_lin.clone()),
                     offset: 4, align: 2,
                 },
                 Type::Unit, ValType::I32,
@@ -52808,11 +62442,11 @@ impl<'a> LoweringContext<'a> {
             // 兼容用户 throw 的类实例）。__exc_msg 用消息字符串字面量地址。
             crate::chir::CHIRStmt::Assign {
                 target: crate::chir::CHIRLValue::Global("__exc_name".into()),
-                value: CHIRExpr::new(CHIRExprKind::String(type_name.to_string()), Type::String, ValType::I32),
+                value: name_lin,
             },
             crate::chir::CHIRStmt::Assign {
                 target: crate::chir::CHIRLValue::Global("__exc_msg".into()),
-                value: msg.clone(),
+                value: msg_lin,
             },
             self.exc_flag_set_stmt(1),
         ];
@@ -52868,6 +62502,34 @@ impl<'a> LoweringContext<'a> {
     /// 返回当前函数默认值返回语句（用于未捕获异常跨函数传播）。
     fn default_return_stmt(&self) -> crate::chir::CHIRStmt {
         match self.return_wasm_ty {
+            // fix#7：非空 GC 引用的默认返回值不能用可空 `ref.null` 冒充——
+            // `Return` 期望 `(ref $T)`，而 `ref.null $T` 是 `(ref null $T)`，
+            // wasm 校验失败（`expected (ref $type), found (ref null $type)`）。
+            // 生成 `GcDefault`，由 codegen 按 emit_zero_gc 语义给出合法的非空
+            // 默认占位对象（struct.new_default / array.new_default 0）。该值只在
+            // 异常传播路径返回、由调用方据 `__exc_flag` 忽略，故占位内容无关语义。
+            Some(w) if matches!(&w, ValType::Ref(rt) if !rt.nullable) => {
+                let ty = self
+                    .return_ast_ty
+                    .clone()
+                    .unwrap_or(crate::ast::Type::Int32);
+                crate::chir::CHIRStmt::Return(Some(CHIRExpr::new(
+                    crate::chir::CHIRExprKind::GcDefault,
+                    ty,
+                    w,
+                )))
+            }
+            // 阶段 6（6b-2）：GC ref 返回值零值须为 `ref.null`（chir_zero 只产出
+            // i32 0，--gc 下乘 String/类返回会生成非法 wasm）。可空 ref 用
+            // `ref.null` 即与 `(ref null $T)` 结果类型一致。
+            Some(w) if matches!(w, ValType::Ref(_)) => {
+                let z = self
+                    .return_ast_ty
+                    .as_ref()
+                    .and_then(|t| self.gc_val_zero(t))
+                    .unwrap_or_else(|| self.chir_zero(w));
+                crate::chir::CHIRStmt::Return(Some(z))
+            }
             Some(w) => crate::chir::CHIRStmt::Return(Some(self.chir_zero(w))),
             None => crate::chir::CHIRStmt::Return(None),
         }
@@ -52912,7 +62574,10 @@ impl<'a> LoweringContext<'a> {
                 Type::Unit, ValType::I32,
             ))
         };
-        let lit = |s: &str| CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, ValType::I32);
+        // 阶段 6（6b-2）：--gc 下字符串字面量是 GC 串 ref（此前硬编码 i32
+        // 使未捕获打印把 i32 当 GC 串解码 → 乱码/空引用 trap）。
+        let str_ty = self.str_val_ty();
+        let lit = |s: &str| CHIRExpr::new(CHIRExprKind::String(s.to_string()), Type::String, str_ty.clone());
         let int = |v: i64| CHIRExpr::new(CHIRExprKind::Integer(v), Type::Int32, ValType::I32);
         let func_name = self.current_func_name.clone().unwrap_or_else(|| "main".to_string());
         let path = crate::chir::srcmap::source_path();
@@ -52933,8 +62598,25 @@ impl<'a> LoweringContext<'a> {
         // g_str 用于把全局持有的字符串指针按字符串打印。
         let exc_val = || CHIRExpr::new(CHIRExprKind::Global("__exc_val".into()), Type::Int32, ValType::I32);
         let exc_msg = || CHIRExpr::new(CHIRExprKind::Global("__exc_msg".into()), Type::Int32, ValType::I32);
-        let exc_name_str = || CHIRExpr::new(CHIRExprKind::Global("__exc_name".into()), Type::String, ValType::I32);
-        let exc_msg_str = || CHIRExpr::new(CHIRExprKind::Global("__exc_msg".into()), Type::String, ValType::I32);
+        // 全局持有线性串指针；--gc 下打印前经 `__gc_linear_to_str` 转为 GC 串。
+        let str_ty2 = self.str_val_ty();
+        let gc_s = self.gc_string();
+        let lin2str_idx = self.func_indices.get("__gc_linear_to_str").copied();
+        let relinear = move |raw: CHIRExpr| -> CHIRExpr {
+            if gc_s {
+                if let Some(fi) = lin2str_idx {
+                    return CHIRExpr::new(
+                        CHIRExprKind::Call { func_idx: fi, args: vec![raw] },
+                        Type::String, str_ty2.clone(),
+                    );
+                }
+            }
+            raw
+        };
+        let exc_name_raw = || CHIRExpr::new(CHIRExprKind::Global("__exc_name".into()), Type::String, ValType::I32);
+        let exc_msg_raw = || CHIRExpr::new(CHIRExprKind::Global("__exc_msg".into()), Type::String, ValType::I32);
+        let exc_name_str = || relinear(exc_name_raw());
+        let exc_msg_str = || relinear(exc_msg_raw());
         let has_val = CHIRExpr::new(
             CHIRExprKind::Binary {
                 op: crate::ast::BinOp::NotEq,
@@ -53158,9 +62840,9 @@ impl<'a> LoweringContext<'a> {
                                 Type::Unit, ValType::I32,
                             )),
                             print(Some(Box::new(lit("\t at "))), false),
-                            print(Some(Box::new(CHIRExpr::new(
+                            print(Some(Box::new(relinear(CHIRExpr::new(
                                 CHIRExprKind::Local(nm_l), Type::String, ValType::I32,
-                            ))), false),
+                            )))), false),
                             print(Some(Box::new(lit(&format!("({}:", path)))), false),
                             print(Some(Box::new(lget(ln_l))), false),
                             print(Some(Box::new(lit(")\n"))), false),
@@ -58242,7 +67924,7 @@ mod tests {
             ty: None,
             value: Expr::Tuple(vec![Expr::Integer(1), Expr::Integer(2)]),
         };
-        let block = ctx.lower_stmts_to_block(&[stmt]).unwrap();
+        let block = ctx.lower_stmts_to_block(&[stmt], None).unwrap();
         // 指针临时 + 两个元素 Let
         assert!(block.stmts.len() >= 3, "元组解构应展开为多条语句，实际 {} 条", block.stmts.len());
         assert_eq!(ctx.local_ast_types.get("x"), Some(&crate::ast::Type::Int64));

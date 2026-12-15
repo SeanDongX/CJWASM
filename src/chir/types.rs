@@ -89,6 +89,64 @@ pub enum CHIRExprKind {
         to_ty: ValType,
     },
 
+    // WasmGC typed ref 基础操作（G3）
+    /// 可空 ref 的 null，参数为具体 heap type 索引（`ref.null $T`）。
+    RefNull(u32),    /// `ref.is_null`（结果 i32）。
+    RefIsNull(Box<CHIRExpr>),
+    /// `ref.as_non_null`（可空 ref → 非空 ref）。
+    RefAsNonNull(Box<CHIRExpr>),
+    /// `ref.eq`（引用相等，结果 i32）。G5b：Array<类> 的 contains/indexOf 用。
+    RefEq(Box<CHIRExpr>, Box<CHIRExpr>),
+    /// G7：`ref.test (ref null $T)`（结果 i32）。参数为具体 heap type 索引。
+    /// `is` 的 GC 路径：运行期子类型判定（wasm struct subtyping 天然表达继承链）。
+    RefTest { expr: Box<CHIRExpr>, heap_idx: u32 },
+    /// G7：`ref.cast (ref $T)`。`as` 的 GC 路径成功分支，向下转型到目标类。
+    RefCast { expr: Box<CHIRExpr>, heap_idx: u32 },
+    /// 阶段 13a（itable O(1) 派发）：读取 `$GObject` 的 itable 首字段
+    /// （wasm field 0，i32 基址）。仅 `--gc` + 接口原型派发路径使用；结果 i32。
+    /// 基址为 0 表示对象未经 itable 登记 → 调用方回落 ref.test 链兜底。
+    ItableBase(Box<CHIRExpr>),
+    /// 阶段 16a（struct/枚举实现者装箱）：把线性 struct/枚举值（i32 指针）装入
+    /// `$IBox$<T>` GC struct（supertype `$GObject`，布局 `[itable][$vtable][payload]`）。
+    /// 结果为非空 `(ref $IBox$<T>)`（`$GObject` 子类型，可直接入接口槽）。
+    StructBoxNew {
+        struct_name: String,
+        value: Box<CHIRExpr>,
+    },
+    /// 阶段 16a：从接口值（`$GObject` ref）读取装箱载荷（i32 线性值指针）。
+    /// 仅用于 `as <struct/enum 实现者>`：调用方先 ref.test 判型。
+    StructBoxGet {
+        box_ref: Box<CHIRExpr>,
+        struct_name: String,
+    },
+
+    // §10：`Any` 装箱盒的 GC struct 操作（`--gc` 路径）。
+    /// `struct.new_default $AnyBox` + `struct.set` 各字段，返回盒 ref。
+    /// `value` 为 None 表示仅写 tag（Unit/占位）。
+    AnyBoxNew {
+        tag: i32,
+        family: AnyBoxFamily,
+        value: Option<Box<CHIRExpr>>,
+        /// 盒 ref 暂存局部（lowering 分配，类型为 `(ref $AnyBox)`）。
+        tmp_local: u32,
+    },
+    /// `struct.get $AnyBox 0` → 盒 tag（i32）。
+    AnyBoxTag(Box<CHIRExpr>),
+    /// `struct.get $AnyBox <family field>` → 载荷（按族的 wasm 类型）。
+    AnyBoxGet {
+        box_ref: Box<CHIRExpr>,
+        family: AnyBoxFamily,
+        /// Ref 族：读取 `v_ref`（anyref）后可选的 `ref.cast` 目标
+        /// `(heap_idx, nullable)`；None 表示保留 anyref。
+        cast: Option<(u32, bool)>,
+    },
+
+    // WasmGC array（G4）
+    /// `array.new_default $A`（长度取自参数，元素为默认值/空 ref）。
+    ArrayNewDefault(Box<CHIRExpr>),
+    /// `array.len $A`。
+    ArrayLen(Box<CHIRExpr>),
+
     // 数组/元组
     ArrayNew {
         len: Box<CHIRExpr>,
@@ -176,6 +234,12 @@ pub enum CHIRExprKind {
     // 特殊
     Nop,                     // 无操作
     Unreachable,             // 不可达代码
+    /// fix#7：GC 非空引用的默认占位值（异常传播路径的返回值）。
+    /// 非空 GC 引用不能用 `ref.null`（可空）冒充，否则 `Return` 与函数结果类型
+    /// `(ref $T)` 失配。codegen 经 `emit_zero_gc` 生成合法占位对象：
+    /// GC struct/ArrayList/Hash 容器 → `struct.new_default`；GC array/String →
+    /// `array.new_default 0`。仅当 `wasm_ty` 为非空 `(ref $T)` 时使用。
+    GcDefault,
 }
 
 /// CHIR 语句
@@ -319,6 +383,33 @@ pub struct PayloadLitCheck {
     pub str_value: Option<String>,
 }
 
+/// §10：`Any` 盒载荷族（对应 GC struct 的载荷字段与 wasm 槽类型）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnyBoxFamily {
+    I32,
+    I64,
+    F32,
+    F64,
+    Ref,
+}
+
+impl AnyBoxFamily {
+    /// 该族的 wasm 值类型（Ref 族读出的中间类型为 anyref）。
+    pub fn wasm_ty(self) -> wasm_encoder::ValType {
+        use wasm_encoder::{HeapType, RefType, ValType};
+        match self {
+            AnyBoxFamily::I32 => ValType::I32,
+            AnyBoxFamily::I64 => ValType::I64,
+            AnyBoxFamily::F32 => ValType::F32,
+            AnyBoxFamily::F64 => ValType::F64,
+            AnyBoxFamily::Ref => ValType::Ref(RefType {
+                nullable: true,
+                heap_type: HeapType::ANY,
+            }),
+        }
+    }
+}
+
 /// v65：`case n: T` 类型模式对 Any 盒的判别方式。
 #[derive(Debug, Clone)]
 pub enum CHIRAnyTest {
@@ -334,6 +425,39 @@ pub enum CHIRAnyTest {
         accepted_ids: Vec<i32>,
         subject_is_box: bool,
     },
+    /// §10（A2）：`--gc` Any GC 盒的按 tag 判别。选择子是 `(ref $AnyBox)`。
+    /// 判别 `struct.get tag == tag`；绑定按 `family` 读对应载荷字段，
+    /// `bind_cast` 为 Ref 族可选的 `ref.cast` 目标 `(heap_idx, nullable)`。
+    Gc {
+        tag: i32,
+        family: AnyBoxFamily,
+        bind_cast: Option<(u32, bool)>,
+    },
+    /// §10（A3）：`--gc` Any GC 盒的类实例判别——`ref.test (ref null $heap_idx)`
+    /// 作用于盒 `v_ref` 载荷；绑定为 `ref.cast` 后的 typed ref。
+    GcClass { heap_idx: u32 },
+    /// 阶段 10a：`--gc` Any GC 盒承载**接口值**——接口静态表示为
+    /// `(ref null $GObject)`（proto_iface），入盒载荷即 `$GObject` ref。
+    /// 判别 = 对载荷依次 `ref.test` 各（传递）实现类，任一命中即 `true`
+    /// （接口无独立运行期类型，wasm 无交叉类型测试；实现类集合在 lowering
+    /// 期由 class_dispatch 静态确定）。绑定 = `ref.cast $GObject`（非空）。
+    GcInterface {
+        /// 接口的全部 GC 表示实现类 heap 索引（去重）。
+        heap_indices: Vec<u32>,
+        /// 接口静态表示的目标 heap 索引（`$GObject`），绑定 cast 目标。
+        cast_idx: u32,
+    },
+    /// 阶段 10a：选择子本身是接口静态表示的 GC ref（`(ref null $GObject)`，
+    /// 非 Any 盒）时的直接判别——对选择子依次 `ref.test` 各实现类。
+    DirectInterface {
+        heap_indices: Vec<u32>,
+        cast_idx: u32,
+    },
+    /// §10（A3 安全网）：GC 盒 payload 是**线性**类指针（i32）——`v_i32` 取出指针后
+    /// 读 obj+0 RTTI type-id，命中 `accepted_ids` 之一。
+    GcLinearClass { accepted_ids: Vec<i32> },
+    /// §10：选择子本身是 GC typed ref（非 Any 盒）时的直接 `ref.test`/`ref.cast`。
+    DirectClass { heap_idx: u32 },
     /// w108b：枚举类型判别。
     ///
     /// 带载荷枚举（`has_payload`）的所有变体（含无载荷变体）在 cjwasm 中都是
@@ -475,6 +599,12 @@ pub struct CHIRProgram {
     pub classes: Vec<ClassDef>,
     pub enums: Vec<EnumDef>,
     pub globals: Vec<CHIRGlobal>,
+    /// WasmGC 模式（`--gc` / `CJWASM_GC=1`）：为 true 时 codegen 发射 GC 类型段，
+    /// 并以 `wasm_ty == ValType::Ref(_)` 判别 GC 路径。默认 false，行为不变。
+    pub gc: bool,
+    /// lowering 构建的 GC 类型映射（含已登记的叶子类及其类型索引）。
+    /// codegen 直接复用，保证类型索引与 lowering 完全一致。
+    pub gc_types: crate::chir::gc::GcTypeMap,
     /// w154m：lowering 端 class_dispatch.type_ids 的权威类 id 表。codegen 的
     /// RTTI 写必须以此为准（此前 codegen 独立枚举 chir.classes，与 ladder
     /// 候选 id 出现错位 → 虚派发全部落兜底臂）。缺名时 codegen 回退枚举。
@@ -733,6 +863,8 @@ mod tests {
             class_ids: std::collections::HashMap::new(),
             enums: vec![],
             globals: vec![],
+            gc: false,
+            gc_types: crate::chir::gc::GcTypeMap::default(),
         };
         assert!(prog.functions.is_empty());
     }

@@ -187,6 +187,11 @@ pub struct TypeInferenceContext {
     /// 一个声明（`f(Int8(1))` 与 `f(UInt8(1))` 都打印后者的值）。
     pub function_overloads: HashMap<String, Vec<(Vec<Type>, Type, u32)>>,
 
+    /// 任务包 #4（2.1b）：`--gc` 模式。为 true 时容器方法的返回类型按 GC 表示
+    /// 精确推断（ArrayList<T_ref>.get/remove/first/last → T/Option<T>）；默认路径
+    /// 保持历史保守推断（Int64），保证产物逐字节一致。
+    pub gc_mode: bool,
+
     /// b151a：按**函数基名**（不含 `$arity`）汇总的同名重载候选，覆盖不同
     /// arity 的声明（含带默认值形参的重载）。每项为 `(形参表, 返回类型,
     /// 函数索引)`。`function_overloads` 以 `name$arity` 为键，跨 arity 的重载
@@ -227,6 +232,7 @@ impl TypeInferenceContext {
             ctor_field_types: HashMap::new(),
             lambda_owner_class: None,
             function_overloads: HashMap::new(),
+            gc_mode: crate::chir::gc::gc_mode(),
             function_overloads_named: HashMap::new(),
         }
     }
@@ -2447,27 +2453,59 @@ impl TypeInferenceContext {
                 // 返回类型同步（此前独立 `list.iterator()` 落通用 fallback → Int64，
                 // for-in/局部 `let it = x.iterator()` 按标量读，迭代产出垃圾 0 元素）。
                 "ArrayList" | "LinkedList" | "ArrayStack" | "ArrayDeque" | "ArrayQueue"
-                    if a.len() == 1 =>
-                {
-                    match method {
-                        "clone" | "slice" => return Ok(obj_ty.clone()),
-                        // w134b：cjc 1.0.5 的 ArrayList.get 返回 Option<T>。
-                        "get" => return Ok(Type::Option(Box::new(a[0].clone()))),
-                        "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
-                        "contains" | "isEmpty" => return Ok(Type::Bool),
-                        "removeIf" | "sort" => return Ok(Type::Unit),
-                        // w229a：顺序容器结构修改/容量方法返回 Unit。
-                        "add" | "addLast" | "addFirst" | "append" | "prepend"
+                    if a.len() == 1 => match method {
+                    "clone" | "slice" => return Ok(obj_ty.clone()),
+                    // w134b：cjc 1.0.5 的 ArrayList.get 返回 Option<T>。
+                    "get" => return Ok(Type::Option(Box::new(a[0].clone()))),
+                    "toArray" => return Ok(Type::Array(Box::new(a[0].clone()))),
+                    "contains" | "isEmpty" => return Ok(Type::Bool),
+                    "removeIf" | "sort" => return Ok(Type::Unit),
+                    // w229a：顺序容器结构修改/容量方法返回 Unit。
+                    "add" | "addLast" | "addFirst" | "append" | "prepend"
                         | "push" | "clear" | "reserve" => return Ok(Type::Unit),
-                        // w158b：独立 `x.iterator()` → 迭代器值对象 `Iterator<T>`。
-                        "iterator" => {
-                            return Ok(Type::Struct(
-                                "Iterator".to_string(),
-                                vec![a[0].clone()],
-                            ))
-                        }
-                        _ => {}
+                    // 任务包 #4 阶段 3：`list.map(λ)` → ArrayList<U>（U 为 λ 返回类型）。
+                    // 未标注时以上下文元素类型作为 λ 形参推断 λ 体返回类型。
+                    "map" => {
+                        let u = match _args.first() {
+                            Some(Expr::Lambda { params, param_annotated, return_type, body, .. }) => {
+                                if let Some(rt) = return_type {
+                                    rt.clone()
+                                } else {
+                                    let p = params
+                                        .first()
+                                        .zip(param_annotated.first())
+                                        .and_then(|((_, t), ann)| if *ann { Some(t.clone()) } else { None })
+                                        .unwrap_or_else(|| a[0].clone());
+                                    let mut sub = self.clone();
+                                    for (n, _) in params {
+                                        sub.add_local(n.clone(), p.clone());
+                                    }
+                                    sub.infer_expr(body).unwrap_or(p)
+                                }
+                            }
+                            Some(e) => match self.infer_expr(e) {
+                                Ok(Type::Function { ret, .. }) => {
+                                    ret.as_ref().clone().unwrap_or_else(|| a[0].clone())
+                                }
+                                _ => a[0].clone(),
+                            },
+                            None => a[0].clone(),
+                        };
+                        return Ok(Type::Struct("ArrayList".to_string(), vec![u]));
                     }
+                    // w158b：独立 `x.iterator()` → 迭代器值对象 `Iterator<T>`。
+                    "iterator" => {
+                        return Ok(Type::Struct(
+                            "Iterator".to_string(),
+                            vec![a[0].clone()],
+                        ))
+                    }
+                    // 任务包 #4（2.1b）：--gc 下这些方法返回真实元素类型。
+                    "get" | "remove" if self.gc_mode => return Ok(a[0].clone()),
+                    "first" | "last" if self.gc_mode => {
+                        return Ok(Type::Option(Box::new(a[0].clone())))
+                    }
+                    _ => {}
                 },
                 "HashSet" if a.len() == 1 => match method {
                     "clone" => return Ok(obj_ty.clone()),

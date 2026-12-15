@@ -107,6 +107,11 @@ fn cmd_build(args: &[String]) {
                 unsafe { env::set_var("CJWASM_UNCHECKED", "1") };
                 i += 1;
             }
+            "--gc" => {
+                // G1：WasmGC 对象模型（叶子类 → GC struct），默认关闭
+                unsafe { env::set_var("CJWASM_GC", "1") };
+                i += 1;
+            }
             "-h" | "--help" => {
                 eprintln!("用法: cjwasm build [选项]");
                 eprintln!();
@@ -119,6 +124,7 @@ fn cmd_build(args: &[String]) {
                 eprintln!("  --no-chir              使用旧版代码生成（不经过 CHIR）");
                 eprintln!("  --checked              开启运行时检查（默认开启；对齐 cjc 溢出/越界语义）");
                 eprintln!("  --unchecked            关闭运行时检查（依赖 wrap 语义时使用）");
+                eprintln!("  --gc                   实验性：WasmGC 对象模型（叶子类 → GC struct）");
                 eprintln!("  -h, --help             显示帮助");
                 std::process::exit(0);
             }
@@ -241,6 +247,10 @@ fn cmd_compile(args: &[String]) {
         } else if args[i] == "--unchecked" {
             // w59a：关闭运行时检查。
             unsafe { env::set_var("CJWASM_UNCHECKED", "1") };
+            i += 1;
+        } else if args[i] == "--gc" {
+            // G1：WasmGC 对象模型（叶子类 → GC struct），默认关闭
+            unsafe { env::set_var("CJWASM_GC", "1") };
             i += 1;
         } else if args[i].ends_with(".wasm") && input_files.len() == 1 && output_path.is_none() {
             output_path = Some(args[i].clone());
